@@ -1,5 +1,6 @@
 //! Device records (spec §11).
 
+use alloc::vec::Vec;
 use nt_io_abi::{DeviceId, DriverId};
 use nt_types::{NtPath, ObjectId};
 
@@ -77,6 +78,9 @@ pub struct DeviceRecord {
     pub delete_pending: bool,
     pub(crate) device_power_state: nt_power_types::DevicePowerState,
     pub(crate) system_power_state: nt_power_types::SystemPowerState,
+    /// The object's self-relative security descriptor. Empty only on a record that was never
+    /// made by `IoManager::create_device`; an open of such a device is refused.
+    pub(crate) security_descriptor: Vec<u8>,
 }
 
 impl DeviceRecord {
@@ -108,6 +112,7 @@ impl DeviceRecord {
             delete_pending: false,
             device_power_state: nt_power_types::DevicePowerState::Unspecified,
             system_power_state: nt_power_types::SystemPowerState::Unspecified,
+            security_descriptor: Vec::new(),
         }
     }
 

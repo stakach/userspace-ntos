@@ -24,6 +24,7 @@ nt-io-completion = { workspace = true }
 nt-fs = { workspace = true }
 nt-pnp-abi = { workspace = true }
 nt-power-types = { workspace = true }
+nt-security = { workspace = true }
 nt-provider-wait = { workspace = true }
 nt-kernel-exec = { workspace = true }
 nt-kernel-abi = { workspace = true }

@@ -1802,6 +1802,101 @@ mod tests {
     }
 
     #[test]
+    fn a_device_keeps_the_security_it_was_created_with() {
+        let mut om = io();
+        let driver = om
+            .create_driver(&path("\\Driver\\Secured"), Box::new(MockDriverBackend::new()))
+            .unwrap();
+        let create = |om: &mut IoManager<_>, name: &str, sddl: Option<&str>| {
+            let sddl = sddl.map(|sddl| {
+                nt_security::device_security_descriptor_from_sddl(
+                    &sddl.encode_utf16().collect::<Vec<_>>(),
+                )
+                .unwrap()
+            });
+            let (name, kind) = (path(name), DeviceType(0x07)); // FILE_DEVICE_DISK
+            let (characteristics, flags) = (DeviceCharacteristics::empty(), DeviceFlags::empty());
+            match sddl {
+                Some(sddl) => om.create_device_secure(
+                    driver, Some(&name), kind, characteristics, flags, 0, &sddl,
+                ),
+                None => om.create_device(driver, Some(&name), kind, characteristics, flags, 0),
+            }
+            .unwrap()
+        };
+        let disk = create(&mut om, "\\Device\\Disk0", None);
+        let kernel_only = create(&mut om, "\\Device\\Disk1", Some("D:P"));
+        let system = nt_security::AccessToken::system();
+        let subject = nt_security::CapturedSubjectTokens {
+            primary: &system,
+            client: None,
+            process_audit_id: 0,
+        };
+        let open = |om: &IoManager<_>, device| {
+            let (descriptor, target) = om.device_open_security(device, true).unwrap();
+            assert_eq!(target.device_type, 0x07);
+            nt_security::authorize_device_open(
+                &subject, descriptor, target, 0x8000_0000, nt_security::ProcessorMode::UserMode,
+            )
+        };
+        assert_eq!(open(&om, disk), Ok(0x0012_0089));
+        assert_eq!(open(&om, kernel_only), Err(0xC000_0022));
+        assert_eq!(
+            om.device_open_security(DeviceId::NULL, true).unwrap_err(),
+            NtStatus::INVALID_PARAMETER
+        );
+    }
+
+    #[test]
+    fn a_security_change_reaches_the_whole_stack_only_over_a_physical_device() {
+        let mut om = io();
+        let driver = om
+            .create_driver(&path("\\Driver\\Stacked"), Box::new(MockDriverBackend::new()))
+            .unwrap();
+        let [lower, middle, upper] = core::array::from_fn(|_| {
+            om.create_device(
+                driver, None, DeviceType::UNKNOWN, DeviceCharacteristics::empty(),
+                DeviceFlags::empty(), 0,
+            )
+            .unwrap()
+        });
+        om.attach_device_to_stack(middle, lower).unwrap();
+        om.attach_device_to_stack(upper, middle).unwrap();
+        const DACL: u32 = nt_security::DACL_SECURITY_INFORMATION;
+        let admins = nt_security::device_security_descriptor_from_sddl(
+            &"D:P(A;;GA;;;BA)".encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let dacl = |om: &IoManager<_>, device| {
+            nt_security::query_object_security(Some(om.device_security(device).unwrap()), DACL)
+                .unwrap()
+        };
+        let original = dacl(&om, lower);
+
+        let client = om.register_client();
+        for (name, itself) in [("", Some(lower)), ("\\", None), ("\\leaf", None)] {
+            let file = om
+                .allocate_external_file(
+                    client, lower, AccessMask::GENERIC_READ, ShareAccess::empty(),
+                    CreateOptions::empty(),
+                    nt_types::UnicodeString::from_units(&name.encode_utf16().collect::<Vec<_>>()),
+                )
+                .unwrap();
+            assert_eq!(om.device_opened_directly(file), Ok(itself), "{name:?}");
+        }
+
+        om.set_device_security(middle, |_| false, DACL, &admins).unwrap();
+        let changed = dacl(&om, middle);
+        assert_ne!(changed, original);
+        assert_eq!([dacl(&om, lower), dacl(&om, upper)], [original.clone(), original.clone()]);
+
+        om.set_device_security(middle, |device| device == lower, DACL, &admins).unwrap();
+        assert_eq!([dacl(&om, lower), dacl(&om, upper)], [changed.clone(), changed.clone()]);
+        assert!(om.set_device_security(middle, |_| false, DACL, &[0; 20]).is_err());
+        assert_eq!(dacl(&om, middle), changed);
+    }
+
+    #[test]
     fn driver_path_information_resolves_names_across_the_live_attachment_stack() {
         let mut om = io();
         let client = om.register_client();

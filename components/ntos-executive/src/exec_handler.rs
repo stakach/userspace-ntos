@@ -149,6 +149,8 @@ pub(crate) mod initial_thread_creation;
 #[path = "exec_file_flush.rs"]
 mod file_flush;
 
+#[path = "exec_device_open.rs"]
+mod exec_device_open;
 #[path = "exec_file_security.rs"]
 mod file_security;
 
@@ -620,6 +622,9 @@ static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 1024] = [0; 1024];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; FILE_VOLUME_RELATIVE_CAP] =
     [0; FILE_VOLUME_RELATIVE_CAP];
 type ExecServiceHandler = unsafe extern "C" fn(*mut ExecNtHandler, *const u64, usize) -> u32;
+/// The same, for a service whose access checks depend on whether user mode called it.
+type ExecModeServiceHandler =
+    unsafe extern "C" fn(*mut ExecNtHandler, *const u64, usize, user_mode: bool) -> u32;
 
 fn trace_setup_provision_phase(phase: &[u8], detail: u64) {
     const TRACE_LIMIT: u64 = 96;
@@ -1197,7 +1202,7 @@ impl nt_hive_core::ReactOsSetupSeedTarget for CollectSystemSetupSeedTarget {
 }
 
 #[used]
-static NT_OPEN_FILE_SERVICE_ENTRY: ExecServiceHandler = exec_nt_open_file_service_entry;
+static NT_OPEN_FILE_SERVICE_ENTRY: ExecModeServiceHandler = exec_nt_open_file_service_entry;
 #[used]
 static NT_CREATE_PROCESS_SERVICE_ENTRY: unsafe extern "C" fn(*mut ExecNtHandler, *const u64, usize, u8) -> u32 =
     exec_nt_create_process_service_entry;
@@ -2617,9 +2622,15 @@ unsafe extern "C" fn exec_nt_open_file_service_entry(
     handler: *mut ExecNtHandler,
     args_ptr: *const u64,
     args_len: usize,
+    user_mode: bool,
 ) -> u32 {
     let args = unsafe { core::slice::from_raw_parts(args_ptr, args_len) };
-    unsafe { (&mut *handler).nt_open_file_service(args) }
+    let previous_mode = if user_mode {
+        nt_syscall::ProcessorMode::UserMode
+    } else {
+        nt_syscall::ProcessorMode::KernelMode
+    };
+    unsafe { (&mut *handler).nt_open_file_service(args, previous_mode) }
 }
 
 #[unsafe(no_mangle)]
@@ -32338,7 +32349,11 @@ impl ExecNtHandler {
     }
 
     #[inline(never)]
-    unsafe fn nt_open_file_service(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_open_file_service(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         let file_handle_out = args[0];
         let desired_access = nt_ulong_arg(args[1]);
         let share_access = nt_ulong_arg(args[4]);
@@ -32399,15 +32414,16 @@ impl ExecNtHandler {
             if matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
                 return match crate::native_file_target_open_work::capture(
                     self, crate::native_file_target_open_work::Kind::Open,
-                    args, captured.clone(), name16, alloc::vec::Vec::new(),
+                    args, captured.clone(), name16, alloc::vec::Vec::new(), previous_mode,
                 ) {
                     Ok(()) => STATUS_PENDING,
                     Err(status) => status,
                 };
             }
-            return self.nt_open_file_captured(args, &captured, parse_root, name16, Some(&resolved));
+            return self.nt_open_file_captured(
+                args, &captured, parse_root, name16, Some(&resolved), previous_mode);
         }
-        self.nt_open_file_captured(args, &captured, parse_root, name16, None)
+        self.nt_open_file_captured(args, &captured, parse_root, name16, None, previous_mode)
     }
 
     /// Resume only from captured syscall inputs. A retained Object Manager lookup can call this
@@ -32419,6 +32435,7 @@ impl ExecNtHandler {
         parse_root: FileParseRoot,
         name16: &[u16],
         resolved: Option<&Result<(u64, alloc::vec::Vec<u16>), u32>>,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         let ctx = self.loop_ctx.unwrap();
         let reg = &mut *ctx.reg;
@@ -32583,6 +32600,12 @@ impl ExecNtHandler {
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0));
         let resolved = resolved.or(owned_resolution.as_ref());
+        let desired_access = match self.authorize_absolute_file_open(
+            resolved, name16, desired_access, previous_mode,
+        ) {
+            Ok(access) => access,
+            Err(status) => return status,
+        };
         if let Some(resolved) = resolved.filter(|_| !named_pipe) {
             if let Some(status) = self.create_registered_driver_peer_file_from_resolved(
                 resolved,
@@ -33957,7 +33980,7 @@ impl ExecNtHandler {
             // `FSCTL_PIPE_LISTEN`, read, write, and transceive calls route back to.
             NativeService::NtCreateNamedPipeFile => unsafe {
                 let file_handle_out = args[0];
-                let desired_access = nt_ulong_arg(args[1]);
+                let mut desired_access = nt_ulong_arg(args[1]);
                 let iosb = args[3];
                 let default_timeout = match self.capture_optional_large_integer(args[13]) {
                     Ok(timeout) => timeout,
@@ -34008,6 +34031,12 @@ impl ExecNtHandler {
                     FileParseRoot::Absolute => {
                         let Some(leaf_len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
                             return STATUS_OBJECT_NAME_INVALID;
+                        };
+                        desired_access = match self.authorize_absolute_file_open(
+                            None, name16, desired_access, ctx.previous_mode,
+                        ) {
+                            Ok(access) => access,
+                            Err(status) => return status,
                         };
                         (&leaf_buf[..leaf_len], None)
                     }
@@ -37527,15 +37556,18 @@ impl ExecNtHandler {
                     };
                     return self.write_security_query(args, &descriptor);
                 }
-                if let Some(driver_status) = self.file_security_driver_status(
+                if let Some(owner) = self.file_security_owner(
                     args[0],
                     required_access,
                     major::IRP_MJ_QUERY_SECURITY,
                 ) {
-                    let descriptor = match nt_security::file_query_security_descriptor(
-                        driver_status,
-                        security_information,
-                    ) {
+                    let descriptor = match owner {
+                        file_security::FileSecurityOwner::Device(device) =>
+                            driver_launch::query_device_security(device, security_information),
+                        file_security::FileSecurityOwner::Driver(status) =>
+                            nt_security::file_query_security_descriptor(status, security_information),
+                    };
+                    let descriptor = match descriptor {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
@@ -37772,19 +37804,25 @@ impl ExecNtHandler {
                         Err(status) => status,
                     };
                 }
-                if let Some(driver_status) = self.file_security_driver_status(
+                if let Some(owner) = self.file_security_owner(
                     args[0],
                     required_access,
                     major::IRP_MJ_SET_SECURITY,
                 ) {
                     // The descriptor is captured before the driver's answer matters, as the
                     // syscall captures it before building the IRP.
-                    if let Err(status) =
-                        self.capture_user_security_descriptor(args[2])
-                    {
-                        return status;
-                    }
-                    return nt_security::file_set_security_status(driver_status);
+                    let modification = match self.capture_user_security_descriptor(args[2]) {
+                        Ok(descriptor) => descriptor,
+                        Err(status) => return status,
+                    };
+                    return match owner {
+                        file_security::FileSecurityOwner::Device(device) =>
+                            driver_launch::set_device_security(
+                                device, security_information, &modification,
+                            ).map_or_else(|status| status, |()| 0),
+                        file_security::FileSecurityOwner::Driver(status) =>
+                            nt_security::file_set_security_status(status),
+                    };
                 }
                 let user_object = self.pm_pid_for_pi(self.pi).and_then(|pid| {
                     crate::provider_user_object_broker::handle_target(&self.pm, pid, args[0])
@@ -41124,7 +41162,8 @@ impl ExecNtHandler {
             NativeService::NtOpenFile => unsafe {
                 let service =
                     core::ptr::read_volatile(core::ptr::addr_of!(NT_OPEN_FILE_SERVICE_ENTRY));
-                service(self as *mut ExecNtHandler, args.as_ptr(), args.len())
+                let user_mode = ctx.previous_mode == nt_syscall::ProcessorMode::UserMode;
+                service(self as *mut ExecNtHandler, args.as_ptr(), args.len(), user_mode)
             },
             // NtQuerySection captured args: SectionHandle=args[0], class=args[1], buf=args[2],
             // len=args[3], *ResultLen=args[4].

@@ -501,3 +501,37 @@ fn a_named_event_is_assigned_from_its_caller_and_parent_and_opened_against_that_
     assert_eq!(shape(&explicit).0, shape(&own).0);
     assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
 }
+
+#[test]
+fn a_device_open_is_checked_as_the_effective_caller_and_releases_the_subject() {
+    let mut f = fixture();
+    let descriptor = nt_security::assign_device_security(
+        &CapturedSubjectTokens {
+            primary: &AccessToken::system(),
+            client: None,
+            process_audit_id: 0,
+        },
+        &nt_security::default_device_security_descriptor(0x07, 0, true).unwrap(), // FILE_DEVICE_DISK
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap();
+    let target = nt_security::DeviceOpenTarget {
+        device_type: 0x07,
+        characteristics: 0,
+        device_itself: true,
+    };
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let ids = [system_token, f.user_token];
+    let before = references(&f.tokens, &ids);
+    let mut open = |thread: ThreadId, mode| {
+        let caller = f
+            .pm
+            .capture_native_handle_caller(f.pm.thread_lifetime(thread).unwrap(), mode)
+            .unwrap();
+        authorize_device_open(&f.pm, &mut f.tokens, caller, &descriptor, target, 0x8000_0000)
+    };
+    assert_eq!(open(f.system_thread, nt_types::AccessMode::UserMode), Ok(0x0012_0089));
+    assert_eq!(open(f.user_thread, nt_types::AccessMode::UserMode), Err(0xC000_0022));
+    assert_eq!(open(f.user_thread, nt_types::AccessMode::KernelMode), Ok(0x8000_0000));
+    assert_eq!(references(&f.tokens, &ids), before);
+}

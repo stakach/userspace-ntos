@@ -897,6 +897,10 @@ mod open_with_details_tests {
     }
 }
 
+fn security_status(status: u32) -> NtStatus {
+    NtStatus(status as i32)
+}
+
 impl<P: ObjectManagerPort> IoManager<P> {
     /// Register an I/O client with the Object Manager (its handles live there).
     pub fn register_client(&mut self) -> ClientId {
@@ -1079,10 +1083,39 @@ impl<P: ObjectManagerPort> IoManager<P> {
         flags: DeviceFlags,
         extension_size: u32,
     ) -> Result<DeviceId, NtStatus> {
+        let security = nt_security::default_device_security_descriptor(
+            device_type.0,
+            characteristics.bits(),
+            name.is_some(),
+        )
+        .map_err(security_status)?;
+        self.create_device_secure(
+            driver, name, device_type, characteristics, flags, extension_size, &security,
+        )
+    }
+
+    /// `IoCreateDeviceSecure`: a device whose access is what `security` grants. The kernel makes
+    /// the object, so its owner and group come from the System token.
+    pub fn create_device_secure(
+        &mut self,
+        driver: DriverId,
+        name: Option<&NtPath>,
+        device_type: DeviceType,
+        characteristics: DeviceCharacteristics,
+        flags: DeviceFlags,
+        extension_size: u32,
+        security: &[u8],
+    ) -> Result<DeviceId, NtStatus> {
         if self.driver(driver).is_none() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let device_id = self.add_device(DeviceRecord::new(
+        let system = nt_security::AccessToken::system();
+        let subject = nt_security::CapturedSubjectTokens {
+            primary: &system,
+            client: None,
+            process_audit_id: 0,
+        };
+        let mut record = DeviceRecord::new(
             ObjectId::NULL,
             driver,
             name.cloned(),
@@ -1090,7 +1123,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
             characteristics,
             flags,
             extension_size,
-        ));
+        );
+        record.security_descriptor =
+            nt_security::assign_device_security(&subject, security, &mut Default::default())
+                .map_err(security_status)?;
+        let device_id = self.add_device(record);
         match self.port.create_device_object(name, device_id.raw()) {
             Ok(obj) => {
                 self.device_mut(device_id).expect("just added").object_id = obj;
@@ -1101,6 +1138,78 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 Err(e)
             }
         }
+    }
+
+    /// What an open of `device` is checked against. `device_itself` is true when the path has
+    /// nothing after the device's own name.
+    pub fn device_open_security(
+        &self,
+        device: DeviceId,
+        device_itself: bool,
+    ) -> Result<(&[u8], nt_security::DeviceOpenTarget), NtStatus> {
+        let record = self.device(device).ok_or(NtStatus::INVALID_PARAMETER)?;
+        if record.security_descriptor.is_empty() {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
+        Ok((
+            &record.security_descriptor,
+            nt_security::DeviceOpenTarget {
+                device_type: record.device_type.0,
+                characteristics: record.characteristics.bits(),
+                device_itself,
+            },
+        ))
+    }
+
+    /// The device whose own security a security request on `file` reads or changes. `None` when
+    /// the file names something below the device, whose security its driver answers for
+    /// (`IopGetSetSecurityObject`).
+    pub fn device_opened_directly(&self, file: FileId) -> Result<Option<DeviceId>, NtStatus> {
+        let file = self.file(file).ok_or(NtStatus::INVALID_HANDLE)?;
+        Ok(file.names_device_itself().then_some(file.device_id))
+    }
+
+    pub fn device_security(&self, device: DeviceId) -> Result<&[u8], NtStatus> {
+        let record = self.device(device).ok_or(NtStatus::INVALID_PARAMETER)?;
+        Ok(&record.security_descriptor)
+    }
+
+    /// `IopSetDeviceSecurityDescriptors`: change the security of `device`, and with it every
+    /// device of a stack that stands on a physical device. The result is `device`'s own.
+    pub fn set_device_security(
+        &mut self,
+        device: DeviceId,
+        is_physical: impl Fn(DeviceId) -> bool,
+        security_information: u32,
+        modification: &[u8],
+    ) -> Result<(), NtStatus> {
+        let top = self.device(device).ok_or(NtStatus::INVALID_PARAMETER)?.top_of_stack;
+        let mut stack = alloc::vec::Vec::new();
+        let mut next = Some(top);
+        while let Some(member) = next {
+            stack.try_reserve(1).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            stack.push(member);
+            next = self.device(member).ok_or(NtStatus::INVALID_PARAMETER)?.attached_to;
+        }
+        if !stack.last().is_some_and(|&lowest| is_physical(lowest)) {
+            stack.clear();
+            stack.push(device);
+        }
+        let mut result = Ok(());
+        for member in stack {
+            let record = self.device_mut(member).ok_or(NtStatus::INVALID_PARAMETER)?;
+            let changed = nt_security::set_object_security(
+                Some(&record.security_descriptor),
+                security_information,
+                modification,
+            );
+            match changed {
+                Ok(descriptor) => record.security_descriptor = descriptor,
+                Err(status) if member == device => result = Err(security_status(status)),
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     /// Give an unnamed PnP device an internal Object Manager endpoint for device-interface
