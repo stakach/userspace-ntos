@@ -70,6 +70,9 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two co
   the type, instance limit and quotas the caller gave, and an undefined read mode is refused.
 - A pipe whose DACL grants nothing refuses its client, and the server reads back the same
   descriptor. A pipe that lets SYSTEM read refuses a client that also asks to write.
+- A pipe server cannot impersonate before its client sends data. After a client writes as
+  LOCAL SERVICE, the server's thread has that user's token until it reverts. A client that
+  opens the pipe with an identification-only quality of service gives the server that level.
 - A mailslot cannot be opened before `NtCreateMailslotFile` makes it. An empty one with
   no read time-out answers IO_TIMEOUT, and two messages come back one per read.
 - READ output, WRITE input and IOSB spans crossing into a protected page.

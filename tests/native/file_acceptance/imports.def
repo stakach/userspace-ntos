@@ -5,6 +5,10 @@ EXPORTS
     NtCreateNamedPipeFile
     NtCreateMailslotFile
     NtQuerySecurityObject
+    NtFsControlFile
+    NtSetInformationThread
+    NtOpenThreadToken
+    NtQueryInformationToken
     NtReadFile
     NtWriteFile
     NtQueryInformationFile
