@@ -1,5 +1,5 @@
 //! What a driver in its own domain asks the executive to decide: `SeAccessCheck`,
-//! `SeAssignSecurity` and `SeOpenObjectAuditAlarm`.
+//! `SeAssignSecurity`, `SeOpenObjectAuditAlarm` and `ObSetSecurityObjectByPointer`.
 //!
 //! The driver sends its arguments and the descriptors' bytes. The subject is not part of the
 //! message: the executive resolves the retained subject itself, so nothing here is authority.
@@ -20,19 +20,23 @@ pub enum DriverSecurityOperation {
     Assign { is_container: bool },
     /// Audit an open that was granted or refused `desired_access`.
     AuditOpen { granted: bool },
+    /// Change the security of one of the driver's devices. The message goes with the device in
+    /// place of a subject.
+    SetDevice,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct DriverSecurityRequest<'a> {
     pub operation: DriverSecurityOperation,
     pub mode: ProcessorMode,
+    /// For `SetDevice`, the `SECURITY_INFORMATION` to change.
     pub desired_access: AccessMask,
     pub previously_granted: AccessMask,
     pub mapping: GenericMapping,
     /// The object's descriptor for a check, the parent's for an assignment.
     pub object: Option<&'a [u8]>,
-    /// The creator's descriptor for an assignment, the object's UTF-16 name for an audit; a check
-    /// has none.
+    /// The creator's descriptor for an assignment, the object's UTF-16 name for an audit, the new
+    /// descriptor for a device; a check has none.
     pub creator: Option<&'a [u8]>,
 }
 
@@ -54,6 +58,8 @@ impl<'a> DriverSecurityRequest<'a> {
             DriverSecurityOperation::AuditOpen { .. } if self.object.is_none() => return None,
             DriverSecurityOperation::AuditOpen { granted: false } => 4,
             DriverSecurityOperation::AuditOpen { granted: true } => 5,
+            DriverSecurityOperation::SetDevice if self.creator.is_none() => return None,
+            DriverSecurityOperation::SetDevice => 6,
         };
         Some([
             operation,
@@ -103,6 +109,7 @@ impl<'a> DriverSecurityRequest<'a> {
             4 | 5 if !object.is_empty() => {
                 DriverSecurityOperation::AuditOpen { granted: word(0) == 5 }
             }
+            6 if !creator.is_empty() => DriverSecurityOperation::SetDevice,
             _ => return None,
         };
         Some(Self {

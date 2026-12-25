@@ -43,6 +43,12 @@ fn a_request_survives_the_page_with_every_field() {
             None,
             Some(&[8u8; 5][..]),
         ),
+        (
+            DriverSecurityOperation::SetDevice,
+            ProcessorMode::KernelMode,
+            None,
+            Some(&[8u8; 5][..]),
+        ),
     ] {
         let request = DriverSecurityRequest { operation, mode, creator, ..check(object) };
         let length = request.encode(&mut page).unwrap();
@@ -93,4 +99,17 @@ fn the_privilege_set_names_each_privilege_the_check_used() {
     let words: Vec<u32> =
         set.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
     assert_eq!(words, [2, 1, 8, 0, 0x8000_0000, 9, 0, 0x8000_0000]);
+}
+
+#[test]
+fn setting_a_device_needs_the_new_descriptor() {
+    let request = DriverSecurityRequest {
+        operation: DriverSecurityOperation::SetDevice,
+        ..check(None)
+    };
+    assert_eq!(request.encode(&mut [0; 128]), None);
+    let mut page = [0; 128];
+    let length = DriverSecurityRequest { creator: Some(&[1]), ..request }.encode(&mut page).unwrap();
+    page[36] = 0;
+    assert!(DriverSecurityRequest::decode(&page[..length - 1]).is_none());
 }

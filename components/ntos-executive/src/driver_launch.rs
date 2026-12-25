@@ -19749,18 +19749,6 @@ extern "win64" fn s_ob_open_object_by_pointer(
     )
 }
 
-/// `NTSTATUS ObSetSecurityObjectByPointer(PVOID, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR)`.
-extern "win64" fn s_ob_set_security_object_by_pointer(
-    _object: u64,
-    _security_information: u32,
-    security_descriptor: u64,
-) -> i32 {
-    if security_descriptor == 0 {
-        return STATUS_INVALID_SECURITY_DESCR;
-    }
-    STATUS_SUCCESS
-}
-
 /// `HANDLE PsGetCurrentProcessId()`.
 extern "win64" fn s_ps_get_current_process_id() -> u64 {
     current_ps_value(2)
@@ -40569,7 +40557,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "ObSetSecurityObjectByPointer",
-        s_ob_set_security_object_by_pointer as *const () as usize as u64,
+        hosted_driver_object_security::ob_set_security_object_by_pointer as *const () as usize as u64,
     );
     reg.bind(
         "ObfReferenceObject",

@@ -1,6 +1,7 @@
 //! The security-descriptor calls of a driver in its own domain: `SeAssignSecurity`,
 //! `SeAccessCheck`, `SeOpenObjectAuditAlarm`, `SeQuerySecurityDescriptorInfo`,
-//! `SeSetSecurityDescriptorInfo` and the `Ob…SecurityDescriptor` cache.
+//! `SeSetSecurityDescriptorInfo`, `ObSetSecurityObjectByPointer` and the
+//! `Ob…SecurityDescriptor` cache.
 //!
 //! Descriptors are data, so the driver's half captures, copies and edits them itself. Decisions
 //! that need a token go to root, which resolves the subject from its own retained CREATE or token
@@ -66,7 +67,7 @@ struct Answer {
     data: Vec<u8>,
 }
 
-/// Ask root about `subject_context`. The argument page belongs to this call until it is copied.
+/// Ask root about `subject_context`, or the device of a `SetDevice`. The argument page belongs to this call until it is copied.
 unsafe fn ask(subject_context: u64, request: &DriverSecurityRequest<'_>) -> Result<Answer, i32> {
     let page = hosted_provider_export_lane::current_component_arg()
         .or_else(hosted_class_irp_lane::current_component_arg)
@@ -372,6 +373,33 @@ pub(super) extern "win64" fn se_set_security_descriptor_info(
     }
 }
 
+/// `NTSTATUS ObSetSecurityObjectByPointer(PVOID Object, SECURITY_INFORMATION,
+/// PSECURITY_DESCRIPTOR)`. Root keeps the security of devices only and refuses other objects.
+pub(super) extern "win64" fn ob_set_security_object_by_pointer(
+    object: u64,
+    security_information: u32,
+    descriptor: u64,
+) -> i32 {
+    let answer = unsafe {
+        capture(descriptor).and_then(|descriptor| {
+            let descriptor = descriptor.ok_or(STATUS_INVALID_SECURITY_DESCR)?;
+            ask(
+                object,
+                &DriverSecurityRequest {
+                    operation: DriverSecurityOperation::SetDevice,
+                    mode: ProcessorMode::KernelMode,
+                    desired_access: security_information,
+                    previously_granted: 0,
+                    mapping: FILE_GENERIC_MAPPING,
+                    object: None,
+                    creator: Some(&descriptor),
+                },
+            )
+        })
+    };
+    answer.map_or_else(|status| status, |answer| answer.status)
+}
+
 /// A logged descriptor is a pool copy behind its reference count, freed with the last reference.
 const LOGGED_HEADER: u64 = 16;
 
@@ -432,7 +460,8 @@ pub(super) extern "win64" fn ob_dereference_security_descriptor(descriptor: u64,
 
 // ---- Root side ----
 
-/// Decide the staged request for the retained subject behind `subject_context`. Returns the
+/// Decide the staged request for the retained subject behind `subject_context`, or change the
+/// device it names. Returns the
 /// status, the granted access and the length of the bytes left on the argument page.
 pub(super) unsafe fn service(
     channel: &crate::spawn_hosts::PumpChannel,
@@ -457,7 +486,19 @@ pub(super) unsafe fn service(
         staged.try_reserve_exact(length as usize).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         staged.extend_from_slice(core::slice::from_raw_parts(page as *const u8, length as usize));
         let request = DriverSecurityRequest::decode(&staged).ok_or(STATUS_INVALID_PARAMETER)?;
-        let (granted, data) = decide(provider, subject_context, &request)
+        let decision = match (request.operation, request.creator) {
+            (DriverSecurityOperation::SetDevice, Some(descriptor)) => {
+                instance_hosted_device(provider, subject_context)
+                    .map_err(|status| status.raw())
+                    .and_then(|device| {
+                        set_device_security(device.raw(), request.desired_access, descriptor)
+                            .map_err(|status| status as i32)
+                    })
+                    .map(|()| (0, Vec::new()))
+            }
+            _ => decide(provider, subject_context, &request),
+        };
+        let (granted, data) = decision
             .inspect_err(|status| trace_refusal(provider, &request, *status))?;
         if data.len() as u64 > FSD_ARG_BYTES {
             return Err(STATUS_BUFFER_TOO_SMALL);
@@ -481,6 +522,7 @@ fn trace_refusal(provider: DriverInstance, request: &DriverSecurityRequest<'_>, 
         DriverSecurityOperation::AccessCheck => b"[driver-access-denied] driver=".as_slice(),
         DriverSecurityOperation::Assign { .. } => b"[driver-assign-refused] driver=".as_slice(),
         DriverSecurityOperation::AuditOpen { .. } => b"[driver-audit-refused] driver=".as_slice(),
+        DriverSecurityOperation::SetDevice => b"[driver-set-security-refused] driver=".as_slice(),
     });
     print_u64(provider.driver_id);
     print_str(b" desired=0x");
@@ -560,6 +602,7 @@ unsafe fn decide(
                 }
                 Ok((u32::from(due), Vec::new()))
             }
+            DriverSecurityOperation::SetDevice => Err(nt_process::STATUS_INVALID_PARAMETER),
             DriverSecurityOperation::Assign { is_container } => {
                 let mut audit = nt_security::SecurityAssignmentAudit::default();
                 let assigned = nt_security::assign_object_security_with_audit(
