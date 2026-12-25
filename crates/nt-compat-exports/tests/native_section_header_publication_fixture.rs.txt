@@ -162,6 +162,7 @@ mod ipc_message {
 }
 mod section_pagein_work { pub unsafe fn refresh_published_read_wake() {} }
 mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
+mod process_image_snapshot_work { pub unsafe fn refresh_published_read_wake() {} }
 mod provider_section_map_work { pub unsafe fn refresh_published_read_wake() {} }
 mod component_resume {
     use super::*;
