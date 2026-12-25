@@ -222,7 +222,7 @@ REQUIRED[("pipe-bad-read-mode", "status")] = 0xC000000D
 REQUIRED[("pipe-bad-read-mode", "handle-unchanged")] = 0xABABABABABABABAB
 
 REQUIRED.update({
-    ("mailslot-early-open", "status"): 0xC0000001,
+    ("mailslot-early-open", "status"): 0xC0000034,
     ("mailslot-create", "status"): 0,
     ("mailslot-empty-read", "status"): 0xC00000B5,
     ("mailslot-query", "status"): 0,

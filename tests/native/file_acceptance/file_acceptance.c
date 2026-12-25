@@ -641,7 +641,7 @@ static void mailslot_case(void)
     OBJECT_ATTRIBUTES oa = attributes(0, &name);
     int64_t no_wait = 0; HANDLE server = 0; IO_STATUS_BLOCK iosb = untouched();
     status("mailslot-early-open", NtOpenFile(&server, 0x00120116, &oa, &iosb, 3,
-           SYNC_NONALERT), (NTSTATUS)0xc0000001u);
+           SYNC_NONALERT), (NTSTATUS)0xc0000034u);
     status("mailslot-create", NtCreateMailslotFile(&server, 0x80140000, &oa, &iosb,
            SYNC_NONALERT, 0, 0x40, &no_wait), SUCCESS);
 
