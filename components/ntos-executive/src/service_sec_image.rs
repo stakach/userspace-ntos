@@ -398,14 +398,10 @@ static EXPLORER_CALLBACK_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
 static INTERACTIVE_SYSCALL_CONTEXT_TRACE: AtomicU64 = AtomicU64::new(0);
 static UNKNOWN_SYSCALL_TCB_RESTAGE_TRACE: AtomicU64 = AtomicU64::new(0);
 static SERVICES_NQIP_TRACE: AtomicU64 = AtomicU64::new(0);
-static LSASS_LISTENER_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
-static LSASS_LISTENER2_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
-static LSASS_LISTENER3_NATIVE_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
 static THREAD_TERM_ROOT_TCB_TRACE: AtomicU64 = AtomicU64::new(0);
-static GENERIC_TP_WORKER_FAULT_TRACE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CREATED_THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 static GENERIC_SECTION_FAULT_TRACE: AtomicU64 = AtomicU64::new(0);
 static PRIVATE_GUARD_PAGE_TRACE: AtomicU64 = AtomicU64::new(0);
-static STACK_GROWTH_REPLY_TRACE: AtomicU64 = AtomicU64::new(0);
 static GENERIC_SECTION_DIRTY_MARKS: AtomicU64 = AtomicU64::new(0);
 static GENERIC_SECTION_WRITEBACKS: AtomicU64 = AtomicU64::new(0);
 static GENERIC_SECTION_WRITEBACK_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -450,7 +446,6 @@ static SET_CURSOR_ICON_DATA_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static FIND_CURSOR_ICON_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
-static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_MESSAGE_CALL_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_WINDOW_STATION_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static USERINIT_GUI_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -469,11 +464,6 @@ fn traced_gui_call(
 ) -> Option<(&'static str, &'static AtomicU64, u64)> {
     if ssn == 0x103d {
         Some(("cursor-lookup", &CURSOR_LOOKUP_OWNER_TRACE, 128))
-    } else if ssn == 0x1008
-        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
-        && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
-    {
-        Some(("winlogon-bitblt", &WINLOGON_BITBLT_OWNER_TRACE, 2048))
     } else if ssn == NTUSER_MESSAGE_CALL_SSN
         && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
         && client.role == Some(HostedThreadRole::Main)
@@ -1105,43 +1095,6 @@ pub(crate) fn provider_wait_runtime_stats() -> ProviderWaitRuntimeStats {
             terminal: component_terminal::stats(),
         }
     }
-}
-
-fn trace_stack_growth_reply(
-    pi: usize,
-    old_badge: u64,
-    new_badge: u64,
-    msginfo: u64,
-    mr0: u64,
-    mr1: u64,
-    mr2: u64,
-    mr3: u64,
-) {
-    if STACK_GROWTH_REPLY_TRACE.fetch_add(1, Ordering::Relaxed) >= 32 {
-        return;
-    }
-    print_str(b"[stack-growth-reply] pi=");
-    print_u64(pi as u64);
-    print_str(b" old-badge=");
-    print_u64(old_badge);
-    print_str(b" new-badge=");
-    print_u64(new_badge);
-    print_str(b" mi=0x");
-    print_hex((msginfo >> 32) as u32);
-    print_hex(msginfo as u32);
-    print_str(b" m0=0x");
-    print_hex((mr0 >> 32) as u32);
-    print_hex(mr0 as u32);
-    print_str(b" m1=0x");
-    print_hex((mr1 >> 32) as u32);
-    print_hex(mr1 as u32);
-    print_str(b" m2=0x");
-    print_hex((mr2 >> 32) as u32);
-    print_hex(mr2 as u32);
-    print_str(b" m3=0x");
-    print_hex((mr3 >> 32) as u32);
-    print_hex(mr3 as u32);
-    print_str(b"\n");
 }
 
 static mut SERVICE_DLL_PE_STORE_WORK: DllPeStore = DllPeStore::new();
@@ -10756,12 +10709,6 @@ unsafe fn dump_lsa_readiness_quiesce(
     print_u64(LSA_REQUESTS_DELIVERED.load(Ordering::Relaxed));
     print_str(b" replies=");
     print_u64(LSA_REPLIES_DELIVERED.load(Ordering::Relaxed));
-    print_str(b" rpc-clients=");
-    print_u64(LSA_RPC_NEW_CLIENT_REQUESTS.load(Ordering::Relaxed));
-    print_str(b" workers=");
-    print_u64(LSA_RPC_EXTRA_WORKERS_CLAIMED.load(Ordering::Relaxed));
-    print_str(b" worker-ssn=");
-    print_u64(LSA_WORKER_SYSCALLS.load(Ordering::Relaxed));
     print_str(b"\n");
 
     if let Some(pi) = services_pi {
@@ -10826,8 +10773,6 @@ unsafe fn dump_services_start_quiesce(
     print_u64(SERVICES_QUERY_DIR_OBJECT.load(Ordering::Relaxed));
     print_str(b" lsa-active=");
     print_u64(LSA_RPC_SERVER_ACTIVE_SIGNALLED.load(Ordering::Relaxed));
-    print_str(b" scm-worker-faults=");
-    print_u64(SCM_WORKER_FAULTS.load(Ordering::Relaxed));
     print_str(b" userinit=");
     print_u64(userinit_pi.is_some() as u64);
     print_str(b" explorer=");
@@ -10885,69 +10830,6 @@ struct HostedExeSpawn<'a> {
     layout: nt_exe_image::ProcessImageLayout,
     spawned: &'static AtomicU64,
     _image_reader: crate::hosted_loaded_images::HostedImageReadScope,
-}
-
-#[derive(Clone, Copy)]
-enum HostedMultiplexedThreadSpawner {
-    ServicesListener,
-    LsassListener,
-    LsassListener2,
-    LsassListener3,
-}
-
-#[derive(Clone, Copy)]
-struct HostedThreadSpawnSpec {
-    owner_role: nt_exe_image::HostedProcessRole,
-    badge: u64,
-    role: HostedThreadRole,
-    spawner: HostedMultiplexedThreadSpawner,
-    spawn_prefix: &'static [u8],
-    spawned_prefix: &'static [u8],
-    spawned_suffix: &'static [u8],
-}
-
-fn hosted_multiplexed_thread_spawn_for(
-    kind: HostedMultiplexedThreadKind,
-) -> Option<HostedThreadSpawnSpec> {
-    match kind {
-        HostedMultiplexedThreadKind::ServicesListener => Some(HostedThreadSpawnSpec {
-            owner_role: nt_exe_image::HostedProcessRole::ServiceControlManager,
-            badge: SVC_LISTENER_BADGE,
-            role: HostedThreadRole::ServicesListener,
-            spawner: HostedMultiplexedThreadSpawner::ServicesListener,
-            spawn_prefix: b"[svc-thread] spawning + RESUMING REAL RPC listener thread: entry=0x",
-            spawned_prefix: b"[svc-thread] spawned + resumed tcb=0x",
-            spawned_suffix: b" (runs into the main multiplex, badge 7)\n",
-        }),
-        HostedMultiplexedThreadKind::LsassListener { slot: 0 } => Some(HostedThreadSpawnSpec {
-            owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-            badge: LSASS_LISTENER_BADGE,
-            role: HostedThreadRole::LsassListener,
-            spawner: HostedMultiplexedThreadSpawner::LsassListener,
-            spawn_prefix: b"[lsass-thread] spawning + RESUMING REAL LSA server thread: entry=0x",
-            spawned_prefix: b"[lsass-thread] spawned + resumed tcb=0x",
-            spawned_suffix: b" (runs into the main multiplex, badge 9)\n",
-        }),
-        HostedMultiplexedThreadKind::LsassListener { slot: 1 } => Some(HostedThreadSpawnSpec {
-            owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-            badge: LSASS_LISTENER2_BADGE,
-            role: HostedThreadRole::LsassListener2,
-            spawner: HostedMultiplexedThreadSpawner::LsassListener2,
-            spawn_prefix: b"[lsass-thread2] spawning + RESUMING 2nd LSA server thread: entry=0x",
-            spawned_prefix: b"[lsass-thread2] spawned + resumed tcb=0x",
-            spawned_suffix: b" (runs into the main multiplex, badge 10)\n",
-        }),
-        HostedMultiplexedThreadKind::LsassListener { slot: 2 } => Some(HostedThreadSpawnSpec {
-            owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-            badge: LSASS_LISTENER3_BADGE,
-            role: HostedThreadRole::LsassListener3,
-            spawner: HostedMultiplexedThreadSpawner::LsassListener3,
-            spawn_prefix: b"[lsass-thread3] spawning + RESUMING 3rd LSA worker: entry=0x",
-            spawned_prefix: b"[lsass-thread3] spawned + resumed tcb=0x",
-            spawned_suffix: b" (runs into the main multiplex, badge 14)\n",
-        }),
-        _ => None,
-    }
 }
 
 unsafe fn hosted_exe_spawn_for<'a>(
@@ -13342,133 +13224,6 @@ pub(crate) unsafe fn service_sec_image(
 }
 
 #[inline(never)]
-unsafe fn spawn_requested_multiplexed_thread(
-    nt_handler: &mut ExecNtHandler,
-    spec: HostedThreadSpawnSpec,
-    procs: &[ProcExec],
-    start: nt_thread_start::Amd64ThreadContext,
-    initial_context: &nt_thread_start::amd64_context::InitialAmd64Context,
-    initial_teb: nt_thread_start::InitialTeb64,
-    publication: PreparedHostedThreadPublication,
-    fault_ep: u64,
-) -> Result<(), u32> {
-    let Some((owner_pi, cid_proc, pml4)) =
-        live_process_context_for_role(nt_handler, procs, spec.owner_role) else {
-            nt_handler.abort_unbuilt_hosted_thread_request(publication);
-            return Err(nt_process::STATUS_INVALID_HANDLE);
-        };
-    let tid = publication.tid();
-    if publication.pid() != cid_proc
-        || nt_handler.hosted_thread_tid_for_role(owner_pi, spec.role) != Some(tid)
-    {
-        nt_handler.abort_unbuilt_hosted_thread_publication(
-            publication, owner_pi, spec.badge, spec.role,
-        );
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    }
-
-    let suspended = publication.create_suspended();
-    let resume = !suspended;
-
-    print_str(spec.spawn_prefix);
-    print_hex_u64(start.rip);
-    print_str(b" rcx=0x");
-    print_hex_u64(start.rcx);
-    print_str(b" rdx=0x");
-    print_hex_u64(start.rdx);
-    print_str(b" rsp=0x");
-    print_hex_u64(start.rsp);
-    print_str(b" tid=");
-    print_u64(tid);
-    print_str(b" stack=(");
-    print_hex_u64(initial_teb.stack_base);
-    print_str(b",");
-    print_hex_u64(initial_teb.stack_limit);
-    print_str(b",");
-    print_hex_u64(initial_teb.allocated_stack_base);
-    print_str(b") suspended=");
-    print_u64(suspended as u64);
-    print_str(b" resume=");
-    print_u64(resume as u64);
-    print_str(b"\n");
-
-    let runtime_publication = match nt_handler.prepare_hosted_thread_runtime_publication(
-        owner_pi, tid, spec.badge, spec.role,
-    ) {
-        Ok(prepared) => prepared,
-        Err(status) => {
-            nt_handler.abort_unbuilt_hosted_thread_publication(publication, owner_pi, spec.badge, spec.role);
-            return Err(status);
-        }
-    };
-    let spawned = match spec.spawner {
-        HostedMultiplexedThreadSpawner::ServicesListener => spawn_svc_listener_thread(
-            nt_handler,
-            owner_pi,
-            pml4,
-            start,
-            initial_context,
-            initial_teb,
-            cid_proc,
-            tid,
-            fault_ep,
-        ),
-        HostedMultiplexedThreadSpawner::LsassListener => spawn_lsass_listener_thread(
-            nt_handler,
-            owner_pi,
-            pml4,
-            start,
-            initial_context,
-            initial_teb,
-            cid_proc,
-            tid,
-            fault_ep,
-        ),
-        HostedMultiplexedThreadSpawner::LsassListener2 => spawn_lsass_listener2_thread(
-            nt_handler,
-            owner_pi,
-            pml4,
-            start,
-            initial_context,
-            initial_teb,
-            cid_proc,
-            tid,
-            fault_ep,
-        ),
-        HostedMultiplexedThreadSpawner::LsassListener3 => spawn_lsass_listener3_thread(
-            nt_handler,
-            owner_pi,
-            pml4,
-            start,
-            initial_context,
-            initial_teb,
-            cid_proc,
-            tid,
-            fault_ep,
-        ),
-    };
-    let spawned = match spawned {
-        Ok(spawned) => spawned,
-        Err(failure) => {
-            nt_handler.fail_hosted_thread_runtime_publication(runtime_publication, failure);
-            nt_handler.abort_unbuilt_hosted_thread_publication(publication, owner_pi, spec.badge, spec.role);
-            return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
-        }
-    };
-    let tcb = spawned.tcb();
-    nt_handler.finish_hosted_thread_publication(runtime_publication, spawned, publication, resume)?;
-
-    print_str(spec.spawned_prefix);
-    print_hex(tcb as u32);
-    print_str(b" stack-record=");
-    print_u64(1);
-    print_str(b" resume=");
-    print_u64(resume as u64);
-    print_str(spec.spawned_suffix);
-    Ok(())
-}
-
-#[inline(never)]
 unsafe fn dump_interactive_logon_quiesce(
     nt_handler: &ExecNtHandler,
     loaded_images: &HostedLoadedImageTable,
@@ -14037,20 +13792,6 @@ unsafe fn print_quiesce_addr(
     print_str(b"unknown)");
 }
 
-#[inline]
-fn live_process_context_for_role(
-    nt_handler: &ExecNtHandler,
-    procs: &[ProcExec],
-    role: nt_exe_image::HostedProcessRole,
-) -> Option<(usize, u64, u64)> {
-    let (target, process) = nt_handler.unique_live_execution_target(role)?;
-    let pi = target.pi;
-    if nt_handler.pm_pid_for_pi(pi)? != process.pid {
-        return None;
-    }
-    Some((pi, process.pid as u64, procs.get(pi)?.pml4))
-}
-
 #[inline(never)]
 unsafe fn spawn_requested_local_thread(
     nt_handler: &mut ExecNtHandler,
@@ -14058,203 +13799,32 @@ unsafe fn spawn_requested_local_thread(
     procs: &[ProcExec],
     fault_ep: u64,
 ) -> Result<(), u32> {
-    let (publication, start, stack_origin) = match &request {
-        HostedThreadSpawnRequest::Multiplexed { publication, start, initial_teb, .. }
-        | HostedThreadSpawnRequest::Winlogon { publication, start, initial_teb, .. } =>
-            (publication, *start, ThreadStackOrigin::Caller(*initial_teb)),
-        HostedThreadSpawnRequest::TpWorker { publication, start, stack_origin, .. } =>
-            (publication, *start, *stack_origin),
-    };
-    if let ThreadStackOrigin::Caller(initial_teb) = stack_origin {
+    if let ThreadStackOrigin::Caller(initial_teb) = request.stack_origin {
         if let Err(status) = nt_handler.validate_hosted_caller_stack(
-            publication.owner_pi, start, initial_teb,
+            request.publication.owner_pi, request.start, initial_teb,
         ) {
-            let publication = match request {
-                HostedThreadSpawnRequest::Multiplexed { publication, .. }
-                | HostedThreadSpawnRequest::Winlogon { publication, .. }
-                | HostedThreadSpawnRequest::TpWorker { publication, .. } => publication,
-            };
-            nt_handler.abort_unbuilt_hosted_thread_request(publication);
+            nt_handler.abort_unbuilt_hosted_thread_request(request.publication);
             return Err(status);
         }
     }
-    match request {
-        HostedThreadSpawnRequest::Multiplexed {
-            kind,
-            start,
-            initial_context,
-            initial_teb,
-            publication,
-        } => {
-            let Some(spec) = hosted_multiplexed_thread_spawn_for(kind) else {
-                nt_handler.abort_unbuilt_hosted_thread_request(publication);
-                return Err(nt_process::STATUS_INVALID_PARAMETER);
-            };
-            spawn_requested_multiplexed_thread(
-                nt_handler,
-                spec,
-                procs,
-                start,
-                &initial_context,
-                initial_teb,
-                publication,
-                fault_ep,
-            )
-        }
-        HostedThreadSpawnRequest::Winlogon {
-            slot,
-            start,
-            initial_context,
-            initial_teb,
-            publication,
-        } => {
-            let (role, badge, teb) = match slot {
-                0 => (
-                    HostedThreadRole::WinlogonListener,
-                    WINLOGON_WORKER_BADGE,
-                    WL_LISTENER_TEB_VA,
-                ),
-                1 => (
-                    HostedThreadRole::WinlogonWorker { slot },
-                    WINLOGON_WORKER2_BADGE,
-                    WL_WORKER2_TEB_VA,
-                ),
-                2 => (
-                    HostedThreadRole::WinlogonWorker { slot },
-                    WINLOGON_WORKER3_BADGE,
-                    WL_WORKER3_TEB_VA,
-                ),
-                _ => {
-                    nt_handler.abort_unbuilt_hosted_thread_request(publication);
-                    return Err(nt_process::STATUS_INVALID_PARAMETER);
-                }
-            };
-            let Some((wl_pi, cid_proc, pml4)) = live_process_context_for_role(
-                nt_handler,
-                procs,
-                nt_exe_image::HostedProcessRole::InteractiveLogon,
-            ) else {
-                nt_handler.abort_unbuilt_hosted_thread_request(publication);
-                return Err(nt_process::STATUS_INVALID_HANDLE);
-            };
-            let tid = publication.tid();
-            if publication.pid() != cid_proc
-                || nt_handler.hosted_thread_tid_for_role(wl_pi, role) != Some(tid)
-            {
-                print_str(b"[wl-thread] missing reserved runtime role before spawn\n");
-                nt_handler.abort_unbuilt_hosted_thread_publication(
-                    publication, wl_pi, badge, role,
-                );
-                return Err(nt_process::STATUS_INVALID_PARAMETER);
-            }
-            print_str(b"[wl-thread] spawning REAL worker slot=");
-            print_u64(slot as u64);
-            print_str(b" (multiplexed): entry=0x");
-            print_hex((start.rip >> 32) as u32);
-            print_hex(start.rip as u32);
-            print_str(b" arg0=0x");
-            print_hex((start.rcx >> 32) as u32);
-            print_hex(start.rcx as u32);
-            print_str(b" arg1=0x");
-            print_hex((start.rdx >> 32) as u32);
-            print_hex(start.rdx as u32);
-            print_str(b" tid=");
-            print_u64(tid);
-            print_str(b"\n");
-            let suspended = publication.create_suspended();
-            let runtime_publication = match nt_handler.prepare_hosted_thread_runtime_publication(wl_pi, tid, badge, role) {
-                Ok(prepared) => prepared,
-                Err(status) => {
-                    nt_handler.abort_unbuilt_hosted_thread_publication(publication, wl_pi, badge, role);
-                    return Err(status);
-                }
-            };
-            let spawned = spawn_wl_listener_thread(
-                nt_handler,
-                wl_pi,
-                slot,
-                pml4,
-                start,
-                &initial_context,
-                initial_teb,
-                cid_proc,
-                tid,
-                fault_ep,
-            );
-            let spawned = match spawned {
-                Ok(spawned) => spawned,
-                Err(failure) => {
-                    nt_handler.fail_hosted_thread_runtime_publication(runtime_publication, failure);
-                    nt_handler.abort_unbuilt_hosted_thread_publication(publication, wl_pi, badge, role);
-                    return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
-                }
-            };
-            let tcb = spawned.tcb();
-            nt_handler.finish_hosted_thread_publication(runtime_publication, spawned, publication, !suspended)?;
-            if slot == 0 {
-                let mapped_low = initial_teb
-                    .stack_limit
-                    .checked_sub(nt_thread_start::USER_PAGE_SIZE)
-                    .filter(|&low| {
-                        initial_teb.allocated_stack_base & 0xfff == 0
-                            && initial_teb.stack_base & 0xfff == 0
-                            && initial_teb.allocated_stack_base <= low
-                            && low < initial_teb.stack_base
-                            && csrss_frame_get_exact(wl_pi as u64, low).0 != 0
-                    })
-                    .unwrap_or(0);
-                if mapped_low != 0 {
-                    WL_LISTENER_STACK_ALLOCATION_BASE
-                        .store(initial_teb.allocated_stack_base, Ordering::Release);
-                    WL_LISTENER_STACK_BASE_REAL.store(initial_teb.stack_base, Ordering::Release);
-                    WL_LISTENER_STACK_MAPPED_LOW.store(mapped_low, Ordering::Release);
-                } else {
-                    WL_LISTENER_STACK_ALLOCATION_BASE.store(0, Ordering::Release);
-                    WL_LISTENER_STACK_BASE_REAL.store(0, Ordering::Release);
-                    WL_LISTENER_STACK_MAPPED_LOW.store(0, Ordering::Release);
-                    print_str(b"[wl-thread] real stack reservation could not be armed\n");
-                }
-                WL_LISTENER_THREAD_MINTED.store(1, Ordering::Relaxed);
-            }
-            print_str(b"[wl-thread] spawned tcb=0x");
-            print_hex(tcb as u32);
-            print_str(b" TEB=0x");
-            print_hex((teb >> 32) as u32);
-            print_hex(teb as u32);
-            print_str(if suspended {
-                b" (SUSPENDED; NtResumeThread owns first run; real ETHREAD + TEB)\n"
-            } else {
-                b" (RESUMED into multiplex; real ETHREAD + TEB)\n"
-            });
-            Ok(())
-        }
-        HostedThreadSpawnRequest::TpWorker {
-            pi,
-            slot,
-            start,
-            initial_context,
-            stack_origin,
-            publication,
-        } => {
-            if pi < MAX_PI && slot < TP_WORKER_SLOT_COUNT {
-                spawn_requested_tp_worker(
-                    nt_handler,
-                    pi,
-                    slot,
-                    procs[pi].pml4,
-                    start,
-                    &initial_context,
-                    stack_origin,
-                    publication,
-                    fault_ep,
-                )
-            } else {
-                nt_handler.release_unmapped_hosted_tp_worker_slot(pi, slot, publication.tid());
-                nt_handler.abort_hosted_thread_publication(publication);
-                Err(nt_process::STATUS_INVALID_PARAMETER)
-            }
-        }
+    let HostedThreadSpawnRequest { pi, slot, start, initial_context, stack_origin, publication } =
+        request;
+    if pi >= MAX_PI || slot >= TP_WORKER_SLOT_COUNT {
+        nt_handler.release_unmapped_hosted_tp_worker_slot(pi, slot, publication.tid());
+        nt_handler.abort_hosted_thread_publication(publication);
+        return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
+    spawn_requested_tp_worker(
+        nt_handler,
+        pi,
+        slot,
+        procs[pi].pml4,
+        start,
+        &initial_context,
+        stack_origin,
+        publication,
+        fault_ep,
+    )
 }
 
 /// The service loop's hosted-thread fault endpoint, published once before its first receive so
@@ -14267,11 +13837,8 @@ pub(crate) unsafe fn spawn_provider_thread(
     nt_handler: &mut ExecNtHandler,
     request: HostedThreadSpawnRequest,
 ) -> Result<(), u32> {
-    let HostedThreadSpawnRequest::TpWorker {
-        pi, slot, start, initial_context, stack_origin, publication,
-    } = request else {
-        unreachable!("provider threads use the constructor-stack worker window");
-    };
+    let HostedThreadSpawnRequest { pi, slot, start, initial_context, stack_origin, publication } =
+        request;
     let fault_ep = SERVICE_FAULT_EP.load(Ordering::Acquire);
     let pml4 = nt_handler.hosted_process_vspace(pi);
     let (Some(pml4), true) = (pml4, fault_ep != 0 && pi < MAX_PI && slot < TP_WORKER_SLOT_COUNT)
@@ -14310,12 +13877,9 @@ unsafe fn spawn_requested_tp_worker(
         nt_handler.abort_hosted_thread_publication(publication);
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
-    let role = nt_handler
-        .hosted_thread_role_for_badge(badge)
-        .unwrap_or(HostedThreadRole::TpWorker { slot: worker_slot });
+    let role = HostedThreadRole::TpWorker { slot: worker_slot };
     let cid_proc = nt_handler.pm_pid_for_pi(pi).unwrap_or(0) as u64;
     let suspended = publication.create_suspended();
-    let rpc_worker = role.is_scm_rpc_worker() || role.is_lsa_rpc_worker();
     let runtime_publication = match nt_handler.prepare_hosted_thread_runtime_publication(pi, tid, badge, role) {
         Ok(prepared) => prepared,
         Err(status) => {
@@ -14346,11 +13910,7 @@ unsafe fn spawn_requested_tp_worker(
     let tcb = spawned.tcb();
     nt_handler.finish_hosted_thread_publication(runtime_publication, spawned, publication, !suspended)?;
 
-    print_str(if rpc_worker {
-        b"[rpc-worker] spawned pi="
-    } else {
-        b"[tp-worker] spawned pi="
-    });
+    print_str(b"[tp-worker] spawned pi=");
     print_u64(pi as u64);
     print_str(b" badge=");
     print_u64(badge);
@@ -14364,10 +13924,6 @@ unsafe fn spawn_requested_tp_worker(
     }
     print_str(b" tcb=0x");
     print_hex(tcb as u32);
-    if let Some(kind) = role.rpc_worker_kind() {
-        print_str(b" role=");
-        print_str(kind.trace_role());
-    }
     if worker_slot != 0 {
         print_str(b" slot=");
         print_u64(worker_slot as u64);
@@ -14482,19 +14038,8 @@ fn mirror_ctx_for(
             debug_assert_eq!(tp_pi, pi);
             tp_worker_stack_mirror_va(tp_pi, tp_slot)
         } else {
-            match badge {
-                SVC_LISTENER_BADGE => SVC_LISTENER_STACK_MIRROR_VA,
-                LSASS_LISTENER_BADGE => LSASS_LISTENER_STACK_MIRROR_VA,
-                LSASS_LISTENER2_BADGE => LSASS_LISTENER2_STACK_MIRROR_VA,
-                LSASS_LISTENER3_BADGE => LSASS_LISTENER3_STACK_MIRROR_VA,
-                WINLOGON_WORKER2_BADGE => WINLOGON_WORKER2_STACK_MIRROR_VA,
-                WINLOGON_WORKER3_BADGE => WINLOGON_WORKER3_STACK_MIRROR_VA,
-                WINLOGON_WORKER_BADGE => WINLOGON_WORKER_STACK_MIRROR_VA,
-                _ => {
-                    // A top-level process MAIN thread — keyed by pi like the loop's default arm.
-                    runtime.stack_mirror_va
-                }
-            }
+            // A process's main thread uses the stack mirror of its process.
+            runtime.stack_mirror_va
         };
     Some((
         stack_base,

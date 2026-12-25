@@ -614,7 +614,7 @@ unsafe fn syscall_with_start_driver_transfer(
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
     let Event {
-        event_runtime, is_tp_worker, is_lsa_auth_server, is_wl_worker, pi, scratch_base, pml4, ..
+        event_runtime, is_tp_worker, is_lsa_auth_server, pi, scratch_base, pml4, ..
     } = *ev;
     // A native `syscall` from the process (via ntdll's Nt* stub).
     let authoritative_syscall_context = if native_call_transport {
@@ -1098,7 +1098,7 @@ unsafe fn syscall_with_start_driver_transfer(
         loop_syscall_nt::syscall_nt_route(lp, ev, &call, &mut sc, route)?;
     } else if lp.msg.m0 >= win32k_subsystem::WIN32K_SERVICE_BASE
         && (hosted_non_native_top_level_badge(&nt_handler, lp.msg.badge)
-            || ((is_wl_worker || is_tp_worker)
+            || (is_tp_worker
                 && nt_handler.live_execution_role(pi).is_some_and(|role| {
                     role != nt_exe_image::HostedProcessRole::NativeSession
                 })))

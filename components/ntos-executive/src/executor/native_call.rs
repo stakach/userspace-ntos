@@ -16,8 +16,7 @@ pub(super) unsafe fn native_call(
 ) -> ControlFlow<Turn> {
     let nt_handler = &mut *lp.handler;
     let Event {
-        is_svc_listener, is_lsass_listener, is_lsass_listener2, is_lsass_listener3, is_scm_worker,
-        is_lsa_worker, pi, native_ingress_request, hosted_thread_role, ..
+        pi, native_ingress_request, ..
     } = *ev;
     let request = native_ingress_request
         .expect("native ingress lost its owned argument words");
@@ -54,66 +53,6 @@ pub(super) unsafe fn native_call(
     lp.msg.m2 = 0;
     // Re-label as UnknownSyscall so the shared servicing arm below runs.
     lp.msg.mi = (2u64 << 12) | (lp.msg.mi & 0x7F);
-    // BATCH 34 DIAG: trace every SERVER listener SSN so the boot log reveals the exact
-    // rpcrt4 ncacn_np server-side wait model (NtCreateNamedPipeFile / FSCTL_PIPE_LISTEN /
-    // overlapped NtReadFile / NtWaitForMultipleObjects). Bounded so it never floods.
-    if is_svc_listener {
-        let dn = SVC_LISTENER_SSN_TRACE.fetch_add(1, Ordering::Relaxed);
-        if dn < 24 {
-            print_str(b"[svc-listener-ssn] #");
-            print_u64(dn);
-            print_str(b" ssn=");
-            print_u64(ssn);
-            print_str(b" arg1=0x");
-            print_hex(arg1 as u32);
-            print_str(b" arg2=0x");
-            print_hex(arg2 as u32);
-            print_str(b"\n");
-        }
-    }
-    // BATCH 37 DIAG: trace the SCM per-connection worker's native SSNs to reveal exactly why it
-    // exits before reading the bind (the self-inspection syscalls + which handle it reads/exits on).
-    if is_scm_worker {
-        let dn = SCM_WORKER_SSN_TRACE.fetch_add(1, Ordering::Relaxed);
-        let slot_trace = hosted_thread_role.and_then(|role| match role {
-            HostedThreadRole::ScmWorkerSlot { slot } if slot < TP_WORKER_SLOT_COUNT => {
-                Some((
-                    slot,
-                    SCM_WORKER_SLOT_SSN_TRACE[slot].fetch_add(1, Ordering::Relaxed),
-                ))
-            }
-            _ => None,
-        });
-        if dn < 32 {
-            print_str(b"[scm-worker-ssn] #");
-            print_u64(dn);
-            print_str(b" ssn=");
-            print_u64(ssn);
-            print_str(b" arg1=0x");
-            print_hex(arg1 as u32);
-            print_str(b" arg2=0x");
-            print_hex(arg2 as u32);
-            print_str(b"\n");
-        }
-        if let Some((slot, slot_dn)) = slot_trace {
-            if slot_dn < 32 {
-                print_str(b"[scm-worker-slot-ssn] slot=");
-                print_u64(slot as u64);
-                print_str(b" #");
-                print_u64(slot_dn);
-                print_str(b" ssn=");
-                print_u64(ssn);
-                print_str(b" arg1=0x");
-                print_hex(arg1 as u32);
-                print_str(b" arg2=0x");
-                print_hex(arg2 as u32);
-                print_str(b"\n");
-            }
-        }
-    }
-    // LSA-RPC DIAG: trace lsass' `\pipe\lsarpc` rpcrt4 SERVER thread's native SSNs so the
-    // boot log shows exactly what it does when a client connect completes its listen
-    // (re-listen instance create → `RPCRT4_new_client` → `CreateThread`) and where it walls.
     // SPIN DIAGNOSTIC: a hosted thread that loops on an un-traced syscall makes the boot look
     // hung (the executive is just servicing it as fast as it can, with no log line). Print a
     // heartbeat every 8192 native syscalls with the badge + current SSN so any such loop is
@@ -165,55 +104,6 @@ pub(super) unsafe fn native_call(
         };
         if trace_process_role == Some(nt_exe_image::HostedProcessRole::Win32Subsystem) {
             crate::csrss_thread_probe::record_syscall(ssn);
-        }
-    }
-    if is_lsa_worker {
-        LSA_WORKER_SYSCALLS.fetch_add(1, Ordering::Relaxed);
-    }
-    if is_lsass_listener || is_lsass_listener2 || is_lsass_listener3 {
-        let (counter, tag) = if is_lsass_listener3 {
-            (
-                &LSASS_LISTENER3_NATIVE_SSN_TRACE,
-                b"[lsass-listener3-ssn] #" as &[u8],
-            )
-        } else if is_lsass_listener2 {
-            (
-                &LSASS_LISTENER2_SSN_TRACE,
-                b"[lsass-listener2-ssn] #" as &[u8],
-            )
-        } else {
-            (
-                &LSASS_LISTENER_SSN_TRACE,
-                b"[lsass-listener-ssn] #" as &[u8],
-            )
-        };
-        let dn = counter.fetch_add(1, Ordering::Relaxed);
-        if dn < 48 {
-            print_str(tag);
-            print_u64(dn);
-            print_str(b" badge=");
-            print_u64(lp.msg.badge);
-            print_str(b" ssn=");
-            print_u64(ssn);
-            print_str(b" arg1=0x");
-            print_hex(arg1 as u32);
-            print_str(b" arg2=0x");
-            print_hex(arg2 as u32);
-            print_str(b"\n");
-        }
-        if is_lsass_listener3 {
-            let dn = LSA_LISTENER3_SSN_TRACE.fetch_add(1, Ordering::Relaxed);
-            if dn < 40 {
-                print_str(b"[lsa-srv-ssn] #");
-                print_u64(dn);
-                print_str(b" ssn=");
-                print_u64(ssn);
-                print_str(b" arg1=0x");
-                print_hex(arg1 as u32);
-                print_str(b" arg2=0x");
-                print_hex(arg2 as u32);
-                print_str(b"\n");
-            }
         }
     }
     ControlFlow::Continue(())

@@ -258,7 +258,6 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
     PM_IDENTITY_OK.store(0, Ordering::Relaxed);
     PM_RUNNING_PROCESS_MASK.store(0, Ordering::Relaxed);
     PM_MAIN_THREADS_OK.store(0, Ordering::Relaxed);
-    HOSTED_THREAD_RUNTIME_OK.store(0, Ordering::Relaxed);
     PM_HANDLE_CAP_BOOT.store(0, Ordering::Relaxed);
     PM_HANDLE_CAP_MAX.store(0, Ordering::Relaxed);
     PM_HANDLE_CAP_GROWTHS.store(0, Ordering::Relaxed);

@@ -33,15 +33,8 @@ fn retain_child_fault(exit: &mut LoopExit, stop: ChildFaultStop) -> Turn {
 /// geometry of its process. Admission builds it once; the arms read it.
 pub(super) struct Event<'e> {
     pub(super) event_runtime: HostedThreadRuntime,
-    pub(super) is_svc_listener: bool,
-    pub(super) is_lsass_listener: bool,
-    pub(super) is_lsass_listener2: bool,
-    pub(super) is_lsass_listener3: bool,
     pub(super) is_tp_worker: bool,
-    pub(super) is_scm_worker: bool,
-    pub(super) is_lsa_worker: bool,
     pub(super) is_lsa_auth_server: bool,
-    pub(super) is_wl_worker: bool,
     pub(super) pi: usize,
     pub(super) native_ingress_request: Option<nt_syscall_abi::NativeSyscallRequest>,
     pub(super) scratch_base: u64,
@@ -265,26 +258,12 @@ pub(super) unsafe fn admit<'a>(
     // LOAD its state into the working locals. pml4/scratch_base/img_end/pe are immutable per
     // process (shadow the params); faults/first/ntfaults are mutable (SAVED back
     // before every recv below).
-    // The N-threads-per-process multiplex: SVC_LISTENER_BADGE is services' (pi 3) RPC listener
-    // thread — same VSpace/image/pml4 as services' main thread, but a DIFFERENT stack + TEB. It's
-    // resolved to pi 3 here; the per-thread stack mirror is switched below (is_svc_listener).
-    let is_svc_listener = lp.msg.badge == SVC_LISTENER_BADGE;
-    // BATCH 35: services' SCM per-connection RPC worker (pi 3, its OWN stack mirror/TEB) — the
-    // N-threads multiplex generalized to a DYNAMICALLY-spawned worker (not a pre-created pool
-    // listener). It reads winlogon's bind PDU + writes bind_ack; resolved to pi 3 like the listener.
-    let is_lsass_listener = lp.msg.badge == LSASS_LISTENER_BADGE;
-    let is_lsass_listener2 = lp.msg.badge == LSASS_LISTENER2_BADGE;
-    let is_lsass_listener3 = lp.msg.badge == LSASS_LISTENER3_BADGE;
-    // Generic workers have one badge per process and slot. The first five processes keep the
-    // legacy dense range for slot 0 (16..20) and slot 1 (21..25); extra slots and later hosted
-    // processes use the aux range decoded by tp_worker_identity_from_badge. The role is
-    // orthogonal to listener recognizers: it shares process state and mirrors, but not
-    // RPC-listener-specific parking or quiesce policy.
+    // A process's created threads each have a badge that names the process and the worker window,
+    // decoded by tp_worker_identity_from_badge. They share the process's address space and image;
+    // the stack and TEB are their own.
     let hosted_thread_role = Some(event_runtime.role);
     let tp_worker_identity = tp_worker_identity_from_badge(lp.msg.badge);
     let is_tp_worker = tp_worker_identity.is_some();
-    let is_scm_worker = hosted_thread_role.is_some_and(|role| role.is_scm_rpc_worker());
-    let is_lsa_worker = hosted_thread_role.is_some_and(|role| role.is_lsa_rpc_worker());
     let is_lsa_auth_server = lpc_client()
         .and_then(|client| {
             client
@@ -292,63 +271,8 @@ pub(super) unsafe fn admit<'a>(
                 .ok()
         })
         .is_some_and(|port| lpc_name_is(&port.name, b"\\LsaAuthenticationPort"));
-    // winlogon's rpcrt4 server WORKER thread (pi 2, its own stack mirror/TEB) — same N-threads
-    // multiplex. It runs the wait array (NtWaitForMultipleObjects → parks) that the main thread's
-    // signal_state_changed wakes, completing the rpcrt4 server-thread handshake.
-    let is_wl_worker = matches!(
-        lp.msg.badge,
-        WINLOGON_WORKER_BADGE | WINLOGON_WORKER2_BADGE | WINLOGON_WORKER3_BADGE
-    );
-    if is_wl_worker {
-        let n = WL_WORKER_FAULTS.fetch_add(1, Ordering::Relaxed);
-        if n < 8 {
-            print_str(b"[wl-worker] multiplex event #");
-            print_u64(n);
-            print_str(b" label=0x");
-            print_hex((lp.msg.mi >> 12) as u32);
-            print_str(b" m1=0x");
-            print_hex(lp.msg.m1 as u32);
-            print_str(b" (N-threads sub-select: pi 2 rpcrt4 worker)\n");
-        }
-    }
-    if is_svc_listener {
-        let n = SVC_LISTENER_FAULTS.fetch_add(1, Ordering::Relaxed);
-        if n < 4 {
-            print_str(b"[svc-listener] multiplex event #");
-            print_u64(n);
-            print_str(b" label=0x");
-            print_hex((lp.msg.mi >> 12) as u32);
-            print_str(b" m1=0x");
-            print_hex(lp.msg.m1 as u32);
-            print_str(b" (N-threads sub-select: pi 3 listener)\n");
-        }
-    }
-    if is_scm_worker {
-        let n = SCM_WORKER_FAULTS.fetch_add(1, Ordering::Relaxed);
-        if n < 8 {
-            print_str(b"[scm-worker] multiplex event #");
-            print_u64(n);
-            print_str(b" label=0x");
-            print_hex((lp.msg.mi >> 12) as u32);
-            print_str(b" m1=0x");
-            print_hex(lp.msg.m1 as u32);
-            print_str(b" (N-threads sub-select: pi 3 per-connection worker)\n");
-        }
-    }
-    if is_lsa_worker {
-        let n = LSA_WORKER_FAULTS.fetch_add(1, Ordering::Relaxed);
-        if n < 8 {
-            print_str(b"[lsa-worker] multiplex event #");
-            print_u64(n);
-            print_str(b" label=0x");
-            print_hex((lp.msg.mi >> 12) as u32);
-            print_str(b" m1=0x");
-            print_hex(lp.msg.m1 as u32);
-            print_str(b" (N-threads sub-select: pi 4 per-connection worker)\n");
-        }
-    }
-    if is_tp_worker && !is_scm_worker && !is_lsa_worker {
-        let n = GENERIC_TP_WORKER_FAULT_TRACE.fetch_add(1, Ordering::Relaxed);
+    if is_tp_worker {
+        let n = CREATED_THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
         if DEBUG_TRACE && n < 64 {
             print_str(b"[tp-worker-event] #");
             print_u64(n);
@@ -365,31 +289,6 @@ pub(super) unsafe fn admit<'a>(
             print_str(b" m1=0x");
             print_hex(lp.msg.m1 as u32);
             print_str(b"\n");
-        }
-    }
-    if is_lsass_listener || is_lsass_listener2 || is_lsass_listener3 {
-        let ctr = if is_lsass_listener3 {
-            &LSASS_LISTENER3_FAULTS
-        } else if is_lsass_listener2 {
-            &LSASS_LISTENER2_FAULTS
-        } else {
-            &LSASS_LISTENER_FAULTS
-        };
-        let n = ctr.fetch_add(1, Ordering::Relaxed);
-        if n < 8 {
-            print_str(if is_lsass_listener3 {
-                b"[lsass-listener3] multiplex event #"
-            } else if is_lsass_listener2 {
-                b"[lsass-listener2] multiplex event #"
-            } else {
-                b"[lsass-listener] multiplex event #"
-            });
-            print_u64(n);
-            print_str(b" label=0x");
-            print_hex((lp.msg.mi >> 12) as u32);
-            print_str(b" m1=0x");
-            print_hex(lp.msg.m1 as u32);
-            print_str(b" (N-threads sub-select: pi 4 listener)\n");
         }
     }
     let pi = event_runtime.pi;
@@ -495,10 +394,8 @@ pub(super) unsafe fn admit<'a>(
         ..memory_context
     });
     let ev = Event {
-        event_runtime, is_svc_listener, is_lsass_listener, is_lsass_listener2,
-        is_lsass_listener3, is_tp_worker, is_scm_worker, is_lsa_worker, is_lsa_auth_server,
-        is_wl_worker, pi, native_ingress_request, scratch_base, pml4, hosted_thread_role, pe,
-        img_end, img_base, _event_image_reader,
+        event_runtime, is_tp_worker, is_lsa_auth_server, pi, native_ingress_request, scratch_base,
+        pml4, hosted_thread_role, pe, img_end, img_base, _event_image_reader,
     };
     ControlFlow::Continue(ev)
 }

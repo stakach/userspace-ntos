@@ -28,9 +28,7 @@ pub(super) unsafe fn vm_fault(
     let ntdll = lp.images.ntdll;
     let nt_base = lp.images.nt_base;
     let Event {
-        event_runtime, is_svc_listener, is_lsass_listener, is_lsass_listener2, is_lsass_listener3,
-        is_tp_worker, is_scm_worker, is_lsa_worker, is_wl_worker, pi, scratch_base, pml4, img_end,
-        img_base, ..
+        event_runtime, is_tp_worker, pi, scratch_base, pml4, img_end, img_base, ..
     } = *ev;
     let pe: &nt_pe_loader::PeFile = &*ev.pe;
     let addr = lp.msg.m1;
@@ -270,57 +268,6 @@ pub(super) unsafe fn vm_fault(
             lp.msg.m3 = nm3;
             return ControlFlow::Break(Turn::Next);
         }
-        // N-threads multiplex: the services RPC listener (badge 7) walls on its OWN
-        // unrecoverable fault (rpcrt4 io_thread derefs a connection field that needs a real
-        // client connect — the listener's next frontier). PARK it (don't reply → it stays
-        // blocked, its ETHREAD/TEB stay mapped) and CONTINUE the loop so services' main thread
-        // + winlogon keep advancing (winlogon → StartLsass). Contained per-thread, not a boot
-        // stop — the whole point of the per-thread multiplex.
-        if is_svc_listener
-            || is_scm_worker
-            || is_lsass_listener
-            || is_lsass_listener2
-            || is_lsass_listener3
-            || is_lsa_worker
-            || is_wl_worker
-        {
-            assert!(drop_current_hosted_reply(), "terminal listener fault must retire its Call");
-            print_str(if is_wl_worker {
-                b"[wl-worker] wall ip=0x"
-            } else if is_scm_worker {
-                b"[scm-worker] wall ip=0x"
-            } else if is_lsa_worker {
-                b"[lsa-worker] wall ip=0x"
-            } else if is_lsass_listener || is_lsass_listener2 || is_lsass_listener3 {
-                b"[lsass-listener] wall ip=0x"
-            } else {
-                b"[svc-listener] wall ip=0x"
-            });
-            print_hex((lp.msg.m0 >> 32) as u32);
-            print_hex(lp.msg.m0 as u32);
-            print_str(b" addr=0x");
-            print_hex(addr as u32);
-            print_str(b" -> terminal thread containment (unrecoverable fault)\n");
-            procs[pi].faults = lp.exit.faults;
-            procs[pi].first = lp.exit.first;
-            procs[pi].ntfaults = lp.exit.ntfaults;
-            mark_wait_parked(
-                &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
-            )?;
-            // The Call is retired; receive with only this contained thread parked.
-            let _ = finalize_service_loop_state(&mut nt_handler);
-            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                receive(
-                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
-                )?;
-            lp.msg.badge = nb;
-            lp.msg.mi = nmi;
-            lp.msg.m0 = nm0;
-            lp.msg.m1 = nm1;
-            lp.msg.m2 = nm2;
-            lp.msg.m3 = nm3;
-            return ControlFlow::Break(Turn::Next);
-        }
         // BATCH 39 — winlogon (pi 2) is the process the whole boot drives toward; once it has
         // crossed OpenSCManager (the SCM RPC round-trip) and reached its GUI/login init, the
         // remaining "live" top-level processes (services / lsass) are just the SCM + LSA RPC
@@ -355,85 +302,6 @@ pub(super) unsafe fn vm_fault(
         // Unrecoverable NULL/low deref on a top-level process thread — a crash. Park+log
         // (the per-process detail above already printed; park_and_log adds the [parked] line).
         return ControlFlow::Break(lp.park_and_log(pi, b"null-deref", lp.msg.m0, addr));
-    }
-    // Slot 0 returns from its fixed loader bootstrap stack into the reservation created by
-    // kernel32!BaseCreateStack. Grow only the next contiguous page in that reservation and
-    // advance the live TEB limit before retrying the fault.
-    if lp.msg.badge == WINLOGON_WORKER_BADGE {
-        let allocation_base = WL_LISTENER_STACK_ALLOCATION_BASE.load(Ordering::Acquire);
-        let stack_base = WL_LISTENER_STACK_BASE_REAL.load(Ordering::Acquire);
-        let mapped_low = WL_LISTENER_STACK_MAPPED_LOW.load(Ordering::Acquire);
-        if lp.msg.m3 & 1 == 0
-            && page < stack_base
-            && csrss_frame_get_exact(2, page).0 == 0
-            && nt_thread_start::next_stack_growth_page(allocation_base, mapped_low, addr)
-                == Some(page)
-        {
-            let (frame, retype_error) = alloc_frame_r();
-            let map_cap = if retype_error == 0 {
-                copy_cap(frame)
-            } else {
-                0
-            };
-            let map_error = if retype_error == 0 {
-                page_map_r(map_cap, page, RW_NX, pml4)
-            } else {
-                retype_error
-            };
-            if retype_error == 0 && map_error == 0 {
-                let registered = nt_handler.capture_process_identity(2)
-                    .is_some_and(|process| csrss_frame_put_with_source(
-                        2, nt_memory_manager::MemoryLifetime::Process(process), page, map_cap, frame,
-                    ));
-                if registered && csrss_frame_get_exact(2, page).0 == map_cap {
-                    let teb_alias =
-                        WINLOGON_WORKER_STACK_MIRROR_VA + WL_LISTENER_STACK_FRAMES * 0x1000;
-                    core::ptr::write_volatile(
-                        (teb_alias + 0x10) as *mut u64,
-                        page + nt_thread_start::USER_PAGE_SIZE,
-                    );
-                    WL_LISTENER_STACK_MAPPED_LOW.store(page, Ordering::Release);
-                    print_str(b"[wl-worker] grew real stack page=0x");
-                    print_hex((page >> 32) as u32);
-                    print_hex(page as u32);
-                    print_str(b" allocation=0x");
-                    print_hex((allocation_base >> 32) as u32);
-                    print_hex(allocation_base as u32);
-                    print_str(b"\n");
-                    procs[pi].faults = lp.exit.faults;
-                    procs[pi].first = lp.exit.first;
-                    procs[pi].ntfaults = lp.exit.ntfaults;
-                    let _ = finalize_service_loop_state(&mut nt_handler);
-                    let (nb, nmi, nm0, nm1, nm2, nm3) =
-                        reply_receive(
-                            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
-                        )?;
-                    trace_stack_growth_reply(pi, lp.msg.badge, nb, nmi, nm0, nm1, nm2, nm3);
-                    lp.msg.badge = nb;
-                    lp.msg.mi = nmi;
-                    lp.msg.m0 = nm0;
-                    lp.msg.m1 = nm1;
-                    lp.msg.m2 = nm2;
-                    lp.msg.m3 = nm3;
-                    return ControlFlow::Break(Turn::Next);
-                }
-            }
-            if frame != 0 {
-                let _ = cnode_delete_recycle_r(frame);
-            }
-            if map_cap != 0 {
-                let _ = cnode_delete_recycle_r(map_cap);
-            }
-            print_str(b"[wl-worker] real stack growth failed page=0x");
-            print_hex((page >> 32) as u32);
-            print_hex(page as u32);
-            print_str(b" retype=");
-            print_u64(retype_error);
-            print_str(b" map=");
-            print_u64(map_error);
-            print_str(b"\n");
-            return ControlFlow::Break(lp.park_and_log(pi, b"wl-stack-growth", lp.msg.m0, addr));
-        }
     }
     match crate::hosted_stack_growth::service_hosted_stack_growth(
         &mut nt_handler, pi, lp.msg.badge, addr, pml4, scratch_base,

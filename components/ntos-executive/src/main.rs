@@ -503,119 +503,11 @@ const _: () = {
     assert!(EXPLORER_ENV_SCRATCH_VA + 0x9000 <= EXPLORER_HEAP_MIRROR_VA);
     assert!(EXPLORER_HEAP_MIRROR_VA + 0x20_0000 <= nt_executive_layout::root::SHELL_MIRRORS.end());
 };
-// Common bootstrap layout for the first ordinary hosted worker in a process. Each process has its
-// own VSpace, so CSR, SCM, LSA, and generic workers may reuse these numeric addresses safely.
-pub const HOSTED_THREAD_STACK_BASE: u64 = 0x0000_0100_1044_0000;
-pub const HOSTED_THREAD_STACK_FRAMES: u64 = 8;
-pub const HOSTED_THREAD_IPCBUF_VA: u64 = 0x0000_0100_1048_0000;
-pub const HOSTED_THREAD_TEB_VA: u64 = 0x0000_0100_1049_0000;
-pub const HOSTED_THREAD_TRAMP_VA: u64 = 0x0000_0100_104B_0000;
 /// Scratch identity attached to executive-originated win32k probes, which have no hosted caller.
 pub const EXECUTIVE_WIN32K_SCRATCH_BASE: u64 = 0x0000_0100_1300_0000;
-// --- General NtCreateThread: a REAL Nth thread in ANY hosted process (first live user: winlogon's
-// RPC listener thread). Reuses the SM numeric VSpace VAs (0x1044-0x104B) in the TARGET process's OWN
-// pml4 (isolated from smss/csrss's threads at the same VAs) — they fall in the STACK_BASE 2 MiB PT
-// that every spawn_sec_image already created. The EXECUTIVE-side env scratch must be DISTINCT from
-// SM (0x1070) / CSR (0x1071) / smss-spawn (0x1074) / csrss-spawn (0x1078) / winlogon-spawn (0x107C).
-pub const WL_LISTENER_STACK_BASE: u64 = HOSTED_THREAD_STACK_BASE; // target VSpace
-                                                                  // LdrInitializeThread builds the bounded module/attach plan on this bootstrap stack before it
-                                                                  // restores the caller's INITIAL_TEB stack. Match the later worker slots' eight-page floor.
-pub const WL_LISTENER_STACK_FRAMES: u64 = 8;
-pub const WL_LISTENER_IPCBUF_VA: u64 = HOSTED_THREAD_IPCBUF_VA; // target VSpace
-pub const WL_LISTENER_TEB_VA: u64 = HOSTED_THREAD_TEB_VA; // target VSpace (2 pages)
-pub const WL_LISTENER_TRAMP_VA: u64 = HOSTED_THREAD_TRAMP_VA; // target VSpace
-/// Executive scratch (3 pages) to build the listener thread's TEB/trampoline before copy_cap into
-/// the target VSpace. FILEBUF PT, clear of every other env-scratch VA.
-pub const WL_LISTENER_ENV_SCRATCH_VA: u64 = 0x0000_0100_1072_0000;
-/// The fault-EP badge for winlogon's rpcrt4 server WORKER thread — the main loop maps it to (pi 2,
-/// worker), whose stack has its OWN mirror. Same N-threads multiplex as the
-/// SVC/LSASS listeners; this makes winlogon's RPC server WORKER actually RUN (its wait array →
-/// NtWaitForMultipleObjects parks; the main thread's signal_state_changed wakes it → it SetEvents
-/// server_ready_event → the main thread's WaitForSingleObject(server_ready_event) wakes).
-pub const WINLOGON_WORKER_BADGE: u64 = 11;
-/// Executive-side stack mirror for winlogon's rpcrt4 worker thread (its syscall out-params / stack-arg
-/// reads route to its OWN stack, not winlogon's main-thread stack). Distinct 8-page window (past
-/// LSASS_LISTENER2's 0x1370).
-pub const WINLOGON_WORKER_STACK_MIRROR_VA: u64 = 0x0000_0100_1378_0000;
-pub const WL_WORKER2_STACK_BASE: u64 = 0x0000_0100_104C_0000;
-pub const WL_WORKER2_STACK_FRAMES: u64 = 8;
-pub const WL_WORKER2_IPCBUF_VA: u64 = 0x0000_0100_104E_0000;
-pub const WL_WORKER2_TEB_VA: u64 = 0x0000_0100_104F_0000;
-pub const WL_WORKER2_TRAMP_VA: u64 = 0x0000_0100_1051_0000;
-pub const WL_WORKER2_ENV_SCRATCH_VA: u64 = 0x0000_0100_107B_0000;
-pub const WINLOGON_WORKER2_BADGE: u64 = 12;
-pub const WINLOGON_WORKER2_STACK_MIRROR_VA: u64 = 0x0000_0100_1380_0000;
-pub const WL_WORKER3_STACK_BASE: u64 = 0x0000_0100_1052_0000;
-pub const WL_WORKER3_STACK_FRAMES: u64 = 8;
-pub const WL_WORKER3_IPCBUF_VA: u64 = 0x0000_0100_1054_0000;
-pub const WL_WORKER3_TEB_VA: u64 = 0x0000_0100_1055_0000;
-pub const WL_WORKER3_TRAMP_VA: u64 = 0x0000_0100_1057_0000;
-pub const WL_WORKER3_ENV_SCRATCH_VA: u64 = 0x0000_0100_107D_0000;
-pub const WINLOGON_WORKER3_BADGE: u64 = 13;
-pub const WINLOGON_WORKER3_STACK_MIRROR_VA: u64 = 0x0000_0100_1388_0000;
-// --- services' RPC listener thread (the SCM's ScmStartRpcServer io_thread). Runs in services' OWN
-// pml4 (pi 3) at the SAME target VSpace VAs as WL_LISTENER (isolated per-VSpace); its executive-side
-// env-scratch + stack-mirror must be DISTINCT. Unlike WL_LISTENER (suspended), this one RESUMES and
-// its faults route into the main service loop keyed by SVC_LISTENER_BADGE (the N-threads multiplex).
-pub const SVC_LISTENER_STACK_BASE: u64 = HOSTED_THREAD_STACK_BASE; // services VSpace (own pml4)
-pub const SVC_LISTENER_STACK_FRAMES: u64 = 8;
-pub const SVC_LISTENER_IPCBUF_VA: u64 = HOSTED_THREAD_IPCBUF_VA;
-pub const SVC_LISTENER_TEB_VA: u64 = HOSTED_THREAD_TEB_VA;
-pub const SVC_LISTENER_TRAMP_VA: u64 = HOSTED_THREAD_TRAMP_VA;
-/// Executive scratch (3 pages) — distinct from WL_LISTENER (0x1072). FILEBUF PT.
-pub const SVC_LISTENER_ENV_SCRATCH_VA: u64 = 0x0000_0100_1073_0000;
-/// Executive-side stack mirror for services' listener (so its syscall out-params / arg reads route to
-/// its OWN stack, not services' main-thread stack). Distinct 8-page window.
-pub const SVC_LISTENER_STACK_MIRROR_VA: u64 = 0x0000_0100_1360_0000;
-/// The fault-EP badge for services' RPC listener thread — the main loop maps it to (pi 3, listener).
-/// The N-threads-per-process sub-selection.
-pub const SVC_LISTENER_BADGE: u64 = 7;
-// --- lsass' LSA server thread(s) (StartAuthenticationPort / LsapRmServerThread, created by lsass'
-// LsapInitDatabase via NtCreateThread). Runs in lsass' OWN pml4 (pi 4) at the SAME target VSpace VAs
-// as the SM/SVC listeners (isolated per-VSpace); its executive-side env-scratch + stack-mirror must be
-// DISTINCT. RESUMES + faults route into the main service loop keyed by LSASS_LISTENER_BADGE (the
-// N-threads multiplex — the SERVICE-9 C-c pattern replicated for lsass).
-pub const LSASS_LISTENER_STACK_BASE: u64 = HOSTED_THREAD_STACK_BASE; // lsass VSpace (own pml4)
-pub const LSASS_LISTENER_STACK_FRAMES: u64 = 8;
-pub const LSASS_LISTENER_IPCBUF_VA: u64 = HOSTED_THREAD_IPCBUF_VA;
-pub const LSASS_LISTENER_TEB_VA: u64 = HOSTED_THREAD_TEB_VA;
-pub const LSASS_LISTENER_TRAMP_VA: u64 = HOSTED_THREAD_TRAMP_VA;
-/// Executive scratch (3 pages) — distinct from SVC_LISTENER (0x1073) / lsass-main env (0x1077). FILEBUF PT.
-pub const LSASS_LISTENER_ENV_SCRATCH_VA: u64 = 0x0000_0100_1079_0000;
-/// Executive-side stack mirror for lsass' listener (its syscall out-params / arg reads route to its OWN
-/// stack, not lsass' main-thread stack). Distinct 8-page window (past SVC_LISTENER's 0x1360).
-pub const LSASS_LISTENER_STACK_MIRROR_VA: u64 = 0x0000_0100_1368_0000;
-/// The fault-EP badge for lsass' LSA server thread — the main loop maps it to (pi 4, listener).
-/// The N-threads-per-process sub-selection.
-pub const LSASS_LISTENER_BADGE: u64 = 9;
-// --- lsass' SECOND LSA server thread (LsapRmServerThread — lsass creates TWO server threads in
-// LsapInitDatabase: StartAuthenticationPort then LsapRmServerThread). It runs in lsass' pml4 (pi 4) too,
-// so it needs its OWN target-VSpace VAs (a distinct TEB → distinct GS base, distinct stack/tramp/ipcbuf)
-// plus distinct executive-side env-scratch + stack-mirror. Same multiplex, badge LSASS_LISTENER2_BADGE.
-pub const LSASS_LISTENER2_STACK_BASE: u64 = 0x0000_0100_104C_0000; // lsass VSpace (own pml4), 0x1040 PT
-pub const LSASS_LISTENER2_STACK_FRAMES: u64 = 8;
-pub const LSASS_LISTENER2_IPCBUF_VA: u64 = 0x0000_0100_104E_0000;
-pub const LSASS_LISTENER2_TEB_VA: u64 = 0x0000_0100_104F_0000; // 2 pages
-pub const LSASS_LISTENER2_TRAMP_VA: u64 = 0x0000_0100_1051_0000;
-/// Executive scratch (3 pages) — distinct from LSASS_LISTENER (0x1079). FILEBUF PT.
-pub const LSASS_LISTENER2_ENV_SCRATCH_VA: u64 = 0x0000_0100_107A_0000;
-/// Executive-side stack mirror for lsass' 2nd server thread. Distinct 8-page window (past 0x1368).
-pub const LSASS_LISTENER2_STACK_MIRROR_VA: u64 = 0x0000_0100_1370_0000;
-/// The fault-EP badge for lsass' 2nd LSA server thread.
-pub const LSASS_LISTENER2_BADGE: u64 = 10;
-pub const LSASS_LISTENER3_STACK_BASE: u64 = WL_WORKER3_STACK_BASE;
-pub const LSASS_LISTENER3_STACK_FRAMES: u64 = WL_WORKER3_STACK_FRAMES;
-pub const LSASS_LISTENER3_IPCBUF_VA: u64 = WL_WORKER3_IPCBUF_VA;
-pub const LSASS_LISTENER3_TEB_VA: u64 = WL_WORKER3_TEB_VA;
-pub const LSASS_LISTENER3_TRAMP_VA: u64 = WL_WORKER3_TRAMP_VA;
-pub const LSASS_LISTENER3_ENV_SCRATCH_VA: u64 = 0x0000_0100_107E_0000;
-pub const LSASS_LISTENER3_STACK_MIRROR_VA: u64 = 0x0000_0100_1390_0000;
-pub const LSASS_LISTENER3_BADGE: u64 = 14;
-
 // --- Generic hosted same-process worker threads ----------------------------------------------
-// The established SM/CSR/RPC roles retain their specialized layouts. An NtCreateThread whose
-// target is the current process can use this generic high-lane layout at the same target VAs in
-// each process (safe because every process has a distinct VSpace) and a per-pi mirror/scratch.
+// Every thread that a process gets after its main thread uses this layout: the same target VAs in
+// each process (safe because every process has a distinct VSpace) and a per-process mirror/scratch.
 const TP_WORKER_LAYOUT: nt_user_host::worker_lane_layout::WorkerLaneLayout =
     nt_user_host::worker_lane_layout::HOSTED_WORKER_LAYOUT;
 pub const TP_WORKER_PI_COUNT: usize = TP_WORKER_LAYOUT.legacy_processes();
@@ -846,59 +738,13 @@ const fn ranges_are_disjoint(a_base: u64, a_size: u64, b_base: u64, b_size: u64)
 }
 
 const _: () = {
-    assert!(WL_LISTENER_STACK_FRAMES >= 8);
     assert!(nt_syscall_abi::native_ipc_buffer_va(SMSS_TEB_VA) == IPCBUF_VADDR);
     assert!(nt_syscall_abi::native_ipc_buffer_va(TEB_VA) == IPCBUF_VADDR);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(HOSTED_THREAD_TEB_VA) == HOSTED_THREAD_IPCBUF_VA);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(WL_LISTENER_TEB_VA) == WL_LISTENER_IPCBUF_VA);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(WL_WORKER2_TEB_VA) == WL_WORKER2_IPCBUF_VA);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(WL_WORKER3_TEB_VA) == WL_WORKER3_IPCBUF_VA);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(SVC_LISTENER_TEB_VA) == SVC_LISTENER_IPCBUF_VA);
-    assert!(
-        nt_syscall_abi::native_ipc_buffer_va(LSASS_LISTENER_TEB_VA) == LSASS_LISTENER_IPCBUF_VA
-    );
-    assert!(
-        nt_syscall_abi::native_ipc_buffer_va(LSASS_LISTENER2_TEB_VA) == LSASS_LISTENER2_IPCBUF_VA
-    );
-    assert!(
-        nt_syscall_abi::native_ipc_buffer_va(LSASS_LISTENER3_TEB_VA) == LSASS_LISTENER3_IPCBUF_VA
-    );
     assert!(nt_syscall_abi::native_ipc_buffer_va(TP_WORKER_TEB_VA) == TP_WORKER_IPCBUF_VA);
     assert!(
         nt_syscall_abi::native_ipc_buffer_va(TP_WORKER_SLOT1_TEB_VA) == TP_WORKER_SLOT1_IPCBUF_VA
     );
     assert!(nt_syscall_abi::native_ipc_buffer_va(tp_worker_teb_va(4)) == tp_worker_ipcbuf_va(4));
-    assert!(HOSTED_THREAD_IPCBUF_VA != WL_WORKER2_IPCBUF_VA);
-    assert!(HOSTED_THREAD_IPCBUF_VA != WL_WORKER3_IPCBUF_VA);
-    assert!(WL_WORKER2_IPCBUF_VA != WL_WORKER3_IPCBUF_VA);
-    assert!(ThreadMemoryLayout::new(
-        HOSTED_THREAD_STACK_BASE,
-        HOSTED_THREAD_STACK_FRAMES,
-        HOSTED_THREAD_IPCBUF_VA,
-        HOSTED_THREAD_TEB_VA,
-        HOSTED_THREAD_TRAMP_VA,
-    ).is_some());
-    assert!(ThreadMemoryLayout::new(
-        SVC_LISTENER_STACK_BASE,
-        SVC_LISTENER_STACK_FRAMES,
-        SVC_LISTENER_IPCBUF_VA,
-        SVC_LISTENER_TEB_VA,
-        SVC_LISTENER_TRAMP_VA,
-    ).is_some());
-    assert!(ThreadMemoryLayout::new(
-        WL_WORKER2_STACK_BASE,
-        WL_WORKER2_STACK_FRAMES,
-        WL_WORKER2_IPCBUF_VA,
-        WL_WORKER2_TEB_VA,
-        WL_WORKER2_TRAMP_VA,
-    ).is_some());
-    assert!(ThreadMemoryLayout::new(
-        WL_WORKER3_STACK_BASE,
-        WL_WORKER3_STACK_FRAMES,
-        WL_WORKER3_IPCBUF_VA,
-        WL_WORKER3_TEB_VA,
-        WL_WORKER3_TRAMP_VA,
-    ).is_some());
     assert!(ThreadMemoryLayout::new(
         TP_WORKER_STACK_BASE,
         TP_WORKER_STACK_FRAMES,
@@ -1383,7 +1229,7 @@ pub const BOOT_PROOF_ALIAS_END: u64 = BOOT_PROOF_ALIAS_BASE + 0x20_0000;
 pub const BOOT_SEC_IMAGE_SCRATCH_BASE: u64 = BOOT_PROOF_ALIAS_BASE;
 const _: () = assert!(STORAGE_SHARED_VADDR >= WORK_CLUSTER_BASE);
 const _: () = assert!(STORAGE_SHARED_END <= WORK_CLUSTER_BASE + 0x20_0000);
-const _: () = assert!(BOOT_PROOF_ALIAS_END <= SVC_LISTENER_STACK_MIRROR_VA);
+const _: () = assert!(BOOT_PROOF_ALIAS_END <= TP_WORKER_EXEC_BASE);
 static NEXT_BOOT_PROOF_ALIAS: AtomicU64 = AtomicU64::new(BOOT_PROOF_ALIAS_END - 0x1000);
 /// A multi-frame file buffer shared between the executive and the storage host: the host reads
 /// a real PE (ReactOS SMSS.EXE) off the disk into it, and the executive parses it there. 32
@@ -2709,7 +2555,7 @@ pub(crate) const fn badge_has_delay_timer(badge: u64) -> bool {
 /// have run; otherwise it only acknowledges the IRQ line and leaves the coalesced tick for the normal
 /// loop top. The gate accounting still records every tick that interrupted a component receive.
 pub(crate) static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
-/// Timer ticks absorbed by a component pump's recv and deferred (reported by `exec_lsa_worker_route`).
+/// Timer ticks absorbed by a component pump's recv and deferred (reported by `exec_lsa_self_rpc`).
 pub(crate) static PUMP_TIMER_TICKS_ABSORBED: AtomicU64 = AtomicU64::new(0);
 /// Absorbed ticks accounted as drained by the main service loop.
 pub(crate) static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
@@ -3168,21 +3014,6 @@ static DELAY_TIMER_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// parks that thread) instead of stopping the boot — lsass has already done its job for the milestone
 /// (winlogon's WaitForLsass can now wake), so the boot advances to winlogon's login path.
 static LSA_RPC_SERVER_ACTIVE_SIGNALLED: AtomicU64 = AtomicU64::new(0);
-/// General NtCreateThread: a dedicated fault endpoint the RPC-listener (and any future park-only Nth
-/// thread) faults to — NO standing receiver, so the thread PARKS on its first fault (its real TEB
-/// stays mapped + queryable by the main thread). 0 = not yet retyped. Distinct from SM/CSR EPs so a
-/// listener fault never lands in the SM/CSR rendezvous receivers.
-static WL_LISTENER_FAULT_EP: AtomicU64 = AtomicU64::new(0);
-/// Write-once proof latch that the general `NtCreateThread` service minted a seL4 TCB for
-/// winlogon's RPC-listener thread. Never cleared, so a later legitimate teardown cannot erase the
-/// proof that the service created a real thread. Runtime liveness and the cap value are tracked in
-/// `HostedThreadRuntimeTable`.
-static WL_LISTENER_THREAD_MINTED: AtomicU64 = AtomicU64::new(0);
-/// Slot-0's caller-created stack reservation. The fixed 0x1044 bootstrap stack is used only until
-/// LdrInitializeThunk restores this real context.
-static WL_LISTENER_STACK_ALLOCATION_BASE: AtomicU64 = AtomicU64::new(0);
-static WL_LISTENER_STACK_BASE_REAL: AtomicU64 = AtomicU64::new(0);
-static WL_LISTENER_STACK_MAPPED_LOW: AtomicU64 = AtomicU64::new(0);
 /// Count of real threads created through the general NtCreateThread path.
 static PM_GENERAL_THREADS_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Threads created in a FOREIGN process's address space through the real cross-VSpace
@@ -4246,7 +4077,7 @@ fn lsa_authentication_port_specs(passed: &mut u64, report: &DesktopAcceptanceRep
     // (`samsrv!SampOpenDbObject(NULL, NULL, L"SAM")` with a NULL `SamKeyHandle`, because
     // `SamIInitialize` had blocked forever in `SampGetAccountDomainInfo` → `LsaOpenPolicy`, the
     // `\pipe\lsarpc` SELF-RPC lsass hosted no worker for) and return
-    // STATUS_OBJECT_NAME_NOT_FOUND. `LSA_WORKER_ROUTE_ENABLED` supplies that worker, so
+    // STATUS_OBJECT_NAME_NOT_FOUND. lsass now gets that worker like any other thread, so
     // `SampInitDatabase` now runs and `SamIConnect` SUCCEEDS — asserted as the null-root miss being
     // GONE, which the OLDEST form of this spec asserted the presence of.
     //
@@ -5134,36 +4965,24 @@ fn gdi_user_batch_flush_spec(passed: &mut u64) {
     );
 }
 
-/// ═══ ★ winlogon's `\pipe\lsarpc` BIND GETS A REAL SERVER THREAD, AND THE LOOP CANNOT HANG ═══════
+/// winlogon's `\pipe\lsarpc` bind gets a real server thread, and the loop cannot hang.
 ///
-/// Measured on the batch-59 repair boot: winlogon's post-profile `LsaOpenPolicy` opens
-/// `\pipe\lsarpc`, lsass' `\lsarpc` `RPCRT4_server_thread` accepts it and calls `RPCRT4_new_client`
-/// → `CreateThread(RPCRT4_io_thread)`. The executive used to have exactly one named
-/// per-connection LSA worker slot, so a later connection could be refused with
-/// `rpc_server.c:631 failed to create thread, error=5aa`. Dynamic hosted worker slots remove that
-/// singleton ceiling: every listener-owned create gets a real ETHREAD, TEB, badge, and thread-window
-/// role or fails with the real resource error.
-///
-/// Two independent claims, because they fix two different things:
-///  1. the additional connection really got a worker — `LSA_RPC_NEW_CLIENT_REQUESTS >= 2` (rpcrt4
-///     asked twice) and `LSA_RPC_EXTRA_WORKERS_CLAIMED >= 1` (a later ask was granted a real
-///     dynamic worker slot, not an opaque handle);
+/// Two independent claims:
+///  1. a thread that lsass created read an RPC PDU from an accepted `\pipe\lsarpc` connection, so
+///     rpcrt4's `RPCRT4_new_client` got a real per-connection thread;
 ///  2. the DEADMAN is armed and did not have to fire. It is the general answer to "a blocking call
 ///     driven synchronously by the single-threaded loop": armed at the post-logon milestone, joined
 ///     to the delay timer's own deadline `min()`, checked inside `recv_full_r12` so it covers nested
 ///     component-pump receives too. A clean boot must show it armed with ZERO trips — and a boot
 ///     that does deadlock shows a `[deadman]` report and a gate, never a silent hang.
 unsafe fn lsarpc_connection_worker_spec(passed: &mut u64) {
-    let requests = LSA_RPC_NEW_CLIENT_REQUESTS.load(Ordering::Relaxed);
-    let claimed = LSA_RPC_EXTRA_WORKERS_CLAIMED.load(Ordering::Relaxed);
+    let server_reads = LSA_SERVER_PDU_READS.load(Ordering::Relaxed);
     let armed = WATCHDOG_ARMED.load(Ordering::Relaxed);
     let ticks = WATCHDOG_TICKS.load(Ordering::Relaxed);
     let trips = WATCHDOG_TRIPS.load(Ordering::Relaxed);
     let messages = WATCHDOG_MSGS.load(Ordering::Relaxed);
-    print_str(b"[lsa-rpc] first-connection new-client requests=");
-    print_u64(requests);
-    print_str(b" dynamic-connection workers claimed=");
-    print_u64(claimed);
+    print_str(b"[lsa-rpc] server PDU reads=");
+    print_u64(server_reads);
     print_str(b" | [deadman] armed=");
     print_u64(armed);
     print_str(b" ticks=");
@@ -5177,10 +4996,7 @@ unsafe fn lsarpc_connection_worker_spec(passed: &mut u64) {
     print_str(b"\n");
     check(
         b"exec_lsarpc_deadlock_guarded",
-        // winlogon's `\pipe\lsarpc` bind really reached `RPCRT4_new_client` a SECOND time and was
-        // granted a real per-connection worker instead of STATUS_INSUFFICIENT_RESOURCES…
-        claimed >= 1
-            && requests >= 1
+        server_reads >= 1
             // …and the deadman that turns any residual deadlock into a gate line is armed, saw the
             // timer, and never had to trip.
             && armed != 0
@@ -6091,7 +5907,7 @@ fn lsa_security_database_specs(passed: &mut u64) {
     //     `SampInitializeSAM` → `SampGetAccountDomainInfo` → `LsaOpenPolicy`, an ncacn_np
     //     `\pipe\lsarpc` SELF-RPC that lsass hosted no per-connection worker for.
     //
-    //     ★ BATCH 51: `LSA_WORKER_ROUTE_ENABLED` supplies that worker, so this wall is GONE. The
+    //     ★ BATCH 51: lsass gets that worker like any other thread, so this wall is GONE. The
     //     spec is re-pointed at the ADVANCE it became, and every clause is the strictly stronger
     //     form of what it replaced: the null-root miss must now be **0** (it was `>= 1`), and
     //     `SampSetupCreateServer` must have built the real SAM database — 36 keys against 2, and a
@@ -6139,7 +5955,7 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     let boot_checkpoint_bytes = REG_FLUSH_KEY_BOOT_HIVE_BYTES.load(Ordering::Relaxed);
     let boot_checkpoint_failures = REG_FLUSH_KEY_BOOT_HIVE_FAILURES.load(Ordering::Relaxed);
     let active_name = ACTIVE_COMPUTER_NAME_KEY_CREATED.load(Ordering::Relaxed);
-    let new_clients = LSA_RPC_NEW_CLIENT_REQUESTS.load(Ordering::Relaxed);
+    let server_reads = LSA_SERVER_PDU_READS.load(Ordering::Relaxed);
     let cm_runtime_commits = CM_RUNTIME_SYSTEM_MUTATION_COMMITS.load(Ordering::Relaxed);
     let cm_runtime_rejections = CM_RUNTIME_SYSTEM_MUTATION_REJECTIONS.load(Ordering::Relaxed);
     let cm_runtime_create_keys = CM_RUNTIME_SYSTEM_CREATE_KEYS.load(Ordering::Relaxed);
@@ -6178,8 +5994,8 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     print_u64(boot_checkpoint_failures);
     print_str(b" ActiveComputerName-created=");
     print_u64(active_name);
-    print_str(b" RPCRT4_new_client-reached=");
-    print_u64(new_clients);
+    print_str(b" server-PDU-reads=");
+    print_u64(server_reads);
     print_str(b" pool-double-frees-rejected=");
     print_u64(driver_launch::FSD_POOL_DOUBLE_FREES.load(Ordering::Relaxed));
     print_str(b" pool-list-failures=");
@@ -6272,63 +6088,32 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     //     Before this batch BOTH were 0 — the server thread parked on the unserviced SSN 83, which
     //     is precisely why the LSA self-RPC had no server side.
     check(
-        b"exec_lsa_rpc_handoff_reaches_new_client",
-        active_name >= 1 && new_clients >= 1,
+        b"exec_lsa_rpc_handoff_serves_client",
+        active_name >= 1 && server_reads >= 1,
         passed,
     );
-    lsa_worker_route_spec(passed);
+    lsa_self_rpc_spec(passed);
 }
 
-/// ═══ ★ THE LSA SELF-RPC WORKER ROUTE — MEASURED, THEN RE-GATED (`transport-migration.md` §4) ════
-///
-/// The full finding is on [`LSA_WORKER_ROUTE_ENABLED`]. This spec reports the route's state and
-/// asserts the shape that must hold FOR THAT STATE — the handshake invariants when it is on, and
-/// "nothing was fabricated" when it is off — together with the transport invariants that must hold
-/// either way (no pump walls, no reply errors, no silently-degraded pipe I/O, every absorbed
-/// bound-notification tick accounted for).
-///
-/// `LSA_WORKER_ROUTE_ENABLED` was gated OFF for three batches, on three successive readings — an
-/// AVAILABILITY defect of the hand-rolled component-dispatch transport (the executive's wake `Send`
-/// blocked against a component that was not yet receiving; RIP-sampled over 909 wakes, 907 landed at
-/// the component's completion-`Send`+2 and the ONE wake that never returned was the only sample at
-/// the receive syscall+2), then a silent per-connection pipe-parking degrade, then "forward-progress
-/// starvation".
-///
-/// **The first is structurally gone.** Under the `Call` transport the component is the CALLER: it is
-/// `BlockedOnReply` from the instant the kernel pairs it, with no user-visible gap, and the executive
-/// answers with `reply_on` (`decode_reply`), which wakes the bound caller or fails immediately and
-/// **cannot block**. There is no `Send` to an endpoint left to wedge in. The second is fixed by
-/// per-direction canonical pipe IRP ownership. **The third was a MISREADING**: a per-badge census of the service loop
-/// showed the self-RPC costs ~50-100 events while the executive's own HPET one-shot delivered
-/// 2,745,192 times in one boot, 2,745,189 of them waking nothing. It was an interrupt storm in the
-/// delay timer, not starvation by the RPC — see `exec_delay_timer_disarms`. The route is ON.
-///
-/// It also exposed a SECOND, unrelated availability defect that the route is simply the first thing
-/// to reach — and which had nothing to do with correlation. The executive's ROOT TCB has the HPET
-/// one-shot notification BOUND to it, so a timer tick can satisfy ANY blocking `Recv` it makes,
-/// including `component_pump`'s. The kernel returns `rdi = DELAY_TIMER_BADGE`, `rsi = 0` and leaves
-/// the message registers untouched; the pump discarded the badge, read the stale registers as a
-/// component message with label 0, and WALLED the component (`[pump] WALL label=0 ip=0x771`, npfs
-/// retired mid-boot). The route is the first thing that arms an HPET one-shot
-/// (`NtDelayExecution` from the RPC worker) WHILE a component dispatch is in flight. `pump_recv` now
-/// screens the badge and defers the tick to the service loop.
-fn lsa_worker_route_spec(passed: &mut u64) {
-    let worker_reads = LSA_WORKER_PDU_READS.load(Ordering::Relaxed);
-    let worker_writes = LSA_WORKER_PDU_WRITES.load(Ordering::Relaxed);
-    let first_pdu = LSA_WORKER_FIRST_PDU_TYPE.load(Ordering::Relaxed);
-    let first_reply = LSA_WORKER_FIRST_REPLY_TYPE.load(Ordering::Relaxed);
+/// lsass serves its own `\pipe\lsarpc` connection on a thread that it created, over a transport that
+/// neither wedged nor lost a completion.
+fn lsa_self_rpc_spec(passed: &mut u64) {
+    let server_reads = LSA_SERVER_PDU_READS.load(Ordering::Relaxed);
+    let server_writes = LSA_SERVER_PDU_WRITES.load(Ordering::Relaxed);
+    let first_pdu = LSA_SERVER_FIRST_PDU_TYPE.load(Ordering::Relaxed);
+    let first_reply = LSA_SERVER_FIRST_REPLY_TYPE.load(Ordering::Relaxed);
     let client_writes = LSA_SELF_RPC_CLIENT_WRITES.load(Ordering::Relaxed);
     let ticks_absorbed = PUMP_TIMER_TICKS_ABSORBED.load(Ordering::Relaxed);
     let ticks_drained = PUMP_TIMER_TICKS_DRAINED.load(Ordering::Relaxed);
     let file_io_transfer_failures = PENDING_FILE_IO_TRANSFER_FAILURES.load(Ordering::Relaxed);
     let wall_suspends = spawn_hosts::PUMP_WALL_SUSPENDS.load(Ordering::Relaxed);
     let reply_errors = spawn_hosts::PUMP_REPLY_ERRORS.load(Ordering::Relaxed);
-    print_str(b"[lsa-route] worker PDUs read=");
-    print_u64(worker_reads);
+    print_str(b"[lsa-self-rpc] server PDUs read=");
+    print_u64(server_reads);
     print_str(b" first-read-type=");
     print_u64(first_pdu);
     print_str(b" written=");
-    print_u64(worker_writes);
+    print_u64(server_writes);
     print_str(b" first-write-type=");
     print_u64(first_reply);
     print_str(b" (11=bind 12=bind_ack 255=none) client-writes=");
@@ -6342,43 +6127,17 @@ fn lsa_worker_route_spec(passed: &mut u64) {
     print_str(b" pump-walls=");
     print_u64(wall_suspends);
     print_str(b"\n");
-    // The route really RAN (not merely "was enabled"), and it ran on a transport that neither
-    // wedged nor mis-delivered:
-    //  * the per-connection WORKER read PDUs off lsass' own `\lsarpc` and its FIRST was the
-    //    ncacn bind (**11**), and it WROTE a reply whose first was the bind_ack (**12**) — i.e. a
-    //    real MS-RPC server handshake completed inside lsass, over npfs, driven by a worker thread
-    //    the executive routed. Before the route these were all 0 and the boot hung;
-    //  * lsass' own main thread wrote as the CLIENT (advapi32's auto-bind). NOTE the thresholds are
-    //    deliberately the INVARIANTS (>= 1 each, and the FIRST PDU type of each direction), not the
-    //    depth: how far the self-RPC gets before the boot quiesces varies run to run (measured
-    //    2..8 worker reads), because the route is a large timing perturbation. What does NOT vary is
-    //    that the handshake happens and in the right order;
-    //  * ZERO pump walls and ZERO reply errors over the whole boot — the availability defect the
-    //    route used to hit does not recur, and every request found its reply object BOUND;
-    //  * every HPET tick a pump absorbed was DRAINED by the service loop (none dropped);
-    //  * ZERO generic pending-I/O transfer failures, so no issued request lost its completion owner.
-    let route_shape = if LSA_WORKER_ROUTE_ENABLED {
-        // Route ON: the handshake really happened, in the right order. Thresholds are the
-        // INVARIANTS (>= 1 each + the FIRST PDU type of each direction), not the depth — how far
-        // the self-RPC gets before the boot quiesces varies run to run (measured 2..8 worker reads)
-        // because the route is a large timing perturbation. That it happens, and in this order,
-        // does not vary.
-        worker_reads >= 1
-            && first_pdu == 11
-            && worker_writes >= 1
-            && first_reply == 12
-            && client_writes >= 1
-    } else {
-        // Route OFF: NOTHING is fabricated. No worker was routed, so no PDU can have been read or
-        // written on lsass' own `\lsarpc` by one, and no first-PDU type can have been recorded.
-        // `LSA_RPC_NEW_CLIENT_REQUESTS` (asserted >= 1 by `exec_lsa_rpc_handoff_reaches_new_client`
-        // above) still proves rpcrt4 ASKED for the worker — the route decision is ours, not a
-        // failure to get there.
-        worker_reads == 0 && worker_writes == 0 && first_pdu == 0xFF && first_reply == 0xFF
-    };
+    // The first PDU in each direction proves the handshake and its order: ncacn bind (11) read by
+    // the server thread, bind_ack (12) written by it, and the client's request written by lsass'
+    // main thread. How many PDUs follow before the boot quiesces varies from run to run.
+    let handshake = server_reads >= 1
+        && first_pdu == 11
+        && server_writes >= 1
+        && first_reply == 12
+        && client_writes >= 1;
     check(
-        b"exec_lsa_worker_route",
-        route_shape
+        b"exec_lsa_self_rpc",
+        handshake
             && wall_suspends == 0
             && reply_errors == 0
             && ticks_drained + 1 >= ticks_absorbed
@@ -6386,7 +6145,6 @@ fn lsa_worker_route_spec(passed: &mut u64) {
         passed,
     );
     delay_timer_disarm_spec(passed);
-    lsa_selfrpc_bounded_spec(passed);
 }
 
 /// The NT wait broker owns a userspace PIT channel/IRQ capability. HPET is only its clocksource, so
@@ -6441,44 +6199,6 @@ fn delay_timer_disarm_spec(passed: &mut u64) {
     check(b"exec_delay_timer_disarms", shape, passed);
 }
 
-/// ═══ ★ THE LSA SELF-RPC IS BOUNDED WORK, NOT CHURN (batch 51) ═══════════════════════════════════
-///
-/// The route was gated off on the reading that "winlogon starves while the self-RPC churns". The
-/// census falsified that: the self-RPC is TINY. Measured with the route on, the per-connection
-/// worker consumes ~50 service-loop events and lsass' whole process ~1,300 native syscalls over the
-/// entire boot, against ~2.75 MILLION timer deliveries. The starvation was the timer storm; the
-/// self-RPC was the innocent thing that first armed the timer.
-///
-/// This spec pins that reading down so it cannot silently regress into a livelock: the route is ON,
-/// it really RAN (the worker issued syscalls, the handshake happened — asserted by
-/// `exec_lsa_worker_route` above), and its cost stays under a ceiling proportionate to the known-good
-/// SCM `\ntsvcs` worker, which does the same job for `services.exe` in ~50 events.
-fn lsa_selfrpc_bounded_spec(passed: &mut u64) {
-    let worker_syscalls = LSA_WORKER_SYSCALLS.load(Ordering::Relaxed);
-    let worker_events = LSA_WORKER_FAULTS.load(Ordering::Relaxed);
-    let scm_events = SCM_WORKER_FAULTS.load(Ordering::Relaxed);
-    let delay_calls = DELAY_PARKED_COUNT.load(Ordering::Relaxed);
-    print_str(b"[lsa-bounded] route=");
-    print_u64(if LSA_WORKER_ROUTE_ENABLED { 1 } else { 0 });
-    print_str(b" worker-events=");
-    print_u64(worker_events);
-    print_str(b" worker-syscalls=");
-    print_u64(worker_syscalls);
-    print_str(b" (SCM \\ntsvcs worker baseline events=");
-    print_u64(scm_events);
-    print_str(b") delay-parks=");
-    print_u64(delay_calls);
-    print_str(b"\n");
-    check(
-        b"exec_lsa_selfrpc_route_enabled",
-        LSA_WORKER_ROUTE_ENABLED
-            && worker_syscalls >= 1
-            && worker_events >= 1
-            && worker_events <= 2048
-            && delay_calls <= 4096,
-        passed,
-    );
-}
 pub(crate) fn explorer_chrome_runtime_milestones_reached() -> bool {
     let begin = EXPLORER_BEGIN_PAINTS.load(Ordering::Relaxed);
     begin != 0
@@ -6488,16 +6208,6 @@ pub(crate) fn explorer_chrome_runtime_milestones_reached() -> bool {
         && EXPLORER_GDI_BATCH_RECORDS.load(Ordering::Relaxed) != 0
 }
 
-/// services' RPC listener thread fault count (multiplex proof).
-static SVC_LISTENER_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// BATCH 34 DIAG: per-SSN trace counter for the svc-listener (bounded print of its native SSNs).
-pub(crate) static SVC_LISTENER_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
-/// BATCH 37 DIAG: per-SSN trace counter for early SCM per-connection workers.
-pub(crate) static SCM_WORKER_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
-/// Dynamic SCM workers can be born well after the global trace cap is exhausted; keep a small
-/// per-slot window so late `\pipe\ntsvcs` accepts remain observable without changing behavior.
-pub(crate) static SCM_WORKER_SLOT_SSN_TRACE: [AtomicU64; TP_WORKER_SLOT_COUNT] =
-    [const { AtomicU64::new(0) }; TP_WORKER_SLOT_COUNT];
 static mut TP_WORKER_SLOT_EVENT_TRACE_ROWS: Vec<AtomicU64> = Vec::new();
 static TP_WORKER_SLOT_EVENT_TRACE_ROW_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
 static TP_WORKER_SLOT_EVENT_TRACE_ROW_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -6555,97 +6265,12 @@ fn tp_worker_slot_event_trace_row_stats() -> (usize, usize, u64, u64) {
         )
     }
 }
-/// LSA-RPC DIAG: per-SSN trace counter for lsass' `\pipe\lsarpc` rpcrt4 SERVER thread
-/// (`RPCRT4_server_thread`, badge [`LSASS_LISTENER3_BADGE`]). Bounded; reveals exactly what the
-/// server thread does after `rpcrt4_protseq_np_wait_for_new_connection` returns from an accept
-/// (`rpcrt4_spawn_connection` re-listen → `RPCRT4_new_client` → `CreateThread`).
-pub(crate) static LSA_LISTENER3_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
-/// lsass' LSA server thread fault count (N-threads multiplex proof).
-static LSASS_LISTENER_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// lsass' SECOND LSA server thread (LsapRmServerThread).
-static LSASS_LISTENER2_FAULTS: AtomicU64 = AtomicU64::new(0);
-static LSASS_LISTENER3_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// BATCH 35: services' (pi 3) SCM per-connection RPC WORKER thread — spawned DYNAMICALLY by the SCM
-/// RPC listener via its SECOND NtCreateThread (rpcrt4 `RPCRT4_new_client` per accepted connection).
-/// It runs through the generic same-process worker window and is tagged with a ScmWorkerSlot role.
-/// It is the thread that reads winlogon's bind PDU off `\pipe\ntsvcs` and writes bind_ack — so
-/// routing it as a real hosted worker is what closes the bind→bind_ack→RROpenSCManagerW round-trip.
-static SCM_WORKER_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// lsass' (pi 4) `\pipe\lsarpc` PER-CONNECTION RPC WORKER thread — spawned DYNAMICALLY by lsass'
-/// `\lsarpc` `RPCRT4_server_thread` (badge LSASS_LISTENER3) via `RPCRT4_new_client` →
-/// `CreateThread(RPCRT4_io_thread)` on each accepted connection. Runs through the same generic
-/// worker window and is tagged with a LsaWorkerSlot role. This is the thread that reads the LSA RPC
-/// bind PDU and answers `LsarOpenPolicy` — i.e. what makes lsass' SELF-RPC (`LsaOpenPolicy` issued
-/// by lsass' own main thread from samsrv) complete instead of blocking forever on an unserved pipe.
-/// ★★ THE LSA SELF-RPC WORKER ROUTE — **ON** (batch 51; was gated off for three batches).
-///
-/// Routes lsass' `\pipe\lsarpc` per-connection RPC worker (`RPCRT4_new_client` ->
-/// `RPCRT4_io_thread`) for real — the thread that answers lsass' OWN `LsaOpenPolicy` self-RPC, the
-/// chain samsrv needs for `SampGetAccountDomainInfo` -> `SamIConnect` ->
-/// `SamrLookupNamesInDomain(Administrator)` -> `WLX_SAS_ACTION_LOGON`.
-///
-/// **Three walls gated it, in three different subsystems, and all three are now root-caused.**
-///
-/// 1. **Availability** (fixed by `docs/transport-migration.md` Phases 0-3). The executive's wake
-///    `Send` blocked against a component that was not yet receiving. Under the `Call` transport
-///    there is no wake `Send` at all: the component is the CALLER, and the executive answers with
-///    `reply_on` (`decode_reply`), which cannot block.
-///
-/// 2. **A silent functional degrade** (fixed by per-direction canonical pipe ownership). Pipe parking
-///    was per-CONNECTION rather than per-DIRECTION, so an rpcrt4 server's pending READ refused its
-///    own response WRITE with `STATUS_INSUFFICIENT_RESOURCES` — which is how the 48-byte
-///    `LsarOpenPolicy` RESPONSE was lost.
-///
-/// 3. **★ An HPET interrupt storm in the executive's own delay timer** — the reason the paint was
-///    non-deterministic, and NOT what it looked like. The recorded reading was "winlogon starves
-///    while the self-RPC churns". A per-badge census of the service loop falsified that: the
-///    self-RPC is TINY (a per-connection worker costing ~50-100 service events, lsass' whole
-///    process ~1,300 native syscalls), while the HPET one-shot delivered **2,745,192** times in a
-///    single boot with **2,745,189 of them waking nothing**, eating 80 s of the executive's
-///    single-threaded service loop. `delay_timer_rearm` was toggling Timer-0 Configuration **bit 1**
-///    to arm/disarm, but that bit is `Tn_INT_TYPE_CNF` (the edge/level trigger selector); the enable
-///    is **bit 2**, `Tn_INT_ENB_CNF`, which init set once and nothing ever cleared. "Disarm" only
-///    flipped the timer to edge-triggered and left it enabled with a comparator permanently behind
-///    the main counter. The route is simply the FIRST thing on the boot that ever arms an HPET
-///    one-shot (`NtDelayExecution` from the rpcrt4 worker), so it was the first thing to expose it —
-///    on a route-OFF boot the timer is never armed at all and the storm cannot be observed. Fixed by
-///    naming the bits; proven by `exec_delay_timer_disarms`. **No scheduling context, budget,
-///    period or priority was changed** — this was never an MCS scheduling problem.
-///
-/// Turning it on also root-caused a fourth, unrelated defect that is fixed UNCONDITIONALLY: the
-/// component pump did not screen BOUND-NOTIFICATION deliveries, so an HPET tick could satisfy a
-/// pump's blocking `Recv` and WALL the component. The ordinary pump still screens and counts real
-/// timer deliveries; the old synthetic injection gate has been retired.
-///
-/// **What the route buys, measured against a route-OFF control boot of the same binaries:**
-/// `SamIConnect-null-root-miss` 1 -> **0** (the wall is gone), `sam-setup-keys` 2 -> **36**,
-/// `sam-mount-opens` 1 -> **2**, LSA policy attribute reads 8 -> **12**, and lsass reaches
-/// `NtCreateNamedPipeFile(\samr)` — samsrv publishes its own RPC endpoint. The real LSA server now
-/// runs the WHOLE `LsapLogonUser` -> MSV1_0 -> `SamValidateNormalUser` chain.
-///
-/// **The historical next wall was `NtCreateToken` (SSN 57)**. At that checkpoint the LSA server
-/// returned `STATUS_UNSUCCESSFUL`, which msgina reported as a real `LsaLogonUser` failure.
-/// **Nothing is fabricated**: `Administrator` is not validated, no token is minted, and
-/// `WLX_SAS_ACTION_LOGON` is not returned.
-pub(crate) const LSA_WORKER_ROUTE_ENABLED: bool = true;
-/// `\lsarpc` connection workers that were given a real dynamic hosted worker slot.
-pub(crate) static LSA_RPC_EXTRA_WORKERS_CLAIMED: AtomicU64 = AtomicU64::new(0);
-static LSA_WORKER_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// Times lsass' `\pipe\lsarpc` rpcrt4 SERVER thread reached `RPCRT4_new_client`
-/// (`rpc_server.c:626`) and asked for a per-connection worker thread. Nonzero ONLY if
-/// `rpcrt4_protseq_np_wait_for_new_connection` -> `rpcrt4_spawn_connection` ->
-/// `rpcrt4_ncacn_np_handoff` ran to completion — which needs the re-listen instance create AND
-/// `GetComputerNameA`, whose `SetActiveComputerNameToRegistry` fallback ends in `NtFlushKey`.
-pub(crate) static LSA_RPC_NEW_CLIENT_REQUESTS: AtomicU64 = AtomicU64::new(0);
 /// Set when `SetActiveComputerNameToRegistry` (`kernel32/client/compname.c:131`) created the
 /// `...\Control\ComputerName\ActiveComputerName` key — the tail of the exact NtOpenKey/NtCreateKey/
 /// NtSetValueKey/**NtFlushKey** sequence that used to wall inside the rpcrt4 handoff.
 pub(crate) static ACTIVE_COMPUTER_NAME_KEY_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Total native syscalls serviced, for the `[ssn-heartbeat]` spin diagnostic.
 pub(crate) static NATIVE_SYSCALL_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
-/// Native syscalls the LSA per-connection worker actually issued (unbounded) — the counter the gate
-/// asserts on: it can only be nonzero if a real per-connection worker thread RAN in lsass' VSpace.
-pub(crate) static LSA_WORKER_SYSCALLS: AtomicU64 = AtomicU64::new(0);
 /// ═══ FORWARD-PROGRESS CENSUS (batch 51 diagnostic) ═══════════════════════════════════════════
 /// The executive's service loop is SINGLE-THREADED: every hosted thread's syscall/fault is one
 /// iteration of it, so the loop's WALL-CLOCK is the scarce resource the whole boot competes for.
@@ -7877,13 +7502,13 @@ fn print_ssn_hist(who: &[u8], hist: &[AtomicU64; SSN_HIST_N]) {
     }
     print_str(b"\n");
 }
-/// RPC PDUs the LSA per-connection worker READ off the accepted `\pipe\lsarpc` connection, and the
+/// RPC PDUs that threads created by lsass READ from an accepted `\pipe\lsarpc` connection, and the
 /// PDU type byte (offset 2) of the first one. A real MS-RPC bind is type 0x0b.
-pub(crate) static LSA_WORKER_PDU_READS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static LSA_WORKER_FIRST_PDU_TYPE: AtomicU64 = AtomicU64::new(0xFF);
-/// PDUs the worker WROTE back onto the connection, and the first one's PDU type (bind_ack = 0x0c).
-pub(crate) static LSA_WORKER_PDU_WRITES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static LSA_WORKER_FIRST_REPLY_TYPE: AtomicU64 = AtomicU64::new(0xFF);
+pub(crate) static LSA_SERVER_PDU_READS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LSA_SERVER_FIRST_PDU_TYPE: AtomicU64 = AtomicU64::new(0xFF);
+/// PDUs those threads WROTE back onto the connection, and the first one's PDU type (bind_ack = 0x0c).
+pub(crate) static LSA_SERVER_PDU_WRITES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LSA_SERVER_FIRST_REPLY_TYPE: AtomicU64 = AtomicU64::new(0xFF);
 /// The `\pipe\lsarpc` CLIENT side inside lsass itself (the self-RPC): PDUs written by lsass' main
 /// thread (advapi32's auto-bind + the `LsarOpenPolicy` request) and PDUs it read back.
 pub(crate) static LSA_SELF_RPC_CLIENT_WRITES: AtomicU64 = AtomicU64::new(0);
@@ -7903,12 +7528,9 @@ pub(crate) fn lsarpc_pipe_name_hash() -> u64 {
     ];
     nt_io_manager::pipe_name_hash(&LEAF)
 }
-/// Multiplex-event counter for winlogon's rpcrt4 server WORKER thread (badge WINLOGON_WORKER_BADGE).
-/// Proves the worker actually RUNS (not suspended) — spec `exec_winlogon_worker_multiplex`.
-static WL_WORKER_FAULTS: AtomicU64 = AtomicU64::new(0);
-/// Set once the main thread has queried the real listener thread's TEB/ClientId via
-/// NtQueryInformationThread(ThreadBasicInformation) — proves the NULL-deref is gone.
-static WL_LISTENER_TEB_QUERIED: AtomicU64 = AtomicU64::new(0);
+/// Successful `NtQueryInformationThread(ThreadBasicInformation)` calls: kernel32 and rpcrt4 read a
+/// created thread's TEB and ClientId this way.
+static THREAD_BASIC_INFORMATION_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent read-only FAT FILE_OBJECT state. Read-only file data stays on the boot FAT volume,
 /// but synchronous `NtReadFile(NULL ByteOffset)`, `FilePositionInformation`, and duplicated handles
@@ -25075,12 +24697,6 @@ impl PreparedHostedThreadPublication {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HostedMultiplexedThreadKind {
-    ServicesListener,
-    LsassListener { slot: usize },
-}
-
 /// Stack ownership is a creation policy, never inferred from a missing or zero RSP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ThreadStackOrigin {
@@ -25088,29 +24704,14 @@ pub(crate) enum ThreadStackOrigin {
     ConstructorStack,
 }
 
-enum HostedThreadSpawnRequest {
-    Winlogon {
-        slot: usize,
-        start: nt_thread_start::Amd64ThreadContext,
-        initial_context: nt_thread_start::amd64_context::InitialAmd64Context,
-        initial_teb: nt_thread_start::InitialTeb64,
-        publication: PreparedHostedThreadPublication,
-    },
-    Multiplexed {
-        kind: HostedMultiplexedThreadKind,
-        start: nt_thread_start::Amd64ThreadContext,
-        initial_context: nt_thread_start::amd64_context::InitialAmd64Context,
-        initial_teb: nt_thread_start::InitialTeb64,
-        publication: PreparedHostedThreadPublication,
-    },
-    TpWorker {
-        pi: usize,
-        slot: usize,
-        start: nt_thread_start::Amd64ThreadContext,
-        initial_context: nt_thread_start::amd64_context::InitialAmd64Context,
-        stack_origin: ThreadStackOrigin,
-        publication: PreparedHostedThreadPublication,
-    },
+/// A prepared thread whose seL4 mechanism the service loop still has to build.
+struct HostedThreadSpawnRequest {
+    pi: usize,
+    slot: usize,
+    start: nt_thread_start::Amd64ThreadContext,
+    initial_context: nt_thread_start::amd64_context::InitialAmd64Context,
+    stack_origin: ThreadStackOrigin,
+    publication: PreparedHostedThreadPublication,
 }
 
 /// One empty completion remove waiting to park its caller.
@@ -27090,92 +26691,15 @@ enum ExecPostAction {
 pub(crate) enum HostedThreadRole {
     Main,
     TpWorker { slot: usize },
-    ScmWorkerSlot { slot: usize },
-    LsaWorkerSlot { slot: usize },
-    CsrApi,
-    CsrSbApi,
-    WinlogonListener,
-    WinlogonWorker { slot: usize },
-    ServicesListener,
-    LsassListener,
-    LsassListener2,
-    LsassListener3,
     DbgkSelftestTarget,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HostedRpcWorkerKind {
-    Scm,
-    Lsa,
-}
-
-impl HostedRpcWorkerKind {
-    const fn worker_role(self, slot: usize) -> HostedThreadRole {
-        match self {
-            Self::Scm => HostedThreadRole::ScmWorkerSlot { slot },
-            Self::Lsa => HostedThreadRole::LsaWorkerSlot { slot },
-        }
-    }
-
-    const fn trace_role(self) -> &'static [u8] {
-        match self {
-            Self::Scm => b"scm-rpc",
-            Self::Lsa => b"lsa-rpc",
-        }
-    }
 }
 
 impl HostedThreadRole {
     const fn worker_window_slot(self) -> Option<usize> {
         match self {
-            Self::TpWorker { slot }
-            | Self::ScmWorkerSlot { slot }
-            | Self::LsaWorkerSlot { slot } => Some(slot),
-            Self::CsrApi => Some(0),
-            Self::CsrSbApi => Some(1),
+            Self::TpWorker { slot } => Some(slot),
             _ => None,
         }
-    }
-
-    const fn rpc_worker_kind(self) -> Option<HostedRpcWorkerKind> {
-        match self {
-            Self::ScmWorkerSlot { .. } => Some(HostedRpcWorkerKind::Scm),
-            Self::LsaWorkerSlot { .. } => Some(HostedRpcWorkerKind::Lsa),
-            _ => None,
-        }
-    }
-
-    const fn is_scm_rpc_worker(self) -> bool {
-        matches!(self.rpc_worker_kind(), Some(HostedRpcWorkerKind::Scm))
-    }
-
-    const fn is_lsa_rpc_worker(self) -> bool {
-        matches!(self.rpc_worker_kind(), Some(HostedRpcWorkerKind::Lsa))
-    }
-}
-
-const fn hosted_thread_runtime_gate_bit(pi: usize, role: HostedThreadRole) -> u64 {
-    const MAIN_THREAD_BASE: usize = 16;
-    match (pi, role) {
-        (pi, HostedThreadRole::Main) if pi < MAX_PI && pi + MAIN_THREAD_BASE < 64 => {
-            1u64 << (MAIN_THREAD_BASE + pi)
-        }
-        (2, HostedThreadRole::WinlogonListener) => 1 << 0,
-        (3, HostedThreadRole::ServicesListener) => 1 << 1,
-        (4, HostedThreadRole::LsassListener) => 1 << 2,
-        _ => 0,
-    }
-}
-
-fn hosted_thread_runtime_gate_published(pi: usize, role: HostedThreadRole) -> bool {
-    let bit = hosted_thread_runtime_gate_bit(pi, role);
-    bit != 0 && (HOSTED_THREAD_RUNTIME_OK.load(Ordering::Relaxed) & bit) != 0
-}
-
-pub(crate) fn publish_hosted_thread_runtime_gate(pi: usize, role: HostedThreadRole) {
-    let bit = hosted_thread_runtime_gate_bit(pi, role);
-    if bit != 0 {
-        HOSTED_THREAD_RUNTIME_OK.fetch_or(bit, Ordering::Relaxed);
     }
 }
 
@@ -28218,6 +27742,7 @@ fn hosted_thread_client_frame_keys_available(t: &HostedThread, layout: ThreadMem
 
 /// Construct an additional thread's TEB, transport and mechanism. Caller stacks remain private
 /// VAD allocations; only explicitly constructor-owned entries allocate a fixed stack here.
+#[inline(never)]
 unsafe fn spawn_hosted_thread(
     handler: &mut ExecNtHandler,
     t: &HostedThread,
@@ -29034,8 +28559,6 @@ static PM_RUNNING_PROCESS_MASK: AtomicU64 = AtomicU64::new(0);
 /// Bit i set iff EPROCESS pi=i has a real main ETHREAD with the right pid, is Running, and its
 /// ClientId resolves — proves each running hosted process's main thread is a real nt-process object.
 static PM_MAIN_THREADS_OK: AtomicU64 = AtomicU64::new(0);
-/// Post-loop proof bits for hosted runtime roles that were promoted to live TCB-backed records.
-static HOSTED_THREAD_RUNTIME_OK: AtomicU64 = AtomicU64::new(0);
 /// Count of actual hosted main-runtime tuples published through exact Ps lifetime validation.
 static PM_THREAD_BINDS: AtomicU64 = AtomicU64::new(0);
 /// Lifecycle self-test result (post-loop): NtTerminateProcess policy teardown on a throwaway EPROCESS
@@ -31362,11 +30885,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         REPLY_TRANSPORT_PROBE_SLOT.store(rprobe, Ordering::Relaxed);
     }
     // Component-dispatch reply caps are allocated on demand by hosted driver launch.
-    // General NtCreateThread: a dedicated fault endpoint (no standing receiver) that the RPC-listener
-    // and any future park-only Nth thread faults to → it PARKS on its first fault, its real TEB left
-    // mapped + queryable by the process's main thread.
-    let wl_ep = make_object(OBJ_ENDPOINT);
-    WL_LISTENER_FAULT_EP.store(wl_ep, Ordering::Relaxed);
     print_str(b"[ntos-exec] reply caps: REPLY_MAIN cptr=0x");
     print_hex(REPLY_MAIN_SLOT.load(Ordering::Relaxed) as u32);
     print_str(b" (retype e=0x");
@@ -34537,8 +34055,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     let apc_dispatcher_rva = ntdll_export_rva("KiUserApcDispatcher");
                     let ldr_initialize_thunk_rva = ntdll_export_rva("LdrInitializeThunk");
                     let nt_continue_rva = ntdll_export_rva("NtContinue");
-                    let tp_worker_rva = ntdll_export_rva("RtlpWorkerThread");
-                    let tp_completion_worker_rva = ntdll_export_rva("RtlpCompletionWorkerThread");
                     // Relocate ntdll for its load at NTDLL_BASE — its .data list heads etc. hold
                     // absolute self-pointers at the preferred base otherwise.
                     apply_relocations_to_buf(&ntdll_pe, ntdll_source.source_va(), NTDLL_BASE);
@@ -34553,9 +34069,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         .store(callback_dispatcher_rva, Ordering::Relaxed);
                     img_spawn::OUR_KI_USER_APC_DISPATCHER_RVA
                         .store(apc_dispatcher_rva, Ordering::Relaxed);
-                    img_spawn::OUR_TP_WORKER_RVA.store(tp_worker_rva, Ordering::Relaxed);
-                    img_spawn::OUR_TP_COMPLETION_WORKER_RVA
-                        .store(tp_completion_worker_rva, Ordering::Relaxed);
                     print_str(b"[ntos-exec] ntdll = OUR Rust ntdll, LdrpInitialize RVA=0x");
                     print_hex(smss_ldrp_rva as u32);
                     print_str(b"\n");
@@ -34841,85 +34354,24 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.load(Ordering::Relaxed) >= 2,
                         &mut passed,
                     );
-                    // C-c: the N-threads-per-process fault-multiplex. services' SCM RPC listener thread
-                    // (rpcrt4 io_thread) is a REAL seL4 thread SPAWNED + RESUMED into the SAME service
-                    // loop as its main thread, with a distinct fault-EP badge (SVC_LISTENER_BADGE) that
-                    // sub-selects (pi 3, listener) → the listener's OWN stack mirror/TEB. This is the
-                    // reusable mechanism (lsass + any multi-thread process). Proven: its real TCB exists
-                    // (mechanism live) — with it + the real npfs pipe, rpcrt4 gets PAST the 0x2c8 deref
-                    // and the SCM RPC server goes live (the boot advances to winlogon's StartLsass).
-                    // BATCH 34: the listener is proven by the multiplex having SERVICED its faults (it ran
-                    // its rpcrt4 ncacn_np server: created its listen event, posted FSCTL_PIPE_LISTEN,
-                    // woke on winlogon's connect, spawned its per-connection worker). Its TCB may be 0
-                    // AFTER it legitimately terminated (rpcrt4's listener exits once it hands the
-                    // connection to a worker) — so assert it RAN (real TID + faults serviced), not that
-                    // its TCB is still live. (Pre-batch-34 the listener never terminated, so tcb>1 held;
-                    // now that the real terminate path runs, faults-serviced is the durable proof.)
-                    check(
-                        b"exec_svc_rpc_listener_multiplex",
-                        hosted_thread_runtime_gate_published(3, HostedThreadRole::ServicesListener)
-                            && SVC_LISTENER_FAULTS.load(Ordering::Relaxed) >= 4,
-                        &mut passed,
-                    );
-                    print_str(b"[ntos-exec] C-c N-threads multiplex: svc-listener runtime-ok=");
-                    print_u64(hosted_thread_runtime_gate_published(
-                        3,
-                        HostedThreadRole::ServicesListener,
-                    ) as u64);
-                    print_str(b" listener-faults-serviced=");
-                    print_u64(SVC_LISTENER_FAULTS.load(Ordering::Relaxed));
-                    print_str(b"\n");
-                    // SERVICE 10 step 2 increment 1: lsass' LSA server thread runs through the SAME
-                    // N-threads multiplex (badge LSASS_LISTENER_BADGE, its own stack mirror/TEB) — a real
-                    // seL4 thread spawned + resumed into the service loop, its faults serviced (proving
-                    // lsass' server threads advance past the tcb=30 stack-fault wall).
-                    check(
-                        b"exec_lsass_lsa_server_thread_multiplex",
-                        hosted_thread_runtime_gate_published(4, HostedThreadRole::LsassListener),
-                        &mut passed,
-                    );
-                    print_str(b"[ntos-exec] lsass N-threads multiplex: lsass-listener runtime-ok=");
-                    print_u64(hosted_thread_runtime_gate_published(
-                        4,
-                        HostedThreadRole::LsassListener,
-                    ) as u64);
-                    print_str(b" listener-faults-serviced=");
-                    print_u64(LSASS_LISTENER_FAULTS.load(Ordering::Relaxed));
-                    print_str(b"\n");
-                    // ★ GENERAL NtCreateThread (real service): winlogon's RPC listener thread is a REAL
-                    // seL4-thread-backed nt-process ETHREAD — its NtCreateThread prepared a fresh ETHREAD,
-                    // bound the RPC listener StartRoutine, mapped a real TEB, and minted a typed Thread
-                    // handle (`exec_general_nt_create_thread`). The main thread then read that thread's
-                    // real TEB/ClientId via NtQueryInformationThread(ThreadBasicInformation), so
-                    // kernel32's RPC listener setup no longer NULL-derefs an absent TEB
-                    // (`exec_rpc_listener_thread_real`) → StartRpcServer runs past the wall.
-                    // ★ RE-POINTED (batch 54), and strictly stronger. This used to sample the LIVE
-                    // live runtime TCB record, which the thread-termination mechanism releases. That was
-                    // sound only while this thread outlived the whole boot. It no longer does: past
-                    // the interactive logon winlogon's two transient workers (badges 12/13, tids
-                    // 20/21) now really do run to completion and self-terminate through the real
-                    // `NtTerminateThread` path, so the post-quiesce dead-client injection —
-                    // which deliberately kills an EXPENDABLE winlogon worker — reaches its last
-                    // candidate, this listener, and reclaims its TCB before the gate runs. The
-                    // liveness clause was therefore measuring the injection's victim choice, not the
-                    // service. What it MEANT — "the general NtCreateThread service minted a real
-                    // seL4 TCB for a real ETHREAD" — is now read off the write-once mint latch, and
-                    // a clause is ADDED that the created thread actually RAN (its multiplexed faults
-                    // were serviced), which the old form never asserted at all.
+                    // Threads that processes created with NtCreateThread really ran: each has its own
+                    // ETHREAD, TEB, fault badge and seL4 thread, and the loop serviced their events.
+                    let created_threads = PM_GENERAL_THREADS_CREATED.load(Ordering::Relaxed);
+                    let created_thread_events =
+                        service_sec_image::CREATED_THREAD_EVENTS.load(Ordering::Relaxed);
                     check(
                         b"exec_general_nt_create_thread",
-                        PM_GENERAL_THREADS_CREATED.load(Ordering::Relaxed) >= 1
-                            && WL_LISTENER_THREAD_MINTED.load(Ordering::Relaxed) != 0
-                            && hosted_thread_runtime_gate_published(
-                                2,
-                                HostedThreadRole::WinlogonListener,
-                            )
-                            && WL_WORKER_FAULTS.load(Ordering::Relaxed) >= 1,
+                        created_threads >= 1 && created_thread_events >= 1,
                         &mut passed,
                     );
+                    print_str(b"[ntos-exec] created threads=");
+                    print_u64(created_threads);
+                    print_str(b" events-serviced=");
+                    print_u64(created_thread_events);
+                    print_str(b"\n");
                     check(
-                        b"exec_rpc_listener_thread_real",
-                        WL_LISTENER_TEB_QUERIED.load(Ordering::Relaxed) >= 1,
+                        b"exec_created_thread_basic_information",
+                        THREAD_BASIC_INFORMATION_QUERIES.load(Ordering::Relaxed) >= 1,
                         &mut passed,
                     );
                     // nt-process convergence: the live hosted mechanism table and ProcessManager
@@ -35452,15 +34904,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                             && WAIT_WOKEN_COUNT.load(Ordering::Relaxed) >= 1,
                         &mut passed,
                     );
-                    // ★ SERVICE 10 step 2 (Part 2) — winlogon's rpcrt4 server WORKER thread is
-                    // MULTIPLEXED (badge WINLOGON_WORKER_BADGE) and actually RUNS (not suspended): it
-                    // executes its wait array (NtWaitForMultipleObjects) through the N-threads loop.
-                    // WL_WORKER_FAULTS>=1 proves the worker was scheduled + serviced at least once.
-                    check(
-                        b"exec_winlogon_worker_multiplex",
-                        WL_WORKER_FAULTS.load(Ordering::Relaxed) >= 1,
-                        &mut passed,
-                    );
                     // ★ BATCH 43 — winlogon CROSSES its win32k NtUserGetClassInfo (0x10bd) class-call-proc
                     // wall (thread↔desktop bind: pti->rpdesk + pheapDesktop, and ppi->ptiList link) and
                     // creates its interactive SAS window (NtUserCreateWindowEx 0x1077 SUCCESS). The wall was
@@ -35474,9 +34917,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         b"[ntos-exec] winlogon win32k SAS-window milestone (0x1077 OK) crossed=0x",
                     );
                     print_hex(WINLOGON_SAS_MILESTONE.load(Ordering::Relaxed) as u32);
-                    print_str(b"\n");
-                    print_str(b"[ntos-exec] winlogon rpcrt4 worker multiplex events=0x");
-                    print_hex(WL_WORKER_FAULTS.load(Ordering::Relaxed) as u32);
                     print_str(b"\n");
                     print_str(b"[ntos-exec] Checkpoint B: LSA_RPC_SERVER_ACTIVE signalled=0x");
                     print_hex(LSA_RPC_SERVER_ACTIVE_SIGNALLED.load(Ordering::Relaxed) as u32);

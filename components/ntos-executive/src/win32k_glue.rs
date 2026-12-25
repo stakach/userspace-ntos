@@ -2528,17 +2528,7 @@ pub(crate) unsafe fn take_matching_published_win32k_context(
 
 const CALLBACK_ROLE_NONE: u32 = 0;
 const CALLBACK_ROLE_MAIN: u32 = 1;
-const CALLBACK_ROLE_CSR_API: u32 = 3;
-const CALLBACK_ROLE_CSR_SB_API: u32 = 4;
-const CALLBACK_ROLE_WINLOGON_LISTENER: u32 = 5;
-const CALLBACK_ROLE_SERVICES_LISTENER: u32 = 6;
-const CALLBACK_ROLE_LSASS_LISTENER: u32 = 8;
-const CALLBACK_ROLE_LSASS_LISTENER2: u32 = 9;
-const CALLBACK_ROLE_LSASS_LISTENER3: u32 = 10;
 const CALLBACK_ROLE_TP_WORKER_BASE: u32 = 0x1000;
-const CALLBACK_ROLE_WINLOGON_WORKER_BASE: u32 = 0x2000;
-const CALLBACK_ROLE_SCM_WORKER_SLOT_BASE: u32 = 0x3000;
-const CALLBACK_ROLE_LSA_WORKER_SLOT_BASE: u32 = 0x4000;
 const CALLBACK_ROLE_SLOT_MASK: u32 = 0x0fff;
 
 fn callback_runtime_role_code(role: Option<HostedThreadRole>) -> u32 {
@@ -2547,28 +2537,6 @@ fn callback_runtime_role_code(role: Option<HostedThreadRole>) -> u32 {
         Some(HostedThreadRole::TpWorker { slot }) if slot <= CALLBACK_ROLE_SLOT_MASK as usize => {
             CALLBACK_ROLE_TP_WORKER_BASE | slot as u32
         }
-        Some(HostedThreadRole::ScmWorkerSlot { slot })
-            if slot <= CALLBACK_ROLE_SLOT_MASK as usize =>
-        {
-            CALLBACK_ROLE_SCM_WORKER_SLOT_BASE | slot as u32
-        }
-        Some(HostedThreadRole::LsaWorkerSlot { slot })
-            if slot <= CALLBACK_ROLE_SLOT_MASK as usize =>
-        {
-            CALLBACK_ROLE_LSA_WORKER_SLOT_BASE | slot as u32
-        }
-        Some(HostedThreadRole::CsrApi) => CALLBACK_ROLE_CSR_API,
-        Some(HostedThreadRole::CsrSbApi) => CALLBACK_ROLE_CSR_SB_API,
-        Some(HostedThreadRole::WinlogonListener) => CALLBACK_ROLE_WINLOGON_LISTENER,
-        Some(HostedThreadRole::WinlogonWorker { slot })
-            if slot <= CALLBACK_ROLE_SLOT_MASK as usize =>
-        {
-            CALLBACK_ROLE_WINLOGON_WORKER_BASE | slot as u32
-        }
-        Some(HostedThreadRole::ServicesListener) => CALLBACK_ROLE_SERVICES_LISTENER,
-        Some(HostedThreadRole::LsassListener) => CALLBACK_ROLE_LSASS_LISTENER,
-        Some(HostedThreadRole::LsassListener2) => CALLBACK_ROLE_LSASS_LISTENER2,
-        Some(HostedThreadRole::LsassListener3) => CALLBACK_ROLE_LSASS_LISTENER3,
         _ => CALLBACK_ROLE_NONE,
     }
 }
@@ -2576,30 +2544,8 @@ fn callback_runtime_role_code(role: Option<HostedThreadRole>) -> u32 {
 fn callback_runtime_role_from_code(code: u32) -> Option<HostedThreadRole> {
     match code {
         CALLBACK_ROLE_MAIN => Some(HostedThreadRole::Main),
-        CALLBACK_ROLE_CSR_API => Some(HostedThreadRole::CsrApi),
-        CALLBACK_ROLE_CSR_SB_API => Some(HostedThreadRole::CsrSbApi),
-        CALLBACK_ROLE_WINLOGON_LISTENER => Some(HostedThreadRole::WinlogonListener),
-        CALLBACK_ROLE_SERVICES_LISTENER => Some(HostedThreadRole::ServicesListener),
-        CALLBACK_ROLE_LSASS_LISTENER => Some(HostedThreadRole::LsassListener),
-        CALLBACK_ROLE_LSASS_LISTENER2 => Some(HostedThreadRole::LsassListener2),
-        CALLBACK_ROLE_LSASS_LISTENER3 => Some(HostedThreadRole::LsassListener3),
         code if code & !CALLBACK_ROLE_SLOT_MASK == CALLBACK_ROLE_TP_WORKER_BASE => {
             Some(HostedThreadRole::TpWorker {
-                slot: (code & CALLBACK_ROLE_SLOT_MASK) as usize,
-            })
-        }
-        code if code & !CALLBACK_ROLE_SLOT_MASK == CALLBACK_ROLE_SCM_WORKER_SLOT_BASE => {
-            Some(HostedThreadRole::ScmWorkerSlot {
-                slot: (code & CALLBACK_ROLE_SLOT_MASK) as usize,
-            })
-        }
-        code if code & !CALLBACK_ROLE_SLOT_MASK == CALLBACK_ROLE_LSA_WORKER_SLOT_BASE => {
-            Some(HostedThreadRole::LsaWorkerSlot {
-                slot: (code & CALLBACK_ROLE_SLOT_MASK) as usize,
-            })
-        }
-        code if code & !CALLBACK_ROLE_SLOT_MASK == CALLBACK_ROLE_WINLOGON_WORKER_BASE => {
-            Some(HostedThreadRole::WinlogonWorker {
                 slot: (code & CALLBACK_ROLE_SLOT_MASK) as usize,
             })
         }
@@ -3424,22 +3370,7 @@ fn callback_client_owner_pi(client: crate::spawn_hosts::UserCallbackClient) -> O
     if client.top_badge != 0 && client.badge == client.top_badge {
         return Some(pi);
     }
-    match client.role {
-        Some(
-            HostedThreadRole::Main
-            | HostedThreadRole::CsrApi
-            | HostedThreadRole::CsrSbApi
-            | HostedThreadRole::WinlogonListener
-            | HostedThreadRole::WinlogonWorker { .. }
-            | HostedThreadRole::ServicesListener
-            | HostedThreadRole::ScmWorkerSlot { .. }
-            | HostedThreadRole::LsassListener
-            | HostedThreadRole::LsassListener2
-            | HostedThreadRole::LsassListener3
-            | HostedThreadRole::LsaWorkerSlot { .. },
-        ) => Some(pi),
-        _ => None,
-    }
+    (client.role == Some(HostedThreadRole::Main)).then_some(pi)
 }
 
 fn callback_client_has_process_role(

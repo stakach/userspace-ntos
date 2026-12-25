@@ -232,10 +232,6 @@ fn diagnostic_and_operational_frontiers_use_their_respective_role_sources() {
         assert!(!operational.calls.iter().any(|call| call == "live_hosted_pi_for_observation_role"),
             "{name} cannot use a catalog observation to keep the guest alive");
     }
-    let operational = audit(function(&file, "live_process_context_for_role"));
-    assert!(operational.methods.iter().any(|name| name == "unique_live_execution_target"),
-        "worker ownership needs one committed running process, never the first catalog match");
-    assert!(!operational.calls.iter().any(|name| name == "hosted_pi_for_role"));
     let runtime = syn::parse_file(RUNTIME).unwrap();
     let binding = audit(function(&runtime, "runtime_for_image"));
     assert!(binding.calls.iter().any(|name| name == "spawned_signal_for_pi"),
@@ -243,14 +239,11 @@ fn diagnostic_and_operational_frontiers_use_their_respective_role_sources() {
 }
 
 #[test]
-fn missing_live_worker_owner_aborts_the_unentered_publication() {
+fn a_refused_local_thread_spawn_aborts_the_unentered_publication() {
     let file = syn::parse_file(SERVICE).unwrap();
-    let multiplexed = audit(function(&file, "spawn_requested_multiplexed_thread"));
     let local = audit(function(&file, "spawn_requested_local_thread"));
-    for (name, branch) in [("multiplexed", multiplexed), ("winlogon", local)] {
-        assert!(branch.methods.iter().any(|method| method == "abort_unbuilt_hosted_thread_request"),
-            "{name} must retire its exact unentered publication when no unique owner exists");
+    for method in ["abort_unbuilt_hosted_thread_request", "abort_hosted_thread_publication"] {
+        assert!(local.methods.iter().any(|name| name == method),
+            "a refused spawn must retire its exact unentered publication with {method}");
     }
-    assert!(!SERVICE.contains("hosted EPROCESS missing before multiplexed thread spawn"));
-    assert!(!SERVICE.contains("winlogon EPROCESS missing before worker spawn"));
 }

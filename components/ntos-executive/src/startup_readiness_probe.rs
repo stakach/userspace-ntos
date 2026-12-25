@@ -18,11 +18,9 @@ const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 5] = [
     (nt_exe_image::HostedProcessRole::NativeSession, b"smss"),
 ];
 
-const WINLOGON_WORKER_SLOT: usize = ROLES.len();
-
 static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static mut ROSTER: Option<StartupThreadSampleRoster<HostedThreadRole, { WINLOGON_WORKER_SLOT + 1 }>> = None;
+static mut ROSTER: Option<StartupThreadSampleRoster<HostedThreadRole, { ROLES.len() }>> = None;
 static mut LAST_WINLOGON_FAULT: Option<WinlogonFaultWitness> = None;
 static mut PROBED_WINLOGON_FAULT: Option<WinlogonFaultWitness> = None;
 static mut WINLOGON_BINDING_PROBES: u8 = 0;
@@ -57,7 +55,6 @@ pub(crate) fn maybe_sample(now_100ns: u64) {
         for (index, (role, label)) in ROLES.into_iter().enumerate() {
             sample_role(index, role, label, now_100ns);
         }
-        sample_winlogon_worker(now_100ns);
     }
 }
 
@@ -314,82 +311,6 @@ fn reply_slot_state_code(state: nt_component_suspension::RootReplySlotState) -> 
         RootReplySlotState::Used => 4,
         RootReplySlotState::Quarantined => 5,
     }
-}
-
-/// Sample the published GUI status worker, whose signal releases winlogon's
-/// startup wait. The worker is selected by its runtime role, never by a TID.
-unsafe fn sample_winlogon_worker(now: u64) {
-    const ROLE: HostedThreadRole = HostedThreadRole::WinlogonWorker { slot: 1 };
-
-    let Ok(handler_ptr) = service_sec_image::registry_live_handler_pointer() else { return; };
-    let ((target, process), binding, lifetime, object_wait) = {
-        let handler = &*handler_ptr;
-        let Some((target, process)) = handler.unique_live_execution_target(
-            nt_exe_image::HostedProcessRole::InteractiveLogon,
-        ) else { return; };
-        let Some((binding, lifetime)) = handler.hosted_role_thread_sample_owner(target.pi, ROLE)
-            else { return; };
-        if binding.process != process { return; }
-        let object_wait = object_wait::object_waiter_oldest_unselected_exact_for_thread(
-            target.pi, process, binding.tid, now,
-        );
-        ((target, process), binding, lifetime, object_wait)
-    };
-    let ordinal = {
-        let roster = &mut *core::ptr::addr_of_mut!(ROSTER);
-        if roster.is_none() {
-            *roster = StartupThreadSampleRoster::new(INTERVAL_100NS, SAMPLES_PER_ROLE);
-        }
-        let Some(ordinal) = roster.as_mut().and_then(|roster| roster.claim_for_role(
-            WINLOGON_WORKER_SLOT, ROLE, Some(binding), Some(lifetime), now,
-        )) else { return; };
-        ordinal
-    };
-
-    // Reading registers uses the executive IPC buffer and can run native work.
-    let _message = ipc_message::SavedMessageBuffer::capture();
-    let mut regs = [0u64; 20];
-    let valid = win32k_glue::tcb_read_regs20_checked(binding.tcb, &mut regs);
-    let handler = &*handler_ptr;
-    if handler.unique_live_execution_target(nt_exe_image::HostedProcessRole::InteractiveLogon)
-        != Some((target, process))
-        || handler.hosted_role_thread_sample_owner(target.pi, ROLE) != Some((binding, lifetime))
-    { return; }
-    let exact_wait = object_wait.and_then(|(identity, record, age)| {
-        object_wait::object_waiter_exact_unselected_for_thread(
-            identity, target.pi, process, binding.tid, record.sequence,
-        ).map(|current| (current, age))
-    });
-    let process_generation = match process.generation {
-        nt_types::ProcessGeneration::Hosted(generation)
-        | nt_types::ProcessGeneration::Temporary(generation) => generation,
-    };
-    print_str(b"[startup-worker-sample] role=winlogon-worker/1 n/t-ms/pi/pid/pgen/tid/tgen/badge/tcb/wait-seq/object/age-ms/parked/regs-valid=");
-    for (position, value) in [
-        ordinal, now / 10_000, target.pi as u64, u64::from(process.pid),
-        process_generation, binding.tid, lifetime.generation(), binding.badge, binding.tcb,
-        exact_wait.map_or(0, |(record, _)| record.sequence),
-        exact_wait.map_or(0, |(record, _)| record.objects[0].raw()),
-        exact_wait.map_or(0, |(_, age)| age / 10_000),
-        u64::from(thread_wait_state_badge_parked(binding.badge)), u64::from(valid),
-    ].into_iter().enumerate() {
-        if position != 0 { print_str(b"/"); }
-        print_u64(value);
-    }
-    if valid {
-        print_str(b" rip=0x"); print_hex_u64(regs[0]);
-        print_str(b" rsp=0x"); print_hex_u64(regs[1]);
-        print_str(b" rax=0x"); print_hex_u64(regs[3]);
-    }
-    if let Some(site) = thread_wait_state_badge_park_site(binding.badge) {
-        print_str(b" first-park-site="); print_str(site.file().as_bytes());
-        print_str(b":"); print_u64(u64::from(site.line()));
-    }
-    print_str(b"\n");
-    if let Some((record, age)) = exact_wait {
-        print_exact_wait_target(handler, process_generation, lifetime.generation(), record, age);
-    }
-    win32k_glue::trace_hosted_tcb_debug_state(b"startup-worker-sample", binding.tcb, 0);
 }
 
 /// One finite role-validated sample of the exact, still-unselected wait owner.

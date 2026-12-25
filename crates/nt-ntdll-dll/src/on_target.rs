@@ -8368,7 +8368,6 @@ unsafe fn exit_work_pool_thread(
     unsafe { terminate_current_pool_thread(status) }
 }
 
-#[export_name = "RtlpWorkerThread"]
 pub unsafe extern "system" fn rtlp_worker_thread(parameter: *mut c_void) -> u32 {
     if parameter.is_null()
         || !unsafe { nt_rtl_work_item::WorkerStartLatch::acknowledge_parameter(parameter) }
@@ -8514,7 +8513,6 @@ unsafe fn finish_completion_worker_unexpected_exit(id: nt_rtl_work_item::WorkerI
     }
 }
 
-#[export_name = "RtlpCompletionWorkerThread"]
 pub unsafe extern "system" fn rtlp_completion_worker_thread(parameter: *mut c_void) -> u32 {
     if parameter.is_null() {
         unsafe { terminate_current_pool_thread(STATUS_INVALID_PARAMETER_U32) };
@@ -8561,7 +8559,7 @@ pub unsafe extern "system" fn rtlp_completion_worker_thread(parameter: *mut c_vo
 #[used]
 pub static ON_TARGET_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = on_target_export_anchor;
 
-/// Retain private on-target entrypoints that the executive discovers from ntdll's export table.
+/// Retain the thread-pool worker entry points, which only started threads reach.
 ///
 /// # Safety
 /// Never called; it only takes export addresses so linker DCE keeps the symbols.
