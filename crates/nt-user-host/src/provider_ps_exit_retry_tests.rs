@@ -155,3 +155,77 @@ fn replacement_process_thread_badge_or_tcb_cannot_claim_the_row() {
         assert_eq!(rows.exact(replacement, 0x8000), None);
     }
 }
+
+fn returned(value: u64) -> Win32kDispatchWithReceipt {
+    Win32kDispatchWithReceipt {
+        outcome: Win32kDispatchOutcome::Known { value, completed: true },
+        dispatch_return: None, pre_entry_busy: None,
+    }
+}
+
+#[test]
+fn a_thread_exit_refused_before_entry_is_kept_until_it_returns() {
+    let (_, _, caller) = owner();
+    let mut rows = PsExitRetries::new();
+    rows.prepare_thread(caller, 0x9000).unwrap();
+    assert_eq!(rows.ready_identity(true), None, "nothing was refused yet");
+    let first = identity(caller, 301);
+    assert_eq!(rows.observe_thread_dispatch(caller, 0x9000, first,
+        busy(Some(first)), false, false), Ok(PsThreadExitOutcome::NoEffectBusy));
+    let sequence = rows.ready_identity(true);
+    assert!(sequence.is_some());
+    assert_eq!(rows.ready_identity(false), None);
+
+    rows.prepare_thread(caller, 0x9000).unwrap();
+    let second = identity(caller, 302);
+    assert_eq!(rows.observe_thread_dispatch(caller, 0x9000, second,
+        busy(Some(second)), false, false), Ok(PsThreadExitOutcome::NoEffectBusy));
+    assert_eq!(rows.ready_identity(true), sequence,
+        "a repeated refusal must not create an unlimited root-poll identity");
+
+    rows.prepare_thread(caller, 0x9000).unwrap();
+    assert_eq!(rows.observe_thread_dispatch(caller, 0x9000, identity(caller, 303),
+        returned(0), true, true), Ok(PsThreadExitOutcome::Exited));
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn an_entered_uncertain_or_refused_thread_exit_is_never_repeated() {
+    let (_, _, caller) = owner();
+    let named = identity(caller, 311);
+    for (observed, entered, outcome) in [
+        (busy(None), false, PsThreadExitOutcome::Entered),
+        (busy(Some(identity(caller, 312))), false, PsThreadExitOutcome::Entered),
+        (busy(Some(named)), true, PsThreadExitOutcome::Entered),
+        (returned(0xc000_0001), true, PsThreadExitOutcome::Refused(0xc000_0001)),
+    ] {
+        let mut rows = PsExitRetries::new();
+        rows.prepare_thread(caller, 0x9000).unwrap();
+        assert_eq!(rows.observe_thread_dispatch(
+            caller, 0x9000, named, observed, entered, false), Ok(outcome));
+        assert_eq!(rows.ready_identity(true), None);
+        assert!(rows.is_empty());
+    }
+}
+
+#[test]
+fn each_thread_of_a_process_owns_its_own_refused_exit() {
+    let (mut pm, binding, caller) = owner();
+    let tid = pm.create_thread(binding.process.pid, 0x2000, 0, false).unwrap();
+    let peer = ProviderLogicalCaller::capture(
+        ThreadBinding { tid: u64::from(tid), badge: 52, tcb: 0x1300, ..binding },
+        pm.thread_lifetime(tid).unwrap(),
+    ).unwrap();
+    let mut rows = PsExitRetries::new();
+    for (caller, expected, dispatch) in [(caller, 0x9000, 321), (peer, 0xa000, 322)] {
+        rows.prepare_thread(caller, expected).unwrap();
+        let named = identity(caller, dispatch);
+        assert_eq!(rows.observe_thread_dispatch(caller, expected, named,
+            busy(Some(named)), false, false), Ok(PsThreadExitOutcome::NoEffectBusy));
+    }
+    assert_eq!(rows.nth_refused_thread(0), Some((caller, 0x9000)));
+    assert_eq!(rows.nth_refused_thread(1), Some((peer, 0xa000)));
+    rows.retire_thread(caller, 0x9000);
+    assert_eq!(rows.nth_refused_thread(0), Some((peer, 0xa000)));
+    assert_eq!(rows.nth_refused_thread(1), None);
+}

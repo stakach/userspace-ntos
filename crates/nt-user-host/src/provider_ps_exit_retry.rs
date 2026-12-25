@@ -1,4 +1,4 @@
-//! Exact ownership of a Ps PROCESS_EXIT refused before provider entry.
+//! Exact ownership of a Ps PROCESS_EXIT or THREAD_EXIT refused before provider entry.
 //!
 //! The Win32 job removal precedes PROCESS_EXIT and may already have completed when the
 //! singleton win32k page refuses the latter. Keep that phase and the terminated caller's
@@ -65,15 +65,36 @@ pub struct PsExitRetry {
     pub sequence: u64,
 }
 
-/// One row per exact terminating process generation. Insertion reserves before job removal.
+/// What one THREAD_EXIT dispatch did. No other effect precedes it, so unlike PROCESS_EXIT it
+/// has no phase to resume: only a refusal that proves no entry is kept and sent again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PsThreadExitOutcome {
+    Exited,
+    NoEffectBusy,
+    /// Entered or uncertain; the retained Ps callout owner holds any later return.
+    Entered,
+    Refused(u32),
+}
+
+#[derive(Clone, Copy)]
+struct PsThreadExitRetry {
+    caller: ProviderLogicalCaller,
+    expected_w32thread: u64,
+    refused: bool,
+    sequence: u64,
+}
+
+/// One row per exact terminating process generation, and one per exact thread whose exit is
+/// being sent. Insertion reserves before any effect.
 pub struct PsExitRetries {
     rows: Vec<PsExitRetry>,
+    threads: Vec<PsThreadExitRetry>,
     next_sequence: u64,
 }
 
 impl PsExitRetries {
     pub const fn new() -> Self {
-        Self { rows: Vec::new(), next_sequence: 1 }
+        Self { rows: Vec::new(), threads: Vec::new(), next_sequence: 1 }
     }
 
     pub fn prepare(
@@ -88,14 +109,80 @@ impl PsExitRetries {
             };
         }
         self.rows.try_reserve(1).map_err(|_| PsExitError::Capacity)?;
-        let sequence = self.next_sequence;
-        self.next_sequence = self.next_sequence.saturating_add(1);
+        let sequence = self.take_sequence();
         self.rows.push(PsExitRetry {
             caller, expected_w32process, phase: PsExitPhase::MembershipPending,
             last_pre_entry_busy: None, sequence,
         });
         Ok(PsExitPhase::MembershipPending)
     }
+
+    fn take_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence.saturating_add(1);
+        sequence
+    }
+
+    fn thread_index(&self, caller: ProviderLogicalCaller, expected_w32thread: u64)
+        -> Option<usize>
+    {
+        self.threads.iter().position(|row| row.caller == caller
+            && row.expected_w32thread == expected_w32thread)
+    }
+
+    /// Reserve the row that keeps a refusal, before the THREAD_EXIT is sent.
+    pub fn prepare_thread(
+        &mut self, caller: ProviderLogicalCaller, expected_w32thread: u64,
+    ) -> Result<(), PsExitError> {
+        if expected_w32thread == 0 { return Err(PsExitError::ForeignCaller); }
+        if self.thread_index(caller, expected_w32thread).is_some() { return Ok(()); }
+        self.threads.try_reserve(1).map_err(|_| PsExitError::Capacity)?;
+        let sequence = self.take_sequence();
+        self.threads.push(PsThreadExitRetry {
+            caller, expected_w32thread, refused: false, sequence,
+        });
+        Ok(())
+    }
+
+    /// Classify one THREAD_EXIT against its own provisional identity. Only a refusal before
+    /// publication keeps the row, and with it the right to send the exit again.
+    pub fn observe_thread_dispatch(
+        &mut self, caller: ProviderLogicalCaller, expected_w32thread: u64,
+        expected_dispatch: SharedPageProvisionalIdentity,
+        observed: Win32kDispatchWithReceipt, provider_entered: bool,
+        dispatch_context_present: bool,
+    ) -> Result<PsThreadExitOutcome, PsExitError> {
+        let index = self.thread_index(caller, expected_w32thread).ok_or(PsExitError::Missing)?;
+        let no_effect = dispatch_names_caller(expected_dispatch, caller)
+            && observed.no_effect_busy_for(
+                expected_dispatch, provider_entered, dispatch_context_present,
+            ).is_some();
+        if no_effect {
+            self.threads[index].refused = true;
+            return Ok(PsThreadExitOutcome::NoEffectBusy);
+        }
+        self.threads.swap_remove(index);
+        Ok(match observed.outcome {
+            Win32kDispatchOutcome::Known { value: 0, completed: true } =>
+                PsThreadExitOutcome::Exited,
+            Win32kDispatchOutcome::Known { value, completed: true } =>
+                PsThreadExitOutcome::Refused(value as u32),
+            _ => PsThreadExitOutcome::Entered,
+        })
+    }
+
+    pub fn nth_refused_thread(&self, index: usize) -> Option<(ProviderLogicalCaller, u64)> {
+        self.threads.iter().filter(|row| row.refused).nth(index)
+            .map(|row| (row.caller, row.expected_w32thread))
+    }
+
+    pub fn retire_thread(&mut self, caller: ProviderLogicalCaller, expected_w32thread: u64) {
+        if let Some(index) = self.thread_index(caller, expected_w32thread) {
+            self.threads.swap_remove(index);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() && self.threads.is_empty() }
 
     pub fn exact(&self, caller: ProviderLogicalCaller, expected_w32process: u64)
         -> Option<PsExitRetry>
@@ -202,7 +289,9 @@ impl PsExitRetries {
     /// Stable across repeated refusals; a root receive polls once, then waits for a real
     /// page-owner transition. A new row has a new sequence.
     pub fn ready_identity(&self, shared_page_free: bool) -> Option<u64> {
-        shared_page_free.then(|| self.next_no_effect_retry().map(|row| row.sequence)).flatten()
+        if !shared_page_free { return None; }
+        let thread = self.threads.iter().find(|row| row.refused).map(|row| row.sequence);
+        self.next_no_effect_retry().map(|row| row.sequence).or(thread)
     }
 
     pub fn retire(

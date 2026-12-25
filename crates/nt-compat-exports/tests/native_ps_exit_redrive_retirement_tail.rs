@@ -11,7 +11,7 @@ const SOURCE: &str = include_str!("../../../components/ntos-executive/src/kernel
 
 #[test]
 fn pre_entry_redrive_completes_the_process_retirement_tail() {
-    let start = SOURCE.find("unsafe fn exact_process_exit_caller(")
+    let start = SOURCE.find("unsafe fn exact_caller_live(")
         .expect("native exact caller check");
     let end = SOURCE[start..].find("\n/// Lifecycle lines are capped")
         .expect("end of native pre-entry redrive") + start;
@@ -45,6 +45,7 @@ const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const W32PROCESS: u64 = 0x1234;
+const W32THREAD: u64 = 0x5678;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ProcessIdentity { pid: u32, generation: u64 }
@@ -75,13 +76,19 @@ const OWNER: ProviderLogicalCaller = ProviderLogicalCaller {
 enum PsExitPhase { MembershipNoEffectBusy, ProviderNoEffectBusy, MembershipUncertain, ProviderEntered }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RetryRow { caller: ProviderLogicalCaller, expected_w32process: u64, phase: PsExitPhase }
-struct RetryLedger { rows: Vec<RetryRow> }
+struct RetryLedger { rows: Vec<RetryRow>, threads: Vec<(ProviderLogicalCaller, u64)> }
 impl RetryLedger {
     fn len(&self) -> usize { self.rows.len() }
     fn nth(&self, index: usize) -> Option<RetryRow> { self.rows.get(index).copied() }
+    fn nth_refused_thread(&self, index: usize) -> Option<(ProviderLogicalCaller, u64)> {
+        self.threads.get(index).copied()
+    }
+    fn retire_thread(&mut self, caller: ProviderLogicalCaller, expected: u64) {
+        self.threads.retain(|row| *row != (caller, expected));
+    }
 }
-static mut PRE_ENTRY_PROCESS_EXITS: RetryLedger = RetryLedger { rows: Vec::new() };
-unsafe fn ledger() -> &'static mut RetryLedger { &mut *std::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS) }
+static mut PRE_ENTRY_EXITS: RetryLedger = RetryLedger { rows: Vec::new(), threads: Vec::new() };
+unsafe fn ledger() -> &'static mut RetryLedger { &mut *std::ptr::addr_of_mut!(PRE_ENTRY_EXITS) }
 unsafe fn retire_process_exit(caller: ProviderLogicalCaller, expected: u64) -> bool {
     let rows = &mut ledger().rows;
     let Some(index) = rows.iter().position(|row| row.caller == caller
@@ -98,10 +105,13 @@ impl RuntimeTable {
         self.runtime.as_ref().filter(|runtime| runtime.0.tid == tid)
     }
 }
-struct ProcessManager { process: ProcessIdentity, w32process: Option<u64>, lifetime: Option<ThreadLifetime> }
+struct ProcessManager { process: ProcessIdentity, w32process: Option<u64>, w32thread: Option<u64>, lifetime: Option<ThreadLifetime> }
 impl ProcessManager {
     fn process_win32(&self, pid: u32) -> Option<u64> {
         (pid == self.process.pid).then_some(self.w32process).flatten()
+    }
+    fn thread_win32(&self, tid: u32) -> Option<u64> {
+        (tid == OWNER.thread.tid).then_some(self.w32thread).flatten()
     }
     fn thread_lifetime(&self, tid: u32) -> Option<ThreadLifetime> {
         self.lifetime.filter(|lifetime| lifetime.tid == tid)
@@ -141,10 +151,11 @@ mod hosted_termination {
     pub unsafe fn reconcile(handler: &mut ExecNtHandler, caller: ProviderLogicalCaller) -> bool {
         // Model the real provider retirement: no progress leaves the typed owner in place;
         // terminal completion consumes the exact retry row and removes its runtime binding.
-        assert!(exact_process_exit_caller(handler, caller, W32PROCESS));
+        assert!(exact_caller_live(handler, caller));
         handler.effects.get_mut().push(Effect::Reconcile(caller));
         if !handler.retire_on_reconcile { return false; }
-        assert!(retire_process_exit(caller, W32PROCESS));
+        if ledger().threads.is_empty() { assert!(retire_process_exit(caller, W32PROCESS)); }
+        ledger().retire_thread(caller, W32THREAD);
         handler.thread_runtime.runtime = None;
         handler.pm.w32process = None;
         true
@@ -153,13 +164,22 @@ mod hosted_termination {
 
 fn reset(phase: PsExitPhase) -> ExecNtHandler {
     SHARED_PAGE_BUSY.store(false, Ordering::Relaxed);
-    unsafe { ledger().rows = vec![RetryRow { caller: OWNER, expected_w32process: W32PROCESS, phase }]; }
+    unsafe {
+        ledger().rows = vec![RetryRow { caller: OWNER, expected_w32process: W32PROCESS, phase }];
+        ledger().threads.clear();
+    }
     ExecNtHandler {
-        pm: ProcessManager { process: PROCESS, w32process: Some(W32PROCESS), lifetime: Some(OWNER.thread) },
+        pm: ProcessManager { process: PROCESS, w32process: Some(W32PROCESS), w32thread: Some(W32THREAD), lifetime: Some(OWNER.thread) },
         thread_runtime: RuntimeTable { runtime: Some(ThreadRuntime(OWNER.binding)) },
         retire_on_reconcile: true,
         effects: std::cell::RefCell::new(Vec::new()),
     }
+}
+/// The only thing left of the exited process is a THREAD_EXIT the busy page refused (#1130).
+fn reset_thread() -> ExecNtHandler {
+    let handler = reset(PsExitPhase::ProviderNoEffectBusy);
+    unsafe { *ledger() = RetryLedger { rows: Vec::new(), threads: vec![(OWNER, W32THREAD)] }; }
+    handler
 }
 "#;
 
@@ -235,5 +255,47 @@ fn nonretryable_or_still_busy_rows_do_not_start_retirement() {
     unsafe { redrive_pre_entry_process_exit(&mut handler); }
     assert_eq!(unsafe { ledger().nth(0) }.unwrap().phase, PsExitPhase::ProviderNoEffectBusy);
     assert!(handler.effects.borrow().is_empty());
+}
+
+#[test]
+fn a_refused_thread_exit_waits_for_the_page_then_finishes_the_process() {
+    let mut handler = reset_thread();
+    SHARED_PAGE_BUSY.store(true, Ordering::Relaxed);
+    unsafe { redrive_refused_thread_exit(&mut handler); }
+    assert!(handler.effects.borrow().is_empty());
+    assert_eq!(unsafe { ledger().threads.len() }, 1);
+
+    SHARED_PAGE_BUSY.store(false, Ordering::Relaxed);
+    unsafe { redrive_refused_thread_exit(&mut handler); }
+    assert!(unsafe { ledger().threads.is_empty() });
+    assert_eq!(*handler.effects.borrow(), [
+        Effect::Reconcile(OWNER), Effect::Delete(PROCESS), Effect::RefreshGates,
+    ]);
+}
+
+#[test]
+fn a_refused_thread_exit_is_tried_once_a_pass_and_keeps_its_owner() {
+    let mut handler = reset_thread();
+    handler.retire_on_reconcile = false;
+    unsafe { redrive_refused_thread_exit(&mut handler); }
+    assert_eq!(*handler.effects.borrow(), [Effect::Reconcile(OWNER)]);
+    assert_eq!(unsafe { ledger().threads.len() }, 1);
+}
+
+#[test]
+fn a_replaced_thread_or_w32thread_drops_the_refused_exit() {
+    for change in [
+        (|handler: &mut ExecNtHandler| handler.pm.w32thread = Some(W32THREAD + 1))
+            as fn(&mut ExecNtHandler),
+        |handler| handler.pm.lifetime.as_mut().unwrap().generation += 1,
+        |handler| handler.pm.process.generation += 1,
+        |handler| handler.thread_runtime.runtime = None,
+    ] {
+        let mut handler = reset_thread();
+        change(&mut handler);
+        unsafe { redrive_refused_thread_exit(&mut handler); }
+        assert!(unsafe { ledger().threads.is_empty() });
+        assert!(handler.effects.borrow().is_empty());
+    }
 }
 "#;
