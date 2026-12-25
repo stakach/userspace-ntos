@@ -2,6 +2,7 @@
 """Bounded CI KVM boot, gated on Explorer and a visible command result (#31, #440)."""
 
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -92,6 +93,8 @@ STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
 INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
+# When each part of the serial log arrived: seconds since launch, and the log's size then.
+LOG_TIMES = ROOT / "native-kvm-log-times.txt"
 # Guest memory as a file in RAM, for the reader of the kernel's debug ring.
 GUEST_MEMORY = Path("/dev/shm/native-kvm-guest-memory")
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
@@ -1104,6 +1107,12 @@ def read_vcpu_host_state(process_group, cpus, proc_root=Path("/proc")):
     return samples
 
 
+def huge_page_kib(smaps_rollup):
+    """How much of a process is mapped by huge pages, from anonymous and from shared memory."""
+    return {name: int(value) for name, value in re.findall(
+        r"^(AnonHugePages|ShmemPmdMapped): +([0-9]+) kB$", smaps_rollup, re.M)}
+
+
 def read_host_state(process_group):
     """Sample runner pressure and CPU consumed by the private QEMU process group."""
     state = {"load_average": os.getloadavg()}
@@ -1122,6 +1131,7 @@ def read_host_state(process_group):
         except OSError:
             state[name] = "unavailable"
     cpu_ticks = 0
+    huge_pages = collections.Counter()
     rss_pages = 0
     members = 0
     try:
@@ -1137,11 +1147,18 @@ def read_host_state(process_group):
             if exact_group != process_group:
                 continue  # A reused PID is not authority for the earlier ps snapshot.
             members += 1
+            try:
+                for name, kib in huge_page_kib(
+                        Path(f"/proc/{fields[0]}/smaps_rollup").read_text()).items():
+                    huge_pages[name] += kib
+            except OSError:
+                pass  # The process may have exited.
             cpu_ticks += ticks
             rss_pages += pages
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         state["process_error"] = str(error)
     state["group_members"] = members
+    state["huge_page_kib"] = dict(huge_pages)
     state["group_cpu_seconds"] = round(cpu_ticks / os.sysconf("SC_CLK_TCK"), 3)
     state["group_rss_mib"] = round(rss_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 1)
     return state
@@ -1300,6 +1317,7 @@ def main():
     STATIONARY_MARKER.unlink(missing_ok=True)
     POST_SETUP_IDLE_MARKER.unlink(missing_ok=True)
     INTERACTION_LOG.unlink(missing_ok=True)
+    LOG_TIMES.unlink(missing_ok=True)
     PHASE_TIMING.unlink(missing_ok=True)
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
@@ -1329,7 +1347,7 @@ def main():
         process = launch_guest(command, MICRO, log, host_stderr)
         debug_ring = None
         if debug_ring_requested:
-            debug_ring = DebugRingLog(GUEST_MEMORY, LOG, log)
+            debug_ring = DebugRingLog(GUEST_MEMORY, LOG, log, LOG_TIMES.open("w"))
             debug_ring.start()
         started = time.monotonic()
         deadline = started + args.seconds

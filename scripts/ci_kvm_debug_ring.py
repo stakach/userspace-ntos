@@ -4,11 +4,15 @@ A kernel built with `debug-ring` announces the ring once on its debug port and t
 more to the port, where every byte costs a VM exit. QEMU backs guest memory with a shared file,
 so this process reads the ring without stopping the guest. The layout is in rust-micro's
 `debug_ring.rs`: a count of all bytes ever written, and one page later the bytes.
+
+Each copy also records when it ran and where the log ended, so a pause in the log can be found
+and placed in time.
 """
 
 import mmap
 import re
 import threading
+import time
 
 HEADER_BYTES = 4096
 ANNOUNCEMENT = re.compile(rb"^\[debug-ring\] paddr=0x([0-9a-f]{16}) bytes=([0-9]+)\n", re.M)
@@ -27,8 +31,9 @@ def guest_memory_arguments(path, size):
 class DebugRingLog:
     """Append ring output to `output`, the descriptor that QEMU's port output also goes to."""
 
-    def __init__(self, memory_path, log_path, output):
+    def __init__(self, memory_path, log_path, output, times, clock=time.monotonic):
         self.memory_path, self.log_path, self.output = memory_path, log_path, output
+        self.times, self.clock, self.started = times, clock, clock()
         self.memory = None
         self.base = self.size = self.copied = self.lost = 0
         self.error = None
@@ -57,6 +62,8 @@ class DebugRingLog:
         if self.memory is None and not self._find():
             return
         written = self._written()
+        if written == self.copied:
+            return
         start = max(self.copied, written - self.size)
         first = self.base + HEADER_BYTES
         at, count = start % self.size, written - start
@@ -68,6 +75,8 @@ class DebugRingLog:
         self.lost += kept - self.copied
         self.output.write(data[kept - start:])
         self.output.flush()
+        self.times.write(f"{self.clock() - self.started:.2f} {self.output.tell()}\n")
+        self.times.flush()
         self.copied = written
 
     def _run(self):

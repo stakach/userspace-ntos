@@ -1,5 +1,6 @@
 """The KVM harness copies the kernel's memory ring into the serial log, whole and in order."""
 
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -41,7 +42,9 @@ class DebugRingLogTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.guest = Guest(folder.name)
         self.addCleanup(self.guest.log.close)
-        self.ring = DebugRingLog(self.guest.memory, Path(self.guest.log.name), self.guest.log)
+        self.times, self.now = io.StringIO(), 100.0
+        self.ring = DebugRingLog(self.guest.memory, Path(self.guest.log.name), self.guest.log,
+                                 self.times, clock=lambda: self.now)
         self.addCleanup(self.ring.close)
 
     def test_nothing_is_copied_before_the_kernel_announces_the_ring(self):
@@ -77,6 +80,19 @@ class DebugRingLogTests(unittest.TestCase):
             self.ring.copy()
         self.assertEqual(self.guest.serial(), early + text)
         self.assertIsNone(self.ring.failure())
+
+    def test_each_copy_records_its_time_and_where_the_log_ends(self):
+        self.guest.announce()
+        early = len(self.guest.serial())
+        self.guest.put(b"one\n")
+        self.now = 101.5
+        self.ring.copy()
+        self.now = 102.0
+        self.ring.copy()  # Nothing new, so no line.
+        self.guest.put(b"three\n")
+        self.now = 104.25
+        self.ring.copy()
+        self.assertEqual(self.times.getvalue(), f"1.50 {early + 4}\n4.25 {early + 10}\n")
 
     def test_an_overrun_is_a_failure_and_the_newest_bytes_are_kept(self):
         self.guest.announce()
