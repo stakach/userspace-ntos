@@ -79,12 +79,6 @@ pub(super) struct Parks {
     pub(super) crash_parked: u64,
     /// Which THREAD badges have already logged a `[parked]` fault line (see `park_and_log!`).
     pub(super) crash_logged: u64,
-    /// Cooperative-wait owner mask, derived from THREAD_WAIT_PARKED. Each deadline-less park
-    /// records the actual hosted thread badge; completion paths clear that badge when they
-    /// resume the stolen reply cap. A process contributes to this mask only when every live
-    /// hosted thread with a real TCB is parked, so ordinary worker churn no longer clears or
-    /// sets process liveness as a side effect.
-    pub(super) wait_parked: u64,
 }
 
 /// Diagnostic rings, the forward-progress watchdog and the wall-clock census.

@@ -70,14 +70,13 @@ impl LoopState<'_> {
             procs,
         );
         // QUIESCE: no live top-level process can still make forward progress → nothing left to
-        // serve. `wait_parked` counts too (matching every other quiesce site): a crash-park plus
+        // serve. A waiting process counts too (matching every other quiesce site): a crash-park plus
         // all-others-cooperatively-waiting leaves NO runnable signaler, so the next `recv` would
         // block forever. LSA readiness alone does not prove other processes have stopped.
-        if (live_top_badges(nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+        if !hosted_process_can_progress(nt_handler, lp.parks.crash_parked)
             && !pre_user_shell_frontier_pending(
                 nt_handler,
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
                 b"all-live-parked",
             )
             && !defer_quiesce_for_root_continuations(b"all-live-parked")
@@ -437,9 +436,9 @@ pub(super) unsafe fn dbgk_block_and_park(
     ControlFlow::Continue(blocked)
 }
 
-// mark_wait_parked!(pi): record the current hosted thread as blocked in a deadline-less wait, then
-// recompute which process owners have no runnable hosted threads left. If every live owner is now
-// crash-parked or wait-parked, QUIESCE (break -> the gate runs). `$ip` is the reported stop value.
+// mark_wait_parked!(pi): record the current hosted thread as blocked in a deadline-less wait. If no
+// process can make progress on its own any more, QUIESCE (break -> the gate runs). `$ip` is the
+// reported stop value.
 #[track_caller]
 pub(super) unsafe fn mark_wait_parked(
     parks: &mut Parks,
@@ -450,15 +449,7 @@ pub(super) unsafe fn mark_wait_parked(
     ip: u64,
 ) -> ControlFlow<Turn> {
     thread_wait_state_park_badge_waiting(nt_handler, badge);
-    parks.wait_parked = wait_parked_owner_mask(nt_handler);
-    trace_wait_owner_mask_after_mark(
-        nt_handler,
-        pi,
-        badge,
-        live_top_badges(nt_handler),
-        parks.crash_parked,
-        parks.wait_parked,
-    );
+    trace_wait_owner_mask_after_mark(nt_handler, pi, badge, parks.crash_parked);
     quiesce_if_all_live_parked(parks, nt_handler, exit, pi, ip)
 }
 
@@ -480,11 +471,10 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
     #[cfg(not(feature = "source-irp-integration"))]
     let source_irp_probe_outstanding = false;
     if !cfg!(feature = "mup-provider-kernel-only")
-        && (live_top_badges(nt_handler) & !(parks.crash_parked | parks.wait_parked)) == 0
+        && !hosted_process_can_progress(nt_handler, parks.crash_parked)
         && !pre_user_shell_frontier_pending(
             nt_handler,
             parks.crash_parked,
-            parks.wait_parked,
             b"all-live-waiting",
         )
         && !defer_quiesce_for_root_continuations(b"all-live-waiting")

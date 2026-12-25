@@ -4246,13 +4246,15 @@ unsafe fn defer_user_callback_return(
 
 unsafe fn take_ready_deferred_user_callback_return() -> Option<(usize, DeferredCallbackReturn)> {
     let table = &mut *core::ptr::addr_of_mut!(DEFERRED_CALLBACK_RETURNS);
+    // Rows are large and nearly always unused, so only a selected row is copied.
     for index in 0..DEFERRED_CALLBACK_RETURN_N {
-        let item = table[index];
+        let item = &table[index];
         if item.used && !item.processing && !item.quarantined {
             match win32k_glue::user_callback_return_readiness(item.pi, item.badge, item.tid) {
                 win32k_glue::UserCallbackReturnReadiness::Ready => {
+                    let selected = *item;
                     table[index].processing = true;
-                    return Some((index, item));
+                    return Some((index, selected));
                 }
                 win32k_glue::UserCallbackReturnReadiness::Fenced => {
                     // Keep the bound Reply, result source and frame for diagnosis. An
@@ -5121,7 +5123,6 @@ unsafe fn defer_quiesce_for_pending_hosted_ipc(nt_handler: &ExecNtHandler, site:
 unsafe fn progress_stall_deferral_snapshot(
     nt_handler: &ExecNtHandler,
     crash_parked: u64,
-    wait_parked: u64,
 ) -> Option<StallDeferralSnapshot> {
     if !win32k_callback_transport_idle() {
         let (active_depth, continuation_depth) = win32k_glue::user_callback_stack_depths();
@@ -5141,7 +5142,7 @@ unsafe fn progress_stall_deferral_snapshot(
             tail,
         });
     }
-    if interactive_shell_chrome_frontier_pending(nt_handler, crash_parked, wait_parked) {
+    if interactive_shell_chrome_frontier_pending(nt_handler, crash_parked) {
         let pi = live_hosted_pi_for_execution_role(
             nt_handler,
             nt_exe_image::HostedProcessRole::InteractiveShell,
@@ -5164,7 +5165,6 @@ unsafe fn trace_progress_stall_deferral(
     snapshot: StallDeferralSnapshot,
     nt_handler: &ExecNtHandler,
     crash_parked: u64,
-    wait_parked: u64,
 ) {
     match snapshot {
         StallDeferralSnapshot::UserCallbacks { .. } => {
@@ -5174,8 +5174,7 @@ unsafe fn trace_progress_stall_deferral(
             let _ = defer_quiesce_for_pending_hosted_ipc(nt_handler, b"progress-stall");
         }
         StallDeferralSnapshot::ExplorerChrome { .. } => {
-            let _ =
-                defer_quiesce_for_interactive_shell_chrome(nt_handler, crash_parked, wait_parked);
+            let _ = defer_quiesce_for_interactive_shell_chrome(nt_handler, crash_parked);
         }
     }
 }
@@ -10438,7 +10437,6 @@ fn interactive_shell_frontier_pi(nt_handler: &ExecNtHandler) -> Option<usize> {
 unsafe fn interactive_shell_chrome_frontier_pending(
     nt_handler: &ExecNtHandler,
     crash_parked: u64,
-    wait_parked: u64,
 ) -> bool {
     if explorer_chrome_runtime_milestones_reached() {
         return false;
@@ -10459,15 +10457,14 @@ unsafe fn interactive_shell_chrome_frontier_pending(
     if crash_parked & owner_bit != 0 {
         return false;
     }
-    owner_bit & !(crash_parked | wait_parked) != 0
+    owner_bit & !(crash_parked | wait_parked_owner_mask(nt_handler)) != 0
 }
 
 unsafe fn defer_quiesce_for_interactive_shell_chrome(
     nt_handler: &ExecNtHandler,
     crash_parked: u64,
-    wait_parked: u64,
 ) -> bool {
-    if !interactive_shell_chrome_frontier_pending(nt_handler, crash_parked, wait_parked) {
+    if !interactive_shell_chrome_frontier_pending(nt_handler, crash_parked) {
         return false;
     }
     let n = SHELL_CHROME_QUIESCE_DEFER_TRACE.fetch_add(1, Ordering::Relaxed);
@@ -10488,7 +10485,6 @@ unsafe fn defer_quiesce_for_interactive_shell_chrome(
 unsafe fn pre_user_shell_frontier_pending(
     nt_handler: &ExecNtHandler,
     crash_parked: u64,
-    wait_parked: u64,
     reason: &[u8],
 ) -> bool {
     if live_hosted_pi_for_execution_role(
@@ -10506,7 +10502,8 @@ unsafe fn pre_user_shell_frontier_pending(
     // Services may sit in normal finite NT waits while their idle worker loops poll IOCP/timeouts.
     // Those waiters are live, but they are not runnable work that should defer the interactive
     // login gate once the pre-user-shell path has otherwise gone idle.
-    let mut runnable_owners = runnable_top_badges(nt_handler) & !(crash_parked | wait_parked);
+    let mut runnable_owners =
+        runnable_top_badges(nt_handler) & !(crash_parked | wait_parked_owner_mask(nt_handler));
     if let Some(winlogon_badge) = live_hosted_pi_for_execution_role(
         nt_handler,
         nt_exe_image::HostedProcessRole::InteractiveLogon,
@@ -13077,7 +13074,7 @@ pub(crate) unsafe fn service_sec_image(
     // of every park site + the quiesce predicate. Load-bearing: moving a park's location/condition or
     // changing the quiesce logic can hang the boot (never quiesce) or quiesce EARLY (miss specs / skip
     // the desktop paint). The two helpers below (`park_and_log!` crash parks, `mark_wait_parked!`
-    // wakeable waits) + the `crash_parked`/`wait_parked` bitmasks ARE the unified park mechanism; the
+    // wakeable waits) + the `crash_parked` bitmask ARE the unified park mechanism; the
     // remaining direct-`break` sites are per-process steady-state predicates (notably the
     // LSA_RPC_SERVER_ACTIVE_SIGNALLED paint-ordering guard) intentionally kept distinct.
     // ★ FAULT ISOLATION (generalized park-and-log). An UNHANDLED / UNRECOVERABLE fault in ONE hosted
@@ -13144,7 +13141,7 @@ pub(crate) unsafe fn service_sec_image(
     receive_vspace::install(nt_handler.hosted_vspace_observer());
     let mut lp = LoopState {
         exit: LoopExit::new(),
-        parks: Parks { crash_parked, crash_logged: 0, wait_parked: 0 },
+        parks: Parks { crash_parked, crash_logged: 0 },
         msg: Message { badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0 },
         ingress: Ingress {
             fault_ep, receive_boundary: None,
@@ -21051,6 +21048,19 @@ fn owner_bit_for_badge(nt_handler: &ExecNtHandler, badge: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether some process could still act without being woken by another: it has a live thread that
+/// is not parked, and it is not one of the crashed owners. Stops at the first such process.
+fn hosted_process_can_progress(nt_handler: &ExecNtHandler, crash_parked: u64) -> bool {
+    const OWNER_THREAD_BADGE_SNAPSHOT: usize = 64;
+    let mut threads = [HostedThreadQuiesceRecord::empty(); OWNER_THREAD_BADGE_SNAPSHOT];
+    (0..MAX_PI).any(|pi| {
+        hosted_process_wait_snapshot(nt_handler, pi, &mut threads).is_some_and(|process| {
+            process.live && !process.all_parked && crash_parked & (1u64 << process.owner) == 0
+        })
+    })
+}
+
+/// The owners whose every live thread is parked in a wait.
 fn wait_parked_owner_mask(nt_handler: &ExecNtHandler) -> u64 {
     const OWNER_THREAD_BADGE_SNAPSHOT: usize = 64;
     let mut mask = 0u64;
@@ -21128,15 +21138,14 @@ fn trace_wait_owner_mask_after_mark(
     nt_handler: &ExecNtHandler,
     pi: usize,
     badge: u64,
-    live: u64,
     crash_parked: u64,
-    wait_parked: u64,
 ) {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     if n >= 320 {
         return;
     }
+    let (live, wait_parked) = (live_top_badges(nt_handler), wait_parked_owner_mask(nt_handler));
     const OWNER_THREAD_BADGE_SNAPSHOT: usize = 64;
     let mut threads = [HostedThreadQuiesceRecord::empty(); OWNER_THREAD_BADGE_SNAPSHOT];
     let snapshot = hosted_process_wait_snapshot(nt_handler, pi, &mut threads);
@@ -21224,9 +21233,7 @@ fn trace_smss_file_busy_wait(waiter: nt_io_manager::SynchronousFileWaiter) {
 fn trace_indefinite_wait_park(
     nt_handler: &ExecNtHandler,
     badge: u64,
-    live: u64,
     crash_parked: u64,
-    wait_parked: u64,
 ) {
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) >= 320 {
@@ -21250,11 +21257,11 @@ fn trace_indefinite_wait_park(
     print_str(b" top-level=");
     print_u64(pi_is_top_level(nt_handler, badge) as u64);
     print_str(b" live=0x");
-    print_hex_u64(live);
+    print_hex_u64(live_top_badges(nt_handler));
     print_str(b" crash=0x");
     print_hex_u64(crash_parked);
     print_str(b" wait=0x");
-    print_hex_u64(wait_parked);
+    print_hex_u64(wait_parked_owner_mask(nt_handler));
     print_str(b"\n");
 }
 
@@ -21268,7 +21275,7 @@ fn pi_is_top_level(nt_handler: &ExecNtHandler, badge: u64) -> bool {
 /// Used by the quiesce test: the boot has no forward progress possible once every live top-level
 /// process is crash-parked (so the loop's next `recv` would block on the fault-EP forever).
 #[inline]
-unsafe fn live_top_badges(nt_handler: &ExecNtHandler) -> u64 {
+fn live_top_badges(nt_handler: &ExecNtHandler) -> u64 {
     const OWNER_THREAD_BADGE_SNAPSHOT: usize = 64;
     let mut mask = 0u64;
     for pi in 0..MAX_PI {

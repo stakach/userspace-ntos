@@ -73,7 +73,7 @@ TEB to unblock `StartRpcServer`. The svc + lsass listeners are resumed/live.)
 
 The loop already handles cooperative parks and cross-thread wakeups for **events**:
 `NtWaitForSingleObject`/`MultipleObjects` park a caller (withhold the reply cap),
-and a later `NtSetEvent` from another thread wakes it (`wait_parked` bitmask,
+and a later `NtSetEvent` from another thread wakes it (the thread's parked state,
 `service_sec_image.rs:296-303,560-562`; `[wait] … -> WOKE 1 parked waiter(s)` in
 the log). This is the rpcrt4 two-thread handshake mechanism (main thread
 `SetEvent` wakes the worker parked on a wait-array).
@@ -117,19 +117,17 @@ changing its trigger condition, or altering the quiesce predicate can make the b
 hang (never quiesce → boot timeout, gate never runs) or quiesce EARLY (miss specs /
 skip the desktop paint). Treat all of this as a behaviour-preserving contract.**
 
-### The two quiesce state bitmasks (`service_sec_image.rs:303,312`)
+### The quiesce question (`service_sec_image.rs`)
 
-- **`crash_parked`** — top-level process badges (0/2/4/6/8) that hit an
-  UNRECOVERABLE crash (bad fault / unhandled syscall). A crash-parked process can
-  never run again.
-- **`wait_parked`** — top-level badges cooperatively parked in a WAKEABLE wait
-  (event / array / pipe / delay). A wait-parked process CAN be woken by a running
-  process's `NtSetEvent`/peer pipe write, so it stays "live" — UNLESS every live
-  process is now parked, in which case no signaler remains → deadlock → quiesce.
-  Cleared at loop-top when the owner produces an event (it's running again).
-
-`live_top_badges()` = the set of top-level processes that have been spawned. The
-core quiesce test is `(live_top_badges() & !(crash_parked | wait_parked)) == 0`.
+- **`crash_parked`** — top-level process badges that hit an UNRECOVERABLE crash (bad
+  fault / unhandled syscall). A crash-parked process can never run again. This is
+  the only stored mask.
+- **`hosted_process_can_progress(crash_parked)`** — whether some other process has a
+  live thread that is not parked in a wait. A process whose every thread waits (event /
+  array / pipe / delay) CAN be woken by a running process's `NtSetEvent`/peer pipe
+  write, so it stays live — UNLESS nobody can progress, in which case no signaler
+  remains → deadlock → quiesce. The answer is worked out from the threads' own states
+  when a park asks, and stops at the first process that can progress.
 
 ### The two consolidated park helpers (already the ONE mechanism)
 
@@ -140,8 +138,8 @@ core quiesce test is `(live_top_badges() & !(crash_parked | wait_parked)) == 0`.
   `continue`. **Every** crash park routes here: cpu-exception(3) `:719`,
   debug-exception(4) `:859`, null-deref `:981`, vmf-out `:1155`, fault-cap `:1164`,
   unhandled-syscall `:3393`, other-fault `:3646`.
-- **`mark_wait_parked!(pi, ip)`** (`:369`) — records a WAKEABLE cooperative wait in
-  `wait_parked` and breaks to the gate ONLY at true all-parked deadlock. Called by
+- **`mark_wait_parked!(pi, ip)`** (`:369`) — records a WAKEABLE cooperative wait
+  in the thread's own state and breaks to the gate ONLY at true all-parked deadlock. Called by
   every cooperative-park site (event/array/pipe waits + the server-listener park).
 
 The bespoke `wait_park` / `wait_park_multi` / `pipe_wait_park` / `delay_park`
