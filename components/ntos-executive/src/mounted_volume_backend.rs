@@ -1405,6 +1405,20 @@ impl MountedVolumeBackend {
             self.read_completions.borrow_mut().capture_range(irp.irp_id.raw(),
                 physical_mount.value(), file_id.raw(), geometry, first_cluster, offset,
                 expected, position).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            let held = self.read_completions.borrow_mut().complete_from_held(irp.irp_id.raw(),
+                |request| crate::driver_launch::held_installed_sector(physical_mount.value(), request));
+            if let Some((result, bytes)) = held {
+                if result != 0 { return Err(NtStatus(result)); }
+                ctx.system_buffer[..bytes.len()].copy_from_slice(&bytes);
+                if let Some((open, next)) = position {
+                    self.shares.get_mut(open).map_err(status)?.current_offset = next;
+                }
+                return Ok(DispatchOutcome::Completed {
+                    status: NtStatus::SUCCESS,
+                    information: bytes.len() as u64,
+                    file_context: None,
+                });
+            }
             crate::service_sec_image::request_mounted_native_timer_rearm();
             return Ok(DispatchOutcome::Pending);
         }
