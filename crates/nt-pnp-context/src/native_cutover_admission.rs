@@ -31,6 +31,11 @@ impl CutoverPhase {
         }
     }
 
+    /// The native driver does not serve this mount yet.
+    pub const fn takeover_pending(self) -> bool {
+        matches!(self, Self::Boot | Self::Draining | Self::NativeUnpublished)
+    }
+
     /// A video CREATE can write SYSTEM, so it needs boot admission or a published native route.
     pub const fn admit_video_create(self) -> bool {
         matches!(self, Self::Boot | Self::NativePublished)
@@ -115,6 +120,19 @@ mod tests {
         }
         assert!(CutoverPhase::Boot.admit_video_route_progress(false));
         assert!(CutoverPhase::NativePublished.admit_video_route_progress(false));
+    }
+
+    #[test]
+    fn a_takeover_is_pending_until_the_native_route_is_published() {
+        for phase in [
+            CutoverPhase::Boot,
+            CutoverPhase::Draining,
+            CutoverPhase::NativeUnpublished,
+        ] {
+            assert!(phase.takeover_pending(), "{phase:?}");
+        }
+        assert!(!CutoverPhase::NativePublished.takeover_pending());
+        assert!(!CutoverPhase::Unavailable.takeover_pending());
     }
 
     #[test]

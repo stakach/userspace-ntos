@@ -73,6 +73,15 @@ class DesktopGateTests(unittest.TestCase):
                 self.assertEqual(len(verdict.faults), 1)
                 self.assertTrue(verdict.faults[0].startswith(kind + ": "), verdict.faults)
 
+    def test_a_refused_paging_file_fails_the_boot(self):
+        # KVM 51826856144 passed twice without a paging file.
+        refused = (rb"[dbg] pid=12 tid=24 (base\system\smss\pagefile.c:536) SMSS:PFILE: "
+                   rb"NtCreatePagingFile(\??\C:\pagefile.sys, 0x7DC0A00, 0x7DC0A00) failed with C00000A3")
+        verdict = boot_verdict(BOOT + refused + b"\r\n" + SEALED, COMPLETE)
+        self.assertEqual(verdict.faults, [
+            r"paging file refused: NtCreatePagingFile(\??\C:\pagefile.sys, 0x7DC0A00, 0x7DC0A00) "
+            "failed with C00000A3"])
+
     def test_a_fault_before_the_seal_is_reported_with_the_missing_desktop(self):
         verdict = boot_verdict(BOOT + b"[provider-bugcheck] terminal\r\n", COMPLETE)
         self.assertFalse(verdict.passed)
