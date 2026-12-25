@@ -37,6 +37,7 @@ mod section_security;
 mod debug_object_security;
 pub mod se_exports;
 mod sid;
+pub mod driver_security_request;
 pub mod subject_context;
 pub mod source_create_security;
 pub mod hosted_token_projection;

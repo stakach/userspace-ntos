@@ -1,0 +1,81 @@
+use super::*;
+use crate::FILE_GENERIC_MAPPING;
+
+fn check<'a>(object: Option<&'a [u8]>) -> DriverSecurityRequest<'a> {
+    DriverSecurityRequest {
+        operation: DriverSecurityOperation::AccessCheck,
+        mode: ProcessorMode::UserMode,
+        desired_access: 0x12_0089,
+        previously_granted: 4,
+        mapping: FILE_GENERIC_MAPPING,
+        object,
+        creator: None,
+    }
+}
+
+#[test]
+fn a_request_survives_the_page_with_every_field() {
+    let mut page = [0xa5u8; 128];
+    for (operation, mode, object, creator) in [
+        (DriverSecurityOperation::AccessCheck, ProcessorMode::UserMode, Some(&[1u8, 2, 3][..]), None),
+        (DriverSecurityOperation::AccessCheck, ProcessorMode::KernelMode, None, None),
+        (
+            DriverSecurityOperation::Assign { is_container: true },
+            ProcessorMode::KernelMode,
+            Some(&[9u8; 7][..]),
+            Some(&[8u8; 5][..]),
+        ),
+        (
+            DriverSecurityOperation::Assign { is_container: false },
+            ProcessorMode::KernelMode,
+            None,
+            Some(&[8u8; 5][..]),
+        ),
+    ] {
+        let request = DriverSecurityRequest { operation, mode, creator, ..check(object) };
+        let length = request.encode(&mut page).unwrap();
+        let read = DriverSecurityRequest::decode(&page[..length]).unwrap();
+        assert_eq!(
+            (read.operation, read.mode, read.object, read.creator),
+            (operation, mode, object, creator)
+        );
+        assert_eq!((read.desired_access, read.previously_granted), (0x12_0089, 4));
+        assert_eq!(read.mapping.generic_all, FILE_GENERIC_MAPPING.generic_all);
+        assert_eq!(read.mapping.generic_execute, FILE_GENERIC_MAPPING.generic_execute);
+    }
+}
+
+#[test]
+fn a_malformed_or_oversized_request_is_refused() {
+    let mut page = [0u8; 64];
+    assert!(check(Some(&[0; 25])).encode(&mut page).is_none());
+    assert!(check(Some(&[])).encode(&mut page).is_none());
+    let creator_on_check = DriverSecurityRequest { creator: Some(&[1]), ..check(None) };
+    assert!(creator_on_check.encode(&mut page).is_none());
+
+    let length = check(Some(&[7; 4])).encode(&mut page).unwrap();
+    assert!(DriverSecurityRequest::decode(&page[..length]).is_some());
+    assert!(DriverSecurityRequest::decode(&page[..length - 1]).is_none());
+    assert!(DriverSecurityRequest::decode(&page[..length + 1]).is_none());
+    assert!(DriverSecurityRequest::decode(&page[..12]).is_none());
+    for (offset, value) in [(0, 0u8), (0, 4), (4, 2), (35, 0xff)] {
+        let mut broken = page;
+        broken[offset] = value;
+        assert!(DriverSecurityRequest::decode(&broken[..length]).is_none(), "{offset}");
+    }
+}
+
+#[test]
+fn the_privilege_set_names_each_privilege_the_check_used() {
+    let mut result = AccessCheckResult {
+        status: 0,
+        granted_access: 0x0108_0000,
+        privileges_used: Vec::new(),
+    };
+    assert_eq!(used_privilege_set(&result), Ok(None));
+    result.privileges_used = alloc::vec![crate::SE_SECURITY, crate::SE_TAKE_OWNERSHIP];
+    let set = used_privilege_set(&result).unwrap().unwrap();
+    let words: Vec<u32> =
+        set.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+    assert_eq!(words, [2, 1, 8, 0, 0x8000_0000, 9, 0, 0x8000_0000]);
+}

@@ -59,6 +59,33 @@ impl CapturedSubjectTokens<'_> {
         crate::access_check(descriptor, token, desired_access, mapping, mode)
     }
 
+    /// [`Self::check_access`] for a request that already holds `previously_granted` rights. Those
+    /// rights are kept, never evaluated again, and are enough alone when nothing else is asked.
+    /// The missing-descriptor and client-level refusals still come first, as in `SeAccessCheck`.
+    pub fn check_access_after(
+        &self,
+        descriptor: Option<&crate::SecurityDescriptor>,
+        desired_access: crate::AccessMask,
+        previously_granted: crate::AccessMask,
+        mapping: &crate::GenericMapping,
+        mode: crate::ProcessorMode,
+    ) -> crate::AccessCheckResult {
+        let maximum = desired_access & crate::MAXIMUM_ALLOWED;
+        let remaining = mapping.map(desired_access & !maximum) & !previously_granted | maximum;
+        let mut result = self.check_access(descriptor, remaining, mapping, mode);
+        let only_held_rights = previously_granted != 0
+            && remaining == 0
+            && descriptor.is_some()
+            && result.status == crate::STATUS_ACCESS_DENIED;
+        if only_held_rights {
+            result.status = 0;
+        }
+        if result.granted() {
+            result.granted_access |= previously_granted;
+        }
+        result
+    }
+
     /// `None` denotes the primary subject. A client always carries its captured level alongside
     /// the token; using the token's potentially higher inherent level would elevate authority.
     pub fn effective_token(&self) -> (&AccessToken, Option<SecurityImpersonationLevel>) {
