@@ -695,6 +695,44 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             self.assertEqual(runner.search_result_rearms, 0)
             self.assertEqual(sent, [], "a prefocused edit needs no click or key")
 
+    def test_boot_loop_does_not_round_a_blink_probe_up_to_a_whole_second(self):
+        # KVM 51734624472: the caret blinks with a 1.06-second period. The runner asked for
+        # its second probe 0.6 seconds after the first, but the boot loop slept one second,
+        # so both frames caught the off half and a focused edit was rearmed.
+        blink = lambda at: at % 1.06 < 0.53
+        clock = [0.0]
+        frames = {}
+        def capture(name):
+            frames[name] = clock[0]
+        with tempfile.TemporaryDirectory() as directory:
+            script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                                   "steps": [{"name": "start-menu", "actions": [],
+                                              "wait_seconds": 0},
+                                             {"name": "search-focus", "actions": [],
+                                              "wait_seconds": 30,
+                                              "readiness_poll_seconds": 2}]})
+            runner = InteractionRunner(
+                script, lambda _batches: None, capture, Path(directory) / "log.jsonl",
+                clock=lambda: clock[0],
+                checks={"search-focus": lambda name: VisualProof(
+                    blink(frames[name]), error="" if blink(frames[name])
+                    else "search insertion caret absent", image_name=name,
+                    image_sha256=f"sha-{name}")},
+                search_surface=stable_search_surface)
+            runner.arm(0)
+            runner.index, runner.acted = 1, True
+            runner.step_started_at, runner.step_deadline = 0, 30
+            clock[0] = runner.next_at = 2.8
+            self.assertFalse(blink(2.8) or blink(3.8), "one second apart: both off")
+            runner._search_focus_click_skipped = True
+            runner._search_focus_precheck = ("neutral.ppm", "sha-neutral",
+                                             (12, 678, 239, 708))
+            for _ in range(2):
+                runner.advance(clock[0])
+                clock[0] += runner.loop_pause(clock[0], 1)
+            self.assertTrue(runner.finished)
+            self.assertEqual(runner.search_result_rearms, 0)
+
     def test_start_origin_transient_can_resume_proved_menu_without_click(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [
@@ -2832,6 +2870,20 @@ class InteractionRunnerTests(unittest.TestCase):
                    for events, _ in batch for event in events if event["type"] == "btn"]
         self.assertEqual(buttons, [True, False], "no second click on absent caret")
         self.assertEqual(runner.index, 1, "query remains gated on exact caret proof")
+
+    def test_loop_pause_is_the_longest_one_unless_a_probe_is_due_sooner(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 5,
+                               "steps": [{"name": "type", "actions": [{"type": "m"}],
+                                          "wait_seconds": 1}]})
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock)
+        self.assertEqual(runner.loop_pause(0, 1), 1, "not armed")
+        runner.arm(0)
+        self.assertEqual(runner.loop_pause(0, 1), 1)
+        self.assertAlmostEqual(runner.loop_pause(4.4, 1), 0.6)
+        self.assertEqual(runner.loop_pause(5, 1), 1, "work left behind does not spin the loop")
+        runner.halted = True
+        self.assertEqual(runner.loop_pause(4.4, 1), 1)
 
     def test_serial_offsets_bracket_input_and_screenshot(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
