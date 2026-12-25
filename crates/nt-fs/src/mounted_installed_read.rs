@@ -530,10 +530,6 @@ mod tests {
             total_sectors: 1000, sectors_per_cluster: 1 };
         let mut reads = ReadCompletions::new();
         reads.capture_range(21, 7, 9, geometry, 2, 0, 40 * 512, None).unwrap();
-        let first = reads.claim_next_bounded(32).unwrap();
-        assert_eq!(first.request, FatRangeRequest { sector: 10, kind: FatRangeRequestKind::Data });
-        assert_eq!(first.sectors, 1, "a FAT successor must be proved before batching");
-        assert_eq!(reads.complete_sectors(first, Ok(&[1; 512])), Ok(FatRangeProgress::Pending));
         let fat_claim = reads.claim_next_bounded(32).unwrap();
         assert_eq!(fat_claim.request.kind, FatRangeRequestKind::Fat);
         assert_eq!(fat_claim.sectors, 1);
@@ -547,29 +543,28 @@ mod tests {
     }
 
     #[test]
-    fn retained_read_claims_32_then_7_proven_sectors_with_one_terminal_ack() {
+    fn retained_read_claims_32_then_8_proven_sectors_with_one_terminal_ack() {
         let mut reads = read_with_proven_contiguous_tail();
         let wide = reads.claim_next_bounded(32).unwrap();
-        assert_eq!(wide.request, FatRangeRequest { sector: 11, kind: FatRangeRequestKind::Data });
+        assert_eq!(wide.request, FatRangeRequest { sector: 10, kind: FatRangeRequestKind::Data });
         assert_eq!(wide.sectors, 32);
         assert_eq!(wide.block_read_operation(100), Some(BlockOperation::Read {
-            lba: 111, sectors: 32,
+            lba: 110, sectors: 32,
         }));
         assert_eq!(reads.complete_sectors(wide, Ok(&[2; 32 * 512])),
             Ok(FatRangeProgress::Pending));
         assert_eq!(reads.next_completion(), None);
         let tail = reads.claim_next_bounded(32).unwrap();
-        assert_eq!(tail.request.sector, 43);
-        assert_eq!(tail.sectors, 7);
-        assert_eq!(reads.complete_sectors(tail, Ok(&[3; 7 * 512])),
+        assert_eq!(tail.request.sector, 42);
+        assert_eq!(tail.sectors, 8);
+        assert_eq!(reads.complete_sectors(tail, Ok(&[3; 8 * 512])),
             Ok(FatRangeProgress::Complete));
         assert_eq!(reads.next_completion(), Some((21, 0, 40 * 512)));
         assert_eq!(reads.next_completion(), None);
         let mut output = [0; 40 * 512];
         assert_eq!(reads.copy(21, 0, &mut output), Ok(output.len()));
-        assert_eq!(&output[..512], &[1; 512]);
-        assert_eq!(&output[512..33 * 512], &[2; 32 * 512]);
-        assert_eq!(&output[33 * 512..], &[3; 7 * 512]);
+        assert_eq!(&output[..32 * 512], &[2; 32 * 512]);
+        assert_eq!(&output[32 * 512..], &[3; 8 * 512]);
         assert!(reads.has_outstanding());
         reads.ack(21).unwrap();
         assert!(!reads.has_outstanding());
@@ -649,9 +644,6 @@ mod tests {
             total_sectors: 1000, sectors_per_cluster: 1 };
         let mut reads = ReadCompletions::new();
         reads.capture_range(11, 7, 9, geometry, 2, 0, 1536, None).unwrap();
-        let data = reads.claim_next().unwrap();
-        assert_eq!(data.request, FatRangeRequest { sector: 10, kind: FatRangeRequestKind::Data });
-        reads.complete_sectors(data, Ok(&[1; 512])).unwrap();
         let fat = reads.claim_next().unwrap();
         assert_eq!(fat.request, FatRangeRequest { sector: 1, kind: FatRangeRequestKind::Fat });
         let mut sector = [0; 512];
@@ -659,9 +651,9 @@ mod tests {
         sector[12..16].copy_from_slice(&4u32.to_le_bytes());
         reads.complete_sectors(fat, Ok(&sector)).unwrap();
         let data = reads.claim_next().unwrap();
-        assert_eq!(data.request.sector, 11);
-        assert_eq!(data.sectors, 2);
-        reads.complete_sectors(data, Ok(&[2; 1024])).unwrap();
+        assert_eq!(data.request.sector, 10);
+        assert_eq!(data.sectors, 3);
+        reads.complete_sectors(data, Ok(&[2; 1536])).unwrap();
         assert_eq!(reads.next_completion(), Some((11, 0, 1536)));
         reads.ack(11).unwrap();
 
@@ -729,20 +721,18 @@ mod tests {
                 let copied = metadata.and_then(|sector| cache.lookup(claim.mount, sector).copied());
                 let bytes = copied.unwrap_or_else(|| {
                     from_disk.push(claim.request.sector);
-                    if claim.request.kind == FatRangeRequestKind::Fat { fat }
-                    else { [claim.request.sector as u8; 512] }
+                    if metadata.is_some() { fat } else { [claim.request.sector as u8; 512] }
                 });
                 if let Some(sector) = metadata { cache.publish(claim.mount, sector, &bytes); }
-                reads.complete_sectors(claim, Ok(&bytes)).unwrap();
+                reads.complete_sectors(claim, Ok(&bytes.repeat(claim.sectors as usize))).unwrap();
             }
             assert_eq!(reads.next_completion(), Some((irp, 0, 1024)));
             let mut output = [0; 1024];
             reads.copy(irp, 0, &mut output).unwrap();
-            let data = 8 + first_cluster as u8;
-            assert_eq!((&output[..512], &output[512..]), (&[data; 512][..], &[data + 1; 512][..]));
+            assert_eq!(output, [8 + first_cluster as u8; 1024]);
             reads.ack(irp).unwrap();
         }
-        assert_eq!(from_disk, [10, 1, 11, 12, 13]);
+        assert_eq!(from_disk, [1, 10, 12]);
     }
 
     #[test]
@@ -751,16 +741,14 @@ mod tests {
             total_sectors: 1000, sectors_per_cluster: 1 };
         let mut reads = ReadCompletions::new();
         reads.capture_range(11, 7, 9, geometry, 2, 0, 1024, None).unwrap();
-        let first = reads.claim_next().unwrap();
-        reads.complete_sectors(first, Ok(&[1; 512])).unwrap();
         let fat = reads.claim_next().unwrap();
         let mut sector = [0; 512];
         sector[8..12].copy_from_slice(&3u32.to_le_bytes());
         sector[12..16].copy_from_slice(&4u32.to_le_bytes());
         sector[16..20].copy_from_slice(&5u32.to_le_bytes());
         reads.complete_sectors(fat, Ok(&sector)).unwrap();
-        let second = reads.claim_next().unwrap();
-        reads.complete_sectors(second, Ok(&[2; 512])).unwrap();
+        let data = reads.claim_next().unwrap();
+        reads.complete_sectors(data, Ok(&[2; 1024])).unwrap();
         assert_eq!(reads.next_completion(), Some((11, 0, 1024)));
         reads.ack(11).unwrap();
 
