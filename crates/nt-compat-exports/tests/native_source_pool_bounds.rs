@@ -52,7 +52,7 @@ fn actual_native_source_pool_bounds_and_fallback_behavior() {
         ),
         functions_between(
             driver,
-            "struct PoolFreeListPosition {",
+            "struct HostedPoolView(u64);",
             "\nfn component_pool_end()",
         ),
         functions_between(
@@ -117,8 +117,9 @@ fn actual_native_source_pool_bounds_and_fallback_behavior() {
         .join("../nt-io-manager/src/hosted_pool_range.rs")
         .canonicalize()
         .unwrap();
+    let arena = walker.with_file_name("hosted_pool_arena.rs");
     let harness = format!(
-        "mod nt_io_manager {{ #[path = {walker:?}] pub mod hosted_pool_range; }}\n{constants}\n{data_offset}\n{PORTS}\n{functions}\n{CASES}"
+        "mod nt_io_manager {{ #[path = {walker:?}] pub mod hosted_pool_range; #[path = {arena:?}] pub mod hosted_pool_arena; }}\n{constants}\n{data_offset}\n{PORTS}\n{functions}\n{CASES}"
     );
     let directory =
         std::env::temp_dir().join(format!("nt-source-pool-bounds-{}", std::process::id()));
@@ -156,15 +157,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const POOL_FREE_LIST_MAX:u64 = 1024;
 static FSD_POOL_LIST_FAILURES:AtomicU64 = AtomicU64::new(0);
 static FSD_POOL_INVALID_FREES:AtomicU64 = AtomicU64::new(0);
 static FSD_POOL_DOUBLE_FREES:AtomicU64 = AtomicU64::new(0);
 static mut POOL_CALLS:u64 = 0;
-static mut POOL_LONG_WALKS:u64 = 0;
 fn component_pool_lock() {}
 fn hosted_instance_pool_lock(_:u64)->Option<()> { Some(()) }
-fn next_component_pool_generation(_:u64)->Option<u64> { Some(7) }
+const COMPONENT_POOL_GENERATION_OFF:u64 = nt_io_manager::hosted_pool_arena::GENERATION_OFFSET;
 fn print_str(_: &[u8]) {}
 fn print_u64(_:u64) {}
 fn print_hex(_:u32) {}
@@ -345,7 +344,7 @@ fn cyclic_exec_free_list_cannot_admit_another_free() {
 }
 
 #[test]
-fn executive_free_inserts_in_address_order_and_reuse_preserves_links() {
+fn executive_free_joins_its_neighbours_and_reuse_carries_a_new_generation() {
     let first = FSD_POOL_VADDR + POOL_DATA_OFF + 16;
     let second = first + 0x20;
     let third = second + 0x20;
@@ -364,20 +363,20 @@ fn executive_free_inserts_in_address_order_and_reuse_preserves_links() {
     MEMORY.with(|memory| {
         let memory = memory.borrow();
         assert_eq!(memory.words[&(instance().exec_pool_va + 8)], first);
-        assert_eq!(memory.words[&(view + 8)], second);
-        assert_eq!(memory.words[&(view + 0x28)], third);
+        assert_eq!(memory.words[&(view + 8)], 0, "the three blocks are one free block now");
+        assert_eq!(memory.words[&view], 0x50);
     });
     assert_eq!(unsafe { hosted_instance_pool_allocation_is_free_unlocked(instance(), second) }, Some(true));
     MEMORY.with(|memory| memory.borrow_mut().writes.clear());
     assert!(!unsafe { hosted_instance_pool_free_unlocked(instance(), second) });
     assert!(MEMORY.with(|memory| memory.borrow().writes.is_empty()),
-        "a duplicate free must leave the sorted links unchanged");
+        "a duplicate free must leave the pool unchanged");
 
     assert_eq!(unsafe { hosted_instance_pool_alloc(instance(), 16) }, Some(first));
     MEMORY.with(|memory| {
         let memory = memory.borrow();
         assert_eq!(memory.words[&(instance().exec_pool_va + 8)], second);
-        assert_eq!(memory.words[&(view + 8)], 7,
+        assert_eq!(memory.words[&(view + 8)], 1,
             "reused allocation must carry its new generation instead of a free link");
     });
 }
@@ -420,7 +419,7 @@ fn small_reuse_splits_a_freed_irp_block_without_losing_its_tail() {
 }
 
 #[test]
-fn small_reuse_of_a_page_aligned_block_preserves_a_page_aligned_large_tail() {
+fn a_large_request_still_fits_behind_a_small_one_in_a_page_aligned_block() {
     let first = FSD_POOL_VADDR + POOL_DATA_OFF + 16;
     let aligned = FSD_POOL_VADDR + 0x2000;
     let used = 0x2000 + 0x20000;
@@ -435,10 +434,31 @@ fn small_reuse_of_a_page_aligned_block_preserves_a_page_aligned_large_tail() {
 
     assert_eq!(unsafe { hosted_instance_pool_alloc(instance(), 56) }, Some(aligned));
     let large_tail = aligned + 0x1000;
-    assert_eq!(unsafe { hosted_instance_pool_allocation_is_free_unlocked(instance(), large_tail) }, Some(true));
+    assert_eq!(unsafe { hosted_instance_pool_alloc(instance(), 0x1f000) }, Some(large_tail));
     assert_eq!(unsafe { hosted_pool_allocation_exec_range(instance().exec_pool_va, large_tail) },
         Some((instance().exec_pool_va + 0x3000, 0x1f000)));
     assert_eq!(unsafe { hosted_pool_used(instance().exec_pool_va) }, used);
+}
+
+#[test]
+fn a_block_divided_by_small_requests_serves_a_large_one_again_once_they_are_freed() {
+    // The pool holds one block, and there is no unused space for a second large one.
+    let size = FSD_POOL_FRAMES * 0x1000;
+    reset(size, 0xfe0, 7, false);
+    let large = FSD_POOL_VADDR + 0x2000;
+    MEMORY.with(|memory| {
+        let mut memory = memory.borrow_mut();
+        memory.words.insert(instance().exec_pool_va + 0x1ff0, size - 0x2000);
+        memory.words.insert(instance().exec_pool_va + 0x1ff8, 7);
+    });
+    let request = size - 0x2000;
+    assert!(unsafe { hosted_instance_pool_free_unlocked(instance(), large) });
+    let small = [(); 3].map(|()| unsafe { hosted_instance_pool_alloc(instance(), 56) }.unwrap());
+    assert_eq!(unsafe { hosted_instance_pool_alloc(instance(), request) }, None);
+    for block in [small[1], small[0], small[2]] {
+        assert!(unsafe { hosted_instance_pool_free_unlocked(instance(), block) });
+    }
+    assert_eq!(unsafe { hosted_instance_pool_alloc(instance(), request) }, Some(large));
 }
 
 #[test]

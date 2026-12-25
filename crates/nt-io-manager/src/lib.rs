@@ -83,6 +83,7 @@ mod hosted_safe_attach;
 mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
 mod hosted_file_system_registry;
+pub mod hosted_pool_arena;
 pub mod hosted_pool_range;
 pub mod hosted_dma_alias;
 pub mod video_monitor_array_projection;

@@ -2253,7 +2253,6 @@ const DCERPC_CONTEXT_FLOW_MISS_TRACE_CAP: u32 = 96;
 /// Diagnostic heartbeat counters for the two unbounded-loop-capable driver callbacks.
 static IO_COMPLETE_CALLS: AtomicU64 = AtomicU64::new(0);
 static mut POOL_CALLS: u64 = 0;
-static mut POOL_LONG_WALKS: u32 = 0;
 static PEER_COMPLETION_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static FSD_CANCEL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static IO_CANCEL_SPIN_LOCK: AtomicU64 = AtomicU64::new(0);
@@ -3736,32 +3735,18 @@ unsafe fn poll_hosted_detached_pnp_completion(
 
 // --- host-side pool allocator (the trampolines run in the component) --------------------------
 
-/// Hard bound on a free-list traversal. A well-formed list cannot have more nodes than
-/// 16-byte allocation headers in the arena. Corrupt lists fail closed before any mutation.
+/// Hard bound on walking a list kept in the pool. It cannot have more nodes than the pool has
+/// 16-byte allocation headers.
 const POOL_FREE_LIST_MAX: u64 = (FSD_POOL_FRAMES * 0x1000) / 16;
 const COMPONENT_POOL_LOCK_OFF: u64 = 0x10;
-const COMPONENT_POOL_GENERATION_OFF: u64 = 0x20;
+const COMPONENT_POOL_GENERATION_OFF: u64 = nt_io_manager::hosted_pool_arena::GENERATION_OFFSET;
 /// Rejected double frees, invalid free lists, and invalid free pointers are counter-backed so a
 /// regression is a gate failure rather than a silent allocator stall.
 pub(crate) static FSD_POOL_DOUBLE_FREES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FSD_POOL_LIST_FAILURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FSD_POOL_INVALID_FREES: AtomicU64 = AtomicU64::new(0);
 
-/// Called with the shared pool lock held by either address-space view. A reused address must
-/// receive a new identity before it leaves the free list.
-unsafe fn next_component_pool_generation(pool_va: u64) -> Option<u64> {
-    let slot = (pool_va + COMPONENT_POOL_GENERATION_OFF) as *mut u64;
-    let next = read_volatile(slot).checked_add(1)?;
-    write_volatile(slot, next);
-    Some(next)
-}
-
-
-/// A simple free-list allocator: an FSD alloc/frees file objects; a leak-forever bump would exhaust
-/// under FSCTL churn. Header = 16 B ([+0]=capacity, [+8]=next-free). `pool_free` inserts in
-/// address order (head @ [POOL+8]); `pool_alloc` first-fits it before bumping. Counter @ [POOL+0].
-///
-/// The first-fit walk is cycle-bounded so allocator metadata damage cannot spin the executive.
+/// Allocate from this component's pool; see `nt_io_manager::hosted_pool_arena`. Zero is no room.
 pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
     let _guard = component_pool_lock();
     POOL_CALLS += 1;
@@ -3775,6 +3760,13 @@ pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
     let Some(block) = hosted_pool_alloc_locked(FSD_POOL_VADDR, size) else {
         print_str(b"[fsd-host] POOL EXHAUSTED size=0x");
         print_hex(size as u32);
+        if let Some(usage) = hosted_pool_arena(FSD_POOL_VADDR).usage() {
+            print_str(b" used/free/largest-free/free-blocks=");
+            for value in [usage.used, usage.free, usage.largest_free, usage.free_blocks] {
+                print_u64(value);
+                print_str(b"/");
+            }
+        }
         print_str(b"\n");
         return 0;
     };
@@ -3811,25 +3803,26 @@ unsafe fn pool_free_locked(p: u64) -> bool {
         print_hex(p as u32);
         print_str(b"\n");
     }
-    let Some(position) = hosted_pool_free_list_position(FSD_POOL_VADDR, p) else {
-        if FSD_POOL_INVALID_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
-            print_str(b"[fsd-pool-invalid] component free pointer=");
-            print_hex64(p);
-            print_str(b"\n");
+    use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
+    match hosted_pool_arena(FSD_POOL_VADDR).free(p) {
+        Ok(()) => true,
+        Err(HostedPoolFreeError::AlreadyFree) => {
+            if FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
+                print_str(b"[fsd-host] rejected DOUBLE pool_free p=0x");
+                print_hex(p as u32);
+                print_str(b"\n");
+            }
+            false
         }
-        return false;
-    };
-    if position.is_free {
-        if FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
-            print_str(b"[fsd-host] rejected DOUBLE pool_free p=0x");
-            print_hex(p as u32);
-            print_str(b" (would cycle the free list)\n");
+        Err(HostedPoolFreeError::NotABlock | HostedPoolFreeError::Corrupt) => {
+            if FSD_POOL_INVALID_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
+                print_str(b"[fsd-pool-invalid] component free pointer=");
+                print_hex64(p);
+                print_str(b"\n");
+            }
+            false
         }
-        return false;
     }
-    write_volatile((position.target_view - 8) as *mut u64, position.next);
-    write_volatile(position.previous_next_slot as *mut u64, p);
-    true
 }
 
 // --- FILE_OBJECT LIFETIME: one FILE_OBJECT per OPEN, not per IRP -------------------------------
@@ -4666,94 +4659,33 @@ unsafe fn hosted_pool_publish_used(pool_view_base: u64, used: u64) {
     (&*(pool_view_base as *const AtomicU64)).store(used, Ordering::Release);
 }
 
-struct PoolFreeListPosition {
-    target_view: u64,
-    previous_next_slot: u64,
-    next: u64,
-    is_free: bool,
+/// One address-space view of a hosted pool. Allocation and free need the pool lock.
+struct HostedPoolView(u64);
+
+impl nt_io_manager::hosted_pool_arena::HostedPoolMemory for HostedPoolView {
+    fn read(&self, offset: u64) -> u64 {
+        unsafe { read_volatile((self.0 + offset) as *const u64) }
+    }
+    fn write(&mut self, offset: u64, value: u64) {
+        unsafe { write_volatile((self.0 + offset) as *mut u64, value) }
+    }
+    fn used(&self) -> u64 {
+        unsafe { hosted_pool_used(self.0) }
+    }
+    fn publish_used(&mut self, used: u64) {
+        unsafe { hosted_pool_publish_used(self.0, used) }
+    }
 }
 
-/// Map the two views into pool-relative offsets for the tested, monotonic free-list scan.
-/// Callers hold the shared pool lock throughout the scan and any subsequent mutation.
-unsafe fn hosted_pool_scan(
+unsafe fn hosted_pool_arena(
     pool_view_base: u64,
-    target: Option<u64>,
-    request: Option<(u64, bool)>,
-) -> Option<nt_io_manager::hosted_pool_range::HostedPoolFreeListScan> {
-    if pool_view_base == 0 {
-        return None;
-    }
-    let published_used = hosted_pool_used(pool_view_base);
-    if published_used != 0 && published_used < POOL_DATA_OFF {
-        return None;
-    }
-    let used = published_used.max(POOL_DATA_OFF);
-    let head = read_volatile((pool_view_base.checked_add(8)?) as *const u64);
-    let head = if head == 0 {
-        0
-    } else {
-        head.checked_sub(FSD_POOL_VADDR).filter(|offset| *offset != 0)?
-    };
-    let target = match target {
-        Some(address) => Some(address.checked_sub(FSD_POOL_VADDR)?),
-        None => None,
-    };
-    let scan = nt_io_manager::hosted_pool_range::scan_hosted_pool_free_list(
+) -> nt_io_manager::hosted_pool_arena::HostedPoolArena<HostedPoolView> {
+    nt_io_manager::hosted_pool_arena::HostedPoolArena::new(
+        HostedPoolView(pool_view_base),
+        FSD_POOL_VADDR,
         FSD_POOL_FRAMES * 0x1000,
-        used,
         POOL_DATA_OFF,
-        head,
-        target,
-        POOL_FREE_LIST_MAX,
-        |header| {
-            let view = pool_view_base.checked_add(header)?;
-            Some(read_volatile(view as *const u64))
-        },
-        |base| {
-            let view = pool_view_base.checked_add(base)?.checked_sub(8)?;
-            let next = read_volatile(view as *const u64);
-            if next == 0 {
-                Some(0)
-            } else {
-                next.checked_sub(FSD_POOL_VADDR).filter(|offset| *offset != 0)
-            }
-        },
-        |allocation| request.is_some_and(|(size, large)| {
-            allocation.capacity >= size
-                && (!large || (allocation.base & 0xfff == 0 && allocation.capacity & 0xfff == 0))
-        }),
-    )?;
-    if pool_view_base == FSD_POOL_VADDR && scan.nodes > 4096 && POOL_LONG_WALKS < 8 {
-        POOL_LONG_WALKS += 1;
-        print_str(b"[fsd-pool] LONG free-list walk nodes=");
-        print_u64(scan.nodes);
-        print_str(b"\n");
-    }
-    Some(scan)
-}
-
-/// Locate one exact target after validating the entire free list and header chain prefix.
-unsafe fn hosted_pool_free_list_position(
-    pool_view_base: u64,
-    target: u64,
-) -> Option<PoolFreeListPosition> {
-    let scan = hosted_pool_scan(pool_view_base, Some(target), None)?;
-    let target_view = pool_view_base.checked_add(target.checked_sub(FSD_POOL_VADDR)?)?;
-    let previous_next_slot = match scan.insertion_previous {
-        Some(previous) => pool_view_base.checked_add(previous)?.checked_sub(8)?,
-        None => pool_view_base.checked_add(8)?,
-    };
-    let next = if scan.insertion_next == 0 {
-        0
-    } else {
-        FSD_POOL_VADDR.checked_add(scan.insertion_next)?
-    };
-    Some(PoolFreeListPosition {
-        target_view,
-        previous_next_slot,
-        next,
-        is_free: scan.target_is_free,
-    })
+    )
 }
 
 fn component_pool_end() -> u64 {
@@ -4777,17 +4709,29 @@ unsafe fn pool_allocation_range_in_view(
     }
     let offset = component_va.checked_sub(FSD_POOL_VADDR)?;
     let used = hosted_pool_used(pool_view_base);
-    let allocation = nt_io_manager::hosted_pool_range::walk_hosted_pool_allocation(
-        FSD_POOL_FRAMES * 0x1000,
-        used,
-        POOL_DATA_OFF,
-        offset,
-        1,
-        |header| {
-            let address = pool_view_base.checked_add(header)?;
-            Some(read_volatile(address as *const u64))
-        },
-    )?;
+    if used < POOL_DATA_OFF || used > FSD_POOL_FRAMES * 0x1000 {
+        return None;
+    }
+    // Callers need not hold the lock. Another thread may join free blocks and hand their space
+    // out again during the walk, but only after it advances the allocation generation.
+    let generation_slot = pool_view_base.checked_add(COMPONENT_POOL_GENERATION_OFF)? as *const u64;
+    let allocation = loop {
+        let generation = read_volatile(generation_slot);
+        let allocation = nt_io_manager::hosted_pool_range::walk_hosted_pool_allocation(
+            FSD_POOL_FRAMES * 0x1000,
+            used,
+            POOL_DATA_OFF,
+            offset,
+            1,
+            |header| {
+                let address = pool_view_base.checked_add(header)?;
+                Some(read_volatile(address as *const u64))
+            },
+        );
+        if read_volatile(generation_slot) == generation {
+            break allocation?;
+        }
+    };
     if allocation.base != offset {
         return None;
     }
@@ -4950,117 +4894,42 @@ unsafe fn hosted_instance_pool_alloc_unlocked(inst: DriverInstance, size: u64) -
     hosted_pool_alloc_locked(inst.exec_pool_va, size)
 }
 
-/// Both address-space views use the same header chain and alignment rule. Large allocations
-/// reserve complete payload pages; the padding before their header remains a real free block.
+/// Both address-space views use the same allocator.
 unsafe fn hosted_pool_alloc_locked(pool_view_base: u64, size: u64) -> Option<u64> {
-    if pool_view_base == 0 || size == 0 { return None; }
-    const PAGE_ALIGNED_MIN: u64 = 0x10000;
-    let large = size >= PAGE_ALIGNED_MIN;
-    let head_slot = pool_view_base.checked_add(8)?;
-    // Select the first fit but validate the entire tail before unlinking anything. A malformed
-    // later link must not turn an otherwise valid early candidate into a committed allocation.
-    let scan = match hosted_pool_scan(pool_view_base, None, Some((size, large))) {
-        Some(scan) => scan,
-        None => {
+    use nt_io_manager::hosted_pool_arena::HostedPoolAllocateError;
+    if pool_view_base == 0 { return None; }
+    match hosted_pool_arena(pool_view_base).allocate(size) {
+        Ok(address) => Some(address),
+        Err(HostedPoolAllocateError::NoRoom) => None,
+        Err(HostedPoolAllocateError::Corrupt) => {
             FSD_POOL_LIST_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return None;
+            None
         }
-    };
-    if let Some(candidate) = scan.first_fit {
-        let previous_next_slot = match candidate.previous {
-            Some(previous) => pool_view_base.checked_add(previous)?.checked_sub(8)?,
-            None => head_slot,
-        };
-        let cur_view = pool_view_base.checked_add(candidate.base)?;
-        let reuse = nt_io_manager::hosted_pool_range::plan_hosted_pool_reuse(
-            nt_io_manager::hosted_pool_range::HostedPoolAllocation {
-                base: candidate.base,
-                capacity: candidate.capacity,
-            },
-            size,
-            large,
-        )?;
-        let next = if candidate.next == 0 {
-            0
-        } else {
-            FSD_POOL_VADDR.checked_add(candidate.next)?
-        };
-        let component_va = FSD_POOL_VADDR.checked_add(candidate.base)?;
-        let first_free = match reuse.first_free {
-            Some(free) => Some((free,
-                pool_view_base.checked_add(free.base)?.checked_sub(16)?,
-                FSD_POOL_VADDR.checked_add(free.base)?)),
-            None => None,
-        };
-        let second_free = match reuse.second_free {
-            Some(free) => Some((free,
-                pool_view_base.checked_add(free.base)?.checked_sub(16)?,
-                FSD_POOL_VADDR.checked_add(free.base)?)),
-            None => None,
-        };
-        let generation = next_component_pool_generation(pool_view_base)?;
-        if let Some((free, header, _)) = first_free {
-            write_volatile(header as *mut u64, free.capacity);
-            write_volatile((header + 8) as *mut u64,
-                second_free.map_or(next, |(_, _, address)| address));
-        }
-        if let Some((free, header, _)) = second_free {
-            write_volatile(header as *mut u64, free.capacity);
-            write_volatile((header + 8) as *mut u64, next);
-        }
-        write_volatile((cur_view - 16) as *mut u64, reuse.allocated_capacity);
-        write_volatile((cur_view - 8) as *mut u64, generation);
-        write_volatile(previous_next_slot as *mut u64,
-            first_free.map_or(next, |(_, _, address)| address));
-        return Some(component_va);
     }
-    let mut off = hosted_pool_used(pool_view_base);
-    if off < POOL_DATA_OFF {
-        off = POOL_DATA_OFF;
-    }
-    let plan = nt_io_manager::hosted_pool_range::plan_hosted_pool_bump(
-        off, size, FSD_POOL_FRAMES * 0x1000, large,
-    )?;
-    let generation = next_component_pool_generation(pool_view_base)?;
-    if let Some(padding) = plan.padding {
-        let pad_view = pool_view_base.checked_add(padding.base)?;
-        write_volatile((pad_view - 16) as *mut u64, padding.capacity);
-        write_volatile((pad_view - 8) as *mut u64, 0);
-        // Padding follows every pre-existing allocation and therefore every valid free node.
-        let tail_next_slot = match scan.tail {
-            Some(tail) => pool_view_base.checked_add(tail)?.checked_sub(8)?,
-            None => head_slot,
-        };
-        write_volatile(tail_next_slot as *mut u64, FSD_POOL_VADDR + padding.base);
-    }
-    let block_view = pool_view_base.checked_add(plan.payload)?;
-    write_volatile((block_view - 16) as *mut u64, plan.capacity);
-    write_volatile((block_view - 8) as *mut u64, generation);
-    hosted_pool_publish_used(pool_view_base, plan.used);
-    Some(FSD_POOL_VADDR + plan.payload)
 }
 
 unsafe fn hosted_instance_pool_free_unlocked(inst: DriverInstance, p: u64) -> bool {
     if hosted_mmio_broker::hosted_pool_owned_mmio::has_source_rows(inst, p) {
         return false;
     }
-    let Some(position) = hosted_pool_free_list_position(inst.exec_pool_va, p) else {
-        if FSD_POOL_INVALID_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
-            print_str(b"[fsd-pool-invalid] executive free pointer=");
-            print_hex64(p);
-            print_str(b" driver=");
-            print_hex64(inst.driver_id);
-            print_str(b"\n");
+    use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
+    match hosted_pool_arena(inst.exec_pool_va).free(p) {
+        Ok(()) => true,
+        Err(HostedPoolFreeError::AlreadyFree) => {
+            FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
+            false
         }
-        return false;
-    };
-    if position.is_free {
-        FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
-        return false;
+        Err(HostedPoolFreeError::NotABlock | HostedPoolFreeError::Corrupt) => {
+            if FSD_POOL_INVALID_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
+                print_str(b"[fsd-pool-invalid] executive free pointer=");
+                print_hex64(p);
+                print_str(b" driver=");
+                print_hex64(inst.driver_id);
+                print_str(b"\n");
+            }
+            false
+        }
     }
-    write_volatile((position.target_view - 8) as *mut u64, position.next);
-    write_volatile(position.previous_next_slot as *mut u64, p);
-    true
 }
 
 unsafe fn hosted_instance_pool_free(inst: DriverInstance, p: u64) -> bool {
@@ -5075,7 +4944,12 @@ unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
     inst: DriverInstance,
     p: u64,
 ) -> Option<bool> {
-    hosted_pool_free_list_position(inst.exec_pool_va, p).map(|position| position.is_free)
+    use nt_io_manager::hosted_pool_arena::HostedPoolBlockState;
+    match hosted_pool_arena(inst.exec_pool_va).state(p)? {
+        HostedPoolBlockState::Live => Some(false),
+        HostedPoolBlockState::Free => Some(true),
+        HostedPoolBlockState::NotABlock => None,
+    }
 }
 
 unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, p: u64) -> bool {
@@ -5086,9 +4960,11 @@ unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, 
     let Some(_guard) = hosted_instance_pool_lock(inst.exec_pool_va) else {
         return false;
     };
-    match hosted_instance_pool_allocation_is_free_unlocked(inst, p) {
-        Some(true) => true,
-        Some(false) => hosted_instance_pool_free_unlocked(inst, p),
+    use nt_io_manager::hosted_pool_arena::HostedPoolBlockState;
+    match hosted_pool_arena(inst.exec_pool_va).state(p) {
+        Some(HostedPoolBlockState::Live) => hosted_instance_pool_free_unlocked(inst, p),
+        // Its space may since be part of another block.
+        Some(HostedPoolBlockState::Free | HostedPoolBlockState::NotABlock) => true,
         None => false,
     }
 }

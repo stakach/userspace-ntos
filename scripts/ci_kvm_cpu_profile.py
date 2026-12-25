@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 import time
 
@@ -66,18 +65,17 @@ def sample(path, output, hz):
 
 
 class Symbols:
-    """Functions of one program, from `nm -n --demangle`."""
+    """Functions of one program, from `nm -n --demangle`.
+
+    The listing is kept with the samples, because another build of the same source places its
+    functions elsewhere.
+    """
 
     def __init__(self, listing):
         rows = [line.split(" ", 2) for line in listing.splitlines()]
         rows = [(int(row[0], 16), row[2]) for row in rows if len(row) == 3 and row[1] in "tTwW"]
         self.starts = [address for address, _ in rows]
         self.names = [name for _, name in rows]
-
-    @classmethod
-    def read(cls, path):
-        return cls(subprocess.run(["nm", "-n", "--demangle", str(path)], check=True,
-                                  capture_output=True, text=True).stdout)
 
     def name(self, address):
         index = bisect_right(self.starts, address) - 1
@@ -130,8 +128,8 @@ def main(arguments):
     sampling.add_argument("--hz", type=float, default=50)
     reporting = commands.add_parser("report")
     reporting.add_argument("samples", type=Path)
-    reporting.add_argument("kernel", type=Path)
-    reporting.add_argument("executive", type=Path)
+    reporting.add_argument("kernel", type=Path, help="the kernel's `nm -n --demangle` listing")
+    reporting.add_argument("executive", type=Path, help="the executive's listing")
     reporting.add_argument("--start", type=float, default=0, help="seconds after the boot began")
     reporting.add_argument("--end", type=float, default=float("inf"))
     options = parser.parse_args(arguments)
@@ -139,7 +137,8 @@ def main(arguments):
         sample(options.socket, options.output, options.hz)
         return
     with options.samples.open() as lines:
-        for line in report(lines, Symbols.read(options.kernel), Symbols.read(options.executive),
+        for line in report(lines, Symbols(options.kernel.read_text()),
+                           Symbols(options.executive.read_text()),
                            options.start, options.end):
             print(line)
 
