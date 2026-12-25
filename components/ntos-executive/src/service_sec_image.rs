@@ -9282,6 +9282,7 @@ unsafe fn prepare_service_receive(
         let _ = crate::spawn_hosts::shared_ingress::owner::runtime::redrive_autonomous_retirements();
     }
     loop {
+        crate::object_answer_wake::collect_before_receive();
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {
                 crate::section_pagein_work::refresh_published_read_wake();
