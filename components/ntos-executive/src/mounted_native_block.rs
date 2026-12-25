@@ -147,6 +147,11 @@ type MetadataDisk = (HostedDomainIdentity, nt_io_manager::DeviceId, u64);
 static mut METADATA_SHADOW: nt_fs::InstalledMetadataSectorCache<MetadataKey, 512> =
     nt_fs::InstalledMetadataSectorCache::new();
 static mut METADATA_SHADOW_ROUTE: Option<MetadataKey> = None;
+/// 1 MiB of file data around recent small reads, under the metadata route and fence.
+static mut DATA_BLOCKS: nt_fs::InstalledDataBlocks<MetadataKey> = nt_fs::InstalledDataBlocks::new(256);
+static DATA_BLOCK_HITS: AtomicU64 = AtomicU64::new(0);
+static DATA_BLOCK_MISSES: AtomicU64 = AtomicU64::new(0);
+static DATA_BLOCK_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 // The first accepted native route owns this for the rest of its mount. A relation refresh may
 // invalidate the shadow, but cannot erase an earlier possible write or uncertain effect.
 static mut METADATA_FENCE: Option<nt_fs::InstalledMetadataReadThroughFence<MetadataDisk, MetadataKey>> = None;
@@ -316,6 +321,13 @@ pub(super) fn print_census() {
     METADATA_CREATE_SHADOW.print(b"create");
     METADATA_DIRECTORY_SHADOW.print(b"directory");
     METADATA_READ_SHADOW.print(b"read");
+    print_str(b"[census] native-data-blocks hits/misses/evictions=");
+    print_u64(DATA_BLOCK_HITS.load(Ordering::Relaxed));
+    print_str(b"/");
+    print_u64(DATA_BLOCK_MISSES.load(Ordering::Relaxed));
+    print_str(b"/");
+    print_u64(DATA_BLOCK_EVICTIONS.load(Ordering::Relaxed));
+    print_str(b"\n");
     print_str(b"[census] native-metadata-fence initialized/poisoned=");
     print_u64(u64::from(METADATA_FENCE_INITIALIZED.load(Ordering::Acquire)));
     print_str(b"/");
@@ -740,6 +752,7 @@ unsafe fn metadata_shadow_for(route: native_disk_relation::NativeStorageRoute)
     let active = &mut *core::ptr::addr_of_mut!(METADATA_SHADOW_ROUTE);
     if *active != Some(key) {
         cache.invalidate();
+        (&mut *core::ptr::addr_of_mut!(DATA_BLOCKS)).invalidate();
         *active = Some(key);
     }
     cache
@@ -834,6 +847,7 @@ pub(super) unsafe fn before_external_scsi_effect(
     fence.before_effect(&metadata_disk(route.scsi), effect);
     if !was_poisoned && fence.poisoned() {
         (&mut *core::ptr::addr_of_mut!(METADATA_SHADOW)).invalidate();
+        (&mut *core::ptr::addr_of_mut!(DATA_BLOCKS)).invalidate();
         METADATA_FENCE_POISONS.fetch_add(1, Ordering::Relaxed);
         print_str(b"[native-metadata-fence] poisoned before irp/major/code/input/output=");
         print_u64(prepared.irp_id().raw());
@@ -873,6 +887,42 @@ unsafe fn observe_metadata_shadow(
     let hit = metadata_shadow_for(route).lookup(key, sector).is_some();
     if hit { census.hits.fetch_add(1, Ordering::Relaxed); }
     else { census.misses.fetch_add(1, Ordering::Relaxed); }
+}
+
+/// A sector of the installed volume that an earlier authenticated read left here. The route and
+/// the write fence are checked for each sector, as for a queued claim.
+pub(crate) fn held_installed_sector(mount: u64, request: nt_fs::FatRangeRequest) -> Option<[u8; 512]> {
+    let route = native_disk_relation::native_storage_route()
+        .filter(|route| route.mount.value() == mount)?;
+    let key = (mount, route.key);
+    unsafe {
+        if !metadata_fence_for(route)?.eligible(&metadata_disk(route.scsi), &key) { return None; }
+        let metadata = metadata_shadow_for(route);
+        match request.kind {
+            nt_fs::FatRangeRequestKind::Fat => {
+                let held = metadata.lookup(key, request.sector).copied();
+                if held.is_some() { METADATA_READ_SHADOW.hits.fetch_add(1, Ordering::Relaxed); }
+                held
+            }
+            nt_fs::FatRangeRequestKind::Data => {
+                let held = (&mut *core::ptr::addr_of_mut!(DATA_BLOCKS)).lookup(key, request.sector);
+                let count = if held.is_some() { &DATA_BLOCK_HITS } else { &DATA_BLOCK_MISSES };
+                count.fetch_add(1, Ordering::Relaxed);
+                held
+            }
+        }
+    }
+}
+
+unsafe fn publish_data_blocks(
+    route: native_disk_relation::NativeStorageRoute, claim: &WorkClaim, bytes: &[u8],
+) {
+    let WorkClaim::Sector(SectorClaim::Read(read)) = claim else { return; };
+    let Some((first, block)) = read.shared_data_block() else { return; };
+    let key = (route.mount.value(), route.key);
+    metadata_shadow_for(route); // Drops the blocks of another route.
+    let dropped = (&mut *core::ptr::addr_of_mut!(DATA_BLOCKS)).publish(key, first, block, bytes);
+    DATA_BLOCK_EVICTIONS.fetch_add(dropped as u64, Ordering::Relaxed);
 }
 
 unsafe fn publish_metadata_shadow(
@@ -1124,9 +1174,12 @@ fn settle(pending: Pending, terminal: Terminal) {
     }
     // Returned commands are terminal inline; pending commands reach settle only after the
     // authenticated completion and strict ACK in poll_pending. Never publish a refused or
-    // malformed packet, and never shadow writable overlay, file data, or snapshot sectors.
+    // malformed packet, and never shadow writable overlay or snapshot sectors.
     if let Ok(bytes) = &result {
-        unsafe { publish_metadata_shadow(pending.route, &pending.claim, bytes) };
+        unsafe {
+            publish_metadata_shadow(pending.route, &pending.claim, bytes);
+            publish_data_blocks(pending.route, &pending.claim, bytes);
+        }
     }
     pending.claim.complete_physical(result);
     let finished = crate::disk_census_ticks();

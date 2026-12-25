@@ -30,6 +30,7 @@ mod fat_overlay_prepare;
 mod fat_range_cursor;
 mod fat_sector_cache;
 mod fat_volume_fsctl;
+mod installed_data_blocks;
 mod installed_metadata_sector_cache;
 mod installed_metadata_read_through_fence;
 mod mounted_sector_error;
@@ -92,12 +93,13 @@ pub use fat_overlay_prepare::*;
 pub use fat_range_cursor::{FatRangeBatch, FatRangeCursor, FatRangeCursorSet};
 pub use fat_sector_cache::FatSectorCache;
 pub use fat_volume_fsctl::*;
+pub use installed_data_blocks::{InstalledDataBlocks, DATA_BLOCK_SECTORS};
 pub use installed_metadata_sector_cache::InstalledMetadataSectorCache;
 pub use installed_metadata_read_through_fence::{
     InstalledMetadataReadThroughFence, PhysicalSectorRange, PossibleScsiEffect,
 };
 pub use mounted_sector_error::MountedSectorError;
-pub use mounted_installed_read::{ReadCompletions, ReadError, ReadSectorClaim};
+pub use mounted_installed_read::{ReadCompletions, ReadError, ReadSectorClaim, SectorFetch};
 pub use file_backing::FileBacking;
 pub use file_mode::FileModeState;
 pub use flush::{extended_flush, file_flush_access_allowed};

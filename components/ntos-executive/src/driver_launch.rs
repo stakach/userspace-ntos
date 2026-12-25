@@ -594,6 +594,7 @@ pub(crate) fn print_hosted_file_rpc_phase() {
 }
 #[path = "mounted_native_block.rs"]
 mod mounted_native_block;
+pub(crate) use mounted_native_block::held_installed_sector;
 #[path = "hosted_device_allocations.rs"]
 mod hosted_device_allocations;
 #[path = "hosted_dma_lease_retirement.rs"]
