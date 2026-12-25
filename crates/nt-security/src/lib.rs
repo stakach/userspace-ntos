@@ -104,6 +104,8 @@ pub use native_sd::{
     native_acl_to_access_acl,
     query_security_descriptor_bytes, set_security_descriptor_bytes, ObjectSecurityAssignment,
     prepare_device_parameters_security,
+    assign_device_security, authorize_device_open, default_device_security_descriptor,
+    device_security_descriptor_from_sddl, DeviceOpenTarget,
     SecurityAssignmentAudit, SecurityAssignmentClient, SecurityAssignmentInheritance,
     SecurityAssignmentPrivilegeOutcome, DACL_SECURITY_INFORMATION, DEFAULT_KEY_SECURITY_DESCRIPTOR,
     GROUP_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, MAX_CAPTURED_OBJECT_TYPES, OWNER_SECURITY_INFORMATION,
