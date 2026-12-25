@@ -60,6 +60,7 @@ impl NtThread {
             initial_runtime_published: false,
             fresh_hosted_nonce: None,
             termination_ports,
+            death_notice_settled: false,
             impersonation: None,
             security_descriptor,
             suspend_count: 0,

@@ -81,7 +81,7 @@ mod process_exit_notify;
 pub use process_exit_notify::{ProcessExitNotification, ProcessExitNotifyOwner};
 pub mod thread_suspend;
 mod thread_termination_port;
-pub use thread_termination_port::{ThreadTerminationPortPhase, ThreadTerminationPortSnapshot, ThreadTerminationPortTicket};
+pub use thread_termination_port::{ThreadTerminationPortPhase, ThreadTerminationPortSnapshot, ThreadTerminationPortTicket, ExceptionPortDeathNotice};
 #[cfg(test)]
 mod thread_termination_port_tests;
 
@@ -1120,6 +1120,9 @@ pub struct NtThread {
     /// LPC port objects referenced by `NtRegisterThreadTerminatePort`, in registration order.
     /// `PspExitThread` drains this as a stack, so duplicates intentionally remain distinct.
     termination_ports: Vec<thread_termination_port::ThreadTerminationPortRegistration>,
+    /// The exception port owes no word of this thread's death: the thread registered a port of
+    /// its own, or the notice has been given.
+    death_notice_settled: bool,
     /// Active impersonation context. The thread owns a token reference independently of the user
     /// handle that assigned it.
     impersonation: Option<ImpersonationContext>,
@@ -2154,15 +2157,6 @@ impl ProcessManager {
             .and_then(|process| process.exception_port_endpoint)
     }
 
-    /// Remove the broker reference only as part of common process teardown. Runtime callers cannot
-    /// replace an installed exception port; the native one-shot invariant remains intact.
-    pub fn take_process_exception_port_endpoint(
-        &mut self,
-        pid: ProcessId,
-    ) -> Result<Option<ExceptionPortEndpoint>, u32> {
-        let process = self.processes.get_mut(&pid).ok_or(STATUS_INVALID_HANDLE)?;
-        Ok(process.exception_port_endpoint.take())
-    }
     pub fn thread(&self, tid: ThreadId) -> Option<&NtThread> {
         self.threads.get(&tid)
     }
@@ -3679,6 +3673,7 @@ impl ProcessManager {
         thread.kernel_time_100ns = 0;
         thread.user_time_100ns = 0;
         thread.termination_ports.clear();
+        thread.death_notice_settled = false;
         thread.suspend_count = plan.create_suspended as u32;
         thread.suspend_revision = 0;
         thread.pending_suspend_control = None;
