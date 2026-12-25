@@ -18173,6 +18173,46 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         select_request_client_context() else {
         return (0xC000_009Au32 as i32, 0xC000_009Au32 as u64);
     };
+    // Re-audit the shared page on each observation. The batch callout can nest;
+    // the entry header alone cannot prove the current request still belongs to it.
+    let authenticated_page_owner = || registered_provider_wait_domain().and_then(|provider| {
+        if !header.matches_dispatch_identity(
+            header.dispatch_id, header.client_pi, thread_id, header.client_badge,
+        ) || u64::from(header.client_pi) != client_pi
+            || !hosted_owner.is_none_or(|owner| {
+                let nt_provider_wait::SuspensionCaller::Hosted(caller) = owner.caller else {
+                    return false;
+                };
+                owner.dispatch_id == header.dispatch_id
+                    && owner.provider_domain == provider.domain
+                    && owner.provider_generation == provider.generation
+                    && caller.client_pi == header.client_pi
+                    && caller.client_generation == generation
+                    && caller.client_tid == thread_id
+                    && caller.client_badge == header.client_badge
+            })
+        {
+            return None;
+        }
+        let expected = nt_user_callback::ProviderPageIdentity {
+            dispatch_id: header.dispatch_id,
+            ssn,
+            client_pi: header.client_pi,
+            process_id,
+            process_generation: generation,
+            thread_id,
+            client_badge: header.client_badge,
+            provider_domain: provider.domain,
+            provider_generation: provider.generation,
+        };
+        let current = current_provider_page_identity(expected, request)?;
+        if current != expected || read_volatile(
+            (WIN32K_SHARED_VADDR + SH_REQ_CLIENT_TEB) as *const u64) != client_teb
+        {
+            return None;
+        }
+        Some(current)
+    });
     if parked_dispatch != 0 {
         // A nested dispatch must run as its own caller, never the parked dispatch's thread.
         identity_trace::trace_identity_switch(b"nested-install", parked_dispatch, thread_id);
@@ -18186,7 +18226,9 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     let process_attached = ensure_win32k_process_attached(process_index);
     let threadinfo_ready = process_attached && ensure_win32k_threadinfo(thread_index, client_teb);
     if !process_attached || !threadinfo_ready {
-        return (0xC000_009Au32 as i32, 0xC000_009Au32 as u64);
+        // NT5 KiConvertToGuiThread: the thread stays an ordinary one and its next call tries again.
+        const STATUS_NO_MEMORY: u32 = 0xC000_0017;
+        return refuse_win32k_dispatch(STATUS_NO_MEMORY, authenticated_page_owner());
     }
     if matches!(client_pi, 2 | 5 | 6) {
         load_system_font_for_client(client_pi as usize);
@@ -18231,7 +18273,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         },
     ) {
         Ok(teb) => teb,
-        Err(_) => return (0xC000_000Bu32 as i32, 0xC000_000B),
+        Err(_) => return refuse_win32k_dispatch(0xC000_000B, authenticated_page_owner()),
     };
     write_volatile((current_kpcr_va() + 0x30) as *mut u64, teb_context);
     // win32k's EngSetLastError writes the TEB selected above. When that is the THREADINFO-bound
@@ -18269,46 +18311,6 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     if read_volatile(t as *const u64) == 0 {
         write_volatile(t as *mut u64, ethread);
     }
-    // Re-audit the shared page on each observation. The batch callout can nest;
-    // the entry header alone cannot prove the current request still belongs to it.
-    let authenticated_page_owner = || registered_provider_wait_domain().and_then(|provider| {
-        if !header.matches_dispatch_identity(
-            header.dispatch_id, header.client_pi, thread_id, header.client_badge,
-        ) || u64::from(header.client_pi) != client_pi
-            || !hosted_owner.is_none_or(|owner| {
-                let nt_provider_wait::SuspensionCaller::Hosted(caller) = owner.caller else {
-                    return false;
-                };
-                owner.dispatch_id == header.dispatch_id
-                    && owner.provider_domain == provider.domain
-                    && owner.provider_generation == provider.generation
-                    && caller.client_pi == header.client_pi
-                    && caller.client_generation == generation
-                    && caller.client_tid == thread_id
-                    && caller.client_badge == header.client_badge
-            })
-        {
-            return None;
-        }
-        let expected = nt_user_callback::ProviderPageIdentity {
-            dispatch_id: header.dispatch_id,
-            ssn,
-            client_pi: header.client_pi,
-            process_id,
-            process_generation: generation,
-            thread_id,
-            client_badge: header.client_badge,
-            provider_domain: provider.domain,
-            provider_generation: provider.generation,
-        };
-        let current = current_provider_page_identity(expected, request)?;
-        if current != expected || read_volatile(
-            (WIN32K_SHARED_VADDR + SH_REQ_CLIENT_TEB) as *const u64) != client_teb
-        {
-            return None;
-        }
-        Some(current)
-    });
     // KiSystemCallHandler flushes the current user's GDI batch before calling the requested
     // win32k SSDT entry. Both effects belong to one physical dispatch so a callback, fault, or
     // service wait retains the original syscall and Reply rather than an independent flush call.
@@ -18338,7 +18340,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
                 status
             };
             if status != 0 {
-                return (status as u32 as i32, status);
+                return refuse_win32k_dispatch(status as u32, authenticated_page_owner());
             }
             let remaining = read_volatile(
                 (client_teb + nt_user_callback::TEB_GDI_BATCH_COUNT) as *const u32,
@@ -18347,8 +18349,7 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
                 (client_teb + nt_user_callback::TEB_GDI_TEB_BATCH_OFFSET) as *const u32,
             );
             if remaining != 0 || offset != 0 {
-                let status = 0xC000_0206u32 as u64;
-                return (status as u32 as i32, status);
+                return refuse_win32k_dispatch(0xC000_0206, authenticated_page_owner());
             }
             flushed_records = count;
         }
@@ -19598,6 +19599,21 @@ impl Win32kSsnOutcome {
         });
         Self { result, handler_return }
     }
+}
+
+/// Refuse a call before its service dispatch, with the receipt that lets the executive answer it.
+unsafe fn refuse_win32k_dispatch(
+    status: u32,
+    owner: Option<nt_user_callback::ProviderPageIdentity>,
+) -> (i32, u64) {
+    let receipt = Win32kSsnOutcome::not_entered(status, owner)
+        .handler_return
+        .zip(owner)
+        .and_then(|(mut refusal, owner)| refusal.take_for_terminal_page(owner));
+    if let Some(receipt) = receipt {
+        publish_win32k_handler_return(receipt);
+    }
+    (status as i32, u64::from(status))
 }
 
 /// Read the current physical request page against the stack-local owner. The

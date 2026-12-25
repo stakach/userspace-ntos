@@ -13,7 +13,8 @@ as `REG_EXPAND_SZ` containing
 ordinary Run value after normal shell initialization. The production image
 contains neither the setup command nor the test executables.
 
-`seh_probe_acceptance.exe` is a GUI process that imports the **released**
+`seh_probe_acceptance.exe` is a GUI process that loads `user32.dll`, without which
+win32k cannot make its thread a GUI thread, and imports the **released**
 `win32u.dll!NtGdiCombineTransform`. The pinned LiberNT implementation first
 calls `ProbeForWrite` on the output inside `_SEH2_TRY`, then catches the
 exception and returns `FALSE`. The fixture passes output address `0x8` and
