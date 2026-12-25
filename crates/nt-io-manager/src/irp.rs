@@ -59,6 +59,9 @@ pub struct CreateParameters {
     pub ea_length: u32,
     /// Bytes of the creator's self-relative security descriptor, after the EAs.
     pub security_length: u32,
+    /// The client security quality of service the creator named, as one
+    /// `nt_security::client_qos_word`; zero when it named none.
+    pub client_qos: u32,
     /// Canonical directory File retained by this File for a handle-relative CREATE.
     pub related_file: Option<FileId>,
     /// A pipe or mailslot server end with its parameters, or an ordinary file.

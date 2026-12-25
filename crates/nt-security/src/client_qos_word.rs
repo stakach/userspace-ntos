@@ -58,6 +58,8 @@ mod tests {
                     });
                     assert_ne!(encode(qos), 0);
                     assert_eq!(decode(encode(qos)), Ok(qos));
+                    let native = qos.unwrap().to_native_bytes();
+                    assert_eq!(SecurityQualityOfService::from_native_bytes(&native).ok(), qos);
                 }
             }
         }

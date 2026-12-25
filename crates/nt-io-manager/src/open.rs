@@ -1510,6 +1510,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 file_attributes: 0,
                 ea_length: 0,
                 security_length: 0,
+                client_qos: 0,
                 related_file: None,
                 endpoint: Default::default(),
             }),

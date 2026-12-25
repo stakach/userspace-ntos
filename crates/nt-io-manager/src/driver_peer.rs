@@ -347,6 +347,11 @@ fn build_dispatch_request(
             crate::irp::IoParameters::Create(parameters) => parameters.security_length,
             _ => 0,
         },
+        create_client_qos: match &irp.parameters {
+            crate::irp::IoParameters::Create(parameters) => parameters.client_qos,
+            _ => 0,
+        },
+        _reserved1: 0,
         set_information_control,
         target_domain_id: target.domain_id.raw(),
         target_domain_cookie: target.cookie,
@@ -1398,6 +1403,7 @@ mod initial_information_tests {
             let parameters = CreateParameters {
                 ea_length: ea,
                 security_length: security,
+                client_qos: 0x8000_0101,
                 ..Default::default()
             };
             let prepared = io.prepare_external_file_irp_owned(
@@ -1421,6 +1427,7 @@ mod initial_information_tests {
         };
         let request = project(8, 20, 32).unwrap();
         assert_eq!((request.create_ea_length, request.create_security_length), (8, 20));
+        assert_eq!(request.create_client_qos, 0x8000_0101);
         assert_eq!(request.input_len, 32);
         assert_eq!(project(8, 25, 32), Err(NtStatus::INVALID_PARAMETER));
         assert_eq!(project(u32::MAX, 2, 32), Err(NtStatus::INVALID_PARAMETER));

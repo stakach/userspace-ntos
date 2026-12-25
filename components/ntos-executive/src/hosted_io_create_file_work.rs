@@ -573,6 +573,7 @@ impl Work {
                 file_attributes: request.file_attributes,
                 ea_length: request.ea.len() as u32,
                 security_length: 0,
+                client_qos: 0,
                 related_file: self.captured.related_file_id.map(FileId),
                 endpoint: Default::default(),
             },

@@ -2659,6 +2659,8 @@ unsafe fn pool_free_request_buffers(data: u64, aux_data: u64, mdl: u64) {
 
 const CREATE_ACCESS_STATE_BYTES: u64 =
     nt_kernel_abi::security_create_x64::ACCESS_STATE_SIZE as u64;
+/// A `SECURITY_QUALITY_OF_SERVICE`, padded to keep what follows aligned.
+const CREATE_QOS_BYTES: u64 = 16;
 
 unsafe fn pool_free_irp_auxiliary_graph(
     pnp_resource_list: u64,
@@ -42317,7 +42319,10 @@ unsafe fn run_irp_with_bank(
         || request.stack_location >= request.stack_count
         || request.stack_count > u8::MAX as u32
         || request.flags & !0xffff != 0
-        || !major::is_create_major(request.major) && request.create_security_length != 0
+        || !major::is_create_major(request.major)
+            && (request.create_security_length != 0 || request.create_client_qos != 0)
+        || request._reserved1 != 0
+        || nt_security::client_qos_word::decode(request.create_client_qos).is_err()
         || nt_io_manager::irp_request_flags::IrpRequestFlags::from_wire(
             request.major, request.minor, request.irp_flags,
         ).is_none()
@@ -42882,7 +42887,7 @@ unsafe fn run_irp_with_bank(
                 return (0xC000_009Au32 as i32, 0);
             }
             create_access_state =
-                pool_alloc(CREATE_ACCESS_STATE_BYTES + create_security_len);
+                pool_alloc(CREATE_ACCESS_STATE_BYTES + CREATE_QOS_BYTES + create_security_len);
             if create_access_state == 0 {
                 pool_free_irp_auxiliary_graph(0, create_security_context, 0, 0);
                 pool_free(irp);
@@ -42895,9 +42900,16 @@ unsafe fn run_irp_with_bank(
                 return (0xC000_009Au32 as i32, 0);
             }
             zero(create_security_context, 0x20);
-            // The creator's descriptor lives behind the access state and is freed with it.
+            // The creator's quality of service and descriptor live behind the access state and are
+            // freed with it.
+            if let Ok(Some(qos)) = nt_security::client_qos_word::decode(request.create_client_qos) {
+                let address = create_access_state + CREATE_ACCESS_STATE_BYTES;
+                write_unaligned(address as *mut [u8; 12], qos.to_native_bytes());
+                write_unaligned(create_security_context as *mut u64, address);
+            }
             let creator_security = if create_security_len != 0 {
-                let descriptor = create_access_state + CREATE_ACCESS_STATE_BYTES;
+                let descriptor =
+                    create_access_state + CREATE_ACCESS_STATE_BYTES + CREATE_QOS_BYTES;
                 core::ptr::copy_nonoverlapping(
                     (input_data + create_file_name_len + create_ea_len) as *const u8,
                     descriptor as *mut u8,
@@ -54293,6 +54305,11 @@ fn hosted_irp_dispatch_request(
             IoParameters::Create(parameters) => parameters.security_length,
             _ => 0,
         },
+        create_client_qos: match &irp.parameters {
+            IoParameters::Create(parameters) => parameters.client_qos,
+            _ => 0,
+        },
+        _reserved1: 0,
         create_endpoint: match &irp.parameters {
             IoParameters::Create(parameters) => parameters.endpoint_block(irp.major)?,
             _ => Default::default(),

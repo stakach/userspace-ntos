@@ -189,6 +189,10 @@ pub struct IrpDispatchRequest {
     pub create_security_length: u32,
     /// Parameters of a named-pipe or mailslot CREATE. Zero for every other major function.
     pub create_endpoint: CreateEndpointBlock,
+    /// The client security quality of service a CREATE's caller named, as one
+    /// `nt_security::client_qos_word`. Zero when it named none, and for other majors.
+    pub create_client_qos: u32,
+    pub _reserved1: u32,
 }
 
 impl IrpDispatchRequest {
@@ -224,7 +228,8 @@ const _: () = {
     assert!(size_of::<IoDeviceControlRequest>() == 56);
     assert!(size_of::<IoFileRequest>() == 16);
     assert!(size_of::<IoCancelRequest>() == 16);
-    assert!(size_of::<IrpDispatchRequest>() == 328);
+    assert!(size_of::<IrpDispatchRequest>() == 336);
+    assert!(core::mem::offset_of!(IrpDispatchRequest, create_client_qos) == 328);
     assert!(core::mem::offset_of!(IrpDispatchRequest, irp_flags) == 280);
     assert!(core::mem::offset_of!(IrpDispatchRequest, create_endpoint) == 288);
     assert!(core::mem::offset_of!(IrpDispatchRequest, file_create_options) == 228);

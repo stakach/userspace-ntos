@@ -41,7 +41,7 @@ fn open_captured() -> syn::ImplItemFn {
 }
 
 #[test]
-fn file_object_attributes_preserve_all_three_checked_read_faults() {
+fn file_object_attributes_preserve_every_checked_read_fault() {
     let function = handler_function("capture_file_object_attributes");
     let mut calls = Calls::default();
     calls.visit_block(&function.block);
@@ -65,7 +65,7 @@ fn file_object_attributes_preserve_all_three_checked_read_faults() {
     }
     let mut checked = CheckedReads(Vec::new());
     checked.visit_block(&function.block);
-    assert_eq!(checked.0, ["oa_va", "object_name", "buffer"]);
+    assert_eq!(checked.0, ["oa_va", "object_name", "buffer", "qos_va"]);
 }
 
 fn create_service() -> syn::ImplItemFn {

@@ -486,8 +486,20 @@ pub(crate) struct CapturedFileObjectAttributes {
     pub(crate) attributes: u32,
     name_len: usize,
     name: [u16; FILE_OBJECT_NAME_CAP],
-    /// The creator's self-relative security descriptor; empty when the caller named none.
-    pub(crate) creator_security: alloc::vec::Vec<u8>,
+    pub(crate) creator_security: FileCreatorSecurity,
+}
+
+/// What the caller of a CREATE says about security, for the driver that owns the object.
+#[derive(Clone)]
+pub(crate) struct FileCreatorSecurity {
+    /// The self-relative descriptor for a new object; empty when the caller named none.
+    descriptor: alloc::vec::Vec<u8>,
+    /// How far a server may act as this client.
+    client_qos: Option<nt_security::SecurityQualityOfService>,
+}
+
+impl FileCreatorSecurity {
+    pub(crate) const NONE: Self = Self { descriptor: alloc::vec::Vec::new(), client_qos: None };
 }
 
 impl CapturedFileObjectAttributes {
@@ -24423,10 +24435,19 @@ impl ExecNtHandler {
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             name[index] = u16::from_le_bytes([word[0], word[1]]);
         }
-        let creator_security = match u64::from_le_bytes(oa[32..40].try_into().unwrap()) {
+        let descriptor = match u64::from_le_bytes(oa[32..40].try_into().unwrap()) {
             0 => alloc::vec::Vec::new(),
             address => self.capture_named_creator_security_descriptor(address)?,
         };
+        let client_qos = match u64::from_le_bytes(oa[40..48].try_into().unwrap()) {
+            0 => None,
+            qos_va => {
+                let mut native = [0u8; 12];
+                self.process_memory_read_status(self.pi, qos_va, &mut native)?;
+                Some(nt_security::SecurityQualityOfService::from_native_bytes(&native)?)
+            }
+        };
+        let creator_security = FileCreatorSecurity { descriptor, client_qos };
         Ok(CapturedFileObjectAttributes {
             root,
             attributes,
@@ -27438,7 +27459,7 @@ impl ExecNtHandler {
         root: FileParseRoot,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27467,7 +27488,7 @@ impl ExecNtHandler {
         resolved: Option<&Result<(u64, alloc::vec::Vec<u16>), u32>>,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27520,7 +27541,7 @@ impl ExecNtHandler {
         &mut self,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27545,7 +27566,7 @@ impl ExecNtHandler {
         resolved: &Result<(u64, alloc::vec::Vec<u16>), u32>,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27590,7 +27611,7 @@ impl ExecNtHandler {
         parent_file_id: u64,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27629,7 +27650,7 @@ impl ExecNtHandler {
         endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27699,7 +27720,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27747,7 +27768,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
-        creator_security: &[u8],
+        creator_security: &FileCreatorSecurity,
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27791,7 +27812,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let input_len = name_bytes_len
             .checked_add(ea.len())
-            .and_then(|length| length.checked_add(creator_security.len()))
+            .and_then(|length| length.checked_add(creator_security.descriptor.len()))
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let mut in_bytes = alloc::vec::Vec::new();
         in_bytes
@@ -27801,7 +27822,7 @@ impl ExecNtHandler {
             in_bytes.extend_from_slice(&w.to_le_bytes());
         }
         in_bytes.extend_from_slice(ea);
-        in_bytes.extend_from_slice(creator_security);
+        in_bytes.extend_from_slice(&creator_security.descriptor);
         let reservation = self.reserve_current_process_handle_slot(object_attributes)?;
         let allocated_file = match related_file_id {
             Some(related_file_id) => driver_launch::allocate_hosted_relative_file(
@@ -27853,8 +27874,9 @@ impl ExecNtHandler {
                 create_disposition,
                 file_attributes,
                 ea_length: u32::try_from(ea.len()).map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
-                security_length: u32::try_from(creator_security.len())
+                security_length: u32::try_from(creator_security.descriptor.len())
                     .map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
+                client_qos: nt_security::client_qos_word::encode(creator_security.client_qos),
                 related_file: related_file_id.map(nt_io_manager::FileId),
                 endpoint,
             },
