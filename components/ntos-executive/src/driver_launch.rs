@@ -11503,6 +11503,9 @@ extern "win64" fn s_io_allocate_mdl(
         };
         let mdl = pool_alloc(u64::from(mdl_bytes));
         if mdl == 0 {
+            hosted_mdl_pfn::note_allocation_refusal(
+                mdl, virtual_address, length, nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw(),
+            );
             return 0;
         }
         core::ptr::write_bytes(mdl as *mut u8, 0, usize::from(mdl_bytes));
@@ -11520,9 +11523,10 @@ extern "win64" fn s_io_allocate_mdl(
             (mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *mut u32,
             (virtual_address & 0xFFF) as u32,
         );
-        if hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64)
-            != STATUS_SUCCESS
-        {
+        let status =
+            hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64);
+        if status != STATUS_SUCCESS {
+            hosted_mdl_pfn::note_allocation_refusal(mdl, virtual_address, length, status);
             pool_free(mdl);
             return 0;
         }
@@ -72198,13 +72202,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             };
             match hosted_mdl_registry_mut().register(key, storage, virtual_address, length) {
                 Ok(_) => STATUS_SUCCESS,
-                Err(error) => {
-                    let status = hosted_mdl_status(error);
-                    hosted_mdl_pfn::note_registration_refusal(
-                        instance_index, mdl, virtual_address, length, status,
-                    );
-                    status.raw()
-                }
+                Err(error) => hosted_mdl_status(error).raw(),
             }
         }
         HOSTED_MDL_OP_BUILD_NONPAGED => {

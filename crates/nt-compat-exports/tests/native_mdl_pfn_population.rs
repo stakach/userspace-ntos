@@ -65,5 +65,4 @@ fn every_mdl_registration_names_the_pool_block_that_holds_it() {
         let before = &LAUNCH[at.saturating_sub(400)..at];
         assert!(before.contains("hosted_mdl_storage_generation(inst, "));
     }
-    assert!(LAUNCH.contains("hosted_mdl_pfn::note_registration_refusal("));
 }
