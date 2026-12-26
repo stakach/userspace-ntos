@@ -240,6 +240,8 @@ pub struct FixedAcpiDescription {
     pub gpe0: Option<EventRegisterPair>,
     pub gpe1: Option<EventRegisterPair>,
     pub reset_register: Option<RegisterBlock>,
+    /// What to write to `reset_register` to restart the machine.
+    pub reset_value: u8,
     pub sleep_control: Option<RegisterBlock>,
     pub sleep_status: Option<RegisterBlock>,
 }
@@ -324,6 +326,7 @@ impl FixedAcpiDescription {
             gpe0,
             gpe1,
             reset_register,
+            reset_value: if reset_register.is_some() { read_u8(table, 128)? } else { 0 },
             sleep_control,
             sleep_status,
         })
@@ -1078,6 +1081,7 @@ mod tests {
         fadt[94] = 32;
         write_u32(&mut fadt, 112, FADT_FLAG_RESET_REGISTER);
         write_gas(&mut fadt, 116, ADDRESS_SPACE_SYSTEM_IO, 8, 0xcf9);
+        fadt[128] = 0x0f;
         write_gas(&mut fadt, 148, ADDRESS_SPACE_SYSTEM_IO, 32, 0x600);
         write_gas(&mut fadt, 172, ADDRESS_SPACE_SYSTEM_IO, 16, 0x604);
         write_gas(&mut fadt, 196, ADDRESS_SPACE_SYSTEM_IO, 8, 0x610);
@@ -1100,6 +1104,7 @@ mod tests {
         assert_eq!(parsed.gpe0.unwrap().enable.address, 0xfed8_0004);
         assert_eq!(parsed.gpe1.unwrap().base_event, 32);
         assert_eq!(parsed.reset_register.unwrap().address, 0xcf9);
+        assert_eq!(parsed.reset_value, 0x0f);
         assert!(normalized_fixed_registers(&parsed)
             .unwrap()
             .iter()

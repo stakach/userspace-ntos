@@ -1164,9 +1164,11 @@ pub const SSN_NT_RESUME_PROCESS: u64 = 213;
 pub const SSN_NT_SUSPEND_PROCESS: u64 = 262;
 /// Thread suspend is backed by the ETHREAD count and the hosted TCB transition.
 pub const SSN_NT_SUSPEND_THREAD: u64 = 263;
-/// Power manager and UUID cache imports. Power transitions require a future policy/hardware plane;
+/// Power manager and UUID cache imports. The system can be shut down, but it has no sleep states.
 /// UUID seed probes the caller buffer but no kernel UUID allocator currently reads the cached value.
 pub const SSN_NT_SET_SYSTEM_POWER_STATE: u64 = 250;
+pub const SSN_NT_INITIATE_POWER_ACTION: u64 = 97;
+pub const SSN_NT_SHUTDOWN_SYSTEM: u64 = 258;
 pub const SSN_NT_SET_UUID_SEED: u64 = 255;
 /// SEH/context native services. `NtContinue` restores a kernel-delivered user context; last-chance
 /// `NtRaiseException` reports to Dbgk when a debugger is attached and otherwise tears the process down.
@@ -2962,6 +2964,7 @@ const DELAY_TIMER_SOURCE_WIN32K_FILE_OBJECT_DEVICE_NAME: u64 = 64;
 const DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE: u64 = 65;
 const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
+const DELAY_TIMER_SOURCE_SYSTEM_SHUTDOWN: u64 = 79;
 const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
 /// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
 const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
@@ -27303,6 +27306,11 @@ fn build_nt_table() -> NativeServiceTable {
                 NativeService::NtSetSystemPowerState,
                 SSN_NT_SET_SYSTEM_POWER_STATE as u32,
             ),
+            (
+                NativeService::NtInitiatePowerAction,
+                SSN_NT_INITIATE_POWER_ACTION as u32,
+            ),
+            (NativeService::NtShutdownSystem, SSN_NT_SHUTDOWN_SYSTEM as u32),
             (
                 NativeService::NtSetThreadExecutionState,
                 SSN_NT_SET_THREAD_EXECUTION_STATE as u32,

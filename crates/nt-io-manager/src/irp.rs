@@ -431,6 +431,7 @@ pub enum IoParameters {
     InternalDeviceControl(DeviceControlParameters),
     Scsi(crate::scsi_srb_transport::ScsiParameters),
     FlushBuffers,
+    Shutdown,
     QueryInformation(InformationParameters),
     SetInformation(SetInformationParameters),
     QueryEa(QueryEaParameters),

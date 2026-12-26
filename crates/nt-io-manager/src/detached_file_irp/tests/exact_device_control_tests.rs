@@ -879,3 +879,36 @@ fn nonbuffered_seed_and_retained_output_preserve_untouched_bytes_through_owned_c
         }
     }
 }
+
+#[test]
+fn a_shutdown_enters_the_top_of_the_registered_devices_stack_without_a_file() {
+    let (mut f, lower, _, upper) = stack_fixture();
+    let request = |f: &Fixture| ExternalFileIrpRequest {
+        device_id: lower,
+        file_id: None,
+        user_data: 0,
+        major: major::IRP_MJ_SHUTDOWN,
+        parameters: IoParameters::Shutdown,
+        ..read(f)
+    };
+    let policy = ExternalFileIrpDispatchPolicy::File;
+    let empty = || ExternalFileIrpBuffers::new(vec![], vec![]);
+    let prepared = policy.prepare(&mut f.io, request(&f), empty()).unwrap();
+    assert_eq!(prepared.route().device_id(), upper);
+    assert_eq!(prepared.projection().file_id, None);
+    let invocation = f.io.begin_prepared_external_file_irp(prepared).unwrap();
+    assert!(matches!(
+        f.io.finish_external_file_irp(invocation.returned(ExternalFileIrpOutcome::Pending)),
+        Ok(ExternalFileIrpResult::Pending(_)),
+    ));
+
+    let with_file = ExternalFileIrpRequest { file_id: read(&f).file_id, ..request(&f) };
+    let other_major = ExternalFileIrpRequest { major: major::IRP_MJ_FLUSH_BUFFERS, ..request(&f) };
+    for malformed in [with_file, other_major] {
+        assert_eq!(policy.prepare(&mut f.io, malformed, empty()).err(),
+            Some(NtStatus::INVALID_PARAMETER));
+    }
+    let with_buffer = ExternalFileIrpBuffers::new(vec![0; 4], vec![]);
+    assert_eq!(policy.prepare(&mut f.io, request(&f), with_buffer).err(),
+        Some(NtStatus::INVALID_PARAMETER));
+}

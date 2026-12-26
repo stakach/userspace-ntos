@@ -5967,6 +5967,15 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
         }
     }
     end(Step::SectionRollbacks, t, ());
+    if !parked_turn_snapshot().queued_callback_exclusive
+        && !unsafe { driver_launch::unsettled_queued_callback() }
+    {
+        let _message = unsafe { crate::ipc_message::SavedMessageBuffer::capture() };
+        unsafe { driver_launch::system_shutdown::drive(nt_handler) };
+        if driver_launch::system_shutdown::next_deadline().is_some() {
+            unsafe { rearm_registered_active_delay_timer_with_handler(nt_handler) };
+        }
+    }
     let t = begin();
     nt_handler.drain_native_process_images();
     end(Step::ProcessImages, t, ());

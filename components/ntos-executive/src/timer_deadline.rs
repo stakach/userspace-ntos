@@ -142,6 +142,10 @@ pub(super) unsafe fn owners(
         ),
         (owner.job_time, DELAY_TIMER_SOURCE_JOB_TIME),
         (
+            driver_launch::system_shutdown::next_deadline(),
+            DELAY_TIMER_SOURCE_SYSTEM_SHUTDOWN,
+        ),
+        (
             cm_key_ownership::next_deadline(),
             DELAY_TIMER_SOURCE_CM_KEY_CLEANUP,
         ),

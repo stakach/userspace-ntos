@@ -509,6 +509,12 @@ fn validate_buffers(
         IoParameters::FlushBuffers => {
             request.major == major::IRP_MJ_FLUSH_BUFFERS && input == 0 && output == 0
         }
+        IoParameters::Shutdown => {
+            request.major == major::IRP_MJ_SHUTDOWN
+                && request.file_id.is_none()
+                && input == 0
+                && output == 0
+        }
         IoParameters::QueryEa(_)
         | IoParameters::SetEa(_)
         | IoParameters::QueryQuota(_)
@@ -531,6 +537,7 @@ fn validate_buffers(
                     | IoParameters::InternalDeviceControl(_)
                     | IoParameters::Scsi(_)
                     | IoParameters::FlushBuffers
+                    | IoParameters::Shutdown
             )
     {
         return Err(NtStatus::INVALID_PARAMETER);

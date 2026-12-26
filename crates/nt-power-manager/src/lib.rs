@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod information;
 pub mod pofx;
+pub mod shutdown;
 
 use alloc::vec::Vec;
 
