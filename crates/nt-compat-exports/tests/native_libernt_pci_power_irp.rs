@@ -76,5 +76,5 @@ fn a_busy_lower_lane_does_not_fail_the_request() {
         .split("unsafe fn poll_provider(").next().unwrap();
     let busy = settle.find("Ok(nt_status::NtStatus::DEVICE_BUSY) => self.refused_busy = true").unwrap();
     assert!(busy < settle.find("Ok(status) => self.rejection").unwrap());
-    assert!(work.contains("if work.refused_busy && !done { Outcome::Waiting }"));
+    assert!(work.contains("else if work.refused_busy { Outcome::Waiting }"));
 }

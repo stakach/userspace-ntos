@@ -14,6 +14,8 @@ use nt_io_manager::lower_control_cancel::{
     decision as cancellation_decision, LowerControlDecision, LowerControlProgress,
 };
 
+use nt_io_manager::lower_control_turn::{turn_is_due, LowerControlPhase, LowerControlTurn};
+
 const INVALID: i32 = nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw();
 const HANDLE: i32 = nt_status::NtStatus::INVALID_HANDLE.raw();
 const BUSY: i32 = nt_status::NtStatus::DEVICE_BUSY.raw();
@@ -487,6 +489,44 @@ impl Work {
             .unwrap_or_else(|status| LowerControlAnswer { status, information: None })
     }
 
+    fn phase(&self) -> LowerControlPhase {
+        if self.terminal.is_some() || self.rejection.is_some() {
+            LowerControlPhase::Decided
+        } else if self.prepared.is_some() || self.returned.is_some()
+            || self.completion_return.is_some() {
+            LowerControlPhase::Settling
+        } else if self.retained.is_some() {
+            LowerControlPhase::AwaitingProvider
+        } else {
+            LowerControlPhase::Unsent
+        }
+    }
+
+    unsafe fn ready_for_nested_step(&self) -> bool {
+        turn_is_due(
+            LowerControlTurn {
+                decision: self.cancellation_decision(),
+                phase: self.phase(),
+                reply_entered: self.reply_entered,
+                acknowledgement_entered: self.ack.as_ref().map(|ack| ack.reply_entered),
+            },
+            || unsafe { self.provider_ready() },
+            || unsafe {
+                pump_io_manager();
+                self.retained.as_ref().is_some_and(|retained|
+                    io_manager_mut().completed_irp(retained.irp_id()).is_some())
+            },
+        )
+    }
+
+    /// Everything a turn can change. A turn that leaves it alone made no progress.
+    fn progress_state(&self) -> (LowerControlPhase, [bool; 9], Option<bool>) {
+        (self.phase(), [self.prepared.is_some(), self.returned.is_some(),
+            self.retained.is_some(), self.completion_return.is_some(), self.reply_entered,
+            self.source_published, self.native_completed, self.source_released,
+            self.cancel_requested], self.ack.as_ref().map(|ack| ack.reply_entered))
+    }
+
     unsafe fn cancellation_decision(&self) -> LowerControlDecision {
         cancellation_decision(LowerControlProgress {
             cancelled: runtime::retained_service_cancelled(
@@ -508,10 +548,7 @@ unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChild
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(EXECUTING)).iter().any(|(active, _, _)| *active == index)
             || nested_only && !(&*core::ptr::addr_of!(WORK))[index].as_ref()
-                .is_some_and(|work| work.cancellation_decision()
-                        != LowerControlDecision::MayDispatch
-                    || !work.reply_entered && work.provider_ready()
-                    || work.ack.as_ref().is_some_and(|ack| !ack.reply_entered)) {
+                .is_some_and(|work| work.ready_for_nested_step()) {
             return None;
         }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
@@ -524,8 +561,11 @@ unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChild
         work.source.source_irp_address()));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     work.refused_busy = false;
+    let before = work.progress_state();
     let done = work.advance();
-    let outcome = if work.refused_busy && !done { Outcome::Waiting } else { Outcome::Progressed };
+    let outcome = if done || before != work.progress_state() { Outcome::Progressed }
+        else if work.refused_busy { Outcome::Waiting }
+        else { Outcome::Uncertain };
     if done { trace(b"finished", &work, 0); }
     else { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
@@ -536,10 +576,7 @@ pub(super) unsafe fn redrive() { let _ = redrive_one(false); }
 pub(super) unsafe fn nested_work_ready() -> bool {
     (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)|
         !(&*core::ptr::addr_of!(EXECUTING)).iter().any(|(active, _, _)| *active == index)
-            && row.as_ref().is_some_and(|work| work.cancellation_decision()
-                    != LowerControlDecision::MayDispatch
-                || !work.reply_entered && work.provider_ready()
-                || work.ack.as_ref().is_some_and(|ack| !ack.reply_entered)))
+            && row.as_ref().is_some_and(|work| work.ready_for_nested_step()))
 }
 pub(super) unsafe fn redrive_nested_ready() -> nt_component_suspension::NestedChildRedrive {
     redrive_one(true)
