@@ -195,6 +195,7 @@ unsafe fn drive_kernel_job(
     use spawn_hosts::shared_ingress::owner::runtime as ingress;
     let mut parked_passes = 0u64;
     let mut heartbeat = ps_callout::RunnerHeartbeat::new();
+    let _held = component_resume::hold_service_loop();
     loop {
         // A returned job leaves the runner before any other dispatch resumes: it still holds the
         // win32k shared page until the funnel finishes it (#419).
