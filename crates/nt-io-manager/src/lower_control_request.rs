@@ -19,7 +19,13 @@ pub enum LowerControlRequest {
     Lifecycle { minor: u8, initial_status: NtStatus },
     /// `IRP_MN_QUERY_PNP_DEVICE_STATE`, with the state flags the upper driver has set so far.
     DeviceState { initial_status: NtStatus, flags: u64 },
+    /// `IRP_MN_QUERY_CAPABILITIES`, with the structure as the upper driver passes it down. The
+    /// lower driver changes a copy, which goes back to the upper driver's.
+    Capabilities { initial_status: NtStatus, image: DeviceCapabilitiesImage },
 }
+
+/// A native x64 `DEVICE_CAPABILITIES`.
+pub type DeviceCapabilitiesImage = [u8; nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE];
 
 /// What to store in the source IRP's `IoStatus`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,11 +37,13 @@ pub struct LowerControlAnswer {
 
 impl LowerControlRequest {
     /// The request in the stack location an upper driver prepared for the lower one, with the
-    /// status its IRP carries. `None` for a request that is not carried here.
+    /// status its IRP carries. A capability query also needs the structure its stack location
+    /// points to. `None` for a request that is not carried here.
     pub fn from_forwarded_stack(
         stack: &IoStackLocation,
         irp_status: i32,
         irp_information: u64,
+        capabilities: Option<DeviceCapabilitiesImage>,
     ) -> Option<Self> {
         let initial_status = NtStatus(irp_status);
         match (stack.major_function, stack.minor_function) {
@@ -48,6 +56,9 @@ impl LowerControlRequest {
             (nt_io_abi::major::IRP_MJ_PNP, nt_pnp_abi::IRP_MN_QUERY_PNP_DEVICE_STATE) => {
                 Some(Self::DeviceState { initial_status, flags: irp_information })
             }
+            (nt_io_abi::major::IRP_MJ_PNP, nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES) => {
+                capabilities.map(|image| Self::Capabilities { initial_status, image })
+            }
             (nt_io_abi::major::IRP_MJ_PNP, minor) => PnpParameters::lifecycle(minor)
                 .is_ok()
                 .then_some(Self::Lifecycle { minor, initial_status }),
@@ -58,9 +69,10 @@ impl LowerControlRequest {
     pub const fn major(self) -> u8 {
         match self {
             Self::Power(_) => nt_io_abi::major::IRP_MJ_POWER,
-            Self::BusRelations { .. } | Self::Lifecycle { .. } | Self::DeviceState { .. } => {
-                nt_io_abi::major::IRP_MJ_PNP
-            }
+            Self::BusRelations { .. }
+            | Self::Lifecycle { .. }
+            | Self::DeviceState { .. }
+            | Self::Capabilities { .. } => nt_io_abi::major::IRP_MJ_PNP,
         }
     }
 
@@ -70,6 +82,15 @@ impl LowerControlRequest {
             Self::BusRelations { .. } => nt_pnp_abi::IRP_MN_QUERY_DEVICE_RELATIONS,
             Self::Lifecycle { minor, .. } => minor,
             Self::DeviceState { .. } => nt_pnp_abi::IRP_MN_QUERY_PNP_DEVICE_STATE,
+            Self::Capabilities { .. } => nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES,
+        }
+    }
+
+    /// The structure the lower driver may read and change.
+    pub const fn capabilities(self) -> Option<DeviceCapabilitiesImage> {
+        match self {
+            Self::Capabilities { image, .. } => Some(image),
+            _ => None,
         }
     }
 
@@ -90,6 +111,9 @@ impl LowerControlRequest {
                     .expect("the device state query is an information query")
                     .with_initial_status(initial_status),
             ),
+            Self::Capabilities { initial_status, .. } => IoParameters::Pnp(
+                PnpParameters::query_capabilities().with_initial_status(initial_status),
+            ),
         }
     }
 
@@ -103,7 +127,9 @@ impl LowerControlRequest {
                 Ok(LowerControlAnswer { status, information: None })
             }
             Self::BusRelations { .. } => Err(NtStatus::NOT_SUPPORTED),
-            Self::Lifecycle { .. } => Ok(LowerControlAnswer { status, information: None }),
+            Self::Lifecycle { .. } | Self::Capabilities { .. } => {
+                Ok(LowerControlAnswer { status, information: None })
+            }
             // Each driver adds its flags. The lower one started from none, so join them here.
             Self::DeviceState { flags, .. } if status.is_success() => {
                 if information & !u64::from(nt_pnp_abi::PNP_DEVICE_STATE_KNOWN_MASK) != 0 {
@@ -211,14 +237,14 @@ mod tests {
         };
         for status in [NtStatus::SUCCESS, NtStatus::NOT_SUPPORTED] {
             assert_eq!(
-                LowerControlRequest::from_forwarded_stack(&query(0), status.raw(), 0x1000),
+                LowerControlRequest::from_forwarded_stack(&query(0), status.raw(), 0x1000, None),
                 Some(LowerControlRequest::BusRelations { initial_status: status })
             );
         }
         // The other kinds return a device of the lower driver, which is not carried here.
         assert_eq!(
             LowerControlRequest::from_forwarded_stack(
-                &query(nt_pnp_abi::TARGET_DEVICE_RELATION as u64), 0, 0),
+                &query(nt_pnp_abi::TARGET_DEVICE_RELATION as u64), 0, 0, None),
             None
         );
     }
@@ -227,7 +253,7 @@ mod tests {
     fn other_pnp_requests_are_not_carried() {
         for minor in [nt_pnp_abi::IRP_MN_START_DEVICE, nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES] {
             let stack = stack(nt_io_abi::major::IRP_MJ_PNP, minor, [0; 4]);
-            assert_eq!(LowerControlRequest::from_forwarded_stack(&stack, 0, 0), None);
+            assert_eq!(LowerControlRequest::from_forwarded_stack(&stack, 0, 0, None), None);
         }
     }
 
@@ -243,7 +269,7 @@ mod tests {
             nt_pnp_abi::IRP_MN_SURPRISE_REMOVAL,
         ] {
             let stack = stack(nt_io_abi::major::IRP_MJ_PNP, minor, [0; 4]);
-            let request = LowerControlRequest::from_forwarded_stack(&stack, 0, 0x77).unwrap();
+            let request = LowerControlRequest::from_forwarded_stack(&stack, 0, 0x77, None).unwrap();
             assert_eq!((request.major(), request.minor()), (nt_io_abi::major::IRP_MJ_PNP, minor));
             let IoParameters::Pnp(parameters) = request.io_parameters() else { panic!("not PnP") };
             assert_eq!((parameters.minor, parameters.initial_status()), (minor, NtStatus::SUCCESS));
@@ -257,7 +283,7 @@ mod tests {
     fn a_device_state_query_joins_the_flags_of_both_drivers() {
         let stack = stack(
             nt_io_abi::major::IRP_MJ_PNP, nt_pnp_abi::IRP_MN_QUERY_PNP_DEVICE_STATE, [0; 4]);
-        let request = LowerControlRequest::from_forwarded_stack(&stack, 0, 0x20).unwrap();
+        let request = LowerControlRequest::from_forwarded_stack(&stack, 0, 0x20, None).unwrap();
         let answer = request.answer(NtStatus::SUCCESS, 0x02).unwrap();
         assert_eq!((answer.status, answer.information), (NtStatus::SUCCESS, Some(0x22)));
         let nothing_added = request.answer(NtStatus::SUCCESS, 0).unwrap();
@@ -297,7 +323,7 @@ mod tests {
             [0x55, u64::from(nt_power_types::POWER_STATE_TYPE_SYSTEM), 5, 6],
         );
         let Some(LowerControlRequest::Power(power)) =
-            LowerControlRequest::from_forwarded_stack(&stack, 0, 0)
+            LowerControlRequest::from_forwarded_stack(&stack, 0, 0, None)
         else {
             panic!("not a power request")
         };
