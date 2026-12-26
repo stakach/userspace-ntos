@@ -53,7 +53,7 @@ impl From<u64> for FileCompletionId {
 /// The device of local entries: no driver stack, so no CLEANUP or CLOSE is ever owed.
 pub const LOCAL_FILE_DEVICE: u64 = u64::MAX;
 
-impl<const FILES: usize> FileCompletionTable<FILES> {
+impl FileCompletionTable {
     /// Admit a local FILE_OBJECT when it is first bound to a port or given notification modes.
     /// Its one reference belongs to that FILE_OBJECT: the local filesystem keeps the handle and
     /// in-flight counts, and releases this reference (`release_file`) when the object is
@@ -66,11 +66,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         if id.domain == FileCompletionDomain::Hosted || self.entry(id).is_some() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.references == 0)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let entry = self.free_entry()?;
         *entry = FileCompletionEntry {
             domain: id.domain,
             file_id: id.object,

@@ -72,7 +72,7 @@ struct Fixture {
     handle: HandleValue,
     file: FileId,
     device: DeviceId,
-    files: FileCompletionTable<1>,
+    files: FileCompletionTable,
     pending: PendingFileIoTable,
 }
 
@@ -280,7 +280,7 @@ impl Fixture {
 }
 
 fn adopt(
-    files: &mut FileCompletionTable<1>,
+    files: &mut FileCompletionTable,
     waiters: &mut SynchronousFileWaitTable,
     slot: usize,
     file: u64,

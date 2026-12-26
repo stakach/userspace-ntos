@@ -2,7 +2,7 @@
 
 use crate::{FileCompletionTable, FileIoMode, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER};
 
-impl<const FILES: usize> FileCompletionTable<FILES> {
+impl FileCompletionTable {
     /// Preflight policy ownership before updating the canonical File body. The closure must be
     /// memory-only, must validate before mutation, and must not reenter this policy table.
     /// Derive `next_mode` and the canonical change from the same validated transition; the closure

@@ -1,6 +1,6 @@
 use super::*;
 
-fn files() -> FileCompletionTable<2> {
+fn files() -> FileCompletionTable {
     let mut files = FileCompletionTable::new();
     files.insert_file(10, 7, true).unwrap();
     files
@@ -92,7 +92,7 @@ fn only_explicit_adoption_consumes_grant_and_never_adds_reference_or_waiter() {
 
 #[test]
 fn asynchronous_admission_retains_without_busy_and_cannot_adopt() {
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file(10, 7, false).unwrap();
     assert_eq!(
         files.acquire_file_io(10, 20),

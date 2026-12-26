@@ -96,7 +96,7 @@ fn owner() -> FileIoBusyOwner {
 
 #[test]
 fn refused_reservation_leaves_no_owner_or_file_acquisition() {
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     let mut retained = Table::new();
     let (refused, allocations) = refusing_allocations(|| retained.reserve(owner()));
@@ -117,7 +117,7 @@ fn refused_reservation_leaves_no_owner_or_file_acquisition() {
 
 #[test]
 fn acquired_inline_owner_retires_all_effects_under_allocator_refusal() {
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     let mut retained = Table::new();
     let reservation = retained.reserve(owner()).unwrap();

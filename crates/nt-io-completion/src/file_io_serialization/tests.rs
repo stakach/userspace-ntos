@@ -230,7 +230,7 @@ fn cancelling_an_unconsumed_grant_keeps_cleanup_and_other_waiters_owned() {
 
 #[test]
 fn hosted_adapter_preserves_reference_checks_signal_state_and_error_ordering() {
-    let mut files = crate::FileCompletionTable::<1>::new();
+    let mut files = crate::FileCompletionTable::new();
     assert_eq!(files.begin_io(1, 0), Err(STATUS_INVALID_PARAMETER));
     assert_eq!(files.begin_io(1, 2), Err(STATUS_INVALID_HANDLE));
     assert_eq!(files.release_io(1, 0), Err(STATUS_INVALID_HANDLE));
@@ -257,7 +257,7 @@ fn hosted_adapter_preserves_reference_checks_signal_state_and_error_ordering() {
 
 #[test]
 fn hosted_adapter_rejects_idle_owner_holes_and_preserves_waiter_priority() {
-    let mut files = crate::FileCompletionTable::<1>::new();
+    let mut files = crate::FileCompletionTable::new();
     files.insert_file_with_mode(1, 2, SYNC).unwrap();
     for tid in [0, u64::MAX] {
         assert_eq!(files.begin_io(1, tid), Err(STATUS_INVALID_PARAMETER));

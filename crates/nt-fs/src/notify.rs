@@ -62,7 +62,8 @@ pub struct DirectoryChange<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DirectoryNotifyRequest<C> {
     id: DirectoryNotifyId,
-    file_object: u64,
+    /// The open File whose cleanup ends the request; `None` when the caller ends it by id.
+    file_object: Option<u64>,
     directory: String,
     completion_filter: u32,
     watch_tree: bool,
@@ -114,6 +115,33 @@ impl<C> DirectoryNotifyTable<C> {
         buffer_length: u32,
         context: C,
     ) -> Result<DirectoryNotifyId, u32> {
+        self.admit(
+            Some(file_object), directory, completion_filter, watch_tree, buffer_length, context,
+        )
+    }
+
+    /// Watch `directory` for a File this filesystem does not hold open itself. Its owner ends the
+    /// request with [`Self::finish`].
+    pub fn watch(
+        &mut self,
+        directory: &str,
+        completion_filter: u32,
+        watch_tree: bool,
+        buffer_length: u32,
+        context: C,
+    ) -> Result<DirectoryNotifyId, u32> {
+        self.admit(None, directory, completion_filter, watch_tree, buffer_length, context)
+    }
+
+    fn admit(
+        &mut self,
+        file_object: Option<u64>,
+        directory: &str,
+        completion_filter: u32,
+        watch_tree: bool,
+        buffer_length: u32,
+        context: C,
+    ) -> Result<DirectoryNotifyId, u32> {
         if directory.is_empty()
             || !directory.starts_with('\\')
             || completion_filter == 0
@@ -143,13 +171,18 @@ impl<C> DirectoryNotifyTable<C> {
     }
 
     pub fn cancel(&mut self, id: DirectoryNotifyId) -> bool {
-        self.complete_matching(|request| request.id == id, STATUS_CANCELLED)
+        self.finish(id, STATUS_CANCELLED)
+    }
+
+    /// End one waiting request with `status`. False when it already has a result.
+    pub fn finish(&mut self, id: DirectoryNotifyId, status: u32) -> bool {
+        self.complete_matching(|request| request.id == id, status)
     }
 
     pub fn cleanup_file_object(&mut self, file_object: u64) -> usize {
         let mut completed = 0;
         while self.complete_matching(
-            |request| request.file_object == file_object,
+            |request| request.file_object == Some(file_object),
             STATUS_NOTIFY_CLEANUP,
         ) {
             completed += 1;
@@ -259,6 +292,19 @@ impl<C: PartialEq> DirectoryNotifyTable<C> {
         Ok(Some(completion))
     }
 
+    /// Take one terminal completion out of the table.
+    pub fn take_completion(
+        &mut self,
+        id: DirectoryNotifyId,
+        expected_context: &C,
+    ) -> Result<Option<DirectoryNotifyCompletion<C>>, u32> {
+        if self.completion_exact(id, expected_context)?.is_none() {
+            return Ok(None);
+        }
+        let index = self.completions.iter().position(|completion| completion.id == id);
+        Ok(index.and_then(|index| self.completions.remove(index)))
+    }
+
     /// Copy an exact byte range while retaining the completion for further copies or retries.
     /// Invalid identity, result shape, or range leaves the entire destination unchanged.
     pub fn copy_completion_bytes(
@@ -305,14 +351,13 @@ fn relative_name<'a>(directory: &str, full_path: &'a str, watch_tree: bool) -> O
     let suffix = if directory == "\\" {
         full_path.strip_prefix('\\')?
     } else {
-        let prefix_len = directory.len();
-        if full_path.len() <= prefix_len
-            || !full_path[..prefix_len].eq_ignore_ascii_case(directory)
-            || full_path.as_bytes().get(prefix_len) != Some(&b'\\')
+        if !full_path
+            .get(..directory.len())?
+            .eq_ignore_ascii_case(directory)
         {
             return None;
         }
-        &full_path[prefix_len + 1..]
+        full_path[directory.len()..].strip_prefix('\\')?
     };
     if suffix.is_empty() || (!watch_tree && suffix.contains('\\')) {
         None
@@ -541,5 +586,36 @@ mod tests {
             table.register(1, r"\Temp", 0x1000, false, 64, 0),
             Err(STATUS_INVALID_PARAMETER)
         );
+    }
+
+    #[test]
+    fn a_layered_watch_ends_only_by_its_own_identity() {
+        let mut table = DirectoryNotifyTable::new();
+        let watch = table
+            .watch(r"\Desktop", FILE_NOTIFY_CHANGE_FILE_NAME, false, 256, 9)
+            .unwrap();
+        // The layered File's number belongs to another namespace than this volume's handles.
+        assert_eq!(table.cleanup_file_object(0), 0);
+        assert!(table.finish(watch, STATUS_NOTIFY_CLEANUP));
+        assert!(!table.finish(watch, STATUS_CANCELLED), "one result only");
+        assert_eq!(
+            table.completion(watch).unwrap().status,
+            STATUS_NOTIFY_CLEANUP
+        );
+    }
+
+    #[test]
+    fn a_change_elsewhere_with_a_long_character_is_not_compared_mid_character() {
+        let mut table = DirectoryNotifyTable::new();
+        table
+            .watch(r"\Temp", FILE_NOTIFY_CHANGE_FILE_NAME, true, 256, 9)
+            .unwrap();
+        // The watched path's length falls inside the three-byte character.
+        let change = DirectoryChange {
+            full_path: "\\abc\u{20ac}\\new.txt",
+            filter: FILE_NOTIFY_CHANGE_FILE_NAME,
+            action: FILE_ACTION_ADDED,
+        };
+        assert_eq!(table.report_change(change), 0);
     }
 }
