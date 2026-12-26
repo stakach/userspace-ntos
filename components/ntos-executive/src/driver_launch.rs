@@ -223,21 +223,48 @@ pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_servi
 pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
-/// Root boundary (#420): continue each ordinary File row's kept pump, and each kept backend
-/// dispatch, once.
 /// A plain File pump's latched broken invariant: the root's File settlement stops by name (#723).
 pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFault> {
     hosted_file_owners::plain_pump_fault()
 }
 
+/// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
+/// dispatch and a parked notification once.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
+        .saturating_add(hosted_driver_pnp_notification::redrive_pending())
 }
 
-/// An exact already-held successor of an acknowledged backend START wait.
-pub(crate) unsafe fn kept_start_receive_ready_identity() -> Option<u64> {
-    hosted_backend_pumps::ready_start_receive_identity()
+/// The kept backend dispatches, and the notification, whose provider's next Call is already
+/// held.
+pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
+    [hosted_backend_pumps::ready_receive_identity(),
+        hosted_driver_pnp_notification::ready_receive_identity()]
+        .into_iter().flatten().reduce(u64::wrapping_add)
+}
+
+/// Report the requests that wait in a driver when the root is about to block. A line appears
+/// only when a wait changed, so the last lines of a stopped boot show what each one lacks.
+pub(crate) unsafe fn trace_held_waits() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let mut key = 0u64;
+    let mut fold = |irp: u64, receipt: [u64; 9]| for value in core::iter::once(irp).chain(receipt) {
+        key = (key ^ value).wrapping_mul(0x100_0000_01b3);
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut fold);
+    hosted_file_owners::held_wait_receipts(&mut fold);
+    if LAST.swap(key, Ordering::Relaxed) == key || key == 0 { return; }
+    let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 512 && !n.is_power_of_two() { return; }
+    let print = |owner: &str, irp: u64, receipt: [u64; 9]| {
+        crate::serial_records::print_exact_line(format_args!(
+            "[held-wait] n={n} owner={owner} irp=0x{irp:x} scope={} route/epoch/token/retry/rows/phase/resumable/next/label={receipt:x?}",
+            u64::from(pending_scsi_proof_slot().is_some())));
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut |irp, receipt| print("backend", irp, receipt));
+    hosted_file_owners::held_wait_receipts(&mut |irp, receipt| print("plain", irp, receipt));
 }
 
 /// An exact plain File restore ready for the next outer root pass.
@@ -709,6 +736,8 @@ mod hosted_scsi_srb_work;
 mod native_disk_relation;
 #[path = "system_shutdown.rs"]
 pub(crate) mod system_shutdown;
+#[path = "hosted_lane_window.rs"]
+mod hosted_lane_window;
 #[path = "native_storage_transfer_limit.rs"]
 mod native_storage_transfer_limit;
 pub(crate) use native_storage_transfer_limit::published_transfer_sectors as native_storage_transfer_sectors;
@@ -1219,6 +1248,9 @@ pub const FSD_IMAGE_MAX_FRAMES: u64 = (FSD_POOL_VADDR - FSD_CODE_VA) / 0x1000;
 /// headroom for real provider-owned allocations such as NDIS packet/buffer pools.
 pub const FSD_POOL_VADDR: u64 = 0x0000_0100_0E80_0000;
 pub const FSD_POOL_FRAMES: u64 = 2048; // 8 MiB, pre-mapped
+
+/// Where the images of a component are.
+pub(crate) const FSD_IMAGE_LANE: core::ops::Range<u64> = FSD_CODE_VA..FSD_POOL_VADDR;
 
 /// The component's own stack (32 frames = 128 KiB, own PT). An FSD's dispatch call chains
 /// (NpFsdCreate → Np*) are moderately deep.
@@ -2662,8 +2694,7 @@ unsafe fn pool_push_request_bytes(
     destination_offset: u64,
     len: u64,
 ) -> bool {
-    let arg = hosted_provider_export_lane::current_component_arg()
-        .or_else(hosted_class_irp_lane::current_component_arg).unwrap_or(FSD_ARG_VADDR);
+    let arg = hosted_lane_window::component_arg();
     let mut copied = 0u64;
     while copied < len {
         let chunk = (len - copied).min(FSD_ARG_BYTES);
@@ -3859,12 +3890,14 @@ pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
 }
 
 /// Push one exact allocation base back onto the free list, rejecting invalid and duplicate frees.
+#[track_caller]
 unsafe fn pool_free(p: u64) {
     let _guard = component_pool_lock();
     let _ = pool_free_locked(p);
 }
 
 /// The constructor owner uses this only after root proves publication never acquired the block.
+#[track_caller]
 unsafe fn pool_free_exact(p: u64, generation: u64) -> bool {
     let _guard = component_pool_lock();
     generation != 0
@@ -3879,6 +3912,7 @@ unsafe fn component_pool_allocation_generation(p: u64) -> Option<u64> {
     (generation != 0).then_some(generation)
 }
 
+#[track_caller]
 unsafe fn pool_free_locked(p: u64) -> bool {
     POOL_CALLS += 1;
     if POOL_CALLS % 16384 == 0 {
@@ -3889,7 +3923,7 @@ unsafe fn pool_free_locked(p: u64) -> bool {
         print_str(b"\n");
     }
     use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
-    match hosted_pool_arena(FSD_POOL_VADDR).free(p) {
+    match hosted_pool_free_locked(FSD_POOL_VADDR, p) {
         Ok(()) => true,
         Err(HostedPoolFreeError::AlreadyFree) => {
             if FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4773,6 +4807,43 @@ unsafe fn hosted_pool_arena(
     )
 }
 
+const _: () = assert!(nt_io_manager::hosted_pool_history::HISTORY_END <= POOL_DATA_OFF);
+
+/// Free a block and record who did, for a later free of the same block. Both views do this.
+#[track_caller]
+unsafe fn hosted_pool_free_locked(
+    pool_view_base: u64,
+    address: u64,
+) -> Result<(), nt_io_manager::hosted_pool_arena::HostedPoolFreeError> {
+    hosted_pool_arena(pool_view_base).free(address)?;
+    nt_io_manager::hosted_pool_history::record_free(
+        &mut HostedPoolView(pool_view_base),
+        address,
+        core::ptr::from_ref(core::panic::Location::caller()) as u64,
+    );
+    Ok(())
+}
+
+/// A driver freed what is not allocated. Say who freed it before. The pool lock is held.
+unsafe fn trace_free_of_unallocated(pool_view_base: u64, address: u64) {
+    print_str(b"[pool-free-unallocated] address=0x");
+    print_hex64(address);
+    match nt_io_manager::hosted_pool_history::last_free(&HostedPoolView(pool_view_base), address) {
+        Some((by, age)) => {
+            // SAFETY: only `hosted_pool_free_locked` records, and only static locations.
+            let by = &*(by as *const core::panic::Location<'static>);
+            print_str(b" freed-by=");
+            print_str(by.file().as_bytes());
+            print_str(b":");
+            print_u64(by.line() as u64);
+            print_str(b" frees-ago=");
+            print_u64(age);
+        }
+        None => print_str(b" no-recent-free"),
+    }
+    print_str(b"\n");
+}
+
 fn component_pool_end() -> u64 {
     FSD_POOL_VADDR + FSD_POOL_FRAMES * 0x1000
 }
@@ -4993,12 +5064,13 @@ unsafe fn hosted_pool_alloc_locked(pool_view_base: u64, size: u64) -> Option<u64
     }
 }
 
+#[track_caller]
 unsafe fn hosted_instance_pool_free_unlocked(inst: DriverInstance, p: u64) -> bool {
     if hosted_mmio_broker::hosted_pool_owned_mmio::has_source_rows(inst, p) {
         return false;
     }
     use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
-    match hosted_pool_arena(inst.exec_pool_va).free(p) {
+    match hosted_pool_free_locked(inst.exec_pool_va, p) {
         Ok(()) => true,
         Err(HostedPoolFreeError::AlreadyFree) => {
             FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
@@ -5017,6 +5089,7 @@ unsafe fn hosted_instance_pool_free_unlocked(inst: DriverInstance, p: u64) -> bo
     }
 }
 
+#[track_caller]
 unsafe fn hosted_instance_pool_free(inst: DriverInstance, p: u64) -> bool {
     let Ok(_projection) = hosted_device_allocations::generic_free_admission(inst, p) else { return false; };
     let Some(_guard) = hosted_instance_pool_lock(inst.exec_pool_va) else {
@@ -5037,6 +5110,7 @@ unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
     }
 }
 
+#[track_caller]
 unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, p: u64) -> bool {
     if p == 0 {
         return true;
@@ -7616,11 +7690,12 @@ unsafe fn write_registry_arg_ascii<const N: usize>(
     if value.len > u32::MAX as usize {
         return false;
     }
-    write_volatile((FSD_ARG_VADDR + len_off) as *mut u32, value.len as u32);
+    let arg = hosted_lane_window::component_arg();
+    write_volatile((arg + len_off) as *mut u32, value.len as u32);
     let mut i = 0usize;
     while i < value.len {
         write_volatile(
-            (FSD_ARG_VADDR + buf_off + i as u64) as *mut u8,
+            (arg + buf_off + i as u64) as *mut u8,
             value.bytes[i],
         );
         i += 1;
@@ -7658,6 +7733,7 @@ unsafe fn read_registry_arg_ascii_at<const N: usize>(
 }
 
 unsafe fn write_registry_arg_data(data: u64, data_len: u32) -> i32 {
+    let arg = hosted_lane_window::component_arg();
     if data_len as u64 > HOSTED_REGISTRY_ARG_DATA_CAP {
         return STATUS_INVALID_BUFFER_SIZE as i32;
     }
@@ -7666,13 +7742,13 @@ unsafe fn write_registry_arg_data(data: u64, data_len: u32) -> i32 {
             return STATUS_INVALID_PARAMETER;
         }
         copy_bytes_unchecked(
-            FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF,
+            arg + HOSTED_REGISTRY_ARG_DATA_OFF,
             data,
             data_len as u64,
         );
     }
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32,
         data_len,
     );
     STATUS_SUCCESS
@@ -7703,8 +7779,9 @@ unsafe fn stage_registry_open_metadata(
     attributes: u32,
     descriptor: u64,
 ) -> Result<(), i32> {
+    let arg = hosted_lane_window::component_arg();
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
         0,
     );
     let descriptor = if descriptor == 0 {
@@ -7717,20 +7794,20 @@ unsafe fn stage_registry_open_metadata(
         return Err(STATUS_INVALID_BUFFER_SIZE as i32);
     }
     copy_bytes_unchecked(
-        FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF,
+        arg + HOSTED_REGISTRY_ARG_DATA_OFF,
         descriptor.as_ptr() as u64,
         descriptor.len() as u64,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DESIRED_ACCESS) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_DESIRED_ACCESS) as *mut u32,
         desired_access,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_ATTRIBUTES) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_ATTRIBUTES) as *mut u32,
         attributes,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
         descriptor.len() as u32,
     );
     Ok(())
@@ -8029,9 +8106,18 @@ unsafe fn broker_query_registry_path_value(
 
 unsafe fn registry_arg_data_slice(len: u32) -> &'static [u8] {
     core::slice::from_raw_parts(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF) as *const u8,
+        (hosted_lane_window::component_arg() + HOSTED_REGISTRY_ARG_DATA_OFF) as *const u8,
         len as usize,
     )
+}
+
+/// The driver stops when its free is refused, so say what still uses the allocation.
+fn trace_pool_free_refusal(address: u64, in_use_by: &[u8]) {
+    print_str(b"[pool-free-refused] address=0x");
+    print_hex64(address);
+    print_str(b" in-use-by=");
+    print_str(in_use_by);
+    print_str(b"\n");
 }
 
 /// `PVOID ExAllocatePoolWithTag(POOL_TYPE, SIZE_T NumberOfBytes, ULONG Tag)`.
@@ -8664,27 +8750,9 @@ unsafe fn unicode_string_parts(us: u64) -> Option<(u64, u16)> {
     Some((buf, len))
 }
 
-unsafe fn clear_shared_path_len(len_off: u64) {
-    clear_shared_path_len_at(FSD_SHARED_VADDR, len_off);
-}
-
-unsafe fn clear_shared_path_len_at(sh: u64, len_off: u64) {
-    write_volatile((sh + len_off) as *mut u16, 0);
-}
-
-unsafe fn copy_wstr_to_shared(src: u64, len: u16, len_off: u64, buf_off: u64) {
-    let mut off = 0u64;
-    while off < len as u64 {
-        let b = read_volatile((src + off) as *const u8);
-        write_volatile((FSD_SHARED_VADDR + buf_off + off) as *mut u8, b);
-        off += 1;
-    }
-    write_volatile((FSD_SHARED_VADDR + len_off) as *mut u16, len);
-}
-
 unsafe fn clear_hosted_device_interface_arg() {
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
+        (hosted_lane_window::component_arg() + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
         0,
     );
 }
@@ -8700,16 +8768,17 @@ unsafe fn copy_unicode_to_hosted_device_interface_arg(unicode_string: u64) -> i3
     {
         return STATUS_INVALID_PARAMETER;
     }
+    let arg = hosted_lane_window::component_arg();
     let mut offset = 0u64;
     while offset < len as u64 {
         write_volatile(
-            (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF + offset) as *mut u8,
+            (arg + HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF + offset) as *mut u8,
             read_unaligned((buffer + offset) as *const u8),
         );
         offset += 1;
     }
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
+        (arg + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
         len,
     );
     STATUS_SUCCESS
@@ -8769,7 +8838,7 @@ unsafe fn create_component_device(
             return STATUS_INVALID_PARAMETER;
         }
         write_unaligned(dev_out as *mut u64, 0);
-        clear_shared_path_len(SH_DEVICE_NAME_LEN);
+        hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
         let autogenerated_name = chars & FILE_AUTOGENERATED_DEVICE_NAME != 0;
         let named_device = if autogenerated_name {
             None
@@ -8787,7 +8856,7 @@ unsafe fn create_component_device(
             None
         };
         if let Some((name_buf, name_len)) = named_device {
-            copy_wstr_to_shared(name_buf, name_len, SH_DEVICE_NAME_LEN, SH_DEVICE_NAME_BUF);
+            hosted_lane_window::stage_name(name_buf, name_len, SH_DEVICE_NAME_LEN, SH_DEVICE_NAME_BUF);
         }
         let flags = DeviceFlags::DEVICE_INITIALIZING.bits()
             | if excl != 0 {
@@ -8807,7 +8876,7 @@ unsafe fn create_component_device(
             Err(status) => {
                 trace_hosted_device_api_refusal(
                     b"create", 3, drv, name, u64::from(ext_size), status);
-                clear_shared_path_len(SH_DEVICE_NAME_LEN);
+                hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
                 return status;
             }
         };
@@ -8818,7 +8887,7 @@ unsafe fn create_component_device(
             trace_hosted_device_api_refusal(
                 b"create", 4, drv, dev, canonical_device_id, failure_status);
             crate::hosted_driver_projection::delete_hosted_device_projection(projection, pool_free);
-            clear_shared_path_len(SH_DEVICE_NAME_LEN);
+            hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
             return failure_status;
         }
         write_unaligned(dev_out as *mut u64, dev);
@@ -8827,7 +8896,7 @@ unsafe fn create_component_device(
             v |= V_NAMED_DEVICE;
         }
         write_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *mut u32, v);
-        clear_shared_path_len(SH_DEVICE_NAME_LEN);
+        hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
     }
     0 // STATUS_SUCCESS
 }
@@ -9395,7 +9464,7 @@ fn s_io_register_device_interface_impl(
             return broker_status;
         }
         let Some(symbolic_link) = read_registry_arg_ascii_at::<HOSTED_INTERFACE_LINK_MAX>(
-            FSD_ARG_VADDR,
+            hosted_lane_window::component_arg(),
             HOSTED_REGISTRY_ARG_KEY_LEN,
             HOSTED_REGISTRY_ARG_KEY_OFF,
             false,
@@ -9821,12 +9890,7 @@ extern "win64" fn s_io_build_device_io_control_request(
     if device_object == 0 || unsafe { hosted_current_irql() } > APC_LEVEL {
         return 0;
     }
-    let stack_size = unsafe {
-        component_pool_allocation_capacity(device_object)
-            .filter(|capacity| *capacity >= 0x50)
-            .map(|_| read_unaligned((device_object + 0x4c) as *const u8).max(1))
-            .unwrap_or(1)
-    };
+    let stack_size = unsafe { component_device_stack_size(device_object) };
     let irp = s_io_allocate_irp(stack_size, 0);
     if irp == 0 {
         return 0;
@@ -10178,6 +10242,7 @@ unsafe fn forward_hosted_internal_control(
     irp: u64,
     next: u64,
     current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     let (reply_label, status, accepted, _, _) = call_on4(
         (FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL << 12) | 4,
@@ -10193,7 +10258,7 @@ unsafe fn forward_hosted_internal_control(
         );
     }
     if accepted == 0 {
-        return status as u32 as i32;
+        return entry.refuse(status as u32 as i32);
     }
     write_unaligned(
         (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10232,7 +10297,7 @@ unsafe fn forward_hosted_internal_control(
 /// source-local completion and exact acknowledgement.
 unsafe fn forward_hosted_fileless_device(
     label: u64, device: u64, irp: u64, next: u64,
-    current_location_after_forward: u8,
+    current_location_after_forward: u8, entry: &mut ForwardEntry,
 ) -> i32 {
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     let (reply_label, status, disposition_word, token, _) = call_on4(
@@ -10254,11 +10319,7 @@ unsafe fn forward_hosted_fileless_device(
         );
     }
     if matches!(disposition, Some(nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::Rejected(_))) {
-        // A source may inspect IoStatus even after a definite dispatch refusal.
-        // Publish that failure without running a completion callback.
-        write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
-        write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
-        return status;
+        return entry.refuse(status);
     }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
         current_location_after_forward);
@@ -10290,16 +10351,18 @@ unsafe fn forward_hosted_fileless_device(
 
 unsafe fn forward_hosted_buffered_control(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     forward_hosted_fileless_device(FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL,
-        device, irp, next, current_location_after_forward)
+        device, irp, next, current_location_after_forward, entry)
 }
 
 unsafe fn forward_hosted_device_read(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     forward_hosted_fileless_device(FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
-        device, irp, next, current_location_after_forward)
+        device, irp, next, current_location_after_forward, entry)
 }
 
 /// Major 0x0f overloads internal control and SCSI. Resolve the exact foreign accepted PDO
@@ -10318,9 +10381,10 @@ unsafe fn is_hosted_foreign_scsi_pdo(device: u64) -> bool {
 
 unsafe fn forward_hosted_scsi(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     if !reserve_held_scsi_completion(irp) {
-        return nt_status::NtStatus::DEVICE_BUSY.raw();
+        return entry.refuse(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     let (label, status, accepted, token, _) = call_on4(
@@ -10337,7 +10401,7 @@ unsafe fn forward_hosted_scsi(
                 0xc4, [FSD_SERVICE_SCSI_FORWARD_LABEL, 10, irp, token],
             );
         }
-        return status as u32 as i32;
+        return entry.refuse(status as u32 as i32);
     }
     if !bind_held_scsi_completion(irp, token) {
         crate::provider_bugcheck::report(
@@ -10376,21 +10440,41 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
-/// Pass a power request, or a PnP request without pointers, to a device that another driver
-/// owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it was.
+/// Pass a power request, or a PnP request that `is_lower_pnp_control` accepts, to a device that
+/// another driver owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it
+/// was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
 ) -> Result<i32, i32> {
     // IoCallDriver publishes the exact target before the source-domain broker captures the
     // forwarded stack. The current-location cursor advances only after accepted entry.
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    let capabilities = match forwarded_capabilities(next) {
+        None => None,
+        Some(original) => {
+            let copy = pool_alloc(nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE as u64);
+            if copy == 0 {
+                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
+            }
+            core::ptr::copy_nonoverlapping(original as *const u8, copy as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+            Some((original, copy))
+        }
+    };
     let (label, status, accepted, token, _) = call_on4(
         (FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL << 12) | 4,
-        1, device, irp, 0,
+        1, device, irp, capabilities.map_or(0, |(_, copy)| copy),
     );
     if label != 0 || accepted > 1 || (accepted != 0 && token == 0) {
         crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 1, irp, label]);
+    }
+    if let Some((original, copy)) = capabilities {
+        if accepted != 0 {
+            core::ptr::copy_nonoverlapping(copy as *const u8, original as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+        }
+        pool_free(copy);
     }
     if accepted == 0 { return Err(status as u32 as i32); }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10410,12 +10494,24 @@ unsafe fn forward_hosted_lower_control(
     Ok(status as u32 as i32)
 }
 
+/// The `DEVICE_CAPABILITIES` that a forwarded capability query points to.
+unsafe fn forwarded_capabilities(stack: u64) -> Option<u64> {
+    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    (stack.major_function == major::IRP_MJ_PNP
+        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES
+        && stack.parameters[0] != 0)
+        .then_some(stack.parameters[0])
+}
+
 /// Whether a PnP request can go to another driver's device as a control request.
 unsafe fn is_lower_pnp_control(major: u64, stack: u64) -> bool {
-    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
-    major == IRP_MJ_PNP
-        && nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
-            &stack, 0, 0,
+    if major != IRP_MJ_PNP {
+        return false;
+    }
+    let location = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    forwarded_capabilities(stack).is_some()
+        || nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
+            &location, 0, 0, None,
         )
         .is_some()
 }
@@ -10553,13 +10649,47 @@ enum ForwardEntry {
     RejectedBeforeDispatch,
 }
 
+impl ForwardEntry {
+    /// The lower driver was not entered and the IRP is as the caller left it.
+    fn refuse(&mut self, status: i32) -> i32 {
+        *self = Self::RejectedBeforeDispatch;
+        status
+    }
+}
+
+/// How many stack locations the driver says a request to this device needs. A driver raises
+/// `StackSize` itself when it passes requests on to a device it is not attached to.
+unsafe fn component_device_stack_size(device: u64) -> u8 {
+    component_pool_allocation_capacity(device)
+        .filter(|capacity| *capacity >= 0x50)
+        .map_or(1, |_| read_unaligned((device + 0x4c) as *const u8).max(1))
+}
+
+/// End a request whose forward was refused. `IofCallDriver` never hands an IRP back: the next
+/// stack location becomes current and is completed with the refusal, as its driver would do.
+unsafe fn complete_refused_forward(device: u64, irp: u64, status: i32) -> i32 {
+    let next = irp_next_stack_location(irp);
+    let location = (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8;
+    write_unaligned(location, read_unaligned(location) - 1);
+    write_unaligned((irp + 0xb8) as *mut u64, next);
+    write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
+    write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
+    s_io_complete_request(irp, 0);
+    status
+}
+
 unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut ForwardEntry) -> i32 {
     unsafe {
         let Some((_, previous_location, _)) = validate_hosted_irp_packet(irp) else {
             return 0xC000_0010u32 as i32; // STATUS_INVALID_DEVICE_REQUEST
         };
-        if previous_location <= 1 || device == 0 {
+        if device == 0 {
             return 0xC000_0010u32 as i32;
+        }
+        if previous_location <= 1 {
+            // NO_MORE_IRP_STACK_LOCATIONS: the caller already wrote its next location over the IRP.
+            crate::provider_bugcheck::report(0x35, [irp, 0, 0, 0]);
         }
         let current_location_after_forward = previous_location - 1;
         let next = irp_next_stack_location(irp);
@@ -10576,7 +10706,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 || component_pool_allocation_capacity(driver_object)
                     .is_none_or(|capacity| capacity < WDM_X64_DRIVER_OBJECT_SIZE as u64)
             {
-                return 0xC000_0010u32 as i32;
+                return entry.refuse(0xC000_0010u32 as i32);
             }
             let handler = read_unaligned(
                 (driver_object + WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64 + major * 8)
@@ -10594,12 +10724,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         .file_object.0 == 0
                 {
                     return forward_hosted_device_read(
-                        device, irp, next, current_location_after_forward,
+                        device, irp, next, current_location_after_forward, entry,
                     );
                 }
                 if major == major::IRP_MJ_POWER as u64 {
                     return match forward_hosted_lower_control(device, irp, next, previous_location) {
-                        Ok(status) | Err(status) => status,
+                        Ok(status) => status,
+                        Err(status) => entry.refuse(status),
                     };
                 }
                 if is_lower_pnp_control(major, next) {
@@ -10611,7 +10742,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 }
                 if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
                     if is_hosted_foreign_scsi_pdo(device) {
-                        return forward_hosted_scsi(device, irp, next, current_location_after_forward);
+                        return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
                     }
                     let control = read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
                         .device_io_control()
@@ -10627,7 +10758,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         && control != keyboard_hook
                         && control != mouse_hook
                     {
-                        return forward_hosted_internal_control(device, irp, next, current_location_after_forward);
+                        return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
                     }
                 }
                 if let Some(projection) = ForwardProjectionCaller::for_major(major as u8) {
@@ -10635,7 +10766,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         device, irp, next, current_location_after_forward, entry,
                     );
                 }
-                return 0xC000_0010u32 as i32;
+                return entry.refuse(0xC000_0010u32 as i32);
             }
             write_unaligned(
                 (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10666,7 +10797,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
 
         if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
             if is_hosted_foreign_scsi_pdo(device) {
-                return forward_hosted_scsi(device, irp, next, current_location_after_forward);
+                return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
             }
             let control = read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
                 .device_io_control()
@@ -10784,7 +10915,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 return status as u32 as i32;
             }
 
-            return forward_hosted_internal_control(device, irp, next, current_location_after_forward);
+            return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
         }
         if matches!(major as u8,
             major::IRP_MJ_CREATE | major::IRP_MJ_CLEANUP | major::IRP_MJ_CLOSE)
@@ -10835,12 +10966,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
         }
         if major == major::IRP_MJ_POWER as u64 {
             return match forward_hosted_lower_control(device, irp, next, previous_location) {
-                Ok(status) | Err(status) => status,
+                Ok(status) => status,
+                        Err(status) => entry.refuse(status),
             };
         }
         if major == IRP_MJ_DEVICE_CONTROL {
             return forward_hosted_buffered_control(
-                device, irp, next, current_location_after_forward,
+                device, irp, next, current_location_after_forward, entry,
             );
         }
         if major == major::IRP_MJ_READ as u64
@@ -10848,11 +10980,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 .file_object.0 == 0
         {
             return forward_hosted_device_read(
-                device, irp, next, current_location_after_forward,
+                device, irp, next, current_location_after_forward, entry,
             );
         }
         if major != IRP_MJ_PNP {
-            return nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw();
+            return entry.refuse(nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw());
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_QUERY_INTERFACE as u64 {
             if let Some(status) = hosted_bus_interface::try_query_interface(
@@ -10871,7 +11003,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS as u64 {
             if !reserve_held_pnp_completion(irp, 5) {
-                return nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw();
+                return entry.refuse(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
             }
             let (label, status, accepted, filter_token, _) = call_on4(
                 (FSD_SERVICE_LOWER_PNP_FORWARD_LABEL << 12) | 4,
@@ -10953,7 +11085,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             }
             if exact_fdo != 0 {
                 if !reserve_held_pnp_completion(irp, 8) {
-                    return nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw();
+                    return entry.refuse(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
                 }
                 write_unaligned(
                     (next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64,
@@ -11111,7 +11243,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
 
 extern "win64" fn s_iof_call_driver(device: u64, irp: u64) -> i32 {
     let mut entry = ForwardEntry::Entered;
-    unsafe { s_iof_call_driver_with_entry(device, irp, &mut entry) }
+    unsafe {
+        let status = s_iof_call_driver_with_entry(device, irp, &mut entry);
+        match entry {
+            ForwardEntry::Entered => status,
+            ForwardEntry::RejectedBeforeDispatch => complete_refused_forward(device, irp, status),
+        }
+    }
 }
 
 #[repr(C)]
@@ -14967,24 +15105,24 @@ extern "win64" fn s_dma_put_scatter_gather_list(
 /// `NTSTATUS IoCreateSymbolicLink(PUNICODE_STRING, PUNICODE_STRING)`.
 extern "win64" fn s_io_create_symbolic_link(link: u64, target: u64) -> i32 {
     unsafe {
-        clear_shared_path_len(SH_SYMLINK_LINK_LEN);
-        clear_shared_path_len(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         let Some((link_buf, link_len)) = unicode_string_parts(link) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
         let Some((target_buf, target_len)) = unicode_string_parts(target) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
-        copy_wstr_to_shared(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
-        copy_wstr_to_shared(
+        hosted_lane_window::stage_name(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
+        hosted_lane_window::stage_name(
             target_buf,
             target_len,
             SH_SYMLINK_TARGET_LEN,
             SH_SYMLINK_TARGET_BUF,
         );
         let status = hosted_symbolic_link_operation(HOSTED_DEVICE_OP_CREATE_SYMBOLIC_LINK);
-        clear_shared_path_len(SH_SYMLINK_LINK_LEN);
-        clear_shared_path_len(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         if status >= 0 {
             let v = read_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *const u32);
             write_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *mut u32, v | V_SYMLINK);
@@ -14996,14 +15134,14 @@ extern "win64" fn s_io_create_symbolic_link(link: u64, target: u64) -> i32 {
 /// `NTSTATUS IoDeleteSymbolicLink(PUNICODE_STRING)`.
 extern "win64" fn s_io_delete_symbolic_link(link: u64) -> i32 {
     unsafe {
-        clear_shared_path_len(SH_SYMLINK_LINK_LEN);
-        clear_shared_path_len(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         let Some((link_buf, link_len)) = unicode_string_parts(link) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
-        copy_wstr_to_shared(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
+        hosted_lane_window::stage_name(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
         let status = hosted_symbolic_link_operation(HOSTED_DEVICE_OP_DELETE_SYMBOLIC_LINK);
-        clear_shared_path_len(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
         status
     }
 }
@@ -17370,6 +17508,17 @@ fn hosted_worker_component_base_from_rsp(rsp: u64) -> Option<u64> {
     }
     let slot = relative / FSD_WORKER_STRIDE;
     FSD_WORKER_VADDR.checked_add(slot.checked_mul(FSD_WORKER_STRIDE)?)
+}
+
+/// The part of the running driver thread's stack that is in use.
+pub(crate) fn current_component_stack() -> Option<core::ops::Range<u64>> {
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)); }
+    if (FSD_STACK_VADDR..FSD_STACK_VADDR + FSD_STACK_BYTES).contains(&rsp) {
+        return Some(rsp..FSD_STACK_VADDR + FSD_STACK_BYTES);
+    }
+    hosted_worker_component_base_from_rsp(rsp)
+        .map(|base| rsp..base + FSD_WORKER_STACK_FRAMES * 0x1000)
 }
 
 /// The bank a dedicated worker lane published in its scratch page, when the current thread is
@@ -42701,8 +42850,21 @@ unsafe fn run_irp_with_bank(
     // Read/Write: Length@+0x08. QueryFile/SetFile: Length@+0x08, FileInformationClass@+0x10.
     // FS/DeviceControl: OutputBufferLength@+0x08, InputBufferLength@+0x10, IoControlCode@+0x18,
     // Type3InputBuffer@+0x20. `Irp->UserBuffer` carries the output buffer.
-    let stack_count = request.stack_count as u8;
-    let current_location = stack_count - request.stack_location as u8;
+    let Some(nt_io_manager::DispatchStack { stack_count, current_location }) =
+        nt_io_manager::DispatchStack::for_device(
+            request.stack_count as u8,
+            request.stack_location as u8,
+            component_device_stack_size(devobj),
+        )
+    else {
+        pool_free_request_buffers(data, aux_data, mdl);
+        if owns_fo {
+            free_pre_entry_created_file_storage(
+                created_file_storage.expect("CREATE lost its constructor storage"),
+            );
+        }
+        return (STATUS_INVALID_PARAMETER, 0);
+    };
     let iosl_len = (stack_count as u64).saturating_mul(WDM_X64_IO_STACK_LOCATION_SIZE as u64);
     let irp_packet_len = (WDM_X64_IRP_SIZE as u64).saturating_add(iosl_len);
     let irp = pool_alloc(irp_packet_len);
@@ -53432,6 +53594,7 @@ unsafe fn drain_hosted_pnp_completions() -> usize {
             | HostedPnpTransactionPhase::DetachedDispatchInFlight
             | HostedPnpTransactionPhase::DetachedAckInFlight
             | HostedPnpTransactionPhase::DetachedAckRetry
+            | HostedPnpTransactionPhase::DetachedDispatchRetry
             | HostedPnpTransactionPhase::Terminal
             | HostedPnpTransactionPhase::Indeterminate => {
                 index += 1;
@@ -53497,6 +53660,7 @@ pub(crate) unsafe fn observe_hosted_pnp_start(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpStartObservation::AwaitingCompletion)
@@ -53842,6 +54006,24 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
     }) {
         retry_hosted_detached_pnp_ack(irp_id);
     }
+    if hosted_pnp_transactions_mut().iter().any(|transaction| {
+        transaction.irp_id == irp_id
+            && transaction.minor == expected_minor
+            && transaction.phase == HostedPnpTransactionPhase::DetachedDispatchRetry
+    }) {
+        return Ok(match resend_hosted_pnp_lifecycle(irp_id)? {
+            HostedPnpLifecycleOutcome::Complete { driver_status } => {
+                HostedPnpLifecycleObservation::Terminal { driver_status }
+            }
+            HostedPnpLifecycleOutcome::Pending { .. }
+            | HostedPnpLifecycleOutcome::RepairRequired { .. } => {
+                HostedPnpLifecycleObservation::AwaitingCompletion
+            }
+            HostedPnpLifecycleOutcome::Indeterminate { transport_status, .. } => {
+                HostedPnpLifecycleObservation::Indeterminate { transport_status }
+            }
+        });
+    }
     let transactions = hosted_pnp_transactions_mut();
     let index = transactions
         .iter()
@@ -53873,6 +54055,7 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpLifecycleObservation::AwaitingCompletion)
@@ -57029,6 +57212,8 @@ enum HostedPnpTransactionPhase {
     AwaitingCompletion,
     DetachedAckInFlight,
     DetachedAckRetry,
+    /// The driver was busy and never saw the request, which stays ready to send.
+    DetachedDispatchRetry,
     LifecycleCommittedAwaitingAck,
     PostPublicationRepair,
     Terminal,
@@ -59505,6 +59690,7 @@ fn hosted_pnp_phase_code(phase: HostedPnpTransactionPhase) -> u64 {
         HostedPnpTransactionPhase::PostPublicationRepair => 9,
         HostedPnpTransactionPhase::Terminal => 10,
         HostedPnpTransactionPhase::Indeterminate => 11,
+        HostedPnpTransactionPhase::DetachedDispatchRetry => 12,
     }
 }
 
@@ -60162,6 +60348,7 @@ pub(crate) unsafe fn print_hosted_pnp_enumeration_evidence() {
             HostedPnpTransactionPhase::AwaitingCompletion => b"awaiting-completion",
             HostedPnpTransactionPhase::DetachedAckInFlight => b"detached-ack",
             HostedPnpTransactionPhase::DetachedAckRetry => b"detached-ack-retry",
+            HostedPnpTransactionPhase::DetachedDispatchRetry => b"detached-dispatch-retry",
             HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck => b"lifecycle-ack",
             HostedPnpTransactionPhase::PostPublicationRepair => b"publication-repair",
             HostedPnpTransactionPhase::Indeterminate => b"indeterminate",
@@ -61281,6 +61468,12 @@ unsafe fn transition_hosted_pnp_transaction_phase(
         ) | (
             HostedPnpTransactionPhase::DetachedAckRetry,
             HostedPnpTransactionPhase::DetachedAckInFlight
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchInFlight,
+            HostedPnpTransactionPhase::DetachedDispatchRetry
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchRetry,
+            HostedPnpTransactionPhase::DetachedDispatchInFlight
         ) | (
             HostedPnpTransactionPhase::Dispatching,
             HostedPnpTransactionPhase::PostPublicationRepair
@@ -65793,12 +65986,13 @@ pub(crate) fn service_hosted_device(
             domain_id: nt_io_manager::HostedDomainId(inst.hosted_domain_id),
             cookie: inst.hosted_domain_cookie,
         };
-        if inst.exec_arg_va == 0 {
+        let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+        if arg == 0 {
             return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
         }
         let Some(symbolic_link) = (unsafe {
             shared_path_ascii_at::<HOSTED_INTERFACE_LINK_MAX>(
-                inst.exec_arg_va,
+                arg,
                 HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN,
                 HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF,
             )
@@ -65851,7 +66045,9 @@ pub(crate) fn service_hosted_device(
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
         };
         let security = if op == HOSTED_DEVICE_OP_CREATE_SECURE {
-            match unsafe { hosted_secure_device::staged_creator_descriptor(inst.exec_arg_va) } {
+            match unsafe {
+                hosted_secure_device::staged_creator_descriptor(hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va))
+            } {
                 Ok(security) => Some(security),
                 Err(status) => return (status, 0, 0, 0),
             }
@@ -73480,9 +73676,7 @@ fn service_hosted_irp_bank_pull(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let arg = unsafe { hosted_provider_export_lane::executive_arg_for_shared(ch.shared_va) }
-        .or_else(|| unsafe { hosted_class_irp_lane::executive_arg_for_shared(ch.shared_va) })
-        .unwrap_or(inst.exec_arg_va);
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -73545,9 +73739,7 @@ pub(crate) fn service_hosted_irp_output_push(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let arg = unsafe { hosted_provider_export_lane::executive_arg_for_shared(ch.shared_va) }
-        .or_else(|| unsafe { hosted_class_irp_lane::executive_arg_for_shared(ch.shared_va) })
-        .unwrap_or(inst.exec_arg_va);
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -73697,7 +73889,7 @@ pub(crate) fn service_hosted_driver_registry(
         let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
             return ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0));
         };
-        let arg = inst.exec_arg_va;
+        let arg = hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va);
         if arg == 0 || a2 > u32::MAX as u64 || a2 as u32 & !5 != 0 {
             return ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0));
         }
@@ -74539,8 +74731,11 @@ pub(crate) unsafe fn service_hosted_lower_control_forward(
     operation: u64,
     address: u64,
     other: u64,
+    capabilities: u64,
 ) -> Option<(i32, bool)> {
-    hosted_lower_control_work::service(ch, reply_cap, badge, operation, address, other)
+    hosted_lower_control_work::service(
+        ch, reply_cap, badge, operation, address, other, capabilities,
+    )
 }
 
 /// Admit the retained class CONNECT transaction through its exact source and provider owners.
@@ -74826,7 +75021,7 @@ fn service_hosted_driver_registry_sync(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return (STATUS_INVALID_PARAMETER, 0, 0);
     };
-    let arg = inst.exec_arg_va;
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return (STATUS_INVALID_PARAMETER, 0, 0);
     }
@@ -77186,8 +77381,25 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => kept.is_wall(),
         }
     }
+    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
+        match &self.pump {
+            PendingProjectionPump::Root(turn) => turn.ready_wait_identity(),
+            PendingProjectionPump::Wall(_) => None,
+        }
+    }
     /// Continue once from a root turn: the true result once the dispatch has returned.
     pub(crate) unsafe fn resume(self) -> ProjectionControl {
+        self.advance(|turn| turn.resume())
+    }
+    /// The same, but never waiting in this frame.
+    pub(crate) unsafe fn poll(self) -> ProjectionControl {
+        self.advance(|turn| turn.poll())
+    }
+    unsafe fn advance(
+        self,
+        step: impl FnOnce(component_scheduler::service_continuation::RootTurnPump)
+            -> component_scheduler::service_continuation::RootTurnProgress,
+    ) -> ProjectionControl {
         use component_scheduler::service_continuation::RootTurnProgress as Progress;
         let Self { pump, index, sh } = self;
         let turn = match pump {
@@ -77195,7 +77407,7 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => return ProjectionControl::Pending(
                 PendingProjectionControl { pump: PendingProjectionPump::Wall(kept), index, sh }),
         };
-        match turn.resume() {
+        match step(turn) {
             Progress::Finished(pr) | Progress::Fenced(pr) =>
                 ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
             Progress::Pending(turn) =>
@@ -77234,6 +77446,15 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     }
 }
 
+/// Where a dispatch waits when its driver parks in a wait of its own.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ParkedWait {
+    /// In this frame. The wait must not need the root's outer loop.
+    InPlace,
+    /// In the caller's row, which a root pass resumes once the driver's next Call is held.
+    KeptByOwner,
+}
+
 /// The same dispatch for a root-level owner with a retained row: a pump still running in a
 /// turn that may not block comes back as [`ProjectionControl::Pending`].
 pub(crate) unsafe fn dispatch_device_projection_control_retained(
@@ -77243,15 +77464,17 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     pdo_object: u64,
     previous_device_head: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
+    parked: ParkedWait,
 ) -> ProjectionControl {
     use component_scheduler::service_continuation::ServicePump;
-    let (ch, sh) = match prepare_device_projection_control_for_instance(
+    let (mut ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
         ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
     };
+    ch.caps.parked_dispatch_yield = parked == ParkedWait::KeptByOwner;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
@@ -79728,6 +79951,36 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
         }
     }
 
+    send_hosted_pnp_lifecycle(irp_id, prepared, detached_provider)
+}
+
+/// Send a lifecycle request again that its driver was too busy to take.
+unsafe fn resend_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
+    let transaction = hosted_pnp_transactions_mut()
+        .iter_mut()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    let provider = transaction
+        .detached_provider
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    match transaction.detached_owner.take() {
+        Some(HostedDetachedPnpOwner::Prepared(prepared)) => {
+            send_hosted_pnp_lifecycle(irp_id, prepared, provider)
+        }
+        owner => {
+            transaction.detached_owner = owner;
+            Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
+unsafe fn send_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+    prepared: nt_io_manager::PreparedExternalPnpIrp,
+    detached_provider: HostedPnpPhysicalProvider,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
     transition_hosted_pnp_transaction_phase(
         irp_id,
         HostedPnpTransactionPhase::DetachedDispatchInFlight,
@@ -79790,14 +80043,16 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
     };
     let outcome = match finished {
         nt_io_manager::ExternalPnpFinishResult::Terminal(outcome) => outcome,
-        nt_io_manager::ExternalPnpFinishResult::NotEntered { status, prepared } => {
+        nt_io_manager::ExternalPnpFinishResult::NotEntered { prepared, .. } => {
             retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
                 .expect("unentered hosted lifecycle lost its transaction");
-            set_hosted_pnp_indeterminate(irp_id, status)
-                .expect("unentered hosted lifecycle lost its transaction");
-            return Ok(HostedPnpLifecycleOutcome::Indeterminate {
+            transition_hosted_pnp_transaction_phase(
+                irp_id,
+                HostedPnpTransactionPhase::DetachedDispatchRetry,
+            )
+            .expect("unentered hosted lifecycle lost its transaction");
+            return Ok(HostedPnpLifecycleOutcome::Pending {
                 irp_id: irp_id.raw(),
-                transport_status: status,
             });
         }
         nt_io_manager::ExternalPnpFinishResult::Retained(retained) => {
@@ -81488,10 +81743,14 @@ impl FileIrpPumpContinuation {
         self.child_step.is_some() || self.restore_retryable()
     }
 
-    /// The exact ready restore's generation, for the root's one-shot readiness observation.
-    pub(super) unsafe fn ready_scheduler_restore_generation(&self) -> Option<u64> {
-        let (ticket, _) = self.pump.as_ref()?.ready_scheduler_restore()?;
-        Some(ticket.trace_selector().1)
+    /// What this continuation could run now, for the root's one-shot readiness observation: a
+    /// ready restore's generation, or the wait whose provider already sent its next Call.
+    pub(super) unsafe fn ready_continuation_identity(&self) -> Option<u64> {
+        let pump = self.pump.as_ref()?;
+        if let Some((ticket, _)) = pump.ready_scheduler_restore() {
+            return Some(ticket.trace_selector().1);
+        }
+        pump.ready_service_wait().map(component_scheduler::service_wait_identity)
     }
 
     /// Read-only phase of the native pump retained by this File dispatch.
@@ -82200,73 +82459,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if let Some(primary_route) = nested_primary {
-            use crate::spawn_hosts::shared_ingress::owner::runtime;
-            use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
-                TransientNestedPrimary};
-
-            // `select_new` is read-only. Preparation may have yielded in the lower Work
-            // owner, so recheck the exact parent and both physical enrollments now.
-            (|| {
-                let selection = hosted_class_irp_lane::select_new(dispatch_index)?;
-                let parent = runtime::nested::transient_nested_parent(primary_route)?;
-                let primary_source = runtime::physical_source(primary_route).ok()?;
-                let worker_source = runtime::physical_source(selection.route).ok()?;
-                let primary_enrollment = hosted_ingress_sources::enrollment(primary_source)?;
-                let worker_enrollment = hosted_ingress_sources::enrollment(worker_source)?;
-                let provider_domain = instance_domain_identity(d)?;
-                let primary_reply = runtime::current_reply(primary_route).ok()?;
-                let worker_reply = runtime::current_reply(selection.route).ok()?;
-                if primary_source.kind != runtime::PhysicalSourceKind::Primary
-                    || primary_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || primary_source.tcb != d.tcb || primary_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(primary_source)
-                    || primary_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || primary_enrollment.route != Some(primary_route)
-                    || primary_enrollment.cnode != d.cnode
-                    || primary_enrollment.reply != primary_reply
-                    || !matches!(worker_source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. })
-                    || worker_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || worker_source.tcb != selection.tcb || worker_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(worker_source)
-                    || worker_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || worker_enrollment.route != Some(selection.route)
-                    || worker_enrollment.cnode != selection.cnode
-                    || worker_enrollment.reply != worker_reply
-                {
-                    return None;
-                }
-                let primary_admission = runtime::admission_readiness(primary_route).ok()?;
-                let stored_admitted_reply = primary_admission.retained_reply_owner.is_some_and(|held| {
-                    held.kind == RetainedReplyKind::Stored
-                        && held.route == Some(primary_route) && held.admitted
-                });
-                let primary = TransientNestedPrimary {
-                    route: primary_route,
-                    dispatch: parent.dispatch,
-                    reply: primary_reply,
-                    scope_sequence: parent.scope_sequence,
-                    lane_phase: primary_admission.lane_phase?,
-                    physical_primary: true,
-                    stored_admitted_reply,
-                    executor_tcb: d.tcb,
-                    request_bank: d.exec_shared_va,
-                    capability_space: d.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                };
-                let worker = IndependentDispatchWorker {
-                    route: selection.route,
-                    executor_tcb: selection.tcb,
-                    request_bank: selection.shared,
-                    capability_space: selection.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                    authenticated: true,
-                    admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
-                };
-                nt_component_suspension::transient_nested_primary_worker_divertible(
-                    primary, Some(parent), Some(worker),
-                ).then_some(selection)
-            })()
+        let selection = if nested_primary.is_some() {
+            // Preparation may have yielded in the lower Work owner, so this repeats every proof.
+            hosted_class_irp_lane::select_nested_primary_worker(dispatch_index).ok()
         } else if divertible_primary_worker {
             // The selected worker must own another physical route and request bank. Recheck
             // the parent immediately before selection; startup preparation may have yielded.

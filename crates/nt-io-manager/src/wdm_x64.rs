@@ -957,3 +957,6 @@ mod device_object_tests;
 mod device_object;
 pub use device_object::{write_wdm_device_object, WdmDeviceObjectAllocationLayout,
     WDM_X64_DEVICE_OBJECT_EXTENSION_SIZE};
+
+mod dispatch_stack;
+pub use dispatch_stack::DispatchStack;

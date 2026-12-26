@@ -68,17 +68,17 @@ fn actual_native_source_pool_bounds_and_fallback_behavior() {
         functions_between(
             driver,
             "unsafe fn hosted_instance_pool_alloc(",
-            "\nunsafe fn hosted_instance_pool_free_unlocked(",
+            "\n#[track_caller]\nunsafe fn hosted_instance_pool_free_unlocked(",
         ),
         function_between(
             driver,
-            "unsafe fn hosted_instance_pool_free_unlocked(",
-            "\nunsafe fn hosted_instance_pool_free(",
+            "#[track_caller]\nunsafe fn hosted_instance_pool_free_unlocked(",
+            "\n#[track_caller]\nunsafe fn hosted_instance_pool_free(",
         ),
         function_between(
             driver,
             "unsafe fn hosted_instance_pool_allocation_is_free_unlocked(",
-            "\nunsafe fn release_hosted_instance_pool_allocation_if_live(",
+            "\n#[track_caller]\nunsafe fn release_hosted_instance_pool_allocation_if_live(",
         ),
         functions_between(
             driver,
@@ -118,8 +118,9 @@ fn actual_native_source_pool_bounds_and_fallback_behavior() {
         .canonicalize()
         .unwrap();
     let arena = walker.with_file_name("hosted_pool_arena.rs");
+    let history = walker.with_file_name("hosted_pool_history.rs");
     let harness = format!(
-        "mod nt_io_manager {{ #[path = {walker:?}] pub mod hosted_pool_range; #[path = {arena:?}] pub mod hosted_pool_arena; }}\n{constants}\n{data_offset}\n{PORTS}\n{functions}\n{CASES}"
+        "mod nt_io_manager {{ #[path = {walker:?}] pub mod hosted_pool_range; #[path = {arena:?}] pub mod hosted_pool_arena; #[path = {history:?}] pub mod hosted_pool_history; }}\n{constants}\n{data_offset}\n{PORTS}\n{functions}\n{CASES}"
     );
     let directory =
         std::env::temp_dir().join(format!("nt-source-pool-bounds-{}", std::process::id()));
