@@ -201,10 +201,7 @@ impl Work {
     }
 
     unsafe fn provider_ready(&self) -> bool {
-        let Some(route) = hosted_ingress_sources::primary_route(self.provider_index) else {
-            return true;
-        };
-        !matches!(runtime::ready_for_admission(route), Ok(false))
+        hosted_class_irp_lane::admits_new_irp(self.provider_index)
     }
 
     unsafe fn dispatch_provider(&mut self) {
@@ -435,7 +432,10 @@ impl Work {
                     self.settle_dispatch();
                 } else if self.retained.is_some() || self.completion_return.is_some() {
                     self.poll_provider();
-                } else if self.provider_ready() {
+                } else if self.provider_ready()
+                    // The dispatcher finishes a worker that is still starting.
+                    || hosted_class_irp_lane::startup_retry_progress(self.provider_index).is_some()
+                {
                     self.dispatch_provider();
                 }
             }
