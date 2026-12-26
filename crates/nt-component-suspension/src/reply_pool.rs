@@ -1,7 +1,8 @@
-//! Fixed-capacity ownership of spare ingress Replies, checked again before each handoff.
+//! Ownership of spare ingress Replies, checked again before each handoff.
 
 use alloc::vec::Vec;
 mod external;
+mod growth;
 mod initial;
 mod refusal;
 pub use refusal::AdmissionRefusal;

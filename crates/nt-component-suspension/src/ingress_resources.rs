@@ -125,4 +125,28 @@ impl IngressResources {
         }
         Ok(())
     }
+
+    /// Create one more Reply in the exclusively reserved `slot`. `InvalidSlots` and `NoCapacity`
+    /// come before the native effect and leave the slot with the caller. After `Invoke` the
+    /// ledger keeps the slot, as in [`Self::initialize`].
+    pub fn add_reply<E>(
+        &mut self,
+        slot: u64,
+        create: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<(), IngressResourceError<E>> {
+        if slot == 0 || self.records.iter().any(|record| record.slot == slot) {
+            return Err(IngressResourceError::InvalidSlots);
+        }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| IngressResourceError::NoCapacity)?;
+        self.records.push(IngressResourceRecord {
+            kind: IngressResourceKind::Reply,
+            slot,
+            phase: IngressResourcePhase::Creating,
+        });
+        create(slot).map_err(IngressResourceError::Invoke)?;
+        self.records.last_mut().expect("entered Reply").phase = IngressResourcePhase::Created;
+        Ok(())
+    }
 }
