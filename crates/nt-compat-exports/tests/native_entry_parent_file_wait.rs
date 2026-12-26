@@ -236,6 +236,7 @@ struct Parent {
     phase: ParentPhase, child_work_retained: bool, physical: PhysicalExecutionHold,
     scope: Option<NestedExecutionScope>, receive_child: bool, receive_restore: Option<()>,
     claimed_receive: Option<()>, source_ioctl: Option<Box<SourceIoctlParent>>, root_queued: bool,
+    parked_by: &'static core::panic::Location<'static>,
 }
 static mut PARENTS: Vec<Option<Parent>> = Vec::new();
 static NEXT_PARENT_GENERATION: AtomicU64 = AtomicU64::new(1);

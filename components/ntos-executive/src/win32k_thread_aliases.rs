@@ -35,11 +35,14 @@ unsafe fn journal_attached_pi(id: ThreadRollbackId) -> Result<u64, u32> {
 
 impl ThreadAliasCleanup {
     /// Pending access exclusions must already prevent alias admission for this geometry.
-    /// Actual alias ownership stays in MAPPINGS; preparation performs no release or claim.
+    /// Actual alias ownership stays in MAPPINGS; preparation performs no release or claim of
+    /// them. Drivers simply lose their views of the process: they fault again, and are refused
+    /// the excluded pages.
     pub(crate) unsafe fn prepare(
         id: ThreadRollbackId,
         layout: ThreadMemoryLayout,
     ) -> Result<Self, u32> {
+        driver_window::detach_process(id.identity().pi)?;
         ThreadAliasJournal::prepare(
             id,
             layout,
