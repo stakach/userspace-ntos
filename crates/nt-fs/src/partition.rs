@@ -118,6 +118,11 @@ pub fn gpt_crc32(bytes: &[u8]) -> u32 {
     crc.finish()
 }
 
+/// The disk signature an MBR records. Zero means that the disk has none.
+pub fn mbr_disk_signature(sector: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(sector.get(440..444)?.try_into().ok()?))
+}
+
 pub fn validate_protective_mbr(sector: &[u8]) -> Result<(), GptError> {
     if sector.len() < DISK_SECTOR_BYTES {
         return Err(GptError::Truncated);
@@ -383,6 +388,9 @@ mod tests {
         sector[446 + 4] = 0xee;
         sector[510..].copy_from_slice(&[0x55, 0xaa]);
         assert_eq!(validate_protective_mbr(&sector), Ok(()));
+        sector[440..444].copy_from_slice(&[0x0f, 0x16, 0x78, 0x35]);
+        assert_eq!(mbr_disk_signature(&sector), Some(0x3578_160f));
+        assert_eq!(mbr_disk_signature(&sector[..443]), None);
         sector[446 + 4] = 0;
         assert_eq!(
             validate_protective_mbr(&sector),

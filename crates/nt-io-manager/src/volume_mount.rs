@@ -26,16 +26,43 @@ pub enum DeviceNameUse {
     QueryAttributes,
 }
 
-/// The GPT partition a `MOUNTDEV_UNIQUE_ID` answer names: `DMIO:ID:` and the partition's GUID.
-/// `None` for every other kind of volume, and for an answer that does not fit its own lengths.
-pub fn gpt_partition_of_unique_id(answer: &[u8], information: u64) -> Option<[u8; 16]> {
+/// How a partition is named to the mount manager. A disk whose MBR holds more than the one
+/// protective entry is an MBR disk to NT, also when it carries a GPT, so both names count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionIdentity {
+    pub gpt_partition: [u8; 16],
+    pub mbr_signature: u32,
+    /// Bytes from the start of the disk.
+    pub starting_offset: u64,
+}
+
+impl PartitionIdentity {
+    /// Whether a `MOUNTDEV_UNIQUE_ID` answer names this partition: `DMIO:ID:` and the GUID on a
+    /// GPT disk, the disk's signature and the starting offset on an MBR disk. An answer that
+    /// does not fit its own length names nothing, and neither does a disk with no signature.
+    pub fn is_named_by(&self, answer: &[u8], information: u64) -> bool {
+        let Some(id) = unique_id(answer, information) else {
+            return false;
+        };
+        let Self {
+            gpt_partition,
+            mbr_signature,
+            starting_offset,
+        } = *self;
+        if let Some(guid) = id.strip_prefix(b"DMIO:ID:") {
+            return guid == gpt_partition;
+        }
+        mbr_signature != 0
+            && id.len() == 12
+            && id[..4] == mbr_signature.to_le_bytes()
+            && id[4..] == starting_offset.to_le_bytes()
+    }
+}
+
+fn unique_id(answer: &[u8], information: u64) -> Option<&[u8]> {
     let answer = answer.get(..usize::try_from(information).ok()?)?;
     let length = u16::from_le_bytes(answer.get(..2)?.try_into().ok()?) as usize;
-    answer
-        .get(2..2 + length)?
-        .strip_prefix(b"DMIO:ID:")?
-        .try_into()
-        .ok()
+    answer.get(2..2 + length)
 }
 
 impl<P> IoManager<P> {
@@ -236,25 +263,44 @@ mod tests {
 
     #[test]
     fn only_a_whole_gpt_identity_names_a_partition() {
-        let guid: [u8; 16] = core::array::from_fn(|index| index as u8);
-        let mut answer = vec![24, 0];
-        answer.extend_from_slice(b"DMIO:ID:");
-        answer.extend_from_slice(&guid);
-        let whole = answer.len() as u64;
-        answer.resize(MOUNTDEV_UNIQUE_ID_QUERY_LEN, 0xcc);
-        assert_eq!(gpt_partition_of_unique_id(&answer, whole), Some(guid));
-        for information in [0, 1, 2, whole - 1, 65, u64::MAX] {
-            assert_eq!(
-                gpt_partition_of_unique_id(&answer, information),
-                None,
-                "{information}"
-            );
+        let partition = PartitionIdentity {
+            gpt_partition: core::array::from_fn(|index| index as u8),
+            mbr_signature: 0x3578_160f,
+            starting_offset: 0x10_0000,
+        };
+        let mut gpt = vec![24, 0];
+        gpt.extend_from_slice(b"DMIO:ID:");
+        gpt.extend_from_slice(&partition.gpt_partition);
+        // Disk signature and starting offset, without padding.
+        let mut mbr = vec![12, 0, 0x0f, 0x16, 0x78, 0x35];
+        mbr.extend_from_slice(&[0, 0, 0x10, 0, 0, 0, 0, 0]);
+        for id in [gpt, mbr.clone()] {
+            let whole = id.len() as u64;
+            let mut answer = id.clone();
+            answer.resize(MOUNTDEV_UNIQUE_ID_QUERY_LEN, 0xcc);
+            assert!(partition.is_named_by(&answer, whole));
+            for information in [0, 1, 2, whole - 1, 65, u64::MAX] {
+                assert!(
+                    !partition.is_named_by(&answer, information),
+                    "{information}"
+                );
+            }
+            for byte in 2..id.len() {
+                let mut other = answer.clone();
+                other[byte] ^= 1;
+                assert!(!partition.is_named_by(&other, whole), "{byte}");
+            }
+            answer[0] -= 1;
+            assert!(!partition.is_named_by(&answer, whole));
         }
-        // Disk signature and start offset: a partition of an MBR disk.
-        let mut mbr = vec![12, 0];
-        mbr.extend_from_slice(&[0x11; 12]);
-        assert_eq!(gpt_partition_of_unique_id(&mbr, 14), None);
-        answer[0] = 23;
-        assert_eq!(gpt_partition_of_unique_id(&answer, whole), None);
+        mbr[2..6].fill(0);
+        let unsigned = PartitionIdentity {
+            mbr_signature: 0,
+            ..partition
+        };
+        assert!(
+            !unsigned.is_named_by(&mbr, 14),
+            "two disks may have no signature"
+        );
     }
 }

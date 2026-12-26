@@ -62,6 +62,11 @@ fn gpt(partition: [u8; 16]) -> Vec<u8> {
     [&[24, 0][..], b"DMIO:ID:", &partition].concat()
 }
 
+/// What the driver answers on a disk whose MBR names more than the GPT (the live image).
+fn mbr(starting_offset: u64) -> Vec<u8> {
+    [&[12, 0, 0x0f, 0x16, 0x78, 0x35][..], &starting_offset.to_le_bytes()].concat()
+}
+
 // The names the two modules take from their parent.
 fn print_str(_: &[u8]) {}
 fn print_u64(_: u64) {}
@@ -103,8 +108,10 @@ mod boot_namespace {
         Ok(())
     }
 }
-struct BootFs { partition_guid: [u8; 16] }
-unsafe fn exec_fs() -> Option<BootFs> { Some(BootFs { partition_guid: BOOT_PARTITION }) }
+struct BootFs { partition_guid: [u8; 16], disk_signature: u32, volume_start_lba: u64 }
+unsafe fn exec_fs() -> Option<BootFs> {
+    Some(BootFs { partition_guid: BOOT_PARTITION, disk_signature: 0x3578_160f, volume_start_lba: 2048 })
+}
 struct Caller;
 impl Caller {
     fn original_thread(&self) -> Self { Self }
@@ -184,6 +191,17 @@ fn only_the_boot_partition_becomes_the_boot_volume() {
         assert_eq!(world.sent_to, [DeviceId(11), DeviceId(12)]);
         assert_eq!((world.mounted, world.followed), (Some((DeviceId(12), FILE_SYSTEM)), 1));
     });
+}
+
+#[test]
+fn the_boot_partition_is_also_known_by_its_place_on_an_mbr_disk() {
+    let _serial = start(vec![Send::Return(mbr(512)), Send::Return(mbr(2048 * 512))]);
+    unsafe {
+        arrive(11);
+        arrive(12);
+        assert_eq!(hosted_volume_mount::redrive(), 2);
+    }
+    world(|world| assert_eq!((world.mounted, world.followed), (Some((DeviceId(12), FILE_SYSTEM)), 1)));
 }
 
 #[test]

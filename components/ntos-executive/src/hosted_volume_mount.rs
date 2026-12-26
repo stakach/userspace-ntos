@@ -9,7 +9,7 @@ use super::*;
 use super::component_scheduler::service_continuation::RootRow;
 use super::root_device_control::{Progress, RootDeviceControl};
 use nt_io_manager::volume_mount::{
-    gpt_partition_of_unique_id, IOCTL_MOUNTDEV_QUERY_UNIQUE_ID, MOUNTDEV_UNIQUE_ID_QUERY_LEN,
+    PartitionIdentity, IOCTL_MOUNTDEV_QUERY_UNIQUE_ID, MOUNTDEV_UNIQUE_ID_QUERY_LEN,
 };
 use nt_io_manager::DeviceId;
 
@@ -49,15 +49,14 @@ pub(super) unsafe fn redrive() -> usize {
             Progress::Waiting => true,
             Progress::Moved => { moved += 1; true }
             Progress::Answered(answer) => {
-                let partition = answer.status.is_success()
-                    .then(|| gpt_partition_of_unique_id(&answer.output, answer.information))
-                    .flatten();
-                settle(query.device(), partition, answer.status);
+                let is_boot = answer.status.is_success() && boot_partition().is_some_and(|partition|
+                    partition.is_named_by(&answer.output, answer.information));
+                settle(query.device(), is_boot, answer.status);
                 moved += 1;
                 false
             }
             Progress::Refused(status) => {
-                settle(query.device(), None, status);
+                settle(query.device(), false, status);
                 moved += 1;
                 false
             }
@@ -69,18 +68,24 @@ pub(super) unsafe fn redrive() -> usize {
     moved
 }
 
-unsafe fn settle(volume: DeviceId, partition: Option<[u8; 16]>, answered: nt_status::NtStatus) {
+/// The partition that the executive mounted its file system from.
+unsafe fn boot_partition() -> Option<PartitionIdentity> {
+    let fs = crate::exec_fs()?;
+    Some(PartitionIdentity {
+        gpt_partition: fs.partition_guid,
+        mbr_signature: fs.disk_signature,
+        starting_offset: fs.volume_start_lba.checked_mul(nt_fs::DISK_SECTOR_BYTES as u64)?,
+    })
+}
+
+unsafe fn settle(volume: DeviceId, is_boot: bool, answered: nt_status::NtStatus) {
     let boot = crate::mounted_volume::exec_volume_device().map(DeviceId);
-    let is_boot = partition.is_some()
-        && partition == crate::exec_fs().map(|fs| fs.partition_guid);
     let outcome = match boot {
         Some(file_system) if is_boot => mount(volume, file_system),
         _ => Ok(()),
     };
     print_str(b"[volume-mount] volume=");
     print_u64(volume.raw());
-    print_str(b" partition-known=");
-    print_u64(u64::from(partition.is_some()));
     print_str(b" boot-volume=");
     print_u64(u64::from(is_boot));
     print_str(b" query-status=0x");

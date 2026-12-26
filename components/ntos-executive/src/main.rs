@@ -30665,6 +30665,8 @@ struct Fat32 {
     /// The FAT sector cache in this mount owner's own writable memory, never the DMA run.
     sector_cache: *mut nt_fs::FatSectorCache,
     partition_guid: [u8; 16],
+    /// The disk's MBR signature: with the start, what names the partition on an MBR disk.
+    disk_signature: u32,
     volume_start_lba: u64,
     snapshot_start_lba: u64,
     bps: u32,           // bytes per sector
