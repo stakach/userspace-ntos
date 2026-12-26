@@ -155,3 +155,38 @@ fn a_holder_root_cannot_run_is_refused_without_effect() {
         assert_eq!((refusal.holder, refusal.reason), (holder, RootPoolRefusalReason::NotComponent));
     }
 }
+
+/// #1182: one thread of a driver frees memory while another holds the pool and cannot run.
+#[test]
+fn a_free_waits_for_the_other_threads_hold() {
+    use nt_hosted_runtime::{
+        admit_root_pool_lock, request_past_pool_holder, HolderHandoff, HOSTED_POOL_BUSY,
+    };
+    let lock = AtomicU64::new(0);
+    let holder = HostedPoolLockHolder::Component { stack_pointer: 0x100_0f01_f120 };
+    try_acquire_hosted_pool_lock(&lock, holder).unwrap();
+    let (freed, waits) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let status = request_past_pool_holder(
+        || {
+            if admit_root_pool_lock(&lock, |_| HolderHandoff::NotRunnable).is_err() {
+                return HOSTED_POOL_BUSY;
+            }
+            freed.set(freed.get() + 1);
+            release_hosted_pool_lock(&lock, HostedPoolLockHolder::Root).unwrap();
+            0
+        },
+        || {
+            waits.set(waits.get() + 1);
+            if waits.get() == 3 {
+                release_hosted_pool_lock(&lock, holder).unwrap();
+            }
+        },
+    );
+    assert_eq!((status, freed.get(), waits.get()), (0, 1, 3));
+
+    // Any other answer is final, a bad pointer's included.
+    let mut asked = 0;
+    let invalid = 0xC000_0008_u32 as i32;
+    let status = request_past_pool_holder(|| { asked += 1; invalid }, || panic!("nothing to wait for"));
+    assert_eq!((status, asked), (invalid, 1));
+}

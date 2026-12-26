@@ -3068,34 +3068,6 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     }
-    let cursor_identity_key = if lp.msg.m0 == 0x103d {
-        capture_find_existing_cursor_key(
-            pi as u64,
-            a0,
-            a1,
-            a2,
-            scratch_base,
-        )
-    } else if lp.msg.m0 == 0x10a8 {
-        capture_cursor_set_data_key(
-            pi as u64,
-            a1,
-            a2,
-            a3,
-            scratch_base,
-        )
-    } else {
-        None
-    };
-    let registered_class_atom_name = if lp.msg.m0 == 0x10b4 && !register_class_probe_failed {
-        register_class_strings.and_then(|(name, _)| {
-            staged_class_atom_name(name.desc, name.desc + 0x20, RC_ARG_BUF_CAP)
-        })
-    } else {
-        None
-    };
-    let userinit_gui_client = nt_handler.live_execution_role(pi)
-        == Some(nt_exe_image::HostedProcessRole::InteractiveShellBootstrap);
     let get_atom_name_capture = if lp.msg.m0 == 0x10ad {
         let capture = nt_handler.capture_process_identity(pi).and_then(|process| {
             capture_get_atom_name_out(&mut arg_capture,
@@ -3287,42 +3259,6 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
     }
-    let session_cursor_hit = if lp.msg.m0 == 0x103d {
-        cursor_identity_key
-            .as_ref()
-            .and_then(|key| nt_handler.lookup_global_cursor_identity(key))
-    } else {
-        None
-    };
-    if let Some(handle) = session_cursor_hit {
-        let n = SESSION_CURSOR_SERVE_TRACE.fetch_add(1, Ordering::Relaxed);
-        if n < 32 {
-            print_str(b"[win32k-session] ");
-            print_str(win32k_client_label(&nt_handler, pi));
-            print_str(b" NtUserFindExistingCursorIcon -> 0x");
-            print_hex(handle);
-            print_str(b"\n");
-        }
-    }
-    let session_atom_name_chars = if lp.msg.m0 == 0x10ad {
-        get_atom_name_capture.and_then(|capture| {
-            stage_session_atom_name(&mut nt_handler, a0 as u16, capture)
-        })
-    } else {
-        None
-    };
-    if let Some(chars) = session_atom_name_chars {
-        let n = SESSION_ATOM_NAME_SERVE_TRACE.fetch_add(1, Ordering::Relaxed);
-        if n < 32 {
-            print_str(b"[win32k-session] ");
-            print_str(win32k_client_label(&nt_handler, pi));
-            print_str(b" NtUserGetAtomName atom=0x");
-            print_hex(a0 as u32);
-            print_str(b" chars=");
-            print_u64(chars);
-            print_str(b"\n");
-        }
-    }
     let mut dispatch_return = None;
     let mut pre_entry_busy = None;
     let mut dispatch_entered = false;
@@ -3374,10 +3310,6 @@ pub(super) unsafe fn syscall_win32k_route(
         (u64::from(userconnect_capture_status), true)
     } else if register_window_message_probe_failed {
         (0, true)
-    } else if let Some(handle) = session_cursor_hit {
-        (handle as u64, true)
-    } else if let Some(chars) = session_atom_name_chars {
-        (chars, true)
     } else if find_cursor_icon_probe_failed {
         let failures = WIN32K_MSG_COPY_FAILURES.fetch_add(1, Ordering::Relaxed);
         if failures < 8 {
@@ -4695,71 +4627,18 @@ pub(super) unsafe fn syscall_win32k_route(
             let _ = win32k_glue::release_win32k_paint_stage(stage);
         }
     }
-    // A registered session atom is served locally without entering the provider route above.
-    // Its staged buffer still needs the same bounded, exact-process copy-back.
-    if ok && !sc.redirected_user_callback && session_atom_name_chars.is_some() {
-        if let Some(capture) = get_atom_name_capture {
-            match crate::service_sec_image::win32k_staged_output::copy_back_immediate(
-                nt_handler,
-                crate::service_sec_image::win32k_staged_output::StagedOutput::AtomName(capture),
-                st,
-                pi,
-                scratch_base,
-            ) {
-                Ok(()) => {}
-                Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::BeforeClientWrite) => st = 0,
-                Err(crate::service_sec_image::win32k_staged_output::CopyBackFailed::WriteEntered) => {
-                    let plan = crate::service_sec_image::win32k_staged_output::StagedOutput::AtomName(capture);
-                    if !crate::service_sec_image::win32k_staged_output::quarantine_immediate(dispatch_id, plan) {
-                        print_str(b"[win32k-staged-output] immediate atom evidence incomplete id=");
-                        print_u64(dispatch_id);
-                        print_str(b"\n");
-                    }
-                    uncertain_immediate_class_output = Some(plan);
-                    st = 0;
-                    ok = false;
-                }
-            }
-        }
-    }
-    // NtUserRegisterClassExWOW returns `RTL_ATOM` (USHORT); the rest of rax is undefined.
-    let registered_atom = nt_kernel_exec::service_arg::ushort(st);
-    if ok && !sc.redirected_user_callback && userinit_gui_client {
-        if lp.msg.m0 == 0x103d && st != 0 {
-            nt_handler.record_userinit_global_cursor_hit(st as u32);
-        }
-    }
-    if ok
-        && !sc.redirected_user_callback
-        && lp.msg.m0 == 0x10b4
-        && registered_atom != 0
-        && !svc_noninteractive
-    {
-        if let Some(name) = registered_class_atom_name.as_ref() {
-            nt_handler.observe_class_atom_name(registered_atom, name.as_slice());
-        }
-    }
     if ok
         && !sc.redirected_user_callback
         && lp.msg.m0 == 0x10d4
         && st != 0
         && !svc_noninteractive
-        && nt_handler.observe_win32k_stock_object(a0 as u32, st as u32)
+        && crate::observe_win32k_stock_object(a0 as u32, st as u32)
     {
         print_str(b"[win32k-svc] NtGdiGetStockObject(0x10d4) OBSERVED object=");
         print_u64(a0 as u32 as u64);
         print_str(b" -> real handle 0x");
         print_hex(st as u32);
         print_str(b"\n");
-    }
-    if winlogon_gui_client && ok && !sc.redirected_user_callback {
-        if lp.msg.m0 == 0x10a8 && st != 0 {
-            if let Some(key) = cursor_identity_key.as_ref() {
-                nt_handler.observe_global_cursor_identity(key, a0 as u32);
-            }
-        } else if lp.msg.m0 == 0x1283 && st != 0 {
-            nt_handler.promote_global_cursor(a0 as u32);
-        }
     }
     if has_buf && ok && st == 0 && !sc.redirected_user_callback {
         let authenticated = dispatch_context.and_then(|context|

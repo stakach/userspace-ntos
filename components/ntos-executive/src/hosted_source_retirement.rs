@@ -2,7 +2,12 @@
 
 use super::*;
 
+/// Retire one allocation of this driver. Another of its threads may hold the pool meanwhile.
 pub(super) unsafe fn retire(op: u64, address: u64) -> i32 {
+    nt_hosted_runtime::request_past_pool_holder(|| request(op, address), crate::yield_now)
+}
+
+unsafe fn request(op: u64, address: u64) -> i32 {
     if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
         let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
         arguments[..2].copy_from_slice(&[op, address]);
