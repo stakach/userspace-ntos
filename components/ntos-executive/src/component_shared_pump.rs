@@ -1283,6 +1283,24 @@ unsafe fn receive_or_park(
     }
 }
 
+/// Whether this pump's own next Call is held and `receive` would take it now: a completion, a
+/// Call after a service wait that may resume, or an interim Call of a running dispatch. Reads
+/// only; `receive` repeats every check when it takes the Call.
+#[inline(never)]
+unsafe fn own_call_takeable(ch: &PumpChannel, route: PeerRoute) -> bool {
+    let Ok(Some((reply, info))) = runtime::pending_route_snapshot(route) else { return false; };
+    if info >> 12 == ch.dispatch_label { return true; }
+    let Ok(dispatch) = runtime::dispatch(route) else { return false; };
+    if let Ok(Some((waiting, token))) =
+        runtime::acknowledged_service_wait_identity(route, dispatch)
+    {
+        return matches!(
+            runtime::service_wait_resume_ready_exact(route, dispatch, waiting, token), Ok(true));
+    }
+    matches!(runtime::select_interim_call(route, reply),
+        Ok(nt_component_suspension::InterimCallSelection::Adopt))
+}
+
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
     retain_busy: bool,
@@ -1378,7 +1396,10 @@ pub(super) unsafe fn receive(
         // Root-global storage progress this receive's frame must drive while it retains its
         // parent: one authoritative pass, with this pump parking its exact parent per step.
         // A driver-turn member never runs it: root's queued-callback park does (#382 C').
-        if off_member {
+        // It can wait in place again, so it also needs stack to be left (#1192). A child-work
+        // channel's yield below unwinds this stack and needs none.
+        let nested_room = off_member && crate::root_stack_room::admits_nested_work();
+        if nested_room {
             match nested_root_progress_pass(&NestedProgressHost::pump(ch, route)) {
                 NestedRootProgress::Progressed => {
                     trace_enclosed_ack_checkpoint(1, ch, route);
@@ -1400,7 +1421,8 @@ pub(super) unsafe fn receive(
         // On a member only a child-work channel's RetainForRoot yield takes nested File work;
         // root's own settlement runs it, never this member inline.
         let nested_file_path = nested_file_work_path(
-            nested_file_ready && (off_member || ch.child_work_capable), ch.child_work_capable);
+            nested_file_ready && (nested_room || ch.child_work_capable), ch.child_work_capable,
+            nested_file_ready && ch.child_work_capable && own_call_takeable(ch, route));
         if nested_file_path != NestedFileWorkPath::NoWork {
             let source_ready = crate::driver_launch::nested_win32k_source_work_ready();
             let source_sample = source_ready && {

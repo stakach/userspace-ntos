@@ -31,7 +31,7 @@ fn queue_owned_nested_file_requires_flat_root_handoff_before_callback_continues(
     // Its copied receive channel can therefore carry child-work authority. A nested
     // Hook File pump must unwind the callback stack for flat-root settlement.
     assert_eq!(
-        nested_file_work_path(true, true),
+        nested_file_work_path(true, true, false),
         NestedFileWorkPath::RetainForRoot,
         "nested File suspension must transfer its exact outer owner to flat root",
     );
@@ -62,8 +62,34 @@ fn queue_owned_nested_file_requires_flat_root_handoff_before_callback_continues(
 
 #[test]
 fn idle_receive_has_no_child_and_unowned_receive_keeps_inline_policy() {
-    assert_eq!(nested_file_work_path(false, false), NestedFileWorkPath::NoWork);
-    assert_eq!(nested_file_work_path(false, true), NestedFileWorkPath::NoWork);
-    assert_eq!(nested_file_work_path(true, true), NestedFileWorkPath::RetainForRoot);
-    assert_eq!(nested_file_work_path(true, false), NestedFileWorkPath::Inline);
+    assert_eq!(nested_file_work_path(false, false, false), NestedFileWorkPath::NoWork);
+    assert_eq!(nested_file_work_path(false, true, false), NestedFileWorkPath::NoWork);
+    assert_eq!(nested_file_work_path(true, true, false), NestedFileWorkPath::RetainForRoot);
+    assert_eq!(nested_file_work_path(true, false, false), NestedFileWorkPath::Inline);
+}
+
+/// A START pump goes back to root when nested work is ready. If that work can only be refused,
+/// it is ready again at once. The pump's own call then has to come first, or it never comes
+/// (#1196, KVM 51947031720).
+#[test]
+fn a_pump_takes_its_own_call_before_it_yields_to_nested_work_that_never_moves() {
+    let mut own_call_here = true;
+    let mut turns = 0;
+    while own_call_here {
+        turns += 1;
+        assert!(turns < 4, "the pump yields forever and never takes its own call");
+        match nested_file_work_path(true, true, own_call_here) {
+            NestedFileWorkPath::RetainForRoot => {}
+            _ => own_call_here = false,
+        }
+    }
+    // With its own call taken, the pump lets root run the nested work.
+    assert_eq!(nested_file_work_path(true, true, false), NestedFileWorkPath::RetainForRoot);
+}
+
+/// A pump that runs nested work in place goes on to its own call by itself.
+#[test]
+fn a_held_call_does_not_change_the_inline_path() {
+    assert_eq!(nested_file_work_path(true, false, true), NestedFileWorkPath::Inline);
+    assert_eq!(nested_file_work_path(false, false, true), NestedFileWorkPath::NoWork);
 }

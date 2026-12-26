@@ -76,7 +76,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
 fn turn_member_has_no_independent_root_storage_pass() {
     let pump = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
     let boundary = between(pump, "// Root-global storage progress this receive's frame must drive", "let nested_file_ready =");
-    assert!(boundary.contains("if off_member {"));
+    assert!(boundary.contains("if nested_room {"));
     assert!(boundary.contains("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))"));
     assert!(pump.contains("let off_member = !crate::executor::on_turn_member();"));
 }
