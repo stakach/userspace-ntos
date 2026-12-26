@@ -10355,6 +10355,17 @@ unsafe fn forward_hosted_fileless_device(
     status
 }
 
+/// METHOD_BUFFERED carries all of its data in the system buffer, so any such control can be
+/// forwarded whole. The path query of a redirector is METHOD_NEITHER.
+unsafe fn is_buffered_device_control(major: u64, next: u64) -> bool {
+    major == IRP_MJ_DEVICE_CONTROL as u64
+        && nt_io_abi::ioctl::method(
+            read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
+                .device_io_control()
+                .io_control_code,
+        ) == nt_io_abi::ioctl::METHOD_BUFFERED
+}
+
 unsafe fn forward_hosted_buffered_control(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
     entry: &mut ForwardEntry,
@@ -10766,6 +10777,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     {
                         return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
                     }
+                }
+                if is_buffered_device_control(major, next) {
+                    return forward_hosted_buffered_control(
+                        device, irp, next, current_location_after_forward, entry,
+                    );
                 }
                 if let Some(projection) = ForwardProjectionCaller::for_major(major as u8) {
                     return projection.forward(
@@ -47674,11 +47690,12 @@ fn hosted_completed_irp(completion: nt_io_manager::CompletedIrp) -> Option<Hoste
     })
 }
 
-/// Observe an exact terminal fileless Device IRP without consuming it.
-/// The caller specifies the major it prepared and retains the source owner.
+/// Observe an exact terminal Device IRP without consuming it. The caller specifies the major
+/// and the File it prepared, and retains the source owner.
 pub(crate) unsafe fn completed_device_irp_exact(
     irp_id: u64,
     expected_major: u8,
+    expected_file: Option<FileId>,
 ) -> Option<HostedCompletedDeviceControlIrp> {
     if !matches!(expected_major,
         nt_io_abi::major::IRP_MJ_READ
@@ -47686,7 +47703,7 @@ pub(crate) unsafe fn completed_device_irp_exact(
             | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL)
     { return None; }
     let completion = completed_irp_snapshot_exact(irp_id)?;
-    if completion.file_id.is_some() || completion.major != expected_major { return None; }
+    if completion.file_id != expected_file || completion.major != expected_major { return None; }
     Some(HostedCompletedDeviceControlIrp {
         client_id: completion.client_id.0,
         driver_id: completion.driver_id.raw(),
@@ -47709,7 +47726,7 @@ pub(crate) unsafe fn completed_device_control_irp_exact(
         nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
             | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL)
     { return None; }
-    completed_device_irp_exact(irp_id, completion.major)
+    completed_device_irp_exact(irp_id, completion.major, None)
 }
 
 /// Copy one retained terminal-output chunk without consuming the canonical completion.
