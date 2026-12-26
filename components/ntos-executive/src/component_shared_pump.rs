@@ -1378,7 +1378,10 @@ pub(super) unsafe fn receive(
         // Root-global storage progress this receive's frame must drive while it retains its
         // parent: one authoritative pass, with this pump parking its exact parent per step.
         // A driver-turn member never runs it: root's queued-callback park does (#382 C').
-        if off_member {
+        // It can wait in place again, so it also needs stack to be left (#1192). A child-work
+        // channel's yield below unwinds this stack and needs none.
+        let nested_room = off_member && crate::root_stack_room::admits_nested_work();
+        if nested_room {
             match nested_root_progress_pass(&NestedProgressHost::pump(ch, route)) {
                 NestedRootProgress::Progressed => {
                     trace_enclosed_ack_checkpoint(1, ch, route);
@@ -1400,7 +1403,7 @@ pub(super) unsafe fn receive(
         // On a member only a child-work channel's RetainForRoot yield takes nested File work;
         // root's own settlement runs it, never this member inline.
         let nested_file_path = nested_file_work_path(
-            nested_file_ready && (off_member || ch.child_work_capable), ch.child_work_capable);
+            nested_file_ready && (nested_room || ch.child_work_capable), ch.child_work_capable);
         if nested_file_path != NestedFileWorkPath::NoWork {
             let source_ready = crate::driver_launch::nested_win32k_source_work_ready();
             let source_sample = source_ready && {

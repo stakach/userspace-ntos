@@ -691,17 +691,27 @@ impl<P> IoManager<P> {
             }
         };
         let outcome = self.dispatch_pnp_to_driver(current_driver_id, irp_id, &mut prepared.payload);
-        if matches!(outcome, PnpBackendDispatch::NotDispatched { status: NtStatus::DEVICE_BUSY })
-            && self.irp_mut(irp_id).is_some_and(|irp| {
-                irp.restore_prepared_pnp_after_no_entry(location)
-            })
-        {
+        if self.restore_busy_external_pnp(irp_id, location, outcome) {
             return Err(PreparedExternalPnpRejection {
                 status: NtStatus::DEVICE_BUSY,
                 prepared,
             });
         }
         Ok(self.reconcile_external_pnp(prepared, outcome))
+    }
+
+    /// A busy lane refuses before the driver is entered, so its IRP can be dispatched again.
+    /// Every other refusal stays a barrier.
+    fn restore_busy_external_pnp(
+        &mut self,
+        irp_id: IrpId,
+        location: u8,
+        outcome: PnpBackendDispatch,
+    ) -> bool {
+        matches!(outcome, PnpBackendDispatch::NotDispatched { status: NtStatus::DEVICE_BUSY })
+            && self
+                .irp_mut(irp_id)
+                .is_some_and(|irp| irp.restore_prepared_pnp_after_no_entry(location))
     }
 
     fn reconcile_external_pnp(

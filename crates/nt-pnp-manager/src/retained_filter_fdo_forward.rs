@@ -229,6 +229,11 @@ pub struct FilterFdoCompletionReturn {
 
 #[derive(Debug)]
 pub enum FilterFdoForwardResult {
+    /// The lower driver's lane was in use and it was not entered. Begin the request again.
+    NotEntered {
+        error: FilterFdoForwardError,
+        prepared: PreparedFilterFdoForward,
+    },
     Retained(RetainedFilterFdoForward),
     Terminal(TerminalFilterFdoForward),
     Rejected {
@@ -517,6 +522,15 @@ impl FilterFdoReturn {
                     detached: Some(detached),
                     rejected_terminal: None,
                 })
+            }
+            ExternalPnpFinishResult::NotEntered { status, prepared } => {
+                FilterFdoForwardResult::NotEntered {
+                    error: FilterFdoForwardError::Dispatch(status),
+                    prepared: PreparedFilterFdoForward {
+                        owner,
+                        provider_irp: prepared,
+                    },
+                }
             }
         })
     }

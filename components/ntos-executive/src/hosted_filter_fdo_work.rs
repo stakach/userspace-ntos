@@ -446,11 +446,18 @@ impl Work {
         !matches!(runtime::ready_for_admission(route), Ok(false))
     }
 
+    /// The lower lane was in use at the last attempt, so the request is still unsent.
+    fn waits_for_lower_lane(&self) -> bool {
+        self.prepared.is_some() && self.initial_status.is_none()
+    }
+
     unsafe fn ready_for_nested_step(&self) -> bool {
         if let Some(ack) = &self.ack {
             return !ack.reply_entered;
         }
-        if self.reply_entered || self.prepared.is_some() || self.ack_return.is_some() {
+        if self.reply_entered || self.ack_return.is_some()
+            || self.prepared.is_some() && !self.waits_for_lower_lane()
+        {
             return false;
         }
         if self.initial_status.is_none() {
@@ -635,6 +642,9 @@ impl Work {
         self.retry_output = output_retry;
         self.input_receipt = take_provider_input(provider_irp);
         match returned.finish(io_manager_mut()) {
+            Ok(FilterFdoForwardResult::NotEntered { prepared, .. }) => {
+                self.keep_unentered(prepared);
+            }
             Ok(FilterFdoForwardResult::Terminal(terminal)) => {
                 self.initial_status = Some(terminal.status().raw());
                 self.terminal = Some(terminal);
@@ -710,6 +720,9 @@ impl Work {
             )
         });
         match returned.finish(io_manager_mut()) {
+            Ok(FilterFdoForwardResult::NotEntered { .. }) => {
+                unreachable!("an acknowledged FILTER was entered")
+            }
             Ok(FilterFdoForwardResult::Terminal(terminal)) => self.terminal = Some(terminal),
             Ok(FilterFdoForwardResult::Retained(retained))
             | Ok(FilterFdoForwardResult::Rejected { retained, .. }) => {
@@ -717,6 +730,15 @@ impl Work {
             }
             Err((_, returned)) => self.ack_return = Some(returned),
         }
+    }
+
+    /// The lower driver was busy and never saw the request, which stays ready to send.
+    unsafe fn keep_unentered(&mut self, prepared: PreparedFilterFdoForward) {
+        hosted_accepted_pdo_filter_edge::retire_unentered(prepared.provider_irp());
+        self.input_receipt = None;
+        self.retry_output = None;
+        self.initial_status = None;
+        self.prepared = Some(prepared);
     }
 
     unsafe fn publish_source(&mut self) -> bool {
@@ -940,6 +962,9 @@ impl Work {
                 returned
             };
             match returned.finish(io_manager_mut()) {
+                Ok(FilterFdoForwardResult::NotEntered { prepared, .. }) => {
+                    self.keep_unentered(prepared);
+                }
                 Ok(FilterFdoForwardResult::Terminal(terminal)) => self.terminal = Some(terminal),
                 Ok(FilterFdoForwardResult::Retained(retained))
                 | Ok(FilterFdoForwardResult::Rejected { retained, .. }) => {
@@ -951,6 +976,9 @@ impl Work {
         }
         if let Some(returned) = self.ack_return.take() {
             match returned.finish(io_manager_mut()) {
+                Ok(FilterFdoForwardResult::NotEntered { .. }) => {
+                    unreachable!("an acknowledged FILTER was entered")
+                }
                 Ok(FilterFdoForwardResult::Terminal(terminal)) => self.terminal = Some(terminal),
                 Ok(FilterFdoForwardResult::Retained(retained))
                 | Ok(FilterFdoForwardResult::Rejected { retained, .. }) => {
@@ -994,7 +1022,13 @@ impl Work {
             if !self.provider_dispatch_ready() {
                 return false;
             }
-            self.prepare_and_dispatch(handler);
+            match self.prepared.take() {
+                Some(prepared) => self.dispatch_prepared(prepared),
+                None => self.prepare_and_dispatch(handler),
+            }
+            if self.waits_for_lower_lane() {
+                return false;
+            }
         }
         if let Some(prepared) = self.prepared.take() {
             match prepared.discard(io_manager_mut()) {
@@ -1090,6 +1124,8 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let done = work.advance(handler);
+    // A busy lower lane was not entered: this step changed nothing.
+    let progressed = done || !work.waits_for_lower_lane();
     if !done {
         nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
     }
@@ -1099,7 +1135,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
             .map(|row| row.0),
         Some(index)
     );
-    true
+    progressed
 }
 
 pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {
