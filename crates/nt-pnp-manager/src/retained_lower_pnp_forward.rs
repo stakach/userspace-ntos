@@ -1257,6 +1257,77 @@ mod tests {
         fixture.io.discard_prepared_external_pnp(outer).unwrap();
     }
 
+    /// A lane that is in use refuses without entering the driver. The same request is sent
+    /// again, and the driver sees it once.
+    #[test]
+    fn a_busy_provider_leaves_the_filter_request_ready_to_send_again() {
+        let mut fixture = fixture(Box::new(PassThroughFilterBackend));
+        let pdo = fixture.provider.device_id();
+        let input = vec![0u8; 64];
+        let outer = fixture
+            .io
+            .prepare_external_pnp_owned_to_exact_device(
+                fixture.client,
+                pdo,
+                0,
+                PnpParameters::filter_resource_requirements(input.len() as u32).unwrap(),
+                input.clone(),
+            )
+            .unwrap();
+        let mut prepared = crate::PreparedAcceptedPdoPnp::filter(
+            &fixture.pnp,
+            &fixture.relations,
+            &fixture.providers,
+            &mut fixture.io,
+            outer.irp_id(),
+            pdo,
+            fixture.client,
+            0,
+            input,
+        )
+        .unwrap();
+        let provider_irp = prepared.provider_irp();
+        for busy in [true, true, false] {
+            let identity = prepared.identity();
+            let returned = prepared
+                .begin(
+                    &fixture.pnp,
+                    &fixture.relations,
+                    &fixture.providers,
+                    &mut fixture.io,
+                    identity,
+                )
+                .unwrap()
+                .invoke(|_, _| {
+                    if busy {
+                        PnpBackendDispatch::NotDispatched { status: NtStatus::DEVICE_BUSY }
+                    } else {
+                        PnpBackendDispatch::Returned {
+                            status: NtStatus::NOT_SUPPORTED,
+                            information: 0,
+                        }
+                    }
+                });
+            match returned.finish(&mut fixture.io).unwrap() {
+                crate::AcceptedPdoPnpResult::NotEntered { error, prepared: again } if busy => {
+                    assert_eq!(
+                        error,
+                        crate::AcceptedPdoPnpError::Dispatch(NtStatus::DEVICE_BUSY)
+                    );
+                    assert_eq!(again.provider_irp(), provider_irp);
+                    prepared = again;
+                }
+                crate::AcceptedPdoPnpResult::Terminal(terminal) if !busy => {
+                    assert_eq!(terminal.provider_irp(), provider_irp);
+                    terminal.retire(&mut fixture.io).unwrap();
+                    fixture.io.discard_prepared_external_pnp(outer).unwrap();
+                    return;
+                }
+                result => panic!("unexpected FILTER result (busy={busy}): {result:?}"),
+            }
+        }
+    }
+
     #[test]
     fn nested_fdo_filter_consumes_only_its_outer_accepted_pdo_proof() {
         let mut fixture = fixture(Box::new(PassThroughFilterBackend));
