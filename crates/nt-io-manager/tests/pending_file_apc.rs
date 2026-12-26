@@ -38,7 +38,7 @@ struct Fixture {
     binding: ThreadBinding<()>,
     caller: ProviderLogicalCaller,
     claim: UserApcClaim,
-    files: FileCompletionTable<1>,
+    files: FileCompletionTable,
     table: PendingFileIoTable,
     id: PendingFileIoIdentity,
     registers: [u64; 20],

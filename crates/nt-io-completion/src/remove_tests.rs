@@ -73,7 +73,7 @@ fn array_entries_are_thirty_two_bytes_apart() {
 /// goes before a pending APC only for a thread already associated with that same port.
 #[test]
 fn an_apc_precedes_a_packet_until_the_thread_is_associated_with_the_port() {
-    let mut ports = CompletionPortTable::<4>::new();
+    let mut ports = CompletionPortTable::new();
     let first = ports.create(0).unwrap();
     let second = ports.create(0).unwrap();
     assert!(ports.apc_precedes_remove(first, 7, true));
@@ -98,7 +98,7 @@ fn an_apc_precedes_a_packet_until_the_thread_is_associated_with_the_port() {
 
 #[test]
 fn a_reused_port_id_inherits_no_thread() {
-    let mut ports = CompletionPortTable::<4>::new();
+    let mut ports = CompletionPortTable::new();
     let id = ports.create(0).unwrap();
     ports.associate_thread(id, 7).unwrap();
     ports.release(id).unwrap();

@@ -62,7 +62,7 @@ impl SavedReply {
 }
 
 struct Fixture {
-    files: FileCompletionTable<1>,
+    files: FileCompletionTable,
     table: SynchronousFileWaitTable,
     identity: SynchronousFileWaitIdentity,
     slot: usize,
