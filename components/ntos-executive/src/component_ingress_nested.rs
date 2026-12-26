@@ -1369,6 +1369,14 @@ pub(crate) unsafe fn retain_child_work_parent(
 ) -> Result<Option<NestedRestoreTicket>, Error> {
     let Some(parent_handle) = handle.as_ref() else { return Ok(None) };
     retain_parked_parent_for_restore(parent_handle, true)?;
+    let parent = (&*core::ptr::addr_of!(PARENTS))
+        .get(parent_handle.index)
+        .and_then(Option::as_ref)
+        .ok_or(Error::Admission)?;
+    // The caller unwinds its frames now, and the child may need an older parent (#1196).
+    lanes()
+        .leave_nested_order(parent.scope.as_ref().ok_or(Error::Admission)?)
+        .map_err(|_| Error::Admission)?;
     Ok(claim_refused(handle))
 }
 
@@ -1410,7 +1418,7 @@ impl RetainedChildWorkCensus {
     // These bits are independent observations. In particular, a Stored Reply or Suspended
     // lane alone never certifies the exact physical parent.
     pub(crate) const HOSTED_PRIMARY: u64 = 1 << 0;
-    pub(crate) const LANE_SUSPENDED: u64 = 1 << 1;
+    pub(crate) const LANE_NESTED: u64 = 1 << 1;
     pub(crate) const REPLY_STORED_ADMITTED: u64 = 1 << 2;
     pub(crate) const SCOPE_PRESENT: u64 = 1 << 3;
     pub(crate) const SCOPE_ROUTE_DISPATCH_MATCH: u64 = 1 << 4;
@@ -1487,10 +1495,10 @@ pub(crate) unsafe fn retained_child_work_census(route: PeerRoute) -> RetainedChi
     }) {
         flags |= RetainedChildWorkCensus::HOSTED_PRIMARY;
     }
-    if lanes().phase(route.identity().lane).ok()
-        == Some(nt_component_suspension::LanePhase::Suspended)
+    if matches!(lanes().phase(route.identity().lane),
+        Ok(nt_component_suspension::LanePhase::NestedExecution(_)))
     {
-        flags |= RetainedChildWorkCensus::LANE_SUSPENDED;
+        flags |= RetainedChildWorkCensus::LANE_NESTED;
     }
     if current_reply.is_some_and(|reply| {
         owner().receiver.as_ref().is_some_and(|receiver| {
@@ -1580,6 +1588,8 @@ pub(crate) unsafe fn retained_child_work_divertible(route: PeerRoute) -> bool {
     nt_component_suspension::primary_child_work_divertible(
         PrimaryChildWorkObservation {
             route, dispatch: Some(dispatch), reply,
+            scope_sequence: parent.scope.as_ref()
+                .map_or(0, |scope| scope.identity().sequence()),
             lane_phase,
             physical_primary: scope_matches,
             stored_admitted_reply,

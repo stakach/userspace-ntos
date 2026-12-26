@@ -95,6 +95,22 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
                 .max_by_key(|(_, sequence, _)| *sequence),
         }
     }
+
+    /// Take a parked parent out of the newest-first order. Its frames have left the root stack
+    /// and a ticket brings it back later, so no older parent sits below it. Older parents must
+    /// not wait for it: the work it waits for may need one of them (#1196). The mark ends when
+    /// the parent is restored or parked again.
+    pub fn leave_nested_order(
+        &mut self,
+        scope: &NestedExecutionScope,
+    ) -> Result<(), NestedExecutionError<core::convert::Infallible>> {
+        self.validate_receive_scope(scope)
+            .map_err(|_| NestedExecutionError::WrongOwner)?;
+        self.lane_mut(scope.dispatch.lane())
+            .map_err(|_| NestedExecutionError::WrongOwner)?
+            .nested_off_stack = true;
+        Ok(())
+    }
 }
 
 impl<M> IngressReceiver<M> {
@@ -187,10 +203,9 @@ impl<M> IngressReceiver<M> {
                 }
             })
             .map_err(|_| NestedExecutionError::NoCapacity)?;
-        lanes
-            .lane_mut(dispatch.lane())
-            .expect("preflight parent")
-            .phase = LanePhase::NestedExecution(sequence);
+        let lane = lanes.lane_mut(dispatch.lane()).expect("preflight parent");
+        lane.phase = LanePhase::NestedExecution(sequence);
+        lane.nested_off_stack = false;
         lanes.running = None;
         Ok(NestedExecutionScope {
             route,
@@ -202,7 +217,7 @@ impl<M> IngressReceiver<M> {
         })
     }
 
-    /// Restore exactly once and in nesting order. Failed queries, active child execution and
+    /// Restore exactly once, and newest first among the parents on the root stack. Failed queries, active child execution and
     /// changed Calls keep both the scope and the parked epoch intact. No native resume occurs.
     pub fn resume_nested_execution<C, R, T, E>(
         &mut self,
@@ -217,8 +232,7 @@ impl<M> IngressReceiver<M> {
         if !lanes.receive_scope_restorable(scope) {
             return Err(NestedExecutionError::WrongOwner);
         }
-        if lanes.execution_busy() || lanes.slots.iter().any(|slot| slot.lane.as_ref()
-            .is_some_and(|lane| matches!(lane.phase, LanePhase::NestedExecution(sequence) if sequence > scope.sequence))) {
+        if lanes.execution_busy() || lanes.newer_nested_execution(scope) {
             return Err(NestedExecutionError::Busy);
         }
         let (reply, expected) = self
