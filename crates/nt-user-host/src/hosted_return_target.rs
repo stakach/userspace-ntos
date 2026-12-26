@@ -116,6 +116,12 @@ impl<C: Copy> HostedReturnTarget<C> {
         })
     }
 
+    /// The target of a client that ended before this wait began. No Reply exists for it, so
+    /// there is nothing to retire and nothing to deliver.
+    pub const fn abandoned() -> Self {
+        Self { target: Target::Abandoned }
+    }
+
     pub const fn delivery(self) -> Option<HostedReply<C>> {
         match self.target {
             Target::Live(reply) => Some(reply),
