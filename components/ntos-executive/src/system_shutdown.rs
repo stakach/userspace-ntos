@@ -123,7 +123,7 @@ unsafe fn advance(notification: Notification) -> (Option<Notification>, bool) {
     match notification {
         Notification::Ready(device) => send(device),
         Notification::Entered { irp, device, requestor_tid } => {
-            let Some(completion) = completed_device_irp_exact(irp.raw(), major::IRP_MJ_SHUTDOWN)
+            let Some(completion) = completed_device_irp_exact(irp.raw(), major::IRP_MJ_SHUTDOWN, None)
                 .filter(|completion| completion.client_id == IO_MANAGER_COMPONENT_ID
                     && completion.device_id == device.raw()
                     && completion.requestor_tid == requestor_tid)

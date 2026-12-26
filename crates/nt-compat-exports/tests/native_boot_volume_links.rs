@@ -58,15 +58,26 @@ fn publication_derives_links_from_the_registered_device_and_validated_root() {
 #[test]
 fn publication_requires_the_live_mount_generation_before_create_and_commit() {
     let file = syn::parse_file(NAMESPACE).unwrap();
-    let mut publish = Calls::default();
-    publish.visit_item_fn(function(&file, "publish"));
-    let live = position(&publish.0, "live_registered_volume");
+    let calls = |name| {
+        let mut calls = Calls::default();
+        calls.visit_item_fn(function(&file, name));
+        calls
+    };
+    for (entry, mirror) in [("publish", "with_object_namespace"), ("follow_volume", "publish_record")] {
+        let entry = calls(entry);
+        let live = position(&entry.0, "live_registered_volume");
+        let create = position(&entry.0, "create");
+        let mirror = position(&entry.0, mirror);
+        assert!(!create.is_empty() && !mirror.is_empty());
+        assert!(live.first().is_some_and(|live| live < &create[0]),
+            "a stale or unregistered mount must be refused before any link exists");
+        assert!(create[0] < *mirror.last().unwrap(), "the mirror commits proven links");
+    }
+    let publish = calls("create");
     let create = position(&publish.0, "object_manager_create_symbolic_link_path_with_permanence");
-    let mirror = position(&publish.0, "with_object_namespace");
-    assert!(!create.is_empty() && mirror.len() >= 2);
-    assert!(live.first().is_some_and(|live| live < &create[0]),
-        "a stale or unregistered mount must be refused before any link exists");
-    assert!(live.iter().any(|live| live > create.last().unwrap() && live < mirror.last().unwrap()),
+    assert!(!create.is_empty());
+    assert!(position(&publish.0, "live_registered_volume").iter()
+        .any(|live| live > create.last().unwrap()),
         "the generation is revalidated before the native mirror commits the links");
     let mut guard = Calls::default();
     guard.visit_item_fn(function(&file, "live_registered_volume"));
@@ -74,8 +85,7 @@ fn publication_requires_the_live_mount_generation_before_create_and_commit() {
         "the live check uses the exact physical/logical mount pair binding");
     assert!(NAMESPACE.contains("VOLUME_DISMOUNTED"), "a stale generation is a dismounted volume");
     let verified = position(&publish.0, "verify");
-    assert!(verified.iter().any(|verify| verify > create.last().unwrap()
-        && verify < mirror.last().unwrap()),
+    assert!(verified.iter().any(|verify| verify > create.last().unwrap()),
         "every created link is verified before the native mirror commits it");
     let mut verify = Calls::default();
     verify.visit_item_fn(function(&file, "verify"));

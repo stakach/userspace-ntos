@@ -229,11 +229,13 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch and an unfinished reinitialization callback once, and deliver PnP notifications.
+/// dispatch and an unfinished reinitialization callback once, deliver PnP notifications, and
+/// identify volumes that arrived.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_volume_mount::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
@@ -740,6 +742,10 @@ mod native_disk_relation;
 pub(crate) mod system_shutdown;
 #[path = "hosted_lane_window.rs"]
 mod hosted_lane_window;
+#[path = "root_device_control.rs"]
+mod root_device_control;
+#[path = "hosted_volume_mount.rs"]
+mod hosted_volume_mount;
 #[path = "native_storage_transfer_limit.rs"]
 mod native_storage_transfer_limit;
 pub(crate) use native_storage_transfer_limit::published_transfer_sectors as native_storage_transfer_sectors;
@@ -10351,6 +10357,17 @@ unsafe fn forward_hosted_fileless_device(
     status
 }
 
+/// METHOD_BUFFERED carries all of its data in the system buffer, so any such control can be
+/// forwarded whole. The path query of a redirector is METHOD_NEITHER.
+unsafe fn is_buffered_device_control(major: u64, next: u64) -> bool {
+    major == IRP_MJ_DEVICE_CONTROL as u64
+        && nt_io_abi::ioctl::method(
+            read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
+                .device_io_control()
+                .io_control_code,
+        ) == nt_io_abi::ioctl::METHOD_BUFFERED
+}
+
 unsafe fn forward_hosted_buffered_control(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
     entry: &mut ForwardEntry,
@@ -10762,6 +10779,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     {
                         return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
                     }
+                }
+                if is_buffered_device_control(major, next) {
+                    return forward_hosted_buffered_control(
+                        device, irp, next, current_location_after_forward, entry,
+                    );
                 }
                 if let Some(projection) = ForwardProjectionCaller::for_major(major as u8) {
                     return projection.forward(
@@ -47283,19 +47305,24 @@ pub(crate) fn registered_dos_drive_type(target: &[u8]) -> Option<u8> {
     )
 }
 
-/// Resolve a native file name through the Object Manager to its exact published device.
+pub(crate) use nt_io_manager::volume_mount::DeviceNameUse;
+
+/// Resolve a native file name through the Object Manager to its exact published device, or to
+/// the file system mounted on it.
 /// Dispatch policy belongs to the caller; this does not imply a filesystem device.
 pub(crate) fn resolve_hosted_device_file_name(
     name: &[u16],
     case_insensitive: bool,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
-    hosted_io_create_file_ingress::resolve_absolute_name(name, case_insensitive)
+    hosted_io_create_file_ingress::resolve_absolute_name(name, case_insensitive, name_use)
 }
 
 pub(crate) fn registered_device_for_file_target(
     target: nt_object_client::FilePathTarget,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
-    hosted_io_create_file_ingress::from_resolved_file_target(target)
+    hosted_io_create_file_ingress::from_resolved_file_target(target, name_use)
 }
 
 pub(crate) fn device_opened_directly(file_id: u64) -> Result<Option<u64>, u32> {
@@ -47665,11 +47692,12 @@ fn hosted_completed_irp(completion: nt_io_manager::CompletedIrp) -> Option<Hoste
     })
 }
 
-/// Observe an exact terminal fileless Device IRP without consuming it.
-/// The caller specifies the major it prepared and retains the source owner.
+/// Observe an exact terminal Device IRP without consuming it. The caller specifies the major
+/// and the File it prepared, and retains the source owner.
 pub(crate) unsafe fn completed_device_irp_exact(
     irp_id: u64,
     expected_major: u8,
+    expected_file: Option<FileId>,
 ) -> Option<HostedCompletedDeviceControlIrp> {
     if !matches!(expected_major,
         nt_io_abi::major::IRP_MJ_READ
@@ -47678,7 +47706,7 @@ pub(crate) unsafe fn completed_device_irp_exact(
             | nt_io_abi::major::IRP_MJ_SHUTDOWN)
     { return None; }
     let completion = completed_irp_snapshot_exact(irp_id)?;
-    if completion.file_id.is_some() || completion.major != expected_major { return None; }
+    if completion.file_id != expected_file || completion.major != expected_major { return None; }
     Some(HostedCompletedDeviceControlIrp {
         client_id: completion.client_id.0,
         driver_id: completion.driver_id.raw(),
@@ -47701,7 +47729,7 @@ pub(crate) unsafe fn completed_device_control_irp_exact(
         nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
             | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL)
     { return None; }
-    completed_device_irp_exact(irp_id, completion.major)
+    completed_device_irp_exact(irp_id, completion.major, None)
 }
 
 /// Copy one retained terminal-output chunk without consuming the canonical completion.
@@ -55624,6 +55652,10 @@ unsafe fn set_hosted_device_interface_state(
         || !hosted_ascii_eq_ignore_case(&slot.symbolic_link, &registration.symbolic_link)
     {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    if enable {
+        hosted_volume_mount::interface_enabled(
+            registration.class_guid, nt_io_manager::DeviceId(registration.pdo_device_id))?;
     }
     hosted_driver_pnp_notification::set_hosted_device_interface_state(
         registration.class_guid,
@@ -80835,7 +80867,10 @@ unsafe fn begin_driver_unload_inner(
     let finish = DriverUnloadFinish { index, driver_id, domain };
     match unload_state {
         nt_io_manager::DriverUnloadState::Loaded => {
-            if !hosted_driver_device_lifetime_quiesced(index, driver_id, domain) {
+            // The request is recorded once and for all, so the routine must be able to run now.
+            if !hosted_driver_device_lifetime_quiesced(index, driver_id, domain)
+                || driver_primary_busy(index)
+            {
                 return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
             io_manager_mut().request_driver_unload_records(DriverId(driver_id))?;

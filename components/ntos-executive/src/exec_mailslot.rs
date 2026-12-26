@@ -83,6 +83,7 @@ impl ExecNtHandler {
         let resolved = driver_launch::resolve_hosted_device_file_name(
             name16,
             captured.attributes & 0x40 != 0, // OBJ_CASE_INSENSITIVE
+                driver_launch::DeviceNameUse::Open { desired_access: nt_ulong_arg(args[1]) }
         );
         if resolved == Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
             return match crate::native_file_target_open_work::capture(

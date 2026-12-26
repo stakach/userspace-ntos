@@ -121,6 +121,7 @@ impl ExecNtHandler {
         {
             let resolved = driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0,
+                driver_launch::DeviceNameUse::Open { desired_access }
             );
             if matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
                 return match crate::native_file_target_open_work::capture(
@@ -312,7 +313,8 @@ impl ExecNtHandler {
         let named_pipe = Self::is_named_pipe_root_path(name16) || nt_fs::is_named_pipe_path(name16);
         let owned_resolution = (!named_pipe && resolved.is_none()).then(||
             driver_launch::resolve_hosted_device_file_name(
-                name16, captured.attributes & 0x40 != 0));
+                name16, captured.attributes & 0x40 != 0,
+                driver_launch::DeviceNameUse::Open { desired_access }));
         let resolved = resolved.or(owned_resolution.as_ref());
         let desired_access = match self.authorize_absolute_file_open(
             resolved, name16, desired_access, previous_mode,

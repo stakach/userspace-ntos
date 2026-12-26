@@ -143,7 +143,8 @@ fn check_device(device: u64) -> Result<(), u32> {
 
 unsafe fn open(name: &[u16]) -> Result<Stage, u32> {
     let (device, relative) =
-        driver_launch::resolve_hosted_device_file_name(name, CASE_INSENSITIVE)?;
+        driver_launch::resolve_hosted_device_file_name(
+            name, CASE_INSENSITIVE, driver_launch::DeviceNameUse::Open { desired_access: ACCESS })?;
     check_device(device)?;
     // NT starts smss after its boot drivers. Here it can be first, and the pages need the driver.
     if crate::mounted_volume::exec_volume_device() == Some(device)

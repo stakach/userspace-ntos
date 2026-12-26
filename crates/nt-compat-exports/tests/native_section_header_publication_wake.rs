@@ -19,7 +19,7 @@ fn exact_header_publication_before_fallback() {
     let completed = driver.split_once("pub(crate) struct HostedCompletedIrp {").unwrap().1
         .split_once("\n#[derive(Clone, Copy)]").unwrap().0;
     let lookup = driver.split_once("unsafe fn completed_irp_snapshot_exact(").unwrap().1
-        .split_once("/// Observe an exact terminal fileless Device IRP").unwrap().0;
+        .split_once("/// Observe an exact terminal Device IRP").unwrap().0;
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let prepare = service.split_once("unsafe fn prepare_service_receive(").unwrap().1
         .split_once("/// CONNECT and HOOK own").unwrap().0;

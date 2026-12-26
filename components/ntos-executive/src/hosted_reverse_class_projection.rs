@@ -473,6 +473,11 @@ impl ConfigureFinish {
         self, result: crate::spawn_hosts::PumpResult,
     ) -> Result<PreparedReverseClassProjection, nt_status::NtStatus> {
         let Self { id, index, sh, port_do } = self;
+        if result.refused_before_entry {
+            // The port driver was not called, so it did not fail.
+            block_uncertain(id);
+            return Err(nt_status::NtStatus(result.status));
+        }
         if !result.completed {
             register_instance_ready(index, false);
             block_uncertain(id);
@@ -513,6 +518,9 @@ pub(super) unsafe fn dispatch_configure(
     let exec_code_va = ExecVaWindow::try_for_instance(index)
         .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?
         .code_va;
+    if driver_primary_busy(index) {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
     let current = begin_configure(id)?;
     if current.port_domain_port_do != prepared.port_domain_port_do
         || current.port_domain_class_do != prepared.port_domain_class_do

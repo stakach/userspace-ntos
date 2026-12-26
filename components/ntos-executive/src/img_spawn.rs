@@ -45,7 +45,7 @@ pub(crate) fn publish_boot_paths(paths: nt_fs::BootPaths) {
     }
 }
 
-fn boot_paths() -> &'static nt_fs::BootPaths {
+pub(crate) fn boot_paths() -> &'static nt_fs::BootPaths {
     let raw = BOOT_PATHS.load(Ordering::Acquire);
     assert!(!raw.is_null(), "hosted process requires validated boot paths");
     unsafe { &*raw }

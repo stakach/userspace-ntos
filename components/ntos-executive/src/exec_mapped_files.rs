@@ -195,8 +195,8 @@ impl ExecNtHandler {
 fn installed_name(path: &[u8]) -> Result<MappedFileName, u32> {
     let device = crate::mounted_volume::exec_volume_device()
         .and_then(|id| {
-            let device = driver_launch::io_manager_mut().device(nt_io_manager::DeviceId(id))?;
-            Some(device.name.as_ref()?.to_unicode_string().as_units().to_vec())
+            let io = driver_launch::io_manager_mut();
+            Some(io.file_device_name(nt_io_manager::DeviceId(id))?.to_unicode_string().as_units().to_vec())
         })
         .unwrap_or_else(|| wide_path(crate::installed_layout::DEVICE_VOLUME));
     Ok(MappedFileName { device, path: wide_path(path) })

@@ -924,6 +924,16 @@ fn log_receive_error_kind(error: &super::super::ReceiveError) {
     print_str(kind);
 }
 
+/// A classified Call that could not be kept. Its receive row stays, so the root stops (#1222):
+/// this line is the only record of the reason.
+pub(super) fn log_retain_refusal(badge: u64, reply: u64, error: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<256>::new();
+    let _ = writeln!(record,
+        "[ingress-receive-error] stage=retain badge={badge:#x} reply={reply} error={error}");
+    sel4_rt::print_record(record.bytes());
+}
+
 /// Capture, classify and retain before returning to a handler. No borrowed owner crosses a
 /// semantic handler, and an unrelated arrival remains owned for its own physical worker.
 pub(crate) unsafe fn receive(
@@ -1076,10 +1086,20 @@ pub(crate) unsafe fn receive(
                 .expect("ready peers")
                 .resolve_retiring(badge)
         })
-        .ok_or(Error::UnknownPeer)?;
+        .ok_or_else(|| {
+            log_retain_refusal(badge, reply, format_args!("unknown-peer"));
+            Error::UnknownPeer
+        })?;
     owner
         .retain(lanes, probe_tcb, |route| resolve(route, true))
-        .map_err(|_| Error::Retain)?;
+        .map_err(|error| {
+            match error {
+                super::super::ReceiveError::Retain(error) =>
+                    log_retain_refusal(badge, reply, format_args!("{error:?}")),
+                _ => log_retain_refusal(badge, reply, format_args!("caller-or-phase")),
+            }
+            Error::Retain
+        })?;
     owner.pending_receive = None;
     Ok(Arrival::Call { route, reply })
 }
