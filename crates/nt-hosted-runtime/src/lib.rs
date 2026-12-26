@@ -206,8 +206,8 @@ pub use wait_owner_latency::{
 };
 pub use root_receive_idle_probe::{RootReceiveIdleObservation, RootReceiveIdleProbe};
 pub use device_reply_lock::{
-    admit_dpc_over_device_reply_lock, device_reply_holder, release_device_reply_lock,
-    try_acquire_device_reply_lock, DeviceReplyDpcAdmission, DeviceReplyRelease,
+    acquire_device_reply_lock, admit_dpc_over_device_reply_lock, device_reply_holder,
+    release_device_reply_lock, DeviceReplyAcquire, DeviceReplyDpcAdmission, DeviceReplyRelease,
 };
 pub use hosted_pool_lock::{
     admit_root_pool_lock, release_hosted_pool_lock, request_past_pool_holder,
