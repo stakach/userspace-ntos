@@ -136,7 +136,7 @@ fn synchronous_class_start_uses_exact_cross_domain_fdo_forward() {
     let start = &native[native
         .find("if forwarded_minor == nt_pnp_abi::IRP_MN_START_DEVICE as u64")
         .unwrap()..];
-    let start = &start[..start.find("let (_, result, handled").unwrap()];
+    let start = &start[..start.find("let (_, result, kind").unwrap()];
     let service = &driver[driver
         .find("pub(crate) unsafe fn service_hosted_lower_pnp_forward(")
         .unwrap()..];

@@ -1253,6 +1253,12 @@ const FSD_WORKER_EXEC_ALIAS_BASE: u64 = nt_executive_layout::root::DRIVER_WORKER
 const HOSTED_DRIVER_WAIT_OBJECT_MAX: u32 = 64;
 const _: () = assert!(FSD_WORKER_VADDR > crate::WORK_CLUSTER_BASE + 0x20_0000);
 const _: () = assert!(FSD_WORKER_VADDR & (FSD_WORKER_STRIDE - 1) == 0);
+const _: () = {
+    use nt_executive_layout::component::{DRIVER_FIXED, DRIVER_WORKERS};
+    assert!(FSD_CODE_VA == DRIVER_FIXED.base);
+    assert!(crate::WORK_CLUSTER_BASE == DRIVER_FIXED.end());
+    assert!(FSD_WORKER_VADDR == DRIVER_WORKERS.base);
+};
 const _: () = assert!(FSD_WORKER_STRIDE & 0x1f_ffff == 0);
 const _: () = assert!(nt_hosted_runtime::HostedIrqPrivateBankLayout::new(
     FSD_IRQ_LANE_ARENA_OFFSET,
@@ -10375,8 +10381,8 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
-/// Pass a power request or a bus relations query to a device that another driver owns. `Err` is
-/// a refusal: the lower driver was not entered and the IRP is as it was.
+/// Pass a power request, or a PnP request without pointers, to a device that another driver
+/// owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
 ) -> Result<i32, i32> {
@@ -10409,11 +10415,14 @@ unsafe fn forward_hosted_lower_control(
     Ok(status as u32 as i32)
 }
 
-unsafe fn is_bus_relations_query(major: u64, stack: u64) -> bool {
+/// Whether a PnP request can go to another driver's device as a control request.
+unsafe fn is_lower_pnp_control(major: u64, stack: u64) -> bool {
     let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
     major == IRP_MJ_PNP
-        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_DEVICE_RELATIONS
-        && stack.parameters[0] as u32 == nt_pnp_abi::BUS_RELATIONS
+        && nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
+            &stack, 0, 0,
+        )
+        .is_some()
 }
 
 /// `NTSTATUS IofCallDriver(PDEVICE_OBJECT, PIRP)`.
@@ -10598,7 +10607,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         Ok(status) | Err(status) => status,
                     };
                 }
-                if is_bus_relations_query(major, next) {
+                if is_lower_pnp_control(major, next) {
                     if let Ok(status) =
                         forward_hosted_lower_control(device, irp, next, previous_location)
                     {
@@ -10857,10 +10866,12 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 return status;
             }
         }
-        if is_bus_relations_query(major, next) {
+        let mut lower_refusal = None;
+        if is_lower_pnp_control(major, next) {
             // A root bus device has no driver to forward to; the root answers for it below.
-            if let Ok(status) = forward_hosted_lower_control(device, irp, next, previous_location) {
-                return status;
+            match forward_hosted_lower_control(device, irp, next, previous_location) {
+                Ok(status) => return status,
+                Err(status) => lower_refusal = Some(status),
             }
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS as u64 {
@@ -11062,23 +11073,30 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             device,
         );
 
-        let (_, result, handled, _, _) = call_on4(
+        let (_, result, kind, _, _) = call_on4(
             (FSD_SERVICE_ROOT_PDO_PNP_LABEL << 12) | 2,
             device,
             forwarded_minor,
             0,
             0,
         );
-        let (status, root_pdo_handled) = (result as u32 as i32, handled != 0);
-        if root_pdo_handled {
+        let Some(root) =
+            nt_io_manager::lower_control_request::RootPdoAnswer::from_words(result, kind)
+        else {
+            crate::provider_bugcheck::report(
+                0xc4, [FSD_SERVICE_ROOT_PDO_PNP_LABEL, forwarded_minor, irp, kind]);
+        };
+        if let Some(answer) = root.settle(lower_refusal) {
             write_unaligned(
                 (irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32,
-                status,
+                answer.status.raw(),
             );
-            write_unaligned(
-                (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
-                0,
-            );
+            if let Some(information) = answer.information {
+                write_unaligned(
+                    (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
+                    information,
+                );
+            }
         }
         let completion_status =
             read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32);
@@ -18472,6 +18490,18 @@ extern "win64" fn s_ke_delay_execution_thread(
         crate::yield_now,
         |_| STATUS_SUCCESS,
     )
+}
+
+/// Whether the running lane may block: not at `DISPATCH_LEVEL` or above.
+fn current_lane_can_wait() -> bool {
+    // SAFETY: this only reads the current lane's IRQL.
+    unsafe { hosted_current_irql() < 2 }
+}
+
+/// One millisecond in which other threads run and a page of the lane's client can be read.
+fn wait_for_client_page() {
+    let interval = -10_000i64;
+    let _ = s_ke_delay_execution_thread(0, 0, &interval as *const i64 as u64);
 }
 
 /// Hosted drivers sleep between rundown release observations through their own delay.
@@ -50045,11 +50075,15 @@ unsafe fn collect_hosted_relation_registry_inputs(
     let mut critical_starts = Vec::new();
     critical_starts.try_reserve_exact(reported_children.len())
         .map_err(|_| HostedRelationPublishError::Retry)?;
-    for child in reported_children {
-        if resolve_hosted_relation_policy(expected_generation, child)
+    for (child, properties) in reported_children.iter().zip(child_properties) {
+        let has_service = resolve_hosted_relation_policy(expected_generation, child)
             .inspect_err(|error| trace_hosted_relation_admission_failure(b"cm-critical", error))?
-            .as_ref().is_some_and(|policy| policy.service_name.is_some())
-        {
+            .as_ref().is_some_and(|policy| policy.service_name.is_some());
+        let raw_device_ok = match &properties.capabilities {
+            HostedDeviceCapabilitiesState::Present(capabilities) => Some(capabilities.raw_device_ok),
+            HostedDeviceCapabilitiesState::Unqueried | HostedDeviceCapabilitiesState::KnownNone => None,
+        };
+        if nt_pnp_manager::KernelStart::select(has_service, raw_device_ok).is_some() {
             critical_starts.push((child.pdo_object_id, hosted_relation_instance_path(child)?));
         }
     }
@@ -65170,12 +65204,16 @@ pub(crate) fn service_hosted_root_pdo_pnp(
     pdo_object: u64,
     minor: u8,
     active_reply_cap: u64,
-) -> (i32, bool) {
+) -> nt_io_manager::lower_control_request::RootPdoAnswer {
+    use nt_io_manager::lower_control_request::RootPdoAnswer;
     let (instance, inst, device_id) =
-        match authenticated_hosted_root_pdo(ch, pdo_object, active_reply_cap) {
+        match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
             Ok(resolved) => resolved,
-            Err(status) => return (status.raw(), true),
+            Err(status) => return RootPdoAnswer::Handled(status.raw()),
         };
+    if unsafe { hosted_root_bus_mut().pdo(device_id) }.is_none() {
+        return RootPdoAnswer::NotRootDevice;
+    }
     let identity = HostedDomainIdentity {
         domain_id: nt_io_manager::HostedDomainId(inst.hosted_domain_id),
         cookie: inst.hosted_domain_cookie,
@@ -65192,11 +65230,11 @@ pub(crate) fn service_hosted_root_pdo_pnp(
         })
     };
     if !authorized {
-        return (nt_status::NtStatus::ACCESS_DENIED.raw(), true);
+        return RootPdoAnswer::Handled(nt_status::NtStatus::ACCESS_DENIED.raw());
     }
     match unsafe { hosted_root_bus_mut().dispatch_pnp_outcome(device_id, minor) } {
-        nt_root_bus::RootPdoPnpDispatch::Handled(status) => (status, true),
-        nt_root_bus::RootPdoPnpDispatch::Unhandled => (0, false),
+        nt_root_bus::RootPdoPnpDispatch::Handled(status) => RootPdoAnswer::Handled(status),
+        nt_root_bus::RootPdoPnpDispatch::Unhandled => RootPdoAnswer::Unhandled,
     }
 }
 
@@ -69021,6 +69059,20 @@ unsafe fn active_hosted_irp_transfer_mut(
     (active.shared_va == shared_va && active.transfer_id == transfer_id).then_some(active)
 }
 
+
+/// The thread whose request the lane is running, with the process it is attached to.
+pub(crate) unsafe fn lane_requestor(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> Option<nt_process::native_handle::NativeHandleCaller> {
+    let transfers = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref()?;
+    let transfer = transfers.find_active(|row| {
+        row.shared_va == ch.shared_va || row.secondary_shared_va == Some(ch.shared_va)
+    })?;
+    match transfer.requestor_provenance {
+        ProjectedRequestorProvenance::Caller(caller) => Some(caller),
+        ProjectedRequestorProvenance::ThreadlessKernel => None,
+    }
+}
 
 /// Capture a currently admitted physical source Call before entering any source
 /// registration or name retirement effect. A borrowed shared bank is insufficient.
@@ -81586,21 +81638,23 @@ impl FileIrpPumpContinuation {
         let Some(physical) = self.pump.as_ref()
             .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
         else { return; };
-        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
         static SAMPLES: AtomicU64 = AtomicU64::new(0);
         let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
         if n > 16 && !n.is_power_of_two() { return; }
+        let running = runtime::running_lane();
         let owner = self.pump.as_ref().map_or(b"none".as_slice(),
             |pump| pump.retry_refusal_owner().label());
         print_str(b"[running-start-resume-refusal] stage=");
         print_str(stage);
         print_str(b" owner=");
         print_str(owner);
-        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status/running-lane/gen=");
         for value in [n, self.canonical_irp_id, physical.route.badge(),
             u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
             physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
-            status.raw() as u32 as u64]
+            status.raw() as u32 as u64,
+            running.map_or(u64::MAX, |lane| u64::from(lane.index)),
+            running.map_or(0, |lane| lane.generation)]
         {
             print_u64(value);
             print_str(b"/");
