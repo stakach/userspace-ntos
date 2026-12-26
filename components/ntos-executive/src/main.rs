@@ -413,10 +413,13 @@ pub const SYSARG2_VADDR: u64 = 0x0000_0100_105D_1000;
 /// Where the image of the isolated PE selftests is mapped in its user VSpace, in one 2 MiB PT
 /// with that test's TEB, PEB and import stubs.
 pub const PE_LOAD_BASE: u64 = 0x0000_0100_0056_0000;
-/// Where the boot programs load: the usual base of a 64-bit program, as for every program that
-/// a process creates. The executive image occupies the low addresses in a driver's VSpace, and a
-/// driver reaches its caller's image at the caller's address (#1180).
-pub const HOSTED_IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+/// Where the boot programs load. The executive image and a driver's own memory are elsewhere, so
+/// a driver reaches its caller's image at the caller's address (#1180).
+///
+/// SMSS is built before the table that owns new page directories exists. Its image must lie in
+/// a gigabyte that every process gets a directory for: this one also holds KUSER_SHARED_DATA.
+pub const HOSTED_IMAGE_BASE: u64 = 0x0000_0000_4000_0000;
+const _: () = assert!(HOSTED_IMAGE_BASE >> 30 == KUSER_VA >> 30 && HOSTED_IMAGE_BASE < KUSER_VA);
 /// Where ntdll.dll is (to be) mapped in a loaded process's VSpace — smss's IAT is resolved to
 /// NTDLL_BASE + each import's export RVA.
 pub const NTDLL_BASE: u64 = nt_executive_layout::client::NTDLL.base;

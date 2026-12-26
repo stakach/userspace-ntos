@@ -433,7 +433,7 @@ fn a_driver_owns_its_bands_and_nothing_of_its_callers() {
         assert!(component::in_shared_band(region.base));
     }
     for client in [
-        0x1_4000_0000,
+        0x4000_0000,
         0x0100_1050_0000,
         0x0100_3000_0000,
         0x0100_8000_0000,
@@ -441,6 +441,6 @@ fn a_driver_owns_its_bands_and_nothing_of_its_callers() {
         assert!(!component::driver_owns(client), "{client:#x}");
     }
     assert!(component::in_shared_band(0x0100_1050_0000));
-    assert!(!component::in_shared_band(0x1_4000_0000));
+    assert!(!component::in_shared_band(0x4000_0000));
     assert!(!component::in_shared_band(0x0100_3000_0000));
 }
