@@ -402,6 +402,7 @@ impl ForwardProjection for CapturedSourceForward {
                     ioctl_code: IOCTL_REDIR_QUERY_PATH,
                     input_len: input.len() as u32,
                     output_len: QUERY_PATH_RESPONSE_BYTES as u32,
+                    output_address: 0,
                 }),
                 stack_flags: StackFlags::empty(),
                 request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,

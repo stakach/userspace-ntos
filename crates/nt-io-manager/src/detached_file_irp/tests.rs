@@ -749,6 +749,7 @@ fn fileless_device_control_is_admitted_but_fileless_create_is_not() {
         ioctl_code: 0x222000,
         input_len: 2,
         output_len: 4,
+        output_address: 0,
     });
     let owner =
         f.io.prepare_external_file_irp_owned(
@@ -776,6 +777,7 @@ fn fsctl_preserves_independent_input_and_initial_output() {
             ioctl_code: 0x119000 | method,
             input_len: 2,
             output_len: 3,
+            output_address: 0,
         });
         let prepared =
             f.io.prepare_external_file_irp_owned(

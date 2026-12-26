@@ -399,6 +399,7 @@ impl PortLocalConnect {
                 ioctl_code: self.source.forward.control.code(),
                 input_len: input.len() as u32,
                 output_len: 0,
+                output_address: 0,
             }),
             stack_flags: StackFlags::empty(),
             request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,

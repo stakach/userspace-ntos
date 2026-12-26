@@ -102,6 +102,23 @@ pub struct DeviceControlParameters {
     pub ioctl_code: u32,
     pub input_len: u32,
     pub output_len: u32,
+    /// The caller's own output address, or zero when no client supplied one. A driver sees it in
+    /// `Irp->UserBuffer` of a buffered control and may compute with it. It is never memory here.
+    pub output_address: u64,
+}
+
+impl DeviceControlParameters {
+    /// The address NT leaves in `Irp->UserBuffer`: a buffered control's output buffer. The other
+    /// methods hand the driver that buffer itself, captured.
+    pub const fn client_output_address(&self) -> u64 {
+        if self.output_len != 0
+            && nt_io_abi::ioctl::method(self.ioctl_code) == nt_io_abi::ioctl::METHOD_BUFFERED
+        {
+            self.output_address
+        } else {
+            0
+        }
+    }
 }
 
 /// `IRP_MJ_QUERY_INFORMATION` parameters.
