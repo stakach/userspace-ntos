@@ -81573,21 +81573,23 @@ impl FileIrpPumpContinuation {
         let Some(physical) = self.pump.as_ref()
             .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
         else { return; };
-        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
         static SAMPLES: AtomicU64 = AtomicU64::new(0);
         let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
         if n > 16 && !n.is_power_of_two() { return; }
+        let running = runtime::running_lane();
         let owner = self.pump.as_ref().map_or(b"none".as_slice(),
             |pump| pump.retry_refusal_owner().label());
         print_str(b"[running-start-resume-refusal] stage=");
         print_str(stage);
         print_str(b" owner=");
         print_str(owner);
-        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status/running-lane/gen=");
         for value in [n, self.canonical_irp_id, physical.route.badge(),
             u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
             physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
-            status.raw() as u32 as u64]
+            status.raw() as u32 as u64,
+            running.map_or(u64::MAX, |lane| u64::from(lane.index)),
+            running.map_or(0, |lane| lane.generation)]
         {
             print_u64(value);
             print_str(b"/");
