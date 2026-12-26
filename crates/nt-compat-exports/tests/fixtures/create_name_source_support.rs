@@ -429,7 +429,13 @@ fn lock() -> Guard {
     Guard
 }
 fn hosted_instance_pool_lock(_: u64) -> Option<Guard> {
+    if GATE.load(Ordering::Relaxed) == 12 {
+        return None;
+    }
     Some(Guard)
+}
+mod nt_hosted_runtime {
+    pub const HOSTED_POOL_BUSY: i32 = 0xC000_022D_u32 as i32;
 }
 static GATE: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);

@@ -267,6 +267,8 @@ fn exact_name_still_obeys_other_source_pool_gates() {
             (6, nt_status::NtStatus::DELETE_PENDING.raw()),
             (7, nt_status::NtStatus::DEVICE_BUSY.raw()),
             (8, STATUS_INVALID_HANDLE),
+            // Another thread holds the pool: the driver asks again (#1182).
+            (12, nt_hosted_runtime::HOSTED_POOL_BUSY),
         ] {
             reset(NAME);
             GATE.store(gate, Ordering::Relaxed);
