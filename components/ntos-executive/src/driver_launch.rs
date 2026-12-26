@@ -637,6 +637,12 @@ mod hosted_irp_lifecycle_exports;
 mod hosted_hard_error_verify_device;
 #[path = "hosted_driver_apc_region.rs"]
 mod hosted_driver_apc_region;
+#[path = "hosted_driver_thread_hard_errors.rs"]
+mod hosted_driver_thread_hard_errors;
+#[path = "hosted_driver_unload_safe_completion.rs"]
+mod hosted_driver_unload_safe_completion;
+#[path = "hosted_rtl_registry_create.rs"]
+mod hosted_rtl_registry_create;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
 #[path = "hosted_lane_dereference.rs"]
@@ -40212,6 +40218,9 @@ fn register_fsd_trampolines() -> bool {
         s_ke_get_current_irql as *const () as usize as u64,
     );
     hosted_driver_apc_region::bind(reg);
+    hosted_driver_thread_hard_errors::bind(reg);
+    hosted_driver_unload_safe_completion::bind(reg);
+    hosted_rtl_registry_create::bind(reg);
     reg.bind(
         "KeInitializeEvent",
         s_ke_initialize_event as *const () as usize as u64,

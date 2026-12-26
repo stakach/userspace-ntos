@@ -671,6 +671,23 @@ pub unsafe fn leave_guarded_region(thread: *mut u8) -> Result<i16, ExecutiveSync
     Ok(next)
 }
 
+/// `KeAreAllApcsDisabled`: whether neither normal nor special kernel APCs can be delivered to the
+/// current thread, because it is in a guarded region or runs at `APC_LEVEL` or above. A critical
+/// region alone still admits special APCs.
+///
+/// # Safety
+/// `thread` must point to a readable native x64 `KTHREAD` projection.
+pub unsafe fn all_apcs_disabled(thread: *const u8, irql: u8) -> Result<bool, ExecutiveSyncError> {
+    const APC_LEVEL: u8 = 1;
+    if thread.is_null() {
+        return Err(ExecutiveSyncError::InvalidOwner);
+    }
+    let special = core::ptr::read_unaligned(
+        thread.add(kthread_layout::SPECIAL_APC_DISABLE) as *const i16
+    );
+    Ok(special != 0 || irql >= APC_LEVEL)
+}
+
 /// Initializes inline `FAST_MUTEX` storage, including its synchronization event.
 ///
 /// # Safety
@@ -1045,6 +1062,27 @@ mod tests {
             assert_eq!(
                 leave_guarded_region(thread.0.as_mut_ptr()),
                 Err(ExecutiveSyncError::ApcDisableUnderflow)
+            );
+        }
+    }
+
+    #[test]
+    fn all_apcs_are_disabled_by_a_guarded_region_or_apc_level_but_not_a_critical_region() {
+        let mut thread = Aligned([0u8; 0x200]);
+        let pointer = thread.0.as_mut_ptr();
+        unsafe {
+            assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
+            enter_critical_region(pointer).unwrap();
+            assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
+            enter_guarded_region(pointer).unwrap();
+            assert_eq!(all_apcs_disabled(pointer, 0), Ok(true));
+            leave_guarded_region(pointer).unwrap();
+            assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
+            assert_eq!(all_apcs_disabled(pointer, 1), Ok(true));
+            assert_eq!(all_apcs_disabled(pointer, 2), Ok(true));
+            assert_eq!(
+                all_apcs_disabled(core::ptr::null(), 0),
+                Err(ExecutiveSyncError::InvalidOwner)
             );
         }
     }

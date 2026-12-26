@@ -744,3 +744,15 @@ fn idle_thread_has_cid_zero_no_teb_and_no_ps_system_thread_flag() {
         Err(ProjectionError::UnalignedAddress),
     );
 }
+
+#[test]
+fn hard_error_mode_changes_only_its_own_bit_and_returns_the_old_value() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let flags = AtomicU32::new(ETHREAD_SYSTEM_THREAD);
+    assert!(!exchange_hard_errors_disabled(&flags, true));
+    assert_eq!(flags.load(Ordering::Relaxed), ETHREAD_SYSTEM_THREAD | 0x20);
+    assert!(exchange_hard_errors_disabled(&flags, true));
+    assert!(exchange_hard_errors_disabled(&flags, false));
+    assert_eq!(flags.load(Ordering::Relaxed), ETHREAD_SYSTEM_THREAD);
+    assert!(!exchange_hard_errors_disabled(&flags, false));
+}

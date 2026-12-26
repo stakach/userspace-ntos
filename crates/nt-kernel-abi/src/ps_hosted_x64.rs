@@ -66,6 +66,24 @@ const ETHREAD_IRP_LIST: usize = 0x540;
 pub const ETHREAD_DEVICE_TO_VERIFY: usize = 0x558;
 pub const ETHREAD_CROSS_THREAD_FLAGS: usize = 0x5a0;
 pub const ETHREAD_SYSTEM_THREAD: u32 = 1 << 4;
+/// `HardErrorsAreDisabled`: the thread's I/O failures raise no hard-error popup.
+pub const ETHREAD_HARD_ERRORS_ARE_DISABLED: u32 = 1 << 5;
+
+/// Change `HardErrorsAreDisabled` in a thread's `CrossThreadFlags` and return its old value. The
+/// other bits belong to other threads as well, so only this bit may change.
+pub fn exchange_hard_errors_disabled(
+    cross_thread_flags: &core::sync::atomic::AtomicU32,
+    disabled: bool,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    let old = if disabled {
+        cross_thread_flags.fetch_or(ETHREAD_HARD_ERRORS_ARE_DISABLED, Ordering::AcqRel)
+    } else {
+        cross_thread_flags.fetch_and(!ETHREAD_HARD_ERRORS_ARE_DISABLED, Ordering::AcqRel)
+    };
+    old & ETHREAD_HARD_ERRORS_ARE_DISABLED != 0
+}
+
 /// `MAXIMUM_SUSPEND_COUNT`: the largest value the `CHAR` suspend count holds.
 pub const MAXIMUM_SUSPEND_COUNT: u32 = 127;
 
