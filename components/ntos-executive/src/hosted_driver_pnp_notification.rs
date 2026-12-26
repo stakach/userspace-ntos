@@ -649,6 +649,7 @@ pub(crate) unsafe fn wake_due() -> u64 {
         registration.callback,
         registration.context,
         crate::initial_system_driver_caller(),
+        ParkedWait::KeptByOwner,
     );
     settle(Delivery::Event { ticket: event.ticket }, dispatched);
     1
@@ -666,12 +667,32 @@ enum Delivery {
 /// stays Executing; the next wake continues the same pump and finishes it with its result.
 static mut PENDING: Option<(Delivery, PendingProjectionControl)> = None;
 
+/// A resumed callback runs passes of the root's own work, and those may deliver a timer turn.
+static RESUMING: AtomicBool = AtomicBool::new(false);
+
+/// `true` when a callback was unfinished: callbacks are delivered one at a time.
 unsafe fn resume_pending() -> bool {
+    if RESUMING.load(Ordering::Relaxed) { return true; }
     let Some((delivery, pending)) = (&mut *core::ptr::addr_of_mut!(PENDING)).take() else {
         return false;
     };
-    settle(delivery, pending.resume());
+    RESUMING.store(true, Ordering::Relaxed);
+    let dispatched = pending.poll();
+    RESUMING.store(false, Ordering::Relaxed);
+    settle(delivery, dispatched);
     true
+}
+
+/// Root boundary only: resume the callback once its driver's next Call is held. It may wait
+/// for a request that only the root's outer loop finishes, so no timer need be due.
+pub(super) unsafe fn redrive_pending() -> usize {
+    if ready_receive_identity().is_none() { return 0; }
+    usize::from(resume_pending())
+}
+
+pub(super) unsafe fn ready_receive_identity() -> Option<u64> {
+    (&*core::ptr::addr_of!(PENDING)).as_ref()
+        .and_then(|(_, pending)| pending.ready_wait_identity())
 }
 
 unsafe fn settle(delivery: Delivery, dispatched: ProjectionControl) {
@@ -784,7 +805,7 @@ unsafe fn wake_target_due() -> u64 {
         }
         let result = dispatch_device_projection_control_retained(
             instance_index, driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-            callback, context, crate::initial_system_driver_caller(),
+            callback, context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
         );
         settle(Delivery::Target { ticket, inst, allocation }, result);
         return 1;
@@ -803,7 +824,7 @@ unsafe fn wake_target_due() -> u64 {
         .find(|row| row.ticket == ticket).expect("pending target report").state = EventState::Executing;
     let result = dispatch_device_projection_control_retained(
         reporter_index, inst.driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-        completion, completion_context, crate::initial_system_driver_caller(),
+        completion, completion_context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
     );
     settle(Delivery::TargetComplete { ticket }, result);
     1

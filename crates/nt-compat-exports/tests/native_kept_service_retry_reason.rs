@@ -50,13 +50,13 @@ static CHILD_RETRIES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HostedPumpRestore {
-    OwnWake, ChildPending, ChildStillPending, ChildFinishes, Fenced,
+    OwnWake, ReadyWait, ChildPending, ChildStillPending, ChildFinishes, Fenced,
     Restored(u64), Unattributed(u64),
 }
 impl HostedPumpRestore {
     fn awaiting_own_wake(&self) -> bool { matches!(self, Self::OwnWake) }
     fn retryable_continuation(&self) -> bool {
-        matches!(self, Self::ChildPending | Self::ChildStillPending | Self::ChildFinishes)
+        matches!(self, Self::ReadyWait | Self::ChildPending | Self::ChildStillPending | Self::ChildFinishes)
     }
 }
 #[derive(Debug, Eq, PartialEq)]
@@ -68,6 +68,7 @@ mod component_scheduler {
         CHILD_RETRIES.fetch_add(1, Ordering::Relaxed);
         match pump {
             HostedPumpRestore::ChildPending => HostedPumpRestore::ChildStillPending,
+            HostedPumpRestore::ReadyWait => HostedPumpRestore::OwnWake,
             HostedPumpRestore::ChildFinishes => HostedPumpRestore::Restored(71),
             _ => panic!("unexpected child retry"),
         }
@@ -90,6 +91,15 @@ fn child_unfinished_is_one_real_retry() {
     let (progress, reason) = unsafe { retry_with_reason(HostedPumpRestore::ChildPending) };
     assert_eq!(reason, 2);
     assert_eq!(progress, PumpProgress::Unfinished(HostedPumpRestore::ChildStillPending));
+    assert_eq!(CHILD_RETRIES.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn a_resumed_pump_that_parks_in_its_next_wait_stays_owned() {
+    CHILD_RETRIES.store(0, Ordering::Relaxed);
+    let (progress, reason) = unsafe { retry_with_reason(HostedPumpRestore::ReadyWait) };
+    assert_eq!(progress, PumpProgress::Unfinished(HostedPumpRestore::OwnWake),
+        "a new wait is not an uncertain effect");
+    assert_eq!(reason, 2);
     assert_eq!(CHILD_RETRIES.load(Ordering::Relaxed), 1);
 }
 #[test]

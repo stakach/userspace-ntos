@@ -223,21 +223,25 @@ pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_servi
 pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
-/// Root boundary (#420): continue each ordinary File row's kept pump, and each kept backend
-/// dispatch, once.
 /// A plain File pump's latched broken invariant: the root's File settlement stops by name (#723).
 pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFault> {
     hosted_file_owners::plain_pump_fault()
 }
 
+/// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
+/// dispatch and a parked notification once.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
+        .saturating_add(hosted_driver_pnp_notification::redrive_pending())
 }
 
-/// The kept backend dispatches whose provider's next Call is already held.
+/// The kept backend dispatches, and the notification, whose provider's next Call is already
+/// held.
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
-    hosted_backend_pumps::ready_receive_identity()
+    [hosted_backend_pumps::ready_receive_identity(),
+        hosted_driver_pnp_notification::ready_receive_identity()]
+        .into_iter().flatten().reduce(u64::wrapping_add)
 }
 
 /// Report the requests that wait in a driver when the root is about to block. A line appears
@@ -77315,8 +77319,25 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => kept.is_wall(),
         }
     }
+    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
+        match &self.pump {
+            PendingProjectionPump::Root(turn) => turn.ready_wait_identity(),
+            PendingProjectionPump::Wall(_) => None,
+        }
+    }
     /// Continue once from a root turn: the true result once the dispatch has returned.
     pub(crate) unsafe fn resume(self) -> ProjectionControl {
+        self.advance(|turn| turn.resume())
+    }
+    /// The same, but never waiting in this frame.
+    pub(crate) unsafe fn poll(self) -> ProjectionControl {
+        self.advance(|turn| turn.poll())
+    }
+    unsafe fn advance(
+        self,
+        step: impl FnOnce(component_scheduler::service_continuation::RootTurnPump)
+            -> component_scheduler::service_continuation::RootTurnProgress,
+    ) -> ProjectionControl {
         use component_scheduler::service_continuation::RootTurnProgress as Progress;
         let Self { pump, index, sh } = self;
         let turn = match pump {
@@ -77324,7 +77345,7 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => return ProjectionControl::Pending(
                 PendingProjectionControl { pump: PendingProjectionPump::Wall(kept), index, sh }),
         };
-        match turn.resume() {
+        match step(turn) {
             Progress::Finished(pr) | Progress::Fenced(pr) =>
                 ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
             Progress::Pending(turn) =>
@@ -77363,6 +77384,15 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     }
 }
 
+/// Where a dispatch waits when its driver parks in a wait of its own.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ParkedWait {
+    /// In this frame. The wait must not need the root's outer loop.
+    InPlace,
+    /// In the caller's row, which a root pass resumes once the driver's next Call is held.
+    KeptByOwner,
+}
+
 /// The same dispatch for a root-level owner with a retained row: a pump still running in a
 /// turn that may not block comes back as [`ProjectionControl::Pending`].
 pub(crate) unsafe fn dispatch_device_projection_control_retained(
@@ -77372,15 +77402,17 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     pdo_object: u64,
     previous_device_head: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
+    parked: ParkedWait,
 ) -> ProjectionControl {
     use component_scheduler::service_continuation::ServicePump;
-    let (ch, sh) = match prepare_device_projection_control_for_instance(
+    let (mut ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
         ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
     };
+    ch.caps.parked_dispatch_yield = parked == ParkedWait::KeptByOwner;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
