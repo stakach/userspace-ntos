@@ -86,7 +86,7 @@ const WINDOWPROC_PAYLOAD_OFFSET: u32 = 0x40;
 const WND_DWUSERDATA_OFFSET: u64 = 0x110;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_NCCREATE: u32 = 0x0081;
-const EXPLORER_ATL_START_WINDOW_PROC: u64 = crate::PE_LOAD_BASE + 0x13060;
+const EXPLORER_ATL_START_WINDOW_PROC: u64 = crate::HOSTED_IMAGE_BASE + 0x13060;
 const EXPLORER_ATL_WIN_MODULE_RVA: u64 = 0x446b8;
 const ATL_CREATE_WND_LIST_OFFSET: u64 = 0x30;
 const ATL_CREATE_WND_DATA_THIS_OFFSET: u64 = 0x00;
@@ -3774,7 +3774,7 @@ unsafe fn explorer_atl_create_data_for_tid(
         return None;
     }
     let list_head_va =
-        crate::PE_LOAD_BASE + EXPLORER_ATL_WIN_MODULE_RVA + ATL_CREATE_WND_LIST_OFFSET;
+        crate::HOSTED_IMAGE_BASE + EXPLORER_ATL_WIN_MODULE_RVA + ATL_CREATE_WND_LIST_OFFSET;
     let mut entry = client_copyin_process_u64(pi as u64, process, client.scratch_base, list_head_va)?;
 
     for _ in 0..8 {

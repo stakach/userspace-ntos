@@ -9782,9 +9782,9 @@ unsafe fn load_hosted_bootstrap_image(
         print_str(b"[sec-init] bootstrap-image item=");
         print_u64(index as u64);
         print_str(b" relocate-begin\n");
-        apply_relocations_to_buf(image_pe, va, PE_LOAD_BASE);
+        apply_relocations_to_buf(image_pe, va, HOSTED_IMAGE_BASE);
         let e_lfanew = core::ptr::read_volatile((va + 0x3c) as *const u32) as u64;
-        core::ptr::write_volatile((va + e_lfanew + 0x30) as *mut u64, PE_LOAD_BASE);
+        core::ptr::write_volatile((va + e_lfanew + 0x30) as *mut u64, HOSTED_IMAGE_BASE);
         print_str(b"[sec-init] bootstrap-image item=");
         print_u64(index as u64);
         print_str(b" relocate-end\n");
@@ -12613,7 +12613,7 @@ pub(crate) unsafe fn service_sec_image(
     // nt-dll-registry, built below once their PEs are parsed. Each hosted VSpace gets its own
     // exact dynamic parent paging owner as images map; placement is not paging authority.
     // The bootstrap manifest supplies disk paths,
-    // image identity, and runtime layout; each loaded PE is relocated to PE_LOAD_BASE and published
+    // image identity, and runtime layout; each loaded PE is relocated to HOSTED_IMAGE_BASE and published
     // into the loaded-image registry below.
     let mut csrss_pi = usize::MAX;
     for index in 0..HOSTED_BOOTSTRAP_LOAD_COUNT {

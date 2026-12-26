@@ -4305,10 +4305,10 @@ pub(super) unsafe fn report(
                 print_str(b" n+0x");
                 print_hex((v - NTDLL_BASE) as u32);
                 shown += 1;
-            } else if v >= PE_LOAD_BASE && v < PE_LOAD_BASE + 0x40000 {
+            } else if v >= HOSTED_IMAGE_BASE && v < HOSTED_IMAGE_BASE + 0x40000 {
                 // smss image
                 print_str(b" s+0x");
-                print_hex((v - PE_LOAD_BASE) as u32);
+                print_hex((v - HOSTED_IMAGE_BASE) as u32);
                 shown += 1;
             }
             if shown >= 16 {

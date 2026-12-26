@@ -179,6 +179,11 @@ fn every_root_band_is_where_the_plan_says() {
 #[test]
 fn every_component_band_is_where_the_plan_says() {
     let plan: &[(&Region, u64, u64)] = &[
+        (
+            &component::EXECUTIVE_IMAGE,
+            0x0100_0040_0000,
+            0x0100_0440_0000,
+        ),
         (&component::DRIVER_FIXED, 0x0100_0e00_0000, 0x0100_1040_0000),
         (
             &component::DRIVER_WORKERS,
