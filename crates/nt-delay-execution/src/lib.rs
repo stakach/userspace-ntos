@@ -46,6 +46,13 @@ pub fn ticks_to_100ns(ticks: u64, period_fs: u64) -> u64 {
     ((ticks as u128 * period_fs as u128) / 100_000_000u128).min(u64::MAX as u128) as u64
 }
 
+/// Time that a counter of `frequency_hz` took to count `ticks`. `None` for an unknown rate.
+pub fn counter_ticks_to_100ns(ticks: u64, frequency_hz: u64) -> Option<u64> {
+    (ticks as u128 * 10_000_000)
+        .checked_div(frequency_hz as u128)
+        .map(|time| time.min(u64::MAX as u128) as u64)
+}
+
 pub fn counter_epoch_offset(epoch_now_100ns: u64, counter_now_100ns: u64) -> i64 {
     let delta = epoch_now_100ns as i128 - counter_now_100ns as i128;
     if delta > i64::MAX as i128 {
@@ -815,6 +822,28 @@ mod tests {
         assert_eq!(ticks_to_100ns(10, period_fs), 1);
         assert_eq!(hundred_ns_to_ticks_ceil(1, period_fs), 10);
         assert_eq!(hundred_ns_to_ticks_ceil(2, period_fs), 20);
+    }
+
+    #[test]
+    fn counter_ticks_become_time_at_the_counter_s_own_rate() {
+        assert_eq!(
+            counter_ticks_to_100ns(2_600_000_000, 2_600_000_000),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            counter_ticks_to_100ns(18_394_492_030, 2_598_311_000),
+            Some(70_794_035)
+        );
+        assert_eq!(
+            counter_ticks_to_100ns(u64::MAX, 1),
+            Some(u64::MAX),
+            "saturates"
+        );
+        assert_eq!(
+            counter_ticks_to_100ns(1, 0),
+            None,
+            "a counter of unknown rate tells no time"
+        );
     }
 
     #[test]

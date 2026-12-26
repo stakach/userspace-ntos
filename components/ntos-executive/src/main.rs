@@ -16594,9 +16594,13 @@ unsafe fn reply_parked_syscall_retry(
     client_reply_on(reply_cptr, retry.length() as u64, words[0], words[1], words[2], words[3])
 }
 
+/// Time before the HPET is ready: the TSC at the frequency that the platform published. `_start`
+/// stores that frequency before it reads any clock.
 #[inline]
 fn fallback_monotonic_time_100ns() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() / 10 }
+    let ticks = unsafe { core::arch::x86_64::_rdtsc() };
+    nt_delay_execution::counter_ticks_to_100ns(ticks, platform_tsc_frequency_hz())
+        .expect("clock used before the platform published its TSC frequency")
 }
 
 #[inline]
