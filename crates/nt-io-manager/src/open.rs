@@ -1277,16 +1277,6 @@ impl<P: ObjectManagerPort> IoManager<P> {
         Ok(record)
     }
 
-    /// Create a symbolic link through the Object Manager (spec §11.4).
-    pub fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<(), NtStatus> {
-        self.port.create_symbolic_link(link, target)
-    }
-
-    /// Delete a symbolic link through the Object Manager (spec §11.4).
-    pub fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), NtStatus> {
-        self.port.delete_symbolic_link(link)
-    }
-
     /// Begin an internal File open that can retain an unfinished CREATE for later settlement.
     /// A pending result must own the original IRP and unpublished handle; a caller must never
     /// issue another CREATE just to observe the first one's completion.

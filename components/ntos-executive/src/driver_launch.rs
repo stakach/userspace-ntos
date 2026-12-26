@@ -47173,10 +47173,13 @@ impl ObjectManagerPort for ExecutiveObjectManagerPort {
         &mut self,
         link: &NtPath,
         target: &NtPath,
-    ) -> Result<(), nt_status::NtStatus> {
+    ) -> Result<ObjectId, nt_status::NtStatus> {
         let link = Self::ascii_path(link)?;
         let target = Self::ascii_path(target)?;
-        unsafe { crate::object_manager_create_symbolic_link_path(&link, &target) }
+        unsafe {
+            crate::object_manager_create_symbolic_link_path_with_permanence(&link, &target, true)
+        }
+        .map(ObjectId)
     }
 
     fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), nt_status::NtStatus> {

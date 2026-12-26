@@ -15366,13 +15366,6 @@ pub(crate) unsafe fn object_manager_retire_session_namespace_exact(
     client.retire_session_namespace_exact(session_id, owned)
 }
 
-pub(crate) unsafe fn object_manager_create_symbolic_link_path(
-    link: &str,
-    target: &str,
-) -> Result<(), nt_status::NtStatus> {
-    object_manager_create_symbolic_link_path_with_permanence(link, target, true).map(|_| ())
-}
-
 pub(crate) unsafe fn object_manager_create_symbolic_link_path_with_permanence(
     link: &str,
     target: &str,
@@ -15386,19 +15379,18 @@ pub(crate) unsafe fn object_manager_create_symbolic_link_path_with_permanence(
         .map(|id| id.0)
 }
 
-pub(crate) unsafe fn object_manager_create_or_open_symbolic_link_path(
+/// Create a link whose name may not differ from an existing one by case alone.
+pub(crate) unsafe fn object_manager_create_symbolic_link_any_case(
     link: &str,
     target: &str,
     permanent: bool,
-    open_if: bool,
-    case_insensitive: bool,
-) -> Result<(u64, bool), nt_status::NtStatus> {
+) -> Result<u64, nt_status::NtStatus> {
     let client = OBJECT_CLIENT_PTR
         .as_mut()
         .ok_or(nt_status::NtStatus::DEVICE_NOT_READY)?;
     client
-        .create_or_open_symbolic_link(link, target, permanent, open_if, case_insensitive)
-        .map(|(id, existing)| (id.0, existing))
+        .create_or_open_symbolic_link(link, target, permanent, false, true)
+        .map(|(id, _)| id.0)
 }
 
 pub(crate) unsafe fn object_manager_delete_symbolic_link_path(

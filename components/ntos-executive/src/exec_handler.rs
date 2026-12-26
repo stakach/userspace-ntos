@@ -183,6 +183,8 @@ mod named_sections;
 
 #[path = "exec_named_directories.rs"]
 mod named_directories;
+#[path = "exec_driver_symbolic_links.rs"]
+mod driver_symbolic_links;
 #[path = "exec_named_symbolic_links.rs"]
 mod named_symbolic_links;
 #[path = "exec_named_object_refusal.rs"]
@@ -15842,6 +15844,7 @@ impl ExecNtHandler {
                     handle,
                     nt_process::PROCESS_QUERY_INFORMATION,
                 )?;
+                self.follow_driver_links();
                 let dos_parent = self
                     .obj_ns
                     .iter()

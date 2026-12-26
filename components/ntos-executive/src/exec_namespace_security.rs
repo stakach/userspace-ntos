@@ -32,6 +32,7 @@ impl ExecNtHandler {
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
         const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
         let _durable = allocator::enter_durable();
+        self.follow_driver_links();
         let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
             &self.pm, &mut self.token_store, caller,
         )?;
