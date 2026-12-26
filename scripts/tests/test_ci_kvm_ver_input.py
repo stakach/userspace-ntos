@@ -56,6 +56,7 @@ class VerInputGateTests(unittest.TestCase):
                         DEFAULT_SCRIPT.with_name("kvm_filebasic_interaction_steps.json"),
                         DEFAULT_SCRIPT.with_name("kvm_class_output_interaction_steps.json"),
                         DEFAULT_SCRIPT.with_name("kvm_loopback_ping_interaction_steps.json"),
+                        DEFAULT_SCRIPT.with_name("kvm_restart_interaction_steps.json"),
                         DEFAULT_SCRIPT.with_name("kvm_processor_route_interaction_steps.json")):
             with self.subTest(profile=profile.name):
                 steps = load_script(profile).steps
