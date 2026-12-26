@@ -491,11 +491,18 @@ impl Work {
         !matches!(runtime::ready_for_admission(route), Ok(false))
     }
 
+    /// The lower lane was in use at the last attempt, so the request is still unsent.
+    fn waits_for_lower_lane(&self) -> bool {
+        self.prepared.is_some() && self.initial_status.is_none()
+    }
+
     unsafe fn ready_for_nested_step(&self) -> bool {
         if let Some(ack) = &self.ack {
             return !ack.reply_entered;
         }
-        if self.reply_entered || self.prepared.is_some() || self.ack_return.is_some() {
+        if self.reply_entered || self.ack_return.is_some()
+            || self.prepared.is_some() && !self.waits_for_lower_lane()
+        {
             return false;
         }
         if self.initial_status.is_none() {
@@ -620,6 +627,9 @@ impl Work {
         });
         trace_start_fdo(self, b"provider-returned", provider_irp);
         match returned.finish(io_manager_mut()) {
+            Ok(StartFdoForwardResult::NotEntered { prepared, .. }) => {
+                self.keep_unentered(prepared);
+            }
             Ok(StartFdoForwardResult::Terminal(terminal)) => {
                 trace_start_fdo(self, b"dispatch-terminal", terminal.provider_irp());
                 self.initial_status = Some(terminal.status().raw());
@@ -678,6 +688,9 @@ impl Work {
         let provider_irp = invocation.completion().id;
         let returned = self.invoke_completion_ack(invocation, false);
         match returned.finish(io_manager_mut()) {
+            Ok(StartFdoForwardResult::NotEntered { .. }) => {
+                unreachable!("an acknowledged START was entered")
+            }
             Ok(StartFdoForwardResult::Terminal(terminal)) => {
                 trace_start_fdo(self, b"ack-terminal", terminal.provider_irp());
                 self.terminal = Some(terminal)
@@ -867,12 +880,23 @@ impl Work {
         false
     }
 
+    /// The lower driver was busy and never saw the request, which stays ready to send.
+    unsafe fn keep_unentered(&mut self, prepared: PreparedStartFdoForward) {
+        trace_start_fdo(self, b"lower-lane-busy", prepared.provider_irp());
+        self.nested_step = Some(nt_component_suspension::NestedChildRedrive::Waiting);
+        self.initial_status = None;
+        self.prepared = Some(prepared);
+    }
+
     unsafe fn advance(&mut self) -> bool {
         if self.ack.is_some() {
             return self.advance_ack();
         }
         if let Some(returned) = self.returned.take() {
             match returned.finish(io_manager_mut()) {
+                Ok(StartFdoForwardResult::NotEntered { prepared, .. }) => {
+                    self.keep_unentered(prepared);
+                }
                 Ok(StartFdoForwardResult::Terminal(terminal)) => self.terminal = Some(terminal),
                 Ok(StartFdoForwardResult::Retained(retained))
                 | Ok(StartFdoForwardResult::Rejected { retained, .. }) => {
@@ -883,6 +907,9 @@ impl Work {
         }
         if let Some(returned) = self.ack_return.take() {
             match returned.finish(io_manager_mut()) {
+                Ok(StartFdoForwardResult::NotEntered { .. }) => {
+                    unreachable!("an acknowledged START was entered")
+                }
                 Ok(StartFdoForwardResult::Terminal(terminal)) => self.terminal = Some(terminal),
                 Ok(StartFdoForwardResult::Retained(retained))
                 | Ok(StartFdoForwardResult::Rejected { retained, .. }) => {
@@ -944,7 +971,13 @@ impl Work {
             if !self.provider_dispatch_ready() {
                 return false;
             }
-            self.prepare_and_dispatch();
+            match self.prepared.take() {
+                Some(prepared) => self.dispatch_prepared(prepared),
+                None => self.prepare_and_dispatch(),
+            }
+            if self.waits_for_lower_lane() {
+                return false;
+            }
         }
         if let Some(prepared) = self.prepared.take() {
             match prepared.discard(io_manager_mut()) {

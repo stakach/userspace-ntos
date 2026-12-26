@@ -20,6 +20,7 @@ struct Snapshot {
     origin_device: DeviceId,
     minor: u8,
     relation_type: Option<u32>,
+    location: u8,
     stack: Vec<(DriverId, DeviceId)>,
 }
 
@@ -94,6 +95,12 @@ impl RetainedExternalPnp {
 pub enum ExternalPnpFinishResult {
     Terminal(ExternalPnpDispatchResult),
     Retained(RetainedExternalPnp),
+    /// The driver's lane was in use and the driver was not entered. The same request can be
+    /// begun again.
+    NotEntered {
+        status: NtStatus,
+        prepared: PreparedExternalPnpIrp,
+    },
 }
 
 #[derive(Debug)]
@@ -210,6 +217,7 @@ impl<P> IoManager<P> {
                 origin_device: irp.origin_device_id,
                 minor: irp.origin_minor,
                 relation_type: irp.origin_pnp_relation_type,
+                location: irp.current_location,
                 stack,
             })
         })();
@@ -243,6 +251,12 @@ impl<P> IoManager<P> {
             outcome,
         } = returned;
         let ExternalPnpInvocation { prepared, snapshot } = invocation;
+        if self.restore_busy_external_pnp(prepared.irp_id, snapshot.location, outcome) {
+            return Ok(ExternalPnpFinishResult::NotEntered {
+                status: NtStatus::DEVICE_BUSY,
+                prepared,
+            });
+        }
         let mut prepared = Some(prepared);
         let result = self.reconcile_external_pnp_retaining(&mut prepared, outcome);
         Ok(match prepared {

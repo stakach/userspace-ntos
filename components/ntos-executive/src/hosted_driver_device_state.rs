@@ -183,6 +183,18 @@ unsafe fn begin(index: usize) -> bool {
                 QueryOwner::RetainedIndeterminate(owner)
             };
         }
+        nt_io_manager::ExternalPnpFinishResult::NotEntered { prepared, .. } => {
+            // The driver's lane was in use. Ask again on a later turn.
+            io_manager_mut().discard_prepared_external_pnp(prepared)
+                .expect("unentered state query must be discardable");
+            let row = &mut queries()[index];
+            row.irp = None;
+            row.origin_driver = None;
+            row.completion_driver = None;
+            row.completion_device = None;
+            row.owner = QueryOwner::Queued;
+            return false;
+        }
         _ => queries()[index].owner = QueryOwner::Indeterminate,
     }
     true
