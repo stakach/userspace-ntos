@@ -39,10 +39,10 @@ on:
         type: boolean
         default: true
       interaction_profile:
-        description: Select the desktop command, processor route, FileBasic, or class output proof
+        description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice
@@ -442,6 +442,7 @@ jobs:
               processor-route) interact_args=(--interact scripts/kvm_processor_route_interaction_steps.json) ;;
               filebasic) interact_args=(--interact scripts/kvm_filebasic_interaction_steps.json) ;;
               class-output) interact_args=(--interact scripts/kvm_class_output_interaction_steps.json) ;;
+              loopback-ping) interact_args=(--interact scripts/kvm_loopback_ping_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac
           fi
