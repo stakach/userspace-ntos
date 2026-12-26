@@ -159,6 +159,7 @@ const SERVICE_ITEMS: &[&str] = &[
     "static QUEUED_SETTLEMENT_BUDGETS_SPENT",
     "static QUEUED_SETTLEMENT_WORK_LEFT",
     "unsafe fn settle_queued_callbacks(",
+    "fn note_settlement_work_left(",
 ];
 
 /// The provider step a member turn runs (#382 T3): compiled over the scripted pump below.

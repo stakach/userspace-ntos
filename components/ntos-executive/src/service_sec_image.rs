@@ -17078,9 +17078,10 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     }
 }
 
-/// Queued-callback settlements that spent their budget on progress (#700).
+/// Times a settlement was left with work ready: a spent budget (#700), or storage that moved
+/// while a held owner waits for it (#1229).
 static QUEUED_SETTLEMENT_BUDGETS_SPENT: AtomicU64 = AtomicU64::new(0);
-/// The last queued-callback settlement spent its budget with work left.
+/// Whether such work is left since the last queued-callback settlement.
 static QUEUED_SETTLEMENT_WORK_LEFT: AtomicBool = AtomicBool::new(false);
 
 /// The work a spent settlement budget left, identified by the count of spent budgets. It is
@@ -17111,9 +17112,14 @@ unsafe fn settle_queued_callbacks() -> ConnectPumpSettlement {
         QUEUED_SETTLEMENT_WORK_LEFT.store(false, Ordering::Release);
         return settlement;
     }
+    note_settlement_work_left();
+    ConnectPumpSettlement::Retained
+}
+
+/// The next settlement may move on without another event: the root's next receive polls once.
+fn note_settlement_work_left() {
     QUEUED_SETTLEMENT_BUDGETS_SPENT.fetch_add(1, Ordering::AcqRel);
     QUEUED_SETTLEMENT_WORK_LEFT.store(true, Ordering::Release);
-    ConnectPumpSettlement::Retained
 }
 
 /// Advance one generic File owner, then return to the queue selector before any other
@@ -18561,17 +18567,10 @@ unsafe fn redrive_global_post_syscall_work(nt_handler: &mut ExecNtHandler) {
     let _ = end(Step::LpcConnect, t, lpc_connect_completion_drain(nt_handler));
 }
 
-// Callers execute DPCs before borrowing the handler and pass only the completed work count.
-unsafe fn pump_hosted_io_and_redrive_driver_starts(
-    activated: u64,
-    nt_handler: &mut ExecNtHandler,
-) -> u64 {
+/// Advance the File backends, the mounted volume's block commands and the I/O completions.
+/// Returns how much moved.
+fn service_storage_and_completions() -> u64 {
     use crate::reply_tail_step_census::{begin, end, Step};
-    let t = begin();
-    let retired = end(Step::FileRetirements, t, driver_launch::drain_hosted_file_retirements());
-    let t = begin();
-    let video_retired =
-        end(Step::VideoRetirements, t, crate::video_device::drain_video_file_retirements());
     let t = begin();
     let serviced = end(Step::Backends, t, driver_launch::service_pending_file_backends() as u64);
     let (native_blocks, pumped) = nt_hosted_runtime::service_mounted_around_io_pump(
@@ -18585,6 +18584,35 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         },
         driver_launch::mounted_native_physical_irp_pending,
     );
+    serviced.saturating_add(native_blocks).saturating_add(pumped)
+}
+
+/// The storage work of a pass that ends in a retained settlement's wait (#1229). The held owner
+/// can wait for a disk request that only the root starts and completes, and no other event need
+/// arrive. Returns how much moved.
+unsafe fn service_held_owner_storage(nt_handler: &mut ExecNtHandler) -> u64 {
+    let _message = crate::ipc_message::SavedMessageBuffer::capture();
+    if driver_launch::drain_pending_hosted_irqs() != 0 {
+        let _ = driver_launch::redrive_irq_ready_hosted_scsi(nt_handler as *mut _);
+    }
+    let dpcs = driver_launch::drain_hosted_driver_dpcs();
+    let moved = service_storage_and_completions();
+    rearm_requested_mounted_native_timer(nt_handler);
+    dpcs.saturating_add(moved)
+}
+
+// Callers execute DPCs before borrowing the handler and pass only the completed work count.
+unsafe fn pump_hosted_io_and_redrive_driver_starts(
+    activated: u64,
+    nt_handler: &mut ExecNtHandler,
+) -> u64 {
+    use crate::reply_tail_step_census::{begin, end, Step};
+    let t = begin();
+    let retired = end(Step::FileRetirements, t, driver_launch::drain_hosted_file_retirements());
+    let t = begin();
+    let video_retired =
+        end(Step::VideoRetirements, t, crate::video_device::drain_video_file_retirements());
+    let storage = service_storage_and_completions();
     let overlay_probe = crate::mounted_volume_ingress_probe::redrive_overlay_probe_retirement();
     if crate::config_manager_take_device_action_wake() {
         nt_handler.pnp_signal_pending_action();
@@ -18613,9 +18641,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
     let mut progress = activated
         .saturating_add(retired)
         .saturating_add(video_retired)
-        .saturating_add(serviced)
-        .saturating_add(native_blocks)
-        .saturating_add(pumped)
+        .saturating_add(storage)
         .saturating_add(overlay_probe)
         .saturating_add(boot_launch)
         .saturating_add(driver_starts)

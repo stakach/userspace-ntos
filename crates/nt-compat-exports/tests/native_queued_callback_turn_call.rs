@@ -65,7 +65,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 26 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 29 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -151,6 +151,10 @@ struct State {
     notification_ok: bool,
     notification_credit: Option<u64>,
     idle_retries: u64,
+    /// Whether the held owner's storage work moves on its next pass (once), and its passes.
+    storage_moves: bool,
+    storage_passes: u32,
+    work_left: bool,
 }
 /// Root's scheduler-service epoch and the epoch the row's member yield was retained under.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -161,6 +165,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     parks: 0, held: None,
     held_defer_refused: false, untouched: false, child_yield: false, root_work: false,
     scheduler_completes: true, notification_ok: true, notification_credit: None, idle_retries: 0,
+    storage_moves: false, storage_passes: 0, work_left: false,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -179,6 +184,13 @@ fn service_parked_queued_callback_notification(_: u64) -> Result<(), ()> {
     effect("notification");
     if state().notification_ok { Ok(()) } else { Err(()) }
 }
+unsafe fn service_held_owner_storage(_: &mut ExecNtHandler) -> u64 {
+    let mut state = state();
+    assert!(!state.effects.contains(&"receive"), "the storage work comes before the receive");
+    state.storage_passes += 1;
+    u64::from(std::mem::take(&mut state.storage_moves))
+}
+fn note_settlement_work_left() { state().work_left = true; }
 fn hosted_ingress_binding(badge: u64) -> Option<u64> { Some(badge) }
 unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, permit: &ParkedRootQueuedCallbackPermit) -> bool {
     permit.0 == CALLBACK
@@ -416,6 +428,25 @@ fn settle_idle_row(badge: u64, event: bool) -> (u32, QueuedCallbackPark, Vec<&'s
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
     wait_after(delivery, unsettled, false)
 }
+fn wait_on_timer(consumed: bool)
+    -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>)
+{
+    reset(false, false, false);
+    wait_on_timer_as_set(consumed)
+}
+fn wait_on_timer_as_set(consumed: bool)
+    -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>)
+{
+    { let mut state = state(); state.effects.clear(); state.can_park = false; state.delivery = 0; }
+    let mut msg = Message { badge: TIMER_BADGE, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0 };
+    let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+    let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+    let mut consumed = consumed;
+    let result = unsafe { wait_retained_settlement(
+        &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, true,
+    ) };
+    (result, consumed, exit.reason, effects())
+}
 /// `consumed`: the pass already consumed its event, or is a rescan with no event (#382).
 fn wait_after(delivery: u8, unsettled: bool, consumed: bool)
     -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>)
@@ -629,6 +660,42 @@ fn a_retained_callback_cannot_receive_over_an_inexact_delivery() {
     // With nothing delivered, the wait is the plain receive.
     assert_eq!(wait(0, true).3, ["receive"]);
     assert_eq!(wait(0, false).3, ["receive"]);
+}
+
+/// #1229: the held callback may wait for a disk read that no other event starts.
+#[test]
+fn a_retained_wait_runs_the_storage_work_its_owner_waits_for() {
+    for moves in [false, true] {
+        reset(false, false, false);
+        { let mut state = state();
+          state.storage_moves = moves; state.storage_passes = 0; state.work_left = false; }
+        let (result, _, reason, effects) = wait(0, true);
+        assert_eq!((result, reason), (QueuedCallbackPark::Turn(Turn::Next), None));
+        assert_eq!(effects, ["receive"]);
+        let seen = { let state = state(); (state.storage_passes, state.work_left) };
+        assert_eq!(seen, (1, moves),
+            "work that moved may have finished the wait: the receive must not block");
+    }
+}
+
+/// #1229: the interrupt that ends that read arrives in this wait, and nobody else handles it.
+#[test]
+fn a_retained_wait_handles_its_own_notification_once() {
+    for (consumed, expected) in [(false, vec!["notification", "receive"]), (true, vec!["receive"])] {
+        let (result, consumed, reason, effects) = wait_on_timer(consumed);
+        assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+        assert_eq!(effects, expected);
+    }
+}
+
+#[test]
+fn a_retained_wait_stops_when_its_notification_cannot_be_acknowledged() {
+    reset(false, false, false);
+    state().notification_ok = false;
+    let (result, _, reason, effects) = wait_on_timer_as_set(false);
+    assert_eq!((result, reason), (QueuedCallbackPark::Turn(Turn::Exit),
+        Some(&b"retained-settlement-notification"[..])));
+    assert_eq!(effects, ["notification"]);
 }
 
 /// A Retained wait over a delivered Call with no held owner to answer for it is a refusal: a
