@@ -108,6 +108,10 @@ ATTRIB_HELP_TAIL = re.compile(
     r"(?im)^Type ATTRIB without a parameter to display the attributes of all files\.[ \t]*$"
 )
 
+PING_REPLY = re.compile(r"(?im)^[ \t]*Reply from 127[.,]0[.,]0[.,]1[:;.]? +bytes=32\b")
+# OCR can read the zero of `Lost 0 (0% loss)` as a letter or a symbol, but not as another digit.
+PING_NONE_LOST = re.compile(r"(?i)Sent *= *4[.,]? +Received *= *4[.,]? +Lost *=? *[0O@©] +\(")
+
 
 @dataclass(frozen=True)
 class VisualProof:
@@ -124,6 +128,12 @@ def contains_ver_result(text):
     """Require the typed command and its response in that order in one framebuffer."""
     command = COMMAND.search(text)
     return command is not None and RESULT.search(text, command.end()) is not None
+
+
+def contains_loopback_ping(text):
+    """Require a reply from the loopback address and statistics without a lost packet."""
+    reply = PING_REPLY.search(text)
+    return reply is not None and PING_NONE_LOST.search(text, reply.end()) is not None
 
 
 def contains_ver_input(text):
@@ -1576,10 +1586,9 @@ def prove_pointer_masked_command_prompt_search_result(
     return _prove_exact_command_query(image, masked)
 
 
-def prove_ver_result(image):
-    """Require the typed command and its response in the final original PPM."""
-    proof = _prove_image(image, contains_ver_result,
-                         "typed ver and response not both visible")
+def _prove_console_text(image, predicate, name, missing):
+    """Require text in the original PPM, or in its console window alone."""
+    proof = _prove_image(image, predicate, missing)
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
     transcript = proof.ocr_text
@@ -1596,22 +1605,34 @@ def prove_ver_result(image):
                 input=frame, capture_output=True, timeout=20, check=False,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            return VisualProof(False, transcript, f"ver crop OCR unavailable: {error}",
+            return VisualProof(False, transcript, f"{name} crop OCR unavailable: {error}",
                                proof.image_name, proof.image_sha256, fatal=True)
         foreground = (result.stdout.decode("utf-8", errors="replace")
                       if isinstance(result.stdout, bytes) else result.stdout)
-        transcript += f"\nver crop {crop}:\n" + foreground
+        transcript += f"\n{name} crop {crop}:\n" + foreground
         if result.returncode != 0:
             stderr = (result.stderr.decode("utf-8", errors="replace")
                       if isinstance(result.stderr, bytes) else result.stderr)
             return VisualProof(False, transcript,
-                               f"ver crop OCR failed ({result.returncode}): {stderr.strip()}",
+                               f"{name} crop OCR failed ({result.returncode}): {stderr.strip()}",
                                proof.image_name, proof.image_sha256, fatal=True)
-        if contains_ver_result(foreground):
+        if predicate(foreground):
             return VisualProof(True, transcript, image_name=proof.image_name,
                                image_sha256=proof.image_sha256)
     return VisualProof(False, transcript, proof.error,
                        proof.image_name, proof.image_sha256)
+
+
+def prove_ver_result(image):
+    """Require the typed command and its response in the final original PPM."""
+    return _prove_console_text(image, contains_ver_result, "ver",
+                               "typed ver and response not both visible")
+
+
+def prove_loopback_ping(image):
+    """Require four answered echo requests to this machine's loopback address."""
+    return _prove_console_text(image, contains_loopback_ping, "ping",
+                               "answered ping of 127.0.0.1 not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):
