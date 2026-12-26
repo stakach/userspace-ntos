@@ -296,7 +296,6 @@ pub(super) unsafe fn dispatch_ticket(
     let dispatched = dispatch_device_projection_control_retained(
         index, ticket.identity.driver_object, selector, ticket.identity.routine,
         ticket.identity.context, crate::initial_system_driver_caller(),
-        ParkedWait::InPlace,
     );
     settle_ticket(ticket, dispatched)
 }
