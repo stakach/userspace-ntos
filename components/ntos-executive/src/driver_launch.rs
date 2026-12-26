@@ -42141,7 +42141,8 @@ unsafe fn run_irp_with_bank(
                 || (request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB
                     && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                     && request.file_id == 0)
-                || nt_io_abi::valid_buffered_output_capacity_dispatch(&request)))
+                || nt_io_abi::valid_buffered_output_capacity_dispatch(&request)
+                || nt_io_abi::valid_mutable_input_dispatch(&request)))
         || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
             != (request.scsi_relation_generation != 0))
         || !nt_io_abi::valid_create_case_sensitive(request.major, request.create_case_sensitive)
@@ -43354,7 +43355,7 @@ unsafe fn run_irp_with_bank(
     }
 
     let mutable_input_reserved =
-        hosted_mutable_input_completion::eligible(major, control_method, inlen, outlen);
+        request._reserved0 == nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN;
     if mutable_input_reserved
         && !hosted_mutable_input_completion::reserve(
             canonical_irp_id,
@@ -82298,7 +82299,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                         && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                         && request.file_id == 0
                         && request.scsi_relation_generation != 0)
-                    || nt_io_abi::valid_buffered_output_capacity_dispatch(request)))
+                    || nt_io_abi::valid_buffered_output_capacity_dispatch(request)
+                    || nt_io_abi::valid_mutable_input_dispatch(request)))
             || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
                 != (request.scsi_relation_generation != 0))
             || request.stack_count == 0

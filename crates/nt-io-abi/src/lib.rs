@@ -39,7 +39,7 @@ pub use wire::{
 };
 
 /// ABI version of this wire contract; bumped on any incompatible change.
-pub const IO_ABI_VERSION: u32 = 21;
+pub const IO_ABI_VERSION: u32 = 22;
 
 /// Root-authenticated `IrpDispatchRequest._reserved0` value for a canonical subsidiary File
 /// lifecycle IRP. Native retains an inline terminal until physical completion ACK.
@@ -49,6 +49,27 @@ pub const IRP_DISPATCH_SCSI_SRB: u16 = 2;
 /// Root-authenticated METHOD_BUFFERED device control whose complete declared output buffer is
 /// captured even if the provider reports zero IoStatus.Information.
 pub const IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY: u16 = 3;
+
+/// Root-authenticated METHOD_NEITHER device control whose caller reads the input buffer back
+/// after the provider changed it. The provider keeps a snapshot of the input until the root has
+/// copied and acknowledged it, so no other dispatch may ask for one.
+pub const IRP_DISPATCH_MUTABLE_INPUT_RETURN: u16 = 4;
+/// The retained Type3InputBuffer return occupies one preallocated page in the provider.
+pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: u32 = 4096;
+
+pub const fn valid_mutable_input_dispatch(request: &IrpDispatchRequest) -> bool {
+    request._reserved0 == IRP_DISPATCH_MUTABLE_INPUT_RETURN
+        && matches!(
+            request.major,
+            major::IRP_MJ_DEVICE_CONTROL | major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+        )
+        && request.file_id == 0
+        && request.scsi_relation_generation == 0
+        && ioctl::method(request.ioctl_code) == ioctl::METHOD_NEITHER
+        && request.output_len == 0
+        && request.input_len != 0
+        && request.input_len <= MAX_MUTABLE_METHOD_NEITHER_INPUT
+}
 
 pub const fn valid_buffered_output_capacity_dispatch(request: &IrpDispatchRequest) -> bool {
     request._reserved0 == IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY
@@ -62,6 +83,47 @@ pub const fn valid_buffered_output_capacity_dispatch(request: &IrpDispatchReques
         && request.output_len != 0
         && request.buffer_len >= request.input_len
         && request.buffer_len >= request.output_len
+}
+
+#[cfg(test)]
+mod mutable_input_tests {
+    use super::*;
+
+    fn request() -> IrpDispatchRequest {
+        IrpDispatchRequest {
+            _reserved0: IRP_DISPATCH_MUTABLE_INPUT_RETURN,
+            major: major::IRP_MJ_INTERNAL_DEVICE_CONTROL,
+            ioctl_code: ioctl::ctl_code(0x0f, 0x80, ioctl::METHOD_NEITHER, ioctl::FILE_ANY_ACCESS),
+            input_len: 16,
+            ..IrpDispatchRequest::default()
+        }
+    }
+
+    #[test]
+    fn only_a_fileless_neither_control_without_output_returns_its_input() {
+        assert!(valid_mutable_input_dispatch(&request()));
+        for change in [
+            (|r| r.file_id = 1) as fn(&mut IrpDispatchRequest),
+            |r| r.output_len = 1,
+            |r| r.input_len = 0,
+            |r| r.input_len = MAX_MUTABLE_METHOD_NEITHER_INPUT + 1,
+            |r| r.ioctl_code &= !ioctl::METHOD_NEITHER,
+            |r| r.major = major::IRP_MJ_READ,
+        ] {
+            let mut request = request();
+            change(&mut request);
+            assert!(!valid_mutable_input_dispatch(&request));
+        }
+    }
+
+    /// iphlpapi's TCP entity query has the same shape. Nobody reads its input back, so it must
+    /// not claim one of the provider's snapshots (#1141).
+    #[test]
+    fn an_ordinary_query_of_the_same_shape_returns_no_input() {
+        let mut request = request();
+        request._reserved0 = 0;
+        assert!(!valid_mutable_input_dispatch(&request));
+    }
 }
 
 #[cfg(test)]
@@ -622,7 +684,7 @@ mod tests {
 
     #[test]
     fn initial_information_wire_appends_scalar_without_moving_existing_fields() {
-        assert_eq!(IO_ABI_VERSION, 21);
+        assert_eq!(IO_ABI_VERSION, 22);
         assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, target_domain_id),

@@ -109,3 +109,22 @@ fn cm_busy_begin_is_retried_for_provider_callers_too() {
     assert!(!branch.contains("Caller::Hosted"), "busy retry is not limited to hosted callers");
     assert!(branch.contains("!work.cancelled"));
 }
+
+/// A slot is freed only by the root's copy and acknowledgement, so only a dispatch the root owes
+/// both to may reserve one. iphlpapi's queries leaked all 256 and then failed (#1141).
+#[test]
+fn only_a_dispatch_the_root_reads_back_reserves_a_snapshot() {
+    let driver = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let root = include_str!("../../../components/ntos-executive/src/hosted_file_dispatch.rs");
+    let reserved = driver.split("let mutable_input_reserved =").nth(1).unwrap();
+    assert!(reserved
+        .trim_start()
+        .starts_with("request._reserved0 == nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN;"));
+    let prepare = root.split("fn prepare_dispatch_request(").nth(1).unwrap();
+    let arm = prepare
+        .split("ExternalFileIrpOutputCapture::MethodNeitherInput => {")
+        .nth(1)
+        .unwrap();
+    assert!(arm[..arm.find('}').unwrap()].contains("nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN"));
+    assert_eq!(root.matches("IRP_DISPATCH_MUTABLE_INPUT_RETURN").count(), 1);
+}

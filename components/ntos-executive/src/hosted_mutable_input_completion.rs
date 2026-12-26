@@ -1,4 +1,10 @@
-//! Retained Type3InputBuffer return for zero-output METHOD_NEITHER controls.
+//! Retained Type3InputBuffer return for controls whose caller reads its input back.
+//!
+//! Only the root knows such a caller. It names the dispatch
+//! `nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN` and then owes one copy and one acknowledgement;
+//! nothing else frees a slot. Inferring it from the request's shape gave every ordinary
+//! zero-output METHOD_NEITHER query a slot for good, and the driver refused them after 256
+//! (#1141).
 //!
 //! IoCompleteRequest may run at DISPATCH_LEVEL, so storage is reserved before provider entry.
 //! The snapshot outlives the pending IRP graph on synchronous completion and is freed only after
@@ -73,14 +79,6 @@ unsafe fn release(index: usize) -> bool {
         PHASES.publish(index, BLOCKED);
         false
     }
-}
-
-pub(super) fn eligible(major: u64, method: Option<u32>, input_len: u64, output_len: u64) -> bool {
-    (major == IRP_MJ_DEVICE_CONTROL || major == IRP_MJ_INTERNAL_DEVICE_CONTROL)
-        && method == Some(ioctl::METHOD_NEITHER)
-        && input_len != 0
-        && input_len <= nt_io_manager::detached_file_irp::MAX_MUTABLE_METHOD_NEITHER_INPUT as u64
-        && output_len == 0
 }
 
 pub(super) unsafe fn reserve(
