@@ -1,7 +1,8 @@
 //! Retained direct START for a service-less raw PDO.
 //!
-//! The canonical provider IRP, PnP token, and caller request stay together until the
-//! exact terminal receipt commits the devnode. A provider effect with an uncertain
+//! The canonical provider IRP, PnP token, and the request that asked for the START stay
+//! together until the exact terminal receipt commits the devnode. The request is a user-mode
+//! call or a child the kernel starts itself. A provider effect with an uncertain
 //! outcome cannot be replayed or converted into a successful no-IRP reply.
 
 use crate::driver_launch::{
@@ -17,51 +18,66 @@ enum Stage {
     Terminal(HostedRawPdoStartTerminal),
 }
 
-pub(crate) enum RawPdoStartProgress {
+pub(crate) enum RawPdoStartProgress<R = StartDeviceRequestIdentity> {
     Awaiting,
     NotEntered {
-        request: Option<StartDeviceRequestIdentity>,
+        request: Option<R>,
         status: u32,
     },
     Complete {
-        request: Option<StartDeviceRequestIdentity>,
+        request: Option<R>,
         receipt: StartDeviceLifecycleReceipt,
         status: u32,
     },
     OwnershipLost {
-        request: StartDeviceRequestIdentity,
+        request: R,
         irp_id: u64,
         status: u32,
     },
     Released,
 }
 
-pub(crate) struct OwnedHostedRawPdoStart {
+pub(crate) struct OwnedHostedRawPdoStart<R = StartDeviceRequestIdentity> {
     pdo: u64,
     provider_irp: nt_io_manager::IrpId,
     token: Option<PnpDispatchToken>,
-    request: Option<StartDeviceRequestIdentity>,
+    request: Option<R>,
     stage: Option<Stage>,
     no_effect_status: u32,
 }
 
-impl OwnedHostedRawPdoStart {
-    pub(crate) fn new(
+impl<R: Copy> OwnedHostedRawPdoStart<R> {
+    /// Admit a prepared START to the PnP manager. The provider is entered by `drive`.
+    pub(crate) unsafe fn begin(
+        pdo: u64,
+        owner: HostedAcceptedPdoProviderOwner,
+        provider_irp: nt_io_manager::IrpId,
+        request: R,
+    ) -> Self {
+        match driver_launch::begin_hosted_raw_pdo_start_dispatch(pdo, provider_irp) {
+            Ok(token) => Self::new(pdo, owner, provider_irp, token, request),
+            Err(status) => Self::without_token(
+                pdo, owner, provider_irp, request, status.raw() as u32,
+            ),
+        }
+    }
+
+    fn new(
         pdo: u64,
         owner: HostedAcceptedPdoProviderOwner,
         provider_irp: nt_io_manager::IrpId,
         token: PnpDispatchToken,
-        request: StartDeviceRequestIdentity,
+        request: R,
     ) -> Self {
         Self { pdo, provider_irp, token: Some(token), request: Some(request),
             stage: Some(Stage::Provider(owner)), no_effect_status: 0 }
     }
 
-    pub(crate) fn without_token(
+    fn without_token(
         pdo: u64,
         owner: HostedAcceptedPdoProviderOwner,
         provider_irp: nt_io_manager::IrpId,
-        request: StartDeviceRequestIdentity,
+        request: R,
         no_effect_status: u32,
     ) -> Self {
         Self { pdo, provider_irp, token: None, request: Some(request),
@@ -70,7 +86,7 @@ impl OwnedHostedRawPdoStart {
 
     pub(crate) fn provider_irp(&self) -> u64 { self.provider_irp.raw() }
 
-    pub(crate) fn request_identity(&self) -> Option<StartDeviceRequestIdentity> {
+    pub(crate) fn request_identity(&self) -> Option<R> {
         self.request
     }
 
@@ -78,7 +94,7 @@ impl OwnedHostedRawPdoStart {
         self.stage.is_some()
     }
 
-    fn ownership_lost(&mut self, status: u32) -> RawPdoStartProgress {
+    fn ownership_lost(&mut self, status: u32) -> RawPdoStartProgress<R> {
         match self.request.take() {
             Some(request) => RawPdoStartProgress::OwnershipLost {
                 request, irp_id: self.provider_irp.raw(), status,
@@ -90,7 +106,7 @@ impl OwnedHostedRawPdoStart {
     pub(crate) unsafe fn drive(
         &mut self,
         actions: crate::hosted_pnp_start::PnpDeviceActions,
-    ) -> RawPdoStartProgress {
+    ) -> RawPdoStartProgress<R> {
         // A hung AddDevice holds every PnP device action (#382 S4f).
         if actions.held() && self.stage.is_some() {
             return RawPdoStartProgress::Awaiting;
