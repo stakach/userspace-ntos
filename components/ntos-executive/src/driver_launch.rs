@@ -223,21 +223,48 @@ pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_servi
 pub(crate) use component_scheduler::service_continuation::with_services as with_service_continuations;
 pub(crate) use component_scheduler::service_continuation::{ServiceDelivery, ServiceStep};
 
-/// Root boundary (#420): continue each ordinary File row's kept pump, and each kept backend
-/// dispatch, once.
 /// A plain File pump's latched broken invariant: the root's File settlement stops by name (#723).
 pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFault> {
     hosted_file_owners::plain_pump_fault()
 }
 
+/// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
+/// dispatch and a parked notification once.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
+        .saturating_add(hosted_driver_pnp_notification::redrive_pending())
 }
 
-/// An exact already-held successor of an acknowledged backend START wait.
-pub(crate) unsafe fn kept_start_receive_ready_identity() -> Option<u64> {
-    hosted_backend_pumps::ready_start_receive_identity()
+/// The kept backend dispatches, and the notification, whose provider's next Call is already
+/// held.
+pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
+    [hosted_backend_pumps::ready_receive_identity(),
+        hosted_driver_pnp_notification::ready_receive_identity()]
+        .into_iter().flatten().reduce(u64::wrapping_add)
+}
+
+/// Report the requests that wait in a driver when the root is about to block. A line appears
+/// only when a wait changed, so the last lines of a stopped boot show what each one lacks.
+pub(crate) unsafe fn trace_held_waits() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let mut key = 0u64;
+    let mut fold = |irp: u64, receipt: [u64; 9]| for value in core::iter::once(irp).chain(receipt) {
+        key = (key ^ value).wrapping_mul(0x100_0000_01b3);
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut fold);
+    hosted_file_owners::held_wait_receipts(&mut fold);
+    if LAST.swap(key, Ordering::Relaxed) == key || key == 0 { return; }
+    let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 512 && !n.is_power_of_two() { return; }
+    let print = |owner: &str, irp: u64, receipt: [u64; 9]| {
+        crate::serial_records::print_exact_line(format_args!(
+            "[held-wait] n={n} owner={owner} irp=0x{irp:x} scope={} route/epoch/token/retry/rows/phase/resumable/next/label={receipt:x?}",
+            u64::from(pending_scsi_proof_slot().is_some())));
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut |irp, receipt| print("backend", irp, receipt));
+    hosted_file_owners::held_wait_receipts(&mut |irp, receipt| print("plain", irp, receipt));
 }
 
 /// An exact plain File restore ready for the next outer root pass.
@@ -77292,8 +77319,25 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => kept.is_wall(),
         }
     }
+    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
+        match &self.pump {
+            PendingProjectionPump::Root(turn) => turn.ready_wait_identity(),
+            PendingProjectionPump::Wall(_) => None,
+        }
+    }
     /// Continue once from a root turn: the true result once the dispatch has returned.
     pub(crate) unsafe fn resume(self) -> ProjectionControl {
+        self.advance(|turn| turn.resume())
+    }
+    /// The same, but never waiting in this frame.
+    pub(crate) unsafe fn poll(self) -> ProjectionControl {
+        self.advance(|turn| turn.poll())
+    }
+    unsafe fn advance(
+        self,
+        step: impl FnOnce(component_scheduler::service_continuation::RootTurnPump)
+            -> component_scheduler::service_continuation::RootTurnProgress,
+    ) -> ProjectionControl {
         use component_scheduler::service_continuation::RootTurnProgress as Progress;
         let Self { pump, index, sh } = self;
         let turn = match pump {
@@ -77301,7 +77345,7 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => return ProjectionControl::Pending(
                 PendingProjectionControl { pump: PendingProjectionPump::Wall(kept), index, sh }),
         };
-        match turn.resume() {
+        match step(turn) {
             Progress::Finished(pr) | Progress::Fenced(pr) =>
                 ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
             Progress::Pending(turn) =>
@@ -77340,6 +77384,15 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     }
 }
 
+/// Where a dispatch waits when its driver parks in a wait of its own.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ParkedWait {
+    /// In this frame. The wait must not need the root's outer loop.
+    InPlace,
+    /// In the caller's row, which a root pass resumes once the driver's next Call is held.
+    KeptByOwner,
+}
+
 /// The same dispatch for a root-level owner with a retained row: a pump still running in a
 /// turn that may not block comes back as [`ProjectionControl::Pending`].
 pub(crate) unsafe fn dispatch_device_projection_control_retained(
@@ -77349,15 +77402,17 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     pdo_object: u64,
     previous_device_head: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
+    parked: ParkedWait,
 ) -> ProjectionControl {
     use component_scheduler::service_continuation::ServicePump;
-    let (ch, sh) = match prepare_device_projection_control_for_instance(
+    let (mut ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
         ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
     };
+    ch.caps.parked_dispatch_yield = parked == ParkedWait::KeptByOwner;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
@@ -81594,10 +81649,14 @@ impl FileIrpPumpContinuation {
         self.child_step.is_some() || self.restore_retryable()
     }
 
-    /// The exact ready restore's generation, for the root's one-shot readiness observation.
-    pub(super) unsafe fn ready_scheduler_restore_generation(&self) -> Option<u64> {
-        let (ticket, _) = self.pump.as_ref()?.ready_scheduler_restore()?;
-        Some(ticket.trace_selector().1)
+    /// What this continuation could run now, for the root's one-shot readiness observation: a
+    /// ready restore's generation, or the wait whose provider already sent its next Call.
+    pub(super) unsafe fn ready_continuation_identity(&self) -> Option<u64> {
+        let pump = self.pump.as_ref()?;
+        if let Some((ticket, _)) = pump.ready_scheduler_restore() {
+            return Some(ticket.trace_selector().1);
+        }
+        pump.ready_service_wait().map(component_scheduler::service_wait_identity)
     }
 
     /// Read-only phase of the native pump retained by this File dispatch.
@@ -82306,73 +82365,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if let Some(primary_route) = nested_primary {
-            use crate::spawn_hosts::shared_ingress::owner::runtime;
-            use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
-                TransientNestedPrimary};
-
-            // `select_new` is read-only. Preparation may have yielded in the lower Work
-            // owner, so recheck the exact parent and both physical enrollments now.
-            (|| {
-                let selection = hosted_class_irp_lane::select_new(dispatch_index)?;
-                let parent = runtime::nested::transient_nested_parent(primary_route)?;
-                let primary_source = runtime::physical_source(primary_route).ok()?;
-                let worker_source = runtime::physical_source(selection.route).ok()?;
-                let primary_enrollment = hosted_ingress_sources::enrollment(primary_source)?;
-                let worker_enrollment = hosted_ingress_sources::enrollment(worker_source)?;
-                let provider_domain = instance_domain_identity(d)?;
-                let primary_reply = runtime::current_reply(primary_route).ok()?;
-                let worker_reply = runtime::current_reply(selection.route).ok()?;
-                if primary_source.kind != runtime::PhysicalSourceKind::Primary
-                    || primary_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || primary_source.tcb != d.tcb || primary_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(primary_source)
-                    || primary_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || primary_enrollment.route != Some(primary_route)
-                    || primary_enrollment.cnode != d.cnode
-                    || primary_enrollment.reply != primary_reply
-                    || !matches!(worker_source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. })
-                    || worker_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || worker_source.tcb != selection.tcb || worker_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(worker_source)
-                    || worker_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || worker_enrollment.route != Some(selection.route)
-                    || worker_enrollment.cnode != selection.cnode
-                    || worker_enrollment.reply != worker_reply
-                {
-                    return None;
-                }
-                let primary_admission = runtime::admission_readiness(primary_route).ok()?;
-                let stored_admitted_reply = primary_admission.retained_reply_owner.is_some_and(|held| {
-                    held.kind == RetainedReplyKind::Stored
-                        && held.route == Some(primary_route) && held.admitted
-                });
-                let primary = TransientNestedPrimary {
-                    route: primary_route,
-                    dispatch: parent.dispatch,
-                    reply: primary_reply,
-                    scope_sequence: parent.scope_sequence,
-                    lane_phase: primary_admission.lane_phase?,
-                    physical_primary: true,
-                    stored_admitted_reply,
-                    executor_tcb: d.tcb,
-                    request_bank: d.exec_shared_va,
-                    capability_space: d.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                };
-                let worker = IndependentDispatchWorker {
-                    route: selection.route,
-                    executor_tcb: selection.tcb,
-                    request_bank: selection.shared,
-                    capability_space: selection.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                    authenticated: true,
-                    admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
-                };
-                nt_component_suspension::transient_nested_primary_worker_divertible(
-                    primary, Some(parent), Some(worker),
-                ).then_some(selection)
-            })()
+        let selection = if nested_primary.is_some() {
+            // Preparation may have yielded in the lower Work owner, so this repeats every proof.
+            hosted_class_irp_lane::select_nested_primary_worker(dispatch_index).ok()
         } else if divertible_primary_worker {
             // The selected worker must own another physical route and request bank. Recheck
             // the parent immediately before selection; startup preparation may have yielded.

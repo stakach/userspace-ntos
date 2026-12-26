@@ -905,7 +905,7 @@ fn autonomous_enrollment_matches(
     captured.route == Some(route) && enrollment.route == Some(route)
         && runtime.ingress_route == Some(route)
         && captured.physical == enrollment.physical && captured.phase == enrollment.phase
-        && captured.cnode == enrollment.cnode && captured.reply == enrollment.reply
+        && captured.cnode == enrollment.cnode && captured.first_reply == enrollment.first_reply
 }
 
 /// Semantic termination precedes transport cancellation; the physical source remains resolvable

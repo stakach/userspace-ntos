@@ -40,7 +40,7 @@ unsafe fn worker(id: usize) -> Option<(HostedDriverThreadRuntime, hosted_ingress
     let source = enrollment.physical;
     if enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
         || enrollment.route != Some(route) || enrollment.cnode != runtime.cnode
-        || enrollment.reply != runtime.reply_cap
+        || enrollment.first_reply != runtime.reply_cap
         || source.kind != (PhysicalSourceKind::SystemThread { handle: runtime.handle })
         || source.domain != ingress::PhysicalDomain::Hosted(runtime.domain)
         || source.tcb != runtime.tcb || source.pml4 != runtime.pml4
