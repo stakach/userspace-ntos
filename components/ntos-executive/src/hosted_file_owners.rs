@@ -2200,7 +2200,6 @@ unsafe fn resume_generic_file_pump(
         owner.recorded_generic_child_ran = None;
     }
     let mut owners = Some((invocation, continuation));
-    let mut scheduler_yielded = false;
     let progress = hosted_input_hook_live::with_suspended_hook_alias(
         selector.irp_id,
         row(selector.row_id).hook_pump.map(|h| h.initial_key).unwrap_or(selector.key),
@@ -2218,6 +2217,21 @@ unsafe fn resume_generic_file_pump(
         Ok(progress) => progress,
         Err(_) => Err(owners.take().expect("refused alias preserved Hook pump owners")),
     };
+    settle_generic_file_pump_resume(selector, recorded_child_ran, progress)
+}
+
+/// Settle what one resumed pump produced. Out of line, so none of it is on the root's stack
+/// while the provider runs.
+#[inline(never)]
+unsafe fn settle_generic_file_pump_resume(
+    selector: GenericFilePumpSelector,
+    recorded_child_ran: Option<bool>,
+    progress: Result<
+        hosted_file_dispatch::InvokeResult,
+        (ExternalFileIrpInvocation, FileDispatchContinuation),
+    >,
+) -> GenericFilePumpDrive {
+    let mut scheduler_yielded = false;
     let (invocation, next_key, continuation, child_ready, retryable) = match progress {
         Ok(hosted_file_dispatch::InvokeResult::Returned(returned)) => {
             trace_generic_file_resume(16, selector);
