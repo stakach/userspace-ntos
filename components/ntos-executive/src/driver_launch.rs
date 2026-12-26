@@ -36704,6 +36704,10 @@ unsafe fn drain_hosted_work_queue_for_instance(
         let Some(pending) = admission.peek_ready() else {
             break;
         };
+        if driver_primary_busy(instance_index) {
+            // The entry stays in the driver's queue. A later pass, or the receive poll, finds it.
+            break;
+        }
         let head = pending.sequence();
         let slot = hosted_work_queue_slot(shared, head);
         let entry = hosted_work_queue_owner::QueueEntry {
@@ -77188,17 +77192,30 @@ impl ProjectionBankAuthority<'_> {
     }
 }
 
-/// The driver's primary lane, if it is free for a control request.
-unsafe fn admit_device_projection_control(
-    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+/// The driver's primary lane, if the pump would let a new call enter it now.
+unsafe fn admissible_primary_route(
+    index: usize,
 ) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
     let route = hosted_ingress_sources::primary_route(index)
         .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
-        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+        Ok(Ok(())) => Ok(route),
+        Ok(Err(_)) => Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => Err(nt_status::NtStatus::INVALID_HANDLE),
     }
+}
+
+/// Whether an earlier call still holds the driver's primary lane. A lane that is gone or was
+/// replaced is not busy: a dispatch there must report what is wrong.
+unsafe fn driver_primary_busy(index: usize) -> bool {
+    admissible_primary_route(index) == Err(nt_status::NtStatus::DEVICE_BUSY)
+}
+
+/// The driver's primary lane, if it is free for a control request.
+unsafe fn admit_device_projection_control(
+    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
+    let route = admissible_primary_route(index)?;
     // A parked IRP can retain this bank even while its lane is unbound. Do not
     // write a projection request into that bank. Native admission still checks
     // the exact physical Reply before entering the new component call.
