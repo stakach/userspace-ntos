@@ -315,7 +315,7 @@ REPEATED = {
     ("position", "status"): (8, 0),
     ("position", "information"): (8, 8),
     ("position", "offset"): (8, 16),
-    ("close", "status"): (11, 0),
+    ("close", "status"): (14, 0),
 }
 
 TOKEN_REQUIRED = {
