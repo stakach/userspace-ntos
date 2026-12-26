@@ -8,8 +8,8 @@ use nt_types::ClientId;
 
 use crate::completion_ack::{CompletionAckReservation, CompletionAcknowledgement};
 use crate::dispatch::{DispatchContext, IrpProjection, PnpBackendDispatch};
-use crate::irp::{IrpCompletionOrigin, IrpState};
-use crate::lower_control_request::LowerControlRequest;
+use crate::irp::{BufferAccess, IoBufferRef, IrpCompletionOrigin, IrpState};
+use crate::lower_control_request::{DeviceCapabilitiesImage, LowerControlRequest};
 use crate::object_port::ObjectManagerPort;
 use crate::{CompletedIrp, DeviceId, DriverId, IoManager, IrpId};
 
@@ -53,17 +53,19 @@ struct Snapshot {
 pub struct ExternalControlInvocation {
     prepared: PreparedExternalControlIrp,
     snapshot: Snapshot,
+    /// The structure of a capability query, which the driver changes in place.
+    capabilities: Option<DeviceCapabilitiesImage>,
 }
 
 impl ExternalControlInvocation {
     pub fn projection(&self) -> &IrpProjection { &self.snapshot.projection }
     pub fn irp_id(&self) -> IrpId { self.prepared.irp_id }
 
-    pub fn invoke<F>(self, invoke: F) -> ExternalControlReturn
+    pub fn invoke<F>(mut self, invoke: F) -> ExternalControlReturn
     where F: FnOnce(DispatchContext<'_>, &IrpProjection) -> PnpBackendDispatch {
-        let mut empty = [];
+        let payload = self.capabilities.as_mut().map_or(&mut [][..], |image| &mut image[..]);
         let context = DispatchContext::new(self.snapshot.projection.driver_id,
-            self.snapshot.client, &mut empty);
+            self.snapshot.client, payload);
         let outcome = invoke(context, &self.snapshot.projection);
         ExternalControlReturn { invocation: self, outcome }
     }
@@ -93,9 +95,12 @@ pub struct ExternalControlTerminalReceipt {
     status: NtStatus,
     information: u64,
     driver_pending: bool,
+    capabilities: Option<DeviceCapabilitiesImage>,
 }
 
 impl ExternalControlTerminalReceipt {
+    /// What the lower driver left in the structure of a capability query.
+    pub fn capabilities(&self) -> Option<DeviceCapabilitiesImage> { self.capabilities }
     pub fn irp_id(&self) -> IrpId { self.irp_id }
     pub fn status(&self) -> NtStatus { self.status }
     pub fn information(&self) -> u64 { self.information }
@@ -161,6 +166,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
         let mut irp = self.build_irp_record_at_device(client, device, None, request.major(),
             request.io_parameters())?;
         irp.requestor_tid = requestor_tid;
+        irp.buffer = request.capabilities().map(|image| IoBufferRef {
+            buffer_id: 0, offset: 0,
+            len: image.len() as u32, input_len: image.len() as u32, output_len: image.len() as u32,
+            access: BufferAccess::ReadWrite,
+        });
         let manager_identity = self.ensure_ownership_identity()?;
         let irp_id = self.allocate_irp(irp)?;
         let route = (|| {
@@ -235,7 +245,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
             Err(status) => Err(ExternalControlRejection { status, owner: prepared }),
             Ok(snapshot) => {
                 assert!(self.irp_mut(prepared.irp_id).unwrap().transition(IrpState::Dispatched));
-                Ok(ExternalControlInvocation { prepared, snapshot })
+                let capabilities = prepared.request.capabilities();
+                Ok(ExternalControlInvocation { prepared, snapshot, capabilities })
             }
         }
     }
@@ -284,6 +295,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 self.free_irp(id);
                 Ok(ExternalControlFinishResult::Terminal(ExternalControlTerminalReceipt {
                     irp_id: id, status, information, driver_pending: false,
+                    capabilities: returned.invocation.capabilities,
                 }))
             }
             PnpBackendDispatch::Pending => {
@@ -300,7 +312,9 @@ impl<P: ObjectManagerPort> IoManager<P> {
         }
     }
 
-    pub fn prepare_external_control_completion(&mut self, owner: RetainedExternalControl)
+    /// The answer of a capability query is collected before the backend may release it. A copy
+    /// that cannot be made yet gives the owner back unchanged, to ask again.
+    pub fn prepare_external_control_completion(&mut self, mut owner: RetainedExternalControl)
         -> Result<ExternalControlCompletionInvocation, ExternalControlRejection<RetainedExternalControl>> {
         let valid = (|| {
             self.validate_invocation(&owner.returned.invocation)?;
@@ -323,6 +337,13 @@ impl<P: ObjectManagerPort> IoManager<P> {
             let backend_owed = self.completion_owes_backend(completion.id);
             if backend_owed && self.backends[backend_index].is_faulted() {
                 return Err(NtStatus::DEVICE_NOT_CONNECTED);
+            }
+            if let Some(image) = owner.returned.invocation.capabilities.as_mut() {
+                let mut answer = [0; nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE];
+                if self.copy_completed_pnp_payload(completion.id, 0, &mut answer)? != answer.len() {
+                    return Err(NtStatus::INVALID_DEVICE_REQUEST);
+                }
+                *image = answer;
             }
             let reservation = CompletionAckReservation::new(self.ownership_identity(), completion.id)?;
             Ok((completion, reservation, backend_index, backend_owed))
@@ -382,7 +403,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
         }
         let c = invocation.completion;
         Ok(ExternalControlTerminalReceipt { irp_id: c.id, status: c.status,
-            information: c.information, driver_pending: true })
+            information: c.information, driver_pending: true,
+            capabilities: invocation.owner.returned.invocation.capabilities })
     }
 
     /// Only a checked no-entry ACK can be attempted again. The same reserved completion and

@@ -10375,21 +10375,41 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
-/// Pass a power request, or a PnP request without pointers, to a device that another driver
-/// owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it was.
+/// Pass a power request, or a PnP request that `is_lower_pnp_control` accepts, to a device that
+/// another driver owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it
+/// was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
 ) -> Result<i32, i32> {
     // IoCallDriver publishes the exact target before the source-domain broker captures the
     // forwarded stack. The current-location cursor advances only after accepted entry.
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    let capabilities = match forwarded_capabilities(next) {
+        None => None,
+        Some(original) => {
+            let copy = pool_alloc(nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE as u64);
+            if copy == 0 {
+                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
+            }
+            core::ptr::copy_nonoverlapping(original as *const u8, copy as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+            Some((original, copy))
+        }
+    };
     let (label, status, accepted, token, _) = call_on4(
         (FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL << 12) | 4,
-        1, device, irp, 0,
+        1, device, irp, capabilities.map_or(0, |(_, copy)| copy),
     );
     if label != 0 || accepted > 1 || (accepted != 0 && token == 0) {
         crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 1, irp, label]);
+    }
+    if let Some((original, copy)) = capabilities {
+        if accepted != 0 {
+            core::ptr::copy_nonoverlapping(copy as *const u8, original as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+        }
+        pool_free(copy);
     }
     if accepted == 0 { return Err(status as u32 as i32); }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10409,12 +10429,24 @@ unsafe fn forward_hosted_lower_control(
     Ok(status as u32 as i32)
 }
 
+/// The `DEVICE_CAPABILITIES` that a forwarded capability query points to.
+unsafe fn forwarded_capabilities(stack: u64) -> Option<u64> {
+    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    (stack.major_function == major::IRP_MJ_PNP
+        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES
+        && stack.parameters[0] != 0)
+        .then_some(stack.parameters[0])
+}
+
 /// Whether a PnP request can go to another driver's device as a control request.
 unsafe fn is_lower_pnp_control(major: u64, stack: u64) -> bool {
-    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
-    major == IRP_MJ_PNP
-        && nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
-            &stack, 0, 0,
+    if major != IRP_MJ_PNP {
+        return false;
+    }
+    let location = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    forwarded_capabilities(stack).is_some()
+        || nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
+            &location, 0, 0, None,
         )
         .is_some()
 }
@@ -74511,8 +74543,11 @@ pub(crate) unsafe fn service_hosted_lower_control_forward(
     operation: u64,
     address: u64,
     other: u64,
+    capabilities: u64,
 ) -> Option<(i32, bool)> {
-    hosted_lower_control_work::service(ch, reply_cap, badge, operation, address, other)
+    hosted_lower_control_work::service(
+        ch, reply_cap, badge, operation, address, other, capabilities,
+    )
 }
 
 /// Admit the retained class CONNECT transaction through its exact source and provider owners.

@@ -109,3 +109,76 @@ fn the_pnp_manager_starts_a_request_as_not_supported() {
     let parameters = PnpParameters::query_device_relations(nt_pnp_abi::BUS_RELATIONS);
     assert_eq!(parameters.initial_status(), NtStatus::NOT_SUPPORTED);
 }
+
+/// The answer to `IRP_MN_QUERY_CAPABILITIES` is what the driver leaves in the structure.
+struct CapabilitiesBackend {
+    pends: bool,
+    pending: Option<(IrpId, crate::lower_control_request::DeviceCapabilitiesImage)>,
+    reported: bool,
+}
+
+impl DriverDispatchBackend for CapabilitiesBackend {
+    fn dispatch_irp(&mut self, _: DispatchContext<'_>, _: &IrpProjection)
+        -> Result<DispatchOutcome, NtStatus> {
+        Err(NtStatus::INVALID_DEVICE_REQUEST)
+    }
+    fn dispatch_pnp_irp(&mut self, ctx: DispatchContext<'_>, irp: &IrpProjection)
+        -> PnpBackendDispatch {
+        assert_eq!(ctx.system_buffer.len(), nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+        assert_eq!(ctx.system_buffer[8], 0x11, "the upper driver's address");
+        if self.pends {
+            let mut image = [0; nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE];
+            image.copy_from_slice(ctx.system_buffer);
+            image[5] = 0x01;
+            self.pending = Some((irp.irp_id, image));
+            return PnpBackendDispatch::Pending;
+        }
+        ctx.system_buffer[5] = 0x01;
+        PnpBackendDispatch::Returned { status: NtStatus::SUCCESS, information: 0 }
+    }
+    fn cancel_irp(&mut self, _: IrpId) -> Result<(), NtStatus> { Err(NtStatus::NOT_SUPPORTED) }
+    fn poll_completion(&mut self) -> Option<DriverCompletion> {
+        let (irp_id, _) = self.pending.filter(|_| !self.reported)?;
+        self.reported = true;
+        Some(DriverCompletion {
+            irp_id, status: NtStatus::SUCCESS, information: 0, file_context: None,
+        })
+    }
+    fn copy_completion_output(&mut self, irp: IrpId, offset: u64, output: &mut [u8])
+        -> Result<usize, NtStatus> {
+        let (id, image) = self.pending.as_ref().ok_or(NtStatus::INVALID_PARAMETER)?;
+        assert_eq!((*id, offset), (irp, 0));
+        output.copy_from_slice(image);
+        Ok(output.len())
+    }
+}
+
+#[test]
+fn a_capability_query_carries_the_structure_down_and_back() {
+    for pends in [false, true] {
+        let mut io = io();
+        let (client, _, _, device) = pnp_test_stack(&mut io,
+            Box::new(CapabilitiesBackend { pends, pending: None, reported: false }));
+        let mut image = [0; nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE];
+        (image[0], image[2], image[8]) = (64, 1, 0x11);
+        let prepared = io.prepare_external_control_to_exact_device(client, device, 0,
+            LowerControlRequest::Capabilities { initial_status: NtStatus::NOT_SUPPORTED, image })
+            .unwrap();
+        let invocation = io.begin_prepared_external_control(prepared).unwrap();
+        let backend = io.driver(invocation.projection().driver_id).unwrap().backend.0 as usize;
+        let returned = invocation.invoke(|ctx, projection|
+            io.backends[backend].dispatch_pnp_irp(ctx, projection));
+        let receipt = match io.finish_external_control(returned).unwrap() {
+            ExternalControlFinishResult::Terminal(receipt) => receipt,
+            ExternalControlFinishResult::Retained(retained) => {
+                assert_eq!(io.pump(), 1);
+                let completion = io.prepare_external_control_completion(retained).unwrap();
+                io.finish_external_control_completion(
+                    completion.invoke(|_| CompletionAcknowledgement::Acknowledged)).unwrap()
+            }
+        };
+        image[5] = 0x01;
+        assert_eq!((receipt.status(), receipt.capabilities()), (NtStatus::SUCCESS, Some(image)));
+        assert_eq!(io.irp_count(), 0);
+    }
+}

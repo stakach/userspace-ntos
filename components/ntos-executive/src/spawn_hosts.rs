@@ -6812,7 +6812,8 @@ unsafe fn component_pump_loop(
         {
             let reply = if msg.mi
                 == ((label << 12) | 4)
-                && msg.m3 == 0
+                && (msg.m3 == 0
+                    || label == crate::driver_launch::FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL)
             {
                 unsafe {
                     if label == crate::driver_launch::FSD_SERVICE_QUERY_PATH_FORWARD_LABEL {
@@ -6853,7 +6854,7 @@ unsafe fn component_pump_loop(
                         )
                     } else if label == crate::driver_launch::FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL {
                         crate::driver_launch::service_hosted_lower_control_forward(
-                            ch, *reply_cap, msg.badge, msg.m0, msg.m1, msg.m2,
+                            ch, *reply_cap, msg.badge, msg.m0, msg.m1, msg.m2, msg.m3,
                         )
                     } else if label == crate::driver_launch::FSD_SERVICE_LOWER_FILE_FORWARD_LABEL {
                         crate::driver_launch::service_hosted_lower_file_forward(
