@@ -22,6 +22,9 @@ pub(crate) use startup::start_worker_peer;
 #[path = "component_ingress_fault.rs"]
 mod fault;
 
+#[path = "component_ingress_reply_growth.rs"]
+mod reply_growth;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InitializationError {
     AlreadyAttempted,

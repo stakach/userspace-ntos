@@ -87,3 +87,26 @@ fn failure_at_every_boundary_retains_created_entered_and_reserved_slots() {
         assert_eq!(owner.reply_slots().collect::<Vec<_>>(), vec![20, 30, 40]);
     }
 }
+
+#[test]
+fn an_added_reply_is_owned_before_its_creation_and_never_twice() {
+    let mut owner = IngressResources::new(10, vec![20, 30]).ok().unwrap();
+    owner.initialize(|_, _| Ok::<_, u8>(())).unwrap();
+    for taken in [0, 10, 20] {
+        assert_eq!(
+            owner.add_reply(taken, |_| -> Result<(), u8> { panic!("created over an owner") }),
+            Err(IngressResourceError::InvalidSlots)
+        );
+    }
+    owner.add_reply(40, |_| Ok::<_, u8>(())).unwrap();
+    assert!(owner.is_ready());
+    assert_eq!(
+        owner.add_reply(50, |_| Err(9u8)),
+        Err(IngressResourceError::Invoke(9))
+    );
+    assert_eq!(owner.reply_slots().collect::<Vec<_>>(), vec![20, 30, 40, 50]);
+    assert_eq!(
+        owner.records().last().unwrap().phase,
+        IngressResourcePhase::Creating
+    );
+}
