@@ -5,13 +5,13 @@ use std::process::Command;
 #[test]
 fn queued_boot_callback_waits_for_publication_without_device_readiness() {
     let source = include_str!(
-        "../../../components/ntos-executive/src/hosted_boot_driver_reinitialization.rs"
+        "../../../components/ntos-executive/src/hosted_driver_reinitialization.rs"
     );
-    let start = source.find("pub(super) fn boot_ticket_matches_published_instance(").unwrap();
+    let start = source.find("pub(super) fn ticket_matches_published_instance(").unwrap();
     let len = source[start..].find("\n}\n").unwrap() + 2;
     let predicate = &source[start..start + len];
     syn::parse_str::<syn::ItemFn>(predicate).expect("production readiness predicate parses");
-    assert!(source.contains("boot_ticket_matches_published_instance(inst, identity)"),
+    assert!(source.contains("ticket_matches_published_instance(inst, identity)"),
         "boot drain must call the production readiness predicate");
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let publish = &launch[launch.find("impl LoadTail {").unwrap()..];
@@ -62,7 +62,7 @@ mod nt_io_manager { pub mod driver_reinitialization {
 
 const CASES: &str = r#"
 use nt_io_manager::driver_reinitialization::DriverReinitializationIdentity;
-use production::boot_ticket_matches_published_instance;
+use production::ticket_matches_published_instance;
 
 #[test]
 fn ticket_stays_queued_until_publication_even_if_device_ready_is_false() {
@@ -72,13 +72,13 @@ fn ticket_stays_queued_until_publication_even_if_device_ready_is_false() {
     let mut instance = DriverInstance {
         ready: false, driver_object: 0, domain_id: 11, domain_cookie: 13,
     };
-    assert!(!boot_ticket_matches_published_instance(instance, identity));
+    assert!(!ticket_matches_published_instance(instance, identity));
     instance.driver_object = 17;
-    assert!(boot_ticket_matches_published_instance(instance, identity));
+    assert!(ticket_matches_published_instance(instance, identity));
     instance.driver_object += 1;
-    assert!(!boot_ticket_matches_published_instance(instance, identity));
+    assert!(!ticket_matches_published_instance(instance, identity));
     instance.driver_object -= 1;
     instance.domain_cookie += 1;
-    assert!(!boot_ticket_matches_published_instance(instance, identity));
+    assert!(!ticket_matches_published_instance(instance, identity));
 }
 "#;
