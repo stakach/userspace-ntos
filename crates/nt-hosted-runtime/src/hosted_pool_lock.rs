@@ -129,6 +129,22 @@ pub fn admit_root_pool_lock(
     Err(RootPoolRefusal { holder, reason: RootPoolRefusalReason::HandoffBudget })
 }
 
+/// `STATUS_RETRY`: root refused a component's request because of the pool lock, before it changed
+/// anything. The component is the one that can wait for the holder.
+pub const HOSTED_POOL_BUSY: i32 = 0xC000_022D_u32 as i32;
+
+/// A component's request that needs its pool in root. `wait` lets the holder run, as a component
+/// does when it takes the same lock itself.
+pub fn request_past_pool_holder(mut request: impl FnMut() -> i32, mut wait: impl FnMut()) -> i32 {
+    loop {
+        let status = request();
+        if status != HOSTED_POOL_BUSY {
+            return status;
+        }
+        wait();
+    }
+}
+
 /// Clears only `holder`'s own hold. `Err` reports the actual holder (`None` when already free).
 pub fn release_hosted_pool_lock(
     lock: &AtomicU64,

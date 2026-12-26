@@ -67,7 +67,11 @@ fn ordinary_and_irq_retirement_share_the_same_admission_bridge() {
         "retire_allocation"
     ));
     let routing = syn::parse_file(ROUTING).unwrap();
-    let route = facts(function(&routing, "retire"));
+    assert!(contains(
+        &facts(function(&routing, "retire")).calls,
+        "request_past_pool_holder"
+    ));
+    let route = facts(function(&routing, "request"));
     assert!(contains(&route.calls, "hosted_irq_lane_service"));
     assert!(contains(&route.calls, "call_on4"));
     assert!(!contains(&route.calls, "pool_free"));
@@ -97,4 +101,14 @@ fn caller_ack_consumes_the_retired_requestor_once() {
         "remove the finished projection only after its exact ACK");
     assert!(contains(&ack.calls, "release_current_requestor"),
         "release the retained requestor outside the source lock");
+}
+
+/// #1182: a held pool is not a bad pointer. Root says so before it changed anything.
+#[test]
+fn a_held_pool_is_reported_before_any_effect() {
+    let inner = &LEDGER[LEDGER.find("fn retire_allocation_inner(").unwrap()..];
+    let refusal = inner.find("nt_hosted_runtime::HOSTED_POOL_BUSY").expect("busy status");
+    for effect in ["defer_create_name_free_unlocked(", "prepare_driver_free(", "hosted_instance_pool_free_unlocked("] {
+        assert!(refusal < inner.find(effect).unwrap(), "{effect}");
+    }
 }
