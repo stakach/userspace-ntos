@@ -4,9 +4,9 @@
 //! properties, contiguous RAM, PnP notifications, ...) on one word in the component's pool page,
 //! and hold it across the Call.
 //!
-//! The root may need another lane of the driver before it can answer that Call, and it does not
-//! get past a running lane. So a lane that finds the word held marks it `WAKE_OWED` and parks
-//! until the word changes; it never spins (#1225, KVM 52005745393).
+//! The root does not answer that Call while it serves another running lane. So a lane that finds
+//! the word held marks it `WAKE_OWED` and parks until the word changes; it never spins (#1225,
+//! KVM 52005745393).
 //!
 //! A DPC that reaches the same word (MmGetPhysicalAddress,
 //! MmUnmapIoSpace, IoReportTargetDeviceChangeAsynchronous) while a lane holds it can only spin:

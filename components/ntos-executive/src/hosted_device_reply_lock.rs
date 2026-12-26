@@ -1,7 +1,7 @@
 //! The component device-reply lock: PASSIVE lanes hold it across device-service root Calls.
 //!
-//! The root may have to run another lane before it can answer the holder, so a lane that finds
-//! the lock held parks through the spin-lock wait service (#1225).
+//! The root cannot answer the holder's Call while it serves another running lane, so a lane that
+//! finds the lock held parks through the spin-lock wait service (#1225).
 //!
 //! A DPC that reached it over a holder could only spin, because root cannot answer the holder's
 //! Call while it drives the DPC (#420, boot 44963863150). Root therefore never starts a DPC on
