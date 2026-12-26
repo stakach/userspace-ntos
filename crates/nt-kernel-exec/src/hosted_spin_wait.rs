@@ -95,6 +95,18 @@ pub const fn dpc_may_start(held: u64) -> bool {
     held == 0
 }
 
+/// The domain whose held spin locks keep a DPC of `owner` queued, with its count. The DPC runs in
+/// its own domain and in every domain it `enters` through a callback, so a lock held in any of
+/// them would leave it spinning on a stopped lane.
+pub fn dpc_fence<D: Copy + PartialEq>(
+    owner: D,
+    enters: impl Fn(D) -> bool,
+    held: impl IntoIterator<Item = (D, u64)>,
+) -> Option<(D, u64)> {
+    held.into_iter()
+        .find(|&(domain, count)| !dpc_may_start(count) && (domain == owner || enters(domain)))
+}
+
 /// One acquisition of a hosted spin lock by any lane of the domain.
 pub fn note_acquired(held: &AtomicU64) {
     held.fetch_add(1, Ordering::AcqRel);

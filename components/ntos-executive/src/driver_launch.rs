@@ -17938,42 +17938,39 @@ static DPC_HELD_LOCK_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
 /// #423: whether a DPC of this hosted domain may start now. While the root runs, a spin lock a
 /// domain holds belongs to a lane stopped mid critical section (typically in a root call), and
-/// the DPC could only spin on it. The DPC runs in its own domain and enters every class domain
-/// bound to it through a published class service callback (i8042prt's DPC runs mouclass's
-/// ClassCallback), so all of them must hold none. Each instance's ordinary bank counts its
-/// domain's held hosted spin locks. A refusal leaves the DPC queued for the next pass.
+/// the DPC could only spin on it. The DPC runs in its own domain, in every class domain bound to
+/// it (i8042prt's DPC runs mouclass's ClassCallback) and in every driver it calls back (ndis.sys's
+/// DPC runs a miniport's HandleInterrupt), so all of them must hold none. Each instance's ordinary
+/// bank counts its domain's held hosted spin locks. A refusal leaves the DPC queued for the next
+/// pass.
 pub(super) unsafe fn hosted_domain_dpc_may_start(domain_id: u64, domain_cookie: u64) -> bool {
     let Some(instances) = driver_instances() else { return true };
     let port = HostedDomainIdentity {
         domain_id: nt_io_manager::HostedDomainId(domain_id),
         cookie: domain_cookie,
     };
-    let held_in = |domain: HostedDomainIdentity| instances.iter()
-        .filter(|inst| inst.hosted_domain_id == domain.domain_id.0
-            && inst.hosted_domain_cookie == domain.cookie && inst.exec_shared_va != 0)
-        .map(|inst| read_volatile((inst.exec_shared_va + SH_HOSTED_SPIN_LOCKS_HELD) as *const u64))
-        .max()
-        .unwrap_or(0);
-    let mut held = held_in(port);
-    let mut holder = domain_id;
-    for class in hosted_class_callback_thunk::class_domains_entered_by(port) {
-        let class_held = held_in(class);
-        if class_held != 0 { holder = class.domain_id.0; }
-        held = held.saturating_add(class_held);
-    }
-    let may_start = nt_kernel_exec::hosted_spin_wait::dpc_may_start(held);
-    if !may_start {
-        let sample = DPC_HELD_LOCK_DEFERRALS.fetch_add(1, Ordering::Relaxed) + 1;
-        if sample <= 16 || sample.is_power_of_two() {
-            print_str(b"[hosted-dpc] deferred while a reachable domain holds a spin lock sample/domain/holder-domain/held=");
-            for value in [sample, domain_id, holder, held] {
-                print_str(b"/");
-                print_hex_u64(value);
-            }
-            print_str(b"\n");
+    let held = instances.iter().filter(|inst| inst.exec_shared_va != 0).filter_map(|inst| {
+        let count = read_volatile((inst.exec_shared_va + SH_HOSTED_SPIN_LOCKS_HELD) as *const u64);
+        instance_domain_identity(*inst).map(|domain| (domain, count))
+    });
+    let enters = |domain| {
+        hosted_class_callback_thunk::class_domains_entered_by(port).any(|class| class == domain)
+            || hosted_provider_calls_back_into(port, domain)
+    };
+    let Some((holder, held)) = nt_kernel_exec::hosted_spin_wait::dpc_fence(port, enters, held)
+    else {
+        return true;
+    };
+    let sample = DPC_HELD_LOCK_DEFERRALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample <= 16 || sample.is_power_of_two() {
+        print_str(b"[hosted-dpc] deferred while a reachable domain holds a spin lock sample/domain/holder-domain/held=");
+        for value in [sample, domain_id, holder.domain_id.0, held] {
+            print_str(b"/");
+            print_hex_u64(value);
         }
+        print_str(b"\n");
     }
-    may_start
+    false
 }
 
 pub(crate) unsafe fn drain_hosted_driver_dpcs() -> u64 {
@@ -25023,6 +25020,21 @@ unsafe fn hosted_provider_callback_record(cookie: u64) -> Option<HostedProviderC
         && dependency.dependent_domain == record.dependent_domain
         && dependency.provider_publication_cookie == record.provider_publication_cookie)
         .then_some(record)
+}
+
+/// Whether `provider` holds a published callback into `dependent`.
+unsafe fn hosted_provider_calls_back_into(
+    provider: HostedDomainIdentity,
+    dependent: HostedDomainIdentity,
+) -> bool {
+    hosted_provider_callback_records().is_some_and(|records| {
+        records.iter().any(|record| {
+            record.present
+                && record.construction_state == HostedProviderConstructionState::Published
+                && record.provider_domain == provider
+                && record.dependent_domain == dependent
+        })
+    })
 }
 
 unsafe fn hosted_provider_callback_records_reference_route(
