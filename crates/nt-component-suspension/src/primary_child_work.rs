@@ -11,6 +11,8 @@ pub struct PrimaryChildWorkObservation<R, D> {
     pub route: R,
     pub dispatch: Option<D>,
     pub reply: u64,
+    /// The nested scope that the parent's row owns.
+    pub scope_sequence: u64,
     pub lane_phase: LanePhase,
     pub physical_primary: bool,
     pub stored_admitted_reply: bool,
@@ -32,7 +34,8 @@ pub fn primary_child_work_divertible<R: Eq, D: Eq>(
     observation: PrimaryChildWorkObservation<R, D>,
     parent: Option<RetainedChildWorkParent<R, D>>,
 ) -> bool {
-    observation.lane_phase == LanePhase::Suspended
+    observation.scope_sequence != 0
+        && observation.lane_phase == LanePhase::NestedExecution(observation.scope_sequence)
         && observation.physical_primary
         && observation.stored_admitted_reply
         && parent.is_some_and(|parent| {
@@ -127,8 +130,8 @@ mod tests {
     fn exact() -> (PrimaryChildWorkObservation<u64, u64>, RetainedChildWorkParent<u64, u64>) {
         (PrimaryChildWorkObservation {
             route: 0x101, dispatch: Some(0x222), reply: 0x333,
-            lane_phase: LanePhase::Suspended, physical_primary: true,
-            stored_admitted_reply: true,
+            scope_sequence: 0x51, lane_phase: LanePhase::NestedExecution(0x51),
+            physical_primary: true, stored_admitted_reply: true,
         }, RetainedChildWorkParent {
             route: 0x101, dispatch: 0x222, reply: 0x333,
             retained_child_work: true, physical_held: true, canonical_pending: true,
@@ -158,6 +161,11 @@ mod tests {
         for stale in [
             PrimaryChildWorkObservation { dispatch: None, ..observation },
             PrimaryChildWorkObservation { lane_phase: LanePhase::Running, ..observation },
+            PrimaryChildWorkObservation { lane_phase: LanePhase::Suspended, ..observation },
+            // A later scope of the same lane belongs to another parent.
+            PrimaryChildWorkObservation {
+                lane_phase: LanePhase::NestedExecution(0x52), ..observation
+            },
             PrimaryChildWorkObservation { physical_primary: false, ..observation },
             PrimaryChildWorkObservation { stored_admitted_reply: false, ..observation },
         ] {
