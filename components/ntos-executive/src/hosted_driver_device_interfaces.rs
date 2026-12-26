@@ -66,7 +66,7 @@ pub(super) extern "win64" fn s_io_get_device_interfaces(
         write_unaligned(output as *mut u64, 0);
         let guid = read_unaligned(guid_pointer as *const [u8; 16]);
         let _guard = component_device_reply_lock();
-        write_volatile(FSD_ARG_VADDR as *mut u32, flags);
+        write_volatile(hosted_lane_window::component_arg() as *mut u32, flags);
         let (total, token, first) = match exchange(
             HOSTED_DEVICE_OP_GET_INTERFACE_BEGIN,
             pdo,
@@ -84,7 +84,7 @@ pub(super) extern "win64" fn s_io_get_device_interfaces(
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        copy_bytes_unchecked(allocation, FSD_ARG_VADDR + HOSTED_DEVICE_ARG_DATA_OFF, first as u64);
+        copy_bytes_unchecked(allocation, hosted_lane_window::component_arg() + HOSTED_DEVICE_ARG_DATA_OFF, first as u64);
         let mut offset = first;
         while offset < total {
             let (reported, reply_token, written) = match exchange(
@@ -105,7 +105,7 @@ pub(super) extern "win64" fn s_io_get_device_interfaces(
             }
             copy_bytes_unchecked(
                 allocation + offset as u64,
-                FSD_ARG_VADDR + HOSTED_DEVICE_ARG_DATA_OFF,
+                hosted_lane_window::component_arg() + HOSTED_DEVICE_ARG_DATA_OFF,
                 written as u64,
             );
             offset += written;
@@ -123,7 +123,8 @@ fn owner(
 ) -> Result<(Owner, u64), i32> {
     let (instance, inst) = instance_for_pump_channel(ch, reply_cap)
         .ok_or(STATUS_ACCESS_DENIED)?;
-    if hosted_driver_caller(instance, inst, badge).is_none() || inst.exec_arg_va == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+    if hosted_driver_caller(instance, inst, badge).is_none() || arg == 0 {
         return Err(STATUS_ACCESS_DENIED);
     }
     let domain = HostedDomainIdentity {
@@ -131,13 +132,13 @@ fn owner(
         cookie: inst.hosted_domain_cookie,
     };
     if pdo == 0 {
-        return Ok((Owner { domain, pdo, pdo_id: None, devnode: None }, inst.exec_arg_va));
+        return Ok((Owner { domain, pdo, pdo_id: None, devnode: None }, arg));
     }
     let (_, _, pdo_id) = authenticated_hosted_pdo(ch, pdo, reply_cap)
         .map_err(|status| status.raw())?;
     let devnode = unsafe { hosted_pnp_manager_mut().devnode_identity_for_pdo(pdo_id.raw()) }
         .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
-    Ok((Owner { domain, pdo, pdo_id: Some(pdo_id), devnode: Some(devnode) }, inst.exec_arg_va))
+    Ok((Owner { domain, pdo, pdo_id: Some(pdo_id), devnode: Some(devnode) }, arg))
 }
 
 fn instance_path(owner: Owner) -> Result<String, i32> {
