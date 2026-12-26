@@ -801,6 +801,10 @@ mod hosted_driver_range_list;
 mod hosted_driver_crt_memchr;
 #[path = "hosted_driver_crt_strchr.rs"]
 mod hosted_driver_crt_strchr;
+#[path = "hosted_driver_affinity.rs"]
+pub(crate) mod hosted_driver_affinity;
+#[path = "hosted_driver_power_information.rs"]
+pub(crate) mod hosted_driver_power_information;
 #[path = "hosted_driver_thread_priority.rs"]
 pub(crate) mod hosted_driver_thread_priority;
 #[path = "hosted_driver_worker_priority.rs"]
@@ -1888,6 +1892,8 @@ pub const FSD_SERVICE_ZW_TERMINATE_PROCESS_LABEL: u64 = hosted_driver_zw_termina
 pub const FSD_SERVICE_RTL_CREATE_USER_THREAD_LABEL: u64 = hosted_driver_rtl_create_user_thread::LABEL;
 pub const FSD_SERVICE_KMUTEX_LABEL: u64 = hosted_driver_kmutex::LABEL;
 pub const FSD_SERVICE_GUARDED_MUTEX_LABEL: u64 = hosted_driver_guarded_mutex::LABEL;
+pub const FSD_SERVICE_AFFINITY_LABEL: u64 = hosted_driver_affinity::LABEL;
+pub const FSD_SERVICE_POWER_INFORMATION_LABEL: u64 = hosted_driver_power_information::LABEL;
 pub const FSD_SERVICE_WMI_LABEL: u64 = hosted_driver_wmi::LABEL;
 pub const FSD_SERVICE_FRAME_CHAIN_LABEL: u64 = hosted_driver_frame_capture::LABEL;
 pub(crate) const FSD_SERVICE_OBJECT_SECURITY_LABEL: u64 = hosted_driver_object_security::LABEL;
@@ -39758,6 +39764,8 @@ fn register_fsd_trampolines() -> bool {
         s_rtl_delete_element_generic_table as *const () as usize as u64,
     );
     hosted_driver_resource::bind(reg);
+    hosted_driver_affinity::bind(reg);
+    hosted_driver_power_information::bind(reg);
     reg.bind(
         "ExQueryDepthSList",
         s_ex_query_depth_slist as *const () as usize as u64,

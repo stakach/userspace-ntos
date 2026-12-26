@@ -5545,6 +5545,38 @@ unsafe fn component_pump_loop(
                 status as u32 as u64, previous, 0, 0
             );
             continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_AFFINITY_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, previous) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_AFFINITY_LABEL << 12) | 1)
+            {
+                crate::driver_launch::hosted_driver_affinity::service(
+                    ch, msg.m0, msg.badge, *reply_cap,
+                )
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, 0)
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 2,
+                status as u32 as u64, previous, 0, 0
+            );
+            continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_POWER_INFORMATION_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, record) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_POWER_INFORMATION_LABEL << 12) | 2)
+            {
+                crate::driver_launch::hosted_driver_power_information::service(msg.m0, msg.m1)
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, [0; 3])
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 4,
+                status as u32 as u64, record[0], record[1], record[2]
+            );
+            continue;
         } else if label == crate::driver_launch::FSD_SERVICE_KE_STACK_ATTACH_LABEL
             && ch.caps.kind == ReqKind::Irp
         {
