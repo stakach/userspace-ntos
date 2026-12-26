@@ -4,12 +4,15 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod file_io_serialization;
 pub use file_io_serialization::FileIoSerialization;
 mod file_create_output;
 mod file_mode;
+#[cfg(test)]
+mod growth_tests;
 mod local_file;
 mod remove;
 pub use file_create_output::{file_create_output_plan, FileCreateOutputPlan};
@@ -185,41 +188,38 @@ pub enum DriverEventMirror {
     Unobserved,
 }
 
-/// Fixed FILE_OBJECT-to-completion-port associations. Handles duplicated from the same file object
+/// FILE_OBJECT-to-completion-port associations. Handles duplicated from the same file object
 /// share one entry and one immutable completion binding. Pending operations retain the same entry,
 /// so closing the last handle cannot tear down an association before its final completion packet.
-pub struct FileCompletionTable<const FILES: usize> {
-    entries: [FileCompletionEntry; FILES],
+/// NT keeps this state in the FILE_OBJECT itself, so only memory bounds the number of entries.
+pub struct FileCompletionTable {
+    entries: Vec<FileCompletionEntry>,
 }
 
-impl<const FILES: usize> FileCompletionTable<FILES> {
+impl FileCompletionTable {
     pub const fn new() -> Self {
-        assert!(FILES > 0);
         Self {
-            entries: [FileCompletionEntry {
-                domain: FileCompletionDomain::Hosted,
-                file_id: 0,
-                device_id: 0,
-                references: 0,
-                handle_references: 0,
-                handle_publication_reserved: false,
-                io_mode: FileIoMode::Asynchronous,
-                serialization: FileIoSerialization::new(),
-                signaled: false,
-                cleanup_sent: false,
-                cleanup_reference_held: false,
-                cleanup_lifecycle_started: false,
-                notification_modes: 0,
-                driver_event: false,
-                binding: None,
-            }; FILES],
+            entries: Vec::new(),
         }
     }
 
+    /// An unused entry, growing the table when every entry holds a File.
+    fn free_entry(&mut self) -> Result<&mut FileCompletionEntry, u32> {
+        let index = match self.entries.iter().position(|entry| entry.references == 0) {
+            Some(index) => index,
+            None => {
+                self.entries
+                    .try_reserve(1)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                self.entries.push(FileCompletionEntry::default());
+                self.entries.len() - 1
+            }
+        };
+        Ok(&mut self.entries[index])
+    }
+
     pub fn clear(&mut self) {
-        for entry in self.entries.iter_mut() {
-            *entry = FileCompletionEntry::default();
-        }
+        self.entries.clear();
     }
 
     pub fn insert_file(
@@ -266,11 +266,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
                 .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             return Ok(());
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.references == 0)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let entry = self.free_entry()?;
         *entry = FileCompletionEntry {
             domain: FileCompletionDomain::Hosted,
             file_id,
@@ -291,7 +287,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         Ok(())
     }
 
-    /// Claim one fixed File-completion slot before dispatching CREATE. The reservation owns the
+    /// Claim one File-completion entry before dispatching CREATE. The reservation owns the
     /// future handle reference, but is not yet a user-visible handle and can be rolled back without
     /// generating CLEANUP/CLOSE completion policy.
     pub fn reserve_file_handle_publication(
@@ -323,11 +319,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         if self.entry(file_id).is_some() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.references == 0)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let entry = self.free_entry()?;
         *entry = FileCompletionEntry {
             domain: FileCompletionDomain::Hosted,
             file_id,
@@ -827,7 +819,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
     }
 }
 
-impl<const FILES: usize> Default for FileCompletionTable<FILES> {
+impl Default for FileCompletionTable {
     fn default() -> Self {
         Self::new()
     }
@@ -1329,31 +1321,27 @@ impl Default for CompletionWaiterTable {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CompletionPort<const PACKETS: usize> {
+struct CompletionPort {
     occupied: bool,
     references: u16,
     concurrency: u32,
-    packets: [CompletionPacket; PACKETS],
-    head: usize,
-    len: usize,
+    packets: VecDeque<CompletionPacket>,
 }
 
-impl<const PACKETS: usize> CompletionPort<PACKETS> {
+impl CompletionPort {
     const fn empty() -> Self {
         Self {
             occupied: false,
             references: 0,
             concurrency: 0,
-            packets: [CompletionPacket {
-                key_context: 0,
-                apc_context: 0,
-                status: 0,
-                information: 0,
-            }; PACKETS],
-            head: 0,
-            len: 0,
+            packets: VecDeque::new(),
         }
+    }
+
+    fn reserve_packet(&mut self) -> Result<(), u32> {
+        self.packets
+            .try_reserve(1)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)
     }
 
     fn retain(&mut self) -> Result<(), u32> {
@@ -1370,16 +1358,15 @@ impl<const PACKETS: usize> CompletionPort<PACKETS> {
 }
 
 /// Stable numeric port identities backed by fallible growth. Live references prevent slot reuse;
-/// the packet bound is per port, independent of the number of hosted processes.
-pub struct CompletionPortTable<const PACKETS: usize> {
-    ports: Vec<CompletionPort<PACKETS>>,
+/// only memory bounds the packets a port queues.
+pub struct CompletionPortTable {
+    ports: Vec<CompletionPort>,
     /// The port each thread last removed from, as (thread, port).
     associations: Vec<(u64, u32)>,
 }
 
-impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
+impl CompletionPortTable {
     pub const fn new() -> Self {
-        assert!(PACKETS > 0);
         Self {
             ports: Vec::new(),
             associations: Vec::new(),
@@ -1431,12 +1418,8 @@ impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
 
     pub fn enqueue(&mut self, id: u32, packet: CompletionPacket) -> Result<(), u32> {
         let port = self.port_mut(id)?;
-        if port.len == PACKETS {
-            return Err(STATUS_QUOTA_EXCEEDED);
-        }
-        let tail = (port.head + port.len) % PACKETS;
-        port.packets[tail] = packet;
-        port.len += 1;
+        port.reserve_packet()?;
+        port.packets.push_back(packet);
         Ok(())
     }
 
@@ -1444,12 +1427,8 @@ impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
     /// precedes completions queued after its original selection.
     pub fn enqueue_front(&mut self, id: u32, packet: CompletionPacket) -> Result<(), u32> {
         let port = self.port_mut(id)?;
-        if port.len == PACKETS {
-            return Err(STATUS_QUOTA_EXCEEDED);
-        }
-        port.head = (port.head + PACKETS - 1) % PACKETS;
-        port.packets[port.head] = packet;
-        port.len += 1;
+        port.reserve_packet()?;
+        port.packets.push_front(packet);
         Ok(())
     }
 
@@ -1463,40 +1442,37 @@ impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
 
     pub fn remove(&mut self, id: u32, mode: RemoveMode) -> Result<RemoveResult, u32> {
         let port = self.port_mut(id)?;
-        if port.len == 0 {
-            return Ok(RemoveResult::Empty(match mode {
+        Ok(match port.packets.pop_front() {
+            Some(packet) => RemoveResult::Packet(packet),
+            None => RemoveResult::Empty(match mode {
                 RemoveMode::Poll => STATUS_TIMEOUT,
                 RemoveMode::Wait => STATUS_PENDING,
-            }));
-        }
-        let packet = port.packets[port.head];
-        port.head = (port.head + 1) % PACKETS;
-        port.len -= 1;
-        Ok(RemoveResult::Packet(packet))
+            }),
+        })
     }
 
     pub fn depth(&self, id: u32) -> Result<u32, u32> {
-        Ok(self.port(id)?.len as u32)
+        Ok(self.port(id)?.packets.len() as u32)
     }
 
     /// An object wait observes queued packets without claiming them. A subsequent
     /// NtRemoveIoCompletion owns the packet transfer.
     pub fn wait_ready(&self, id: u32) -> Result<bool, u32> {
-        Ok(self.port(id)?.len != 0)
+        Ok(!self.port(id)?.packets.is_empty())
     }
 
     pub fn concurrency(&self, id: u32) -> Result<u32, u32> {
         Ok(self.port(id)?.concurrency)
     }
 
-    fn port(&self, id: u32) -> Result<&CompletionPort<PACKETS>, u32> {
+    fn port(&self, id: u32) -> Result<&CompletionPort, u32> {
         self.ports
             .get(id as usize)
             .filter(|port| port.occupied)
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    fn port_mut(&mut self, id: u32) -> Result<&mut CompletionPort<PACKETS>, u32> {
+    fn port_mut(&mut self, id: u32) -> Result<&mut CompletionPort, u32> {
         self.ports
             .get_mut(id as usize)
             .filter(|port| port.occupied)
@@ -1504,7 +1480,7 @@ impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
     }
 }
 
-impl<const PACKETS: usize> Default for CompletionPortTable<PACKETS> {
+impl Default for CompletionPortTable {
     fn default() -> Self {
         Self::new()
     }
@@ -1525,7 +1501,7 @@ mod tests {
 
     use super::*;
 
-    type Ports = CompletionPortTable<2>;
+    type Ports = CompletionPortTable;
 
     #[test]
     fn completion_publication_distinguishes_inline_errors_from_deferred_errors() {
@@ -1617,7 +1593,7 @@ mod tests {
 
     #[test]
     fn independent_process_pools_can_create_more_than_legacy_worker_count() {
-        let mut ports = CompletionPortTable::<8>::new();
+        let mut ports = CompletionPortTable::new();
         let ids: Vec<u32> = (0..6).map(|_| ports.create(0).unwrap()).collect();
         assert_eq!(ids, [0, 1, 2, 3, 4, 5]);
         ports.enqueue(ids[5], packet(42)).unwrap();
@@ -1657,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn front_requeue_preserves_fifo_across_wrap_and_last_handle_close() {
+    fn front_requeue_preserves_fifo_and_last_handle_close() {
         let mut ports = Ports::new();
         let id = ports.create(1).unwrap();
         ports.retain(id).unwrap();
@@ -1669,19 +1645,15 @@ mod tests {
             Ok(RemoveResult::Packet(packet(10)))
         );
         ports.enqueue(id, packet(30)).unwrap();
+        ports.enqueue_front(id, packet(10)).unwrap();
+        assert_eq!(ports.depth(id), Ok(3));
         assert_eq!(
-            ports.enqueue_front(id, packet(10)),
-            Err(STATUS_QUOTA_EXCEEDED)
+            ports.remove(id, RemoveMode::Poll),
+            Ok(RemoveResult::Packet(packet(10)))
         );
         assert_eq!(
             ports.remove(id, RemoveMode::Poll),
             Ok(RemoveResult::Packet(packet(20)))
-        );
-        ports.enqueue_front(id, packet(10)).unwrap();
-        assert_eq!(ports.depth(id), Ok(2));
-        assert_eq!(
-            ports.remove(id, RemoveMode::Poll),
-            Ok(RemoveResult::Packet(packet(10)))
         );
         assert_eq!(
             ports.remove(id, RemoveMode::Poll),
@@ -1711,19 +1683,6 @@ mod tests {
         assert_eq!(ports.wait_ready(id), Ok(false));
         ports.release(id).unwrap();
         assert_eq!(ports.wait_ready(id), Err(STATUS_INVALID_HANDLE));
-    }
-
-    #[test]
-    fn full_queue_is_reported_without_overwrite() {
-        let mut ports = Ports::new();
-        let id = ports.create(1).unwrap();
-        ports.enqueue(id, packet(1)).unwrap();
-        ports.enqueue(id, packet(2)).unwrap();
-        assert_eq!(ports.enqueue(id, packet(3)), Err(STATUS_QUOTA_EXCEEDED));
-        assert_eq!(
-            ports.remove(id, RemoveMode::Poll),
-            Ok(RemoveResult::Packet(packet(1)))
-        );
     }
 
     #[test]
@@ -1815,7 +1774,7 @@ mod tests {
 
     #[test]
     fn file_completion_binding_is_shared_until_the_last_handle_closes() {
-        let mut files = FileCompletionTable::<2>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         files.retain_handle(10).unwrap();
         files
@@ -1870,7 +1829,7 @@ mod tests {
 
     #[test]
     fn reserved_file_handle_publication_commits_or_rolls_back_exactly() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files
             .reserve_file_handle_publication(10, 77, false)
             .unwrap();
@@ -1879,10 +1838,6 @@ mod tests {
         assert_eq!(
             files.insert_file(10, 77, false),
             Err(STATUS_INVALID_PARAMETER)
-        );
-        assert_eq!(
-            files.reserve_file_handle_publication(20, 77, false),
-            Err(STATUS_INSUFFICIENT_RESOURCES)
         );
 
         files.commit_reserved_file_handle(10).unwrap();
@@ -1904,7 +1859,7 @@ mod tests {
 
     #[test]
     fn pending_operation_keeps_binding_alive_after_last_handle_closes() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         files
             .associate(
@@ -1945,7 +1900,7 @@ mod tests {
 
     #[test]
     fn file_object_signal_state_tracks_pending_io() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         assert_eq!(files.is_signaled(10), Ok(true));
 
@@ -1959,7 +1914,7 @@ mod tests {
 
     #[test]
     fn synchronous_file_mode_preserves_alertability() {
-        let mut files = FileCompletionTable::<3>::new();
+        let mut files = FileCompletionTable::new();
         files
             .insert_file_with_mode(10, 77, FileIoMode::Asynchronous)
             .unwrap();
@@ -1999,7 +1954,7 @@ mod tests {
 
     #[test]
     fn synchronous_file_serializes_and_promotes_exactly_one_waiter() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files
             .insert_file_with_mode(10, 77, FileIoMode::SynchronousAlertable)
             .unwrap();
@@ -2035,7 +1990,7 @@ mod tests {
 
     #[test]
     fn last_handle_cleanup_follows_every_existing_synchronous_waiter() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files
             .insert_file_with_mode(10, 77, FileIoMode::SynchronousNonAlertable)
             .unwrap();
@@ -2073,7 +2028,7 @@ mod tests {
 
     #[test]
     fn asynchronous_cleanup_bypasses_busy_but_keeps_its_reference() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         assert!(files.release_handle(10).unwrap().cleanup_required);
         assert_eq!(files.begin_cleanup(10), Ok(FileIoAcquireResult::Bypassed));
@@ -2083,7 +2038,7 @@ mod tests {
 
     #[test]
     fn asynchronous_file_bypasses_serialization() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         assert_eq!(files.begin_io(10, 100), Ok(FileIoAcquireResult::Bypassed));
         assert_eq!(files.begin_io(10, 200), Ok(FileIoAcquireResult::Bypassed));
@@ -2094,7 +2049,7 @@ mod tests {
 
     #[test]
     fn driver_event_edit_after_the_last_file_reference_is_unobserved() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         assert_eq!(
             files.mirror_driver_event(10, false),
@@ -2127,7 +2082,7 @@ mod tests {
 
     #[test]
     fn driver_owned_file_event_ignores_manager_edits_and_follows_the_driver() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         assert_eq!(files.driver_event(10), Ok(false));
         // FO_SKIP_SET_EVENT seen after CREATE: start from the driver's non-signaled KEVENT.
@@ -2158,7 +2113,7 @@ mod tests {
 
     #[test]
     fn cancelled_waiter_and_unconsumed_promotion_are_generation_exact() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files
             .insert_file_with_mode(10, 77, FileIoMode::SynchronousNonAlertable)
             .unwrap();
@@ -2187,7 +2142,7 @@ mod tests {
 
     #[test]
     fn file_completion_notification_modes_are_sticky_and_reject_sync_files() {
-        let mut files = FileCompletionTable::<2>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         files.insert_file(20, 77, true).unwrap();
 
@@ -2222,7 +2177,7 @@ mod tests {
             FILE_SKIP_SET_EVENT_ON_HANDLE,
             FILE_SKIP_SET_USER_EVENT_ON_FAST_IO,
         ] {
-            let mut files = FileCompletionTable::<1>::new();
+            let mut files = FileCompletionTable::new();
             files.insert_file(10, 77, false).unwrap();
 
             assert_eq!(files.binding(10), None);
@@ -2242,7 +2197,7 @@ mod tests {
             (0x101, 1),
             (0xdead_beef, 7),
         ] {
-            let mut files = FileCompletionTable::<1>::new();
+            let mut files = FileCompletionTable::new();
             files.insert_file(10, 77, false).unwrap();
             assert_eq!(files.set_notification_modes(10, requested), Ok(expected));
             assert_eq!(files.notification_modes(10), Ok(expected));
@@ -2251,7 +2206,7 @@ mod tests {
 
     #[test]
     fn notification_modes_mask_unknown_bits_and_zero_does_not_clear() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
 
         assert_eq!(files.set_notification_modes(10, 0x100), Ok(0));
@@ -2284,7 +2239,7 @@ mod tests {
             FileIoMode::SynchronousAlertable,
             FileIoMode::SynchronousNonAlertable,
         ] {
-            let mut files = FileCompletionTable::<1>::new();
+            let mut files = FileCompletionTable::new();
             files.insert_file_with_mode(10, 77, mode).unwrap();
             // Windows Server 2022 x64, build 20348. See tests/native/windows/file_notification.rs.
             for flag in [
@@ -2312,7 +2267,7 @@ mod tests {
 
     #[test]
     fn notification_modes_reject_invalid_file_identity_without_mutating_live_file() {
-        let mut files = FileCompletionTable::<2>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         files
             .set_notification_modes(10, FILE_SKIP_SET_EVENT_ON_HANDLE)
@@ -2336,7 +2291,7 @@ mod tests {
 
     #[test]
     fn file_completion_policy_controls_handle_signal_and_port_packets() {
-        let mut files = FileCompletionTable::<1>::new();
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, false).unwrap();
         files
             .set_notification_modes(
@@ -2392,8 +2347,8 @@ mod tests {
     }
 
     #[test]
-    fn file_completion_binding_rejects_sync_rebind_and_capacity_overflow() {
-        let mut files = FileCompletionTable::<2>::new();
+    fn file_completion_binding_rejects_sync_and_rebind() {
+        let mut files = FileCompletionTable::new();
         files.insert_file(10, 77, true).unwrap();
         assert_eq!(
             files.associate(10, FileCompletionBinding::default()),
@@ -2415,10 +2370,6 @@ mod tests {
             Err(STATUS_INVALID_PARAMETER)
         );
         assert_eq!(files.can_associate(20), Err(STATUS_INVALID_PARAMETER));
-        assert_eq!(
-            files.insert_file(30, 77, false),
-            Err(STATUS_INSUFFICIENT_RESOURCES)
-        );
         assert_eq!(files.retain_file(99), Err(STATUS_INVALID_HANDLE));
     }
 
@@ -2690,23 +2641,7 @@ mod tests {
         assert_eq!(table.requeue_for_port(1).unwrap().1, packet);
         assert!(table.finish_exact(selected, false).is_none());
 
-        let mut full = CompletionPortTable::<1>::new();
-        let full_port = full.create(0).unwrap();
-        full.enqueue(
-            full_port,
-            CompletionPacket {
-                key_context: 20,
-                ..packet
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            full.enqueue_front(full_port, packet),
-            Err(STATUS_QUOTA_EXCEEDED)
-        );
-        assert_eq!(table.requeue_for_port(1).unwrap().1, packet);
-
-        let mut ports = CompletionPortTable::<3>::new();
+        let mut ports = CompletionPortTable::new();
         let port = ports.create(0).unwrap();
         assert_eq!(port, 0);
         ports

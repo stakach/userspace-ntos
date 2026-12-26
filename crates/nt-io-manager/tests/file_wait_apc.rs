@@ -28,7 +28,7 @@ struct Fixture {
     pm: ProcessManager,
     tid: ThreadId,
     claim: UserApcClaim,
-    files: FileCompletionTable<1>,
+    files: FileCompletionTable,
     table: SynchronousFileWaitTable,
     identity: SynchronousFileWaitIdentity,
     registers: [u64; 20],

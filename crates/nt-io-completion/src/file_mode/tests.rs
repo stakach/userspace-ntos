@@ -6,7 +6,7 @@ const ALERT: FileIoMode = FileIoMode::SynchronousAlertable;
 const NONALERT: FileIoMode = FileIoMode::SynchronousNonAlertable;
 const ASYNC: FileIoMode = FileIoMode::Asynchronous;
 
-fn owned(mode: FileIoMode) -> FileCompletionTable<1> {
+fn owned(mode: FileIoMode) -> FileCompletionTable {
     let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(10, 77, mode).unwrap();
     assert_eq!(
@@ -65,7 +65,7 @@ fn mode_preflight_refuses_identity_owner_and_synchronicity_before_body_effects()
         (10, 77, 1, ALERT, ASYNC, STATUS_INVALID_PARAMETER),
     ] {
         let mut files = owned(ALERT);
-        let before = files.entries;
+        let before = files.entries.clone();
         assert_eq!(
             files.update_io_mode_with(file, device, tid, expected_mode, next, || {
                 panic!("refused mode update must not invoke canonical mutation")
@@ -78,18 +78,18 @@ fn mode_preflight_refuses_identity_owner_and_synchronicity_before_body_effects()
 
 #[test]
 fn unacquired_and_promoted_busy_are_not_mode_update_owners() {
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files
         .reserve_file_handle_publication_with_mode(10, 77, ALERT)
         .unwrap();
-    let reserved = files.entries;
+    let reserved = files.entries.clone();
     assert_eq!(
         files.update_io_mode_with(10, 77, 1, ALERT, NONALERT, || panic!("reserved File")),
         Err(STATUS_INVALID_PARAMETER)
     );
     assert_eq!(files.entries, reserved);
     files.commit_reserved_file_handle(10).unwrap();
-    let idle = files.entries;
+    let idle = files.entries.clone();
     assert_eq!(
         files.update_io_mode_with(10, 77, 1, ALERT, NONALERT, || panic!("unacquired Busy")),
         Err(STATUS_INVALID_PARAMETER)
@@ -99,7 +99,7 @@ fn unacquired_and_promoted_busy_are_not_mode_update_owners() {
     files.acquire_file_io(10, 2).unwrap();
     files.release_io(10, 1).unwrap();
     files.promote_io_waiter(10, 2).unwrap();
-    let promoted = files.entries;
+    let promoted = files.entries.clone();
     assert_eq!(
         files.update_io_mode_with(10, 77, 2, ALERT, NONALERT, || panic!("unadopted grant")),
         Err(STATUS_INVALID_PARAMETER)
@@ -116,7 +116,7 @@ fn unacquired_and_promoted_busy_are_not_mode_update_owners() {
 fn failed_canonical_update_keeps_complete_policy_state_unchanged() {
     let mut files = owned(ALERT);
     files.acquire_file_io(10, 2).unwrap();
-    let before = files.entries;
+    let before = files.entries.clone();
     let calls = Cell::new(0);
     assert_eq!(
         files.update_io_mode_with(10, 77, 1, ALERT, NONALERT, || {
@@ -172,7 +172,7 @@ fn retained_mode_update_preserves_last_handle_cleanup_ownership() {
         files.begin_cleanup(10),
         Ok(FileIoAcquireResult::Contended { alertable: false })
     );
-    let mut expected = files.entries;
+    let mut expected = files.entries.clone();
     files
         .update_io_mode_with(10, 77, 1, ALERT, NONALERT, || Ok(()))
         .unwrap();
@@ -199,7 +199,7 @@ fn asynchronous_mode_updates_need_no_busy_but_cannot_change_synchronicity() {
             },
         )
         .unwrap();
-    let before = files.entries;
+    let before = files.entries.clone();
     files
         .update_io_mode_with(10, 77, 1, ASYNC, ASYNC, || Ok(()))
         .unwrap();
@@ -213,7 +213,7 @@ fn asynchronous_mode_updates_need_no_busy_but_cannot_change_synchronicity() {
     }
     assert!(files.release_handle(10).unwrap().cleanup_required);
     files.begin_cleanup(10).unwrap();
-    let retained = files.entries;
+    let retained = files.entries.clone();
     files
         .update_io_mode_with(10, 77, 1, ASYNC, ASYNC, || Ok(()))
         .unwrap();
@@ -229,7 +229,7 @@ fn captured_admission_mismatch_or_exhaustion_leaves_references_and_busy_unchange
         (NONALERT, ASYNC),
     ] {
         let mut files = owned(live);
-        let before = files.entries;
+        let before = files.entries.clone();
         assert_eq!(
             files.acquire_file_io_with_mode(10, 2, captured),
             Err(STATUS_INVALID_PARAMETER)
@@ -238,7 +238,7 @@ fn captured_admission_mismatch_or_exhaustion_leaves_references_and_busy_unchange
     }
     let mut files = owned(ALERT);
     files.entry_mut(10).unwrap().references = u32::MAX;
-    let before = files.entries;
+    let before = files.entries.clone();
     assert_eq!(
         files.acquire_file_io_with_mode(10, 2, NONALERT),
         Err(STATUS_INSUFFICIENT_RESOURCES)

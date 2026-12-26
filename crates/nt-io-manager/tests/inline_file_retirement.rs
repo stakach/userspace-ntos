@@ -29,7 +29,7 @@ fn owner(tid: u64) -> FileIoBusyOwner {
     }
 }
 
-fn fixture(tid: u64) -> (FileCompletionTable<1>, Table, Identity) {
+fn fixture(tid: u64) -> (FileCompletionTable, Table, Identity) {
     let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     let mut retained = Table::new();
@@ -42,7 +42,7 @@ fn fixture(tid: u64) -> (FileCompletionTable<1>, Table, Identity) {
     (files, retained, identity)
 }
 
-fn release_policy(files: &mut FileCompletionTable<1>, retained: &mut Table, id: Identity) {
+fn release_policy(files: &mut FileCompletionTable, retained: &mut Table, id: Identity) {
     let mut attempt = retained.begin_step(id).unwrap();
     assert_eq!(attempt.effect(), Effect::ReleasePolicy);
     let release = files.release_io(FILE, attempt.owner().tid).unwrap();
@@ -64,7 +64,7 @@ fn complete_effect(retained: &mut Table, id: Identity, effect: Effect) {
         .unwrap();
 }
 
-fn release_reference(files: &mut FileCompletionTable<1>, retained: &mut Table, id: Identity) {
+fn release_reference(files: &mut FileCompletionTable, retained: &mut Table, id: Identity) {
     let mut attempt = retained.begin_step(id).unwrap();
     assert_eq!(attempt.effect(), Effect::ReleaseReference);
     let receipt = files.release_file(FILE).unwrap();
@@ -73,7 +73,7 @@ fn release_reference(files: &mut FileCompletionTable<1>, retained: &mut Table, i
         .unwrap();
 }
 
-fn close_handle(files: &mut FileCompletionTable<1>) {
+fn close_handle(files: &mut FileCompletionTable) {
     assert!(files.release_handle(FILE).unwrap().cleanup_required);
     assert_eq!(
         files.begin_cleanup(FILE),
@@ -81,7 +81,7 @@ fn close_handle(files: &mut FileCompletionTable<1>) {
     );
 }
 
-fn cleanup(files: &mut FileCompletionTable<1>) {
+fn cleanup(files: &mut FileCompletionTable) {
     assert_eq!(files.promote_cleanup_if_ready(FILE), Ok(true));
     assert_eq!(files.mark_cleanup_lifecycle_started(FILE), Ok(true));
     files.release_cleanup_io(FILE).unwrap();
@@ -93,7 +93,7 @@ fn cleanup(files: &mut FileCompletionTable<1>) {
     );
 }
 
-fn queue_second(files: &mut FileCompletionTable<1>) -> SynchronousFileWaitTable {
+fn queue_second(files: &mut FileCompletionTable) -> SynchronousFileWaitTable {
     let mut waiters = SynchronousFileWaitTable::new();
     let reservation = waiters.reserve().unwrap();
     assert_eq!(
@@ -124,7 +124,7 @@ fn queue_second(files: &mut FileCompletionTable<1>) -> SynchronousFileWaitTable 
     waiters
 }
 
-fn promote_and_ack(files: &mut FileCompletionTable<1>, waiters: &mut SynchronousFileWaitTable) {
+fn promote_and_ack(files: &mut FileCompletionTable, waiters: &mut SynchronousFileWaitTable) {
     let (slot, waiter) = waiters
         .oldest_waiting_for_file(FileIoWaitKey::Hosted(FILE))
         .unwrap();
@@ -282,7 +282,7 @@ fn final_reference_followup_survives_file_row_retirement_and_caller_exit() {
     let pid = pm.create_process("inline-owner.exe", None, None);
     let tid = pm.create_thread(pid, 0x1000, 0, false).unwrap();
     let (mut files, mut retained, id) = fixture(tid as u64);
-    let mut ports = CompletionPortTable::<1>::new();
+    let mut ports = CompletionPortTable::new();
     let port_id = ports.create(1).unwrap();
     // NT forbids associating a synchronous File with an IOCP. Its inline retirement must
     // preserve the empty followup receipt, not synthesize a port reference to release.

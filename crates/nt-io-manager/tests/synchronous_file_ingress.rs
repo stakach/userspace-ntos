@@ -39,13 +39,13 @@ fn waiter(tid: u64) -> SynchronousFileWaiter {
     waiter
 }
 
-fn empty_file() -> FileCompletionTable<1> {
+fn empty_file() -> FileCompletionTable {
     let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     files
 }
 
-fn close_empty_file(files: &mut FileCompletionTable<1>) {
+fn close_empty_file(files: &mut FileCompletionTable) {
     assert!(files.release_handle(FILE).unwrap().cleanup_required);
     assert_eq!(files.begin_cleanup(FILE), Ok(FileIoAcquireResult::Acquired));
     files.mark_cleanup_lifecycle_started(FILE).unwrap();
@@ -60,7 +60,7 @@ fn close_empty_file(files: &mut FileCompletionTable<1>) {
 }
 
 fn queue(
-    files: &mut FileCompletionTable<1>,
+    files: &mut FileCompletionTable,
     table: &mut SynchronousFileWaitTable,
     tid: u64,
 ) -> usize {
@@ -72,7 +72,7 @@ fn queue(
     table.park_reserved(reservation, waiter(tid)).unwrap()
 }
 
-fn promoted() -> (FileCompletionTable<1>, SynchronousFileWaitTable, usize) {
+fn promoted() -> (FileCompletionTable, SynchronousFileWaitTable, usize) {
     let mut files = empty_file();
     assert_eq!(
         files.acquire_file_io(FILE, FIRST),
@@ -118,7 +118,7 @@ fn apply(
 }
 
 fn cancel_policy(
-    files: &mut FileCompletionTable<1>,
+    files: &mut FileCompletionTable,
     table: &mut SynchronousFileWaitTable,
     identity: SynchronousFileCancelIdentity,
 ) {

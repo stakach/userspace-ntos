@@ -14,7 +14,7 @@ const CHANGED: u32 = nt_fs::FILE_SEQUENTIAL_ONLY | nt_fs::FILE_SYNCHRONOUS_IO_AL
 
 struct Fixture {
     io: IoManager<MockObjectPort>,
-    policy: FileCompletionTable<4>,
+    policy: FileCompletionTable,
     client: ClientId,
     handle: HandleValue,
     file: FileId,
