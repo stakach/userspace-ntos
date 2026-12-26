@@ -23503,6 +23503,16 @@ fn count_live_driver_launch_shape(
     Some(shape)
 }
 
+/// NT loads every boot and system start driver. This plan leaves out those with no device yet and
+/// no hosted load group. One of them can still start later, when its device appears.
+fn trace_boot_driver_left_out(binding: &nt_config_client::DriverServiceBinding) {
+    print_str(b"[driver-launch] boot driver not in the first plan service=");
+    print_str(binding.service_name.as_bytes());
+    print_str(b" group=");
+    print_str(binding.load_order_group.as_deref().unwrap_or("-").as_bytes());
+    print_str(b"\n");
+}
+
 fn live_driver_launch_plan(
     snapshot: &nt_config_client::DriverLaunchPlanSnapshot,
     max_start: u32,
@@ -23534,6 +23544,12 @@ fn live_driver_launch_plan(
     }
     for binding in &snapshot.bindings {
         if !live_driver_binding_selected(binding, projection) {
+            if matches!(projection, LiveDriverPlanProjection::HostedBoot)
+                && binding.start_type <= max_start
+                && binding.devnodes.is_empty()
+            {
+                trace_boot_driver_left_out(binding);
+            }
             continue;
         }
         match inline_driver_launch_spec_from_live_binding(binding, max_start, plan) {
