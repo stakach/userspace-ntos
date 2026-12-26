@@ -20288,14 +20288,9 @@ unsafe fn pending_file_io_redrive_pass(
             && pending.output_len != 0
             && delivery_state & nt_io_manager::IO_DELIVERY_BUFFER_PUBLISHED == 0
         {
-            let delivery_len = if !nt_io_completion::file_io_status_copies_output(terminal_status) {
-                0
-            } else {
-                u32::try_from(terminal_information)
-                    .ok()
-                    .filter(|length| *length <= pending.output_len)
-                    .expect("terminal File output exceeds delivery target")
-            };
+            let delivery_len = crate::exec_handler::completed_output_len(
+                terminal_status, terminal_information, pending.output_len as usize,
+            ) as u32;
             let mut offset = (&*core::ptr::addr_of!(PENDING_FILE_IO))
                 .get_exact(identity)
                 .expect("pending File output owner disappeared")
