@@ -5980,6 +5980,15 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
         }
     }
     end(Step::SectionRollbacks, t, ());
+    if !parked_turn_snapshot().queued_callback_exclusive
+        && !unsafe { driver_launch::unsettled_queued_callback() }
+    {
+        let _message = unsafe { crate::ipc_message::SavedMessageBuffer::capture() };
+        unsafe { driver_launch::system_shutdown::drive(nt_handler) };
+        if driver_launch::system_shutdown::next_deadline().is_some() {
+            unsafe { rearm_registered_active_delay_timer_with_handler(nt_handler) };
+        }
+    }
     let t = begin();
     nt_handler.drain_native_process_images();
     end(Step::ProcessImages, t, ());
@@ -8863,6 +8872,20 @@ pub(crate) unsafe fn service_win32k_ps_request(
             pm.set_native_object_handle_flag_information(caller, object, &encoded)
         });
         return (result.err().unwrap_or(0) as i32, 0, 0, 0);
+    }
+    if op == win32k_subsystem::W32_PS_OP_REFERENCE_HANDLE {
+        let referenced = provider_ps_projection::authenticated_target(channel).and_then(|target| {
+            let caller = provider_registry_caller::resolve(channel)?;
+            with_provider_process_manager(|pm| {
+                provider_ps::reference_handle(pm, caller, object, value, |pm, body| {
+                    provider_ps_projection::grant(target, pm, body)
+                })
+            })
+        });
+        return match referenced {
+            Ok((body, granted, attributes)) => (0, body, granted, attributes),
+            Err(status) => (status as i32, 0, 0, 0),
+        };
     }
     if let Some(caller) = channel.kernel_caller {
         return kernel_provider_activation::service_ps(channel, caller, op, object, value);

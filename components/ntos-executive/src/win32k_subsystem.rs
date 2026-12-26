@@ -1782,6 +1782,7 @@ pub const W32_PS_OP_QUERY_PROCESS_SESSION_ID_EX: u64 = 21;
 pub const W32_PS_OP_SET_PROCESS_PRIORITY_BY_CLASS: u64 = 22;
 pub const W32_PS_OP_WAIT_THREAD_IDENTITY: u64 = 23;
 pub const W32_PS_OP_RELEASE_THREAD_WAIT: u64 = 24;
+pub const W32_PS_OP_REFERENCE_HANDLE: u64 = 25;
 /// Bounded global-atom requests. The executive owns the one native atom table; win32k stages only
 /// explicit-length UTF-16 input and receives the resulting 16-bit atom.
 pub const W32_ATOM_LABEL: u64 = 0x77E;
@@ -8384,7 +8385,8 @@ const STATUS_OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32 as i32;
 ///  - `Event` (`ExEventObjectType`) — winsrv's power/media request events, modeled as real `KEVENT`
 ///    objects when `NtUserInitialize` receives their handles (see [`register_event_object`]).
 ///
-/// Unregistered handles include typed routed Files, win32k's process-connect handle, NT's
+/// Unregistered handles include Process and Thread handles, which the Process Manager resolves in
+/// the caller's table, typed routed Files, win32k's process-connect handle, NT's
 /// current-process/current-thread pseudo handles, and broker-owned LPC port handles. A File
 /// reference is validated by the isolated owner and returns a per-open consumer projection;
 /// process/thread identities resolve to the live dispatch context. LPC retains its broker handle
@@ -8588,6 +8590,37 @@ extern "win64" fn s_ob_reference_object_by_handle(
                         STATUS_INVALID_HANDLE_I32
                     };
                 }
+            } else if obj_type == 0 || obj_type == process_ty || obj_type == thread_ty {
+                let expected = if obj_type == process_ty {
+                    Some(nt_process::native_handle::PsHandleType::Process)
+                } else if obj_type == thread_ty {
+                    Some(nt_process::native_handle::PsHandleType::Thread)
+                } else {
+                    None
+                };
+                let request = crate::provider_ps::HandleReference {
+                    expected,
+                    mode: user_object_handle::access_mode(mode),
+                    desired_access: access as u32,
+                };
+                let (status, body, granted, attributes) = unsafe {
+                    win32k_ps_broker_call(W32_PS_OP_REFERENCE_HANDLE, handle, request.encode())
+                };
+                if status != 0 {
+                    if status == STATUS_OBJECT_TYPE_MISMATCH {
+                        ob_type_mismatch_trace(handle, obj_type, b"ps-handle");
+                    }
+                    return status;
+                }
+                // The broker acquired this pointer's reference already.
+                unsafe { write_unaligned(object_out, body) };
+                if !handle_info.is_null() {
+                    unsafe {
+                        write_unaligned(handle_info as *mut u32, attributes as u32);
+                        write_unaligned(handle_info.add(4) as *mut u32, granted as u32);
+                    }
+                }
+                return 0;
             } else {
                 // Every modeled typed object resolves above; reaching here is a real object-manager
                 // requirement we do not model, so fail visibly.

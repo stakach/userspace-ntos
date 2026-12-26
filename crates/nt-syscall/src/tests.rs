@@ -1170,6 +1170,8 @@ fn remaining_direct_ntdll_import_services_register() {
         (NativeService::NtPlugPlayControl, 138),
         (NativeService::NtResumeProcess, 213),
         (NativeService::NtSetSystemPowerState, 250),
+        (NativeService::NtInitiatePowerAction, 97),
+        (NativeService::NtShutdownSystem, 258),
         (NativeService::NtSetUuidSeed, 255),
         (NativeService::NtSuspendProcess, 262),
     ];
@@ -1184,6 +1186,8 @@ fn remaining_direct_ntdll_import_services_register() {
     assert_eq!(NativeService::NtPlugPlayControl.arg_count(), (3, 3));
     assert_eq!(NativeService::NtResumeProcess.arg_count(), (1, 1));
     assert_eq!(NativeService::NtSetSystemPowerState.arg_count(), (3, 3));
+    assert_eq!(NativeService::NtInitiatePowerAction.arg_count(), (4, 4));
+    assert_eq!(NativeService::NtShutdownSystem.arg_count(), (1, 1));
     assert_eq!(NativeService::NtSetUuidSeed.arg_count(), (1, 1));
     assert_eq!(NativeService::NtSuspendProcess.arg_count(), (1, 1));
 }

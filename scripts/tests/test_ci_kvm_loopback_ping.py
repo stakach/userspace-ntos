@@ -41,7 +41,7 @@ class LoopbackPingTests(unittest.TestCase):
     def test_the_workflow_offers_the_profile(self):
         workflow = (Path(__file__).resolve().parents[2]
                     / ".github/workflows/native-kvm-smoke.yml").read_text()
-        self.assertTrue(re.search(r"options: \[desktop,[^\]]*loopback-ping\]", workflow))
+        self.assertTrue(re.search(r"options: \[desktop,[^\]]*\bloopback-ping\b[^\]]*\]", workflow))
         self.assertIn("scripts/kvm_loopback_ping_interaction_steps.json", workflow)
 
 

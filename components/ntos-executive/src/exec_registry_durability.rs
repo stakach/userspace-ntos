@@ -141,6 +141,21 @@ impl DurableRegistryRequest {
         Self { kind, publication: None }
     }
 
+    /// Everything the registry holds.
+    pub(crate) unsafe fn flush_all() -> Result<Self, u32> {
+        let system = if crate::writable_fs::legacy_snapshot_writes_allowed() {
+            None
+        } else {
+            Some(unsafe { SystemFlushFence::capture() }?)
+        };
+        Ok(Self::new(DurableKind::Flush { scope: FlushScope::All, system }))
+    }
+
+    /// Everything written to the volume so far.
+    pub(crate) fn saved() -> Self {
+        Self::new(DurableKind::Save)
+    }
+
     pub(crate) fn name(&self) -> &'static [u8] {
         match self.kind {
             DurableKind::Flush { .. } => b"flush-key",

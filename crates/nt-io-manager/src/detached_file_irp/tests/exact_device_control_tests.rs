@@ -904,3 +904,31 @@ fn nonbuffered_seed_and_retained_output_preserve_untouched_bytes_through_owned_c
         }
     }
 }
+
+#[test]
+fn a_shutdown_enters_the_top_of_the_registered_devices_stack_without_a_file() {
+    let (mut f, lower, _, upper) = stack_fixture();
+    let policy = ExternalFileIrpDispatchPolicy::File;
+    let file_id = read(&f).file_id;
+    let mut prepare = |major, file_id, input: usize| {
+        let request = ExternalFileIrpRequest {
+            device_id: lower,
+            file_id,
+            user_data: 0,
+            major,
+            parameters: IoParameters::Shutdown,
+            ..read(&f)
+        };
+        let buffers = ExternalFileIrpBuffers::new(vec![0; input], vec![]);
+        let prepared = policy.prepare(&mut f.io, request, buffers)?;
+        Ok((prepared.route().device_id(), prepared.projection().file_id))
+    };
+    for (major, file_id, input) in [
+        (major::IRP_MJ_FLUSH_BUFFERS, None, 0),
+        (major::IRP_MJ_SHUTDOWN, file_id, 0),
+        (major::IRP_MJ_SHUTDOWN, None, 4),
+    ] {
+        assert_eq!(prepare(major, file_id, input), Err(NtStatus::INVALID_PARAMETER));
+    }
+    assert_eq!(prepare(major::IRP_MJ_SHUTDOWN, None, 0), Ok((upper, None)));
+}

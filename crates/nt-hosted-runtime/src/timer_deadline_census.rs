@@ -24,9 +24,9 @@ pub struct TimerDeadlineCensus {
 }
 
 impl TimerDeadlineCensus {
-    /// Bucket 0 has no live deadline; 1..=78 are the executive's source IDs.
+    /// Bucket 0 has no live deadline; 1..=79 are the executive's source IDs.
     /// Invalid source 0 and unknown higher IDs share the bounded overflow bucket.
-    pub const SOURCE_LIMIT: usize = 78;
+    pub const SOURCE_LIMIT: usize = 79;
     pub const OVERFLOW: usize = Self::SOURCE_LIMIT + 1;
     pub const BUCKETS: usize = Self::OVERFLOW + 1;
 
@@ -119,7 +119,7 @@ mod tests {
         let mut census = TimerDeadlineCensus::new();
         census.observe(None, 100, 0);
         census.observe(Some((80, u64::MAX)), 100, 1);
-        census.observe(Some((70, 79)), 100, 2);
+        census.observe(Some((70, 80)), 100, 2);
         census.observe(Some((90, 75)), 100, 5);
         census.observe(Some((90, 74)), 100, 4);
         census.observe(Some((90, 0)), 100, 3);
@@ -127,8 +127,8 @@ mod tests {
         assert_eq!(census.sample(None).due, 0);
         assert_eq!(census.sample(Some(24)), TimerDeadlineSample::default());
         assert_eq!(census.sample(Some(u64::MAX)).scans, 3);
-        assert_eq!(census.sample(Some(79)).lateness_total_100ns, 60);
-        assert_eq!(census.sample(Some(0)), census.sample(Some(79)));
+        assert_eq!(census.sample(Some(80)).lateness_total_100ns, 60);
+        assert_eq!(census.sample(Some(0)), census.sample(Some(80)));
         assert_eq!(census.sample(Some(74)).lateness_total_100ns, 10);
         assert_eq!(census.sample(Some(74)).work_units, 4);
         assert_eq!(census.sample(Some(75)).lateness_total_100ns, 10);
@@ -162,18 +162,19 @@ mod tests {
         // Native DELAY_TIMER_SOURCE_* values above 28 in executive main.rs:
         // restore/abort, IRQ, section/MAP/image work, queued work, captures and
         // kernel-resumed-source 70, SYSTEM WAL batch 71, autonomous owners 72–73,
-        // the two provider wait owners 74–75, the two pagefile owners 76–77 and timed LPC receives 78.
+        // the two provider wait owners 74–75, the two pagefile owners 76–77, timed LPC receives 78
+        // and system shutdown 79.
         // Unassigned IDs 34 and 45 are omitted.
         let sources = [
             29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-            62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+            62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
         ];
         let mut census = TimerDeadlineCensus::new();
         for source in sources {
             census.observe(Some((100, source)), 100 + source, source);
         }
-        census.observe(Some((90, 79)), 100, 1);
+        census.observe(Some((90, 80)), 100, 1);
         census.observe(Some((80, u64::MAX)), 100, 2);
         for source in sources {
             let sample = census.sample(Some(source));

@@ -95,6 +95,34 @@ pub(crate) fn loader_firmware_memory_map(
     }
 }
 
+/// The FADT's reset register and the value that restarts the machine.
+static mut PLATFORM_RESET: Option<(nt_acpi::RegisterBlock, u8)> = None;
+
+/// Restart the machine. Returns only when that did not work.
+pub(crate) unsafe fn reset_machine() -> nt_status::NtStatus {
+    let Some((register, value)) = PLATFORM_RESET else {
+        return nt_status::NtStatus::NOT_SUPPORTED;
+    };
+    let Ok(port) = u16::try_from(register.address) else {
+        return nt_status::NtStatus::NOT_SUPPORTED;
+    };
+    if register.address_space != nt_acpi::ADDRESS_SPACE_SYSTEM_IO {
+        return nt_status::NtStatus::NOT_SUPPORTED;
+    }
+    let Some(slot) = crate::try_alloc_slot() else {
+        return nt_status::NtStatus::INSUFFICIENT_RESOURCES;
+    };
+    if crate::issue_ioport_cap(slot, port, port) != 0 || crate::io_out8(slot, port, value) != 0 {
+        return nt_status::NtStatus::UNSUCCESSFUL;
+    }
+    // The chipset may take a moment to act on the write.
+    let end = crate::monotonic_time_100ns().saturating_add(10_000_000);
+    while crate::monotonic_time_100ns() < end {
+        core::hint::spin_loop();
+    }
+    nt_status::NtStatus::UNSUCCESSFUL
+}
+
 pub(crate) unsafe fn initialize_platform_ioapic_topology(
     boot_info: &BootInfo,
 ) -> Result<(), nt_status::NtStatus> {
@@ -806,6 +834,7 @@ unsafe fn discover_acpi_platform_authority_inner(
         }
     }
     if let Some(reset) = discovery.fixed.reset_register {
+        PLATFORM_RESET = Some((reset, discovery.fixed.reset_value));
         match reset.address_space {
             nt_acpi::ADDRESS_SPACE_SYSTEM_MEMORY => {
                 writable_ranges.push(nt_acpi::PhysicalRange {

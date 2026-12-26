@@ -22,12 +22,14 @@ try:
                                 SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
+    from .ci_kvm_guest_restart import GUEST_RESTART
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
                                SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
+    from ci_kvm_guest_restart import GUEST_RESTART
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -115,6 +117,8 @@ class Script:
     # "seal" starts on the desktop seal; "idle" waits until the sealed guest first goes idle,
     # which is after Explorer's RunOnce work and its desktop window exist.
     arm: str = "seal"
+    # How the guest itself ends the boot after the last step; None leaves it running.
+    end: str | None = None
 
 
 ARM_MODES = ("seal", "idle")
@@ -174,11 +178,14 @@ def _action(value, screen, field):
 def parse_script(document):
     """Validate a step document completely before the guest boots."""
     if (not isinstance(document, dict)
-            or set(document) - {"screen", "settle_seconds", "steps", "arm"}):
-        raise ValueError("script must be an object with screen, settle_seconds, steps and arm")
+            or set(document) - {"screen", "settle_seconds", "steps", "arm", "end"}):
+        raise ValueError("script must be an object with screen, settle_seconds, steps, arm and end")
     arm = document.get("arm", "seal")
     if arm not in ARM_MODES:
         raise ValueError(f"arm must be one of {', '.join(ARM_MODES)}")
+    end = document.get("end")
+    if end not in (None, GUEST_RESTART):
+        raise ValueError(f"end must be {GUEST_RESTART}")
     screen = document.get("screen")
     if (not isinstance(screen, list) or len(screen) != 2
             or any(isinstance(axis, bool) or not isinstance(axis, int) or not 1 <= axis <= 8192
@@ -218,7 +225,7 @@ def parse_script(document):
                 and poll is None):
             raise ValueError(f"{field} verified text click requires a readiness poll")
         steps.append(Step(name, parsed_actions, wait, poll))
-    return Script(screen, settle, tuple(steps), arm)
+    return Script(screen, settle, tuple(steps), arm, end)
 
 
 def load_script(path):

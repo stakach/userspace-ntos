@@ -87,7 +87,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
-                     "kvm_loopback_ping_interaction_steps.json"):
+                     "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_restart_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
                       for step in script.steps for action in step.actions
@@ -114,7 +115,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
-                     "kvm_loopback_ping_interaction_steps.json"):
+                     "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_restart_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             search = next(step for step in script.steps
                           if step.name == "command-prompt-search")

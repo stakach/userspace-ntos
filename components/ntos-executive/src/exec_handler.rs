@@ -297,6 +297,8 @@ mod win32k_virtual_memory;
 #[path = "exec_file_cancel_ex.rs"]
 mod file_cancel_ex;
 
+#[path = "exec_power_action.rs"]
+mod power_action;
 #[path = "exec_power_information.rs"]
 mod power_information;
 
@@ -38014,28 +38016,9 @@ impl ExecNtHandler {
                 }
             },
             NativeService::NtPlugPlayControl => unsafe { self.nt_plug_play_control(args) },
-            NativeService::NtSetSystemPowerState => {
-                const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
-                const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
-                const POWER_ACTION_VALID_MASK: u32 = 0x0000_0001
-                    | 0x0000_0002
-                    | 0x0000_0004
-                    | 0x1000_0000
-                    | 0x2000_0000
-                    | 0x4000_0000
-                    | 0x8000_0000;
-                let system_action = nt_ulong_arg(args.first().copied().unwrap_or(0));
-                let min_system_state = nt_ulong_arg(args.get(1).copied().unwrap_or(0));
-                let flags = nt_ulong_arg(args.get(2).copied().unwrap_or(0));
-                if !(1..=7).contains(&system_action)
-                    || !(1..7).contains(&min_system_state)
-                    || flags & !POWER_ACTION_VALID_MASK != 0
-                {
-                    STATUS_INVALID_PARAMETER
-                } else {
-                    STATUS_PRIVILEGE_NOT_HELD
-                }
-            }
+            NativeService::NtSetSystemPowerState => self.nt_set_system_power_state(args, ctx),
+            NativeService::NtInitiatePowerAction => self.nt_initiate_power_action(args, ctx),
+            NativeService::NtShutdownSystem => self.nt_shutdown_system(args, ctx),
             NativeService::NtOpenEventPair => {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
                 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;

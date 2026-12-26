@@ -738,6 +738,8 @@ mod hosted_scsi_dma_reservation;
 mod hosted_scsi_srb_work;
 #[path = "native_disk_relation.rs"]
 mod native_disk_relation;
+#[path = "system_shutdown.rs"]
+pub(crate) mod system_shutdown;
 #[path = "hosted_lane_window.rs"]
 mod hosted_lane_window;
 #[path = "root_device_control.rs"]
@@ -47700,7 +47702,8 @@ pub(crate) unsafe fn completed_device_irp_exact(
     if !matches!(expected_major,
         nt_io_abi::major::IRP_MJ_READ
             | nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
-            | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL)
+            | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+            | nt_io_abi::major::IRP_MJ_SHUTDOWN)
     { return None; }
     let completion = completed_irp_snapshot_exact(irp_id)?;
     if completion.file_id != expected_file || completion.major != expected_major { return None; }
