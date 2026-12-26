@@ -5,7 +5,7 @@ use super::*;
 use nt_io_manager::{
     retained_query_path_forward::SourceIrpTicket,
     source_irp_ledger::{SourceIrpAllocation, SourceIrpOwner},
-    lower_control_request::{LowerControlAnswer, LowerControlRequest},
+    lower_control_request::{DeviceCapabilitiesImage, LowerControlAnswer, LowerControlRequest},
     HostedDomainIdentity,
 };
 use nt_kernel_abi::{IoStackLocation, Irp};
@@ -29,7 +29,22 @@ pub(super) struct CapturedLowerControl {
     lower_device_id: nt_io_manager::DeviceId,
     target_address: u64,
     request: LowerControlRequest,
+    /// The driver's own pool copy of a capability query's structure; 0 for other requests.
+    capabilities_address: u64,
     pinned: bool,
+}
+
+/// The request in a forwarded stack location. The structure of a capability query can be on the
+/// driver's stack, so the driver hands over a pool copy of it.
+fn forwarded_request(memory: &SourcePoolMemory, irp: &Irp, stack: &IoStackLocation,
+    capabilities_address: u64) -> Option<LowerControlRequest> {
+    let capabilities = match capabilities_address {
+        0 => None,
+        address => Some(memory.read_value::<DeviceCapabilitiesImage>(address)?),
+    };
+    LowerControlRequest::from_forwarded_stack(
+        stack, irp.io_status.status, irp.io_status.information, capabilities)
+        .filter(|request| request.capabilities().is_some() == capabilities.is_some())
 }
 
 impl CapturedLowerControl {
@@ -67,8 +82,7 @@ impl CapturedLowerControl {
         if next != self.source_stack_address || stack.major_function != self.request.major()
             || stack.minor_function != self.request.minor()
             || stack.device_object.0 != self.target_address || stack.file_object.0 != 0
-            || LowerControlRequest::from_forwarded_stack(
-                &stack, irp.io_status.status, irp.io_status.information)
+            || forwarded_request(&memory, &irp, &stack, self.capabilities_address)
                 != Some(self.request)
             || current.major_function != self.request.major()
             || current.device_object.0 != self.upper_address
@@ -83,8 +97,8 @@ impl CapturedLowerControl {
         Ok(memory)
     }
 
-    pub(super) fn publish_terminal(&self, answer: LowerControlAnswer)
-        -> Result<(), CaptureError> {
+    pub(super) fn publish_terminal(&self, answer: LowerControlAnswer,
+        capabilities: Option<DeviceCapabilitiesImage>) -> Result<(), CaptureError> {
         let memory = self.validate_packet()?;
         let status_address = self.source_irp_address()
             .checked_add(WDM_X64_IRP_IO_STATUS_STATUS_OFFSET)
@@ -92,7 +106,8 @@ impl CapturedLowerControl {
         let information_address = self.source_irp_address()
             .checked_add(WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET)
             .ok_or(CaptureError::InvalidSource)?;
-        if answer.information.is_some_and(|information|
+        if capabilities.is_some_and(|image| !memory.write(self.capabilities_address, &image))
+            || answer.information.is_some_and(|information|
                 !memory.write(information_address, &information.to_le_bytes()))
             || !memory.write(status_address, &answer.status.raw().to_le_bytes()) {
             return Err(CaptureError::InvalidSource);
@@ -146,7 +161,7 @@ impl CapturedLowerControl {
 }
 
 pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
-    source_address: u64, target_address: u64)
+    source_address: u64, target_address: u64, capabilities_address: u64)
     -> Result<CapturedLowerControl, CaptureError> {
     let (instance_index, instance) = instance_for_pump_channel(ch, reply_cap)
         .ok_or(CaptureError::InvalidCaller)?;
@@ -165,8 +180,7 @@ pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u6
             || stack.file_object.0 != 0 || target_address == 0 {
             return Err(CaptureError::InvalidTarget);
         }
-        let request = LowerControlRequest::from_forwarded_stack(
-                &stack, irp.io_status.status, irp.io_status.information)
+        let request = forwarded_request(&memory, &irp, &stack, capabilities_address)
             .ok_or(CaptureError::InvalidSource)?;
         let upper_address = current.device_object.0;
         let upper_device_id = io_manager_mut().hosted_device_by_identity(domain, upper_address)
@@ -180,7 +194,7 @@ pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u6
         }
         Ok(CapturedLowerControl { instance_index, allocation, ticket,
             source_stack_address: next, upper_address, upper_device_id, lower_device_id,
-            target_address, request, pinned: true })
+            target_address, request, capabilities_address, pinned: true })
     })();
     if result.is_err() {
         assert!(hosted_source_irp_ledger::unpin(ticket), "unentered lower control capture rollback");

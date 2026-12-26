@@ -678,6 +678,8 @@ mod hosted_rtl_registry_create;
 pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
+#[path = "hosted_shutdown_notification.rs"]
+mod hosted_shutdown_notification;
 #[path = "hosted_lane_dereference.rs"]
 mod hosted_lane_dereference;
 #[path = "hosted_kd_debug.rs"]
@@ -6878,6 +6880,9 @@ const HOSTED_DEVICE_OP_REFERENCE_BY_POINTER: u64 = 40;
 /// IoStartPacket with a CancelFunction: the caller holds the cancel lock and has stored
 /// Irp->CancelRoutine and Irp->CancelIrql before the root's insertion.
 const HOSTED_DEVICE_OP_START_PACKET_CANCELABLE: u64 = 41;
+/// arg2 is 1 for a last-chance registration.
+const HOSTED_DEVICE_OP_REGISTER_SHUTDOWN: u64 = 44;
+const HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN: u64 = 45;
 /// Reply generation that tells IoStartPacket to call its CancelFunction with the lock held.
 const START_PACKET_REPLY_CANCEL: u64 = u64::MAX;
 const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN: u64 = 0;
@@ -9515,18 +9520,6 @@ extern "win64" fn s_io_set_device_interface_state(symbolic_link_name: u64, enabl
     }
 }
 
-extern "win64" fn s_io_register_shutdown_notification(device: u64) -> i32 {
-    unsafe {
-        if hosted_device_object_known(device) {
-            STATUS_SUCCESS
-        } else {
-            STATUS_INVALID_PARAMETER
-        }
-    }
-}
-
-extern "win64" fn s_io_unregister_shutdown_notification(_device: u64) {}
-
 fn nt_path_ascii_string(path: &NtPath) -> Option<String> {
     let mut out = String::new();
     for unit in path.to_units() {
@@ -10453,21 +10446,41 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
-/// Pass a power request, or a PnP request without pointers, to a device that another driver
-/// owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it was.
+/// Pass a power request, or a PnP request that `is_lower_pnp_control` accepts, to a device that
+/// another driver owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it
+/// was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
 ) -> Result<i32, i32> {
     // IoCallDriver publishes the exact target before the source-domain broker captures the
     // forwarded stack. The current-location cursor advances only after accepted entry.
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    let capabilities = match forwarded_capabilities(next) {
+        None => None,
+        Some(original) => {
+            let copy = pool_alloc(nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE as u64);
+            if copy == 0 {
+                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
+            }
+            core::ptr::copy_nonoverlapping(original as *const u8, copy as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+            Some((original, copy))
+        }
+    };
     let (label, status, accepted, token, _) = call_on4(
         (FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL << 12) | 4,
-        1, device, irp, 0,
+        1, device, irp, capabilities.map_or(0, |(_, copy)| copy),
     );
     if label != 0 || accepted > 1 || (accepted != 0 && token == 0) {
         crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 1, irp, label]);
+    }
+    if let Some((original, copy)) = capabilities {
+        if accepted != 0 {
+            core::ptr::copy_nonoverlapping(copy as *const u8, original as *mut u8,
+                nt_pnp_abi::DEVICE_CAPABILITIES_X64_SIZE);
+        }
+        pool_free(copy);
     }
     if accepted == 0 { return Err(status as u32 as i32); }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10487,12 +10500,24 @@ unsafe fn forward_hosted_lower_control(
     Ok(status as u32 as i32)
 }
 
+/// The `DEVICE_CAPABILITIES` that a forwarded capability query points to.
+unsafe fn forwarded_capabilities(stack: u64) -> Option<u64> {
+    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    (stack.major_function == major::IRP_MJ_PNP
+        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES
+        && stack.parameters[0] != 0)
+        .then_some(stack.parameters[0])
+}
+
 /// Whether a PnP request can go to another driver's device as a control request.
 unsafe fn is_lower_pnp_control(major: u64, stack: u64) -> bool {
-    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
-    major == IRP_MJ_PNP
-        && nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
-            &stack, 0, 0,
+    if major != IRP_MJ_PNP {
+        return false;
+    }
+    let location = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    forwarded_capabilities(stack).is_some()
+        || nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
+            &location, 0, 0, None,
         )
         .is_some()
 }
@@ -36685,6 +36710,10 @@ unsafe fn drain_hosted_work_queue_for_instance(
         let Some(pending) = admission.peek_ready() else {
             break;
         };
+        if driver_primary_busy(instance_index) {
+            // The entry stays in the driver's queue. A later pass, or the receive poll, finds it.
+            break;
+        }
         let head = pending.sequence();
         let slot = hosted_work_queue_slot(shared, head);
         let entry = hosted_work_queue_owner::QueueEntry {
@@ -39567,14 +39596,7 @@ fn register_fsd_trampolines() -> bool {
         "IoSetDeviceInterfaceState",
         s_io_set_device_interface_state as *const () as usize as u64,
     );
-    reg.bind(
-        "IoRegisterShutdownNotification",
-        s_io_register_shutdown_notification as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoUnregisterShutdownNotification",
-        s_io_unregister_shutdown_notification as *const () as usize as u64,
-    );
+    hosted_shutdown_notification::bind(reg);
     reg.bind(
         "IoAttachDeviceToDeviceStack",
         s_io_attach_device_to_device_stack as *const () as usize as u64,
@@ -53586,6 +53608,7 @@ unsafe fn drain_hosted_pnp_completions() -> usize {
             | HostedPnpTransactionPhase::DetachedDispatchInFlight
             | HostedPnpTransactionPhase::DetachedAckInFlight
             | HostedPnpTransactionPhase::DetachedAckRetry
+            | HostedPnpTransactionPhase::DetachedDispatchRetry
             | HostedPnpTransactionPhase::Terminal
             | HostedPnpTransactionPhase::Indeterminate => {
                 index += 1;
@@ -53651,6 +53674,7 @@ pub(crate) unsafe fn observe_hosted_pnp_start(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpStartObservation::AwaitingCompletion)
@@ -53996,6 +54020,24 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
     }) {
         retry_hosted_detached_pnp_ack(irp_id);
     }
+    if hosted_pnp_transactions_mut().iter().any(|transaction| {
+        transaction.irp_id == irp_id
+            && transaction.minor == expected_minor
+            && transaction.phase == HostedPnpTransactionPhase::DetachedDispatchRetry
+    }) {
+        return Ok(match resend_hosted_pnp_lifecycle(irp_id)? {
+            HostedPnpLifecycleOutcome::Complete { driver_status } => {
+                HostedPnpLifecycleObservation::Terminal { driver_status }
+            }
+            HostedPnpLifecycleOutcome::Pending { .. }
+            | HostedPnpLifecycleOutcome::RepairRequired { .. } => {
+                HostedPnpLifecycleObservation::AwaitingCompletion
+            }
+            HostedPnpLifecycleOutcome::Indeterminate { transport_status, .. } => {
+                HostedPnpLifecycleObservation::Indeterminate { transport_status }
+            }
+        });
+    }
     let transactions = hosted_pnp_transactions_mut();
     let index = transactions
         .iter()
@@ -54027,6 +54069,7 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpLifecycleObservation::AwaitingCompletion)
@@ -57187,6 +57230,8 @@ enum HostedPnpTransactionPhase {
     AwaitingCompletion,
     DetachedAckInFlight,
     DetachedAckRetry,
+    /// The driver was busy and never saw the request, which stays ready to send.
+    DetachedDispatchRetry,
     LifecycleCommittedAwaitingAck,
     PostPublicationRepair,
     Terminal,
@@ -59663,6 +59708,7 @@ fn hosted_pnp_phase_code(phase: HostedPnpTransactionPhase) -> u64 {
         HostedPnpTransactionPhase::PostPublicationRepair => 9,
         HostedPnpTransactionPhase::Terminal => 10,
         HostedPnpTransactionPhase::Indeterminate => 11,
+        HostedPnpTransactionPhase::DetachedDispatchRetry => 12,
     }
 }
 
@@ -60320,6 +60366,7 @@ pub(crate) unsafe fn print_hosted_pnp_enumeration_evidence() {
             HostedPnpTransactionPhase::AwaitingCompletion => b"awaiting-completion",
             HostedPnpTransactionPhase::DetachedAckInFlight => b"detached-ack",
             HostedPnpTransactionPhase::DetachedAckRetry => b"detached-ack-retry",
+            HostedPnpTransactionPhase::DetachedDispatchRetry => b"detached-dispatch-retry",
             HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck => b"lifecycle-ack",
             HostedPnpTransactionPhase::PostPublicationRepair => b"publication-repair",
             HostedPnpTransactionPhase::Indeterminate => b"indeterminate",
@@ -61439,6 +61486,12 @@ unsafe fn transition_hosted_pnp_transaction_phase(
         ) | (
             HostedPnpTransactionPhase::DetachedAckRetry,
             HostedPnpTransactionPhase::DetachedAckInFlight
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchInFlight,
+            HostedPnpTransactionPhase::DetachedDispatchRetry
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchRetry,
+            HostedPnpTransactionPhase::DetachedDispatchInFlight
         ) | (
             HostedPnpTransactionPhase::Dispatching,
             HostedPnpTransactionPhase::PostPublicationRepair
@@ -65662,6 +65715,8 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
             | HOSTED_DEVICE_OP_UNREGISTER_FILE_SYSTEM
+            | HOSTED_DEVICE_OP_REGISTER_SHUTDOWN
+            | HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN
             | HOSTED_DEVICE_OP_REPORT_POWER_STATE
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
             | HOSTED_DEVICE_OP_START_PACKET
@@ -65874,6 +65929,11 @@ pub(crate) fn service_hosted_device(
             Ok(()) => (STATUS_SUCCESS, 0, 0, 0),
             Err(status) => (status.raw(), 0, 0, 0),
         };
+    }
+    if op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN || op == HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN {
+        return hosted_shutdown_notification::service(
+            ch, op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN, pdo_object, arg2, arg3, active_reply_cap,
+        );
     }
     if op == HOSTED_DEVICE_OP_REFERENCE_BY_POINTER {
         hosted_driver_object_reference::trace_root_request(
@@ -74689,8 +74749,11 @@ pub(crate) unsafe fn service_hosted_lower_control_forward(
     operation: u64,
     address: u64,
     other: u64,
+    capabilities: u64,
 ) -> Option<(i32, bool)> {
-    hosted_lower_control_work::service(ch, reply_cap, badge, operation, address, other)
+    hosted_lower_control_work::service(
+        ch, reply_cap, badge, operation, address, other, capabilities,
+    )
 }
 
 /// Admit the retained class CONNECT transaction through its exact source and provider owners.
@@ -77144,17 +77207,30 @@ impl ProjectionBankAuthority<'_> {
     }
 }
 
-/// The driver's primary lane, if it is free for a control request.
-unsafe fn admit_device_projection_control(
-    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+/// The driver's primary lane, if the pump would let a new call enter it now.
+unsafe fn admissible_primary_route(
+    index: usize,
 ) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
     let route = hosted_ingress_sources::primary_route(index)
         .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
-        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+        Ok(Ok(())) => Ok(route),
+        Ok(Err(_)) => Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => Err(nt_status::NtStatus::INVALID_HANDLE),
     }
+}
+
+/// Whether an earlier call still holds the driver's primary lane. A lane that is gone or was
+/// replaced is not busy: a dispatch there must report what is wrong.
+unsafe fn driver_primary_busy(index: usize) -> bool {
+    admissible_primary_route(index) == Err(nt_status::NtStatus::DEVICE_BUSY)
+}
+
+/// The driver's primary lane, if it is free for a control request.
+unsafe fn admit_device_projection_control(
+    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
+    let route = admissible_primary_route(index)?;
     // A parked IRP can retain this bank even while its lane is unbound. Do not
     // write a projection request into that bank. Native admission still checks
     // the exact physical Reply before entering the new component call.
@@ -79906,6 +79982,36 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
         }
     }
 
+    send_hosted_pnp_lifecycle(irp_id, prepared, detached_provider)
+}
+
+/// Send a lifecycle request again that its driver was too busy to take.
+unsafe fn resend_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
+    let transaction = hosted_pnp_transactions_mut()
+        .iter_mut()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    let provider = transaction
+        .detached_provider
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    match transaction.detached_owner.take() {
+        Some(HostedDetachedPnpOwner::Prepared(prepared)) => {
+            send_hosted_pnp_lifecycle(irp_id, prepared, provider)
+        }
+        owner => {
+            transaction.detached_owner = owner;
+            Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
+unsafe fn send_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+    prepared: nt_io_manager::PreparedExternalPnpIrp,
+    detached_provider: HostedPnpPhysicalProvider,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
     transition_hosted_pnp_transaction_phase(
         irp_id,
         HostedPnpTransactionPhase::DetachedDispatchInFlight,
@@ -79968,14 +80074,16 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
     };
     let outcome = match finished {
         nt_io_manager::ExternalPnpFinishResult::Terminal(outcome) => outcome,
-        nt_io_manager::ExternalPnpFinishResult::NotEntered { status, prepared } => {
+        nt_io_manager::ExternalPnpFinishResult::NotEntered { prepared, .. } => {
             retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
                 .expect("unentered hosted lifecycle lost its transaction");
-            set_hosted_pnp_indeterminate(irp_id, status)
-                .expect("unentered hosted lifecycle lost its transaction");
-            return Ok(HostedPnpLifecycleOutcome::Indeterminate {
+            transition_hosted_pnp_transaction_phase(
+                irp_id,
+                HostedPnpTransactionPhase::DetachedDispatchRetry,
+            )
+            .expect("unentered hosted lifecycle lost its transaction");
+            return Ok(HostedPnpLifecycleOutcome::Pending {
                 irp_id: irp_id.raw(),
-                transport_status: status,
             });
         }
         nt_io_manager::ExternalPnpFinishResult::Retained(retained) => {

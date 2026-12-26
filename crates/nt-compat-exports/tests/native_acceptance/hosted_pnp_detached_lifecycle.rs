@@ -120,3 +120,31 @@ fn no_entry_ack_retry_keeps_exact_owner_and_provider_out_of_completion_drain() {
     );
     assert!(observe.contains("retry_hosted_detached_pnp_ack(irp_id)"));
 }
+
+#[test]
+fn a_busy_driver_leaves_the_lifecycle_request_ready_to_send_again() {
+    let send = between(
+        SOURCE,
+        "unsafe fn send_hosted_pnp_lifecycle(",
+        "/// Send a canonical `IRP_MN_START_DEVICE`",
+    );
+    let refused = between(send, "ExternalPnpFinishResult::NotEntered", "ExternalPnpFinishResult::Retained");
+    assert!(refused.contains("HostedDetachedPnpOwner::Prepared(prepared)"));
+    assert!(refused.contains("HostedPnpTransactionPhase::DetachedDispatchRetry"));
+    assert!(refused.contains("HostedPnpLifecycleOutcome::Pending"));
+    assert!(!refused.contains("set_hosted_pnp_indeterminate"));
+
+    // Only the owner that waits for the request sends it again, never the completion drain.
+    let observe = between(
+        SOURCE,
+        "pub(crate) unsafe fn observe_hosted_pnp_lifecycle(",
+        "pub(crate) unsafe fn abandon_pending_irp(",
+    );
+    assert!(observe.contains("resend_hosted_pnp_lifecycle(irp_id)"));
+    let drain = between(
+        SOURCE,
+        "unsafe fn drain_hosted_pnp_completions()",
+        "pub(crate) unsafe fn observe_hosted_pnp_start(",
+    );
+    assert!(!drain.contains("resend_hosted_pnp_lifecycle"));
+}
