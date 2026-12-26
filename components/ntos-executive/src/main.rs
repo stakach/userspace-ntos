@@ -23501,10 +23501,10 @@ fn count_live_driver_launch_shape(
     Some(shape)
 }
 
-/// NT loads every boot and system start driver. Name the ones this boot path leaves out, so a
-/// missing driver is not a silent one.
+/// NT loads every boot and system start driver. This plan leaves out those with no device yet and
+/// no hosted load group. One of them can still start later, when its device appears.
 fn trace_boot_driver_left_out(binding: &nt_config_client::DriverServiceBinding) {
-    print_str(b"[driver-launch] boot driver not started service=");
+    print_str(b"[driver-launch] boot driver not in the first plan service=");
     print_str(binding.service_name.as_bytes());
     print_str(b" group=");
     print_str(binding.load_order_group.as_deref().unwrap_or("-").as_bytes());
