@@ -57216,6 +57216,13 @@ unsafe fn advance_hosted_accepted_pdo_provider_stage(
                     AcceptedPdoPnpResult::Retained(retained)
                     | AcceptedPdoPnpResult::Rejected { retained, .. },
                 ) => HostedAcceptedPdoProviderStage::Retained(retained),
+                // The provider's lane was in use: the owner sends this same request again.
+                Ok(AcceptedPdoPnpResult::NotEntered {
+                    error: nt_pnp_manager::AcceptedPdoPnpError::Dispatch(
+                        nt_status::NtStatus::DEVICE_BUSY,
+                    ),
+                    prepared,
+                }) => HostedAcceptedPdoProviderStage::Prepared(prepared),
                 Ok(AcceptedPdoPnpResult::NotEntered { error, prepared }) => {
                     match prepared.discard(io_manager_mut()) {
                         AcceptedPdoPnpDiscard::Retired => HostedAcceptedPdoProviderStage::Indeterminate(
@@ -79710,6 +79717,16 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
     };
     let outcome = match finished {
         nt_io_manager::ExternalPnpFinishResult::Terminal(outcome) => outcome,
+        nt_io_manager::ExternalPnpFinishResult::NotEntered { status, prepared } => {
+            retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
+                .expect("unentered hosted lifecycle lost its transaction");
+            set_hosted_pnp_indeterminate(irp_id, status)
+                .expect("unentered hosted lifecycle lost its transaction");
+            return Ok(HostedPnpLifecycleOutcome::Indeterminate {
+                irp_id: irp_id.raw(),
+                transport_status: status,
+            });
+        }
         nt_io_manager::ExternalPnpFinishResult::Retained(retained) => {
             let (pending, transport_status) = match retained.outcome() {
                 ExternalPnpDispatchResult::Pending { .. } => (true, nt_status::NtStatus::PENDING),
@@ -80222,6 +80239,9 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
     });
     let outcome = match io_manager_mut().finish_external_pnp(returned) {
         Ok(nt_io_manager::ExternalPnpFinishResult::Terminal(outcome)) => outcome,
+        Ok(nt_io_manager::ExternalPnpFinishResult::NotEntered { status, prepared }) => {
+            return abort_hosted_start_before_entry(irp_id, prepared, status);
+        }
         Ok(nt_io_manager::ExternalPnpFinishResult::Retained(retained)) => {
             let (pending, transport_status) = match retained.outcome() {
                 ExternalPnpDispatchResult::Pending { .. } => (true, nt_status::NtStatus::PENDING),

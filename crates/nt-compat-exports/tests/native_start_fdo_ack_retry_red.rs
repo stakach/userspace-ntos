@@ -81,6 +81,7 @@ struct Terminal(u64);
 struct Retained(u64);
 enum StartFdoForwardResult {
     Terminal(Terminal), Retained(Retained), Rejected { retained: Retained, error: () },
+    NotEntered { error: () },
 }
 
 impl Returned {
