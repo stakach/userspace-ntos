@@ -158,6 +158,38 @@ class VerInputGateTests(unittest.TestCase):
                            b"C:\\Users\\User>ver.\n", b"")
                 self.assertFalse(ci_kvm_visual_proof.prove_ver_input(image).passed)
 
+    def test_the_cursor_may_end_one_row_above_the_text_box(self):
+        # KVM run 51958337026: the text box reached one pixel row below the cursor, and the
+        # window's left border read as "|".
+        width, height = 200, 60
+        left, bottom, right = 20, 40, 160
+        crop = (0, 0, width, height)
+        header = f"P6\n{width} {height}\n255\n".encode()
+
+        def frame(cursor_bottom):
+            pixels = bytearray(width * height * 3)
+            for y in range(cursor_bottom - 4, cursor_bottom):
+                for x in range(right - 8, right):
+                    pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] = b"\xff\xff\xff"
+            return header + bytes(pixels)
+
+        columns = ("level", "left", "top", "width", "height", "text")
+        row = ("5", left, bottom - 15, right - left, 15, "C:\\Users\\User>ver,")
+        boxes = "\n".join("\t".join(map(str, line)) for line in (columns, row)).encode()
+
+        def ocr(arguments, **_):
+            output = boxes if arguments[-1] == "tsv" else b"| C:\\Users\\User=ver\n"
+            return subprocess.CompletedProcess(arguments, 0, output, b"")
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("scripts.ci_kvm_visual_proof.subprocess.run", side_effect=ocr):
+            image = Path(directory) / "frame.ppm"
+            for above, accepted in ((0, True), (1, True), (2, False)):
+                with self.subTest(rows_above=above):
+                    image.write_bytes(frame(bottom - above))
+                    self.assertEqual(ci_kvm_visual_proof._block_cursor_after_ver(
+                        image, crop, image.read_bytes()), accepted)
+
 
 if __name__ == "__main__":
     unittest.main()
