@@ -19644,6 +19644,7 @@ impl ExecNtHandler {
             reply.send_attempted = true;
             None
         };
+        let caller = reply.reply_identity;
         self.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
             buffer,
             PendingStartDriverLoad::BatchDriving {
@@ -19655,7 +19656,7 @@ impl ExecNtHandler {
                 reply,
             },
         );
-        self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::ExistingSlot { slot });
+        self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::ExistingSlot { slot, reply: caller });
         self.pending_driver_start_entering = false;
         nt_status::NtStatus::PENDING.raw() as u32
     }

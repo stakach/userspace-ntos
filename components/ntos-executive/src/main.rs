@@ -25692,7 +25692,9 @@ struct PendingPnpSyscallReply {
 
 enum PendingDriverStartTransfer {
     /// The preallocated slot already owns the batch; only selector admission remains.
-    ExistingSlot { slot: usize },
+    /// A row already in its slot, and its caller's Reply. A redrive before the root's receive can
+    /// move the row on, so the slot alone does not say whose Reply it held.
+    ExistingSlot { slot: usize, reply: nt_component_suspension::RootReplyIdentity },
     Loading {
         slot: usize,
         operation: driver_launch::PendingDriverOperation,

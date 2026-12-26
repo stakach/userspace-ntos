@@ -15137,7 +15137,8 @@ unsafe fn pending_driver_start_transfer(
     transfer: PendingDriverStartTransfer,
 ) -> StartPublishedOwner {
     match transfer {
-        PendingDriverStartTransfer::ExistingSlot { slot } => return StartPublishedOwner::in_slot(nt_handler, slot),
+        PendingDriverStartTransfer::ExistingSlot { slot, reply } =>
+            return StartPublishedOwner::Slot { index: slot, reply },
         PendingDriverStartTransfer::Loading {
             slot, operation, spec, reservation, request, reply,
         } => {

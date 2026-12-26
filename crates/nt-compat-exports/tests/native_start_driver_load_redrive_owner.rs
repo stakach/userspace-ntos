@@ -322,7 +322,8 @@ fn transfer_fallback_preserves_owner_until_exact_reserved_cell_is_available() {
 /// Publish a START as the syscall tail does. The caller's Reply is still the root's selection.
 fn publish_existing(h:&mut ExecNtHandler,identity:u64)->StartPublishedOwner {
     root_reply_park::CURRENT.with(|current|current.set((identity,false)));
-    unsafe { pending_driver_start_transfer(h,PendingDriverStartTransfer::ExistingSlot {slot:0}) }
+    unsafe { pending_driver_start_transfer(h,PendingDriverStartTransfer::ExistingSlot {
+        slot:0,reply:nt_component_suspension::RootReplyIdentity(identity)}) }
 }
 /// The redrive before admission rotated the selector to a free Reply.
 fn select_free_reply() { root_reply_park::CURRENT.with(|current|current.set((900,true))); }
@@ -335,6 +336,19 @@ fn a_batch_that_moved_to_the_start_table_does_not_stop_the_root() {
     let published=publish_existing(&mut h,121);
     assert_eq!(h.redrive(),1);
     assert!(matches!(h.pending_start_driver_loads[0],StartDriverLoadSlot::Reserved(_)));
+    assert!(!unsafe { published.admit_receive(&mut h) },"the caller's own Reply is still selected");
+    select_free_reply();
+    assert!(unsafe { published.admit_receive(&mut h) });
+}
+#[test]
+fn a_batch_that_moved_before_its_publication_does_not_stop_the_root() {
+    let mut h=ExecNtHandler::new();
+    let reservation=h.pending_driver_starts.reserve().unwrap();
+    h.cell(PendingStartDriverLoad::Unpublished(Some(pending(reservation,125))));
+    // The syscall epilogue drives the row before the tail publishes the transfer.
+    assert_eq!(h.redrive(),1);
+    assert!(matches!(h.pending_start_driver_loads[0],StartDriverLoadSlot::Reserved(_)));
+    let published=publish_existing(&mut h,125);
     assert!(!unsafe { published.admit_receive(&mut h) },"the caller's own Reply is still selected");
     select_free_reply();
     assert!(unsafe { published.admit_receive(&mut h) });

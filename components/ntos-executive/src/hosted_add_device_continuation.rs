@@ -503,7 +503,7 @@ pub(crate) unsafe fn call_add_device_for_driver_progress<H, C>(
     hardware_ids: &[H],
     compatible_ids: &[C],
     pdo_description: HostedPdoDescription,
-) -> HostedAddDeviceProgress
+) -> Result<HostedAddDeviceProgress, AddDeviceNotAdmitted>
 where H: AsRef<str>, C: AsRef<str>,
 {
     let bus_information = pdo_description.bus_information.clone();
@@ -533,7 +533,7 @@ where H: AsRef<str>, C: AsRef<str>,
     })();
     let pdo_device_id = match setup {
         Ok(pdo) => pdo,
-        Err(status) => return HostedAddDeviceProgress::Completed(Err(status)),
+        Err(status) => return Ok(HostedAddDeviceProgress::Completed(Err(status))),
     };
     call_add_device_for_existing_pdo_progress(
         driver_id, class_guid, driver_key, linkage_export, instance_path,
@@ -548,18 +548,18 @@ pub(crate) unsafe fn call_add_device_for_bus_pdo_progress(
     linkage_export: Option<&str>,
     instance_path: &str,
     pdo_device_id: u64,
-) -> HostedAddDeviceProgress {
+) -> Result<HostedAddDeviceProgress, AddDeviceNotAdmitted> {
     if hosted_bus_reported_device_id(instance_path) != Some(pdo_device_id) {
-        return HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        return Ok(HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)));
     }
     let devnode_id = match hosted_pnp_manager_mut().devnode_for_pdo(pdo_device_id) {
         Some(id) => id,
-        None => return HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)),
+        None => return Ok(HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST))),
     };
     if !hosted_pnp_manager_mut().instance_id(devnode_id)
         .is_some_and(|value| value.eq_ignore_ascii_case(instance_path))
     {
-        return HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        return Ok(HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)));
     }
     let (bus_information, pdo_address) = match hosted_pnp_manager_mut()
         .enumerated_pdo_properties(pdo_device_id)
@@ -570,7 +570,7 @@ pub(crate) unsafe fn call_add_device_for_bus_pdo_progress(
                 .map(|capabilities| capabilities.address)
                 .unwrap_or(nt_pnp_manager::DEVICE_ADDRESS_UNAVAILABLE),
         ),
-        None => return HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)),
+        None => return Ok(HostedAddDeviceProgress::Completed(Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST))),
     };
     call_add_device_for_existing_pdo_progress(
         driver_id, class_guid, driver_key, linkage_export, instance_path,
@@ -653,6 +653,11 @@ pub(crate) struct HostedAddDeviceContinuation {
     undeposited_terminal: Option<Result<AddDeviceDispatchResult, nt_status::NtStatus>>,
     undeposited_projection_terminal: Option<Result<u64, nt_status::NtStatus>>,
 }
+
+/// Another operation of the same driver holds what an AddDevice needs. Nothing entered the
+/// driver, so the device keeps its turn and asks again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AddDeviceNotAdmitted;
 
 #[must_use = "an AddDevice yield or refusal still owns its physical transaction"]
 pub(crate) enum HostedAddDeviceProgress {

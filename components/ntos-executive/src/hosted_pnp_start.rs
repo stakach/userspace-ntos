@@ -3102,24 +3102,9 @@ where
     match resource_plan.interrupt_route_admission() {
         crate::hosted_pci_topology::HostedPciInterruptRouteAdmission::Current => {}
         crate::hosted_pci_topology::HostedPciInterruptRouteAdmission::Pending => {
-            return match resource_plan.release_context_lease() {
-                Ok(()) => HostedPnpDevnodeProgress::ResourceAdmissionPending,
-                Err(status) => {
-                    report.attempted += 1;
-                    record_terminal_start_failure(report, status);
-                    print_resource_preparation_failure(
-                        options.trace,
-                        service_name,
-                        devnode.instance_id,
-                        status,
-                    );
-                    HostedPnpDevnodeProgress::Terminal {
-                        device_id: 0,
-                        status,
-                        receipt: None,
-                    }
-                }
-            };
+            return await_admission(
+                resource_plan, service_name, devnode.instance_id, options, report,
+            );
         }
         crate::hosted_pci_topology::HostedPciInterruptRouteAdmission::Blocked(status) => {
             let status = resource_plan
@@ -3185,24 +3170,9 @@ where
             ) {
                 Ok(()) => {}
                 Err(nt_status::NtStatus::DEVICE_BUSY) => {
-                    return match resource_plan.release_context_lease() {
-                        Ok(()) => HostedPnpDevnodeProgress::ResourceAdmissionPending,
-                        Err(status) => {
-                            report.attempted += 1;
-                            record_terminal_start_failure(report, status);
-                            print_resource_preparation_failure(
-                                options.trace,
-                                service_name,
-                                devnode.instance_id,
-                                status,
-                            );
-                            HostedPnpDevnodeProgress::Terminal {
-                                device_id: 0,
-                                status,
-                                receipt: None,
-                            }
-                        }
-                    };
+                    return await_admission(
+                        resource_plan, service_name, devnode.instance_id, options, report,
+                    );
                 }
                 Err(status) => {
                     let status = resource_plan
@@ -3239,13 +3209,12 @@ where
             return HostedPnpDevnodeProgress::Terminal { device_id: 0, status, receipt: None };
         }
     };
-    report.attempted += 1;
     let reused_stack = options.reuse_existing_stack || existing_stack.is_some();
     let add_device = if options.reuse_existing_stack {
-        driver_launch::HostedAddDeviceProgress::Completed(
-            driver_launch::hosted_function_device_id_for_instance(devnode.instance_id, driver_id))
+        Ok(driver_launch::HostedAddDeviceProgress::Completed(
+            driver_launch::hosted_function_device_id_for_instance(devnode.instance_id, driver_id)))
     } else if let Some(device_id) = existing_stack {
-        driver_launch::HostedAddDeviceProgress::Completed(Ok(device_id))
+        Ok(driver_launch::HostedAddDeviceProgress::Completed(Ok(device_id)))
     } else {
         match bus_pdo {
             Some(pdo_device_id) => driver_launch::call_add_device_for_bus_pdo_progress(
@@ -3267,11 +3236,17 @@ where
                     devnode.compatible_ids,
                     pdo_description,
                 ),
-                None => driver_launch::HostedAddDeviceProgress::Completed(
-                    Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)),
+                None => Ok(driver_launch::HostedAddDeviceProgress::Completed(
+                    Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST))),
             },
         }
     };
+    let Ok(add_device) = add_device else {
+        return await_admission(
+            resource_plan, service_name, devnode.instance_id, options, report,
+        );
+    };
+    report.attempted += 1;
     match add_device {
         driver_launch::HostedAddDeviceProgress::Completed(result) =>
             finish_add_device_for_devnode(result, resource_plan, reused_stack,
@@ -3285,6 +3260,26 @@ where
             HostedPnpDevnodeProgress::AddDevicePending {
                 resource_plan, continuation, blocked, refusal,
             }
+        }
+    }
+}
+
+/// Nothing entered a driver for this devnode, and what it needs is in use. It keeps its place in
+/// the batch and prepares its resources again on the next drive.
+unsafe fn await_admission(
+    resource_plan: PreparedHostedResourcePlan,
+    service_name: &str,
+    instance_id: &str,
+    options: HostedPnpStartOptions,
+    report: &mut HostedPnpStartReport,
+) -> HostedPnpDevnodeProgress {
+    match resource_plan.release_context_lease() {
+        Ok(()) => HostedPnpDevnodeProgress::ResourceAdmissionPending,
+        Err(status) => {
+            report.attempted += 1;
+            record_terminal_start_failure(report, status);
+            print_resource_preparation_failure(options.trace, service_name, instance_id, status);
+            HostedPnpDevnodeProgress::Terminal { device_id: 0, status, receipt: None }
         }
     }
 }
