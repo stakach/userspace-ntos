@@ -70,11 +70,9 @@ impl CapturedLowerFileLifecycle {
         let record = io.irp(outer).ok_or(CaptureError::InvalidSourceIrp)?;
         if record.file_id != Some(self.file_id())
             || record.origin_major != self.major
-            || io.top_of_device_stack(record.origin_device_id).ok()
-                != Some(self.source_device.device_id())
+            || !io.passes_file_request_on(record, self.source_device.device_id())
             || record.current_stack().is_none_or(|stack| {
                 stack.major != self.major || stack.file_id != Some(self.file_id())
-                    || stack.device_id != self.source_device.device_id()
             })
         {
             return Err(CaptureError::InvalidSourceIrp);
@@ -296,12 +294,6 @@ pub(super) unsafe fn capture(
                 .hosted_file_identity_at_address(domain, stack.file_object.0)
                 .map_err(|_| CaptureError::InvalidFile)?
                 .ok_or(CaptureError::InvalidFile)?;
-            let io = io_manager_mut();
-            let file_device = io.file(file_identity.file_id())
-                .map(|file| file.device_id).ok_or(CaptureError::InvalidFile)?;
-            if io.top_of_device_stack(file_device).ok() != Some(source_device.device_id()) {
-                return Err(CaptureError::InvalidFile);
-            }
             let mut lease = io_manager_mut().lease_hosted_file_identity(file_identity)
                 .map_err(|_| CaptureError::InvalidFile)?;
             let reference = match io_manager_mut().retain_file_reference(file_identity.file_id()) {

@@ -21,7 +21,8 @@ pub(crate) enum EnrollmentPhase {
 pub(crate) struct Enrollment {
     pub physical: PhysicalSource,
     pub cnode: u64,
-    pub reply: u64,
+    /// The Reply object the lane started with. It gets another when its own is kept for a wait.
+    pub first_reply: u64,
     pub route: Option<PeerRoute>,
     pub phase: EnrollmentPhase,
     instance: usize,
@@ -260,7 +261,7 @@ unsafe fn enroll(
         rows.push(Enrollment {
             physical,
             cnode,
-            reply,
+            first_reply: reply,
             route: None,
             phase: EnrollmentPhase::Entered,
             instance: instance_index,

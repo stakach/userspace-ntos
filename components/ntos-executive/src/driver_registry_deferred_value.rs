@@ -27,7 +27,7 @@ pub(super) unsafe fn route(
     let Some((_instance, inst)) = instance_for_pump_channel(channel, active_reply_cap) else {
         return Some(ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0)));
     };
-    let arg = inst.exec_arg_va;
+    let arg = unsafe { hosted_lane_window::executive_arg(channel.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return Some(ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0)));
     }

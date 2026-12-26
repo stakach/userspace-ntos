@@ -43,8 +43,8 @@ pub(super) extern "win64" fn set(
         };
         if !valid { return STATUS_INVALID_PARAMETER; }
         let _guard = component_device_reply_lock();
-        core::ptr::copy_nonoverlapping(key_bytes.as_ptr(), FSD_ARG_VADDR as *mut u8, 20);
-        copy_bytes_unchecked(FSD_ARG_VADDR + PROPERTY_DATA_OFFSET, data, size as u64);
+        core::ptr::copy_nonoverlapping(key_bytes.as_ptr(), hosted_lane_window::component_arg() as *mut u8, 20);
+        copy_bytes_unchecked(hosted_lane_window::component_arg() + PROPERTY_DATA_OFFSET, data, size as u64);
         let (info, status, _, _, _) = call_on4_raw(
             (FSD_SERVICE_PROPERTY_WRITE_LABEL << 12) | 4,
             pdo, (u64::from(lcid) << 32) | u64::from(flags),
@@ -72,10 +72,11 @@ pub(crate) fn service(
     }
     let Ok((index, inst, device_id)) = authenticated_hosted_pdo(ch, pdo, reply_cap)
     else { return STATUS_ACCESS_DENIED; };
-    if hosted_driver_caller(index, inst, badge).is_none() || inst.exec_arg_va == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+    if hosted_driver_caller(index, inst, badge).is_none() || arg == 0 {
         return STATUS_ACCESS_DENIED;
     }
-    let key = unsafe { read_unaligned(inst.exec_arg_va as *const [u8; 20]) };
+    let key = unsafe { read_unaligned(arg as *const [u8; 20]) };
     if key[..16] != DEVICE_FMTID { return STATUS_NOT_SUPPORTED; }
     let pid = u32::from_le_bytes(key[16..20].try_into().unwrap());
     let Ok(property_type) = u32::try_from(property_type) else { return STATUS_INVALID_PARAMETER; };
@@ -94,7 +95,7 @@ pub(crate) fn service(
         String::from(source)
     };
     let bytes = unsafe {
-        core::slice::from_raw_parts((inst.exec_arg_va + PROPERTY_DATA_OFFSET) as *const u8, size as usize)
+        core::slice::from_raw_parts((arg + PROPERTY_DATA_OFFSET) as *const u8, size as usize)
     };
     unsafe { crate::config_manager_set_device_devprop(&path, DEVICE_FMTID, pid, property_type, bytes) }
         .map(|()| STATUS_SUCCESS)

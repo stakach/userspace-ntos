@@ -22,10 +22,10 @@ pub(super) extern "win64" fn create(name: u64, initialize: u64) -> i32 {
             return STATUS_INVALID_PARAMETER;
         };
         let _guard = component_device_reply_lock();
-        write_volatile(FSD_ARG_VADDR as *mut u16, length as u16);
+        write_volatile(hosted_lane_window::component_arg() as *mut u16, length as u16);
         for index in 0..length / 2 {
             let unit = read_unaligned((source + index as u64 * 2) as *const u16);
-            write_volatile((FSD_ARG_VADDR + NAME_BYTES_OFFSET + index as u64 * 2) as *mut u16, unit);
+            write_volatile((hosted_lane_window::component_arg() + NAME_BYTES_OFFSET + index as u64 * 2) as *mut u16, unit);
         }
         let (info, status, _, _, _) = call_on4_raw(
             (FSD_SERVICE_CREATE_DRIVER_LABEL << 12) | 1,
@@ -47,16 +47,17 @@ pub(crate) fn service(
     let Some((index, inst)) = instance_for_pump_channel(ch, reply_cap) else {
         return STATUS_ACCESS_DENIED;
     };
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if hosted_driver_caller(index, inst, badge).is_none()
         || callback_rva >= inst.image_frames.saturating_mul(0x1000)
-        || inst.exec_arg_va == 0
+        || arg == 0
     { return STATUS_ACCESS_DENIED; }
-    let len = unsafe { read_volatile(inst.exec_arg_va as *const u16) as usize };
+    let len = unsafe { read_volatile(arg as *const u16) as usize };
     if len == 0 || len % 2 != 0 || len > NAME_CAP * 2 { return STATUS_INVALID_PARAMETER; }
     let mut path = String::new();
     if path.try_reserve_exact(len / 2).is_err() { return STATUS_INSUFFICIENT_RESOURCES; }
     for offset in (0..len).step_by(2) {
-        let unit = unsafe { read_volatile((inst.exec_arg_va + NAME_BYTES_OFFSET + offset as u64) as *const u16) };
+        let unit = unsafe { read_volatile((arg + NAME_BYTES_OFFSET + offset as u64) as *const u16) };
         if unit == 0 || unit > 0x7f { return STATUS_NOT_SUPPORTED; }
         path.push(char::from(unit as u8));
     }

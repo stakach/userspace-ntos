@@ -62,9 +62,9 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
         fixture.push('\n');
     }
     fixture.push_str("}\nimpl NativeContinuation {\n");
-    fixture.push_str(&item(DRIVER, "pub(super) unsafe fn ready_scheduler_restore_generation(", "\n    }\n"));
+    fixture.push_str(&item(DRIVER, "pub(super) unsafe fn ready_continuation_identity(", "\n    }\n"));
     fixture.push_str("\n}\nimpl Continuation {\n");
-    fixture.push_str(&item(DISPATCH, "pub(super) unsafe fn ready_scheduler_restore_generation(", "\n    }\n"));
+    fixture.push_str(&item(DISPATCH, "pub(super) unsafe fn ready_continuation_identity(", "\n    }\n"));
     fixture.push_str("\n}\n");
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-plain-restore-ready-{}-{}",std::process::id(),
@@ -241,6 +241,13 @@ enum HostedPumpRestore{
 }
 // The native continuation owns only SchedulerYieldRetained in this fixture. Other
 // variants exist for the actual shared channel selector, never as fictitious ready work.
+impl HostedPumpRestore{
+    // The real selector is covered by `native_kept_start_wait_ready.rs`.
+    fn ready_service_wait(&self)->Option<Wait>{match self{
+        Self::ParkedDispatchWait(pending)|Self::NestedAcknowledgedWait(pending)=>pending.retryable.then_some(pending.wait),
+        _=>None}}
+}
+mod component_scheduler{pub(crate) fn service_wait_identity(wait:crate::Wait)->u64{wait.token}}
 struct NativeContinuation{pump:Option<HostedPumpRestore>}
 impl NativeContinuation{
     fn pending(&self)->&PendingSchedulerYield{
@@ -336,7 +343,7 @@ mod driver_launch{
     pub fn with_service_continuations<T>(f:impl FnOnce(&mut Svc)->T)->T{f(services())}
     pub unsafe fn redrive_plain_file_pumps()->usize{redrive_plain_suspended_pumps()}
     pub(crate) use crate::plain_file_restore_ready_identity;
-    pub fn kept_start_receive_ready_identity()->Option<u64>{None}
+    pub fn kept_receive_ready_identity()->Option<u64>{None}
 }
 struct ExecNtHandler;
 struct ParkedTurns;
@@ -388,6 +395,21 @@ fn pending_mut(id:u64)->&'static mut PendingSchedulerYield{
     let Some(Payload::PumpSuspended(pump))=row(id).payload.as_mut() else{panic!()};
     pump.continuation.native.pending_mut()
 }
+#[test]
+fn a_plain_row_whose_parked_wait_holds_its_next_message_requests_one_poll(){unsafe{
+    reset();install_file(101,TICKET);
+    let wait=Wait{route:71,dispatch:81,reply:1071,token:5};
+    let entered=pending_mut(101).entered;
+    let mut wake=ParkedTurnWake::new();let epoch=WakeEpochs::default();wake.observe_park(epoch);
+    let mut keep=|retryable|{
+        let Some(Payload::PumpSuspended(pump))=row(101).payload.as_mut() else{panic!()};
+        pump.continuation.native.pump=Some(HostedPumpRestore::ParkedDispatchWait(PendingWait{entered,wait,retryable}));
+    };
+    keep(false);assert_eq!(ready(),ReadyNow::NONE);
+    keep(true);
+    assert!(matches!(wake.before_receive(epoch,ready()),ParkedReceive::Poll(_)));
+    assert_eq!(wake.before_receive(epoch,ready()),ParkedReceive::Block);
+}}
 #[test]
 fn older_late_ready_and_removal_change_the_exact_set_identity(){unsafe{
     reset();

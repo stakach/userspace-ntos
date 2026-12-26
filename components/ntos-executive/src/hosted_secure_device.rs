@@ -56,10 +56,10 @@ pub(super) extern "win64" fn io_create_device_secure(
         }
         let _reply_guard = component_device_reply_lock();
         let header = DeviceSecurityHeader { form, length: length as u32 }.encode();
-        core::ptr::copy_nonoverlapping(header.as_ptr(), FSD_ARG_VADDR as *mut u8, header.len());
+        core::ptr::copy_nonoverlapping(header.as_ptr(), hosted_lane_window::component_arg() as *mut u8, header.len());
         core::ptr::copy_nonoverlapping(
             source as *const u8,
-            (FSD_ARG_VADDR + DeviceSecurityHeader::SIZE as u64) as *mut u8,
+            (hosted_lane_window::component_arg() + DeviceSecurityHeader::SIZE as u64) as *mut u8,
             length,
         );
         create_component_device(
