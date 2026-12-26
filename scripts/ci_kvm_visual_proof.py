@@ -1016,7 +1016,7 @@ def prove_start_menu_dismissed(image):
 def prove_foreground_console_cleared(before, expected_before_sha256, image):
     """Require fresh desktop pixels where the proved startup console was painted.
 
-    These samples lie in the client area of both recorded console placements on
+    These samples lie in the client area of every recorded console placement on
     the pinned 1024x768 LiberNT desktop. The caller separately requires the
     console title to be absent from the same new frame. A missing OCR title by
     itself is never a close receipt: the console can be partly painted or its
@@ -1061,10 +1061,10 @@ def _foreground_console_samples(width, pixels):
         rgb = pixels[offset(x, y):offset(x, y) + 3]
         return 20 <= min(rgb) <= max(rgb) <= 60 and max(rgb) - min(rgb) <= 8
 
-    # The pinned console has appeared at two different heights. Find its title
-    # before sampling the client area relative to it.
+    # The window manager chooses where the console opens, the top edge of the
+    # screen included. Find its title before sampling the client relative to it.
     columns = (500, 600)
-    title_rows = [y for y in range(40, 200) if all(title_pixel(x, y) for x in columns)]
+    title_rows = [y for y in range(200) if all(title_pixel(x, y) for x in columns)]
     if not title_rows:
         return None
     title_y = title_rows[len(title_rows) // 2]
