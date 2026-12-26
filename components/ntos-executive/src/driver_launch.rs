@@ -10398,10 +10398,6 @@ unsafe fn forward_hosted_lower_control(
     // The provider terminal has already been copied into the pinned source packet. The
     // callback may call IoFreeIrp; the service retains its source pin until the second ACK.
     let _completion = complete_hosted_irp_with_owner(irp);
-    if !hosted_lower_control_work::mark_native_completion(irp, token) {
-        crate::provider_bugcheck::report(0xc4,
-            [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 3, irp, token]);
-    }
     let (ack_label, ack_status, _, _, _) = call_on4(
         (FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL << 12) | 4,
         2, irp, token, 0,

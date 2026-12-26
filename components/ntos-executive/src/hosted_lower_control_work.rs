@@ -583,6 +583,7 @@ pub(super) unsafe fn redrive_nested_ready() -> nt_component_suspension::NestedCh
     redrive_one(true)
 }
 
+/// A second authenticated Call proves that the source's completion routines have returned.
 pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
     badge: u64, source_irp: u64, token: u64) -> Option<i32> {
     let Some((_, source_instance)) = instance_for_pump_channel(ch, reply_cap) else { return Some(HANDLE); };
@@ -593,7 +594,7 @@ pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap
     }
     let Some(work) = (&mut *core::ptr::addr_of_mut!(WORK))[index].as_mut() else { return Some(INVALID); };
     if work.ack.is_some() || work.token != token || !work.reply_entered
-        || !work.source_published || !work.native_completed || work.terminal.is_none()
+        || !work.source_published || work.native_completed || work.terminal.is_none()
         || crate::provider_registry_caller::resolve(ch) != Ok(work.caller)
         || work.source.validate_source().is_err() {
         return Some(INVALID);
@@ -602,6 +603,7 @@ pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap
         work.route, work.dispatch, work.reply, work.token), Ok(true)) {
         return Some(BUSY);
     }
+    work.native_completed = true;
     let route = match runtime::channel_route(ch) {
         Ok(Some(route)) if route == work.route => route,
         _ => return Some(HANDLE),
@@ -615,27 +617,6 @@ pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap
     runtime::park_retained_service(route, token).expect("lower control ACK Reply admission");
     work.ack = Some(Ack { route, dispatch, reply, token, reply_entered: false });
     None
-}
-
-/// Called only by the local IofCallDriver adapter after the native completion walker returns.
-/// This evidence is separate from the source-visible token, which a driver can read.
-pub(super) unsafe fn mark_native_completion(source_irp: u64, token: u64) -> bool {
-    let mut matches = (&*core::ptr::addr_of!(WORK)).iter().enumerate()
-        .filter_map(|(index, row)| row.as_ref().filter(|work|
-            work.source.source_irp_address() == source_irp && work.token == token)
-            .map(|_| index));
-    let Some(index) = matches.next() else { return false; };
-    if matches.next().is_some() { return false; }
-    if (&*core::ptr::addr_of!(EXECUTING)).iter().any(|(active, _, _)| *active == index) {
-        return false;
-    }
-    let work = (&mut *core::ptr::addr_of_mut!(WORK))[index].as_mut().unwrap();
-    if work.native_completed || !work.reply_entered || !work.source_published
-        || work.terminal.is_none() || work.source.validate_source().is_err() {
-        return false;
-    }
-    work.native_completed = true;
-    true
 }
 
 pub(super) unsafe fn service(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
