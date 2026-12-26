@@ -60418,7 +60418,7 @@ pub(crate) unsafe fn complete_hosted_critical_child_start(
 ) {
     // The claim retires here, so this is the only record of a critical device that did not start.
     if (status as i32) < 0 {
-        print_str(b"[pnp-critical-start] failed status=0x");
+        print_str(b"[pnp-critical-start] failed status=");
         print_hex(status);
         print_str(b"\n");
     }
