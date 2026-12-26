@@ -8,6 +8,8 @@ EXPORTS
     NtSetSecurityObject
     NtFsControlFile
     NtDeviceIoControlFile
+    NtNotifyChangeDirectoryFile
+    RtlQueryInformationActivationContext
     NtSetInformationThread
     NtOpenThreadToken
     NtQueryInformationToken

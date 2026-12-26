@@ -113,6 +113,8 @@ struct CompletedDirectory {
 mod directory_query;
 #[path = "mounted_directory_source.rs"]
 mod directory_source;
+#[path = "mounted_directory_notify.rs"]
+mod directory_notify;
 
 // Directory and installed-file handles encode a 16-bit slot index plus a 16-bit generation.
 // This is the identity-schema ceiling, not an eagerly allocated resource reservation.
@@ -169,6 +171,7 @@ pub(crate) struct MountedVolumeBackend {
     directory_completions: Vec<CompletedDirectory>,
     pending_basic: Vec<MountedBasicSet>,
     paging_files: PagingFiles,
+    watches: nt_fs::LayeredWatches,
     information_refusals: InformationRefusals,
 }
 
@@ -190,6 +193,7 @@ impl MountedVolumeBackend {
             directory_completions: Vec::new(),
             pending_basic: Vec::new(),
             paging_files: PagingFiles::new(disk_files),
+            watches: nt_fs::LayeredWatches::new(),
             information_refusals: InformationRefusals::default(),
         }
     }
@@ -1756,6 +1760,7 @@ impl MountedVolumeBackend {
                 .directory_open = None;
         }
         let file_id = irp.file_id.ok_or(NtStatus::INVALID_PARAMETER)?;
+        self.watches.cleanup_file(file_id.raw());
         if let nt_fs::LayeredOpenSource::Overlay {
             file_id: overlay_file,
         } = self
@@ -1856,7 +1861,7 @@ impl DriverDispatchBackend for MountedVolumeBackend {
             }
             major::IRP_MJ_QUERY_VOLUME_INFORMATION => self.query_volume_information(ctx, irp),
             major::IRP_MJ_FILE_SYSTEM_CONTROL => self.filesystem_control(ctx, irp),
-            major::IRP_MJ_DIRECTORY_CONTROL => self.query_directory(ctx, irp),
+            major::IRP_MJ_DIRECTORY_CONTROL => self.directory_control(ctx, irp),
             major::IRP_MJ_CLEANUP => self.cleanup_or_close(irp, false),
             major::IRP_MJ_CLOSE => self.cleanup_or_close(irp, true),
             _ => Err(NtStatus::NOT_SUPPORTED),
@@ -1864,6 +1869,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
     }
 
     fn cancel_irp(&mut self, irp_id: IrpId) -> Result<(), NtStatus> {
+        if self.watches.cancel(irp_id.raw()) {
+            return Ok(());
+        }
         self.cancel_basic(irp_id)
     }
 
@@ -1873,6 +1881,7 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         progress += self.service_resolved_directory();
         progress += self.service_basic();
         progress += self.service_paging_files();
+        progress += self.service_watches();
         let pending_position = self.read_completions.borrow().pending_position();
         if let Some((irp, open, next)) = pending_position {
             if let Ok(entry) = self.shares.get_mut(open) {
@@ -1899,6 +1908,14 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         }
         if let Some(completion) = self.poll_paging_file_completion() {
             return Some(completion);
+        }
+        if let Some((irp, status, transferred)) = self.watches.next_completion() {
+            return Some(DriverCompletion {
+                irp_id: IrpId(irp),
+                status: NtStatus(status as i32),
+                information: transferred as u64,
+                file_context: None,
+            });
         }
         self.read_completions.borrow_mut().next_completion().map(|(irp, status, transferred)| DriverCompletion {
             irp_id: IrpId(irp),
@@ -1927,6 +1944,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         if let Some(copied) = self.copy_paging_file_output(irp_id, offset, output) {
             return copied;
         }
+        if let Some(copied) = self.watches.copy(irp_id.raw(), offset, output) {
+            return Ok(copied);
+        }
         self.read_completions.borrow().copy(irp_id.raw(), offset, output)
             .map_err(|_| NtStatus::INVALID_PARAMETER)
     }
@@ -1946,6 +1966,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         }
         if let Some(acknowledged) = self.acknowledge_paging_file(irp_id) {
             return acknowledged;
+        }
+        if self.watches.acknowledge(irp_id.raw()) {
+            return Ok(());
         }
         self.read_completions.borrow_mut().ack(irp_id.raw())
             .map_err(|_| NtStatus::INVALID_PARAMETER)
