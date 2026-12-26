@@ -42,7 +42,7 @@ pub(crate) unsafe fn report(code: u32, parameters: [u64; 4]) -> ! {
 unsafe fn trace_stack() {
     let Some(stack) = driver_launch::current_component_stack() else { return };
     let text = allocator::executive_text();
-    print_str(b"[provider-bugcheck] stack=");
+    print_str(b"[provider-stack]");
     let code = stack.step_by(8)
         .map(|slot| core::ptr::read_volatile(slot as *const u64))
         .filter(|word| driver_launch::FSD_IMAGE_LANE.contains(word)

@@ -1644,6 +1644,7 @@ fn retire_allocation_inner(
     } else { None };
     if op == 3 && pool_identity.is_none() {
         // Nothing is allocated there: the block was already freed, or never was one.
+        unsafe { trace_free_of_unallocated(inst.exec_pool_va, component_address); }
         return (STATUS_INVALID_HANDLE, 0, 0);
     }
     // Refuse before prepare_driver_free changes a registered source-IRP row. The common

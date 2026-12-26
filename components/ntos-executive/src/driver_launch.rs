@@ -3853,12 +3853,14 @@ pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
 }
 
 /// Push one exact allocation base back onto the free list, rejecting invalid and duplicate frees.
+#[track_caller]
 unsafe fn pool_free(p: u64) {
     let _guard = component_pool_lock();
     let _ = pool_free_locked(p);
 }
 
 /// The constructor owner uses this only after root proves publication never acquired the block.
+#[track_caller]
 unsafe fn pool_free_exact(p: u64, generation: u64) -> bool {
     let _guard = component_pool_lock();
     generation != 0
@@ -3873,6 +3875,7 @@ unsafe fn component_pool_allocation_generation(p: u64) -> Option<u64> {
     (generation != 0).then_some(generation)
 }
 
+#[track_caller]
 unsafe fn pool_free_locked(p: u64) -> bool {
     POOL_CALLS += 1;
     if POOL_CALLS % 16384 == 0 {
@@ -3883,7 +3886,7 @@ unsafe fn pool_free_locked(p: u64) -> bool {
         print_str(b"\n");
     }
     use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
-    match hosted_pool_arena(FSD_POOL_VADDR).free(p) {
+    match hosted_pool_free_locked(FSD_POOL_VADDR, p) {
         Ok(()) => true,
         Err(HostedPoolFreeError::AlreadyFree) => {
             if FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -4767,6 +4770,43 @@ unsafe fn hosted_pool_arena(
     )
 }
 
+const _: () = assert!(nt_io_manager::hosted_pool_history::HISTORY_END <= POOL_DATA_OFF);
+
+/// Free a block and record who did, for a later free of the same block. Both views do this.
+#[track_caller]
+unsafe fn hosted_pool_free_locked(
+    pool_view_base: u64,
+    address: u64,
+) -> Result<(), nt_io_manager::hosted_pool_arena::HostedPoolFreeError> {
+    hosted_pool_arena(pool_view_base).free(address)?;
+    nt_io_manager::hosted_pool_history::record_free(
+        &mut HostedPoolView(pool_view_base),
+        address,
+        core::ptr::from_ref(core::panic::Location::caller()) as u64,
+    );
+    Ok(())
+}
+
+/// A driver freed what is not allocated. Say who freed it before. The pool lock is held.
+unsafe fn trace_free_of_unallocated(pool_view_base: u64, address: u64) {
+    print_str(b"[pool-free-unallocated] address=0x");
+    print_hex64(address);
+    match nt_io_manager::hosted_pool_history::last_free(&HostedPoolView(pool_view_base), address) {
+        Some((by, age)) => {
+            // SAFETY: only `hosted_pool_free_locked` records, and only static locations.
+            let by = &*(by as *const core::panic::Location<'static>);
+            print_str(b" freed-by=");
+            print_str(by.file().as_bytes());
+            print_str(b":");
+            print_u64(by.line() as u64);
+            print_str(b" frees-ago=");
+            print_u64(age);
+        }
+        None => print_str(b" no-recent-free"),
+    }
+    print_str(b"\n");
+}
+
 fn component_pool_end() -> u64 {
     FSD_POOL_VADDR + FSD_POOL_FRAMES * 0x1000
 }
@@ -4987,12 +5027,13 @@ unsafe fn hosted_pool_alloc_locked(pool_view_base: u64, size: u64) -> Option<u64
     }
 }
 
+#[track_caller]
 unsafe fn hosted_instance_pool_free_unlocked(inst: DriverInstance, p: u64) -> bool {
     if hosted_mmio_broker::hosted_pool_owned_mmio::has_source_rows(inst, p) {
         return false;
     }
     use nt_io_manager::hosted_pool_arena::HostedPoolFreeError;
-    match hosted_pool_arena(inst.exec_pool_va).free(p) {
+    match hosted_pool_free_locked(inst.exec_pool_va, p) {
         Ok(()) => true,
         Err(HostedPoolFreeError::AlreadyFree) => {
             FSD_POOL_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
@@ -5011,6 +5052,7 @@ unsafe fn hosted_instance_pool_free_unlocked(inst: DriverInstance, p: u64) -> bo
     }
 }
 
+#[track_caller]
 unsafe fn hosted_instance_pool_free(inst: DriverInstance, p: u64) -> bool {
     let Ok(_projection) = hosted_device_allocations::generic_free_admission(inst, p) else { return false; };
     let Some(_guard) = hosted_instance_pool_lock(inst.exec_pool_va) else {
@@ -5031,6 +5073,7 @@ unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
     }
 }
 
+#[track_caller]
 unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, p: u64) -> bool {
     if p == 0 {
         return true;
