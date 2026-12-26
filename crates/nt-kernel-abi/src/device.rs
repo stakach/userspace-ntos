@@ -10,6 +10,7 @@ pub mod device_flags {
     pub const DO_EXCLUSIVE: u32 = 0x0000_0008;
     pub const DO_DIRECT_IO: u32 = 0x0000_0010;
     pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
+    pub const DO_SHUTDOWN_REGISTERED: u32 = 0x0000_0800;
 }
 
 /// `FILE_DEVICE_*` device types (subset).

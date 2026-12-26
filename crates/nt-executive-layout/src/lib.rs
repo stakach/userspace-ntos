@@ -353,6 +353,18 @@ pub mod root {
 pub mod component {
     use super::*;
 
+    /// A driver host's image, pool, stack, data and shared pages, and its exception snapshot.
+    pub const DRIVER_FIXED: Region = Region::spanning(
+        "driver fixed mappings",
+        0x0000_0100_0e00_0000,
+        0x0000_0100_1040_0000,
+    );
+    /// Stacks and shared banks of a driver host's worker lanes.
+    pub const DRIVER_WORKERS: Region = Region::spanning(
+        "driver worker lanes",
+        0x0000_0100_1100_0000,
+        RESOURCE_WINDOWS.base,
+    );
     /// Windows a driver host maps device resources into, one page table each.
     pub const RESOURCE_WINDOWS: Region =
         Region::spanning("device resource windows", 0x0000_0100_1600_0000, HEAP_BASE);
@@ -366,8 +378,31 @@ pub mod component {
     pub const SECTION_VIEWS: Region =
         Region::spanning("provider section views", HEAP.end(), 0x0000_0100_3000_0000);
 
-    /// The heap and its neighbours, in ascending order.
-    pub const REGIONS: &[Region] = &[RESOURCE_WINDOWS, HEAP, SECTION_VIEWS];
+    /// A driver host's own bands, in ascending order.
+    pub const REGIONS: &[Region] = &[
+        DRIVER_FIXED,
+        DRIVER_WORKERS,
+        RESOURCE_WINDOWS,
+        HEAP,
+        SECTION_VIEWS,
+    ];
+
+    /// Whether only the driver host itself has mappings at `address`.
+    pub const fn driver_owns(address: u64) -> bool {
+        let mut index = 0;
+        while index < REGIONS.len() {
+            if address >= REGIONS[index].base && address < REGIONS[index].end() {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// The band in which driver mappings and client mappings are mixed.
+    pub const fn in_shared_band(address: u64) -> bool {
+        address >= root::FIXED_LOW.base && address < SECTION_VIEWS.end()
+    }
 
     const _: () = assert!(is_ascending(REGIONS));
     const _: () = assert!(RESOURCE_WINDOWS.base.is_multiple_of(TABLE_SPAN));

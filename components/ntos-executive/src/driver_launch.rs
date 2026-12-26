@@ -647,6 +647,8 @@ mod hosted_rtl_registry_create;
 pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
+#[path = "hosted_shutdown_notification.rs"]
+mod hosted_shutdown_notification;
 #[path = "hosted_lane_dereference.rs"]
 mod hosted_lane_dereference;
 #[path = "hosted_kd_debug.rs"]
@@ -1253,6 +1255,12 @@ const FSD_WORKER_EXEC_ALIAS_BASE: u64 = nt_executive_layout::root::DRIVER_WORKER
 const HOSTED_DRIVER_WAIT_OBJECT_MAX: u32 = 64;
 const _: () = assert!(FSD_WORKER_VADDR > crate::WORK_CLUSTER_BASE + 0x20_0000);
 const _: () = assert!(FSD_WORKER_VADDR & (FSD_WORKER_STRIDE - 1) == 0);
+const _: () = {
+    use nt_executive_layout::component::{DRIVER_FIXED, DRIVER_WORKERS};
+    assert!(FSD_CODE_VA == DRIVER_FIXED.base);
+    assert!(crate::WORK_CLUSTER_BASE == DRIVER_FIXED.end());
+    assert!(FSD_WORKER_VADDR == DRIVER_WORKERS.base);
+};
 const _: () = assert!(FSD_WORKER_STRIDE & 0x1f_ffff == 0);
 const _: () = assert!(nt_hosted_runtime::HostedIrqPrivateBankLayout::new(
     FSD_IRQ_LANE_ARENA_OFFSET,
@@ -6790,6 +6798,9 @@ const HOSTED_DEVICE_OP_REFERENCE_BY_POINTER: u64 = 40;
 /// IoStartPacket with a CancelFunction: the caller holds the cancel lock and has stored
 /// Irp->CancelRoutine and Irp->CancelIrql before the root's insertion.
 const HOSTED_DEVICE_OP_START_PACKET_CANCELABLE: u64 = 41;
+/// arg2 is 1 for a last-chance registration.
+const HOSTED_DEVICE_OP_REGISTER_SHUTDOWN: u64 = 44;
+const HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN: u64 = 45;
 /// Reply generation that tells IoStartPacket to call its CancelFunction with the lock held.
 const START_PACKET_REPLY_CANCEL: u64 = u64::MAX;
 const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN: u64 = 0;
@@ -9431,18 +9442,6 @@ extern "win64" fn s_io_set_device_interface_state(symbolic_link_name: u64, enabl
         status
     }
 }
-
-extern "win64" fn s_io_register_shutdown_notification(device: u64) -> i32 {
-    unsafe {
-        if hosted_device_object_known(device) {
-            STATUS_SUCCESS
-        } else {
-            STATUS_INVALID_PARAMETER
-        }
-    }
-}
-
-extern "win64" fn s_io_unregister_shutdown_notification(_device: u64) {}
 
 fn nt_path_ascii_string(path: &NtPath) -> Option<String> {
     let mut out = String::new();
@@ -18484,6 +18483,18 @@ extern "win64" fn s_ke_delay_execution_thread(
         crate::yield_now,
         |_| STATUS_SUCCESS,
     )
+}
+
+/// Whether the running lane may block: not at `DISPATCH_LEVEL` or above.
+fn current_lane_can_wait() -> bool {
+    // SAFETY: this only reads the current lane's IRQL.
+    unsafe { hosted_current_irql() < 2 }
+}
+
+/// One millisecond in which other threads run and a page of the lane's client can be read.
+fn wait_for_client_page() {
+    let interval = -10_000i64;
+    let _ = s_ke_delay_execution_thread(0, 0, &interval as *const i64 as u64);
 }
 
 /// Hosted drivers sleep between rundown release observations through their own delay.
@@ -39424,14 +39435,7 @@ fn register_fsd_trampolines() -> bool {
         "IoSetDeviceInterfaceState",
         s_io_set_device_interface_state as *const () as usize as u64,
     );
-    reg.bind(
-        "IoRegisterShutdownNotification",
-        s_io_register_shutdown_notification as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoUnregisterShutdownNotification",
-        s_io_unregister_shutdown_notification as *const () as usize as u64,
-    );
+    hosted_shutdown_notification::bind(reg);
     reg.bind(
         "IoAttachDeviceToDeviceStack",
         s_io_attach_device_to_device_stack as *const () as usize as u64,
@@ -65497,6 +65501,8 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
             | HOSTED_DEVICE_OP_UNREGISTER_FILE_SYSTEM
+            | HOSTED_DEVICE_OP_REGISTER_SHUTDOWN
+            | HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN
             | HOSTED_DEVICE_OP_REPORT_POWER_STATE
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
             | HOSTED_DEVICE_OP_START_PACKET
@@ -65709,6 +65715,11 @@ pub(crate) fn service_hosted_device(
             Ok(()) => (STATUS_SUCCESS, 0, 0, 0),
             Err(status) => (status.raw(), 0, 0, 0),
         };
+    }
+    if op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN || op == HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN {
+        return hosted_shutdown_notification::service(
+            ch, op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN, pdo_object, arg2, arg3, active_reply_cap,
+        );
     }
     if op == HOSTED_DEVICE_OP_REFERENCE_BY_POINTER {
         hosted_driver_object_reference::trace_root_request(
@@ -69041,6 +69052,20 @@ unsafe fn active_hosted_irp_transfer_mut(
     (active.shared_va == shared_va && active.transfer_id == transfer_id).then_some(active)
 }
 
+
+/// The thread whose request the lane is running, with the process it is attached to.
+pub(crate) unsafe fn lane_requestor(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> Option<nt_process::native_handle::NativeHandleCaller> {
+    let transfers = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref()?;
+    let transfer = transfers.find_active(|row| {
+        row.shared_va == ch.shared_va || row.secondary_shared_va == Some(ch.shared_va)
+    })?;
+    match transfer.requestor_provenance {
+        ProjectedRequestorProvenance::Caller(caller) => Some(caller),
+        ProjectedRequestorProvenance::ThreadlessKernel => None,
+    }
+}
 
 /// Capture a currently admitted physical source Call before entering any source
 /// registration or name retirement effect. A borrowed shared bank is insufficient.
@@ -81606,21 +81631,23 @@ impl FileIrpPumpContinuation {
         let Some(physical) = self.pump.as_ref()
             .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
         else { return; };
-        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
         static SAMPLES: AtomicU64 = AtomicU64::new(0);
         let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
         if n > 16 && !n.is_power_of_two() { return; }
+        let running = runtime::running_lane();
         let owner = self.pump.as_ref().map_or(b"none".as_slice(),
             |pump| pump.retry_refusal_owner().label());
         print_str(b"[running-start-resume-refusal] stage=");
         print_str(stage);
         print_str(b" owner=");
         print_str(owner);
-        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status/running-lane/gen=");
         for value in [n, self.canonical_irp_id, physical.route.badge(),
             u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
             physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
-            status.raw() as u32 as u64]
+            status.raw() as u32 as u64,
+            running.map_or(u64::MAX, |lane| u64::from(lane.index)),
+            running.map_or(0, |lane| lane.generation)]
         {
             print_u64(value);
             print_str(b"/");
