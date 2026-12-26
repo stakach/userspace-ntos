@@ -8234,12 +8234,7 @@ pub(crate) unsafe fn service_win32k_subject_request(
         Err(status) => return Some((status as i32, 0, 0, 0)),
     };
     let caller = if channel.logical_caller.is_some() {
-        match with_provider_process_manager(|pm| {
-            pm.capture_native_handle_caller(caller.original_thread(), nt_types::AccessMode::UserMode)
-        }) {
-            Ok(caller) => caller,
-            Err(status) => return Some((status as i32, 0, 0, 0)),
-        }
+        caller.restricted_to(nt_types::AccessMode::UserMode)
     } else {
         caller
     };
@@ -8311,13 +8306,7 @@ pub(crate) unsafe fn service_win32k_section_close_request(
         if channel.logical_caller.is_none() {
             return nt_process::STATUS_INVALID_PARAMETER as i32;
         }
-        match handler.pm.capture_native_handle_caller(
-            caller.original_thread(),
-            nt_types::AccessMode::UserMode,
-        ) {
-            Ok(caller) => caller,
-            Err(status) => return status as i32,
-        }
+        caller.restricted_to(nt_types::AccessMode::UserMode)
     } else {
         caller
     };

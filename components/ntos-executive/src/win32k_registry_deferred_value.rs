@@ -27,12 +27,7 @@ pub(super) unsafe fn route(
     let caller = if operation & WIN32K_REGISTRY_USE_PREVIOUS_MODE != 0
         && channel.logical_caller.is_some()
     {
-        match crate::with_provider_process_manager(|pm| pm.capture_native_handle_caller(
-            caller.original_thread(), nt_types::AccessMode::UserMode,
-        )) {
-            Ok(caller) => caller,
-            Err(status) => return Some(ProviderRegistryResult::Ready((status as i32, 0, 0))),
-        }
+        caller.restricted_to(nt_types::AccessMode::UserMode)
     } else {
         caller
     };

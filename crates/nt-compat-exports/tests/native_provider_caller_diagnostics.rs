@@ -75,8 +75,10 @@ fn caller_rejections_identify_the_existing_authority_check_before_live_capture()
             < position("validate_provider_logical_caller")
     );
     assert!(
-        position("validate_provider_logical_caller") < position("capture_native_handle_caller")
+        position("validate_provider_logical_caller") < position("capture_admitted_call_caller")
     );
+    // #1220: a thread terminated inside its call keeps its identity until the call is done.
+    assert!(!evidence.calls.iter().any(|call| call == "capture_native_handle_caller"));
 }
 
 #[test]
