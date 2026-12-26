@@ -1436,6 +1436,32 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
                                         and receipt["step"] == 4 for receipt in receipts), 2)
 
 
+class RecordedStartupConsoleAtTopTests(unittest.TestCase):
+    def test_console_in_the_top_left_corner_is_measured_and_its_close_is_proved(self):
+        # The window manager can place the startup console at the very top of
+        # the screen, where its title occupies rows 1 to 25.
+        fixture = Path(__file__).parent / "fixtures" / "startup_console_at_top_51875074216"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for role in ("console", "desktop"):
+                (root / f"{role}.ppm").write_bytes(
+                    gzip.decompress((fixture / f"{role}.ppm.gz").read_bytes()))
+            console, desktop = root / "console.ppm", root / "desktop.ppm"
+            still_open = root / "still-open.ppm"
+            still_open.write_bytes(console.read_bytes())
+            digest = hashlib.sha256(console.read_bytes()).hexdigest()
+
+            present = prove_foreground_console_present(console)
+            self.assertTrue(present.passed, present.error)
+            self.assertFalse(prove_foreground_console_present(desktop).passed)
+
+            waiting = prove_foreground_console_cleared(console, digest, still_open)
+            self.assertFalse(waiting.passed)
+            self.assertFalse(waiting.fatal, waiting.error)
+            cleared = prove_foreground_console_cleared(console, digest, desktop)
+            self.assertTrue(cleared.passed, cleared.error)
+
+
 class RecordedCommandPromptOcclusionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
     def test_result_click_recovers_only_from_proved_startup_console(self):
