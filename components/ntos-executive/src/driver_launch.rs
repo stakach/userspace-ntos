@@ -17512,7 +17512,9 @@ extern "win64" fn s_ke_wait_for_single_object(
 }
 
 fn hosted_worker_component_base_for_slot(component_slot: usize) -> Option<u64> {
-    FSD_WORKER_VADDR.checked_add((component_slot as u64).checked_mul(FSD_WORKER_STRIDE)?)
+    let base = FSD_WORKER_VADDR.checked_add((component_slot as u64).checked_mul(FSD_WORKER_STRIDE)?)?;
+    (base.checked_add(FSD_WORKER_STRIDE)? <= nt_executive_layout::component::DRIVER_WORKERS.end())
+        .then_some(base)
 }
 
 fn hosted_worker_exec_base_for_alias(exec_alias_slot: u64) -> Option<u64> {
@@ -69682,6 +69684,8 @@ unsafe fn allocate_hosted_driver_component_slot(instance: usize) -> Option<usize
     let runtimes = hosted_driver_thread_runtimes_mut();
     let mut candidate = FSD_IRQ_LANE_COMPONENT_SLOT.checked_add(1)?;
     loop {
+        // A slot past the driver's worker band has no address: the driver has no lane left.
+        hosted_worker_component_base_for_slot(candidate)?;
         if runtimes
             .iter()
             .all(|runtime| runtime.instance != instance || runtime.component_slot != candidate)
