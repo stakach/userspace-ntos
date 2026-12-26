@@ -55,6 +55,11 @@ pub(crate) struct PendingNativeFileTargetOpen {
     phase: Phase,
 }
 
+impl PendingNativeFileTargetOpen {
+    /// The second argument of each service that waits here.
+    fn desired_access(&self) -> u32 { self.args[1] as u32 }
+}
+
 static mut PENDING: Vec<PendingNativeFileTargetOpen> = Vec::new();
 static mut SELECTED: *mut PendingNativeFileTargetOpen = core::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -177,10 +182,12 @@ unsafe fn settle_abandoned_reply(
 
 unsafe fn terminal(
     terminal: FileTargetOwnedTerminal,
+    desired_access: u32,
 ) -> Phase {
     match terminal {
         FileTargetOwnedTerminal::Success(target) => Phase::Resolved(
-            crate::driver_launch::registered_device_for_file_target(target)),
+            crate::driver_launch::registered_device_for_file_target(
+                target, crate::driver_launch::DeviceNameUse::Open { desired_access })),
         FileTargetOwnedTerminal::Failure(status) => Phase::Resolved(Err(status.raw() as u32)),
         FileTargetOwnedTerminal::Incoherent(_) => Phase::Quarantined,
     }
@@ -230,7 +237,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                 FileTargetOwnedOutcome::NoEffect(status)
                     if status == nt_status::NtStatus::DEVICE_BUSY => Phase::Lookup,
                 FileTargetOwnedOutcome::NoEffect(status) => Phase::ReplyReady(status.raw() as u32),
-                FileTargetOwnedOutcome::Completed(terminal_result) => terminal(terminal_result),
+                FileTargetOwnedOutcome::Completed(terminal_result) => terminal(terminal_result, work.desired_access()),
                 FileTargetOwnedOutcome::Indeterminate(pending) => Phase::Submitted(pending),
             };
             !matches!(work.phase, Phase::Lookup)
@@ -238,7 +245,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
         Phase::Submitted(pending) => {
             match poll_file_target_owned(&pending) {
                 Some(result) => {
-                    work.phase = terminal(result);
+                    work.phase = terminal(result, work.desired_access());
                     true
                 }
                 None => {

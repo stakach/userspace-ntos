@@ -14,7 +14,8 @@ const STATUS_NAME_TOO_LONG: u32 = 0xC000_0106;
 const FILE_NAME_INFORMATION_CLASS: u64 = 9;
 
 impl ExecNtHandler {
-    /// The name of the Device a routed File was opened on, as UTF-16 units; empty for an
+    /// The name of the Device a routed File was opened on, which is the volume's for a File of a
+    /// mounted file system, as UTF-16 units; empty for an
     /// unnamed Device. `None` when the File or its Device is gone.
     pub(super) fn routed_file_device_name(file_id: u64, device_id: Option<u64>) -> Option<Vec<u16>> {
         let io = driver_launch::io_manager_mut();
@@ -22,7 +23,8 @@ impl ExecNtHandler {
         if device_id.is_some_and(|device_id| file.device_id.raw() != device_id) {
             return None;
         }
-        let name = io.device(file.device_id)?.name.as_ref().map(|path| path.to_unicode_string());
+        let name = io.device(file.device_id).and(io.file_device_name(file.device_id))
+            .map(|path| path.to_unicode_string());
         let units = name.as_ref().map_or(&[][..], |name| name.as_units());
         let mut owned = Vec::new();
         owned.try_reserve_exact(units.len()).ok()?;

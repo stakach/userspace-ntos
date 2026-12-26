@@ -76,6 +76,8 @@ pub struct DeviceRecord {
     pub attached_to: Option<DeviceId>,
     pub top_of_stack: DeviceId,
     pub delete_pending: bool,
+    /// The file system device mounted on this volume, as its VPB names it.
+    pub(crate) mounted_file_system: Option<DeviceId>,
     pub(crate) device_power_state: nt_power_types::DevicePowerState,
     pub(crate) system_power_state: nt_power_types::SystemPowerState,
     /// The object's self-relative security descriptor. Empty only on a record that was never
@@ -110,6 +112,7 @@ impl DeviceRecord {
             attached_to: None,
             top_of_stack: DeviceId::NULL,
             delete_pending: false,
+            mounted_file_system: None,
             device_power_state: nt_power_types::DevicePowerState::Unspecified,
             system_power_state: nt_power_types::SystemPowerState::Unspecified,
             security_descriptor: Vec::new(),

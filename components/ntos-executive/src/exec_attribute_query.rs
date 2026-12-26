@@ -85,7 +85,7 @@ impl ExecNtHandler {
             return None;
         }
         let resolved = driver_launch::resolve_hosted_device_file_name(
-            name, object_attributes & 0x40 != 0,
+            name, object_attributes & 0x40 != 0, driver_launch::DeviceNameUse::QueryAttributes,
         );
         if !nt_fs::absolute_file_routes_to_mounted_volume(
             false, Self::absolute_file_name(name, Some(&resolved)), route, volume_owned,

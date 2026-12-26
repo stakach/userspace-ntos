@@ -71,7 +71,8 @@ mod writable_fs {{
 mod mounted_volume {{ pub fn exec_volume_device() -> Option<u64> {{ Some(41) }} }}
 mod driver_launch {{
     fn units(name: &str) -> Vec<u16> {{ name.encode_utf16().collect() }}
-    pub fn resolve_hosted_device_file_name(name: &[u16], _: bool)
+    pub enum DeviceNameUse {{ QueryAttributes }}
+    pub fn resolve_hosted_device_file_name(name: &[u16], _: bool, _: DeviceNameUse)
         -> Result<(u64, Vec<u16>), u32> {{
         crate::RESOLVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let lower = String::from_utf16_lossy(name).to_ascii_lowercase();
@@ -87,7 +88,7 @@ mod driver_launch {{
     }}
     pub fn resolve_kernel_directory_file_name(name: &[u16], ci: bool)
         -> Result<(u64, Vec<u16>), u32> {{
-        let (device, relative) = resolve_hosted_device_file_name(name, ci)?;
+        let (device, relative) = resolve_hosted_device_file_name(name, ci, DeviceNameUse::QueryAttributes)?;
         require_registered_kernel_filesystem_device(device)?;
         Ok((device, relative))
     }}
