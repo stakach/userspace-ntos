@@ -2700,6 +2700,7 @@ mod tests {
             ioctl_code: 0,
             input_len: 8,
             output_len: 8,
+            output_address: 0,
         });
         let mut buf = *b"in-data-more";
         assert_eq!(
@@ -4100,6 +4101,7 @@ mod tests {
                 ioctl_code: code,
                 input_len: 8,
                 output_len: 12,
+                output_address: 0,
             })
         );
     }
@@ -4257,6 +4259,7 @@ mod tests {
                 ioctl_code: code,
                 input_len: 5,
                 output_len: 0,
+                output_address: 0,
             })
         );
     }
@@ -4627,6 +4630,7 @@ mod tests {
                     ioctl_code: 0x222000,
                     input_len: 4,
                     output_len: 4,
+                    output_address: 0,
                 }),
                 4,
                 4,
@@ -4667,6 +4671,7 @@ mod tests {
                     ioctl_code: 0x222000,
                     input_len: 4,
                     output_len: 4,
+                    output_address: 0,
                 }),
                 4,
                 4,
@@ -4771,6 +4776,7 @@ mod tests {
             ioctl_code: 0x222000,
             input_len: 4,
             output_len: 4,
+            output_address: 0,
         });
         let mut buf = *b"ping";
 
@@ -5827,6 +5833,7 @@ mod tests {
                     ioctl_code: 0x222000,
                     input_len: 4,
                     output_len: 4,
+                    output_address: 0,
                 }),
                 4,
                 4,

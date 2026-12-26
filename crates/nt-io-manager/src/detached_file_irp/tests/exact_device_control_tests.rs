@@ -37,6 +37,7 @@ fn request(f: &Fixture, method: u32, internal: bool) -> ExternalFileIrpRequest {
         ioctl_code: 0x0022_0000 | method,
         input_len: 4,
         output_len: 4,
+        output_address: 0,
     };
     ExternalFileIrpRequest {
         file_id: None,
@@ -145,6 +146,7 @@ fn buffered_lower_control_retains_full_header_until_copy_and_ack() {
             ioctl_code: 0x002d_1400, // IOCTL_STORAGE_QUERY_PROPERTY, METHOD_BUFFERED
             input_len: 12,
             output_len: 8,
+            output_address: 0,
         }),
         ..request(&f, 0, false)
     };
@@ -186,6 +188,7 @@ fn capacity_capture_policy_rejects_other_methods_and_mismatched_lengths() {
             ioctl_code: 0x002d_1400 | method,
             input_len: 12,
             output_len: 8,
+            output_address: 0,
         });
         assert_eq!(
             policy.prepare(&mut f.io, request, ExternalFileIrpBuffers::new(vec![0; 12], vec![0; 8])).err(),
@@ -197,6 +200,7 @@ fn capacity_capture_policy_rejects_other_methods_and_mismatched_lengths() {
         ioctl_code: 0x002d_1400,
         input_len: 12,
         output_len: 8,
+        output_address: 0,
     });
     assert_eq!(
         policy.prepare(&mut f.io, wrong_length, ExternalFileIrpBuffers::new(vec![0; 11], vec![0; 8])).err(),
@@ -261,6 +265,7 @@ fn method_neither_mutable_input_is_captured_before_ack_with_zero_output_length()
             ioctl_code: 0x0022_0000 | nt_io_abi::ioctl::METHOD_NEITHER,
             input_len: len as u32,
             output_len: 0,
+            output_address: 0,
         });
         let policy = ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice;
         assert_eq!(
@@ -331,6 +336,7 @@ fn mutable_method_neither_input_rejects_more_than_one_page() {
         ioctl_code: 0x0022_0000 | nt_io_abi::ioctl::METHOD_NEITHER,
         input_len: len as u32,
         output_len: 0,
+        output_address: 0,
     });
     let result = ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice.prepare(
         &mut f.io,

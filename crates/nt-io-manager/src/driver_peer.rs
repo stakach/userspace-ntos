@@ -358,6 +358,13 @@ fn build_dispatch_request(
             _ => 0,
         },
         _reserved1: 0,
+        client_output_address: match &irp.parameters {
+            crate::irp::IoParameters::DeviceControl(parameters)
+            | crate::irp::IoParameters::InternalDeviceControl(parameters) => {
+                parameters.client_output_address()
+            }
+            _ => 0,
+        },
         set_information_control,
         target_domain_id: target.domain_id.raw(),
         target_domain_cookie: target.cookie,
@@ -629,6 +636,7 @@ impl DriverPeerTransport for MockDriverPeer {
                 request.ea_index,
                 request.input_len,
             )
+            || !nt_io_abi::valid_client_output_address(&request)
             || !valid_volume_information_parameters(
                 request.major,
                 request.ioctl_code,
@@ -847,6 +855,29 @@ mod initial_information_tests {
         let mut bytes = [0; 104];
         let context = DispatchContext::new(irp.driver_id, ClientId(1), &mut bytes);
         build_dispatch_request(&irp, &context, target(), None).unwrap()
+    }
+
+    #[test]
+    fn a_buffered_control_carries_the_clients_output_address() {
+        for (method, expected) in [
+            (ioctl::METHOD_BUFFERED, 0x7ffe_1000),
+            (ioctl::METHOD_OUT_DIRECT, 0),
+            (ioctl::METHOD_NEITHER, 0),
+        ] {
+            let mut irp = projection();
+            irp.major = major::IRP_MJ_DEVICE_CONTROL;
+            irp.information = 0;
+            irp.parameters = IoParameters::DeviceControl(crate::DeviceControlParameters {
+                ioctl_code: ioctl::ctl_code(0x12, 0, method, ioctl::FILE_ANY_ACCESS),
+                input_len: 0,
+                output_len: 40,
+                output_address: 0x7ffe_1000,
+            });
+            let mut output = [0; 40];
+            let context = DispatchContext::new(irp.driver_id, ClientId(1), &mut output);
+            let request = build_dispatch_request(&irp, &context, target(), None).unwrap();
+            assert_eq!(request.client_output_address, expected);
+        }
     }
 
     #[test]

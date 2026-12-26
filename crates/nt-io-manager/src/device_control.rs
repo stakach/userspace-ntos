@@ -283,6 +283,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             ioctl_code,
             input_len: input.len() as u32,
             output_len: output.len() as u32,
+            output_address: 0,
         };
         let (fn_major, params) = if internal {
             (

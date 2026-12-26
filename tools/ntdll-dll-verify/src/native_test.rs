@@ -27,6 +27,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtQuerySecurityObject",
     "NtSetSecurityObject",
     "NtFsControlFile",
+    "NtDeviceIoControlFile",
     "NtSetInformationThread",
     "NtOpenThreadToken",
     "NtQueryInformationToken",

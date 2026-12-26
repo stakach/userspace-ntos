@@ -457,6 +457,7 @@ impl Work {
                                     ioctl_code: control.code,
                                     input_len: control.input_len,
                                     output_len: control.output_len,
+                                    output_address: 0,
                                 }),
                                 StackFlags::empty(),
                                 // IoBuildDeviceIoControlRequest sets only its transfer method.

@@ -193,6 +193,10 @@ pub struct IrpDispatchRequest {
     /// `nt_security::client_qos_word`. Zero when it named none, and for other majors.
     pub create_client_qos: u32,
     pub _reserved1: u32,
+    /// The client's own output address for a buffered control, which NT leaves in
+    /// `Irp->UserBuffer`; see [`crate::valid_client_output_address`]. It names no memory in the
+    /// driver's address space.
+    pub client_output_address: u64,
 }
 
 impl IrpDispatchRequest {
@@ -228,7 +232,7 @@ const _: () = {
     assert!(size_of::<IoDeviceControlRequest>() == 56);
     assert!(size_of::<IoFileRequest>() == 16);
     assert!(size_of::<IoCancelRequest>() == 16);
-    assert!(size_of::<IrpDispatchRequest>() == 336);
+    assert!(size_of::<IrpDispatchRequest>() == 344);
     assert!(core::mem::offset_of!(IrpDispatchRequest, create_client_qos) == 328);
     assert!(core::mem::offset_of!(IrpDispatchRequest, irp_flags) == 280);
     assert!(core::mem::offset_of!(IrpDispatchRequest, create_endpoint) == 288);

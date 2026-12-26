@@ -330,6 +330,7 @@ impl Work {
                         ioctl_code: control.code(),
                         input_len: 0,
                         output_len: 8,
+                        output_address: 0,
                     }),
                     stack_flags: StackFlags::empty(),
                     request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,
