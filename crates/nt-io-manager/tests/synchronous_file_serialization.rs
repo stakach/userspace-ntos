@@ -38,7 +38,7 @@ fn park(waiters: &mut SynchronousFileWaitTable, tid: u64) {
 }
 
 fn promote(
-    files: &mut FileCompletionTable<2>,
+    files: &mut FileCompletionTable,
     waiters: &mut SynchronousFileWaitTable,
     expected_tid: u64,
 ) -> SynchronousFileRetryIdentity {
@@ -56,7 +56,7 @@ fn promote(
 }
 
 fn acknowledge_and_adopt(
-    files: &mut FileCompletionTable<2>,
+    files: &mut FileCompletionTable,
     waiters: &mut SynchronousFileWaitTable,
     identity: SynchronousFileRetryIdentity,
     tid: u64,
@@ -96,7 +96,7 @@ fn acknowledge_and_adopt(
 
 #[test]
 fn fifo_grants_survive_retry_retirement_and_precede_last_handle_cleanup() {
-    let mut files = FileCompletionTable::<2>::new();
+    let mut files = FileCompletionTable::new();
     files
         .insert_file_with_mode(FILE, DEVICE, FileIoMode::SynchronousNonAlertable)
         .unwrap();
@@ -161,7 +161,7 @@ fn fifo_grants_survive_retry_retirement_and_precede_last_handle_cleanup() {
 
 #[test]
 fn uncertain_retry_keeps_busy_and_cleanup_blocked_without_blocking_another_file() {
-    let mut files = FileCompletionTable::<2>::new();
+    let mut files = FileCompletionTable::new();
     for file in [FILE, FILE + 1] {
         files
             .insert_file_with_mode(file, DEVICE, FileIoMode::SynchronousNonAlertable)

@@ -98,7 +98,7 @@ fn waiter(route: FileIoWaitRoute, tid: u64) -> SynchronousFileWaiter {
     waiter
 }
 
-fn hosted_active() -> FileCompletionTable<1> {
+fn hosted_active() -> FileCompletionTable {
     let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     files.retain_file(FILE).unwrap();
@@ -128,7 +128,7 @@ fn local_files() -> (fs::FileSystem, [u64; 2]) {
     (files, handles)
 }
 
-fn finish_hosted_cleanup(files: &mut FileCompletionTable<1>) {
+fn finish_hosted_cleanup(files: &mut FileCompletionTable) {
     assert!(files.promote_cleanup_if_ready(FILE).unwrap());
     files.mark_cleanup_lifecycle_started(FILE).unwrap();
     files.release_cleanup_io(FILE).unwrap();

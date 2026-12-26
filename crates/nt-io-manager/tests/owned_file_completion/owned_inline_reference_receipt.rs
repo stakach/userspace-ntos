@@ -19,7 +19,7 @@ fn request(irp_id: u64) -> PendingFileIo {
 
 #[test]
 fn consumed_hosted_reference_is_retained_before_followup_and_never_released_twice() {
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(72, 75, FileIoMode::Asynchronous).unwrap();
     files.retain_file(72).unwrap();
     let mut table = PendingFileIoTable::new();

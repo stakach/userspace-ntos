@@ -14,7 +14,7 @@ const SERVICE: u32 = 191;
 const MODE: FileIoMode = FileIoMode::SynchronousNonAlertable;
 const REFUSED: u32 = 0xc000_0001;
 
-fn fixture() -> (FileCompletionTable<1>, PendingFileIoTable, usize) {
+fn fixture() -> (FileCompletionTable, PendingFileIoTable, usize) {
     let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(FILE, DEVICE, MODE).unwrap();
     files.retain_file(FILE).unwrap();
@@ -48,7 +48,7 @@ fn fixture() -> (FileCompletionTable<1>, PendingFileIoTable, usize) {
 }
 
 fn terminal_surfaces(
-    files: &mut FileCompletionTable<1>,
+    files: &mut FileCompletionTable,
     pending: &mut PendingFileIoTable,
     slot: usize,
 ) {
@@ -62,7 +62,7 @@ fn terminal_surfaces(
     assert_eq!(files.io_lock_owner(FILE), Ok(Some(FIRST)));
 }
 
-fn queue_second(files: &mut FileCompletionTable<1>) -> SynchronousFileWaitTable {
+fn queue_second(files: &mut FileCompletionTable) -> SynchronousFileWaitTable {
     files.retain_file(FILE).unwrap();
     assert_eq!(
         files.begin_io(FILE, SECOND),
@@ -93,7 +93,7 @@ fn queue_second(files: &mut FileCompletionTable<1>) -> SynchronousFileWaitTable 
     waiters
 }
 
-fn close_last_handle(files: &mut FileCompletionTable<1>) {
+fn close_last_handle(files: &mut FileCompletionTable) {
     assert!(files.release_handle(FILE).unwrap().cleanup_required);
     assert_eq!(
         files.begin_cleanup(FILE),
@@ -103,7 +103,7 @@ fn close_last_handle(files: &mut FileCompletionTable<1>) {
 }
 
 fn adopt_grant(
-    files: &mut FileCompletionTable<1>,
+    files: &mut FileCompletionTable,
     waiters: &mut SynchronousFileWaitTable,
     tid: u64,
 ) {
@@ -120,7 +120,7 @@ fn adopt_grant(
         .unwrap();
 }
 
-fn cleanup_retains_delivery_reference(files: &mut FileCompletionTable<1>) {
+fn cleanup_retains_delivery_reference(files: &mut FileCompletionTable) {
     assert_eq!(files.promote_cleanup_if_ready(FILE), Ok(true));
     assert_eq!(files.mark_cleanup_lifecycle_started(FILE), Ok(true));
     assert!(files.release_cleanup_reference(FILE).is_err());

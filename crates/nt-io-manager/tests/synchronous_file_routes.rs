@@ -78,7 +78,7 @@ fn local(file_object: u64) -> FileIoWaitRoute {
 #[test]
 fn equal_numeric_routes_and_local_zero_have_independent_fifo_grants() {
     let (mut fs, zero, same_id) = local_files();
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(same_id, DEVICE, MODE).unwrap();
     let mut queue = SynchronousFileWaitTable::new();
 
@@ -295,7 +295,7 @@ fn closed_local_handle_keeps_captured_route_access_mode_and_adopts_once_after_re
 fn exact_route_cancellation_uses_each_domains_reference_contract() {
     let (mut fs, zero, file) = local_files();
     assert_eq!(fs.zw_close(zero), STATUS_SUCCESS);
-    let mut files = FileCompletionTable::<1>::new();
+    let mut files = FileCompletionTable::new();
     files.insert_file_with_mode(file, DEVICE, MODE).unwrap();
     let mut queue = SynchronousFileWaitTable::new();
     fs.zw_acquire_file_io(file, 10).unwrap();

@@ -134,7 +134,7 @@ fn publish(
     })
 }
 fn close(
-    files: &mut nt_io_completion::FileCompletionTable<2>,
+    files: &mut nt_io_completion::FileCompletionTable,
     caller: NativeHandleCaller,
     handle: u64,
 ) {
@@ -209,7 +209,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         pm.capture_native_handle_caller(pm.thread_lifetime(thread).unwrap(), AccessMode::KernelMode)
             .unwrap()
     });
-    let mut files = nt_io_completion::FileCompletionTable::<2>::new();
+    let mut files = nt_io_completion::FileCompletionTable::new();
     files.insert_file(file.raw(), device.raw(), false).unwrap();
     files
         .insert_file(sibling.raw(), device.raw(), false)
@@ -307,7 +307,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
 
         // A nested close cancels a building row. Maintenance must leave the
         // allocation owned by the builder until it can roll back safely.
-        let mut nested = nt_io_completion::FileCompletionTable::<2>::new();
+        let mut nested = nt_io_completion::FileCompletionTable::new();
         nested
             .insert_file(cancelled.raw(), device.raw(), false)
             .unwrap();

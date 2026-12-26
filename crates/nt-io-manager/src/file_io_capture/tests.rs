@@ -332,7 +332,7 @@ fn every_pre_dispatch_exit_retires_without_fabricating_irps() {
 fn canonical_capture_keeps_policy_cleanup_owner_until_real_close() {
     use nt_io_completion::{FileCompletionTable, FileIoAcquireResult};
     let (mut io, client, handle, file, device, _) = opened();
-    let mut policy = FileCompletionTable::<1>::new();
+    let mut policy = FileCompletionTable::new();
     policy.insert_file(file.raw(), device.raw(), false).unwrap();
     let mut table = FileIoCaptureTable::new();
     let mut capture = table.capture(&mut io, file, device, 7).unwrap();
