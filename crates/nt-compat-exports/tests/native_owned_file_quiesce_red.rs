@@ -114,6 +114,8 @@ static KEYED_WAITERS: KeyedTable = KeyedTable { retained: AtomicBool::new(false)
 static KEYED_RELEASE_WAITERS: KeyedTable = KeyedTable { retained: AtomicBool::new(false) };
 /* PRODUCTION_KEYED_GATE */
 fn pending_owned_file_work_outstanding() -> bool { OWNED.load(Ordering::Relaxed) }
+static DEVICE_CONTROL: AtomicBool = AtomicBool::new(false);
+fn pending_device_control_outstanding() -> bool { DEVICE_CONTROL.load(Ordering::Relaxed) }
 
 /* PRODUCTION_GATE */
 
@@ -138,6 +140,15 @@ fn only_exact_owned_work_or_an_existing_root_owner_defers() {
     ACTIVE_CALLBACK.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
     ACTIVE_CALLBACK.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+}
+
+#[test]
+fn a_control_a_driver_still_owes_defers_until_it_completes() {
+    DEVICE_CONTROL.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"),
+        "the driver's timer or interrupt ends this wait, not a process");
+    DEVICE_CONTROL.store(false, Ordering::Relaxed);
     assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
 }
 
