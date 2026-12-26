@@ -274,7 +274,12 @@ impl Drop for ExecutivePoolLockGuard {
         EVENTS.with(|events| events.borrow_mut().push("unlock"));
     }
 }
+thread_local! {
+    /// A driver thread is stopped while it holds the pool lock, so root cannot have it.
+    static STOPPED_HOLDER: Cell<bool> = const { Cell::new(false) };
+}
 fn hosted_instance_pool_lock(exec: u64) -> Option<ExecutivePoolLockGuard> {
+    if STOPPED_HOLDER.with(Cell::get) { return None; }
     POOL_LOCK.with(|lock| {
         assert_eq!(lock.get(), None, "pool lock acquired recursively");
         lock.set(Some(exec));
@@ -1832,5 +1837,55 @@ fn reparse_requires_bound_file_and_adopted_name_generations() {
         finish_legacy_fixture(&pool, owner);
         assert!(inspect(owner.binding).is_err());
         native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+    }
+}
+
+/// A driver thread that is stopped inside its own allocator keeps the pool lock. Root still knows
+/// where a pinned body is, because the pin alone keeps the allocation in place.
+#[test]
+fn a_pinned_body_is_found_while_a_stopped_thread_holds_the_pool() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(931, 1), cookie: 931,
+    };
+    let pool = Pool::new(domain, 40, 0x931000);
+    let body = ADDRESS;
+    unsafe {
+        STOPPED_HOLDER.with(|held| held.set(true));
+        assert!(matches!(
+            native::try_pin_temporary_pool_range(pool.inst, body, 40),
+            Err(native::PinRefusal::PoolBusy)
+        ));
+        STOPPED_HOLDER.with(|held| held.set(false));
+
+        let mut pin = native::try_pin_temporary_pool_range(pool.inst, body, 40).unwrap();
+        let mut unused = native::try_pin_temporary_pool_range(pool.inst, body, 40).unwrap();
+        STOPPED_HOLDER.with(|held| held.set(true));
+        let expected = pool.inst.exec_pool_va + (body - FSD_POOL_VADDR);
+        assert_eq!(native::temporary_pool_pin_exec(&pin), Some(expected));
+        native::abandon_unused_temporary_pool_pin(&mut unused).unwrap();
+        assert_eq!(native::temporary_pool_pin_exec(&unused), None);
+        // The free needs the pool. Refusing it changes nothing, so it can be asked again.
+        assert!(native::retire_owned_temporary_pool_allocation(&mut pin).is_err());
+        assert!(!native::temporary_pool_pin_uncertain(&pin));
+        STOPPED_HOLDER.with(|held| held.set(false));
+        native::retire_owned_temporary_pool_allocation(&mut pin).unwrap();
+        assert_eq!(native::temporary_pool_pin_exec(&pin), None);
+    }
+    assert_eq!(free_state(&pool, body), Some(true));
+}
+
+#[test]
+fn an_uncertain_pin_no_longer_leads_to_its_body() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(932, 1), cookie: 932,
+    };
+    let pool = Pool::new(domain, 40, 0x932000);
+    unsafe {
+        let pin = native::try_pin_temporary_pool_range(pool.inst, ADDRESS, 40)
+            .unwrap();
+        assert!(native::retain_temporary_pool_pin_uncertain(&pin));
+        assert_eq!(native::temporary_pool_pin_exec(&pin), None);
     }
 }
