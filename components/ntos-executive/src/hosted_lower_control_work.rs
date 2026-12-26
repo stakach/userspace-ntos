@@ -152,7 +152,8 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
             return Some(status as i32);
         }
     };
-    let slot = (&*core::ptr::addr_of!(WORK)).iter().position(Option::is_none);
+    let slot = nt_hosted_runtime::free_row(&*core::ptr::addr_of!(WORK), |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index));
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WORK)).try_reserve(1).is_err() {
         let mut actor = actor;
         crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
@@ -175,7 +176,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
         source_released: false, cancel_requested: false, refused_busy: false, ack: None };
     trace(b"submitted", &work, provider_index as u64);
     let index = if let Some(index) = slot {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -554,7 +555,7 @@ unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChild
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
     }) else { return Outcome::Uncertain; };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return Outcome::Uncertain;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((index, work.source_instance,
@@ -567,7 +568,7 @@ unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChild
         else if work.refused_busy { Outcome::Waiting }
         else { Outcome::Uncertain };
     if done { trace(b"finished", &work, 0); }
-    else { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+    else { nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
     outcome
 }
