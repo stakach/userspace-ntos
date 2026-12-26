@@ -801,6 +801,8 @@ mod hosted_driver_range_list;
 mod hosted_driver_crt_memchr;
 #[path = "hosted_driver_crt_strchr.rs"]
 mod hosted_driver_crt_strchr;
+#[path = "hosted_driver_thread_teb.rs"]
+pub(crate) mod hosted_driver_thread_teb;
 #[path = "hosted_driver_affinity.rs"]
 pub(crate) mod hosted_driver_affinity;
 #[path = "hosted_driver_power_information.rs"]
@@ -1894,6 +1896,7 @@ pub const FSD_SERVICE_KMUTEX_LABEL: u64 = hosted_driver_kmutex::LABEL;
 pub const FSD_SERVICE_GUARDED_MUTEX_LABEL: u64 = hosted_driver_guarded_mutex::LABEL;
 pub const FSD_SERVICE_AFFINITY_LABEL: u64 = hosted_driver_affinity::LABEL;
 pub const FSD_SERVICE_POWER_INFORMATION_LABEL: u64 = hosted_driver_power_information::LABEL;
+pub const FSD_SERVICE_THREAD_TEB_LABEL: u64 = hosted_driver_thread_teb::LABEL;
 pub const FSD_SERVICE_WMI_LABEL: u64 = hosted_driver_wmi::LABEL;
 pub const FSD_SERVICE_FRAME_CHAIN_LABEL: u64 = hosted_driver_frame_capture::LABEL;
 pub(crate) const FSD_SERVICE_OBJECT_SECURITY_LABEL: u64 = hosted_driver_object_security::LABEL;
@@ -1953,6 +1956,9 @@ const _: () = {
         FSD_SERVICE_RTL_CREATE_USER_THREAD_LABEL,
         FSD_SERVICE_KMUTEX_LABEL,
         FSD_SERVICE_GUARDED_MUTEX_LABEL,
+        FSD_SERVICE_AFFINITY_LABEL,
+        FSD_SERVICE_POWER_INFORMATION_LABEL,
+        FSD_SERVICE_THREAD_TEB_LABEL,
         FSD_SERVICE_WMI_LABEL,
         FSD_SERVICE_FRAME_CHAIN_LABEL,
         FSD_SERVICE_OBJECT_SECURITY_LABEL,
@@ -19809,11 +19815,6 @@ fn current_ps_value(selector: u64) -> u64 {
     }
 }
 
-/// `PTEB PsGetCurrentThreadTeb()`.
-extern "win64" fn s_ps_get_current_thread_teb() -> u64 {
-    current_ps_value(5)
-}
-
 /// A malformed or uncertain system-thread publication cannot safely return to its caller.
 /// Use the existing provider PARK Call, which retains the exact lane's Reply at root.
 #[track_caller]
@@ -19991,27 +19992,41 @@ extern "win64" fn s_current_process() -> u64 {
 /// authenticate the retained physical route, dispatch, and actor independently of these writable
 /// bytes. Check stack geometry before touching GS because other component lanes use another layout.
 fn projected_current_thread_from_kpcr() -> Option<u64> {
+    let (layout, rsp) = hosted_kpcr_layout()?;
+    layout.read_projected_thread(rsp, |offset| unsafe { read_gs_word(offset) })
+}
+
+/// The KPCR page of the calling lane, when GS names it.
+fn current_hosted_kpcr() -> Option<u64> {
+    let (layout, rsp) = hosted_kpcr_layout()?;
+    layout.bound_kpcr(rsp, |offset| unsafe { read_gs_word(offset) })
+}
+
+#[inline(always)]
+fn hosted_kpcr_layout() -> Option<(nt_hosted_runtime::HostedCurrentThreadKpcr, u64)> {
     let rsp: u64;
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags));
     }
-    let layout = nt_hosted_runtime::HostedCurrentThreadKpcr::new(
+    nt_hosted_runtime::HostedCurrentThreadKpcr::new(
         FSD_STACK_VADDR, FSD_STACK_BYTES, FSD_KPCR_VA,
         FSD_WORKER_VADDR, FSD_WORKER_STRIDE, FSD_WORKER_STACK_FRAMES * 0x1000,
         FSD_WORKER_KPCR_OFFSET,
-    )?;
-    layout.read_projected_thread(rsp, |offset| {
-        let value: u64;
-        unsafe {
-            core::arch::asm!(
-                "mov {value}, qword ptr gs:[{offset}]",
-                value = out(reg) value,
-                offset = in(reg) offset,
-                options(nostack, preserves_flags, readonly),
-            );
-        }
-        value
-    })
+    )
+    .map(|layout| (layout, rsp))
+}
+
+/// The caller has proved that GS names a mapped KPCR page.
+#[inline(always)]
+unsafe fn read_gs_word(offset: u64) -> u64 {
+    let value: u64;
+    core::arch::asm!(
+        "mov {value}, qword ptr gs:[{offset}]",
+        value = out(reg) value,
+        offset = in(reg) offset,
+        options(nostack, preserves_flags, readonly),
+    );
+    value
 }
 
 extern "win64" fn s_current_thread() -> u64 {
@@ -40607,7 +40622,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "PsGetCurrentThreadTeb",
-        s_ps_get_current_thread_teb as *const () as usize as u64,
+        hosted_driver_thread_teb::ps_get_current_thread_teb as *const () as usize as u64,
     );
     reg.bind(
         "PsCreateSystemThread",

@@ -102,3 +102,21 @@ fn gs_is_read_only_after_stack_admission_and_thread_only_after_self_match() {
     );
     assert_eq!(reads, [0x18, 0x188]);
 }
+
+#[test]
+fn a_lane_uses_only_the_kpcr_its_own_gs_names() {
+    let layout = layout();
+    let stack = WORKERS + STRIDE + 0x200;
+    let kpcr = WORKERS + STRIDE + WORKER_KPCR_OFFSET;
+    let bound = |rsp, gs_self| {
+        layout.bound_kpcr(rsp, |offset| {
+            assert_eq!(offset, 0x18);
+            gs_self
+        })
+    };
+    assert_eq!(bound(stack, kpcr), Some(kpcr));
+    assert_eq!(bound(stack, PRIMARY_KPCR), None);
+    assert_eq!(bound(PRIMARY_STACK + 0x100, PRIMARY_KPCR), Some(PRIMARY_KPCR));
+    // The IRQ lane never reaches the GS read.
+    assert_eq!(layout.bound_kpcr(WORKERS + 0x100, |_| unreachable!()), None);
+}

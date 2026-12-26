@@ -81,6 +81,13 @@ impl HostedCurrentThreadKpcr {
         }
     }
 
+    /// The calling lane's KPCR page, only when GS names that same page.
+    #[inline(always)]
+    pub fn bound_kpcr(self, rsp: u64, mut read_gs: impl FnMut(u64) -> u64) -> Option<u64> {
+        let expected = self.expected_kpcr(rsp)?;
+        (read_gs(0x18) == expected).then_some(expected)
+    }
+
     /// Keep the potentially unsafe GS reads behind stack and self-pointer checks. The caller
     /// supplies the architecture-specific read mechanism and falls back to its broker on `None`.
     #[inline(always)]
@@ -89,11 +96,7 @@ impl HostedCurrentThreadKpcr {
         rsp: u64,
         mut read_gs: impl FnMut(u64) -> u64,
     ) -> Option<u64> {
-        let expected = self.expected_kpcr(rsp)?;
-        let gs_self = read_gs(0x18);
-        if gs_self != expected {
-            return None;
-        }
-        self.projected_thread(rsp, gs_self, read_gs(0x188))
+        let kpcr = self.bound_kpcr(rsp, &mut read_gs)?;
+        self.projected_thread(rsp, kpcr, read_gs(0x188))
     }
 }

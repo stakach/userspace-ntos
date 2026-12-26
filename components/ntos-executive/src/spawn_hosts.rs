@@ -5550,6 +5550,25 @@ unsafe fn component_pump_loop(
                 status as u32 as u64, previous, 0, 0
             );
             continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_THREAD_TEB_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, length) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_THREAD_TEB_LABEL << 12) | 1)
+            {
+                unsafe {
+                    crate::driver_launch::hosted_driver_thread_teb::service(
+                        ch, *reply_cap, msg.badge, msg.m0,
+                    )
+                }
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, 0)
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 2,
+                status as u32 as u64, length, 0, 0
+            );
+            continue;
         } else if label == crate::driver_launch::FSD_SERVICE_AFFINITY_LABEL
             && ch.caps.kind == ReqKind::Irp
         {
