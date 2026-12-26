@@ -35,10 +35,11 @@ fn exact_kept_start_acknowledged_wait_can_wake_an_ordinary_root_pass() {
         (LEDGER, "pub(crate) unsafe fn service_wait_resume_ready_exact("),
         (BACKEND, "unsafe fn backend_resume_scope_available("),
         (BACKEND, "unsafe fn ordinary_start_fences("),
-        (BACKEND, "pub(super) unsafe fn ready_start_receive_identity("),
-        (DRIVER, "pub(crate) unsafe fn kept_start_receive_ready_identity("),
+        (BACKEND, "pub(super) unsafe fn ready_receive_identity("),
+        (DRIVER, "pub(crate) unsafe fn kept_receive_ready_identity("),
         (LEDGER, "pub(crate) unsafe fn acknowledged_service_wait_identity("),
         (SCHED, "unsafe fn entry_file_wait_current("),
+        (SCHED, "pub(super) fn service_wait_identity("),
         (BACKEND, "pub(super) unsafe fn redrive()"),
         (BACKEND, "unsafe fn resume_claimed_backend("),
     ] {
@@ -48,7 +49,7 @@ fn exact_kept_start_acknowledged_wait_can_wake_an_ordinary_root_pass() {
     for (ty, source, signatures) in [
         ("PendingNestedAcknowledgedWait", SCHED.split("impl PendingNestedAcknowledgedWait {").nth(1).unwrap(),
             &["fn ready("][..]),
-        ("HostedPumpRestore", SCHED, &["pub(super) fn nested_wait_identity(", "pub(super) unsafe fn ready_nested_acknowledged_wait(", "pub(crate) fn retryable_continuation("][..]),
+        ("HostedPumpRestore", SCHED, &["pub(super) fn nested_wait_identity(", "pub(super) unsafe fn ready_nested_acknowledged_wait(", "pub(super) unsafe fn ready_service_wait(", "pub(crate) fn retryable_continuation("][..]),
         ("FileIrpPumpContinuation", DRIVER, &["pub(super) fn restore_retryable(", "pub(super) fn retry_without_new_child("][..]),
         ("Continuation", BACKEND, &["fn nested_wait_identity(", "fn retryable(", "unsafe fn resume(self, output:"][..]),
         ("ParkedTurns", TURNS, &["pub(super) unsafe fn receive_blocks("][..]),
@@ -183,8 +184,10 @@ fn trace_nested_ack_wait(_: &[u8],_:&PendingNestedAcknowledgedWait,_:u64,_:Optio
 struct NoWork;
 impl NoWork { fn retryable(&self)->bool{false} fn ready(&self)->bool{false} }
 pub(crate) enum HostedPumpRestore { NestedAcknowledgedWait(PendingNestedAcknowledgedWait), ChildWorkPending(NoWork),
-    SchedulerYieldRetained(NoWork), ParkedDispatchWait(NoWork), Other }
-mod component_scheduler { pub(crate) use crate::HostedPumpRestore; }
+    SchedulerYieldRetained(NoWork), ParkedDispatchWait(ParkedWait), Other }
+struct ParkedWait{wait:ServiceWaitYield,ready:bool}
+impl ParkedWait{fn ready(&self)->bool{self.ready}}
+mod component_scheduler { pub(crate) use crate::{HostedPumpRestore,service_wait_identity}; }
 
 type HostedIrpTransportResult = u64;
 struct FileIrpPumpContinuation { pump:Option<HostedPumpRestore>, child_step:Option<()>, ingress_route:PeerRoute, canonical_irp_id:u64 }
@@ -226,10 +229,10 @@ mod service_sec_image {
     pub struct Turns {pub queued_callback_exclusive:bool,pub add_device_exclusive:bool}
     pub fn parked_turn_snapshot()->Turns{let f=FENCE.load(Ordering::SeqCst);Turns{queued_callback_exclusive:f==3,add_device_exclusive:f==5}}
 }
-mod hosted_backend_pumps {pub(crate) use crate::ready_start_receive_identity;}
+mod hosted_backend_pumps {pub(crate) use crate::ready_receive_identity;}
 mod driver_launch {
     use super::*;
-    pub(crate) use crate::kept_start_receive_ready_identity;
+    pub(crate) use crate::kept_receive_ready_identity;
     pub fn unsettled_queued_callback()->bool{FENCE.load(Ordering::SeqCst)==2}
     pub fn generic_file_pump_unsettled_after(_:u64)->bool{FENCE.load(Ordering::SeqCst)==4}
     pub fn nested_hosted_hook_class_startup_retry_identity()->Option<u64>{None}
@@ -266,6 +269,39 @@ unsafe fn install(wait:ServiceWaitYield,irp:u64,retryable:bool)->BackendTicket{
         pump:Some(parked(wait,retryable)),child_step:None,ingress_route:wait.route,canonical_irp_id:irp
     }),output:Vec::new(),tail:BackendTail,start_irp_id:Some(irp),refused_child_epoch:None})
 }
+// A dispatch other than START: its row names no START.
+unsafe fn install_other(pump:HostedPumpRestore,irp:u64)->BackendTicket{
+    kept().reserve().unwrap();
+    kept().keep(KeptBackend{continuation:Continuation::File(FileIrpPumpContinuation {
+        pump:Some(pump),child_step:None,ingress_route:WAIT.route,canonical_irp_id:irp
+    }),output:Vec::new(),tail:BackendTail,start_irp_id:None,refused_child_epoch:None})
+}
+#[test]
+fn a_dispatch_other_than_start_also_polls_for_the_message_already_held(){unsafe{
+    // The START fences (2..=5) do not hold back this row's resume, so they hide no message.
+    for fence in [0,2,3,4,5] {
+        let _=reset(true);KEPT=KeptBackendPumps::new();FENCE.store(fence,Ordering::SeqCst);
+        let ticket=install_other(parked(WAIT,true),OTHER_IRP);let mut turns=ParkedTurns::new();
+        assert_eq!(redrive(),0);assert!(turns.receive_blocks(ready(&turns)));
+        PHYSICAL.successor=Some(ROUTE);
+        assert!(!turns.receive_blocks(ready(&turns)),"no new event comes for a held message, fence {fence}");
+        assert_eq!(redrive(),1);assert!(kept().collectable(&ticket));
+        assert!(turns.receive_blocks(ready(&turns)));
+    }
+    // The proof scope holds every row back.
+    let _=reset(true);KEPT=KeptBackendPumps::new();FENCE.store(1,Ordering::SeqCst);
+    let _=install_other(parked(WAIT,true),OTHER_IRP);PHYSICAL.successor=Some(ROUTE);
+    let mut turns=ParkedTurns::new();assert!(turns.receive_blocks(ready(&turns)));
+}}
+#[test]
+fn a_dispatch_parked_in_its_own_wait_also_polls(){unsafe{
+    let _=reset(true);KEPT=KeptBackendPumps::new();
+    let _=install_other(HostedPumpRestore::ParkedDispatchWait(ParkedWait{wait:WAIT,ready:false}),OTHER_IRP);
+    let mut turns=ParkedTurns::new();assert!(turns.receive_blocks(ready(&turns)));
+    KEPT=KeptBackendPumps::new();
+    let _=install_other(HostedPumpRestore::ParkedDispatchWait(ParkedWait{wait:WAIT,ready:true}),OTHER_IRP);
+    assert!(!turns.receive_blocks(ready(&turns)));assert!(turns.receive_blocks(ready(&turns)));
+}}
 unsafe fn reset(retryable:bool)->BackendTicket{
     KEPT=KeptBackendPumps::new();
     PHYSICAL=Physical::new(WAIT);OTHER_PHYSICAL=None;WAITS=vec![WaitRow::new(WAIT)];
@@ -351,7 +387,7 @@ fn exact_saved_wait_and_channel_are_required_for_a_ready_observation(){unsafe{
 fn ready_set_changes_and_reappears_without_counting_an_unchanged_refusal_twice(){unsafe{
     let first=reset(true); let mut turns=ParkedTurns::new();
     PHYSICAL.successor=Some(ROUTE);REFUSE.store(true,Ordering::SeqCst);
-    let one=ready(&turns);assert!(one.kept_start_receive.is_some());
+    let one=ready(&turns);assert!(one.kept_receive.is_some());
     assert!(!turns.receive_blocks(one));assert!(turns.receive_blocks(one));
     assert_eq!(redrive(),0);assert_eq!(count(&ATTEMPTS),1);
     OTHER_PHYSICAL=Some(Physical{successor:Some(OTHER_ROUTE),..Physical::new(OTHER_WAIT)});

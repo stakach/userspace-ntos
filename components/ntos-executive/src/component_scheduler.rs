@@ -508,6 +508,15 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// The saved service wait whose provider has already sent its next Call. The Call is held
+    /// for this continuation's own receive, so no later event announces it.
+    pub(super) unsafe fn ready_service_wait(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        match self {
+            Self::ParkedDispatchWait(pending) if pending.ready() => Some(pending.wait),
+            _ => self.ready_nested_acknowledged_wait(),
+        }
+    }
+
     /// Bounded read-only receipt when a resumed queued callback returns an undrivable pump.
     /// The returned wait can differ from the wait whose ACK authorized this resume.
     pub(crate) fn trace_queued_callback_returned(&self, sequence: u64) {
@@ -1967,6 +1976,16 @@ unsafe fn resume_scheduler_yield_with_page(
 pub(super) struct PendingDispatchWait {
     entered: EnteredPump,
     wait: crate::win32k_glue::ServiceWaitYield,
+}
+
+/// One number for an exact service wait. It changes with every new wait, never with a retry.
+pub(super) fn service_wait_identity(wait: crate::win32k_glue::ServiceWaitYield) -> u64 {
+    let route = wait.route.identity();
+    [wait.route.badge(), wait.route.endpoint(), route.domain, route.domain_generation,
+        route.executor, u64::from(route.lane.index), route.lane.generation,
+        wait.dispatch.epoch(), wait.reply, wait.token]
+        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, value|
+            (hash ^ value).wrapping_mul(0x100_0000_01b3))
 }
 
 /// A service wait reached within nested File receive work, retained before or after its ACK.

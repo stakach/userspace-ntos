@@ -3094,7 +3094,7 @@ pub(super) unsafe fn plain_restore_ready_identity() -> Option<u64> {
         if !owner.live_route() || pump.continuation.child_work_ready()
             || pump.continuation.awaiting_own_wake()
         { return None; }
-        let generation = pump.continuation.ready_scheduler_restore_generation()?;
+        let generation = pump.continuation.ready_continuation_identity()?;
         // Mix the retained row and ticket without depending on the Vec's swap-remove order.
         // A no-effect resume retains the same ticket; neither its retry count nor time is a wake.
         Some([owner.id, irp.raw(), generation].into_iter().fold(0xcbf2_9ce4_8422_2325u64,

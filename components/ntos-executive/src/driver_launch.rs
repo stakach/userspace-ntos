@@ -235,9 +235,9 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_backend_pumps::redrive())
 }
 
-/// An exact already-held successor of an acknowledged backend START wait.
-pub(crate) unsafe fn kept_start_receive_ready_identity() -> Option<u64> {
-    hosted_backend_pumps::ready_start_receive_identity()
+/// The kept backend dispatches whose provider's next Call is already held.
+pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
+    hosted_backend_pumps::ready_receive_identity()
 }
 
 /// An exact plain File restore ready for the next outer root pass.
@@ -81594,10 +81594,14 @@ impl FileIrpPumpContinuation {
         self.child_step.is_some() || self.restore_retryable()
     }
 
-    /// The exact ready restore's generation, for the root's one-shot readiness observation.
-    pub(super) unsafe fn ready_scheduler_restore_generation(&self) -> Option<u64> {
-        let (ticket, _) = self.pump.as_ref()?.ready_scheduler_restore()?;
-        Some(ticket.trace_selector().1)
+    /// What this continuation could run now, for the root's one-shot readiness observation: a
+    /// ready restore's generation, or the wait whose provider already sent its next Call.
+    pub(super) unsafe fn ready_continuation_identity(&self) -> Option<u64> {
+        let pump = self.pump.as_ref()?;
+        if let Some((ticket, _)) = pump.ready_scheduler_restore() {
+            return Some(ticket.trace_selector().1);
+        }
+        pump.ready_service_wait().map(component_scheduler::service_wait_identity)
     }
 
     /// Read-only phase of the native pump retained by this File dispatch.

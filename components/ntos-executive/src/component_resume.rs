@@ -591,7 +591,7 @@ pub(super) fn trace_kept_start_root_receive(blocks: bool, identity: Option<u64>)
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample <= 8 || sample.is_power_of_two() {
         crate::serial_records::print_exact_line(format_args!(
-            "[kept-start-receive-boundary] sample={} identity=0x{:x} blocks={}",
+            "[kept-receive-boundary] sample={} identity=0x{:x} blocks={}",
             sample, identity, u64::from(blocks)));
     }
 }
