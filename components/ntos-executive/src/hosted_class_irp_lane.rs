@@ -858,16 +858,106 @@ pub(super) unsafe fn ordinary_ready(instance_index: usize) -> bool {
 
 /// Whether an IRP for this instance enters an idle worker because its primary is parked under a
 /// nested child. Readiness checks and the dispatcher both ask this, so a row that looks ready is
-/// not then refused for its lane (#850).
+/// not then refused for its lane (#850, #1196).
 pub(super) unsafe fn nested_primary_uses_worker(instance_index: usize) -> bool {
-    hosted_ingress_sources::primary_route(instance_index).is_some_and(|route| {
-        matches!(runtime::ready_for_admission(route), Ok(false))
-            && runtime::nested::transient_nested_parent(route).is_some()
-            && nt_hosted_runtime::select_ordinary_irp_lane(
-                nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedUnderChild,
-                ordinary_ready(instance_index),
-            ) == nt_hosted_runtime::OrdinaryIrpLane::Worker
-    })
+    let Some(route) = hosted_ingress_sources::primary_route(instance_index) else { return false };
+    if !matches!(runtime::ready_for_admission(route), Ok(false))
+        || runtime::nested::transient_nested_parent(route).is_none()
+    {
+        return false;
+    }
+    let refusal = select_nested_primary_worker(instance_index).err();
+    if let Some(refusal) = refusal {
+        trace_nested_worker_refusal(instance_index, route, refusal);
+    }
+    nt_hosted_runtime::select_ordinary_irp_lane(
+        nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedUnderChild,
+        refusal.is_none(),
+    ) == nt_hosted_runtime::OrdinaryIrpLane::Worker
+}
+
+/// The idle worker that takes an IRP while this instance's primary is parked under a nested child.
+/// The parent keeps its Call and request bank, so the worker must own a full set of its own. This
+/// changes nothing.
+pub(super) unsafe fn select_nested_primary_worker(
+    instance_index: usize,
+) -> Result<Selection, nt_component_suspension::NestedWorkerRefusal> {
+    use nt_component_suspension::{IndependentDispatchWorker, NestedWorkerRefusal as Refusal,
+        RetainedReplyKind, TransientNestedPrimary};
+
+    let inst = instance(instance_index).ok_or(Refusal::PrimaryEnrollment)?;
+    let provider_domain = instance_domain_identity(inst).ok_or(Refusal::PrimaryEnrollment)?;
+    let primary_route = hosted_ingress_sources::primary_route(instance_index)
+        .ok_or(Refusal::PrimaryEnrollment)?;
+    let parent = runtime::nested::transient_nested_parent(primary_route)
+        .ok_or(Refusal::NoParent)?;
+    let selection = select_new(instance_index).ok_or(Refusal::NoWorker)?;
+    let enrolled = |route, tcb, cnode| {
+        let source = runtime::physical_source(route).ok()?;
+        let enrollment = hosted_ingress_sources::enrollment(source)?;
+        let reply = runtime::current_reply(route).ok()?;
+        (source.domain == runtime::PhysicalDomain::Hosted(provider_domain)
+            && source.tcb == tcb
+            && source.pml4 == inst.pml4
+            && hosted_ingress_sources::verify(source)
+            && enrollment.phase == hosted_ingress_sources::EnrollmentPhase::Published
+            && enrollment.route == Some(route)
+            && enrollment.cnode == cnode
+            && enrollment.reply == reply)
+            .then_some((source.kind, reply))
+    };
+    let (primary_kind, primary_reply) = enrolled(primary_route, inst.tcb, inst.cnode)
+        .filter(|(kind, _)| *kind == runtime::PhysicalSourceKind::Primary)
+        .ok_or(Refusal::PrimaryEnrollment)?;
+    enrolled(selection.route, selection.tcb, selection.cnode)
+        .filter(|(kind, _)| matches!(kind, runtime::PhysicalSourceKind::DispatchWorker { .. }))
+        .ok_or(Refusal::WorkerEnrollment)?;
+    let admission = runtime::admission_readiness(primary_route)
+        .map_err(|_| Refusal::PrimaryNotNested)?;
+    let provider_domain = (provider_domain.domain_id.raw(), provider_domain.cookie);
+    let primary = TransientNestedPrimary {
+        route: primary_route,
+        dispatch: parent.dispatch,
+        reply: primary_reply,
+        scope_sequence: parent.scope_sequence,
+        lane_phase: admission.lane_phase.ok_or(Refusal::PrimaryNotNested)?,
+        physical_primary: primary_kind == runtime::PhysicalSourceKind::Primary,
+        stored_admitted_reply: admission.retained_reply_owner.is_some_and(|held| {
+            held.kind == RetainedReplyKind::Stored
+                && held.route == Some(primary_route) && held.admitted
+        }),
+        executor_tcb: inst.tcb,
+        request_bank: inst.exec_shared_va,
+        capability_space: inst.cnode,
+        provider_domain,
+    };
+    let worker = IndependentDispatchWorker {
+        route: selection.route,
+        executor_tcb: selection.tcb,
+        request_bank: selection.shared,
+        capability_space: selection.cnode,
+        provider_domain,
+        authenticated: true,
+        admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
+    };
+    nt_component_suspension::transient_nested_primary_worker(primary, Some(parent), Some(worker))?;
+    Ok(selection)
+}
+
+/// Name the proof that keeps an IRP waiting for its driver's parked primary.
+fn trace_nested_worker_refusal(
+    instance_index: usize,
+    primary: nt_component_suspension::peer_registry::PeerRoute,
+    refusal: nt_component_suspension::NestedWorkerRefusal,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() { return; }
+    print_str(b"[nested-worker-refusal] n="); print_u64(n);
+    print_str(b" instance="); print_u64(instance_index as u64);
+    print_str(b" primary-lane="); print_u64(u64::from(primary.identity().lane.index));
+    print_str(b" proof="); print_u64(refusal as u64);
+    print_str(b"\n");
 }
 
 /// Whether the dispatcher would admit a new IRP for this instance now: on its primary lane, or on

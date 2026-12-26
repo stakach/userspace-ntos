@@ -1253,6 +1253,12 @@ const FSD_WORKER_EXEC_ALIAS_BASE: u64 = nt_executive_layout::root::DRIVER_WORKER
 const HOSTED_DRIVER_WAIT_OBJECT_MAX: u32 = 64;
 const _: () = assert!(FSD_WORKER_VADDR > crate::WORK_CLUSTER_BASE + 0x20_0000);
 const _: () = assert!(FSD_WORKER_VADDR & (FSD_WORKER_STRIDE - 1) == 0);
+const _: () = {
+    use nt_executive_layout::component::{DRIVER_FIXED, DRIVER_WORKERS};
+    assert!(FSD_CODE_VA == DRIVER_FIXED.base);
+    assert!(crate::WORK_CLUSTER_BASE == DRIVER_FIXED.end());
+    assert!(FSD_WORKER_VADDR == DRIVER_WORKERS.base);
+};
 const _: () = assert!(FSD_WORKER_STRIDE & 0x1f_ffff == 0);
 const _: () = assert!(nt_hosted_runtime::HostedIrqPrivateBankLayout::new(
     FSD_IRQ_LANE_ARENA_OFFSET,
@@ -18516,6 +18522,18 @@ extern "win64" fn s_ke_delay_execution_thread(
         crate::yield_now,
         |_| STATUS_SUCCESS,
     )
+}
+
+/// Whether the running lane may block: not at `DISPATCH_LEVEL` or above.
+fn current_lane_can_wait() -> bool {
+    // SAFETY: this only reads the current lane's IRQL.
+    unsafe { hosted_current_irql() < 2 }
+}
+
+/// One millisecond in which other threads run and a page of the lane's client can be read.
+fn wait_for_client_page() {
+    let interval = -10_000i64;
+    let _ = s_ke_delay_execution_thread(0, 0, &interval as *const i64 as u64);
 }
 
 /// Hosted drivers sleep between rundown release observations through their own delay.
@@ -69074,6 +69092,20 @@ unsafe fn active_hosted_irp_transfer_mut(
 }
 
 
+/// The thread whose request the lane is running, with the process it is attached to.
+pub(crate) unsafe fn lane_requestor(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> Option<nt_process::native_handle::NativeHandleCaller> {
+    let transfers = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref()?;
+    let transfer = transfers.find_active(|row| {
+        row.shared_va == ch.shared_va || row.secondary_shared_va == Some(ch.shared_va)
+    })?;
+    match transfer.requestor_provenance {
+        ProjectedRequestorProvenance::Caller(caller) => Some(caller),
+        ProjectedRequestorProvenance::ThreadlessKernel => None,
+    }
+}
+
 /// Capture a currently admitted physical source Call before entering any source
 /// registration or name retirement effect. A borrowed shared bank is insufficient.
 unsafe fn capture_create_source_call(
@@ -81641,21 +81673,23 @@ impl FileIrpPumpContinuation {
         let Some(physical) = self.pump.as_ref()
             .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
         else { return; };
-        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
         static SAMPLES: AtomicU64 = AtomicU64::new(0);
         let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
         if n > 16 && !n.is_power_of_two() { return; }
+        let running = runtime::running_lane();
         let owner = self.pump.as_ref().map_or(b"none".as_slice(),
             |pump| pump.retry_refusal_owner().label());
         print_str(b"[running-start-resume-refusal] stage=");
         print_str(stage);
         print_str(b" owner=");
         print_str(owner);
-        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status/running-lane/gen=");
         for value in [n, self.canonical_irp_id, physical.route.badge(),
             u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
             physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
-            status.raw() as u32 as u64]
+            status.raw() as u32 as u64,
+            running.map_or(u64::MAX, |lane| u64::from(lane.index)),
+            running.map_or(0, |lane| lane.generation)]
         {
             print_u64(value);
             print_str(b"/");
@@ -82205,73 +82239,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if let Some(primary_route) = nested_primary {
-            use crate::spawn_hosts::shared_ingress::owner::runtime;
-            use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
-                TransientNestedPrimary};
-
-            // `select_new` is read-only. Preparation may have yielded in the lower Work
-            // owner, so recheck the exact parent and both physical enrollments now.
-            (|| {
-                let selection = hosted_class_irp_lane::select_new(dispatch_index)?;
-                let parent = runtime::nested::transient_nested_parent(primary_route)?;
-                let primary_source = runtime::physical_source(primary_route).ok()?;
-                let worker_source = runtime::physical_source(selection.route).ok()?;
-                let primary_enrollment = hosted_ingress_sources::enrollment(primary_source)?;
-                let worker_enrollment = hosted_ingress_sources::enrollment(worker_source)?;
-                let provider_domain = instance_domain_identity(d)?;
-                let primary_reply = runtime::current_reply(primary_route).ok()?;
-                let worker_reply = runtime::current_reply(selection.route).ok()?;
-                if primary_source.kind != runtime::PhysicalSourceKind::Primary
-                    || primary_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || primary_source.tcb != d.tcb || primary_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(primary_source)
-                    || primary_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || primary_enrollment.route != Some(primary_route)
-                    || primary_enrollment.cnode != d.cnode
-                    || primary_enrollment.reply != primary_reply
-                    || !matches!(worker_source.kind, runtime::PhysicalSourceKind::DispatchWorker { .. })
-                    || worker_source.domain != runtime::PhysicalDomain::Hosted(provider_domain)
-                    || worker_source.tcb != selection.tcb || worker_source.pml4 != d.pml4
-                    || !hosted_ingress_sources::verify(worker_source)
-                    || worker_enrollment.phase != hosted_ingress_sources::EnrollmentPhase::Published
-                    || worker_enrollment.route != Some(selection.route)
-                    || worker_enrollment.cnode != selection.cnode
-                    || worker_enrollment.reply != worker_reply
-                {
-                    return None;
-                }
-                let primary_admission = runtime::admission_readiness(primary_route).ok()?;
-                let stored_admitted_reply = primary_admission.retained_reply_owner.is_some_and(|held| {
-                    held.kind == RetainedReplyKind::Stored
-                        && held.route == Some(primary_route) && held.admitted
-                });
-                let primary = TransientNestedPrimary {
-                    route: primary_route,
-                    dispatch: parent.dispatch,
-                    reply: primary_reply,
-                    scope_sequence: parent.scope_sequence,
-                    lane_phase: primary_admission.lane_phase?,
-                    physical_primary: true,
-                    stored_admitted_reply,
-                    executor_tcb: d.tcb,
-                    request_bank: d.exec_shared_va,
-                    capability_space: d.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                };
-                let worker = IndependentDispatchWorker {
-                    route: selection.route,
-                    executor_tcb: selection.tcb,
-                    request_bank: selection.shared,
-                    capability_space: selection.cnode,
-                    provider_domain: (provider_domain.domain_id.raw(), provider_domain.cookie),
-                    authenticated: true,
-                    admissible: matches!(runtime::local_admission_readiness(selection.route), Ok(Ok(()))),
-                };
-                nt_component_suspension::transient_nested_primary_worker_divertible(
-                    primary, Some(parent), Some(worker),
-                ).then_some(selection)
-            })()
+        let selection = if nested_primary.is_some() {
+            // Preparation may have yielded in the lower Work owner, so this repeats every proof.
+            hosted_class_irp_lane::select_nested_primary_worker(dispatch_index).ok()
         } else if divertible_primary_worker {
             // The selected worker must own another physical route and request bank. Recheck
             // the parent immediately before selection; startup preparation may have yielded.

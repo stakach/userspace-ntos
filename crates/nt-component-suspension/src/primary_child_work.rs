@@ -91,36 +91,66 @@ pub struct IndependentDispatchWorker<R> {
     pub admissible: bool,
 }
 
+/// Which proof kept an IRP from a worker while its primary is parked under a nested child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum NestedWorkerRefusal {
+    NoParent = 1,
+    NoWorker,
+    /// The primary's lane does not run the child of this parent.
+    PrimaryNotNested,
+    /// The primary's own Call is not kept as an admitted Reply.
+    PrimaryReplyNotKept,
+    /// The parent row and the primary describe different dispatches.
+    ParentMismatch,
+    /// The parent's execution hold is gone.
+    ParentNotHeld,
+    WorkerNotReady,
+    /// The worker would share a physical resource with the primary, or serve another driver.
+    WorkerNotIndependent,
+    PrimaryEnrollment,
+    WorkerEnrollment,
+}
+
 /// Scheduling policy only; native admission must revalidate the parent and worker identities.
-pub fn transient_nested_primary_worker_divertible<R: Eq, D: Eq>(
+pub fn transient_nested_primary_worker<R: Eq, D: Eq>(
     primary: TransientNestedPrimary<R, D>,
     parent: Option<TransientNestedParent<R, D>>,
     worker: Option<IndependentDispatchWorker<R>>,
-) -> bool {
-    let (Some(parent), Some(worker)) = (parent, worker) else { return false };
-    primary.scope_sequence != 0
-        && primary.reply != 0
-        && primary.lane_phase == LanePhase::NestedExecution(primary.scope_sequence)
-        && primary.physical_primary
-        && primary.stored_admitted_reply
-        && parent.unique
-        && parent.parked
-        && parent.physical_held
-        && parent.canonical_pending
-        && parent.route == primary.route
-        && parent.dispatch == primary.dispatch
-        && parent.reply == primary.reply
-        && parent.scope_sequence == primary.scope_sequence
-        && worker.authenticated
-        && worker.admissible
-        && worker.provider_domain == primary.provider_domain
-        && worker.route != primary.route
-        && worker.executor_tcb != 0
-        && worker.request_bank != 0
-        && worker.capability_space != 0
-        && worker.executor_tcb != primary.executor_tcb
-        && worker.request_bank != primary.request_bank
-        && worker.capability_space != primary.capability_space
+) -> Result<(), NestedWorkerRefusal> {
+    use NestedWorkerRefusal::*;
+    let parent = parent.ok_or(NoParent)?;
+    let worker = worker.ok_or(NoWorker)?;
+    let require = |proof: bool, refusal| if proof { Ok(()) } else { Err(refusal) };
+    require(
+        primary.scope_sequence != 0
+            && primary.physical_primary
+            && primary.lane_phase == LanePhase::NestedExecution(primary.scope_sequence),
+        PrimaryNotNested,
+    )?;
+    require(primary.reply != 0 && primary.stored_admitted_reply, PrimaryReplyNotKept)?;
+    require(
+        parent.unique
+            && parent.parked
+            && parent.route == primary.route
+            && parent.dispatch == primary.dispatch
+            && parent.reply == primary.reply
+            && parent.scope_sequence == primary.scope_sequence,
+        ParentMismatch,
+    )?;
+    require(parent.physical_held && parent.canonical_pending, ParentNotHeld)?;
+    require(worker.authenticated && worker.admissible, WorkerNotReady)?;
+    require(
+        worker.provider_domain == primary.provider_domain
+            && worker.route != primary.route
+            && worker.executor_tcb != 0
+            && worker.request_bank != 0
+            && worker.capability_space != 0
+            && worker.executor_tcb != primary.executor_tcb
+            && worker.request_bank != primary.request_bank
+            && worker.capability_space != primary.capability_space,
+        WorkerNotIndependent,
+    )
 }
 
 #[cfg(test)]
@@ -198,16 +228,21 @@ mod tests {
     #[test]
     fn exact_transient_nested_parent_admits_only_an_independent_worker() {
         let (primary, parent, worker) = exact_transient();
-        assert!(transient_nested_primary_worker_divertible(
-            primary, Some(parent), Some(worker)),
+        assert_eq!(transient_nested_primary_worker(
+            primary, Some(parent), Some(worker)), Ok(()),
             "an exact parked ancestor needs a separate admissible worker to make its child run");
     }
 
     #[test]
     fn transient_parent_and_worker_mismatches_refuse_without_borrowing_primary_resources() {
         let (primary, parent, worker) = exact_transient();
-        assert!(!transient_nested_primary_worker_divertible(primary, None, Some(worker)));
-        assert!(!transient_nested_primary_worker_divertible(primary, Some(parent), None));
+        assert_eq!(transient_nested_primary_worker(primary, None, Some(worker)),
+            Err(NestedWorkerRefusal::NoParent));
+        assert_eq!(transient_nested_primary_worker(primary, Some(parent), None),
+            Err(NestedWorkerRefusal::NoWorker));
+        assert_eq!(transient_nested_primary_worker(
+            TransientNestedPrimary { stored_admitted_reply: false, ..primary },
+            Some(parent), Some(worker)), Err(NestedWorkerRefusal::PrimaryReplyNotKept));
         for stale in [
             TransientNestedParent { route: 0x103, ..parent },
             TransientNestedParent { dispatch: 0x223, ..parent },
@@ -218,8 +253,8 @@ mod tests {
             TransientNestedParent { physical_held: false, ..parent },
             TransientNestedParent { canonical_pending: false, ..parent },
         ] {
-            assert!(!transient_nested_primary_worker_divertible(
-                primary, Some(stale), Some(worker)));
+            assert!(transient_nested_primary_worker(
+                primary, Some(stale), Some(worker)).is_err());
         }
         for stale in [
             TransientNestedPrimary { lane_phase: LanePhase::Running, ..primary },
@@ -228,8 +263,8 @@ mod tests {
             TransientNestedPrimary { physical_primary: false, ..primary },
             TransientNestedPrimary { stored_admitted_reply: false, ..primary },
         ] {
-            assert!(!transient_nested_primary_worker_divertible(
-                stale, Some(parent), Some(worker)));
+            assert!(transient_nested_primary_worker(
+                stale, Some(parent), Some(worker)).is_err());
         }
         for aliased in [
             IndependentDispatchWorker { route: primary.route, ..worker },
@@ -240,8 +275,8 @@ mod tests {
             IndependentDispatchWorker { authenticated: false, ..worker },
             IndependentDispatchWorker { admissible: false, ..worker },
         ] {
-            assert!(!transient_nested_primary_worker_divertible(
-                primary, Some(parent), Some(aliased)));
+            assert!(transient_nested_primary_worker(
+                primary, Some(parent), Some(aliased)).is_err());
         }
     }
 }

@@ -20,6 +20,8 @@ pub(crate) use reply_binding::query as query_component_reply_binding;
 #[path = "component_shared_ingress.rs"]
 pub(crate) mod shared_ingress;
 
+#[path = "driver_client_fault.rs"]
+mod driver_client_fault;
 #[path = "component_shared_pump.rs"]
 mod shared_pump;
 pub(crate) use shared_pump::{
@@ -3917,6 +3919,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
         let _ = seh.finish(ch, reply_cap, true);
         return Err(ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER));
     }
+    driver_client_fault::enter(ch);
     // A reply deferred behind this restore is sent first; it is the receive's own request.
     use crate::driver_launch::ServiceDelivery;
     let deferred = previous.nested_restore_yield.and_then(|ticket|
@@ -3974,6 +3977,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
             outcome
         }
     };
+    driver_client_fault::leave(ch);
     let suspended = outcome.callback_suspended || outcome.provider_wait_suspended
         || outcome.provider_wait_capture_refusal.is_some() || outcome.lpc_wait_suspended;
     if !seh.finish(ch, reply_cap, suspended) {
@@ -4151,12 +4155,14 @@ unsafe fn component_pump_enter(
         trace_component_handoff(b"pump-recvfirst-enter", ch.tcb, reply_cap, request_tag);
         trace_root_stack_rsp(RootStackProbe::PumpRecvFirst);
     }
+    driver_client_fault::enter(ch);
     let first = if let Some(msg) = pump_deliver_initial_request(ch, reply_cap, request_tag) {
         msg
     } else {
         pump_recv(ch, reply_cap)
     };
     let mut outcome = component_pump_loop(ch, first, &mut reply_cap, accounting, &mut seh.pump, false);
+    driver_client_fault::leave(ch);
     let suspended = outcome.callback_suspended || outcome.provider_wait_suspended
         || outcome.provider_wait_capture_refusal.is_some() || outcome.lpc_wait_suspended;
     if !seh.finish(ch, reply_cap, suspended) {
@@ -7102,6 +7108,11 @@ unsafe fn component_pump_loop(
                 pump_reply_recv_into!(ch, *reply_cap, msg, 0, 0);
                 continue;
             }
+            let driver_access = driver_client_fault::service(ch, msg.m1, msg.m3);
+            if driver_access == Some(Ok(())) {
+                pump_reply_recv_into!(ch, *reply_cap, msg, 0, 0);
+                continue;
+            }
             let native_fault = (ch.caps.kind == ReqKind::Irp
                 || win32k_seh_linked)
                 && (msg.m3 & 1 != 0
@@ -7113,7 +7124,9 @@ unsafe fn component_pump_loop(
                     || (msg.m1 >= crate::win32k_seh_image::IMAGE_VA
                         && msg.m1 < crate::win32k_seh_image::IMAGE_VA
                             + crate::win32k_seh_image::MAX_FRAMES as u64 * 0x1000));
-            let cpu_fault = if native_fault {
+            let cpu_fault = if let Some(Err(fault)) = driver_access {
+                Some(fault)
+            } else if native_fault {
                 Some(hosted_seh_pump::CpuFault::Exception)
             } else if win32k_seh_linked && ch.caps.client_attach {
                 match crate::service_sec_image::pagefile_work::provider_fault(
@@ -7512,14 +7525,29 @@ unsafe fn pump_client_view_refusal(
             .then_some(Err(hosted_seh_pump::CpuFault::Exception));
     };
     match access {
+        Err(status) => client_refusal(
+            ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0, status,
+        ),
+        Ok(()) => None,
+    }
+}
+
+/// What a provider's access to `page` of its client becomes when the client's rules refuse it
+/// with `status`. `None` for a status that says nothing about the client's page.
+unsafe fn client_refusal(
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    client_pi: u64,
+    page: u64,
+    write: bool,
+    status: u32,
+) -> Option<Result<(), hosted_seh_pump::CpuFault>> {
+    match status {
         // MiAccessCheck decides for the calling thread, not for the process the executive is
         // serving, and takes the guard off a guard page.
-        Err(
-            nt_address_space::STATUS_ACCESS_VIOLATION
-            | nt_address_space::copy::STATUS_GUARD_PAGE_VIOLATION,
-        ) => Some(
+        nt_address_space::STATUS_ACCESS_VIOLATION
+        | nt_address_space::copy::STATUS_GUARD_PAGE_VIOLATION => Some(
             match crate::service_sec_image::provider_view_pagein::access(
-                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+                caller, client_pi, page, write,
             ) {
                 Ok(()) => Ok(()),
                 Err(nt_address_space::STATUS_ACCESS_VIOLATION) => {
@@ -7529,9 +7557,9 @@ unsafe fn pump_client_view_refusal(
             },
         ),
         // STATUS_IN_PAGE_ERROR
-        Err(0xC000_0006) => Some(
+        0xC000_0006 => Some(
             match crate::service_sec_image::provider_view_pagein::fault(
-                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+                caller, client_pi, page, write,
             ) {
                 Ok(()) => Err(hosted_seh_pump::CpuFault::PageAway),
                 Err(status) => Err(hosted_seh_pump::CpuFault::PageFailed(status)),

@@ -90,12 +90,8 @@ pub(super) fn validated_registration(
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let canonical_driver_object = if inst.driver_object != 0 {
-        inst.driver_object
-    } else {
-        inst.provisional_driver_object
-    };
-    if inst.driver_id == 0 || driver_object == 0 || driver_object != canonical_driver_object
+    if inst.driver_id == 0
+        || hosted_driver_object_claim::running_identity(inst) != Some(driver_object)
         || routine < FSD_CODE_VA || routine >= image_end
         || ch.physical_domain != Some(domain)
         || instance(instance_index).is_none()
