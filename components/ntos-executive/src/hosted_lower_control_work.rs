@@ -61,6 +61,22 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<(usize, DriverInstance, u64)> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 
+/// Where one forwarded request is. Bounded: a busy lower lane repeats its stage many times.
+fn trace(stage: &[u8], work: &Work, detail: u64) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 96 && !count.is_power_of_two() { return; }
+    let request = work.source.request();
+    print_str(b"[lower-control] n="); print_u64(count);
+    print_str(b" stage="); print_str(stage);
+    print_str(b" major/minor/source/lower/token/detail=");
+    for value in [u64::from(request.major()), u64::from(request.minor()),
+        work.source_instance.driver_id, work.source.lower_device_id().raw(), work.token, detail] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 fn same_instance(a: DriverInstance, b: DriverInstance) -> bool {
     a.pml4 == b.pml4 && a.exec_pool_va == b.exec_pool_va
         && a.hosted_domain_id == b.hosted_domain_id
@@ -155,6 +171,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
         terminal: None, rejection: None, reply_entered: false, source_published: false,
         native_completed: false,
         source_released: false, cancel_requested: false, refused_busy: false, ack: None };
+    trace(b"submitted", &work, provider_index as u64);
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
         index
@@ -228,6 +245,12 @@ impl Work {
         });
         self.returned = Some(returned);
         self.settle_dispatch();
+        let (stage, detail): (&[u8], u64) = if self.refused_busy { (b"lower-busy", 0) }
+            else if let Some(status) = self.rejection { (b"refused", status as u32 as u64) }
+            else if let Some(terminal) = &self.terminal {
+                (b"returned", terminal.status().raw() as u32 as u64)
+            } else { (b"pending", u64::from(self.returned.is_some())) };
+        trace(stage, self, detail);
     }
 
     unsafe fn settle_dispatch(&mut self) {
@@ -425,6 +448,7 @@ impl Work {
                 }
                 if self.source.arm_callback_free().is_err() { return false; }
                 self.reply_entered = true;
+                trace(b"answered", self, self.answer(terminal).status.raw() as u32 as u64);
                 let _ = runtime::wake_hosted_forward_service(
                     self.route, self.dispatch, self.reply, self.token,
                     nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::InlineTerminal(
@@ -502,7 +526,8 @@ unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChild
     work.refused_busy = false;
     let done = work.advance();
     let outcome = if work.refused_busy && !done { Outcome::Waiting } else { Outcome::Progressed };
-    if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+    if done { trace(b"finished", &work, 0); }
+    else { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
     outcome
 }
