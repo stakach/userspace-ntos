@@ -24,6 +24,10 @@ fn a_registration_can_ask_for_the_interfaces_that_already_exist() {
     assert!(register.contains("supported_registration(category, flags)"));
     let service = notification.split_once("pub(crate) fn service(").unwrap().1
         .split_once("unsafe fn target_pdo_for_file(").unwrap().0;
+    assert!(
+        service.contains("hosted_driver_object_claim::running_identity(inst)"),
+        "DriverEntry registers before its instance is published"
+    );
     let recorded = service.find("rows.push(registration)").unwrap();
     let existing = service.find("queue_existing_interfaces(").expect("existing interfaces");
     assert!(existing < recorded, "a registration that cannot queue its arrivals must not be kept");

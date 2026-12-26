@@ -240,7 +240,7 @@ pub(crate) fn service(
     let Some(image_end) = inst.image_frames.checked_mul(0x1000)
         .and_then(|bytes| FSD_CODE_VA.checked_add(bytes)) else { return (STATUS_INVALID_PARAMETER, 0); };
     let current_driver = unsafe { read_volatile((ch.shared_va + SH_DRVOBJ) as *const u64) };
-    if current_driver != arg3 || inst.driver_object != arg3 {
+    if current_driver != arg3 || hosted_driver_object_claim::running_identity(inst) != Some(arg3) {
         return (STATUS_ACCESS_DENIED, 0);
     }
     let callback = unsafe { read_volatile((inst.exec_arg_va + ARG_CALLBACK) as *const u64) };
