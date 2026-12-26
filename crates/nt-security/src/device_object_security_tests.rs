@@ -120,6 +120,17 @@ fn a_kernel_open_is_not_checked() {
 }
 
 #[test]
+fn the_system_volume_folder_is_open_to_the_system_only() {
+    let descriptor = &SYSTEM_VOLUME_FOLDER_DESCRIPTOR;
+    assert_eq!(crate::validate_security_descriptor_bytes(descriptor), Ok(()));
+    let descriptor = assigned(descriptor);
+    let system = AccessToken::system();
+    assert_eq!(open(&system, &descriptor, device(OTHER_TYPE), GENERIC_ALL), Ok(FILE_ALL));
+    let user = AccessToken::user(1001);
+    assert_eq!(open(&user, &descriptor, device(OTHER_TYPE), GENERIC_READ), DENIED);
+}
+
+#[test]
 fn a_kernel_mode_file_handle_gets_every_right_it_asks_for() {
     assert_eq!(kernel_file_access(GENERIC_READ), FILE_READ);
     assert_eq!(kernel_file_access(MAXIMUM_ALLOWED), FILE_ALL);

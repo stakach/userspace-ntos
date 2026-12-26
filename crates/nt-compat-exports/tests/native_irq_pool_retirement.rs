@@ -274,7 +274,7 @@ fn irq_pool_retirement_routes_exact_lane_before_legacy_ipc() {
     let source = std::fs::read_to_string(path)
         .expect("IRQ-aware common source retirement module is required");
     let source = syn::parse_file(&source).unwrap();
-    let body = function(&source, "retire");
+    let body = function(&source, "request");
     #[derive(Default)]
     struct IrqBranch {
         found: bool,

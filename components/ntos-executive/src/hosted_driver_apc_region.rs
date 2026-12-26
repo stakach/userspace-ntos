@@ -51,9 +51,21 @@ extern "win64" fn leave_guarded_region() {
     }
 }
 
+/// `BOOLEAN KeAreAllApcsDisabled(VOID)`.
+extern "win64" fn are_all_apcs_disabled() -> u8 {
+    let thread = current_thread();
+    match unsafe {
+        nt_kernel_exec::executive_sync::all_apcs_disabled(thread, hosted_current_irql())
+    } {
+        Ok(disabled) => u8::from(disabled),
+        Err(_) => reject(5, thread),
+    }
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("KeEnterCriticalRegion", enter_critical_region as *const () as usize as u64);
     reg.bind("KeLeaveCriticalRegion", leave_critical_region as *const () as usize as u64);
     reg.bind("KeEnterGuardedRegion", enter_guarded_region as *const () as usize as u64);
     reg.bind("KeLeaveGuardedRegion", leave_guarded_region as *const () as usize as u64);
+    reg.bind("KeAreAllApcsDisabled", are_all_apcs_disabled as *const () as usize as u64);
 }

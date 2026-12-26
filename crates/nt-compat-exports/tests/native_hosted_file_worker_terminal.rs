@@ -38,12 +38,15 @@ fn completed_worker_file_terminals_publish_only_to_their_exact_live_bank() {
         .find("\n    }\n}\n\nunsafe fn redrive_one")
         .expect("READ/QUERY terminal publisher end")
         + read_start;
+    let publish_start = read_source.find("fn publish(").expect("READ/QUERY packet writer");
+    let publish_end = read_source[publish_start..].find("\n}\n").unwrap() + publish_start + 3;
+    let publish = &read_source[publish_start..publish_end];
     let transport =
         include_str!("../../../components/ntos-executive/src/hosted_kernel_file_transport.rs")
             .split("/// Whether the lane that serves this device")
             .next()
             .unwrap();
-    let fixture = format!("{SUPPORT}\nmod hosted_kernel_file_transport {{\n{transport}\n}}\nimpl Work {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{}\n}} }}\nimpl ControlWork {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{control}\n}} }}\nimpl ReadWork {{ unsafe fn terminal(&mut self, handler: *mut Handler, status: u32, information: u64) -> bool {{ LIVE = handler;\n{}\n}} }}\n{CASES}", &source[start..end], &read_source[read_start..read_end]);
+    let fixture = format!("{SUPPORT}\n{publish}\nmod hosted_kernel_file_transport {{\n{transport}\n}}\nimpl Work {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{}\n}} }}\nimpl ControlWork {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{control}\n}} }}\nimpl ReadWork {{ unsafe fn terminal(&mut self, handler: *mut Handler, status: u32, information: u64) -> bool {{ LIVE = handler;\n{}\n}} }}\n{CASES}", &source[start..end], &read_source[read_start..read_end]);
     let directory =
         std::env::temp_dir().join(format!("nt-hosted-file-worker-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();

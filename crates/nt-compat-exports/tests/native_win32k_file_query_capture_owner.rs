@@ -138,7 +138,7 @@ mod win32k_subsystem {
 
 enum Operation { Read, Query(u32), Directory {} }
 enum PacketSource { Win32k { lease: win32k_subsystem::ProviderPoolPacketLease, packet: Vec<u8> } }
-fn parse_win32k_packet(_: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
+fn parse_packet(_: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
     Ok((Operation::Query(1), vec![0; 8]))
 }
 unsafe fn submit_captured(

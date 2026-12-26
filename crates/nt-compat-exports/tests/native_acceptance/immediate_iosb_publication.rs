@@ -101,7 +101,7 @@ fn immediate_hosted_query_never_copies_status_first_iosb_blob() {
 #[test]
 fn kernel_read_query_terminal_uses_same_ordered_publication_policy() {
     let publication = publication(include_str!(
-        "../../../../components/ntos-executive/src/hosted_kernel_file_read_query.rs"
+        "../../../../components/ntos-executive/src/hosted_driver_zw_file_information.rs"
     ), "invoke");
     assert!(publication.ordered != 0, "kernel read/query must acknowledge ordered Information/Status publication");
     assert_eq!(publication.raw_iosb, 0, "kernel output publication must not store terminal Status before Information");

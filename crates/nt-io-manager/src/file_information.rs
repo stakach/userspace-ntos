@@ -139,6 +139,13 @@ pub const fn set_information_contract(class: u32) -> Option<FileInformationContr
     })
 }
 
+/// Whether the file system alone carries out this `NtSetInformationFile` class: no I/O manager
+/// state changes with it, and it names no second file.
+pub const fn set_information_is_provider_only(class: u32) -> bool {
+    // Basic, disposition, allocation, end of file, valid data length.
+    matches!(class, 4 | 13 | 19 | 20 | 39)
+}
+
 /// Compatibility wrapper for existing I/O Manager dispatch validation.
 pub fn set_information_access_granted(granted: AccessMask, information_class: u32) -> bool {
     set_information_contract(information_class)

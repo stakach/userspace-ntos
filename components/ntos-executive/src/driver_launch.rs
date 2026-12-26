@@ -637,6 +637,14 @@ mod hosted_irp_lifecycle_exports;
 mod hosted_hard_error_verify_device;
 #[path = "hosted_driver_apc_region.rs"]
 mod hosted_driver_apc_region;
+#[path = "hosted_driver_thread_hard_errors.rs"]
+mod hosted_driver_thread_hard_errors;
+#[path = "hosted_driver_unload_safe_completion.rs"]
+mod hosted_driver_unload_safe_completion;
+#[path = "hosted_rtl_registry_create.rs"]
+mod hosted_rtl_registry_create;
+#[path = "hosted_driver_named_objects.rs"]
+pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
 #[path = "hosted_lane_dereference.rs"]
@@ -949,6 +957,8 @@ mod hosted_kernel_file_control;
 mod hosted_kernel_file_transport;
 #[path = "hosted_kernel_file_read_query.rs"]
 mod hosted_kernel_file_read_query;
+#[path = "hosted_driver_zw_file_information.rs"]
+mod hosted_driver_zw_file_information;
 pub(crate) use hosted_kernel_file_read_query::FileDeliveryAck;
 #[path = "hosted_kernel_win32k_async_read.rs"]
 mod hosted_kernel_win32k_async_read;
@@ -1893,6 +1903,7 @@ pub const FSD_SERVICE_DYNAMIC_OBJECT_DEREFERENCE_LABEL: u64 = hosted_driver_dyna
 pub const FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL: u64 = hosted_driver_ps_handle_reference::LABEL;
 pub const FSD_SERVICE_POFX_LABEL: u64 = hosted_driver_pofx::LABEL;
 pub const FSD_SERVICE_POWER_SETTING_LABEL: u64 = hosted_driver_power_setting::LABEL;
+pub const FSD_SERVICE_NAMED_OBJECT_LABEL: u64 = hosted_driver_named_objects::LABEL;
 pub const FSD_SERVICE_LUID_LABEL: u64 = hosted_driver_luid::LABEL;
 pub const FSD_SERVICE_HAL_BEEP_LABEL: u64 = hosted_driver_hal_beep::LABEL;
 pub const FSD_SERVICE_SPIN_WAIT_LABEL: u64 = hosted_driver_spin_wait::LABEL;
@@ -1955,6 +1966,7 @@ const _: () = {
         FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL,
         FSD_SERVICE_POFX_LABEL,
         FSD_SERVICE_POWER_SETTING_LABEL,
+        FSD_SERVICE_NAMED_OBJECT_LABEL,
         FSD_SERVICE_LUID_LABEL,
         FSD_SERVICE_HAL_BEEP_LABEL,
         FSD_SERVICE_SPIN_WAIT_LABEL,
@@ -11083,6 +11095,24 @@ extern "win64" fn s_io_forward_sync_completion(_device: u64, _irp: u64, context:
     nt_status::NtStatus::MORE_PROCESSING_REQUIRED.raw()
 }
 
+/// `IoForwardIrpSynchronously` can only answer `FALSE`, so the refusal status is lost unless it
+/// is recorded here.
+unsafe fn trace_refused_forward(device: u64, stack: u64, status: i32) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[wdm-forward-refused] device/major/minor/status=0x");
+    print_hex_u64(device);
+    print_str(b"/");
+    print_u64(u64::from(read_unaligned(stack as *const u8)));
+    print_str(b"/");
+    print_u64(u64::from(read_unaligned((stack + 1) as *const u8)));
+    print_str(b"/0x");
+    print_hex(status as u32);
+    print_str(b"\n");
+}
+
 /// The caller retains the IRP after the completion routine stops its unwind.
 extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
     unsafe {
@@ -11157,6 +11187,7 @@ extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
                 (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
                 original_information,
             );
+            trace_refused_forward(device, original_stack, status);
             return 0;
         }
         if status == nt_status::NtStatus::PENDING.raw() {
@@ -40053,14 +40084,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwWaitForSingleObject",
         hosted_kernel_file_control::s_zw_wait_for_single_object as *const () as usize as u64,
     );
-    reg.bind(
-        "ZwQueryInformationFile",
-        hosted_kernel_file_read_query::s_zw_query_information_file as *const () as usize as u64,
-    );
-    reg.bind(
-        "ZwReadFile",
-        hosted_kernel_file_read_query::s_zw_read_file as *const () as usize as u64,
-    );
+    hosted_driver_zw_file_information::bind(reg);
     reg.bind(
         "ExInterlockedInsertTailList",
         s_ex_interlocked_insert_tail_list as *const () as usize as u64,
@@ -40201,6 +40225,10 @@ fn register_fsd_trampolines() -> bool {
         s_ke_get_current_irql as *const () as usize as u64,
     );
     hosted_driver_apc_region::bind(reg);
+    hosted_driver_thread_hard_errors::bind(reg);
+    hosted_driver_unload_safe_completion::bind(reg);
+    hosted_rtl_registry_create::bind(reg);
+    hosted_driver_named_objects::bind(reg);
     reg.bind(
         "KeInitializeEvent",
         s_ke_initialize_event as *const () as usize as u64,
