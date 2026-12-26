@@ -86,6 +86,7 @@ mod hosted_safe_attach;
 mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
 mod hosted_file_system_registry;
+pub mod volume_mount;
 pub mod shutdown_notification;
 pub mod hosted_pool_arena;
 pub mod hosted_pool_history;

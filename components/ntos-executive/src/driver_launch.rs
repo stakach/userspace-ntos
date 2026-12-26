@@ -229,11 +229,13 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch and an unfinished reinitialization callback once, and deliver PnP notifications.
+/// dispatch and an unfinished reinitialization callback once, deliver PnP notifications, and
+/// identify volumes that arrived.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_volume_mount::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
@@ -738,6 +740,10 @@ mod hosted_scsi_srb_work;
 mod native_disk_relation;
 #[path = "hosted_lane_window.rs"]
 mod hosted_lane_window;
+#[path = "root_device_control.rs"]
+mod root_device_control;
+#[path = "hosted_volume_mount.rs"]
+mod hosted_volume_mount;
 #[path = "native_storage_transfer_limit.rs"]
 mod native_storage_transfer_limit;
 pub(crate) use native_storage_transfer_limit::published_transfer_sectors as native_storage_transfer_sectors;
@@ -47281,19 +47287,24 @@ pub(crate) fn registered_dos_drive_type(target: &[u8]) -> Option<u8> {
     )
 }
 
-/// Resolve a native file name through the Object Manager to its exact published device.
+pub(crate) use nt_io_manager::volume_mount::DeviceNameUse;
+
+/// Resolve a native file name through the Object Manager to its exact published device, or to
+/// the file system mounted on it.
 /// Dispatch policy belongs to the caller; this does not imply a filesystem device.
 pub(crate) fn resolve_hosted_device_file_name(
     name: &[u16],
     case_insensitive: bool,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
-    hosted_io_create_file_ingress::resolve_absolute_name(name, case_insensitive)
+    hosted_io_create_file_ingress::resolve_absolute_name(name, case_insensitive, name_use)
 }
 
 pub(crate) fn registered_device_for_file_target(
     target: nt_object_client::FilePathTarget,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
-    hosted_io_create_file_ingress::from_resolved_file_target(target)
+    hosted_io_create_file_ingress::from_resolved_file_target(target, name_use)
 }
 
 pub(crate) fn device_opened_directly(file_id: u64) -> Result<Option<u64>, u32> {
@@ -55621,6 +55632,10 @@ unsafe fn set_hosted_device_interface_state(
         || !hosted_ascii_eq_ignore_case(&slot.symbolic_link, &registration.symbolic_link)
     {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    if enable {
+        hosted_volume_mount::interface_enabled(
+            registration.class_guid, nt_io_manager::DeviceId(registration.pdo_device_id))?;
     }
     hosted_driver_pnp_notification::set_hosted_device_interface_state(
         registration.class_guid,

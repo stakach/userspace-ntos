@@ -489,7 +489,7 @@ impl DeviceNameWork {
         let io = crate::driver_launch::io_manager_mut();
         let name = match io.file(nt_io_manager::FileId(file_id)) {
             Some(file) if file.device_id.raw() == device_id => io.device(file.device_id)
-                .map(|device| device.name.as_ref().map(|path| path.to_unicode_string())),
+                .map(|_| io.file_device_name(file.device_id).map(|path| path.to_unicode_string())),
             _ => None,
         };
         let Some(name) = name else {

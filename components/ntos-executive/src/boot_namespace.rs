@@ -1,8 +1,8 @@
 //! Boot-volume aliases shared by the canonical Object Manager and native query mirror.
 //!
 //! The canonical drive links (`\??\<drive>`, `\Global??\<drive>`) and `\SystemRoot` are derived
-//! by `nt_fs::boot_volume_links` from the registered mounted-volume Device's own name and the
-//! validated installation root. They are published only while that exact mount generation is
+//! by `nt_fs::boot_volume_links` from the name of the Device that files on the mounted volume are
+//! opened on and the validated installation root. They are published only while that exact mount generation is
 //! live, read back from the Object Manager, and only then mirrored for native queries.
 
 use alloc::{string::String, vec::Vec};
@@ -43,7 +43,7 @@ fn registered_volume_name(device_id: u64) -> Result<String, NtStatus> {
     if record.delete_pending {
         return Err(STATUS_VOLUME_DISMOUNTED);
     }
-    let name = record.name.as_ref().ok_or(NtStatus::OBJECT_NAME_INVALID)?;
+    let name = io.file_device_name(record.id).ok_or(NtStatus::OBJECT_NAME_INVALID)?;
     String::from_utf16(name.to_unicode_string().as_units())
         .map_err(|_| NtStatus::OBJECT_NAME_INVALID)
 }
@@ -96,27 +96,7 @@ pub(crate) unsafe fn publish(
     }
     .map_err(|status| NtStatus(status as i32))??;
 
-    let mut ids = Vec::new();
-    ids.try_reserve(links.len()).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
-    for (index, link) in links.iter().enumerate() {
-        match unsafe {
-            object_manager_create_symbolic_link_path_with_permanence(&link.path(), &link.target, true)
-        } {
-            Ok(id) => ids.push(id),
-            Err(status) => {
-                unsafe { rollback(links, &ids, index) };
-                return Err(status);
-            }
-        }
-    }
-    if let Err(status) = verify(&device_path, &derived) {
-        unsafe { rollback(links, &ids, links.len()) };
-        return Err(status);
-    }
-    if let Err(status) = live_registered_volume(device_id) {
-        unsafe { rollback(links, &ids, links.len()) };
-        return Err(status);
-    }
+    let ids = unsafe { create(device_id, &device_path, &derived) }?;
 
     unsafe {
         dispatcher_bootstrap::with_object_namespace(|entries| {
@@ -130,14 +110,94 @@ pub(crate) unsafe fn publish(
         })
     }
     .expect("bootstrap namespace must remain owned until alias publication");
-    for link in links {
+    unsafe { publish_record(derived.links, ids) };
+    Ok(())
+}
+
+/// The links this module created last, with their Object Manager identities.
+static mut PUBLISHED: Option<(Vec<nt_fs::VolumeLink>, Vec<u64>)> = None;
+
+unsafe fn publish_record(links: Vec<nt_fs::VolumeLink>, ids: Vec<u64>) {
+    for link in &links {
         print_str(b"[boot-namespace] published ");
         print_str(link.path().as_bytes());
         print_str(b" -> ");
         print_str(link.target.as_bytes());
         print_str(b"\n");
     }
-    Ok(())
+    unsafe { *core::ptr::addr_of_mut!(PUBLISHED) = Some((links, ids)) };
+}
+
+/// Create the links and prove that each leads to the live volume. On any failure none is left.
+unsafe fn create(
+    device_id: u64, device_path: &str, derived: &nt_fs::BootVolumeLinks,
+) -> Result<Vec<u64>, NtStatus> {
+    let links = &derived.links;
+    let mut ids = Vec::new();
+    ids.try_reserve(links.len()).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+    for (index, link) in links.iter().enumerate() {
+        match unsafe {
+            object_manager_create_symbolic_link_path_with_permanence(&link.path(), &link.target, true)
+        } {
+            Ok(id) => ids.push(id),
+            Err(status) => {
+                unsafe { rollback(links, &ids, index) };
+                return Err(status);
+            }
+        }
+    }
+    let proven = unsafe { verify(device_path, derived) }
+        .and_then(|()| live_registered_volume(device_id));
+    if let Err(status) = proven {
+        unsafe { rollback(links, &ids, links.len()) };
+        return Err(status);
+    }
+    Ok(ids)
+}
+
+/// The mounted volume's files are now opened on another Device: lead every link there. The root
+/// serves no other name lookup between the removal and the new links, so no caller sees a gap.
+/// A native object keeps its index, and with it the handles that are open on it.
+pub(crate) unsafe fn follow_volume(device_id: u64) -> Result<(), NtStatus> {
+    live_registered_volume(device_id)?;
+    let device_path = registered_volume_name(device_id)?;
+    let derived = nt_fs::boot_volume_links(&device_path, img_spawn::boot_paths())
+        .map_err(|_| NtStatus::OBJECT_NAME_INVALID)?;
+    if derived.links.iter().any(|link| link.target.len() > OBJ_NAME_CAP) {
+        return Err(NtStatus::OBJECT_NAME_INVALID);
+    }
+    let (old, old_ids) = unsafe { (&mut *core::ptr::addr_of_mut!(PUBLISHED)).take() }
+        .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+    unsafe { rollback(&old, &old_ids, old.len()) };
+    let (links, ids, outcome) = match unsafe { create(device_id, &device_path, &derived) } {
+        Ok(ids) => (derived.links, ids, Ok(())),
+        Err(status) => {
+            let mut ids = Vec::new();
+            for link in &old {
+                ids.push(unsafe {
+                    object_manager_create_symbolic_link_path_with_permanence(
+                        &link.path(), &link.target, true)
+                }.expect("a boot alias that was just removed can be created again"));
+            }
+            (old, ids, Err(status))
+        }
+    };
+    let rebind = |entries: &mut ObjectNamespace| {
+        for ((link, id), old_id) in links.iter().zip(&ids).zip(&old_ids) {
+            if let Some(entry) = entries.iter_mut().find(|entry| {
+                entry.kind == OBJ_KIND_SYMBOLIC_LINK && entry.payload == *old_id
+            }) {
+                entry.bind_symbolic_link(link.target.as_bytes(), *id);
+            }
+        }
+    };
+    match unsafe { crate::service_sec_image::registry_live_handler() } {
+        Ok(handler) => rebind(&mut handler.obj_ns),
+        Err(_) => unsafe { dispatcher_bootstrap::with_object_namespace(rebind) }
+            .expect("the namespace belongs to bootstrap until the live handler takes it"),
+    }
+    unsafe { publish_record(links, ids) };
+    outcome
 }
 
 /// Each canonical link stores exactly its derived target, and every published spelling resolves

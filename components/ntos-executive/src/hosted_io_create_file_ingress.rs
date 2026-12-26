@@ -17,6 +17,7 @@ fn copy_name(name: &[u16]) -> Result<Vec<u16>, u32> {
 pub(super) fn resolve_absolute_name(
     name: &[u16],
     case_insensitive: bool,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, Vec<u16>), u32> {
     let (object_id, relative_name) = unsafe {
         crate::object_manager_resolve_file_target_owned(name, case_insensitive)
@@ -25,17 +26,19 @@ pub(super) fn resolve_absolute_name(
     from_resolved_file_target(nt_object_client::FilePathTarget {
         device_object: object_id,
         remaining_name: relative_name,
-    })
+    }, name_use)
 }
 
 /// Map a terminal Object Manager target to the live registered Device without repeating its
-/// namespace traversal. Both synchronous and retained native callers use this exact authority.
+/// namespace traversal, then follow a mounted volume to its file system. Both synchronous and retained native callers use this exact authority.
 pub(super) fn from_resolved_file_target(
     target: nt_object_client::FilePathTarget,
+    name_use: DeviceNameUse,
 ) -> Result<(u64, Vec<u16>), u32> {
-    let device_id = unsafe { io_manager_mut() }
-        .device_id_by_object_id(target.device_object)
+    let io = unsafe { io_manager_mut() };
+    let named = io.device_id_by_object_id(target.device_object)
         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND as u32)?;
+    let device_id = io.named_device_target(named, &target.remaining_name, name_use);
     Ok((device_id.raw(), target.remaining_name))
 }
 
@@ -107,7 +110,9 @@ fn resolve_request(
 ) -> Result<CapturedCreate, u32> {
     let case_insensitive = request.object_attributes & 0x40 != 0;
     let (device_id, related_file_id, related_file, relative_name) = if request.root_directory == 0 {
-        let (device_id, relative_name) = resolve_absolute_name(&request.name, case_insensitive)?;
+        let (device_id, relative_name) = resolve_absolute_name(
+            &request.name, case_insensitive,
+            DeviceNameUse::Open { desired_access: request.desired_access })?;
         (device_id, None, None, relative_name)
     } else {
         let (file_id, device_id) = unsafe {

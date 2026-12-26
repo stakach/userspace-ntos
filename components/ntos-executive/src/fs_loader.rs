@@ -1585,6 +1585,7 @@ unsafe fn fat32_mount_for_owner(
     let mut sector = [0u8; nt_fs::DISK_SECTOR_BYTES];
     read_disk_sector_into(owner, ahci_vaddr, dma_vaddr, dma_paddr, 0, &mut sector)?;
     nt_fs::validate_protective_mbr(&sector).ok()?;
+    let disk_signature = nt_fs::mbr_disk_signature(&sector)?;
     read_disk_sector_into(owner, ahci_vaddr, dma_vaddr, dma_paddr, 1, &mut sector)?;
     let header = nt_fs::parse_gpt_header(&sector, 1).ok()?;
     let table_bytes = usize::try_from(header.partition_entries_bytes()?).ok()?;
@@ -1642,6 +1643,7 @@ unsafe fn fat32_mount_for_owner(
         dma_paddr,
         sector_cache,
         partition_guid: esp.unique_guid,
+        disk_signature,
         volume_start_lba: esp.first_lba,
         snapshot_start_lba,
         bps: geometry.bytes_per_sector,

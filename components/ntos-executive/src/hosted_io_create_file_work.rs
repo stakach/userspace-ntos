@@ -670,6 +670,9 @@ impl Work {
                 let (device_id, relative_name) =
                     crate::driver_launch::hosted_io_create_file_ingress::resolve_absolute_name(
                         &absolute_name, true,
+                        crate::driver_launch::DeviceNameUse::Open {
+                            desired_access: self.captured.request.desired_access,
+                        },
                     )?;
                 require_file_device_ready_for_dispatch(device_id)?;
                 Ok(ReparseTarget { device_id, absolute_name, relative_name })
