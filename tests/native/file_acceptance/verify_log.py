@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 27,
+    ("PASS", "cases"): 28,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -263,6 +263,29 @@ REQUIRED.update({
     ("icmp-echo", "data-in-caller-buffer"): 1,
     ("icmp-echo", "content"): 1,
     ("icmp-close", "status"): 0,
+    ("watch-activation-context", "status"): 0,
+    ("watch-open", "status"): 0,
+    ("watch-event", "status"): 0,
+    ("watch-start", "status"): 0x103,
+    ("watch-create", "status"): 0,
+    ("watch-added", "status"): 0xC0,
+    ("watch-added", "context"): 1,
+    ("watch-added", "iosb-status"): 0,
+    ("watch-added", "information"): 40,
+    ("watch-added", "action"): 1,
+    ("watch-added", "name"): 1,
+    ("watch-again", "status"): 0x103,
+    ("watch-removed", "status"): 0xC0,
+    ("watch-removed", "context"): 1,
+    ("watch-removed", "iosb-status"): 0,
+    ("watch-removed", "information"): 40,
+    ("watch-removed", "action"): 2,
+    ("watch-removed", "name"): 1,
+    ("watch-last", "status"): 0x103,
+    ("watch-closed", "status"): 0xC0,
+    ("watch-closed", "context"): 1,
+    ("watch-closed", "iosb-status"): 0x10B,
+    ("watch-closed", "information"): 0,
 })
 
 REPEATED = {
@@ -292,7 +315,7 @@ REPEATED = {
     ("position", "status"): (8, 0),
     ("position", "information"): (8, 8),
     ("position", "offset"): (8, 16),
-    ("close", "status"): (11, 0),
+    ("close", "status"): (14, 0),
 }
 
 TOKEN_REQUIRED = {

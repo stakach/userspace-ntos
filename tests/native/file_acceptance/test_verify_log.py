@@ -35,7 +35,7 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 27), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 28), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] object retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
@@ -186,7 +186,7 @@ class AcceptanceParserTests(unittest.TestCase):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
         self.assertEqual(verify(text.replace("threads=2", "threads=0")), (413, 7))
         for malformed in [text.replace("[smss] [file-acceptance]", "junk [file-acceptance]", 1),
-                          text.replace("expected=0x000000000000001b", "expected=0x000000000000001b.")]:
+                          text.replace("expected=0x000000000000001c", "expected=0x000000000000001c.")]:
             with self.subTest(log=malformed), self.assertRaises(ValueError):
                 verify(malformed)
 
@@ -276,9 +276,9 @@ class AcceptanceParserTests(unittest.TestCase):
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 27),
+                    text + "\n" + record("PASS", "cases", 28),
                     text.replace("signaled=1", "signaled=0"),
-                    text.replace(" expected=0x000000000000001b", "")]:
+                    text.replace(" expected=0x000000000000001c", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log)
 

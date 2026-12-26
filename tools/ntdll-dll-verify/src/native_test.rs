@@ -28,6 +28,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtSetSecurityObject",
     "NtFsControlFile",
     "NtDeviceIoControlFile",
+    "NtNotifyChangeDirectoryFile",
+    "RtlQueryInformationActivationContext",
     "NtSetInformationThread",
     "NtOpenThreadToken",
     "NtQueryInformationToken",

@@ -3159,6 +3159,13 @@ pub(crate) unsafe fn notify_change_directory(
     )
 }
 
+/// Move a mounted volume's watches along. Nothing moves while the volume's owner saves it.
+pub(crate) unsafe fn advance_directory_watches(
+    watches: &mut nt_fs::LayeredWatches,
+) -> Result<usize, u32> {
+    Ok(watches.advance(writable_fs()?))
+}
+
 pub(crate) unsafe fn cancel_directory_notify(id: nt_fs::DirectoryNotifyId) -> Result<bool, u32> {
     Ok(writable_fs()?.zw_cancel_directory_notify(id))
 }
