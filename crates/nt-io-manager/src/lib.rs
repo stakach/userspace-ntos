@@ -256,6 +256,7 @@ pub use open::{InternalOpenProgress, RetainedInternalOpen};
 pub use file_mode::FileModeState;
 pub use file_information::{
     query_information_contract, set_information_access_granted, set_information_contract,
+    set_information_is_provider_only,
     FileInformationContract,
 };
 pub use hosted_domain::{HostedDomainIdentity, HostedDomainRecord, HostedProviderIdentity};

@@ -4840,7 +4840,7 @@ mod section_create;
 mod mm_section;
 mod section_map;
 mod section_unmap;
-mod file_query;
+pub(crate) mod file_query;
 mod file_cancel;
 mod file_read;
 mod file_ioctl;

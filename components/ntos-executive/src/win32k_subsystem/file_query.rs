@@ -126,6 +126,32 @@ pub(super) fn query_information_expected(
     }
 }
 
+/// The search pattern of a directory query, from the component's own UNICODE_STRING; `None` when
+/// the caller names none.
+pub(crate) unsafe fn capture_pattern(file_name: u64) -> Result<Option<Vec<u16>>, i32> {
+    if file_name == 0 {
+        return Ok(None);
+    }
+    let byte_len = read_unaligned(file_name as *const u16) as usize;
+    let max_len = read_unaligned((file_name + 2) as *const u16) as usize;
+    let buffer = read_unaligned((file_name + 8) as *const u64);
+    if byte_len & 1 != 0
+        || byte_len > max_len
+        || byte_len / 2 > nt_fs::MAX_DIRECTORY_NAME
+        || (byte_len != 0 && buffer == 0)
+    {
+        return Err(STATUS_INVALID_PARAMETER_I32);
+    }
+    let mut pattern = Vec::new();
+    pattern
+        .try_reserve_exact(byte_len / 2)
+        .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES as i32)?;
+    for offset in (0..byte_len).step_by(2) {
+        pattern.push(read_unaligned((buffer + offset as u64) as *const u16));
+    }
+    Ok(Some(pattern))
+}
+
 pub(super) extern "win64" fn query_directory(
     handle: u64,
     event: u64,
@@ -148,26 +174,11 @@ pub(super) extern "win64" fn query_directory(
     if iosb == 0 || output == 0 {
         return STATUS_INVALID_PARAMETER_I32;
     }
-    let mut pattern = Vec::new();
-    if file_name != 0 {
-        let byte_len = unsafe { read_unaligned(file_name as *const u16) } as usize;
-        let max_len = unsafe { read_unaligned((file_name + 2) as *const u16) } as usize;
-        let buffer = unsafe { read_unaligned((file_name + 8) as *const u64) };
-        if byte_len & 1 != 0
-            || byte_len > max_len
-            || byte_len / 2 > nt_fs::MAX_DIRECTORY_NAME
-            || (byte_len != 0 && buffer == 0)
-        {
-            return STATUS_INVALID_PARAMETER_I32;
-        }
-        if pattern.try_reserve_exact(byte_len / 2).is_err() {
-            return 0xC000_009Au32 as i32;
-        }
-        for offset in (0..byte_len).step_by(2) {
-            pattern.push(unsafe { read_unaligned((buffer + offset as u64) as *const u16) });
-        }
-    }
-    let total = match directory_wire::packet_len(length, pattern.len()) {
+    let pattern = match unsafe { capture_pattern(file_name) } {
+        Ok(pattern) => pattern,
+        Err(status) => return status,
+    };
+    let total = match directory_wire::packet_len(length, pattern.as_ref().map_or(0, Vec::len)) {
         Ok(total) if (total as u64) < WIN32K_POOL_FRAMES * 0x1000 => total,
         _ => return 0xC000_0206u32 as i32,
     };
@@ -180,7 +191,7 @@ pub(super) extern "win64" fn query_directory(
             output_len: length,
             restart_scan: restart_scan != 0,
             return_single_entry: return_single_entry != 0,
-            pattern: (file_name != 0).then_some(pattern.as_slice()),
+            pattern: pattern.as_deref(),
         };
         if directory_wire::encode_request(
             request,

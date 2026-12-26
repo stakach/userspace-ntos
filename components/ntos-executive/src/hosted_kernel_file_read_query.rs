@@ -1,4 +1,5 @@
-//! Driver File reads and information/directory queries on an authenticated routed File.
+//! Driver File reads, information and volume requests, and directory queries on an authenticated
+//! routed File.
 
 use nt_hosted_runtime::CompletionStep;
 use super::*;
@@ -33,6 +34,9 @@ fn wire_status(error: FileReadQueryWireError) -> u32 {
 enum Operation {
     Read(ReadWriteParameters),
     Query(u32),
+    QueryVolume(u32),
+    /// `Work::output` holds the new information, which the provider reads.
+    Set(SetInformationParameters),
     Directory {
         parameters: nt_io_manager::DirectoryQueryParameters,
         flags: StackFlags,
@@ -44,8 +48,25 @@ impl Operation {
         match self {
             Self::Read(_) => major::IRP_MJ_READ,
             Self::Query(_) => major::IRP_MJ_QUERY_INFORMATION,
+            Self::QueryVolume(_) => major::IRP_MJ_QUERY_VOLUME_INFORMATION,
+            Self::Set(_) => major::IRP_MJ_SET_INFORMATION,
             Self::Directory { .. } => major::IRP_MJ_DIRECTORY_CONTROL,
         }
+    }
+}
+
+/// Write the terminal into the caller's packet, in the format the request came in.
+fn publish(
+    operation: &Operation,
+    packet: &mut [u8],
+    output: &[u8],
+    status: u32,
+    information: u64,
+) -> Result<(), ()> {
+    if matches!(operation, Operation::Directory { .. }) {
+        directory_wire::publish_completion(packet, output, status, information).map_err(drop)
+    } else {
+        wire::publish_completion(packet, output, status, information).map_err(drop)
     }
 }
 
@@ -139,27 +160,42 @@ fn capture_packet(
     parse_packet(unsafe { core::slice::from_raw_parts(exec as *const u8, total) })
 }
 
-fn parse_packet(packet: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
+fn parse_file_packet(packet: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
     let request = wire::decode_request(packet).map_err(wire_status)?;
     let operation = match request {
         FileReadQueryRequest::Read(parameters) => Operation::Read(parameters),
         FileReadQueryRequest::Query { class, .. } => Operation::Query(class),
+        FileReadQueryRequest::QueryVolume { class, .. } => Operation::QueryVolume(class),
+        FileReadQueryRequest::Set { class, length } => {
+            nt_io_manager::validate_set_information_value(class, &packet[wire::HEADER_BYTES..])
+                .map_err(|status| status.raw() as u32)?;
+            Operation::Set(SetInformationParameters {
+                info_class: class,
+                length,
+                target_file: None,
+                control: Default::default(),
+            })
+        }
     };
-    let length = request.output_len() as usize;
+    let length = request.body_len() as usize;
     let mut output = Vec::new();
     output
         .try_reserve_exact(length)
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES as u32)?;
-    output.resize(length, 0);
+    if matches!(operation, Operation::Set(_)) {
+        output.extend_from_slice(&packet[wire::HEADER_BYTES..]);
+    } else {
+        output.resize(length, 0);
+    }
     Ok((operation, output))
 }
 
-fn parse_win32k_packet(packet: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
+fn parse_packet(packet: &[u8]) -> Result<(Operation, Vec<u8>), u32> {
     if packet.len() < 4 {
         return Err(STATUS_INVALID_BUFFER_SIZE);
     }
     if u32::from_le_bytes(packet[..4].try_into().unwrap()) != directory_wire::KIND_DIRECTORY {
-        return parse_packet(packet);
+        return parse_file_packet(packet);
     }
     let request = directory_wire::decode_request(packet).map_err(|error| match error {
         directory_wire::DirectoryQueryWireError::InvalidClass => {
@@ -508,7 +544,7 @@ impl CaptureWork {
                     self.packet, self.length, self.generation,
                 ) {
                     Ok((lease, bytes)) => {
-                        let parsed = parse_win32k_packet(&bytes).and_then(|(operation, output)| {
+                        let parsed = parse_packet(&bytes).and_then(|(operation, output)| {
                             if matches!(operation, Operation::Query(_) | Operation::Directory { .. }) {
                                 Ok((operation, output))
                             } else { Err(STATUS_INVALID_PARAMETER as u32) }
@@ -672,7 +708,7 @@ impl Work {
     fn checked_terminal(&self, status: u32, information: u64) -> (u32, u64) {
         if matches!(
             self.operation,
-            Operation::Read(_) | Operation::Directory { .. }
+            Operation::Read(_) | Operation::QueryVolume(_) | Operation::Directory { .. }
         ) && information > self.output.len() as u64
         {
             (nt_fs::STATUS_DATA_ERROR, 0)
@@ -797,6 +833,20 @@ impl Work {
                         &mut self.output,
                         0,
                     ),
+                    Operation::QueryVolume(class) => {
+                        let parameters = nt_io_manager::QueryVolumeInformationParameters {
+                            information_class: *class,
+                            length: self.output.len() as u32,
+                        };
+                        dispatch_hosted_file_query_volume_information_irp_result_exact(
+                            self.file.file_id(), self.caller, parameters, &mut self.output,
+                        )
+                    }
+                    Operation::Set(parameters) => {
+                        dispatch_hosted_file_set_information_irp_result_exact(
+                            self.file.file_id(), self.caller, *parameters, &self.output,
+                        )
+                    }
                     Operation::Directory { parameters, flags } => {
                         dispatch_hosted_file_directory_query_result_exact(
                             self.file.file_id(),
@@ -846,6 +896,7 @@ impl Work {
                 self.checked_terminal(completion.status, completion.information);
             let transfer = if nt_io_completion::file_io_status_copies_output(completion.status)
                 && status == completion.status
+                && !matches!(self.operation, Operation::Set(_))
                 && !self.cancelled()
             {
                 nt_io_manager::completion_output_transfer_len(information, self.output.len() as u64)
@@ -901,7 +952,7 @@ impl Work {
                 };
                 let packet =
                     core::slice::from_raw_parts_mut(exec as *mut u8, self.packet_length as usize);
-                if wire::publish_completion(packet, &self.output, status, information).is_err() {
+                if publish(&self.operation, packet, &self.output, status, information).is_err() {
                     crate::provider_bugcheck::report(
                         0xc4,
                         [
@@ -916,13 +967,7 @@ impl Work {
             PacketSource::Win32k { lease, packet } => {
                 self.delivery_required = true;
                 if !self.terminal_prepared {
-                    let encoded = if matches!(self.operation, Operation::Directory { .. }) {
-                        directory_wire::publish_completion(packet, &self.output, status, information)
-                            .is_ok()
-                    } else {
-                        wire::publish_completion(packet, &self.output, status, information).is_ok()
-                    };
-                    if !encoded {
+                    if publish(&self.operation, packet, &self.output, status, information).is_err() {
                         crate::provider_bugcheck::report(
                             0xc4,
                             [self.packet, self.packet_length, self.file.file_id(), status as u64],
@@ -1159,144 +1204,4 @@ pub(crate) unsafe fn acknowledge_win32k_delivery(
     let mut objects = (*handler).dispatcher_objects(None);
     crate::service_sec_image::provider_wait_select_ready(&mut objects);
     FileDeliveryAck::Ready(STATUS_SUCCESS)
-}
-
-fn invoke(handle: u64, iosb: u64, output: u64, length: u32, operation: Operation) -> i32 {
-    if iosb == 0 || (length != 0 && output == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if iosb.checked_add(15).is_none() {
-        return nt_address_space::STATUS_ACCESS_VIOLATION as i32;
-    }
-    let total = match wire::packet_len(length) {
-        Ok(total) if (total as u64) < FSD_POOL_FRAMES * 0x1000 => total,
-        _ => return STATUS_INVALID_BUFFER_SIZE as i32,
-    };
-    let packet = unsafe { pool_alloc(total as u64) };
-    if packet == 0 {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let request = match operation {
-        Operation::Read(parameters) => FileReadQueryRequest::Read(parameters),
-        Operation::Query(class) => FileReadQueryRequest::Query { class, length },
-        Operation::Directory { .. } => return STATUS_NOT_SUPPORTED_LOCAL,
-    };
-    if let Err(error) = wire::encode_request(request, unsafe {
-        core::slice::from_raw_parts_mut(packet as *mut u8, total)
-    }) {
-        unsafe { pool_free(packet) };
-        return wire_status(error) as i32;
-    }
-    let (label, status, _, _, _) = unsafe {
-        call_on4(
-            (FSD_SERVICE_ZW_READ_QUERY_FILE_LABEL << 12) | 4,
-            packet,
-            total as u64,
-            handle,
-            0,
-        )
-    };
-    if label != 0 {
-        unsafe {
-            crate::provider_bugcheck::report(
-                0xc4,
-                [FSD_SERVICE_ZW_READ_QUERY_FILE_LABEL, packet, label, status],
-            );
-        }
-    }
-    let result = if unsafe { read_unaligned((packet + COMPLETED_OFF) as *const u32) } == 1 {
-        let (terminal, information, bytes) = match wire::decode_completion(unsafe {
-            core::slice::from_raw_parts(packet as *const u8, total)
-        }) {
-            Ok(completion) => completion,
-            Err(_) => unsafe {
-                crate::provider_bugcheck::report(
-                    0xc4,
-                    [
-                        FSD_SERVICE_ZW_READ_QUERY_FILE_LABEL,
-                        packet,
-                        total as u64,
-                        status,
-                    ],
-                )
-            },
-        };
-        let copied = if nt_io_completion::file_io_status_copies_output(terminal) {
-            nt_io_manager::completion_output_transfer_len(information, length as u64) as usize
-        } else {
-            0
-        };
-        unsafe {
-            if copied != 0 {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), output as *mut u8, copied);
-            }
-        }
-        match nt_address_space::native_output::publish_file_io_status_checked(
-            iosb, terminal, information, |address, bytes| {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
-                }
-                Ok(())
-            },
-        ) {
-            Ok(()) => terminal as i32,
-            Err(failure) => failure.status() as i32,
-        }
-    } else {
-        status as u32 as i32
-    };
-    unsafe { pool_free(packet) };
-    result
-}
-
-pub(super) extern "win64" fn s_zw_query_information_file(
-    handle: u64,
-    iosb: u64,
-    output: u64,
-    length: u32,
-    class: u32,
-) -> i32 {
-    let Some(contract) = nt_io_manager::query_information_contract(class) else {
-        return STATUS_INVALID_INFO_CLASS_LOCAL;
-    };
-    if (length as usize) < contract.minimum_length() {
-        return STATUS_INFO_LENGTH_MISMATCH_LOCAL;
-    }
-    invoke(handle, iosb, output, length, Operation::Query(class))
-}
-
-pub(super) extern "win64" fn s_zw_read_file(
-    handle: u64,
-    event: u64,
-    apc_routine: u64,
-    apc_context: u64,
-    iosb: u64,
-    output: u64,
-    length: u32,
-    byte_offset: u64,
-    key: u64,
-) -> i32 {
-    if event != 0 || apc_routine != 0 || apc_context != 0 || byte_offset == 0 {
-        return STATUS_NOT_SUPPORTED_LOCAL;
-    }
-    let offset = unsafe { read_unaligned(byte_offset as *const u64) };
-    if (offset as i64) < 0 {
-        return STATUS_NOT_SUPPORTED_LOCAL;
-    }
-    let key = if key == 0 {
-        0
-    } else {
-        unsafe { read_unaligned(key as *const u32) }
-    };
-    invoke(
-        handle,
-        iosb,
-        output,
-        length,
-        Operation::Read(ReadWriteParameters {
-            length,
-            key,
-            offset,
-        }),
-    )
 }

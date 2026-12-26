@@ -637,6 +637,14 @@ mod hosted_irp_lifecycle_exports;
 mod hosted_hard_error_verify_device;
 #[path = "hosted_driver_apc_region.rs"]
 mod hosted_driver_apc_region;
+#[path = "hosted_driver_thread_hard_errors.rs"]
+mod hosted_driver_thread_hard_errors;
+#[path = "hosted_driver_unload_safe_completion.rs"]
+mod hosted_driver_unload_safe_completion;
+#[path = "hosted_rtl_registry_create.rs"]
+mod hosted_rtl_registry_create;
+#[path = "hosted_driver_named_objects.rs"]
+pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
 #[path = "hosted_lane_dereference.rs"]
@@ -949,6 +957,8 @@ mod hosted_kernel_file_control;
 mod hosted_kernel_file_transport;
 #[path = "hosted_kernel_file_read_query.rs"]
 mod hosted_kernel_file_read_query;
+#[path = "hosted_driver_zw_file_information.rs"]
+mod hosted_driver_zw_file_information;
 pub(crate) use hosted_kernel_file_read_query::FileDeliveryAck;
 #[path = "hosted_kernel_win32k_async_read.rs"]
 mod hosted_kernel_win32k_async_read;
@@ -1893,6 +1903,7 @@ pub const FSD_SERVICE_DYNAMIC_OBJECT_DEREFERENCE_LABEL: u64 = hosted_driver_dyna
 pub const FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL: u64 = hosted_driver_ps_handle_reference::LABEL;
 pub const FSD_SERVICE_POFX_LABEL: u64 = hosted_driver_pofx::LABEL;
 pub const FSD_SERVICE_POWER_SETTING_LABEL: u64 = hosted_driver_power_setting::LABEL;
+pub const FSD_SERVICE_NAMED_OBJECT_LABEL: u64 = hosted_driver_named_objects::LABEL;
 pub const FSD_SERVICE_LUID_LABEL: u64 = hosted_driver_luid::LABEL;
 pub const FSD_SERVICE_HAL_BEEP_LABEL: u64 = hosted_driver_hal_beep::LABEL;
 pub const FSD_SERVICE_SPIN_WAIT_LABEL: u64 = hosted_driver_spin_wait::LABEL;
@@ -1955,6 +1966,7 @@ const _: () = {
         FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL,
         FSD_SERVICE_POFX_LABEL,
         FSD_SERVICE_POWER_SETTING_LABEL,
+        FSD_SERVICE_NAMED_OBJECT_LABEL,
         FSD_SERVICE_LUID_LABEL,
         FSD_SERVICE_HAL_BEEP_LABEL,
         FSD_SERVICE_SPIN_WAIT_LABEL,
@@ -40072,14 +40084,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwWaitForSingleObject",
         hosted_kernel_file_control::s_zw_wait_for_single_object as *const () as usize as u64,
     );
-    reg.bind(
-        "ZwQueryInformationFile",
-        hosted_kernel_file_read_query::s_zw_query_information_file as *const () as usize as u64,
-    );
-    reg.bind(
-        "ZwReadFile",
-        hosted_kernel_file_read_query::s_zw_read_file as *const () as usize as u64,
-    );
+    hosted_driver_zw_file_information::bind(reg);
     reg.bind(
         "ExInterlockedInsertTailList",
         s_ex_interlocked_insert_tail_list as *const () as usize as u64,
@@ -40220,6 +40225,10 @@ fn register_fsd_trampolines() -> bool {
         s_ke_get_current_irql as *const () as usize as u64,
     );
     hosted_driver_apc_region::bind(reg);
+    hosted_driver_thread_hard_errors::bind(reg);
+    hosted_driver_unload_safe_completion::bind(reg);
+    hosted_rtl_registry_create::bind(reg);
+    hosted_driver_named_objects::bind(reg);
     reg.bind(
         "KeInitializeEvent",
         s_ke_initialize_event as *const () as usize as u64,

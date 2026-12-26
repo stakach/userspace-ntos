@@ -193,6 +193,8 @@ mod object_security_services;
 mod named_lpc_ports;
 #[path = "exec_named_objects.rs"]
 mod named_objects;
+#[path = "exec_provider_named_objects.rs"]
+mod provider_named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
 mod event_terminal_receipt;
 
