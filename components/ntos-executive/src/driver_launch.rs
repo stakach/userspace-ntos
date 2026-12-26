@@ -50057,11 +50057,15 @@ unsafe fn collect_hosted_relation_registry_inputs(
     let mut critical_starts = Vec::new();
     critical_starts.try_reserve_exact(reported_children.len())
         .map_err(|_| HostedRelationPublishError::Retry)?;
-    for child in reported_children {
-        if resolve_hosted_relation_policy(expected_generation, child)
+    for (child, properties) in reported_children.iter().zip(child_properties) {
+        let has_service = resolve_hosted_relation_policy(expected_generation, child)
             .inspect_err(|error| trace_hosted_relation_admission_failure(b"cm-critical", error))?
-            .as_ref().is_some_and(|policy| policy.service_name.is_some())
-        {
+            .as_ref().is_some_and(|policy| policy.service_name.is_some());
+        let raw_device_ok = match &properties.capabilities {
+            HostedDeviceCapabilitiesState::Present(capabilities) => Some(capabilities.raw_device_ok),
+            HostedDeviceCapabilitiesState::Unqueried | HostedDeviceCapabilitiesState::KnownNone => None,
+        };
+        if nt_pnp_manager::KernelStart::select(has_service, raw_device_ok).is_some() {
             critical_starts.push((child.pdo_object_id, hosted_relation_instance_path(child)?));
         }
     }
