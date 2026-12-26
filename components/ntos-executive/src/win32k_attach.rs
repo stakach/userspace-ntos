@@ -30,9 +30,13 @@ mod client_page_source;
 use client_page_source::{follows_client_rules, ClientPage};
 pub(crate) use client_page_source::is_client_page;
 
+#[path = "driver_client_window.rs"]
+pub(crate) mod driver_window;
+
 pub(crate) unsafe fn attachment_owns_cap(cap: u64) -> bool {
     (&*core::ptr::addr_of!(MAPPINGS)).iter()
         .flat_map(|mapping| mapping.snapshot().capabilities()).any(|owned| owned == cap)
+        || driver_window::owns_cap(cap)
 }
 
 fn checked(label: u64) -> Result<(), u32> {
@@ -158,6 +162,7 @@ pub(crate) unsafe fn detach_attached_client_page_with_access(
     access: &retirement_memory_access::Access<'_>,
 ) -> Result<(), u32> {
     access.check(pi, page)?;
+    driver_window::detach_page(pi, page)?;
     let Some(owner) = attached_owner() else {
         return if (&*core::ptr::addr_of!(MAPPINGS)).is_empty() {
             Ok(())
@@ -189,6 +194,7 @@ pub(crate) unsafe fn detach_attached_client_page_with_access(
 }
 
 pub(crate) unsafe fn detach_attached_client_process(owner: WindowOwner) -> Result<(), u32> {
+    driver_window::detach_process(owner.pi)?;
     let Some(current) = attached_owner() else {
         return if (&*core::ptr::addr_of!(MAPPINGS)).is_empty() {
             Ok(())

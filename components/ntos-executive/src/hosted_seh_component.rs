@@ -162,7 +162,8 @@ pub(crate) extern "win64" fn unwind_dispatch(request_va: u64) -> ! {
 /// dispatch before it reads this packet or advances the saved exception walk.
 #[inline(never)]
 pub(crate) extern "win64" fn fault_dispatch(token: u64) -> ! {
-    dispatch_fault(token, None)
+    let can_wait = super::current_lane_can_wait();
+    dispatch_fault(token, can_wait.then_some(super::wait_for_client_page as fn()))
 }
 
 /// `page_wait` blocks the interrupted thread for a moment. It is `None` when the thread cannot

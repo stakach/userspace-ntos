@@ -1253,6 +1253,12 @@ const FSD_WORKER_EXEC_ALIAS_BASE: u64 = nt_executive_layout::root::DRIVER_WORKER
 const HOSTED_DRIVER_WAIT_OBJECT_MAX: u32 = 64;
 const _: () = assert!(FSD_WORKER_VADDR > crate::WORK_CLUSTER_BASE + 0x20_0000);
 const _: () = assert!(FSD_WORKER_VADDR & (FSD_WORKER_STRIDE - 1) == 0);
+const _: () = {
+    use nt_executive_layout::component::{DRIVER_FIXED, DRIVER_WORKERS};
+    assert!(FSD_CODE_VA == DRIVER_FIXED.base);
+    assert!(crate::WORK_CLUSTER_BASE == DRIVER_FIXED.end());
+    assert!(FSD_WORKER_VADDR == DRIVER_WORKERS.base);
+};
 const _: () = assert!(FSD_WORKER_STRIDE & 0x1f_ffff == 0);
 const _: () = assert!(nt_hosted_runtime::HostedIrqPrivateBankLayout::new(
     FSD_IRQ_LANE_ARENA_OFFSET,
@@ -18450,6 +18456,18 @@ extern "win64" fn s_ke_delay_execution_thread(
         crate::yield_now,
         |_| STATUS_SUCCESS,
     )
+}
+
+/// Whether the running lane may block: not at `DISPATCH_LEVEL` or above.
+fn current_lane_can_wait() -> bool {
+    // SAFETY: this only reads the current lane's IRQL.
+    unsafe { hosted_current_irql() < 2 }
+}
+
+/// One millisecond in which other threads run and a page of the lane's client can be read.
+fn wait_for_client_page() {
+    let interval = -10_000i64;
+    let _ = s_ke_delay_execution_thread(0, 0, &interval as *const i64 as u64);
 }
 
 /// Hosted drivers sleep between rundown release observations through their own delay.
@@ -68989,6 +69007,20 @@ unsafe fn active_hosted_irp_transfer_mut(
     (active.shared_va == shared_va && active.transfer_id == transfer_id).then_some(active)
 }
 
+
+/// The thread whose request the lane is running, with the process it is attached to.
+pub(crate) unsafe fn lane_requestor(
+    ch: &crate::spawn_hosts::PumpChannel,
+) -> Option<nt_process::native_handle::NativeHandleCaller> {
+    let transfers = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref()?;
+    let transfer = transfers.find_active(|row| {
+        row.shared_va == ch.shared_va || row.secondary_shared_va == Some(ch.shared_va)
+    })?;
+    match transfer.requestor_provenance {
+        ProjectedRequestorProvenance::Caller(caller) => Some(caller),
+        ProjectedRequestorProvenance::ThreadlessKernel => None,
+    }
+}
 
 /// Capture a currently admitted physical source Call before entering any source
 /// registration or name retirement effect. A borrowed shared bank is insufficient.

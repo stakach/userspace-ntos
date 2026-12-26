@@ -1991,6 +1991,7 @@ unsafe fn service_autonomous_scoped(
     let root_containment = root_origin && parent_ticket.is_none();
     let mut retained_progress = None;
     let serviced = (|| {
+        driver_client_fault::enter_unknown();
         let resumed = match runtime::autonomous_acknowledged_wait_identity(route)? {
             Some((dispatch, reply, token)) =>
                 runtime::resume_service_exact(route, dispatch, reply, token)?,
@@ -2017,6 +2018,7 @@ unsafe fn service_autonomous_scoped(
             &mut seh.pump,
             false,
         );
+        driver_client_fault::leave(&channel);
         let suspended = outcome.callback_suspended
             || outcome.provider_wait_suspended
             || outcome.lpc_wait_suspended;

@@ -591,7 +591,7 @@ static mut SERVICE_HOSTED_LOADED_IMAGES_WORK: HostedLoadedImageTable =
 static mut SERVICE_GENERIC_SECTIONS_WORK: GenericSectionTable = GenericSectionTable::new();
 static SERVICE_GENERIC_SECTIONS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static BOOTSTRAP_SECTION_OWNER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn section_create_handler_available() -> bool {
     SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) != 0
