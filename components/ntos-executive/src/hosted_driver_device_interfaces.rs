@@ -1,4 +1,5 @@
-//! `IoGetDeviceInterfaces` for isolated hosted drivers, backed by the CM snapshot.
+//! `IoGetDeviceInterfaces` for isolated hosted drivers, backed by the CM snapshot, and
+//! `IoSetDeviceInterfaceState`.
 
 use super::*;
 
@@ -112,6 +113,58 @@ pub(super) extern "win64" fn s_io_get_device_interfaces(
         }
         write_unaligned(output as *mut u64, allocation);
         STATUS_SUCCESS
+    }
+}
+
+/// NTSTATUS IoSetDeviceInterfaceState(PUNICODE_STRING SymbolicLinkName, BOOLEAN Enable).
+///
+/// The root tells the drivers that registered for this interface before it answers, and they may
+/// send requests to the calling driver. So the name travels in an allocation of this call, not in
+/// the lane's argument window, and no lock is held across the callbacks (#1225).
+pub(super) extern "win64" fn s_io_set_device_interface_state(
+    symbolic_link_name: u64,
+    enable: u8,
+) -> i32 {
+    unsafe {
+        let Some((len, _max, buffer)) = unicode_string_triplet(symbolic_link_name) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if len == 0 || len & 1 != 0 || len as usize > HOSTED_INTERFACE_LINK_MAX * 2 || buffer == 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let name = pool_alloc(u64::from(len));
+        if name == 0 { return STATUS_INSUFFICIENT_RESOURCES; }
+        copy_bytes_unchecked(name, buffer, u64::from(len));
+        let status = hosted_device_interface_operation(
+            HOSTED_DEVICE_OP_SET_INTERFACE_STATE, name, u64::from(enable != 0), u64::from(len));
+        pool_free(name);
+        status
+    }
+}
+
+pub(super) fn service_set_state(
+    ch: &crate::spawn_hosts::PumpChannel,
+    name: u64,
+    enable: bool,
+    len: u64,
+    reply_cap: u64,
+) -> i32 {
+    let Some((instance, inst)) = instance_for_pump_channel(ch, reply_cap) else {
+        return STATUS_ACCESS_DENIED;
+    };
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId(inst.hosted_domain_id),
+        cookie: inst.hosted_domain_cookie,
+    };
+    // Copied out before any callback runs.
+    let link = hosted_driver_component_object_exec_va(instance, inst, name, len)
+        .and_then(|name| unsafe {
+            mapped_utf16_ascii::<HOSTED_INTERFACE_LINK_MAX>(name, len as usize)
+        });
+    let Some(link) = link else { return STATUS_INVALID_PARAMETER; };
+    match unsafe { set_hosted_device_interface_state(domain, link, enable) } {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status.raw(),
     }
 }
 

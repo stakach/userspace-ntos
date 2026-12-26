@@ -19,7 +19,7 @@ fn hosted_device_rpc_opcodes_are_unique_and_have_one_numeric_authority() {
         .split_once("const HOSTED_DEVICE_OP_QUERY_PROPERTY_BEGIN: u64 = ")
         .expect("hosted device protocol start")
         .1
-        .split_once("const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN:")
+        .split_once("const HOSTED_DEVICE_ARG_DATA_OFF:")
         .expect("hosted device protocol end")
         .0;
     let mut operations = Vec::new();
