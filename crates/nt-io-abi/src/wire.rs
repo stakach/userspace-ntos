@@ -192,7 +192,10 @@ pub struct IrpDispatchRequest {
     /// The client security quality of service a CREATE's caller named, as one
     /// `nt_security::client_qos_word`. Zero when it named none, and for other majors.
     pub create_client_qos: u32,
-    pub _reserved1: u32,
+    /// The status a PnP IRP carries when its driver gets it, as raw `NTSTATUS` bits. A driver
+    /// that does not handle the minor code completes the IRP without changing it. Zero for
+    /// other majors; see [`crate::valid_pnp_initial_status`].
+    pub pnp_initial_status: u32,
     /// The client's own output address for a buffered control, which NT leaves in
     /// `Irp->UserBuffer`; see [`crate::valid_client_output_address`]. It names no memory in the
     /// driver's address space.

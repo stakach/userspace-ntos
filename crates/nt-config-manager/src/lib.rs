@@ -72,6 +72,7 @@ pub const NETWORK_WRAPPER_LOAD_ORDER_GROUP: &str = "NDIS Wrapper";
 pub const NETWORK_PNP_TRANSPORT_LOAD_ORDER_GROUP: &str = "PNP_TDI";
 pub const NETWORK_TRANSPORT_LOAD_ORDER_GROUP: &str = "TDI";
 pub const BASE_LOAD_ORDER_GROUP: &str = "Base";
+pub const SYSTEM_BUS_EXTENDER_LOAD_ORDER_GROUP: &str = "System Bus Extender";
 
 /// Volatile HARDWARE parents published after mounting the live SYSTEM hive.
 /// Device-specific children such as `DeviceMap\Video` belong to their providers.
@@ -104,12 +105,14 @@ pub const SERVICE_DEMAND_START: u32 = 3;
 pub const SERVICE_DISABLED: u32 = 4;
 
 /// Registry groups whose no-devnode device services have a hosted boot path.
-/// Base services (ConDrv, Null, Beep, ...) and the network wrapper and transports run at boot
-/// or system start, as IopInitializeSystemDrivers loads every system-start service.
+/// Base services (ConDrv, Null, Beep, ...), the network wrapper and transports, and the group
+/// that holds the mount manager run at boot or system start, as IopInitializeSystemDrivers
+/// loads every system-start service.
 pub fn hosted_boot_legacy_device_group(start_type: u32, group: Option<&str>) -> bool {
     let Some(group) = group else { return false };
     (start_type == SERVICE_BOOT_START || start_type == SERVICE_SYSTEM_START)
         && (group.eq_ignore_ascii_case(BASE_LOAD_ORDER_GROUP)
+            || group.eq_ignore_ascii_case(SYSTEM_BUS_EXTENDER_LOAD_ORDER_GROUP)
             || group.eq_ignore_ascii_case(NETWORK_WRAPPER_LOAD_ORDER_GROUP)
             || group.eq_ignore_ascii_case(NETWORK_PNP_TRANSPORT_LOAD_ORDER_GROUP)
             || group.eq_ignore_ascii_case(NETWORK_TRANSPORT_LOAD_ORDER_GROUP))
@@ -1151,7 +1154,7 @@ impl ConfigManager {
     ///
     /// The hosted boot-driver path can start PnP-bound device drivers from imported `Enum`
     /// devnodes. Boot/system-start Base services and the registry-declared NT5 network
-    /// wrapper/transport groups are admitted. Boot-bus extenders, WDF framework loaders,
+    /// wrapper/transport groups and System Bus Extender are admitted. Boot-bus extenders, WDF framework loaders,
     /// debug/SAC services, and storage class drivers need their own kernel mechanisms.
     pub fn is_boot_system_legacy_driver(&self, service: &ServiceMetadata) -> bool {
         service.has_launch_image()
@@ -2447,6 +2450,11 @@ mod tests {
         assert!(!hosted_boot_legacy_device_group(
             SERVICE_DEMAND_START,
             Some("Base")
+        ));
+        // The mount manager has no devnode: it waits for volumes to announce themselves.
+        assert!(hosted_boot_legacy_device_group(
+            SERVICE_BOOT_START,
+            Some("System Bus Extender")
         ));
         assert!(!hosted_boot_legacy_device_group(SERVICE_SYSTEM_START, None));
         assert!(!hosted_boot_legacy_device_group(

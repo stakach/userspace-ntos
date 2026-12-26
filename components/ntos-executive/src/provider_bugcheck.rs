@@ -1,5 +1,8 @@
 //! Terminal provider reports. No reply, callback unwind, or resource reuse follows acceptance.
 use super::*;
+
+const STACK_TRACE_CAP: usize = 32;
+
 pub(crate) use nt_kernel_exec::provider_bugcheck::BUGCHECK_LABEL;
 use nt_kernel_exec::provider_bugcheck::{FatalReport, FatalState, ProviderChannel, ReportError};
 
@@ -22,6 +25,7 @@ pub(crate) extern "win64" fn ke_bug_check_ex(
 
 /// Kernel ABI adapters delegate here; an unexpected reply is itself a nonreturning protocol fault.
 pub(crate) unsafe fn report(code: u32, parameters: [u64; 4]) -> ! {
+    trace_stack();
     let _ = driver_launch::call_on5(
         nt_kernel_exec::provider_bugcheck::BUGCHECK_MESSAGE_INFO,
         u64::from(code),
@@ -31,6 +35,24 @@ pub(crate) unsafe fn report(code: u32, parameters: [u64; 4]) -> ! {
         parameters[3],
     );
     core::arch::asm!("ud2", options(noreturn));
+}
+
+/// Print the code addresses on the reporting thread's stack, innermost first: how the driver got
+/// here. A stale one may be among them.
+unsafe fn trace_stack() {
+    let Some(stack) = driver_launch::current_component_stack() else { return };
+    let text = allocator::executive_text();
+    print_str(b"[provider-stack]");
+    let code = stack.step_by(8)
+        .map(|slot| core::ptr::read_volatile(slot as *const u64))
+        .filter(|word| driver_launch::FSD_IMAGE_LANE.contains(word)
+            || text.contains(&(*word as usize)))
+        .take(STACK_TRACE_CAP);
+    for word in code {
+        print_str(b" ");
+        print_hex_u64(word);
+    }
+    print_str(b"\n");
 }
 
 /// End the provider when an export that has no failure result is refused with `status`.

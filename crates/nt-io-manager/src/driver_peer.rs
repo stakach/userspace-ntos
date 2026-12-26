@@ -353,11 +353,14 @@ fn build_dispatch_request(
             crate::irp::IoParameters::Create(parameters) => parameters.security_length,
             _ => 0,
         },
+        pnp_initial_status: match &irp.parameters {
+            crate::irp::IoParameters::Pnp(parameters) => parameters.initial_status().raw() as u32,
+            _ => 0,
+        },
         create_client_qos: match &irp.parameters {
             crate::irp::IoParameters::Create(parameters) => parameters.client_qos,
             _ => 0,
         },
-        _reserved1: 0,
         client_output_address: match &irp.parameters {
             crate::irp::IoParameters::DeviceControl(parameters)
             | crate::irp::IoParameters::InternalDeviceControl(parameters) => {

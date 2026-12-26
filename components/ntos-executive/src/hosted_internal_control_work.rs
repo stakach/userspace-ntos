@@ -254,8 +254,9 @@ pub(super) unsafe fn submit(
         cancel_requested: false,
     };
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    let index = if let Some(index) = rows.iter().position(Option::is_none) {
-        rows[index] = Some(work);
+    let index = if let Some(index) = nt_hosted_runtime::free_row(rows, |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index)) {
+        nt_hosted_runtime::fill_row(&mut rows[index], work);
         index
     } else {
         rows.push(Some(work));
@@ -624,7 +625,7 @@ unsafe fn redrive_one(
                 work.entered_provider, work.entered_provider, admission_before,
                 crate::driver_launch::hosted_admission_counts());
         }
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return NestedRowAttempt::NotAttempted;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
@@ -662,7 +663,7 @@ unsafe fn redrive_one(
             entered_before, work.entered_provider, admission_before,
             crate::driver_launch::hosted_admission_counts());
     }
-    if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+    if !done { nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
     NestedRowAttempt::Attempted { progressed: done || before != after }
 }

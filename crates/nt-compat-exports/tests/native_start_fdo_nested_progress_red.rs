@@ -13,6 +13,8 @@ const START_FDO: &str =
 const SERVICE: &str =
     include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 
+const WORK_ROWS: &str = include_str!("../../nt-hosted-runtime/src/work_rows.rs");
+
 fn production_function(source: &'static str, signature: &str) -> &'static str {
     let start = source.find(signature).expect("production nested runner");
     let open = start + source[start..].find('{').expect("runner open");
@@ -43,6 +45,9 @@ fn refused_start_fdo_completion_does_not_starve_exact_acked_wait() {
             "unsafe fn redrive_nested_hosted_input_work()"))
         .replace("/* INPUT_PASS */", production_function(SERVICE,
             "unsafe fn redrive_nested_hosted_input_pass("));
+    let work_rows: String = WORK_ROWS.lines().filter(|line| !line.starts_with("//!"))
+        .flat_map(|line| [line, "\n"]).collect();
+    let fixture = format!("{fixture}\nmod nt_hosted_runtime {{\n{work_rows}}}\n");
     let directory = std::env::temp_dir().join(format!(
         "nt-start-fdo-nested-progress-{}",
         std::process::id()

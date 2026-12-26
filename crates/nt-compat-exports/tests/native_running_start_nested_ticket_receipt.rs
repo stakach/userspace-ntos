@@ -34,10 +34,10 @@ fn running_start_receipt_names_the_owed_nested_restore_without_connect() {
         .0;
     assert!(start.contains("self.major != IRP_MJ_PNP")
         && start.contains("IRP_MN_START_DEVICE")
-        && start.contains("runtime::running_lane() != Some(physical.dispatch.lane())")
+        && start.contains("let running = runtime::running_lane();")
         && start.contains("if n > 16 && !n.is_power_of_two()")
         && start.contains("pump.trace_running_start_nested_ticket(n, self.canonical_irp_id)"),
-        "only a sampled, exact running START may emit the receipt");
+        "only a sampled START may emit the receipt, and it names the lane that runs instead");
 
     let fixture = format!(
         "{SUPPORT}\nimpl HostedPumpRestore {{\n    pub(crate) fn trace_running_start_nested_ticket({receipt}\n}}\n{CASES}"

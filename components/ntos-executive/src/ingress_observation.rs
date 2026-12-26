@@ -312,6 +312,7 @@ pub(crate) fn print_hold_snapshot(now: u64) {
             );
         }
         crate::driver_launch::trace_hosted_system_thread_census();
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::trace_retained_parents();
         crate::driver_launch::trace_hosted_driver_wait_census();
     }
     // Read-only scheduler/Reply snapshots every fifteenth hold, at most eight times.

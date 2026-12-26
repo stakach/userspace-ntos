@@ -610,11 +610,35 @@ pub(super) unsafe fn pin_temporary_pool_range(
     address: u64,
     bytes: u64,
 ) -> Result<TemporaryPoolPin, nt_status::NtStatus> {
+    try_pin_temporary_pool_range(inst, address, bytes).map_err(|refusal| match refusal {
+        PinRefusal::PoolBusy => nt_status::NtStatus::DEVICE_BUSY,
+        PinRefusal::Refused(status) => status,
+    })
+}
+
+/// Why a range was not pinned. Nothing changed in either case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PinRefusal {
+    /// A thread of the driver holds the pool and cannot run. Asking again later can succeed.
+    PoolBusy,
+    Refused(nt_status::NtStatus),
+}
+
+impl From<nt_status::NtStatus> for PinRefusal {
+    fn from(status: nt_status::NtStatus) -> Self {
+        Self::Refused(status)
+    }
+}
+
+pub(super) unsafe fn try_pin_temporary_pool_range(
+    inst: DriverInstance,
+    address: u64,
+    bytes: u64,
+) -> Result<TemporaryPoolPin, PinRefusal> {
     let _durable = crate::allocator::enter_durable();
     let _guard = lock();
     let domain = validate_arena(inst)?;
-    let _pool =
-        hosted_instance_pool_lock(inst.exec_pool_va).ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    let _pool = hosted_instance_pool_lock(inst.exec_pool_va).ok_or(PinRefusal::PoolBusy)?;
     let exact = allocation_containing(inst, address, bytes)?;
     if ledger().protects_address(domain, exact.component_address)
         || dma_adapter_pair::protects(inst, exact.component_address)
@@ -628,7 +652,7 @@ pub(super) unsafe fn pin_temporary_pool_range(
             same_pool(row.instance, inst) && protects_file_member(row, exact.component_address)
         })
     {
-        return Err(nt_status::NtStatus::DEVICE_BUSY);
+        return Err(nt_status::NtStatus::DEVICE_BUSY.into());
     }
     temporary_pins()
         .try_reserve(1)
@@ -720,6 +744,41 @@ pub(super) fn temporary_pool_pin_uncertain(pin: &TemporaryPoolPin) -> bool {
                     && row.allocation == pin.allocation
             })
             .is_none_or(|row| row.uncertain)
+}
+
+fn temporary_pin_index(pin: &TemporaryPoolPin) -> Option<usize> {
+    if !pin.held {
+        return None;
+    }
+    temporary_pins().iter().position(|row| {
+        row.id == pin.id
+            && same_arena(row.instance, pin.instance)
+            && row.domain == pin.domain
+            && row.allocation == pin.allocation
+            && !row.uncertain
+    })
+}
+
+/// Root's address of a pinned allocation, or `None` when the pin no longer proves one. Every free
+/// asks the pin catalog first, so the allocation is still the one that was pinned. This does not
+/// need the pool lock, which a stopped thread of the driver may hold.
+pub(super) fn temporary_pool_pin_exec(pin: &TemporaryPoolPin) -> Option<u64> {
+    let _guard = lock();
+    temporary_pin_index(pin)?;
+    let offset = pin.allocation.component_address.checked_sub(FSD_POOL_VADDR)?;
+    pin.instance.exec_pool_va.checked_add(offset)
+}
+
+/// Give up a pin whose allocation nobody was told about. Nothing depended on it, so only its
+/// catalog row goes, and the pool lock is not needed.
+pub(super) fn abandon_unused_temporary_pool_pin(
+    pin: &mut TemporaryPoolPin,
+) -> Result<(), nt_status::NtStatus> {
+    let _guard = lock();
+    let index = temporary_pin_index(pin).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    temporary_pins().swap_remove(index);
+    pin.held = false;
+    Ok(())
 }
 
 /// Call only after the callback owner's real completion and reply acknowledgement have both
@@ -929,29 +988,50 @@ fn projection_protects_address(
     address: u64,
     exempt_file_name: Option<usize>,
 ) -> bool {
-    ledger().protects_address(domain, address)
-        || dma_adapter_pair::protects(inst, address)
-        || dma_private_graph::protects(inst, address)
-        || interrupt_projection::protects(inst, address)
-        || rows().iter().any(|row| {
-            same_pool(row.instance, inst)
-                && (contains_allocation(row.allocation, address)
-                    || row.owned_vpb.is_some_and(|vpb| contains_allocation(vpb, address)))
-        })
-        || file_rows().iter().enumerate().any(|(index, row)| {
-            same_pool(row.instance, inst)
-                && if Some(index) == exempt_file_name {
-                    !row.file_freed && contains_allocation(row.file, address)
-                } else {
-                    protects_file_member(row, address)
-                }
-        })
-        || temporary_pins().iter().any(|row| {
-            same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
-        })
-        || video_pins().iter().any(|row| {
-            same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
-        })
+    projection_protector(inst, domain, address, exempt_file_name).is_some()
+}
+
+/// What still uses the pool allocation at `address`, if anything does.
+fn projection_protector(
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    address: u64,
+    exempt_file_name: Option<usize>,
+) -> Option<&'static [u8]> {
+    if ledger().protects_address(domain, address) {
+        return Some(b"device-projection");
+    }
+    if dma_adapter_pair::protects(inst, address) || dma_private_graph::protects(inst, address) {
+        return Some(b"dma-adapter");
+    }
+    if interrupt_projection::protects(inst, address) {
+        return Some(b"interrupt");
+    }
+    if rows().iter().any(|row| {
+        same_pool(row.instance, inst)
+            && (contains_allocation(row.allocation, address)
+                || row.owned_vpb.is_some_and(|vpb| contains_allocation(vpb, address)))
+    }) {
+        return Some(b"device");
+    }
+    if file_rows().iter().enumerate().any(|(index, row)| {
+        same_pool(row.instance, inst)
+            && if Some(index) == exempt_file_name {
+                !row.file_freed && contains_allocation(row.file, address)
+            } else {
+                protects_file_member(row, address)
+            }
+    }) {
+        return Some(b"file");
+    }
+    if temporary_pins().iter().any(|row| {
+        same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
+    }) {
+        return Some(b"temporary-pin");
+    }
+    video_pins().iter().any(|row| {
+        same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
+    }).then_some(b"video-pin")
 }
 
 fn create_name_row(
@@ -993,7 +1073,8 @@ pub(super) fn source_create_name_free_admission(
     let guard = lock();
     let domain = validate_arena(inst)?;
     let selected = owner.and_then(|owner| create_name_row(inst, domain, owner, address));
-    if projection_protects_address(inst, domain, address, selected) {
+    if let Some(protector) = projection_protector(inst, domain, address, selected) {
+        trace_pool_free_refusal(address, protector);
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
     Ok((guard, selected.is_some()))

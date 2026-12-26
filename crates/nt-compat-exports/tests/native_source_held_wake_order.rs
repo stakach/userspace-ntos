@@ -11,7 +11,7 @@ fn assert_retained_row_is_visible_before_source_wake(source: &str) {
     let redrive = source.split("unsafe fn redrive_one(").nth(1).unwrap();
     let redrive = redrive.split("pub(super) unsafe fn redrive(").next().unwrap();
     let compact: String = redrive.chars().filter(|c| !c.is_whitespace()).collect();
-    let restore = compact.find("WORK))[index]=Some(work)").unwrap();
+    let restore = compact.rfind("WORK))[index],work)").unwrap();
     let clear = compact.find("EXECUTING)).pop()").unwrap();
     let wake = compact.find("wake_after_restore(wake)").unwrap();
     assert!(restore < clear && clear < wake,

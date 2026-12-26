@@ -378,8 +378,9 @@ unsafe fn submit_captured(
         quarantined: false,
     };
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    let index = if let Some(index) = rows.iter().position(Option::is_none) {
-        rows[index] = Some(work);
+    let index = if let Some(index) = nt_hosted_runtime::free_row(rows, |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index)) {
+        nt_hosted_runtime::fill_row(&mut rows[index], work);
         index
     } else {
         rows.push(Some(work));
@@ -714,7 +715,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
     }) else { return false; };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return false;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
@@ -746,7 +747,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.quarantined,
     );
     if !done {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
     } else {
         assert!(wake.is_none(), "retired buffered control row cannot expose an unowned Reply");
     }

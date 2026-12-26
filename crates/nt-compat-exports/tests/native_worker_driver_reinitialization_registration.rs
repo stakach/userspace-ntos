@@ -15,7 +15,13 @@ fn reinitialization_registration_accepts_an_exact_worker_generation() {
         + 2;
     let validator = &source[start..start + len];
     syn::parse_str::<syn::ItemFn>(validator).expect("validator is a complete function");
-    let fixture = format!("{SUPPORT}\nmod production {{\nuse super::*;\n{validator}\n}}\nuse production::validated_registration;\n{CASES}");
+    let claims =
+        include_str!("../../../components/ntos-executive/src/hosted_driver_object_claim.rs");
+    let identity = &claims[claims
+        .find("pub(super) fn running_identity(")
+        .expect("running driver identity")..];
+    let identity = &identity[..identity.find("\n}\n").expect("identity end") + 2];
+    let fixture = format!("{SUPPORT}\nmod hosted_driver_object_claim {{\nuse super::*;\n{identity}\n}}\nmod production {{\nuse super::*;\n{validator}\n}}\nuse production::validated_registration;\n{CASES}");
     let directory =
         std::env::temp_dir().join(format!("nt-worker-driver-reinit-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();

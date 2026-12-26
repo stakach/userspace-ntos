@@ -204,6 +204,7 @@ struct Parent {
     source_ioctl: Option<Box<SourceIoctlParent>>,
     /// No continuation kept this refused restore; the root owns it (#333).
     root_queued: bool,
+    parked_by: &'static core::panic::Location<'static>,
 }
 
 /// Retained with the physical Reply before a source terminal may borrow the singleton page.
@@ -289,6 +290,33 @@ pub(crate) unsafe fn has_retained_parent_for_executor(executor: u64) -> bool {
         .any(|parent| parent.route.identity().executor == executor)
 }
 
+/// Every lane whose thread is held for a nested turn, and who parked it. A row that stays here
+/// between samples is a thread that cannot run, with whatever locks it holds.
+pub(crate) unsafe fn trace_retained_parents() {
+    for (index, parent) in (&*core::ptr::addr_of!(PARENTS)).iter().enumerate() {
+        let Some(parent) = parent.as_ref() else { continue };
+        let route = parent.route.identity();
+        crate::print_str(b"[nested-parent] row/gen/phase/held/scope/restore-pending/child-work/receive-child/root-queued/domain/executor/lane/lane-gen/epoch/reply=");
+        for value in [
+            index as u64, parent.generation, parent.phase as u64,
+            u64::from(parent.physical.held()), u64::from(parent.scope.is_some()),
+            u64::from(parent.physical.canonical_pending()),
+            u64::from(parent.child_work_retained), u64::from(parent.receive_child),
+            u64::from(parent.root_queued), route.domain, route.executor,
+            u64::from(parent.dispatch.lane().index), parent.dispatch.lane().generation,
+            parent.dispatch.epoch(), parent.reply,
+        ] {
+            crate::print_str(b"/");
+            crate::print_u64(value);
+        }
+        crate::print_str(b" by=");
+        crate::print_str(parent.parked_by.file().as_bytes());
+        crate::print_str(b":");
+        crate::print_u64(u64::from(parent.parked_by.line()));
+        crate::print_str(b"\n");
+    }
+}
+
 fn row_matches(handle: &ParkedParentHandle, parent: &Parent) -> bool {
     ticket_matches(handle.ticket(), parent)
 }
@@ -300,6 +328,7 @@ fn ticket_matches(ticket: NestedRestoreTicket, parent: &Parent) -> bool {
         && parent.dispatch == ticket.identity.dispatch()
 }
 
+#[track_caller]
 pub(crate) unsafe fn park_current() -> Result<Option<ParkedParentHandle>, Error> {
     match park_current_attempt(None) {
         ParkAttemptOutcome::NoRunningLane(_) => Ok(None),
@@ -314,6 +343,7 @@ pub(crate) unsafe fn park_current() -> Result<Option<ParkedParentHandle>, Error>
 /// Park a service's current lane before its first provider effect. Keep no-effect refusal
 /// separate from a physically retained or uncertain attempt so the caller cannot fabricate a
 /// reply after the latter.
+#[track_caller]
 pub(crate) unsafe fn park_current_service() -> ServiceParkOutcome {
     match park_current_attempt(None) {
         ParkAttemptOutcome::NoRunningLane(_) => ServiceParkOutcome::NoRunningLane,
@@ -493,6 +523,7 @@ pub(crate) unsafe fn trace_deferred_resume_owner(
     crate::print_str(b"\n");
 }
 
+#[track_caller]
 unsafe fn park_current_attempt(
     source_ioctl: Option<Box<SourceIoctlParent>>,
 ) -> ParkAttemptOutcome {
@@ -574,6 +605,7 @@ unsafe fn park_current_attempt(
         claimed_receive: None,
         source_ioctl,
         root_queued: false,
+        parked_by: core::panic::Location::caller(),
     });
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     // Suspend cancels IPC in the microkernel. Execution holds preserve the held Call, donated

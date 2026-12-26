@@ -183,6 +183,7 @@ pub struct PnpStartParameters {
 pub struct PnpParameters {
     pub minor: u8,
     kind: PnpParameterKind,
+    initial_status: NtStatus,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -203,6 +204,7 @@ impl PnpParameters {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor,
             kind: PnpParameterKind::Lifecycle,
         })
@@ -220,6 +222,7 @@ impl PnpParameters {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_START_DEVICE,
             kind: PnpParameterKind::Start(PnpStartParameters {
                 raw_resource_list_len,
@@ -230,6 +233,7 @@ impl PnpParameters {
 
     pub const fn query_device_relations(relation_type: u32) -> Self {
         Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_QUERY_DEVICE_RELATIONS,
             kind: PnpParameterKind::QueryDeviceRelations { relation_type },
         }
@@ -237,6 +241,7 @@ impl PnpParameters {
 
     pub const fn query_id(id_type: u32) -> Self {
         Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_QUERY_ID,
             kind: PnpParameterKind::QueryId { id_type },
         }
@@ -244,6 +249,7 @@ impl PnpParameters {
 
     pub const fn query_device_text(text_type: u32, locale_id: u32) -> Self {
         Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_QUERY_DEVICE_TEXT,
             kind: PnpParameterKind::QueryDeviceText {
                 text_type,
@@ -265,6 +271,7 @@ impl PnpParameters {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor,
             kind: PnpParameterKind::QueryInformation,
         })
@@ -274,6 +281,7 @@ impl PnpParameters {
     /// request-owned `DEVICE_CAPABILITIES` buffer that the driver mutates in place.
     pub const fn query_capabilities() -> Self {
         Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_QUERY_CAPABILITIES,
             kind: PnpParameterKind::QueryCapabilities,
         }
@@ -286,9 +294,20 @@ impl PnpParameters {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
+            initial_status: NtStatus::NOT_SUPPORTED,
             minor: nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS,
             kind: PnpParameterKind::FilterResourceRequirements { input_len },
         })
+    }
+
+    /// The status the IRP carries when it reaches its driver. The PnP manager starts every
+    /// request at `STATUS_NOT_SUPPORTED`; a request passed down keeps what the upper driver set.
+    pub const fn with_initial_status(self, initial_status: NtStatus) -> Self {
+        Self { initial_status, ..self }
+    }
+
+    pub const fn initial_status(self) -> NtStatus {
+        self.initial_status
     }
 
     pub const fn start_parameters(self) -> Option<PnpStartParameters> {

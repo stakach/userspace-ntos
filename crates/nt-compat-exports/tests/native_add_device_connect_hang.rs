@@ -148,7 +148,7 @@ fn a_frozen_pnp_queue_runs_no_device_action() {
         assert!(body.contains(&format!("if actions.held() {{\n            return {frozen};")),
             "{name} drive checks the freeze before any effect");
     }
-    let raw = between(RAW, "pub(crate) unsafe fn drive(\n        &mut self,\n        actions: crate::hosted_pnp_start::PnpDeviceActions,\n    ) -> RawPdoStartProgress {",
+    let raw = between(RAW, "pub(crate) unsafe fn drive(\n        &mut self,\n        actions: crate::hosted_pnp_start::PnpDeviceActions,\n    ) -> RawPdoStartProgress<R> {",
         "let Some(stage) = self.stage.take()");
     assert!(raw.contains("if actions.held() && self.stage.is_some() {"));
     assert!(raw.contains("return RawPdoStartProgress::Awaiting;"));

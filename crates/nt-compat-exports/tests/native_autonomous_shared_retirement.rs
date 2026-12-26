@@ -131,14 +131,14 @@ mod hosted_ingress_sources{use super::*;
     #[derive(Clone,Copy)]
     pub struct Enrollment{
         pub route:Option<Route>,pub physical:runtime::PhysicalSource,
-        pub cnode:u64,pub reply:u64,pub phase:EnrollmentPhase,
+        pub cnode:u64,pub first_reply:u64,pub phase:EnrollmentPhase,
     }
     pub fn thread_enrollment(instance:usize,handle:u64)->Option<Enrollment>{
         if instance!=EXACT.instance||handle!=EXACT.handle{return None}
         Some(Enrollment{
             route:Some(CHILD),physical:unsafe{runtime::PhysicalSource{
                 tcb:EXACT.tcb+u64::from(ENROLLMENT_DRIFT),..runtime::EXACT_SOURCE}},
-            cnode:91,reply:92,phase:EnrollmentPhase::Published,
+            cnode:91,first_reply:92,phase:EnrollmentPhase::Published,
         })
     }
     pub unsafe fn finish_physical_retirement(physical:runtime::PhysicalSource)->bool{

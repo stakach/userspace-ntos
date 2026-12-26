@@ -179,6 +179,12 @@ fn every_root_band_is_where_the_plan_says() {
 #[test]
 fn every_component_band_is_where_the_plan_says() {
     let plan: &[(&Region, u64, u64)] = &[
+        (&component::DRIVER_FIXED, 0x0100_0e00_0000, 0x0100_1040_0000),
+        (
+            &component::DRIVER_WORKERS,
+            0x0100_1100_0000,
+            0x0100_1600_0000,
+        ),
         (
             &component::RESOURCE_WINDOWS,
             0x0100_1600_0000,
@@ -390,4 +396,26 @@ fn the_root_fault_supervisor_has_guarded_private_pages() {
     );
     assert!(slot.ipc.end() <= cell.end());
     assert_disjoint("root fault supervisor", &[slot.guard, slot.stack, slot.ipc]);
+}
+
+/// A driver's caller has its main stack between the driver's fixed pages and its worker lanes,
+/// and its heaps and libraries above every band of the driver.
+#[test]
+fn a_driver_owns_its_bands_and_nothing_of_its_callers() {
+    for region in component::REGIONS {
+        assert!(component::driver_owns(region.base));
+        assert!(component::driver_owns(region.end() - 1));
+        assert!(component::in_shared_band(region.base));
+    }
+    for client in [
+        0x1_4000_0000,
+        0x0100_1050_0000,
+        0x0100_3000_0000,
+        0x0100_8000_0000,
+    ] {
+        assert!(!component::driver_owns(client), "{client:#x}");
+    }
+    assert!(component::in_shared_band(0x0100_1050_0000));
+    assert!(!component::in_shared_band(0x1_4000_0000));
+    assert!(!component::in_shared_band(0x0100_3000_0000));
 }

@@ -72,10 +72,10 @@ pub(super) extern "win64" fn ob_create_object_type(
         );
         core::ptr::copy_nonoverlapping(
             &init as *const ObjectTypeInitializer as *const u8,
-            FSD_ARG_VADDR as *mut u8,
+            hosted_lane_window::component_arg() as *mut u8,
             core::mem::size_of::<ObjectTypeInitializer>(),
         );
-        write_volatile((FSD_ARG_VADDR + ARG_NAME_LENGTH) as *mut u16, descriptor.length);
+        write_volatile((hosted_lane_window::component_arg() + ARG_NAME_LENGTH) as *mut u16, descriptor.length);
         for index in 0..length / 2 {
             let unit = read_unaligned((descriptor.buffer + index as u64 * 2) as *const u16);
             if unit == 0 {
@@ -83,7 +83,7 @@ pub(super) extern "win64" fn ob_create_object_type(
                 return STATUS_INVALID_PARAMETER;
             }
             write_unaligned((name_pointer + index as u64 * 2) as *mut u16, unit);
-            write_volatile((FSD_ARG_VADDR + ARG_NAME_UNITS + index as u64 * 2) as *mut u16, unit);
+            write_volatile((hosted_lane_window::component_arg() + ARG_NAME_UNITS + index as u64 * 2) as *mut u16, unit);
         }
         let (words, raw, index, unused0, unused1) = call_on4_raw(
             (LABEL << 12) | 4, type_pointer, 0, 0, 0,
@@ -126,7 +126,8 @@ pub(crate) fn service(
     let Some((index, inst)) = instance_for_pump_channel(channel, active_reply_cap) else {
         return (STATUS_INVALID_HANDLE, 0);
     };
-    if hosted_driver_caller(index, inst, caller_badge).is_none() || inst.exec_arg_va == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(channel.shared_va, inst.exec_arg_va) };
+    if hosted_driver_caller(index, inst, caller_badge).is_none() || arg == 0 {
         return (STATUS_INVALID_HANDLE, 0);
     }
     let caller = match unsafe { crate::provider_registry_caller::resolve(channel) } {
@@ -141,8 +142,8 @@ pub(crate) fn service(
         let Some(exec_pointer) = hosted_instance_pool_allocation_exec_if_live(
             inst, type_pointer, TYPE_ALLOCATION_BYTES,
         ) else { return (STATUS_INVALID_PARAMETER, 0); };
-        let init = read_volatile(inst.exec_arg_va as *const ObjectTypeInitializer);
-        let name_length = read_volatile((inst.exec_arg_va + ARG_NAME_LENGTH) as *const u16) as usize;
+        let init = read_volatile(arg as *const ObjectTypeInitializer);
+        let name_length = read_volatile((arg + ARG_NAME_LENGTH) as *const u16) as usize;
         if !init.supports_hosted_delete()
             || name_length == 0 || name_length % 2 != 0 || name_length > NAME_CAP_UNITS * 2
         { return (STATUS_INVALID_PARAMETER, 0); }
@@ -153,7 +154,7 @@ pub(crate) fn service(
         // cannot authorize a different permanent type under the same physical allocation.
         if (0..core::mem::size_of::<ObjectTypeInitializer>()).any(|offset| {
             read_volatile((type_info + offset as u64) as *const u8)
-                != read_volatile((inst.exec_arg_va + offset as u64) as *const u8)
+                != read_volatile((arg + offset as u64) as *const u8)
         }) || read_volatile((exec_pointer + core::mem::offset_of!(ObjectType, name) as u64 + 8) as *const u64)
                 != type_pointer + TYPE_BODY_BYTES
         { return (STATUS_INVALID_PARAMETER, 0); }
@@ -162,7 +163,7 @@ pub(crate) fn service(
             return (STATUS_INSUFFICIENT_RESOURCES, 0);
         }
         for offset in (0..name_length).step_by(2) {
-            let unit = read_volatile((inst.exec_arg_va + ARG_NAME_UNITS + offset as u64) as *const u16);
+            let unit = read_volatile((arg + ARG_NAME_UNITS + offset as u64) as *const u16);
             let type_unit = read_volatile((exec_pointer + TYPE_BODY_BYTES + offset as u64) as *const u16);
             if unit == 0 || unit != type_unit { return (STATUS_INVALID_PARAMETER, 0); }
             name.push(unit);

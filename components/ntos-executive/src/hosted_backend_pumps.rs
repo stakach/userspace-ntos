@@ -209,7 +209,7 @@ unsafe fn trace_nested_start_receives(sample: u64) {
         let wait = row.wait;
         let route = wait.route.identity();
         crate::serial_records::print_exact_line(format_args!(
-            "[kept-start-receive] sample={} ticket={} irp={} route={} domain={} dgen={} executor={} lane={} lgen={} epoch={} reply={} token={} rows={} phase={} readiness={} held={} hreply={} hinfo=0x{:x} exact-ready={} scope={} fences=0x{:x} running={} total={}",
+            "[kept-receive] sample={} ticket={} irp={} route={} domain={} dgen={} executor={} lane={} lgen={} epoch={} reply={} token={} rows={} phase={} readiness={} held={} hreply={} hinfo=0x{:x} exact-ready={} scope={} fences=0x{:x} running={} total={}",
             sample, row.ticket, row.irp, wait.route.badge(), route.domain, route.domain_generation,
             route.executor, u64::from(route.lane.index), route.lane.generation, wait.dispatch.epoch(),
             wait.reply, wait.token, row.rows, row.phase, row.readiness, row.held, row.held_reply,
@@ -761,33 +761,45 @@ unsafe fn ordinary_start_fences() -> u64 {
         | (u64::from(turns.add_device_exclusive) << 3)
 }
 
-/// The ordinary root pass may have seen this exact wait before its successor was
-/// stored. Publish the eligible set as a stable observation, without claiming a
-/// kept row. Other backend continuations keep their existing wake paths.
-pub(super) unsafe fn ready_start_receive_identity() -> Option<u64> {
-    if kept().is_empty() || !backend_resume_scope_available() || ordinary_start_fences() != 0 {
-        return None;
-    }
+/// The ordinary root pass may have seen a kept row before its provider's next Call was
+/// stored, and no later event announces a stored Call. Publish the rows [`redrive`] would now
+/// resume as a stable observation, without claiming one. Only a START waits behind the fences.
+pub(super) unsafe fn ready_receive_identity() -> Option<u64> {
+    if kept().is_empty() || !backend_resume_scope_available() { return None; }
+    let start_fenced = ordinary_start_fences() != 0;
     let mut count = 0u64;
     let mut identity = 0u64;
     kept().inspect_kept(|ticket, row| {
-        let Some(irp) = row.start_irp_id else { return; };
+        if row.start_irp_id.is_some() && start_fenced { return; }
         let Continuation::File(continuation) = &row.continuation else { return; };
         let Some(wait) = continuation.pump.as_ref()
-            .and_then(|pump| pump.ready_nested_acknowledged_wait()) else { return; };
-        if continuation.ingress_route != wait.route || continuation.canonical_irp_id != irp {
+            .and_then(|pump| pump.ready_service_wait()) else { return; };
+        let irp = continuation.canonical_irp_id;
+        if continuation.ingress_route != wait.route
+            || row.start_irp_id.is_some_and(|start| start != irp)
+        {
             return;
         }
-        let route = wait.route.identity();
-        let hash = [ticket, irp, wait.route.badge(), wait.route.endpoint(), route.domain,
-            route.domain_generation, route.executor, u64::from(route.lane.index),
-            route.lane.generation, wait.dispatch.epoch(), wait.reply, wait.token]
+        let hash = [ticket, irp, component_scheduler::service_wait_identity(wait)]
             .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, value|
                 (hash ^ value).wrapping_mul(0x100_0000_01b3));
         count += 1;
         identity = identity.wrapping_add(hash);
     });
     (count != 0).then_some((identity ^ count).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The held waits of kept dispatches other than START, which has its own receipts.
+pub(super) unsafe fn held_wait_receipts(visit: &mut dyn FnMut(u64, [u64; 9])) {
+    kept().inspect_kept(|_, row| {
+        if row.start_irp_id.is_some() { return; }
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        if let Some(receipt) = continuation.pump.as_ref()
+            .and_then(|pump| pump.held_wait_receipt())
+        {
+            visit(continuation.canonical_irp_id, receipt);
+        }
+    });
 }
 
 /// Root boundary only: resume each kept backend pump once. A return is held for its caller; a

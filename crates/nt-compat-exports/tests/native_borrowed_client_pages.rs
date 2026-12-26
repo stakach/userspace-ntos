@@ -147,8 +147,8 @@ fn the_executive_asks_for_borrowed_pages_everywhere() {
     let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
     let copy = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
     let resident = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_resident.rs");
-    let attach = include_str!("../../../components/ntos-executive/src/win32k_attach.rs");
-    for (source, call) in [
+    let source = include_str!("../../../components/ntos-executive/src/client_page_source.rs");
+    for (text, call) in [
         (handler, "borrowed_client_pages::basic_information("),
         (handler, "borrowed_client_pages::next_base_after("),
         (handler, "borrowed_client_pages::first_overlap("),
@@ -156,8 +156,8 @@ fn the_executive_asks_for_borrowed_pages_everywhere() {
         (copy, "borrowed_client_pages::read("),
         (resident, "borrowed_client_pages::read("),
         (resident, "borrowed_client_pages::is_resident("),
-        (attach, "borrowed_client_pages::page("),
+        (source, "borrowed_client_pages::page("),
     ] {
-        assert!(source.contains(call), "{call}");
+        assert!(text.contains(call), "{call}");
     }
 }

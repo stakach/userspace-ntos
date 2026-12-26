@@ -481,9 +481,40 @@ impl CriticalChildStartQueue {
     }
 }
 
+/// How the kernel starts a device its bus reported, without waiting for user mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelStart {
+    /// Load the service named in the device's key and build its stack.
+    Service,
+    /// No driver is installed and the bus driver can run the device alone.
+    Raw,
+}
+
+impl KernelStart {
+    /// `None` leaves the device to user mode. `raw_device_ok` is `None` while the bus has not
+    /// reported its capabilities.
+    pub const fn select(has_service: bool, raw_device_ok: Option<bool>) -> Option<Self> {
+        match (has_service, raw_device_ok) {
+            (true, _) => Some(Self::Service),
+            (false, Some(true)) => Some(Self::Raw),
+            (false, Some(false) | None) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kernel_starts_a_device_with_a_service_or_a_raw_one_without() {
+        for raw in [None, Some(false), Some(true)] {
+            assert_eq!(KernelStart::select(true, raw), Some(KernelStart::Service));
+        }
+        assert_eq!(KernelStart::select(false, Some(true)), Some(KernelStart::Raw));
+        assert_eq!(KernelStart::select(false, Some(false)), None);
+        assert_eq!(KernelStart::select(false, None), None);
+    }
     use crate::{
         BusReportedChild, DeviceState, EnumeratedPdoRecord, PdoCapabilities, PdoProperties,
         PnpBusInformation, PropertyBlobState, GUID_BUS_TYPE_PCI, INTERFACE_TYPE_PCI_BUS,

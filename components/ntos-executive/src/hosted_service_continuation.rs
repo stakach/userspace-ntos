@@ -596,6 +596,11 @@ impl RootTurnPump {
         self.retry_once()
     }
 
+    /// The wait this pump can leave now: its provider's next Call is already held.
+    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
+        self.pump.ready_service_wait().map(component_scheduler::service_wait_identity)
+    }
+
     unsafe fn retry_once(self) -> RootTurnProgress {
         if matches!(self.pump, HostedPumpRestore::WallRetained { .. }) {
             return RootTurnProgress::Pending(self);
@@ -1223,7 +1228,8 @@ unsafe fn retry_with_reason(
     match component_scheduler::retry_child_work(pump) {
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
             (PumpProgress::Finished(result), 0),
-        unfinished if unfinished.retryable_continuation() =>
+        // It moved on, and stopped again: at a retry, or parked in its next wait.
+        unfinished if unfinished.retryable_continuation() || unfinished.awaiting_own_wake() =>
             (PumpProgress::Unfinished(unfinished), 2),
         fenced => (PumpProgress::Fenced(fenced), 0),
     }

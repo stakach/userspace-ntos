@@ -164,22 +164,23 @@ fn a_returned_power_completion_is_acknowledged_without_invoking_its_backend() {
     let (client, _, _, device) =
         pnp_test_stack(&mut io, Box::new(PendingPnpBackend { ready, release }));
     let parameters = PowerParameters::device(nt_power_types::IRP_MN_QUERY_POWER, 1).unwrap();
-    let prepared = io.prepare_external_power_to_exact_device(client, device, 11, parameters).unwrap();
+    let prepared = io.prepare_external_control_to_exact_device(client, device, 11,
+        crate::lower_control_request::LowerControlRequest::Power(parameters)).unwrap();
     let irp = prepared.irp_id();
-    let invocation = io.begin_prepared_external_power(prepared).unwrap();
+    let invocation = io.begin_prepared_external_control(prepared).unwrap();
     let backend = io.driver(invocation.projection().driver_id).unwrap().backend.0 as usize;
     let dispatched =
         invocation.invoke(|ctx, projection| io.backends[backend].dispatch_power_irp(ctx, projection));
-    let ExternalPowerFinishResult::Retained(retained) = io.finish_external_power(dispatched).unwrap()
+    let ExternalControlFinishResult::Retained(retained) = io.finish_external_control(dispatched).unwrap()
     else {
         panic!("a running POWER dispatch is retained pending");
     };
     let driver = io.irp(irp).unwrap().current_stack().unwrap().driver_id;
     io.complete_returned_irp(driver, returned(irp, 0, b"")).unwrap();
-    let invocation = io.prepare_external_power_completion(retained).unwrap();
+    let invocation = io.prepare_external_control_completion(retained).unwrap();
     assert!(!invocation.owes_backend_acknowledgement());
     let acknowledged = invocation.invoke(|_| panic!("no backend retains a returned completion"));
-    let receipt = io.finish_external_power_completion(acknowledged).unwrap();
+    let receipt = io.finish_external_control_completion(acknowledged).unwrap();
     assert_eq!((receipt.irp_id(), receipt.status()), (irp, NtStatus::SUCCESS));
     assert!(io.irp(irp).is_none());
 }

@@ -15,6 +15,9 @@ fn prepublication_claim_uses_the_exact_primary_source_and_one_shot_object() {
     let identity_len = source[identity_start..].find("\n}").unwrap() + 2;
     let identity = &source[identity_start..identity_start + identity_len];
     syn::parse_str::<syn::ItemFn>(identity).expect("production publication contract is a function");
+    let running_start = source.find("pub(super) fn running_identity(").unwrap();
+    let running = &source[running_start..];
+    let running = &running[..running.find("\n}\n").unwrap() + 2];
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let rebuild = &launch[launch.find("fn register_instance(dc:").unwrap()..];
     let rebuild = &rebuild[..rebuild.find("\n}\n").unwrap()];
@@ -22,7 +25,7 @@ fn prepublication_claim_uses_the_exact_primary_source_and_one_shot_object() {
         && rebuild.contains("provisional_driver_object: published_claim,")
         && rebuild.contains("driver_object: dc.drvobj,"),
         "ready-instance reconstruction must retain the exact pre-PE claim");
-    let fixture = format!("{SUPPORT}\nmod production {{\nuse super::*;\n{identity}\n{validator}\n}}\nuse production::{{published_identity, service_claim}};\n{CASES}");
+    let fixture = format!("{SUPPORT}\nmod production {{\nuse super::*;\n{identity}\n{running}\n{validator}\n}}\nuse production::{{published_identity, running_identity, service_claim}};\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-driver-object-claim-{}", std::process::id()
     ));
@@ -159,5 +162,9 @@ fn publication_and_ready_reconstruction_keep_only_the_claimed_object() {
     let ready = DriverInstance {provisional_driver_object: carried,
         driver_object: canonical, ready: true, ..current_instance()};
     assert_eq!(ready.provisional_driver_object, ready.driver_object);
+    // The driver keeps one identity while DriverEntry runs and after it returned.
+    assert_eq!(running_identity(DriverInstance {driver_object: 0, ready: false, ..ready}), Some(canonical));
+    assert_eq!(running_identity(ready), Some(canonical));
+    assert_eq!(running_identity(DriverInstance {provisional_driver_object: 0, driver_object: 0, ..ready}), None);
 }
 "#;

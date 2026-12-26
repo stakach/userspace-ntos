@@ -38,7 +38,9 @@ pub mod start_io_selection;
 pub mod start_io_native_transaction;
 pub mod device_power;
 pub mod power_irp_request;
-pub mod power_forward_cancel;
+pub mod lower_control_cancel;
+pub mod lower_control_turn;
+pub mod lower_control_request;
 mod device_file_name;
 mod device_reference;
 mod device_control;
@@ -55,7 +57,7 @@ mod driver_peer;
 mod ea;
 mod external_dispatch;
 pub mod fast_io;
-mod detached_external_power;
+mod detached_external_control;
 pub mod detached_file_irp;
 mod fault;
 mod file;
@@ -85,6 +87,7 @@ mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
 mod hosted_file_system_registry;
 pub mod hosted_pool_arena;
+pub mod hosted_pool_history;
 pub mod hosted_pool_range;
 pub mod hosted_dma_alias;
 pub mod video_monitor_array_projection;
@@ -247,10 +250,10 @@ pub use external_dispatch::{
     PreparedExternalPnpIrp, PreparedExternalPnpRejection,
 };
 pub use completion_ack::CompletionAcknowledgement;
-pub use detached_external_power::{PreparedExternalPowerIrp, ExternalPowerRejection,
-    ExternalPowerInvocation, ExternalPowerReturn, RetainedExternalPower,
-    ExternalPowerFinishResult, ExternalPowerCompletionInvocation,
-    ExternalPowerCompletionReturn, ExternalPowerTerminalReceipt};
+pub use detached_external_control::{PreparedExternalControlIrp, ExternalControlRejection,
+    ExternalControlInvocation, ExternalControlReturn, RetainedExternalControl,
+    ExternalControlFinishResult, ExternalControlCompletionInvocation,
+    ExternalControlCompletionReturn, ExternalControlTerminalReceipt};
 pub use file::{CreateOptions, FileRecord, FileState, ShareAccess};
 pub use open::{InternalOpenProgress, RetainedInternalOpen};
 pub use file_mode::FileModeState;
@@ -365,7 +368,7 @@ pub use wdm_x64::{
     initialize_wdm_irp_packet, reuse_wdm_irp_packet,
     read_wdm_irp_requestor,
     write_wdm_irp_requestor,
-    write_wdm_device_object, write_wdm_driver_object,
+    write_wdm_device_object, write_wdm_driver_object, DispatchStack,
     write_wdm_file_object, write_wdm_io_stack_location, write_wdm_irp,
     write_wdm_irp_completion_targets,
     write_wdm_open_device_projection, wdm_file_object_transfer_offset,
@@ -1616,7 +1619,7 @@ mod tests {
     mod exact_external_pnp;
     mod detached_external_pnp;
     mod detached_external_pnp_completion;
-    mod detached_external_power_tests;
+    mod detached_external_control_tests;
     mod paging_read_timing;
     mod returned_completion;
 

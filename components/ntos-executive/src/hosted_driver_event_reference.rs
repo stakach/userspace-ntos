@@ -28,9 +28,25 @@ struct EventProjection {
     id: u64,
     body: u64,
     lifetime: HostedEventProjectionLifetime,
-    allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-    pin: Option<hosted_device_allocations::TemporaryPoolPin>,
+    pin: hosted_device_allocations::TemporaryPoolPin,
 }
+
+impl EventProjection {
+    /// Root's address of the body, while this row still names a live body of `inst`. The row's
+    /// pin proves that, so the answer does not depend on who holds the driver's pool.
+    fn live_exec_body(&self, inst: DriverInstance) -> Option<u64> {
+        let domain = instance_domain_identity(inst)?;
+        if domain != self.domain || inst.pml4 != self.pml4
+            || !self.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
+                self.id, self.body, self.pin.allocation().pool_generation)
+        { return None; }
+        hosted_device_allocations::temporary_pool_pin_exec(&self.pin)
+    }
+}
+
+/// Bodies whose last owner is gone and whose memory could not be freed yet, because a stopped
+/// thread of the driver holds its pool. `REFERENCE` reserves the room for each one.
+static mut RETIRING: Vec<hosted_device_allocations::TemporaryPoolPin> = Vec::new();
 
 static mut PROJECTIONS: Vec<EventProjection> = Vec::new();
 
@@ -59,15 +75,7 @@ unsafe fn projected_id_for_exec(exec_body: u64) -> Option<u64> {
     let rows = &*core::ptr::addr_of!(PROJECTIONS);
     rows.iter().find_map(|row| {
         let inst = instance(row.instance)?;
-        let domain = instance_domain_identity(inst)?;
-        if row.pin.is_none() || domain != row.domain || inst.pml4 != row.pml4
-            || !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-                row.id, row.body, row.allocation.pool_generation)
-            || hosted_device_allocations::capture_range_allocation(inst,
-                row.body, BODY_ALLOCATION_BYTES).ok() != Some(row.allocation)
-        { return None; }
-        (hosted_instance_pool_allocation_exec_if_live(inst, row.body,
-            BODY_ALLOCATION_BYTES) == Some(exec_body)).then_some(row.id)
+        (row.live_exec_body(inst)? == exec_body).then_some(row.id)
     })
 }
 
@@ -104,17 +112,7 @@ pub(super) unsafe fn retain_wait_for_exec(
 ) -> Option<Result<EventProjectionWaitLease, i32>> {
     let rows = &mut *core::ptr::addr_of_mut!(PROJECTIONS);
     let row = rows.iter_mut().find(|row| row.instance == instance_index
-        && row.pin.is_some()
-        && instance(row.instance).is_some_and(|inst|
-            instance_domain_identity(inst) == Some(row.domain)
-            && inst.pml4 == row.pml4
-            && row.key.matches(row.domain.domain_id.raw(), row.domain.cookie,
-                row.pml4, row.id, row.body, row.allocation.pool_generation)
-            && hosted_device_allocations::capture_range_allocation(inst,
-                row.body, BODY_ALLOCATION_BYTES).ok() == Some(row.allocation)
-            &&
-            hosted_instance_pool_allocation_exec_if_live(inst, row.body,
-                BODY_ALLOCATION_BYTES) == Some(exec_body)))?;
+        && instance(row.instance).and_then(|inst| row.live_exec_body(inst)) == Some(exec_body))?;
     if row.lifetime.references() == 0 { return Some(Err(STATUS_INVALID_HANDLE)); }
     let handler = match crate::service_sec_image::registry_live_handler_pointer() {
         Ok(handler) => handler,
@@ -136,7 +134,7 @@ pub(super) unsafe fn retain_wait_for_exec(
 pub(super) unsafe fn release_wait(lease: EventProjectionWaitLease) -> Result<(), i32> {
     let rows = &mut *core::ptr::addr_of_mut!(PROJECTIONS);
     let Some(row_index) = rows.iter().position(|row| row.key == lease.key
-        && row.instance == lease.instance && row.pin.is_some()) else {
+        && row.instance == lease.instance) else {
         return Err(STATUS_INVALID_HANDLE);
     };
     let row = &mut rows[row_index];
@@ -144,19 +142,38 @@ pub(super) unsafe fn release_wait(lease: EventProjectionWaitLease) -> Result<(),
     if !next.release_wait() { return Err(STATUS_INVALID_HANDLE); }
     let handler = crate::service_sec_image::registry_live_handler_pointer()
         .map_err(|status| status as i32)?;
-    if next.retirable() {
-        hosted_device_allocations::retire_owned_temporary_pool_allocation(
-            row.pin.as_mut().expect("validated Event wait pin"))
-            .map_err(|status| status.raw())?;
-        row.pin = None;
-    }
     let id = nt_kernel_exec::EventObjectId(nt_types::ObjectId(row.id));
     if (&mut *handler).provider_dereference_native_event_pointer(id).is_err() {
         crate::provider_bugcheck::report(0xc4, [LABEL, row.body, row.id, 5]);
     }
     row.lifetime = next;
-    if next.retirable() { rows.swap_remove(row_index); }
+    if next.retirable() { retire_body(rows.swap_remove(row_index)); }
     Ok(())
+}
+
+/// Free the body of a projection that nobody owns any more.
+unsafe fn retire_body(row: EventProjection) {
+    let retiring = &mut *core::ptr::addr_of_mut!(RETIRING);
+    let mut pin = row.pin;
+    if try_free_body(&mut pin) { return; }
+    if retiring.len() == retiring.capacity() {
+        crate::provider_bugcheck::report(0xc4, [LABEL, row.body, row.id, 10]);
+    }
+    retiring.push(pin);
+}
+
+/// False when the pool was busy: nothing changed and the free is due again.
+unsafe fn try_free_body(pin: &mut hosted_device_allocations::TemporaryPoolPin) -> bool {
+    let Err(status) = hosted_device_allocations::retire_owned_temporary_pool_allocation(pin) else {
+        return true;
+    };
+    if hosted_device_allocations::temporary_pool_pin_exec(pin).is_none()
+        || status != nt_status::NtStatus::DEVICE_BUSY
+    {
+        crate::provider_bugcheck::report(0xc4,
+            [LABEL, pin.allocation().component_address, status.raw() as u32 as u64, 11]);
+    }
+    false
 }
 
 pub(super) unsafe fn exec_body_for_native_index_after(
@@ -165,15 +182,9 @@ pub(super) unsafe fn exec_body_for_native_index_after(
     let id = handler.event_id_for_index(native_index)?.0 .0;
     let rows = &*core::ptr::addr_of!(PROJECTIONS);
     for (row_index, row) in rows.iter().enumerate().skip(after) {
-        if row.id != id || row.pin.is_none() { continue; }
-        let Some(inst) = instance(row.instance) else { continue; };
-        let Some(domain) = instance_domain_identity(inst) else { continue; };
-        if domain != row.domain || inst.pml4 != row.pml4
-            || !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-                row.id, row.body, row.allocation.pool_generation)
-        { continue; }
-        let Some(exec) = hosted_instance_pool_allocation_exec_if_live(
-            inst, row.body, BODY_ALLOCATION_BYTES) else { continue; };
+        if row.id != id { continue; }
+        let Some(exec) = instance(row.instance).and_then(|inst| row.live_exec_body(inst))
+            else { continue; };
         return Some((row_index + 1, row.instance, exec));
     }
     None
@@ -182,7 +193,7 @@ pub(super) unsafe fn exec_body_for_native_index_after(
 unsafe fn release_proposed_pin(pin: &mut hosted_device_allocations::TemporaryPoolPin,
     proposed: u64)
 {
-    if hosted_device_allocations::release_temporary_pool_pin(pin).is_err() {
+    if hosted_device_allocations::abandon_unused_temporary_pool_pin(pin).is_err() {
         crate::provider_bugcheck::report(0xc4, [LABEL, proposed, BODY_ALLOCATION_BYTES, 0]);
     }
 }
@@ -214,13 +225,19 @@ pub(super) extern "win64" fn reference_object_by_handle(
         let _guard = component_device_reply_lock();
         let proposed = pool_alloc(BODY_ALLOCATION_BYTES);
         if proposed == 0 { return STATUS_INSUFFICIENT_RESOURCES; }
-        let (words, raw, body, id, packed) = call_on4_raw(
-            (LABEL << 12) | 4,
-            REFERENCE,
-            handle,
-            u64::from(desired_access),
-            proposed | (u64::from(access_mode) << 63),
-        );
+        let mut reply = (0, 0, 0, 0, 0);
+        // Root pins the proposed body in our pool, which another of our threads may hold.
+        nt_hosted_runtime::request_past_pool_holder(|| {
+            reply = call_on4_raw(
+                (LABEL << 12) | 4,
+                REFERENCE,
+                handle,
+                u64::from(desired_access),
+                proposed | (u64::from(access_mode) << 63),
+            );
+            reply.1 as u32 as i32
+        }, crate::yield_now);
+        let (words, raw, body, id, packed) = reply;
         let canonical = raw == raw as u32 as u64 || raw == raw as u32 as i32 as i64 as u64;
         let status = raw as u32 as i32;
         if words != 4 || !canonical || (status == STATUS_SUCCESS) != (body != 0 && id != 0) {
@@ -329,18 +346,12 @@ unsafe fn complete_dereference(row_index: usize) -> Result<u32, i32> {
     let count = next.complete_dereference_ack().ok_or(STATUS_INVALID_HANDLE)?;
     let handler = crate::service_sec_image::registry_live_handler_pointer()
         .map_err(|status| status as i32)?;
-    if next.retirable() {
-        let pin = row.pin.as_mut().expect("validated Event projection pin");
-        hosted_device_allocations::retire_owned_temporary_pool_allocation(pin)
-            .map_err(|status| status.raw())?;
-        row.pin = None;
-    }
     let id = nt_kernel_exec::EventObjectId(nt_types::ObjectId(row.id));
     if (&mut *handler).provider_dereference_native_event_pointer(id).is_err() {
         crate::provider_bugcheck::report(0xc4, [LABEL, row.body, row.id, 8]);
     }
     row.lifetime = next;
-    if next.retirable() { rows.swap_remove(row_index); }
+    if next.retirable() { retire_body(rows.swap_remove(row_index)); }
     Ok(count)
 }
 
@@ -364,13 +375,7 @@ pub(super) unsafe fn lane_dereference(
         && row.instance == index && row.domain == domain && row.pml4 == inst.pml4) else {
         return (STATUS_UNOWNED_OBJECT, 0);
     };
-    if !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-        row.id, row.body, row.allocation.pool_generation)
-        || row.pin.is_none()
-        || row.lifetime.references() == 0
-        || hosted_device_allocations::capture_range_allocation(inst,
-            row.body, BODY_ALLOCATION_BYTES).ok() != Some(row.allocation)
-    { return (STATUS_INVALID_HANDLE, 0); }
+    if row.lifetime.references() == 0 || row.live_exec_body(inst).is_none() { return (STATUS_INVALID_HANDLE, 0); }
     let handler = match crate::service_sec_image::registry_live_handler_pointer() {
         Ok(handler) => handler,
         Err(status) => return (status as i32, 0),
@@ -414,12 +419,13 @@ pub(super) unsafe fn observe_lane_acknowledgement(
 /// PASSIVE_LEVEL service-loop drain: retire each acknowledged lane final dereference once.
 /// A refused retirement changed nothing and is retried on a later turn.
 pub(crate) unsafe fn drain_lane_deletions() -> usize {
+    (&mut *core::ptr::addr_of_mut!(RETIRING)).retain_mut(|pin| !try_free_body(pin));
     let deletions = &mut *core::ptr::addr_of_mut!(LANE_DELETIONS);
     if deletions.is_empty() { return 0; }
     deletions.run_ready(|key| {
         let live_row = {
             let rows = &*core::ptr::addr_of!(PROJECTIONS);
-            rows.iter().position(|row| row.key == key && row.pin.is_some()
+            rows.iter().position(|row| row.key == key
                 && instance(row.instance).is_some_and(|inst|
                     instance_domain_identity(inst) == Some(row.domain)
                     && inst.pml4 == row.pml4))
@@ -470,21 +476,25 @@ pub(crate) fn service(
                     Err(status) => return (status as i32, 0, 0, 0),
                 }
             };
-            let mut pin = match hosted_device_allocations::pin_temporary_pool_range(
+            let mut pin = match hosted_device_allocations::try_pin_temporary_pool_range(
                 inst, proposed, BODY_ALLOCATION_BYTES) {
                 Ok(pin) => pin,
-                Err(status) => return (status.raw(), 0, 0, 0),
+                Err(hosted_device_allocations::PinRefusal::PoolBusy) => {
+                    return (nt_hosted_runtime::HOSTED_POOL_BUSY, 0, 0, 0);
+                }
+                Err(hosted_device_allocations::PinRefusal::Refused(status)) => {
+                    return (status.raw(), 0, 0, 0);
+                }
             };
             let allocation = pin.allocation();
-            if allocation.component_address != proposed
-                || hosted_instance_pool_allocation_exec_if_live(inst, proposed, BODY_ALLOCATION_BYTES)
-                    .is_none()
-            {
+            if allocation.component_address != proposed {
                 release_proposed_pin(&mut pin, proposed);
                 return (STATUS_INVALID_PARAMETER, 0, 0, 0);
             }
+            let _durable = crate::allocator::enter_durable();
             let rows = &mut *core::ptr::addr_of_mut!(PROJECTIONS);
-            if rows.try_reserve(1).is_err() {
+            let retiring = &mut *core::ptr::addr_of_mut!(RETIRING);
+            if rows.try_reserve(1).is_err() || retiring.try_reserve(rows.len() + 1).is_err() {
                 release_proposed_pin(&mut pin, proposed);
                 return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
             }
@@ -508,12 +518,7 @@ pub(crate) fn service(
             if let Some(row) = rows.iter_mut().find(|row| row.id == raw_id
                 && row.instance == index && row.domain == domain && row.pml4 == inst.pml4)
             {
-                if row.pin.is_none()
-                    || !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-                        raw_id, row.body, row.allocation.pool_generation)
-                    || hosted_device_allocations::capture_range_allocation(inst,
-                        row.body, BODY_ALLOCATION_BYTES).ok() != Some(row.allocation)
-                {
+                if row.live_exec_body(inst).is_none() {
                     if (&mut *handler).provider_dereference_native_event_pointer(id).is_err() {
                         crate::provider_bugcheck::report(0xc4, [LABEL, raw_id, proposed, 1]);
                     }
@@ -544,7 +549,7 @@ pub(crate) fn service(
             };
             rows.push(EventProjection { key, instance: index, domain, pml4: inst.pml4,
                 id: raw_id, body, lifetime: HostedEventProjectionLifetime::new()
-                    .expect("one native Event reference"), allocation, pin: Some(pin) });
+                    .expect("one native Event reference"), pin });
             (STATUS_SUCCESS, body, raw_id,
                 (metadata << 32) | u64::from(granted))
         },
@@ -558,13 +563,7 @@ pub(crate) fn service(
                 return (STATUS_UNOWNED_OBJECT, 0, 0, 0);
             };
             let row = &mut rows[row_index];
-            if !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-                row.id, row.body, row.allocation.pool_generation)
-                || row.pin.is_none()
-                || row.lifetime.references() == 0
-                || hosted_device_allocations::capture_range_allocation(inst,
-                    row.body, BODY_ALLOCATION_BYTES).ok() != Some(row.allocation)
-            { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
+            if row.lifetime.references() == 0 || row.live_exec_body(inst).is_none() { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
             let handler = match crate::service_sec_image::registry_live_handler_pointer() {
                 Ok(handler) => handler,
                 Err(status) => return (status as i32, 0, 0, 0),
@@ -608,10 +607,7 @@ pub(crate) fn service(
                 return (STATUS_INVALID_HANDLE, 0, 0, 0);
             };
             let row = &rows[row_index];
-            if row.pin.is_none() || !row.key.matches(domain.domain_id.raw(),
-                domain.cookie, inst.pml4, row.id, row.body,
-                row.allocation.pool_generation)
-            { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
+            if row.live_exec_body(inst).is_none() { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
             let pending = &mut *core::ptr::addr_of_mut!(PENDING_DEREFERENCES);
             let Some(pending_index) = pending.iter().position(|receipt|
                 receipt.key == row.key && receipt.route == physical_caller.route
@@ -633,12 +629,7 @@ pub(crate) fn service(
             let Some(row) = rows.iter().find(|row| row.body == arg1
                 && row.instance == index && row.domain == domain && row.pml4 == inst.pml4)
             else { return (STATUS_UNOWNED_OBJECT, 0, 0, 0); };
-            if !row.key.matches(domain.domain_id.raw(), domain.cookie, inst.pml4,
-                row.id, row.body, row.allocation.pool_generation)
-                || row.pin.is_none() || row.lifetime.references() == 0
-                || hosted_device_allocations::capture_range_allocation(inst,
-                    row.body, BODY_ALLOCATION_BYTES).ok() != Some(row.allocation)
-            { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
+            if row.lifetime.references() == 0 || row.live_exec_body(inst).is_none() { return (STATUS_INVALID_HANDLE, 0, 0, 0); }
             let handler = match crate::service_sec_image::registry_live_handler_pointer() {
                 Ok(handler) => handler,
                 Err(status) => return (status as i32, 0, 0, 0),

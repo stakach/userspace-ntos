@@ -28,7 +28,7 @@ pub(super) extern "win64" fn halp_configure_pci_root_bridge(info: *const u8) {
         let _guard = component_device_reply_lock();
         core::ptr::copy_nonoverlapping(
             info,
-            FSD_ARG_VADDR as *mut u8,
+            hosted_lane_window::component_arg() as *mut u8,
             HAL_ACPI_PCI_ROOT_INFO_BYTES,
         );
         let (words, raw, out1, out2, out3) = call_on4_raw((LABEL << 12) | 4, 0, 0, 0, 0);
@@ -49,13 +49,14 @@ pub(crate) fn service(
     let Some((index, inst)) = instance_for_pump_channel(channel, reply_cap) else {
         return STATUS_INVALID_HANDLE;
     };
-    if hosted_driver_caller(index, inst, badge).is_none() || inst.exec_arg_va == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(channel.shared_va, inst.exec_arg_va) };
+    if hosted_driver_caller(index, inst, badge).is_none() || arg == 0 {
         return STATUS_INVALID_HANDLE;
     }
     let mut bytes = [0u8; HAL_ACPI_PCI_ROOT_INFO_BYTES];
     unsafe {
         core::ptr::copy_nonoverlapping(
-            inst.exec_arg_va as *const u8,
+            arg as *const u8,
             bytes.as_mut_ptr(),
             HAL_ACPI_PCI_ROOT_INFO_BYTES,
         );

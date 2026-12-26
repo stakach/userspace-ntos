@@ -4,6 +4,7 @@
 use std::process::Command;
 
 const ATTACH: &str = include_str!("../../../components/ntos-executive/src/win32k_attach.rs");
+const SOURCE: &str = include_str!("../../../components/ntos-executive/src/client_page_source.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
 const PAGEIN: &str = include_str!("../../../components/ntos-executive/src/provider_view_pagein.rs");
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
@@ -17,14 +18,19 @@ fn function(source: &'static str, start: &str) -> &'static str {
 #[test]
 fn win32k_maps_client_image_pages_by_the_clients_rules() {
     let production = [
-        function(ATTACH, "unsafe fn is_client_view("),
-        function(ATTACH, "unsafe fn client_private_protection("),
-        function(ATTACH, "unsafe fn follows_client_rules("),
-        function(ATTACH, "pub(crate) unsafe fn is_client_page("),
+        function(SOURCE, "unsafe fn is_client_view("),
+        function(SOURCE, "unsafe fn client_private_protection("),
+        function(SOURCE, "unsafe fn follows_client_rules("),
+        function(SOURCE, "pub(crate) unsafe fn is_client_page("),
+        function(SOURCE, "enum ClientPage {"),
+        "mod client_page_source { use super::*;\n",
+        function(SOURCE, "pub(super) unsafe fn select("),
+        "}\n",
         function(ATTACH, "pub(crate) unsafe fn map_csrss_page_into_win32k("),
         function(ATTACH, "pub(crate) unsafe fn client_view_access("),
         function(PUMP, "unsafe fn pump_client_view_write("),
         function(PUMP, "unsafe fn pump_client_view_refusal("),
+        function(PUMP, "unsafe fn client_refusal("),
         function(PUMP, "unsafe fn pump_service_win32k_fault("),
         function(PUMP, "unsafe fn pump_unmapped_client_address("),
     ]

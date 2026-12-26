@@ -298,9 +298,8 @@ pub(super) unsafe fn submit(
             return Some(status as i32);
         }
     };
-    let index = (&*core::ptr::addr_of!(WORK))
-        .iter()
-        .position(Option::is_none);
+    let index = nt_hosted_runtime::free_row(&*core::ptr::addr_of!(WORK), |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index));
     if index.is_none()
         && (&mut *core::ptr::addr_of_mut!(WORK))
             .try_reserve(1)
@@ -349,7 +348,7 @@ pub(super) unsafe fn submit(
         ack: None,
     };
     let index = if let Some(index) = index {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -1115,7 +1114,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
         .try_reserve(1)
         .is_err()
     {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return false;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
@@ -1128,7 +1127,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
     // A busy lower lane was not entered: this step changed nothing.
     let progressed = done || !work.waits_for_lower_lane();
     if !done {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
     }
     assert_eq!(
         (&mut *core::ptr::addr_of_mut!(EXECUTING))

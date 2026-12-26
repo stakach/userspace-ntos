@@ -10,7 +10,7 @@ const OWNERS: [(&str, &str, &str); 5] = [
     ),
     (
         "lower power",
-        include_str!("../../../components/ntos-executive/src/hosted_lower_power_work.rs"),
+        include_str!("../../../components/ntos-executive/src/hosted_lower_control_work.rs"),
         "work_index(",
     ),
     (

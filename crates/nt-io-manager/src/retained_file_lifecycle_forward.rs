@@ -9,7 +9,7 @@ use nt_status::NtStatus;
 
 use crate::{
     hosted_forward_target::HostedForwardTarget, source_irp_ledger::SourceIrpForwardIdentity,
-    FileId, FileState, HostedDevicePointerRegistration, IoManager, IoParameters, IrpId,
+    DeviceId, FileId, FileState, HostedDevicePointerRegistration, IoManager, IoParameters, IrpId,
     IrpProjection, IrpState,
 };
 
@@ -183,7 +183,7 @@ impl RetainedFileLifecycleForward {
         {
             return Err(FileLifecycleForwardError::WrongIdentity);
         }
-        if io.top_of_device_stack(file.device_id).ok() != Some(id.source_device.device_id()) {
+        if !io.passes_file_request_on(outer, id.source_device.device_id()) {
             return Err(FileLifecycleForwardError::InvalidFile);
         }
         if check_state
@@ -447,6 +447,17 @@ impl RetainedFileLifecycleForward {
 }
 
 impl<P> IoManager<P> {
+    /// Whether the driver that has `request` may pass it on from its device `source`. That is the
+    /// device the request is at, or another one of the same driver: a disk's partition driver
+    /// sends what a partition gets down the disk's own stack.
+    pub fn passes_file_request_on(&self, request: &crate::IrpRecord, source: DeviceId) -> bool {
+        let Some(entered) = request.current_stack().map(|stack| stack.device_id) else {
+            return false;
+        };
+        let driver = |device| self.device(device).map(|device| device.driver_id);
+        entered == source || driver(source).is_some_and(|owner| driver(entered) == Some(owner))
+    }
+
     /// Authenticate the private subsidiary marker against its still-live outer
     /// IRP, exact File, major, and direct lower attachment. A numeric IrpId or
     /// request payload flag alone never grants CLOSE projection authority.
@@ -458,18 +469,18 @@ impl<P> IoManager<P> {
         let outer_irp = lower.subsidiary_file_lifecycle?;
         let outer = self.irp(outer_irp)?;
         let file_id = lower.file_id?;
-        let source_device = outer.current_stack()?.device_id;
+        let (source_device, _) = self
+            .devices
+            .iter()
+            .find(|(_, device)| device.attached_to == Some(lower.origin_device_id))?;
         if outer.file_id != Some(file_id)
             || outer.origin_major != lower.origin_major
             || !matches!(
                 lower.origin_major,
                 major::IRP_MJ_CREATE | major::IRP_MJ_CLEANUP | major::IRP_MJ_CLOSE
             )
-            || self.device(source_device)?.attached_to != Some(lower.origin_device_id)
-            || self
-                .top_of_device_stack(self.file(file_id)?.device_id)
-                .ok()?
-                != source_device
+            || self.file(file_id).is_none()
+            || !self.passes_file_request_on(outer, source_device)
         {
             return None;
         }
@@ -521,8 +532,7 @@ impl<P> IoManager<P> {
         ) || !matches!(
             outer_record.state,
             IrpState::Dispatched | IrpState::Pending | IrpState::Indeterminate
-        ) || outer_record.current_stack().map(|stack| stack.device_id)
-            != Some(source.device_id())
+        ) || !self.passes_file_request_on(outer_record, source.device_id())
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -535,14 +545,12 @@ impl<P> IoManager<P> {
             return Err(NtStatus::DEVICE_BUSY);
         }
         let file = self.file(file_id).ok_or(NtStatus::INVALID_HANDLE)?;
-        if self.top_of_device_stack(file.device_id)? != source.device_id()
-            || !matches!(
-                (major, file.state),
-                (major::IRP_MJ_CREATE, FileState::CreateIrpDispatched)
-                    | (major::IRP_MJ_CLEANUP, FileState::CleanupPending)
-                    | (major::IRP_MJ_CLOSE, FileState::ClosePending)
-            )
-        {
+        if !matches!(
+            (major, file.state),
+            (major::IRP_MJ_CREATE, FileState::CreateIrpDispatched)
+                | (major::IRP_MJ_CLEANUP, FileState::CleanupPending)
+                | (major::IRP_MJ_CLOSE, FileState::ClosePending)
+        ) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let client = outer_record.client_id;
@@ -680,6 +688,28 @@ mod tests {
         FileLifecycleForwardIdentity,
         HostedForwardTarget,
     ) {
+        fixture_opened_at(major, OpenedAt::Lower).unwrap()
+    }
+
+    /// The device a client opened.
+    #[derive(Clone, Copy)]
+    enum OpenedAt {
+        /// Under the forwarding device, which is the top of its stack.
+        Lower,
+        /// Another device of the forwarding driver, attached to nothing.
+        SameDriver,
+        /// Such a device of another driver.
+        OtherDriver,
+    }
+
+    fn fixture_opened_at(
+        major: u8,
+        opened_at: OpenedAt,
+    ) -> Result<(
+        IoManager<MockObjectPort>,
+        FileLifecycleForwardIdentity,
+        HostedForwardTarget,
+    ), NtStatus> {
         let mut io = IoManager::new(MockObjectPort::new());
         let driver = io
             .create_driver(
@@ -708,10 +738,35 @@ mod tests {
             )
             .unwrap();
         io.attach_device_to_stack(source, lower).unwrap();
+        let other_driver = io
+            .create_driver(
+                &NtPath::parse_str(r"\Driver\OtherLifecycle").unwrap(),
+                Box::new(MockDriverBackend::new()),
+            )
+            .unwrap();
+        let (opened, opened_driver) = match opened_at {
+            OpenedAt::Lower => (lower, driver),
+            OpenedAt::SameDriver | OpenedAt::OtherDriver => {
+                let owner = if matches!(opened_at, OpenedAt::SameDriver) {
+                    driver
+                } else {
+                    other_driver
+                };
+                let device = io.create_device(
+                    owner,
+                    None,
+                    DeviceType::UNKNOWN,
+                    DeviceCharacteristics::empty(),
+                    DeviceFlags::empty(),
+                    0,
+                );
+                (device.unwrap(), owner)
+            }
+        };
         let file = io.add_file(FileRecord::new(
             ObjectId::NULL,
             ClientId(1),
-            lower,
+            opened,
             AccessMask::GENERIC_READ,
             ShareAccess::READ,
             CreateOptions::empty(),
@@ -735,7 +790,7 @@ mod tests {
             _ => unreachable!(),
         };
         let outer_record = io
-            .build_irp_record(ClientId(1), driver, lower, Some(file), major, parameters)
+            .build_irp_record(ClientId(1), opened_driver, opened, Some(file), major, parameters)
             .unwrap();
         let outer_irp = io.allocate_irp(outer_record).unwrap();
         assert!(io
@@ -761,8 +816,7 @@ mod tests {
             .unwrap();
         let target = HostedForwardTarget::capture(&mut io, domain, 0x6000).unwrap();
         let subsidiary_irp = io
-            .prepare_subsidiary_file_lifecycle(outer_irp, source_device, lower_device)
-            .unwrap();
+            .prepare_subsidiary_file_lifecycle(outer_irp, source_device, lower_device)?;
         let allocation = SourceIrpAllocation {
             owner: SourceIrpOwner::HostedDriver(0),
             domain,
@@ -782,7 +836,7 @@ mod tests {
             subsidiary_irp,
             major,
         };
-        (io, identity, target)
+        Ok((io, identity, target))
     }
 
     #[test]
@@ -825,6 +879,59 @@ mod tests {
             assert_eq!(io.file(id.file).unwrap().state, before);
             assert_eq!(io.file(id.file).unwrap().outstanding_irp_refs, 1);
         }
+    }
+
+    #[test]
+    fn a_driver_may_pass_a_file_request_on_from_another_of_its_devices() {
+        for major in [
+            major::IRP_MJ_CREATE,
+            major::IRP_MJ_CLEANUP,
+            major::IRP_MJ_CLOSE,
+        ] {
+            let (io, id, target) = fixture_opened_at(major, OpenedAt::SameDriver).unwrap();
+            assert!(io
+                .subsidiary_file_lifecycle_identity(id.subsidiary_irp)
+                .is_some());
+            let mut owner = RetainedFileLifecycleForward::new(&io, id, target).unwrap();
+            owner.enter(&io, id).unwrap();
+            assert_eq!(
+                fixture_opened_at(major, OpenedAt::OtherDriver).err(),
+                Some(NtStatus::INVALID_PARAMETER),
+                "a driver that was never given the request has nothing to pass on"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_request_goes_down_more_than_one_driver() {
+        let (mut io, id, _) = fixture(major::IRP_MJ_CREATE);
+        io.begin_subsidiary_file_lifecycle(id.outer_irp, id.subsidiary_irp)
+            .unwrap();
+        let bottom_driver = io.device(id.lower_device.device_id()).unwrap().driver_id;
+        let bottom = io
+            .create_device(
+                bottom_driver,
+                None,
+                DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(),
+                DeviceFlags::empty(),
+                0,
+            )
+            .unwrap();
+        io.device_mut(id.lower_device.device_id())
+            .unwrap()
+            .attached_to = Some(bottom);
+        let bottom = io
+            .bind_hosted_device_pointer(id.lower_device.domain(), 0x8000, bottom)
+            .unwrap();
+        let second = io
+            .prepare_subsidiary_file_lifecycle(id.subsidiary_irp, id.lower_device, bottom)
+            .unwrap();
+        assert_eq!(
+            io.subsidiary_file_lifecycle_identity(second)
+                .map(|marker| marker.outer_irp()),
+            Some(id.subsidiary_irp)
+        );
     }
 
     #[test]

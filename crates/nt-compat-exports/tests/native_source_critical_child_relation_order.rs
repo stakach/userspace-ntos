@@ -62,3 +62,23 @@ fn an_existing_exact_start_owner_is_skipped_before_claiming_the_child() {
     assert!(claim < owner && owner < print);
     assert!(!admission.contains("defer_hosted_critical_child_start(claim)"));
 }
+
+/// A device without a driver whose bus can run it alone is started by the kernel too, on the
+/// bus driver's device, under the same guard as every other child.
+#[test]
+fn a_raw_child_is_queued_and_started_without_user_mode() {
+    let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let inputs = launch.split("unsafe fn collect_hosted_relation_registry_inputs(").nth(1).unwrap()
+        .split("\n}").next().unwrap();
+    assert!(inputs.contains("KernelStart::select(has_service, raw_device_ok).is_some()"));
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let admission = service.split("unsafe fn start_committed_critical_children(").nth(1).unwrap()
+        .split("\n}").next().unwrap();
+    let guard = admission.find("CriticalChildLoadProgressGuard::enter()").unwrap();
+    let drive = admission.find("nt_handler.critical_raw_starts").unwrap();
+    let begin = admission.find("critical_raw_starts.begin(claim, instance)").unwrap();
+    assert!(guard < drive && drive < begin);
+    let wake = service.split("fn pending_driver_start_redrive_needed(").nth(1).unwrap()
+        .split("\n}").next().unwrap();
+    assert!(wake.contains("nt_handler.critical_raw_starts.needs_redrive()"));
+}
