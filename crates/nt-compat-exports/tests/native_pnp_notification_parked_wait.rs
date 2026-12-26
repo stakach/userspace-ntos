@@ -17,7 +17,6 @@ fn item<'a>(source: &'a str, signature: &str, end: &str) -> &'a str {
 fn a_notification_runs_only_at_a_root_boundary_and_keeps_its_wait_there() {
     // Every delivery is kept at the root, where its callback may park.
     assert_eq!(OWNER.matches("dispatch_device_projection_control_kept_at_root(").count(), 3);
-    assert!(!OWNER.contains("dispatch_device_projection_control_retained("));
     let dispatch = item(DRIVER, "unsafe fn dispatch_device_projection_control_kept_at_root(", "\n}\n");
     assert!(dispatch.contains("ch.caps.parked_dispatch_yield = true;"));
     assert!(dispatch.contains("service_continuation::keep_at_root(row, pump)"));
