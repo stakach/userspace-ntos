@@ -4,7 +4,7 @@
 //! forwarding pin stays live across that interval even if the source service is cancelled.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PowerForwardProgress {
+pub struct LowerControlProgress {
     pub cancelled: bool,
     pub reply_entered: bool,
     pub source_published: bool,
@@ -12,23 +12,23 @@ pub struct PowerForwardProgress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PowerForwardDecision {
+pub enum LowerControlDecision {
     MayDispatch,
     RetainLiveCallback,
     RetireStoppedSource,
     RetireAfterNativeCompletion,
 }
 
-pub const fn decision(progress: PowerForwardProgress) -> PowerForwardDecision {
+pub const fn decision(progress: LowerControlProgress) -> LowerControlDecision {
     if !progress.cancelled {
-        return PowerForwardDecision::MayDispatch;
+        return LowerControlDecision::MayDispatch;
     }
     if progress.reply_entered && progress.source_published && !progress.native_completed {
-        return PowerForwardDecision::RetainLiveCallback;
+        return LowerControlDecision::RetainLiveCallback;
     }
     if progress.native_completed {
-        PowerForwardDecision::RetireAfterNativeCompletion
+        LowerControlDecision::RetireAfterNativeCompletion
     } else {
-        PowerForwardDecision::RetireStoppedSource
+        LowerControlDecision::RetireStoppedSource
     }
 }

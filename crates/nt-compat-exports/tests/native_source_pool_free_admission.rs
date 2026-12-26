@@ -112,3 +112,26 @@ fn a_held_pool_is_reported_before_any_effect() {
         assert!(refusal < inner.find(effect).unwrap(), "{effect}");
     }
 }
+
+/// A stopped driver thread that holds the pool must not make a projected Event look invalid: the
+/// driver side ends the system for that answer.
+#[test]
+fn a_projected_event_does_not_depend_on_who_holds_the_pool() {
+    let events =
+        include_str!("../../../components/ntos-executive/src/hosted_driver_event_reference.rs");
+    for needs_the_pool in [
+        "capture_range_allocation",
+        "hosted_instance_pool_allocation_exec_if_live",
+        "release_temporary_pool_pin(",
+    ] {
+        assert!(!events.contains(needs_the_pool), "{needs_the_pool}");
+    }
+    // Making a body needs the pool, so the driver asks again. Freeing one happens after its last
+    // owner is gone, so root asks again.
+    let reference = events.split("extern \"win64\" fn reference_object_by_handle(").nth(1).unwrap()
+        .split("pub(super) fn release_if_owned(").next().unwrap();
+    assert!(reference.contains("request_past_pool_holder"));
+    let drain = events.split("unsafe fn drain_lane_deletions(").nth(1).unwrap()
+        .split("pub(crate) fn service(").next().unwrap();
+    assert!(drain.find("RETIRING").unwrap() < drain.find("deletions.is_empty()").unwrap());
+}

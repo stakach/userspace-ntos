@@ -272,6 +272,7 @@ pub(crate) use hosted_interrupt_authority::*;
 pub(crate) use hosted_pnp_context::*;
 mod hosted_pnp_start;
 pub(crate) use hosted_pnp_start::*;
+mod critical_raw_start;
 mod hosted_raw_pdo_start;
 pub(crate) use hosted_raw_pdo_start::*;
 mod selftests;
@@ -25125,6 +25126,8 @@ struct ExecNtHandler {
     pending_start_driver_loads: alloc::vec::Vec<StartDriverLoadSlot>,
     boot_launch_controller: boot_launch_controller::BootLaunchController,
     pending_critical_child_loads: alloc::vec::Vec<service_sec_image::CriticalChildDriverLoadSlot>,
+    /// Children without a driver that the kernel starts on their bus driver's device.
+    critical_raw_starts: critical_raw_start::CriticalRawStarts,
     pnp_start_device_calls: nt_pnp_manager::StartDeviceCallLedger,
     boot_driver_start_reports: BootDriverStartReports,
     native_driver_load_report: NativeDriverLoadReport,

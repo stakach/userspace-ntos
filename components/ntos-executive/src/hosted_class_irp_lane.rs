@@ -870,6 +870,22 @@ pub(super) unsafe fn nested_primary_uses_worker(instance_index: usize) -> bool {
     })
 }
 
+/// Whether the dispatcher would admit a new IRP for this instance now: on its primary lane, or on
+/// a worker while the primary only waits. An owner that waits by any narrower rule can wait for
+/// good, because the primary may be waiting for that very owner (#1184).
+pub(super) unsafe fn admits_new_irp(instance_index: usize) -> bool {
+    let Some(route) = hosted_ingress_sources::primary_route(instance_index) else {
+        return true;
+    };
+    !matches!(runtime::ready_for_admission(route), Ok(false))
+        || nested_primary_uses_worker(instance_index)
+        || runtime::primary_dispatch_divertible(route)
+            && !matches!(
+                worker_decision(instance_index, nt_hosted_runtime::WorkerLaneRequest::NewIrp),
+                nt_hosted_runtime::WorkerLaneDecision::Busy
+            )
+}
+
 /// A retained worker startup needs one owned retry even without a lane-idle event.
 pub(super) unsafe fn startup_retry_progress(
     instance_index: usize,
