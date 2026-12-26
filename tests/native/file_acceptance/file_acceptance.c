@@ -54,6 +54,10 @@ IMPORT NTSTATUS NtMakeTemporaryObject(HANDLE);
 IMPORT NTSTATUS NtMakePermanentObject(HANDLE);
 IMPORT NTSTATUS RtlAdjustPrivilege(uint32_t, uint8_t, uint8_t, uint8_t *);
 IMPORT NTSTATUS NtWaitForSingleObject(HANDLE, uint8_t, int64_t *);
+IMPORT NTSTATUS NtNotifyChangeDirectoryFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *,
+                                          void *, uint32_t, uint32_t, uint8_t);
+IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, uint32_t, void *,
+                                                   size_t, size_t *);
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
@@ -853,6 +857,45 @@ static void icmp_echo_case(void)
     ++completed;
 }
 
+static void *watch_context;
+static IO_STATUS_BLOCK *watch_iosb;
+static void watch_completed(void *context, IO_STATUS_BLOCK *iosb, uint32_t reserved)
+{ (void)reserved; watch_context = context; watch_iosb = iosb; }
+
+/* The shell's directory watcher: an asynchronous handle, a completion routine and no event.
+   ReadDirectoryChangesW asks for the active activation context before the native call. */
+static void directory_watch_case(void)
+{
+    struct { void *context; uint32_t flags, padding; } active = {(void *)SENTINEL, 1, 0};
+    status("watch-activation-context", RtlQueryInformationActivationContext(1, 0, 0, 1,
+           &active, sizeof(active), 0), SUCCESS);
+    uint16_t folder_units[128], child_units[128];
+    UNICODE_STRING folder_name = string("\\SystemRoot\\Fonts", folder_units);
+    UNICODE_STRING child_name = string("ntos-watch.tmp", child_units);
+    OBJECT_ATTRIBUTES folder_attrs = attributes(0, &folder_name);
+    HANDLE folder = 0, child = 0, never = 0; IO_STATUS_BLOCK iosb = untouched();
+    status("watch-open", NtOpenFile(&folder, 1u | 0x80u | SYNC, &folder_attrs, &iosb, 7,
+           0x4000u), SUCCESS);
+    status("watch-event", NtCreateEvent(&never, 0x001f0003u, 0, 0, 0), SUCCESS);
+    static uint8_t changes[0x1000] __attribute__((aligned(8)));
+    IO_STATUS_BLOCK watch = {0x103, 0};
+    status("watch-start", NtNotifyChangeDirectoryFile(folder, 0, (void *)watch_completed, changes,
+           &watch, changes, sizeof(changes), 0x4fu, 0), (NTSTATUS)0x103);
+    OBJECT_ATTRIBUTES child_attrs = attributes(folder, &child_name);
+    status("watch-create", NtCreateFile(&child, 0x00010081u | SYNC, &child_attrs, &iosb, 0, 0x80,
+           7, 2, NON_DIRECTORY | SYNC_NONALERT | DELETE_ON_CLOSE, 0, 0), SUCCESS);
+    int64_t limit = -100000000;
+    status("watch-completion", NtWaitForSingleObject(never, 1, &limit), (NTSTATUS)0xc0);
+    eq("watch-completion", "context", watch_context == changes && watch_iosb == &watch, 1);
+    eq("watch-completion", "iosb-status", (uint32_t)watch.Status, 0);
+    eq("watch-completion", "information", watch.Information, 12u + child_name.Length);
+    eq("watch-completion", "action", u32(changes + 4), 1);
+    eq("watch-completion", "name", u32(changes + 8) == child_name.Length &&
+       same(changes + 12, child_name.Buffer, child_name.Length), 1);
+    close_handle(child); close_handle(never); close_handle(folder);
+    ++completed;
+}
+
 /* SMSS launches this source-built image through BootExecute. Its SYSTEM process token owns
    SeCreateTokenPrivilege; enable it only for these real public ntdll calls. The inputs are the
    minimal valid primary Token shape that NtCreateToken captures, with no test-only syscall. */
@@ -1056,7 +1099,8 @@ void NtProcessStartup(void *peb)
     pipe_impersonation_case();
     mailslot_case();
     icmp_echo_case();
-    eq("PASS", "cases", completed, 27);
+    directory_watch_case();
+    eq("PASS", "cases", completed, 28);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

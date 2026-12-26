@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 27,
+    ("PASS", "cases"): 28,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -263,6 +263,17 @@ REQUIRED.update({
     ("icmp-echo", "data-in-caller-buffer"): 1,
     ("icmp-echo", "content"): 1,
     ("icmp-close", "status"): 0,
+    ("watch-activation-context", "status"): 0,
+    ("watch-open", "status"): 0,
+    ("watch-event", "status"): 0,
+    ("watch-start", "status"): 0x103,
+    ("watch-create", "status"): 0,
+    ("watch-completion", "status"): 0xC0,
+    ("watch-completion", "context"): 1,
+    ("watch-completion", "iosb-status"): 0,
+    ("watch-completion", "information"): 40,
+    ("watch-completion", "action"): 1,
+    ("watch-completion", "name"): 1,
 })
 
 REPEATED = {

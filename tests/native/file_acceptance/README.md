@@ -1,7 +1,7 @@
 # Native File Acceptance
 
 `file_acceptance.exe` is a freestanding AMD64 NT 5.2 native-subsystem executable.
-Its exact twenty-five imports resolve to our real ntdll. There are no private syscall
+Its exact imports resolve to our real ntdll. There are no private syscall
 numbers, executive test endpoints, injected replies or driver-name routing rules.
 
 Build serially after our ntdll is built:
@@ -41,7 +41,7 @@ Every observation is `[file-acceptance] case=NAME field=FIELD actual=0xHEX
 expected=0xHEX` (one physical line).
 The actual NtDisplayString transport may prepend exactly `[smss] `; the parser
 accepts that framing, not arbitrary substring matches. The fixture emits LF only.
-Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two completed groups are required:
+Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Every group below must complete:
 
 - Relative CREATE/reopen/read through a real absolute parent directory handle.
 - Read-only File write denial and nondirectory RootDirectory rejection.
@@ -77,6 +77,8 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two co
   no read time-out answers IO_TIMEOUT, and two messages come back one per read.
 - An ICMP echo to 127.0.0.1 through `\Device\Ip` returns its data, and the reply's `Data` pointer
   lies in the caller's own output buffer.
+- A directory opened for asynchronous I/O reports a created file through a completion routine,
+  as the shell's directory watcher asks for it.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without
