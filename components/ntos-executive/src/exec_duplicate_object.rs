@@ -105,7 +105,12 @@ impl ExecNtHandler {
             Ok(pid) => pid,
             Err(status) => return status,
         };
-        let source_handle = args[1] as nt_process::Handle;
+        // Referenced before the target is looked at and before DUPLICATE_CLOSE_SOURCE closes it.
+        let source = self.pm.duplicate_source(
+            source_pid,
+            self.current_tid as nt_process::ThreadId,
+            args[1],
+        );
         let options = nt_ulong_arg(args[6]);
         // A target process handle that is absent or cannot be referenced with PROCESS_DUP_HANDLE
         // means "no target"; its reference status is not returned.
@@ -117,24 +122,21 @@ impl ExecNtHandler {
                 .ok(),
         };
         let result = match target_pid {
-            // ObDuplicateObject references the source handle before closing it.
-            None if options & DUPLICATE_CLOSE_SOURCE != 0 => self
-                .pm
-                .lookup_handle(source_pid, source_handle)
-                .map(|_| None)
-                .ok_or(STATUS_INVALID_HANDLE),
-            None => Err(STATUS_INVALID_PARAMETER),
+            None if options & DUPLICATE_CLOSE_SOURCE != 0 => source.map(|_| None),
+            None => source.and(Err(STATUS_INVALID_PARAMETER)),
             Some(target_pid) => {
                 let desired_access =
                     (options & DUPLICATE_SAME_ACCESS == 0).then_some(nt_ulong_arg(args[4]));
-                self.duplicate_process_handle_with_access(
-                    source_pid,
-                    source_handle,
-                    target_pid,
-                    desired_access,
-                    previous_mode,
-                )
-                .map(|handle| Some(handle as u64))
+                source
+                    .and_then(|source| {
+                        self.duplicate_process_handle_with_access(
+                            source,
+                            target_pid,
+                            desired_access,
+                            previous_mode,
+                        )
+                    })
+                    .map(|handle| Some(handle as u64))
             }
         };
 
@@ -181,24 +183,16 @@ impl ExecNtHandler {
 
     pub(crate) fn duplicate_process_handle_with_access(
         &mut self,
-        source_pid: nt_process::ProcessId,
-        source_handle: nt_process::Handle,
+        source: nt_process::DuplicateSource,
         target_pid: nt_process::ProcessId,
         desired_access: Option<u32>,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<nt_process::Handle, u32> {
-        let object = self
-            .pm
-            .lookup_handle(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let source_access = self
-            .pm
-            .handle_access(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let source_flags = self
-            .pm
-            .handle_flags(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let nt_process::DuplicateSource {
+            object,
+            granted_access: source_access,
+            flags: source_flags,
+        } = source;
         let access = self.duplicate_target_access(
             object,
             source_access,
