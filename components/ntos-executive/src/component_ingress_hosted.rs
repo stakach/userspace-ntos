@@ -777,8 +777,11 @@ pub(super) unsafe fn retain(
     badge: u64,
     probe: u64,
 ) -> Result<(), Error> {
-    let binding =
-        crate::service_sec_image::hosted_ingress_binding(badge).ok_or(Error::PhysicalIdentity)?;
+    let reply = owner.receiver.as_ref().expect("ready receiver").reply();
+    let binding = crate::service_sec_image::hosted_ingress_binding(badge).ok_or_else(|| {
+        super::log_retain_refusal(badge, reply, format_args!("no-hosted-binding"));
+        Error::PhysicalIdentity
+    })?;
     let records = &mut *core::ptr::addr_of_mut!(CALLS);
     let index = if let Some(index) = records.iter().position(Option::is_none) {
         index
@@ -800,7 +803,10 @@ pub(super) unsafe fn retain(
             |reply| crate::spawn_hosts::query_component_reply_binding(probe, reply),
             |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
         )
-        .map_err(|_| Error::Retain)?;
+        .map_err(|error| {
+            super::log_retain_refusal(badge, reply, format_args!("{error:?}"));
+            Error::Retain
+        })?;
     crate::registry_mutation_work::trace_next_hosted_call(
         binding, call.reply(), call.message().info(), call.message().registers()[0],
     );
