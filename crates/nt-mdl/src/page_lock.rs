@@ -1,333 +1,297 @@
-//! Exact ownership of process pages locked on behalf of hosted MDLs.
+//! Pages of a caller that drivers have locked with `MmProbeAndLockPages`.
 //!
-//! The ledger records intent before native pinning and retains that intent across uncertain
-//! effects. It does not itself fault pages in, validate protection, or pin physical frames.
+//! A lock belongs to the physical frame, not to the caller's page. The caller may free the memory
+//! or exit while a driver still uses the frame. Whoever then gives the frame up offers its
+//! capability here first ([`FrameLockLedger::adopt`]); the last unlock hands it back.
+//!
+//! The ledger also places each locked range at a system address of the driver. It performs no
+//! native effect: every page is recorded before it is mapped, and removed after it is unmapped.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::MdlKey;
 
 const PAGE_SIZE: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProcessOwner {
-    pub slot: u64,
-    pub generation: u64,
-}
-
-impl ProcessOwner {
-    pub const fn new(slot: u64, generation: u64) -> Option<Self> {
-        if generation == 0 {
-            return None;
-        }
-        Some(Self { slot, generation })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MdlOwner {
-    pub key: MdlKey,
-    pub generation: u32,
-}
-
-impl MdlOwner {
-    pub const fn new(key: MdlKey, generation: u32) -> Option<Self> {
-        if generation == 0 {
-            return None;
-        }
-        Some(Self { key, generation })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LockOperation {
-    Read,
-    Write,
-    Modify,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageRange {
-    first: u64,
-    end: u64,
-}
-
-impl PageRange {
-    pub fn for_bytes(address: u64, length: u64) -> Option<Self> {
-        let last = address.checked_add(length.checked_sub(1)?)?;
-        let first = address & !(PAGE_SIZE - 1);
-        let end = (last & !(PAGE_SIZE - 1)).checked_add(PAGE_SIZE)?;
-        Some(Self { first, end })
-    }
-
-    pub const fn first_page(self) -> u64 {
-        self.first
-    }
-
-    pub const fn end_exclusive(self) -> u64 {
-        self.end
-    }
-
-    pub const fn contains_page(self, page: u64) -> bool {
-        page & (PAGE_SIZE - 1) == 0 && page >= self.first && page < self.end
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageLockTicket(u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageLockState {
-    Preparing,
-    Locked,
-    Releasing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageLockError {
-    InvalidOwner,
-    AlreadyOwned,
-    UnknownTicket,
-    WrongState,
+    /// The MDL already has a lock.
+    AlreadyLocked,
+    /// The MDL has no lock, or the lock is not in the state that the step needs.
+    NotLocked,
+    InvalidRange,
+    /// No memory, or no room in the driver's band.
     InsufficientResources,
-    TicketIdsExhausted,
+    /// The frame has another owner already.
+    AlreadyAdopted,
 }
 
+/// One page of a locked MDL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageLockRecord {
-    pub ticket: PageLockTicket,
-    pub process: ProcessOwner,
-    pub mdl: MdlOwner,
-    pub range: PageRange,
-    pub operation: LockOperation,
-    pub state: PageLockState,
+pub struct LockedPage {
+    pub physical: u64,
+    /// The capability slot that maps the frame for the driver.
+    pub alias: u64,
 }
 
-pub struct MdlPageLockLedger {
-    records: Vec<PageLockRecord>,
-    next_ticket: u64,
+/// Where a driver sees a locked page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockedMapping {
+    pub mdl: MdlKey,
+    pub address: u64,
+    pub alias: u64,
+    pub writable: bool,
 }
 
-impl Default for MdlPageLockLedger {
-    fn default() -> Self {
-        Self::new()
+#[derive(Debug)]
+struct Frame {
+    physical: u64,
+    locks: u32,
+    /// The frame's own capability, once its former owner gave it up.
+    adopted: Option<u64>,
+}
+
+#[derive(Debug)]
+struct Lock {
+    mdl: MdlKey,
+    base: u64,
+    page_count: u64,
+    writable: bool,
+    pages: Vec<LockedPage>,
+}
+
+impl Lock {
+    fn end(&self) -> u64 {
+        self.base + self.page_count * PAGE_SIZE
+    }
+
+    fn mapping(&self, index: usize) -> LockedMapping {
+        LockedMapping {
+            mdl: self.mdl,
+            address: self.base + index as u64 * PAGE_SIZE,
+            alias: self.pages[index].alias,
+            writable: self.writable,
+        }
     }
 }
 
-impl MdlPageLockLedger {
+#[derive(Debug, Default)]
+pub struct FrameLockLedger {
+    frames: Vec<Frame>,
+    locks: Vec<Lock>,
+}
+
+impl FrameLockLedger {
     pub const fn new() -> Self {
         Self {
-            records: Vec::new(),
-            next_ticket: 1,
+            frames: Vec::new(),
+            locks: Vec::new(),
         }
     }
 
-    /// Record ownership before the first native residency or pin effect.
-    pub fn prepare(
+    fn lock(&self, mdl: MdlKey) -> Option<&Lock> {
+        self.locks.iter().find(|lock| lock.mdl == mdl)
+    }
+
+    fn lock_mut(&mut self, mdl: MdlKey) -> Result<&mut Lock, PageLockError> {
+        self.locks
+            .iter_mut()
+            .find(|lock| lock.mdl == mdl)
+            .ok_or(PageLockError::NotLocked)
+    }
+
+    /// The lowest free range in `band` for this driver. A free page separates two ranges, so an
+    /// access past the end of a buffer faults instead of reaching another caller's memory.
+    fn place(&self, mdl: MdlKey, band: Range<u64>, page_count: u64) -> Option<u64> {
+        let bytes = page_count.checked_mul(PAGE_SIZE)?;
+        let mut base = band.start;
+        loop {
+            let end = base.checked_add(bytes).filter(|end| *end <= band.end)?;
+            let blocking = self.locks.iter().find(|lock| {
+                lock.mdl.domain_id == mdl.domain_id
+                    && lock.mdl.domain_cookie == mdl.domain_cookie
+                    && base < lock.end() + PAGE_SIZE
+                    && lock.base < end + PAGE_SIZE
+            });
+            match blocking {
+                None => return Some(base),
+                Some(lock) => base = lock.end() + PAGE_SIZE,
+            }
+        }
+    }
+
+    /// Start a lock of `page_count` pages and choose where in `band` the driver sees them. After
+    /// this, no step of the same lock allocates memory.
+    pub fn begin(
         &mut self,
-        process: ProcessOwner,
-        mdl: MdlOwner,
-        range: PageRange,
-        operation: LockOperation,
-    ) -> Result<PageLockTicket, PageLockError> {
-        if process.generation == 0
-            || mdl.generation == 0
-            || mdl.key.domain_id == 0
-            || mdl.key.domain_cookie == 0
-            || mdl.key.component_va == 0
-        {
-            return Err(PageLockError::InvalidOwner);
+        mdl: MdlKey,
+        band: Range<u64>,
+        page_count: u64,
+        writable: bool,
+    ) -> Result<u64, PageLockError> {
+        if page_count == 0 {
+            return Err(PageLockError::InvalidRange);
         }
-        if self.records.iter().any(|record| record.mdl.key == mdl.key) {
-            return Err(PageLockError::AlreadyOwned);
+        if self.lock(mdl).is_some() {
+            return Err(PageLockError::AlreadyLocked);
         }
-        self.records
-            .try_reserve(1)
+        let base = self
+            .place(mdl, band, page_count)
+            .ok_or(PageLockError::InsufficientResources)?;
+        let mut pages = Vec::new();
+        let count =
+            usize::try_from(page_count).map_err(|_| PageLockError::InsufficientResources)?;
+        // Frames of a lock that is still being built are in `frames` or still to come.
+        let unheld: u64 = self
+            .locks
+            .iter()
+            .map(|l| l.page_count - l.pages.len() as u64)
+            .sum();
+        let frames = usize::try_from(unheld)
+            .ok()
+            .and_then(|unheld| unheld.checked_add(count))
+            .ok_or(PageLockError::InsufficientResources)?;
+        pages
+            .try_reserve_exact(count)
+            .and_then(|()| self.frames.try_reserve(frames))
+            .and_then(|()| self.locks.try_reserve(1))
             .map_err(|_| PageLockError::InsufficientResources)?;
-        let next = self
-            .next_ticket
-            .checked_add(1)
-            .ok_or(PageLockError::TicketIdsExhausted)?;
-        let ticket = PageLockTicket(self.next_ticket);
-        self.next_ticket = next;
-        self.records.push(PageLockRecord {
-            ticket,
-            process,
+        self.locks.push(Lock {
             mdl,
-            range,
-            operation,
-            state: PageLockState::Preparing,
+            base,
+            page_count,
+            writable,
+            pages,
         });
-        Ok(ticket)
+        Ok(base)
     }
 
-    pub fn get(&self, ticket: PageLockTicket) -> Option<PageLockRecord> {
-        self.records
-            .iter()
-            .find(|record| record.ticket == ticket)
-            .copied()
-    }
-
-    /// Call only after every page has been validated and pinned for this exact process.
-    pub fn commit_pinned(&mut self, ticket: PageLockTicket) -> Result<(), PageLockError> {
-        let record = self
-            .records
-            .iter_mut()
-            .find(|record| record.ticket == ticket)
-            .ok_or(PageLockError::UnknownTicket)?;
-        if record.state != PageLockState::Preparing {
-            return Err(PageLockError::WrongState);
+    /// Record the next page of a lock before it is mapped, and return its address.
+    pub fn hold(&mut self, mdl: MdlKey, page: LockedPage) -> Result<u64, PageLockError> {
+        let lock = self.lock_mut(mdl)?;
+        let index = lock.pages.len() as u64;
+        if index == lock.page_count {
+            return Err(PageLockError::NotLocked);
         }
-        record.state = PageLockState::Locked;
-        Ok(())
-    }
-
-    /// Remove an uncommitted intent only after proving no native pin remains.
-    pub fn abort_unpinned(&mut self, ticket: PageLockTicket) -> Result<(), PageLockError> {
-        self.remove_in_state(ticket, PageLockState::Preparing)
-    }
-
-    /// Retain the owner while native unpin/alias cleanup is in progress or uncertain.
-    pub fn begin_release(&mut self, ticket: PageLockTicket) -> Result<(), PageLockError> {
-        let record = self
-            .records
+        lock.pages.push(page);
+        let address = lock.base + index * PAGE_SIZE;
+        match self
+            .frames
             .iter_mut()
-            .find(|record| record.ticket == ticket)
-            .ok_or(PageLockError::UnknownTicket)?;
-        if record.state != PageLockState::Locked {
-            return Err(PageLockError::WrongState);
+            .find(|frame| frame.physical == page.physical)
+        {
+            Some(frame) => frame.locks += 1,
+            None => self.frames.push(Frame {
+                physical: page.physical,
+                locks: 1,
+                adopted: None,
+            }),
         }
-        record.state = PageLockState::Releasing;
-        Ok(())
+        Ok(address)
     }
 
-    /// Remove ownership only after native cleanup has been independently confirmed.
-    pub fn confirm_released(&mut self, ticket: PageLockTicket) -> Result<(), PageLockError> {
-        self.remove_in_state(ticket, PageLockState::Releasing)
+    /// The system address of a locked MDL's first page.
+    pub fn base(&self, mdl: MdlKey) -> Option<u64> {
+        self.lock(mdl).map(|lock| lock.base)
     }
 
-    fn remove_in_state(
-        &mut self,
-        ticket: PageLockTicket,
-        expected: PageLockState,
-    ) -> Result<(), PageLockError> {
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn is_locked(&self, physical: u64) -> bool {
+        self.frames.iter().any(|frame| frame.physical == physical)
+    }
+
+    /// The frame's owner gives it up. `true` when a driver still uses it: the ledger keeps the
+    /// capability, and the caller must not recycle it.
+    pub fn adopt(&mut self, physical: u64, capability: u64) -> Result<bool, PageLockError> {
+        let Some(frame) = self
+            .frames
+            .iter_mut()
+            .find(|frame| frame.physical == physical)
+        else {
+            return Ok(false);
+        };
+        if frame.adopted.is_some() {
+            return Err(PageLockError::AlreadyAdopted);
+        }
+        frame.adopted = Some(capability);
+        Ok(true)
+    }
+
+    /// Every place where a driver sees the frame. A revoke by the former owner removed them all.
+    pub fn mappings(&self, physical: u64) -> impl Iterator<Item = LockedMapping> + '_ {
+        self.locks.iter().flat_map(move |lock| {
+            (0..lock.pages.len())
+                .filter(move |&index| lock.pages[index].physical == physical)
+                .map(move |index| lock.mapping(index))
+        })
+    }
+
+    /// The locked page at a driver's address, and its frame.
+    pub fn mapping_at(
+        &self,
+        domain_id: u64,
+        domain_cookie: u64,
+        address: u64,
+    ) -> Option<(LockedMapping, u64)> {
+        self.locks.iter().find_map(|lock| {
+            if lock.mdl.domain_id != domain_id || lock.mdl.domain_cookie != domain_cookie {
+                return None;
+            }
+            let index = (address.checked_sub(lock.base)? / PAGE_SIZE) as usize;
+            let physical = lock.pages.get(index)?.physical;
+            Some((lock.mapping(index), physical))
+        })
+    }
+
+    /// The page to unmap next when a lock is undone.
+    pub fn last_page(&self, mdl: MdlKey) -> Option<LockedPage> {
+        self.lock(mdl)?.pages.last().copied()
+    }
+
+    /// The last page is unmapped. Returns the frame's capability if its owner gave it up and this
+    /// was the last lock: the caller now recycles it.
+    pub fn drop_last(&mut self, mdl: MdlKey) -> Result<Option<u64>, PageLockError> {
+        let page = self
+            .lock_mut(mdl)?
+            .pages
+            .pop()
+            .ok_or(PageLockError::NotLocked)?;
         let index = self
-            .records
+            .frames
             .iter()
-            .position(|record| record.ticket == ticket)
-            .ok_or(PageLockError::UnknownTicket)?;
-        if self.records[index].state != expected {
-            return Err(PageLockError::WrongState);
+            .position(|frame| frame.physical == page.physical)
+            .ok_or(PageLockError::NotLocked)?;
+        self.frames[index].locks -= 1;
+        if self.frames[index].locks != 0 {
+            return Ok(None);
         }
-        self.records.swap_remove(index);
+        Ok(self.frames.swap_remove(index).adopted)
+    }
+
+    /// Remove a lock that holds no page any more.
+    pub fn end(&mut self, mdl: MdlKey) -> Result<(), PageLockError> {
+        let index = self
+            .locks
+            .iter()
+            .position(|lock| lock.mdl == mdl && lock.pages.is_empty())
+            .ok_or(PageLockError::NotLocked)?;
+        self.locks.swap_remove(index);
         Ok(())
     }
 
-    /// All nonterminal states count: a pending native effect forbids process-page retirement.
-    pub fn page_owner_count(&self, process: ProcessOwner, page: u64) -> usize {
-        self.records
+    /// A lock that a driver left behind.
+    pub fn first_of_domain(&self, domain_id: u64, domain_cookie: u64) -> Option<MdlKey> {
+        self.locks
             .iter()
-            .filter(|record| record.process == process && record.range.contains_page(page))
-            .count()
-    }
-
-    pub fn process_has_locks(&self, process: ProcessOwner) -> bool {
-        self.records.iter().any(|record| record.process == process)
-    }
-
-    pub fn mdl_has_lock(&self, mdl: MdlOwner) -> bool {
-        self.records.iter().any(|record| record.mdl == mdl)
+            .map(|lock| lock.mdl)
+            .find(|mdl| mdl.domain_id == domain_id && mdl.domain_cookie == domain_cookie)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn owners(n: u64) -> (ProcessOwner, MdlOwner) {
-        (
-            ProcessOwner::new(1, 2).unwrap(),
-            MdlOwner::new(MdlKey::new(3, 4, n).unwrap(), 5).unwrap(),
-        )
-    }
-
-    #[test]
-    fn overlapping_mdls_retain_independent_page_owners() {
-        let mut ledger = MdlPageLockLedger::new();
-        let (process, first) = owners(0x1000);
-        let (_, second) = owners(0x2000);
-        let range = PageRange::for_bytes(0x1fff, 2).unwrap();
-        let a = ledger
-            .prepare(process, first, range, LockOperation::Read)
-            .unwrap();
-        let b = ledger
-            .prepare(process, second, range, LockOperation::Write)
-            .unwrap();
-        ledger.commit_pinned(a).unwrap();
-        ledger.commit_pinned(b).unwrap();
-        assert_eq!(ledger.page_owner_count(process, 0x1000), 2);
-        assert_eq!(ledger.page_owner_count(process, 0x2000), 2);
-        ledger.begin_release(a).unwrap();
-        assert_eq!(ledger.page_owner_count(process, 0x1000), 2);
-        ledger.confirm_released(a).unwrap();
-        assert_eq!(ledger.page_owner_count(process, 0x1000), 1);
-        assert!(ledger.mdl_has_lock(second));
-        assert!(ledger.process_has_locks(process));
-    }
-
-    #[test]
-    fn uncertain_pin_and_release_remain_owned() {
-        let mut ledger = MdlPageLockLedger::new();
-        let (process, mdl) = owners(0x1000);
-        let range = PageRange::for_bytes(0x2123, 100).unwrap();
-        let ticket = ledger
-            .prepare(process, mdl, range, LockOperation::Modify)
-            .unwrap();
-        assert_eq!(ledger.page_owner_count(process, 0x2000), 1);
-        assert_eq!(
-            ledger.prepare(process, mdl, range, LockOperation::Read),
-            Err(PageLockError::AlreadyOwned)
-        );
-        assert_eq!(ledger.begin_release(ticket), Err(PageLockError::WrongState));
-        ledger.commit_pinned(ticket).unwrap();
-        assert_eq!(
-            ledger.abort_unpinned(ticket),
-            Err(PageLockError::WrongState)
-        );
-        ledger.begin_release(ticket).unwrap();
-        assert_eq!(ledger.begin_release(ticket), Err(PageLockError::WrongState));
-        assert_eq!(ledger.page_owner_count(process, 0x2000), 1);
-        ledger.confirm_released(ticket).unwrap();
-        assert!(!ledger.process_has_locks(process));
-    }
-
-    #[test]
-    fn process_generation_and_range_are_exact() {
-        let mut ledger = MdlPageLockLedger::new();
-        let (process, mdl) = owners(0x1000);
-        assert!(ProcessOwner::new(0, 2).is_some());
-        assert!(PageRange::for_bytes(0, 0).is_none());
-        assert!(PageRange::for_bytes(u64::MAX, 1).is_none());
-        let range = PageRange::for_bytes(0x2fff, 2).unwrap();
-        let ticket = ledger
-            .prepare(process, mdl, range, LockOperation::Read)
-            .unwrap();
-        assert_eq!(range.first_page(), 0x2000);
-        assert_eq!(range.end_exclusive(), 0x4000);
-        assert_eq!(
-            ledger.page_owner_count(ProcessOwner::new(1, 3).unwrap(), 0x2000),
-            0
-        );
-        assert_eq!(ledger.page_owner_count(process, 0x2001), 0);
-        let reused = MdlOwner::new(mdl.key, mdl.generation + 1).unwrap();
-        assert_eq!(
-            ledger.prepare(process, reused, range, LockOperation::Read),
-            Err(PageLockError::AlreadyOwned)
-        );
-        ledger.abort_unpinned(ticket).unwrap();
-        assert_eq!(
-            ledger.abort_unpinned(ticket),
-            Err(PageLockError::UnknownTicket)
-        );
-    }
-}
+#[path = "page_lock_tests.rs"]
+mod tests;
