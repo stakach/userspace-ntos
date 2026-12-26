@@ -83,7 +83,9 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "if nested_room {",
             "nested_root_progress_pass(&NestedProgressHost::pump(ch, route))",
             // Nested hosted File work: a member takes only the RetainForRoot yield, never Inline.
-            "nested_file_ready && (nested_room || ch.child_work_capable), ch.child_work_capable)",
+            "nested_file_ready && (nested_room || ch.child_work_capable), ch.child_work_capable,",
+            // Its own Call comes first when it can be taken (#1196).
+            "nested_file_ready && ch.child_work_capable && own_call_takeable(ch, route));",
             "if nested_file_path == NestedFileWorkPath::RetainForRoot {",
             "crate::service_sec_image::redrive_nested_hosted_file_work()",
             // Acknowledged retained services: root's pump only, which then drives the lane.

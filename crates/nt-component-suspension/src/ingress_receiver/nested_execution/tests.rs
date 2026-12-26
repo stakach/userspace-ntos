@@ -1328,6 +1328,79 @@ fn nested_scopes_restore_in_lifo_order_across_domains() {
     assert_eq!(f.lanes.running(), Some(first_dispatch.lane()));
 }
 
+/// KVM 51950686613: root kept a START parent whose child needed acpi. acpi's own parents were
+/// older, and each waited for the START to return first, so nothing moved (#1196).
+#[test]
+fn an_older_parent_does_not_wait_for_a_parent_that_left_the_root_stack() {
+    let mut f = Fixture::new();
+    let (acpi, acpi_dispatch) = f.parent(1);
+    let mut older = f
+        .receiver
+        .suspend_for_nested_execution(acpi, acpi_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    let (start, start_dispatch) = f.parent(2);
+    let mut kept = f
+        .receiver
+        .suspend_for_nested_execution(start, start_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(
+        f.receiver.resume_nested_execution(&mut older, &mut f.lanes, &f.peers, no_query),
+        Err(NestedExecutionError::Busy),
+        "the START parent is still on the root stack"
+    );
+
+    f.lanes.leave_nested_order(&kept).unwrap();
+    assert!(f.lanes.nested_restore_census(&older).newest_nested_execution.is_none());
+    f.receiver
+        .resume_nested_execution(&mut older, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(f.lanes.running(), Some(acpi_dispatch.lane()));
+    assert_eq!(
+        f.receiver.resume_nested_execution(&mut kept, &mut f.lanes, &f.peers, no_query),
+        Err(NestedExecutionError::Busy),
+        "one lane runs at a time"
+    );
+
+    f.ack(acpi, acpi_dispatch);
+    f.receiver
+        .complete_stored(acpi, acpi_dispatch, &mut f.lanes, &mut f.peers, free)
+        .unwrap();
+    f.receiver
+        .resume_nested_execution(&mut kept, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(f.lanes.running(), Some(start_dispatch.lane()));
+    assert_eq!(f.lanes.leave_nested_order(&kept), Err(NestedExecutionError::WrongOwner));
+}
+
+/// The mark belongs to one stay. A parent that is parked again is on the root stack again.
+#[test]
+fn a_parent_that_is_parked_again_takes_its_place_in_the_order() {
+    let mut f = Fixture::new();
+    let (first, first_dispatch) = f.parent(1);
+    let mut older = f
+        .receiver
+        .suspend_for_nested_execution(first, first_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    let (second, second_dispatch) = f.parent(2);
+    let mut kept = f
+        .receiver
+        .suspend_for_nested_execution(second, second_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    f.lanes.leave_nested_order(&kept).unwrap();
+    f.receiver
+        .resume_nested_execution(&mut kept, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    let _parked_again = f
+        .receiver
+        .suspend_for_nested_execution(second, second_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(
+        f.receiver.resume_nested_execution(&mut older, &mut f.lanes, &f.peers, no_query),
+        Err(NestedExecutionError::Busy),
+        "the second parent is on the root stack again"
+    );
+}
+
 #[test]
 fn foreign_registry_receiver_and_changed_binding_cannot_restore_scope() {
     let mut f = Fixture::new();
