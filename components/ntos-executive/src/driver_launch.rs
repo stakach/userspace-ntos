@@ -741,6 +741,12 @@ pub(crate) use hosted_file_mode::prepare as prepare_hosted_file_mode;
 pub(crate) use hosted_file_mode::PreparationError as FileModePreparationError;
 #[path = "hosted_consumer_file_objects.rs"]
 pub(crate) mod hosted_consumer_file_objects;
+#[path = "hosted_file_pointer_open.rs"]
+mod hosted_file_pointer_open;
+#[path = "hosted_file_user_access.rs"]
+mod hosted_file_user_access;
+#[path = "hosted_driver_file_pointer_open.rs"]
+mod hosted_driver_file_pointer_open;
 #[path = "hosted_consumer_device_objects.rs"]
 mod hosted_consumer_device_objects;
 #[path = "hosted_io_create_file_adapter.rs"]
@@ -19726,6 +19732,14 @@ extern "win64" fn s_ob_open_object_by_pointer(
     access_mode: u8,
     handle_out: u64,
 ) -> i32 {
+    if let Some(status) = unsafe {
+        hosted_driver_file_pointer_open::open_if_file(
+            object, handle_attributes, passed_access_state, desired_access, object_type,
+            access_mode, handle_out,
+        )
+    } {
+        return status;
+    }
     hosted_driver_ps_handle_reference::ob_open_object_by_pointer(
         object, handle_attributes, passed_access_state, desired_access, object_type,
         access_mode, handle_out,
@@ -71154,6 +71168,24 @@ pub(crate) fn service_hosted_file(
             )
         };
         return (status, object, granted as u64, attributes as u64);
+    }
+    if operation == hosted_driver_file_pointer_open::OPERATION {
+        let mode = match address {
+            0 => nt_types::AccessMode::KernelMode,
+            1 => nt_types::AccessMode::UserMode,
+            _ => return (STATUS_INVALID_PARAMETER, 0, 0, 0),
+        };
+        let request = hosted_file_pointer_open::Request {
+            desired_access: file_id as u32,
+            attributes: (file_id >> 32) as u32,
+            mode,
+        };
+        return match unsafe {
+            hosted_file_pointer_open::open(ch, active_reply_cap, request_id, request)
+        } {
+            Ok(handle) => (STATUS_SUCCESS, handle, 0, 0),
+            Err(status) => (status, 0, 0, 0),
+        };
     }
     if operation == 7 {
         if file_id != 0 || address != 0 || request_id == 0 {
