@@ -669,6 +669,18 @@ unsafe fn next_event() -> Option<(Event, Option<Registration>)> {
         })
 }
 
+/// Whether a driver has yet to be told of an interface of `class_guid`, or is being told now. A
+/// callback that was lost stays in its row, and nothing waits for it.
+pub(super) unsafe fn arrival_undelivered(class_guid: [u64; 2]) -> bool {
+    let guid = class_guid_bytes(class_guid);
+    let running = match &*core::ptr::addr_of!(PENDING) {
+        Some((Delivery::Event { ticket }, _)) => Some(*ticket),
+        _ => None,
+    };
+    (&*core::ptr::addr_of!(EVENTS)).iter().any(|event| event.enabled && event.class_guid == guid
+        && (event.state == EventState::Pending || Some(event.ticket) == running))
+}
+
 unsafe fn registration_live(registration: &Registration) -> bool {
     instance(registration.instance).is_some_and(|inst| inst.ready
         && inst.driver_id == registration.driver_id
