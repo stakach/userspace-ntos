@@ -705,8 +705,8 @@ mod hosted_scsi_dma_reservation;
 mod hosted_scsi_srb_work;
 #[path = "native_disk_relation.rs"]
 mod native_disk_relation;
-#[path = "hosted_lane_names.rs"]
-mod hosted_lane_names;
+#[path = "hosted_lane_window.rs"]
+mod hosted_lane_window;
 #[path = "native_storage_transfer_limit.rs"]
 mod native_storage_transfer_limit;
 pub(crate) use native_storage_transfer_limit::published_transfer_sectors as native_storage_transfer_sectors;
@@ -2654,8 +2654,7 @@ unsafe fn pool_push_request_bytes(
     destination_offset: u64,
     len: u64,
 ) -> bool {
-    let arg = hosted_provider_export_lane::current_component_arg()
-        .or_else(hosted_class_irp_lane::current_component_arg).unwrap_or(FSD_ARG_VADDR);
+    let arg = hosted_lane_window::component_arg();
     let mut copied = 0u64;
     while copied < len {
         let chunk = (len - copied).min(FSD_ARG_BYTES);
@@ -7605,11 +7604,12 @@ unsafe fn write_registry_arg_ascii<const N: usize>(
     if value.len > u32::MAX as usize {
         return false;
     }
-    write_volatile((FSD_ARG_VADDR + len_off) as *mut u32, value.len as u32);
+    let arg = hosted_lane_window::component_arg();
+    write_volatile((arg + len_off) as *mut u32, value.len as u32);
     let mut i = 0usize;
     while i < value.len {
         write_volatile(
-            (FSD_ARG_VADDR + buf_off + i as u64) as *mut u8,
+            (arg + buf_off + i as u64) as *mut u8,
             value.bytes[i],
         );
         i += 1;
@@ -7647,6 +7647,7 @@ unsafe fn read_registry_arg_ascii_at<const N: usize>(
 }
 
 unsafe fn write_registry_arg_data(data: u64, data_len: u32) -> i32 {
+    let arg = hosted_lane_window::component_arg();
     if data_len as u64 > HOSTED_REGISTRY_ARG_DATA_CAP {
         return STATUS_INVALID_BUFFER_SIZE as i32;
     }
@@ -7655,13 +7656,13 @@ unsafe fn write_registry_arg_data(data: u64, data_len: u32) -> i32 {
             return STATUS_INVALID_PARAMETER;
         }
         copy_bytes_unchecked(
-            FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF,
+            arg + HOSTED_REGISTRY_ARG_DATA_OFF,
             data,
             data_len as u64,
         );
     }
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32,
         data_len,
     );
     STATUS_SUCCESS
@@ -7692,8 +7693,9 @@ unsafe fn stage_registry_open_metadata(
     attributes: u32,
     descriptor: u64,
 ) -> Result<(), i32> {
+    let arg = hosted_lane_window::component_arg();
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
         0,
     );
     let descriptor = if descriptor == 0 {
@@ -7706,20 +7708,20 @@ unsafe fn stage_registry_open_metadata(
         return Err(STATUS_INVALID_BUFFER_SIZE as i32);
     }
     copy_bytes_unchecked(
-        FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF,
+        arg + HOSTED_REGISTRY_ARG_DATA_OFF,
         descriptor.as_ptr() as u64,
         descriptor.len() as u64,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DESIRED_ACCESS) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_DESIRED_ACCESS) as *mut u32,
         desired_access,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_ATTRIBUTES) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_ATTRIBUTES) as *mut u32,
         attributes,
     );
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
+        (arg + HOSTED_REGISTRY_ARG_SECURITY_LENGTH) as *mut u32,
         descriptor.len() as u32,
     );
     Ok(())
@@ -8018,7 +8020,7 @@ unsafe fn broker_query_registry_path_value(
 
 unsafe fn registry_arg_data_slice(len: u32) -> &'static [u8] {
     core::slice::from_raw_parts(
-        (FSD_ARG_VADDR + HOSTED_REGISTRY_ARG_DATA_OFF) as *const u8,
+        (hosted_lane_window::component_arg() + HOSTED_REGISTRY_ARG_DATA_OFF) as *const u8,
         len as usize,
     )
 }
@@ -8664,7 +8666,7 @@ unsafe fn unicode_string_parts(us: u64) -> Option<(u64, u16)> {
 
 unsafe fn clear_hosted_device_interface_arg() {
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
+        (hosted_lane_window::component_arg() + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
         0,
     );
 }
@@ -8680,16 +8682,17 @@ unsafe fn copy_unicode_to_hosted_device_interface_arg(unicode_string: u64) -> i3
     {
         return STATUS_INVALID_PARAMETER;
     }
+    let arg = hosted_lane_window::component_arg();
     let mut offset = 0u64;
     while offset < len as u64 {
         write_volatile(
-            (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF + offset) as *mut u8,
+            (arg + HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF + offset) as *mut u8,
             read_unaligned((buffer + offset) as *const u8),
         );
         offset += 1;
     }
     write_volatile(
-        (FSD_ARG_VADDR + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
+        (arg + HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN) as *mut u16,
         len,
     );
     STATUS_SUCCESS
@@ -8749,7 +8752,7 @@ unsafe fn create_component_device(
             return STATUS_INVALID_PARAMETER;
         }
         write_unaligned(dev_out as *mut u64, 0);
-        hosted_lane_names::clear(SH_DEVICE_NAME_LEN);
+        hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
         let autogenerated_name = chars & FILE_AUTOGENERATED_DEVICE_NAME != 0;
         let named_device = if autogenerated_name {
             None
@@ -8767,7 +8770,7 @@ unsafe fn create_component_device(
             None
         };
         if let Some((name_buf, name_len)) = named_device {
-            hosted_lane_names::stage(name_buf, name_len, SH_DEVICE_NAME_LEN, SH_DEVICE_NAME_BUF);
+            hosted_lane_window::stage_name(name_buf, name_len, SH_DEVICE_NAME_LEN, SH_DEVICE_NAME_BUF);
         }
         let flags = DeviceFlags::DEVICE_INITIALIZING.bits()
             | if excl != 0 {
@@ -8787,7 +8790,7 @@ unsafe fn create_component_device(
             Err(status) => {
                 trace_hosted_device_api_refusal(
                     b"create", 3, drv, name, u64::from(ext_size), status);
-                hosted_lane_names::clear(SH_DEVICE_NAME_LEN);
+                hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
                 return status;
             }
         };
@@ -8798,7 +8801,7 @@ unsafe fn create_component_device(
             trace_hosted_device_api_refusal(
                 b"create", 4, drv, dev, canonical_device_id, failure_status);
             crate::hosted_driver_projection::delete_hosted_device_projection(projection, pool_free);
-            hosted_lane_names::clear(SH_DEVICE_NAME_LEN);
+            hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
             return failure_status;
         }
         write_unaligned(dev_out as *mut u64, dev);
@@ -8807,7 +8810,7 @@ unsafe fn create_component_device(
             v |= V_NAMED_DEVICE;
         }
         write_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *mut u32, v);
-        hosted_lane_names::clear(SH_DEVICE_NAME_LEN);
+        hosted_lane_window::clear_name(SH_DEVICE_NAME_LEN);
     }
     0 // STATUS_SUCCESS
 }
@@ -9375,7 +9378,7 @@ fn s_io_register_device_interface_impl(
             return broker_status;
         }
         let Some(symbolic_link) = read_registry_arg_ascii_at::<HOSTED_INTERFACE_LINK_MAX>(
-            FSD_ARG_VADDR,
+            hosted_lane_window::component_arg(),
             HOSTED_REGISTRY_ARG_KEY_LEN,
             HOSTED_REGISTRY_ARG_KEY_OFF,
             false,
@@ -14959,24 +14962,24 @@ extern "win64" fn s_dma_put_scatter_gather_list(
 /// `NTSTATUS IoCreateSymbolicLink(PUNICODE_STRING, PUNICODE_STRING)`.
 extern "win64" fn s_io_create_symbolic_link(link: u64, target: u64) -> i32 {
     unsafe {
-        hosted_lane_names::clear(SH_SYMLINK_LINK_LEN);
-        hosted_lane_names::clear(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         let Some((link_buf, link_len)) = unicode_string_parts(link) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
         let Some((target_buf, target_len)) = unicode_string_parts(target) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
-        hosted_lane_names::stage(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
-        hosted_lane_names::stage(
+        hosted_lane_window::stage_name(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
+        hosted_lane_window::stage_name(
             target_buf,
             target_len,
             SH_SYMLINK_TARGET_LEN,
             SH_SYMLINK_TARGET_BUF,
         );
         let status = hosted_symbolic_link_operation(HOSTED_DEVICE_OP_CREATE_SYMBOLIC_LINK);
-        hosted_lane_names::clear(SH_SYMLINK_LINK_LEN);
-        hosted_lane_names::clear(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         if status >= 0 {
             let v = read_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *const u32);
             write_volatile((FSD_SHARED_VADDR + SH_VERDICT) as *mut u32, v | V_SYMLINK);
@@ -14988,14 +14991,14 @@ extern "win64" fn s_io_create_symbolic_link(link: u64, target: u64) -> i32 {
 /// `NTSTATUS IoDeleteSymbolicLink(PUNICODE_STRING)`.
 extern "win64" fn s_io_delete_symbolic_link(link: u64) -> i32 {
     unsafe {
-        hosted_lane_names::clear(SH_SYMLINK_LINK_LEN);
-        hosted_lane_names::clear(SH_SYMLINK_TARGET_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_TARGET_LEN);
         let Some((link_buf, link_len)) = unicode_string_parts(link) else {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
         };
-        hosted_lane_names::stage(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
+        hosted_lane_window::stage_name(link_buf, link_len, SH_SYMLINK_LINK_LEN, SH_SYMLINK_LINK_BUF);
         let status = hosted_symbolic_link_operation(HOSTED_DEVICE_OP_DELETE_SYMBOLIC_LINK);
-        hosted_lane_names::clear(SH_SYMLINK_LINK_LEN);
+        hosted_lane_window::clear_name(SH_SYMLINK_LINK_LEN);
         status
     }
 }
@@ -65772,12 +65775,13 @@ pub(crate) fn service_hosted_device(
             domain_id: nt_io_manager::HostedDomainId(inst.hosted_domain_id),
             cookie: inst.hosted_domain_cookie,
         };
-        if inst.exec_arg_va == 0 {
+        let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+        if arg == 0 {
             return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
         }
         let Some(symbolic_link) = (unsafe {
             shared_path_ascii_at::<HOSTED_INTERFACE_LINK_MAX>(
-                inst.exec_arg_va,
+                arg,
                 HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN,
                 HOSTED_DEVICE_INTERFACE_ARG_LINK_BUF,
             )
@@ -65830,7 +65834,9 @@ pub(crate) fn service_hosted_device(
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
         };
         let security = if op == HOSTED_DEVICE_OP_CREATE_SECURE {
-            match unsafe { hosted_secure_device::staged_creator_descriptor(inst.exec_arg_va) } {
+            match unsafe {
+                hosted_secure_device::staged_creator_descriptor(hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va))
+            } {
                 Ok(security) => Some(security),
                 Err(status) => return (status, 0, 0, 0),
             }
@@ -73445,9 +73451,7 @@ fn service_hosted_irp_bank_pull(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let arg = unsafe { hosted_provider_export_lane::executive_arg_for_shared(ch.shared_va) }
-        .or_else(|| unsafe { hosted_class_irp_lane::executive_arg_for_shared(ch.shared_va) })
-        .unwrap_or(inst.exec_arg_va);
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -73510,9 +73514,7 @@ pub(crate) fn service_hosted_irp_output_push(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let arg = unsafe { hosted_provider_export_lane::executive_arg_for_shared(ch.shared_va) }
-        .or_else(|| unsafe { hosted_class_irp_lane::executive_arg_for_shared(ch.shared_va) })
-        .unwrap_or(inst.exec_arg_va);
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -73662,7 +73664,7 @@ pub(crate) fn service_hosted_driver_registry(
         let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
             return ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0));
         };
-        let arg = inst.exec_arg_va;
+        let arg = hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va);
         if arg == 0 || a2 > u32::MAX as u64 || a2 as u32 & !5 != 0 {
             return ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0));
         }
@@ -74791,7 +74793,7 @@ fn service_hosted_driver_registry_sync(
     let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return (STATUS_INVALID_PARAMETER, 0, 0);
     };
-    let arg = inst.exec_arg_va;
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     if arg == 0 {
         return (STATUS_INVALID_PARAMETER, 0, 0);
     }

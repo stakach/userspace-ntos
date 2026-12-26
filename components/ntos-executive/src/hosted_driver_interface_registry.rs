@@ -106,11 +106,12 @@ pub(super) fn service_register(
             Ok(value) => value,
             Err(status) => return ready(status.raw()),
         };
-        if instance.exec_arg_va == 0 {
+        let arg = hosted_lane_window::executive_arg(channel.shared_va, instance.exec_arg_va);
+        if arg == 0 {
             return ready(STATUS_INVALID_DEVICE_REQUEST);
         }
         let Some(reference) = read_registry_arg_ascii_at::<HOSTED_DRIVER_KEY_NAME_MAX>(
-            instance.exec_arg_va,
+            arg,
             HOSTED_REGISTRY_ARG_KEY_LEN,
             HOSTED_REGISTRY_ARG_KEY_OFF,
             true,
@@ -166,7 +167,7 @@ pub(super) fn service_register(
             class_guid,
             reference,
             symbolic_link,
-            output_arg: instance.exec_arg_va,
+            output_arg: arg,
         };
         crate::registry_mutation_work::submit_provider_interface(channel, admission)
     }
@@ -261,11 +262,12 @@ pub(super) fn service_open(
         let Some((_, instance)) = instance_for_pump_channel(channel, active_reply_cap) else {
             return ready(STATUS_ACCESS_DENIED);
         };
-        if instance.exec_arg_va == 0 {
+        let arg = hosted_lane_window::executive_arg(channel.shared_va, instance.exec_arg_va);
+        if arg == 0 {
             return ready(STATUS_INVALID_DEVICE_REQUEST);
         }
         let Some(link) = read_registry_arg_ascii_at::<HOSTED_INTERFACE_LINK_MAX>(
-            instance.exec_arg_va,
+            arg,
             HOSTED_REGISTRY_ARG_KEY_LEN,
             HOSTED_REGISTRY_ARG_KEY_OFF,
             false,
@@ -284,7 +286,7 @@ pub(super) fn service_open(
             Ok(dispatch) => dispatch,
             Err(status) => return ready(status as i32),
         };
-        let metadata = match capture_registry_open_metadata(instance.exec_arg_va, dispatch) {
+        let metadata = match capture_registry_open_metadata(arg, dispatch) {
             Ok(metadata) if metadata.attributes & !0x6c2 == 0 => metadata,
             Ok(_) => return ready(STATUS_INVALID_PARAMETER),
             Err(status) => return ready(status),
