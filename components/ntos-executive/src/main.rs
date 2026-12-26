@@ -4306,8 +4306,6 @@ fn userinit_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     let explorer_attempts = USERINIT_EXPLORER_IMAGE_ATTEMPTS.load(Ordering::Relaxed);
     let wallpaper_spi_captures = USERINIT_WALLPAPER_SPI_CAPTURES.load(Ordering::Relaxed);
     let gdi_mapped = userinit.map_or(0, |receipt| receipt.gui_count(DesktopGuiFact::GdiMapped));
-    let cursors = win32k_session_cursor_counters();
-    let atom_names = win32k_session_atom_name_counters();
     let stock_observed = win32k_session_stock_counters();
     let (font_seeds, font_successes, font_failures) = win32k_subsystem::client_system_font_proofs();
     print_str(b"[userinit-image] opens=");
@@ -4334,22 +4332,8 @@ fn userinit_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     print_u64(wallpaper_spi_captures);
     print_str(b" gdi-mapped=");
     print_u64(gdi_mapped);
-    print_str(b" cursor-identities=");
-    print_u64(cursors.cursor_identities_observed);
-    print_str(b" promotions=");
-    print_u64(cursors.cursor_promotions);
-    print_str(b" cache-hits=");
-    print_u64(cursors.userinit_cursor_hits);
-    print_str(b" cursor=0x");
-    print_hex(cursors.userinit_cursor_handle as u32);
     print_str(b" gdi-stock-observed=");
     print_u64(stock_observed);
-    print_str(b" class-atom-names=");
-    print_u64(atom_names.class_atom_names_observed);
-    print_str(b" atom-name-session-serves/failures=");
-    print_u64(atom_names.class_atom_name_serves);
-    print_str(b"/");
-    print_u64(atom_names.class_atom_name_failures);
     print_str(b" system-font seeds/successes/failures=0x");
     print_hex(font_seeds as u32);
     print_str(b"/0x");
@@ -4377,7 +4361,7 @@ fn userinit_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
         stock_observed >= 1,
         passed,
     );
-    print_str(b"[desktop-acceptance] font seed/cursor cache/class reuse totals are diagnostic only, not launch prerequisites\n");
+    print_str(b"[desktop-acceptance] font seed totals are diagnostic only, not launch prerequisites\n");
     explorer_image_pipeline_spec(passed, report);
 }
 
@@ -4396,7 +4380,6 @@ fn explorer_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     let create_window_string_captures = explorer.map_or(0, |receipt| receipt.gui_count(DesktopGuiFact::WindowCreated));
     let register_window_message_captures = explorer.map_or(0, |receipt| receipt.gui_count(DesktopGuiFact::MessageRegistered));
     let win32k_pool_exhaustions = WIN32K_POOL_EXHAUSTIONS.load(Ordering::Relaxed);
-    let atom_names = win32k_session_atom_name_counters();
     let shell_com_provisioned = EXPLORER_SHELL_COM_REG_CLASSES_PROVISIONED.load(Ordering::Relaxed);
     let shell_com_opened = EXPLORER_SHELL_COM_CLASS_OPEN_MASK.load(Ordering::Relaxed);
     let shell_com_inproc_default = EXPLORER_SHELL_COM_INPROC_DEFAULT_MASK.load(Ordering::Relaxed);
@@ -4440,12 +4423,6 @@ fn explorer_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     print_u64(register_window_message_captures);
     print_str(b" win32k-pool-exhaustions=");
     print_u64(win32k_pool_exhaustions);
-    print_str(b" class-atom-names=");
-    print_u64(atom_names.class_atom_names_observed);
-    print_str(b" atom-name-session-serves/failures=");
-    print_u64(atom_names.class_atom_name_serves);
-    print_str(b"/");
-    print_u64(atom_names.class_atom_name_failures);
     print_str(b" api0-redirects=");
     print_u64(api0_redirects);
     print_str(b" callback-failures=");
@@ -25248,7 +25225,6 @@ struct ExecNtHandler {
     desktop_observations: DesktopObservations,
     /// Session-scoped win32k state observed from provider-owned objects and reused only through
     /// explicit session/runtime lookup.
-    win32k_session: Win32kSessionRuntime,
     /// Stable, reference-counted token objects. Each EPROCESS records its primary `TokenId`; token
     /// handles and ETHREAD impersonation contexts retain independent references and their storage.
     token_store: nt_security::TokenStore,
