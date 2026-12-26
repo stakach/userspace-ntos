@@ -486,13 +486,15 @@ def _block_cursor_after_ver(image, crop, frame):
             bottom = top + int(row.get("height"))
         except (TypeError, ValueError):
             continue
-        cursor_left, cursor_top = right - 8, bottom - 4
+        cursor_left = right - 8
         if not (0 <= left < cursor_left < right <= width
-                and 0 <= top < cursor_top < bottom <= height):
+                and 0 <= top < bottom - 5 < bottom <= height):
             continue
-        if not all(min(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) > 220
-                   for y in range(cursor_top, bottom)
-                   for x in range(cursor_left, right)):
+        # OCR versions disagree by one row on where the text box ends.
+        if not any(all(min(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) > 220
+                       for y in range(cursor_bottom - 4, cursor_bottom)
+                       for x in range(cursor_left, right))
+                   for cursor_bottom in (bottom, bottom - 1)):
             continue
         try:
             line = crop_ppm(image, max(crop[0], left - 2), max(crop[1], top - 6),
@@ -504,7 +506,7 @@ def _block_cursor_after_ver(image, crop, frame):
         except (OSError, ValueError, subprocess.TimeoutExpired):
             continue
         if clipped.returncode == 0 and re.search(
-                r"(?im)^[a-z]:\\[^\r\n>]*[>=]ver[ \t]*$",
+                r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*[>=]ver[ \t]*$",
                 clipped.stdout.decode("utf-8", errors="replace")):
             return True
     return False
