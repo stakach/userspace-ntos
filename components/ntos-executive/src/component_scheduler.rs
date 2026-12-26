@@ -508,6 +508,24 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// Read-only receipt of a held service wait, for the root's report before it blocks:
+    /// route, epoch, token, retryable, exact rows, phase, resumable, next Call held, its label.
+    pub(super) unsafe fn held_wait_receipt(&self) -> Option<[u64; 9]> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (wait, retryable) = match self {
+            Self::NestedAcknowledgedWait(pending) => (pending.wait, pending.retryable),
+            Self::ParkedDispatchWait(pending) => (pending.wait, true),
+            _ => return None,
+        };
+        let witness = runtime::service_wait_page_holder_witness(
+            wait.route, wait.dispatch, wait.reply, wait.token);
+        let label = runtime::pending_route_snapshot(wait.route).ok().flatten()
+            .map_or(0, |(_, info)| info >> 12);
+        Some([wait.route.badge(), wait.dispatch.epoch(), wait.token, u64::from(retryable),
+            witness.exact_rows, witness.phase, witness.can_resume.map_or(2, u64::from),
+            witness.next_call.map_or(2, u64::from), label])
+    }
+
     /// The saved service wait whose provider has already sent its next Call. The Call is held
     /// for this continuation's own receive, so no later event announces it.
     pub(super) unsafe fn ready_service_wait(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {

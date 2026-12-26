@@ -3102,6 +3102,16 @@ pub(super) unsafe fn plain_restore_ready_identity() -> Option<u64> {
     }).reduce(u64::wrapping_add)
 }
 
+/// The held waits of plain rows, for the root's report before it blocks.
+pub(super) unsafe fn held_wait_receipts(visit: &mut dyn FnMut(u64, [u64; 9])) {
+    for owner in rows().iter() {
+        let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { continue };
+        if let Some(receipt) = pump.continuation.held_wait_receipt() {
+            visit(owner.irp_id.map_or(0, |irp| irp.raw()), receipt);
+        }
+    }
+}
+
 /// Root boundary only: continue each ordinary row's kept pump once (#420). A return stays in
 /// the row for its caller; a no-effect refusal keeps the pump; an uncertain one is fenced.
 pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {

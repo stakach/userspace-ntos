@@ -240,6 +240,29 @@ pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     hosted_backend_pumps::ready_receive_identity()
 }
 
+/// Report the requests that wait in a driver when the root is about to block. A line appears
+/// only when a wait changed, so the last lines of a stopped boot show what each one lacks.
+pub(crate) unsafe fn trace_held_waits() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let mut key = 0u64;
+    let mut fold = |irp: u64, receipt: [u64; 9]| for value in core::iter::once(irp).chain(receipt) {
+        key = (key ^ value).wrapping_mul(0x100_0000_01b3);
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut fold);
+    hosted_file_owners::held_wait_receipts(&mut fold);
+    if LAST.swap(key, Ordering::Relaxed) == key || key == 0 { return; }
+    let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 512 && !n.is_power_of_two() { return; }
+    let print = |owner: &str, irp: u64, receipt: [u64; 9]| {
+        crate::serial_records::print_exact_line(format_args!(
+            "[held-wait] n={n} owner={owner} irp=0x{irp:x} scope={} route/epoch/token/retry/rows/phase/resumable/next/label={receipt:x?}",
+            u64::from(pending_scsi_proof_slot().is_some())));
+    };
+    hosted_backend_pumps::held_wait_receipts(&mut |irp, receipt| print("backend", irp, receipt));
+    hosted_file_owners::held_wait_receipts(&mut |irp, receipt| print("plain", irp, receipt));
+}
+
 /// An exact plain File restore ready for the next outer root pass.
 pub(crate) unsafe fn plain_file_restore_ready_identity() -> Option<u64> {
     hosted_file_owners::plain_restore_ready_identity()

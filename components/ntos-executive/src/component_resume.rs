@@ -574,6 +574,7 @@ pub(super) unsafe fn prepare_receive(handler: &mut ExecNtHandler) -> ReceivePrep
     super::mounted_create_owner_trace::receive_boundary_snapshot();
     super::mounted_read_owner_trace::receive_boundary_snapshot();
     trace_retained_receive_owners();
+    driver_launch::trace_held_waits();
     trace_root_receive_idle_state(preflight, preflight_shot);
     ReceivePreparation::Ready
 }

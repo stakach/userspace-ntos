@@ -789,6 +789,19 @@ pub(super) unsafe fn ready_receive_identity() -> Option<u64> {
     (count != 0).then_some((identity ^ count).wrapping_mul(0x100_0000_01b3))
 }
 
+/// The held waits of kept dispatches other than START, which has its own receipts.
+pub(super) unsafe fn held_wait_receipts(visit: &mut dyn FnMut(u64, [u64; 9])) {
+    kept().inspect_kept(|_, row| {
+        if row.start_irp_id.is_some() { return; }
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        if let Some(receipt) = continuation.pump.as_ref()
+            .and_then(|pump| pump.held_wait_receipt())
+        {
+            visit(continuation.canonical_irp_id, receipt);
+        }
+    });
+}
+
 /// Root boundary only: resume each kept backend pump once. A return is held for its caller; a
 /// pump that stops again, or refuses with no effect, stays kept and is never replayed.
 pub(super) unsafe fn redrive() -> usize {

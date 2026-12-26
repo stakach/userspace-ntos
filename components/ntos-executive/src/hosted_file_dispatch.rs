@@ -306,6 +306,10 @@ impl FileDispatchContinuation {
         self.native.retry_without_new_child()
     }
 
+    pub(super) unsafe fn held_wait_receipt(&self) -> Option<[u64; 9]> {
+        self.native.pump.as_ref()?.held_wait_receipt()
+    }
+
     pub(super) unsafe fn ready_continuation_identity(&self) -> Option<u64> {
         self.native.ready_continuation_identity()
     }
