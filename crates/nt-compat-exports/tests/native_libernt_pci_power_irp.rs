@@ -55,16 +55,19 @@ fn foreign_power_keeps_system_context_and_shutdown_action_across_host_boundary()
     assert!(peer.contains("shutdown_type: request.power_shutdown_type"));
 }
 
-/// Both ways to a device of another driver pass a bus relations query on, and what is refused
+/// Both ways to a device of another driver pass a PnP request without pointers on, and what is refused
 /// before entry goes on to the root's own answer.
 #[test]
-fn a_bus_relations_query_goes_down_to_another_drivers_device() {
+fn a_pnp_request_goes_down_to_another_drivers_device() {
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let call = launch.split("unsafe fn s_iof_call_driver_with_entry(").nth(1).unwrap()
         .split("extern \"win64\" fn s_iof_call_driver(").next().unwrap();
-    assert_eq!(call.matches("if is_bus_relations_query(major, next) {").count(), 2);
-    let direct = call.rfind("if is_bus_relations_query(major, next) {").unwrap();
+    assert_eq!(call.matches("if is_lower_pnp_control(major, next) {").count(), 2);
+    let direct = call.rfind("if is_lower_pnp_control(major, next) {").unwrap();
     assert!(direct < call.rfind("FSD_SERVICE_ROOT_PDO_PNP_LABEL").unwrap());
+    // A refused forward is a failure, unless the device turns out to be the root bus's own.
+    assert!(call.contains("Err(status) => lower_refusal = Some(status)"));
+    assert!(call.contains("root.settle(lower_refusal)"));
 }
 
 /// The lane of a disk is busy most of the time. A request it could not admit is sent again; only

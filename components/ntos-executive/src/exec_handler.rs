@@ -4247,6 +4247,7 @@ impl ExecNtHandler {
         write_field!(pending_start_driver_loads, alloc::vec::Vec::new());
         write_field!(boot_launch_controller, driver_starts.launch);
         write_field!(pending_critical_child_loads, alloc::vec::Vec::new());
+        write_field!(critical_raw_starts, critical_raw_start::CriticalRawStarts::new());
         write_field!(
             pnp_start_device_calls,
             nt_pnp_manager::StartDeviceCallLedger::new()
@@ -19084,12 +19085,7 @@ impl ExecNtHandler {
             });
             return nt_status::NtStatus::PENDING.raw() as u32;
         };
-        let mut start = match driver_launch::begin_hosted_raw_pdo_start_dispatch(pdo, provider_irp) {
-            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, provider_irp, token, request),
-            Err(status) => OwnedHostedRawPdoStart::without_token(
-                pdo, owner, provider_irp, request, status.raw() as u32,
-            ),
-        };
+        let mut start = OwnedHostedRawPdoStart::begin(pdo, owner, provider_irp, request);
         let progress = start.drive(PnpDeviceActions::of(&self.pnp_freeze));
         self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
             operation: OwnedPendingPnpOperation::RawStart(start),

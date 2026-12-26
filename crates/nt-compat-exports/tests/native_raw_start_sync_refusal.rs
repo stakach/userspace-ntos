@@ -91,8 +91,7 @@ struct ProviderOwner { irp: Option<u64> }
 impl ProviderOwner { fn direct_provider_irp(&self) -> Option<u64> { self.irp } }
 struct OwnedHostedRawPdoStart;
 impl OwnedHostedRawPdoStart {
-    fn new(_: u64, _: ProviderOwner, _: u64, _: u64, _: Request) -> Self { Self }
-    fn without_token(_: u64, _: ProviderOwner, _: u64, _: Request, _: u32) -> Self { Self }
+    unsafe fn begin(_: u64, _: ProviderOwner, _: u64, _: Request) -> Self { Self }
     fn drive(&mut self, _: PnpDeviceActions) -> RawPdoStartProgress {
         RawPdoStartProgress::Complete {
             request: Some(Request(9)), receipt: Receipt {

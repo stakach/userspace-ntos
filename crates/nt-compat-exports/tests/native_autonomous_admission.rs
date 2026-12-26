@@ -333,6 +333,10 @@ mod nt_user_host { pub mod component_pump {
     pub struct ComponentPumpAccounting;
     impl ComponentPumpAccounting { pub fn new(_: bool) -> Self { Self } }
 } }
+mod driver_client_fault {
+    pub unsafe fn enter_unknown() {}
+    pub unsafe fn leave(_: &super::PumpChannel) {}
+}
 mod hosted_seh_pump {
     use super::*;
     pub struct SehPump { retained: bool }
