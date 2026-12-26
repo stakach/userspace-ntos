@@ -5,7 +5,8 @@
 //! stack, one device at a time, and the next one waits for the exact completion of the last.
 
 use super::*;
-use crate::exec_registry_durability::DurableRegistryRequest;
+use crate::exec_handler::registry_durability::DurableRegistryRequest;
+use nt_io_abi::DeviceId;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
     shutdown_notification::ShutdownStage,
@@ -216,6 +217,6 @@ unsafe fn stop(action: ShutdownAction) -> ! {
     print_str(b"[shutdown] it is now safe to turn off the computer\n");
     loop {
         // Without the executive no thread gets another service.
-        let _ = crate::tcb_suspend_raw_r(crate::executor::ROOT_TCB);
+        let _ = crate::tcb_suspend_raw_r(crate::executor::supervisor_thread::ROOT_TCB);
     }
 }

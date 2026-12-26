@@ -326,7 +326,11 @@ impl FixedAcpiDescription {
             gpe0,
             gpe1,
             reset_register,
-            reset_value: if reset_register.is_some() { read_u8(table, 128)? } else { 0 },
+            reset_value: if reset_register.is_some() {
+                read_u8(table, 128)?
+            } else {
+                0
+            },
             sleep_control,
             sleep_status,
         })

@@ -20,7 +20,7 @@ mod native_worker;
 #[cfg(feature = "executor-fault-supervisor-probe")]
 mod native_supervisor;
 #[cfg(feature = "executor-fault-supervisor-probe")]
-mod supervisor_thread;
+pub(crate) mod supervisor_thread;
 #[cfg(feature = "executor-fault-supervisor-probe")]
 mod root_fault_supervisor;
 

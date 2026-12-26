@@ -48,7 +48,7 @@ pub(super) struct OwnerDeadlines {
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 75;
+pub(super) const OWNER_COUNT: usize = 76;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an

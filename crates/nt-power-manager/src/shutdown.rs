@@ -45,16 +45,20 @@ impl PowerActionRequest {
     /// Check the three arguments both services share. `None` is an invalid parameter.
     pub fn parse(action: u32, minimum_state: u32, flags: u32) -> Option<Self> {
         let state = SystemPowerState::from_u32(minimum_state)?;
-        if matches!(state, SystemPowerState::Unspecified | SystemPowerState::Maximum)
-            || flags & !POWER_ACTION_FLAGS != 0 {
+        if matches!(
+            state,
+            SystemPowerState::Unspecified | SystemPowerState::Maximum
+        ) || flags & !POWER_ACTION_FLAGS != 0
+        {
             return None;
         }
         match action {
             POWER_ACTION_SHUTDOWN => Some(Self::Shutdown(ShutdownAction::Halt)),
             POWER_ACTION_SHUTDOWN_RESET => Some(Self::Shutdown(ShutdownAction::Restart)),
             POWER_ACTION_SHUTDOWN_OFF => Some(Self::Shutdown(ShutdownAction::PowerOff)),
-            POWER_ACTION_SLEEP | POWER_ACTION_HIBERNATE | POWER_ACTION_WARM_EJECT | 1 =>
-                Some(Self::Unsupported),
+            POWER_ACTION_SLEEP | POWER_ACTION_HIBERNATE | POWER_ACTION_WARM_EJECT | 1 => {
+                Some(Self::Unsupported)
+            }
             _ => None,
         }
     }
@@ -121,30 +125,43 @@ mod tests {
     #[test]
     fn each_shutdown_action_maps_to_its_own_end() {
         use ShutdownAction::*;
-        for (value, expected) in [(0, Some(Halt)), (1, Some(Restart)), (2, Some(PowerOff)),
-            (3, None), (u32::MAX, None)]
-        {
+        for (value, expected) in [
+            (0, Some(Halt)),
+            (1, Some(Restart)),
+            (2, Some(PowerOff)),
+            (3, None),
+            (u32::MAX, None),
+        ] {
             assert_eq!(ShutdownAction::from_shutdown_action(value), expected);
         }
         for (action, expected) in [(4, Halt), (5, Restart), (6, PowerOff)] {
-            assert_eq!(PowerActionRequest::parse(action, SLEEPING3, 0xC000_0004),
-                Some(Shutdown(expected)));
+            assert_eq!(
+                PowerActionRequest::parse(action, SLEEPING3, 0xC000_0004),
+                Some(Shutdown(expected))
+            );
         }
     }
 
     #[test]
     fn a_state_the_system_lacks_is_valid_but_unsupported() {
         for action in [1, 2, 3, 7] {
-            assert_eq!(PowerActionRequest::parse(action, SLEEPING3, 0), Some(Unsupported));
+            assert_eq!(
+                PowerActionRequest::parse(action, SLEEPING3, 0),
+                Some(Unsupported)
+            );
         }
     }
 
     #[test]
     fn a_malformed_request_is_refused() {
         // PowerActionNone, PowerActionDisplayOff, no state, PowerSystemMaximum, unknown flags.
-        for (action, state, flags) in
-            [(0, SLEEPING3, 0), (8, SLEEPING3, 0), (4, 0, 0), (4, 7, 0), (4, SLEEPING3, 0x10)]
-        {
+        for (action, state, flags) in [
+            (0, SLEEPING3, 0),
+            (8, SLEEPING3, 0),
+            (4, 0, 0),
+            (4, 7, 0),
+            (4, SLEEPING3, 0x10),
+        ] {
             assert_eq!(PowerActionRequest::parse(action, state, flags), None);
         }
     }
@@ -158,7 +175,14 @@ mod tests {
         assert_eq!(shutdown.step(), None);
         shutdown.request(ShutdownAction::Restart).unwrap();
         let end = Stop(ShutdownAction::Restart);
-        for expected in [FirstChance, FlushRegistry, FlushVolumes, LastChance, end, end] {
+        for expected in [
+            FirstChance,
+            FlushRegistry,
+            FlushVolumes,
+            LastChance,
+            end,
+            end,
+        ] {
             assert_eq!(shutdown.step(), Some(expected));
             shutdown.finish_step();
         }
@@ -170,8 +194,14 @@ mod tests {
         shutdown.request(ShutdownAction::PowerOff).unwrap();
         for _ in 0..4 {
             shutdown.finish_step();
-            assert_eq!(shutdown.request(ShutdownAction::Halt), Err(AlreadyCommitted));
+            assert_eq!(
+                shutdown.request(ShutdownAction::Halt),
+                Err(AlreadyCommitted)
+            );
         }
-        assert_eq!(shutdown.step(), Some(ShutdownStep::Stop(ShutdownAction::PowerOff)));
+        assert_eq!(
+            shutdown.step(),
+            Some(ShutdownStep::Stop(ShutdownAction::PowerOff))
+        );
     }
 }
