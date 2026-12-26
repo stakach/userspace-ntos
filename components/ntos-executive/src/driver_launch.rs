@@ -34969,6 +34969,9 @@ pub(crate) unsafe fn service_hosted_provider_export(
     arg0: u64,
     arg1: u64,
 ) -> Option<u64> {
+    if hosted_provider_call_instance(dependent_channel.shared_va).is_none() {
+        return Some(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+    }
     let caller_rsp =
         read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_CALLER_RSP) as *const u64);
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
@@ -35086,7 +35089,7 @@ impl HostedProviderExportAdmission {
         let provider = instance(singleton.instance).ok_or(STATUS_DEVICE_NOT_READY)?;
         let provider_domain = instance_domain_identity(provider).ok_or(STATUS_DEVICE_NOT_READY)?;
         if provider_domain != singleton.owner_domain { return Err(STATUS_DEVICE_NOT_READY); }
-        let (dependent_instance, dependent) = instance_by_shared_va(channel.shared_va)
+        let (dependent_instance, dependent) = hosted_provider_call_instance(channel.shared_va)
             .ok_or(STATUS_DEVICE_NOT_READY)?;
         let dependent_domain = instance_domain_identity(dependent)
             .ok_or(STATUS_DEVICE_NOT_READY)?;
@@ -35108,7 +35111,7 @@ impl HostedProviderExportAdmission {
             && instance(self.provider_instance).is_some_and(|provider|
                 instance_domain_identity(provider) == Some(self.provider_domain)
                     && provider.pml4 == self.provider_pml4)
-            && instance_by_shared_va(self.channel.shared_va).is_some_and(|(index, dependent)|
+            && hosted_provider_call_instance(self.channel.shared_va).is_some_and(|(index, dependent)|
                 index == self.dependent_instance
                     && instance_domain_identity(dependent) == Some(self.dependent_domain)
                     && dependent.pml4 == self.dependent_pml4)
@@ -35126,7 +35129,8 @@ impl HostedProviderExportAdmission {
         let provider_export_rva = self.provider_export_rva;
         let service = service_hosted_provider_export_with_dispatch(
             &self.channel, provider_export_rva, self.provider_publication_cookie,
-            self.caller_rsp, self.args, HostedProviderMarshalWindowSource::LEGACY_SHARED_BANK,
+            self.caller_rsp, self.args,
+            hosted_provider_call_source(&self.channel, self.dependent_instance),
             true, self.force_worker,
             |singleton, provider_inst, exec_code_va, marshalled_args, caller_rsp, reentrant| {
                 if let Some(selection) = reentrant {
@@ -35356,7 +35360,7 @@ unsafe fn resolve_provider_export_dependent(
                 .filter(|inst| inst.exec_shared_va == dependent_channel.shared_va)
                 .map(|inst| (resources.source_instance, inst))
         }
-        None => instance_by_shared_va(dependent_channel.shared_va),
+        None => hosted_provider_call_instance(dependent_channel.shared_va),
     }
 }
 
@@ -36970,6 +36974,7 @@ impl HostedProviderMarshalWindowSource {
 unsafe fn service_ndis_initialize_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -36990,13 +36995,13 @@ unsafe fn service_ndis_initialize_callback(
     provider_callback_marshal_window(marshal_window, 0x10 + medium_bytes, 0)?;
 
     let provider_open_status_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg0, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg0, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_selected_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg1, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg1, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_medium_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg2, medium_bytes)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg2, medium_bytes)
             .ok_or(STATUS_INVALID_PARAMETER)?;
 
     let dependent_open_status_component = marshal_window.component_base;
@@ -37054,6 +37059,7 @@ unsafe fn service_ndis_initialize_callback(
 unsafe fn service_ndis_query_set_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37077,15 +37083,15 @@ unsafe fn service_ndis_query_set_callback(
     }
     let (cell_base, used) = provider_callback_marshal_window(marshal_window, arg3, 2)?;
     let provider_bytes0_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, bytes0_provider, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, bytes0_provider, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_bytes1_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, bytes1_provider, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, bytes1_provider, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_info_exec = if arg3 == 0 {
         0
     } else {
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg2, arg3)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg2, arg3)
             .ok_or(STATUS_INVALID_PARAMETER)?
     };
 
@@ -37128,6 +37134,7 @@ unsafe fn service_ndis_query_set_callback(
 unsafe fn service_ndis_reset_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37138,7 +37145,7 @@ unsafe fn service_ndis_reset_callback(
 ) -> Result<u64, i32> {
     provider_callback_marshal_window(marshal_window, 1, 0)?;
     let provider_reset_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg0, 1)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg0, 1)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let dependent_reset_component = marshal_window.component_base;
     let dependent_reset_exec = marshal_window.exec_base;
@@ -37228,6 +37235,7 @@ unsafe fn service_ndis_isr_callback(
 unsafe fn service_ndis_reconfigure_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37239,7 +37247,7 @@ unsafe fn service_ndis_reconfigure_callback(
 ) -> Result<u64, i32> {
     provider_callback_marshal_window(marshal_window, 4, 0)?;
     let provider_open_status_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg0, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg0, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let dependent_open_status_component = marshal_window.component_base;
     let dependent_open_status_exec = marshal_window.exec_base;
@@ -37341,6 +37349,7 @@ unsafe fn service_ndis_send_callback(
 unsafe fn service_ndis_send_packets_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37364,7 +37373,7 @@ unsafe fn service_ndis_send_packets_callback(
     let bytes = count.checked_mul(8).ok_or(STATUS_INVALID_PARAMETER)?;
     provider_callback_marshal_window(marshal_window, bytes, 0)?;
     let provider_array_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg1, bytes)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg1, bytes)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let dependent_array_component = marshal_window.component_base;
     let dependent_array_exec = marshal_window.exec_base;
@@ -37483,6 +37492,7 @@ unsafe fn service_ndis_return_packet_callback(
 unsafe fn service_ndis_transfer_data_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37499,7 +37509,7 @@ unsafe fn service_ndis_transfer_data_callback(
     }
     provider_callback_marshal_window(marshal_window, 8, 0)?;
     let provider_bytes_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg1, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg1, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
         provider_instance,
@@ -37562,13 +37572,12 @@ unsafe fn service_ndis_transfer_data_callback(
 
 unsafe fn provider_callback_unicode_string_length(
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     provider_desc_component: u64,
 ) -> Result<u64, i32> {
-    let Some(provider_desc_exec) = component_to_exec_va_for_instance(
-        provider_instance,
-        provider_inst,
+    let Some(provider_desc_exec) = marshal_window_source.source_component_to_exec(provider_instance, provider_inst,
         provider_desc_component,
         16,
     ) else {
@@ -37581,7 +37590,7 @@ unsafe fn provider_callback_unicode_string_length(
         return Err(STATUS_INVALID_PARAMETER);
     }
     if length != 0
-        && component_to_exec_va_for_instance(provider_instance, provider_inst, buffer, length)
+        && marshal_window_source.source_component_to_exec(provider_instance, provider_inst, buffer, length)
             .is_none()
     {
         return Err(STATUS_INVALID_PARAMETER);
@@ -37600,6 +37609,7 @@ unsafe fn provider_callback_unicode_string_buffer_bytes(length: u64) -> Result<u
 #[allow(clippy::too_many_arguments)]
 unsafe fn provider_callback_copy_unicode_string(
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     provider_desc_component: u64,
@@ -37607,9 +37617,7 @@ unsafe fn provider_callback_copy_unicode_string(
     dependent_buffer_component: u64,
     dependent_buffer_exec: u64,
 ) -> Result<(), i32> {
-    let Some(provider_desc_exec) = component_to_exec_va_for_instance(
-        provider_instance,
-        provider_inst,
+    let Some(provider_desc_exec) = marshal_window_source.source_component_to_exec(provider_instance, provider_inst,
         provider_desc_component,
         16,
     ) else {
@@ -37625,7 +37633,7 @@ unsafe fn provider_callback_copy_unicode_string(
         0
     } else {
         let Some(provider_buffer_exec) =
-            component_to_exec_va_for_instance(provider_instance, provider_inst, buffer, length)
+            marshal_window_source.source_component_to_exec(provider_instance, provider_inst, buffer, length)
         else {
             return Err(STATUS_INVALID_PARAMETER);
         };
@@ -37644,6 +37652,7 @@ unsafe fn provider_callback_copy_unicode_string(
 unsafe fn service_ndis_protocol_bind_adapter_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37657,12 +37666,14 @@ unsafe fn service_ndis_protocol_bind_adapter_callback(
 ) -> Result<u64, i32> {
     let device_len = provider_callback_unicode_string_length(
         marshal_window,
+        marshal_window_source,
         provider_instance,
         provider_inst,
         arg2,
     )?;
     let registry_len = provider_callback_unicode_string_length(
         marshal_window,
+        marshal_window_source,
         provider_instance,
         provider_inst,
         arg3,
@@ -37682,7 +37693,7 @@ unsafe fn service_ndis_protocol_bind_adapter_callback(
     }
 
     let provider_status_exec =
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg0, 4)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg0, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
     let dependent_base_component = marshal_window.component_base;
     let dependent_base_exec = marshal_window.exec_base;
@@ -37690,6 +37701,7 @@ unsafe fn service_ndis_protocol_bind_adapter_callback(
 
     provider_callback_copy_unicode_string(
         marshal_window,
+        marshal_window_source,
         provider_instance,
         provider_inst,
         arg2,
@@ -37699,6 +37711,7 @@ unsafe fn service_ndis_protocol_bind_adapter_callback(
     )?;
     provider_callback_copy_unicode_string(
         marshal_window,
+        marshal_window_source,
         provider_instance,
         provider_inst,
         arg3,
@@ -37731,6 +37744,7 @@ unsafe fn service_ndis_protocol_bind_adapter_callback(
 unsafe fn service_ndis_protocol_pnp_event_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -37739,9 +37753,7 @@ unsafe fn service_ndis_protocol_pnp_event_callback(
     arg0: u64,
     arg1: u64,
 ) -> Result<u64, i32> {
-    let provider_event_exec = component_to_exec_va_for_instance(
-        provider_instance,
-        provider_inst,
+    let provider_event_exec = marshal_window_source.source_component_to_exec(provider_instance, provider_inst,
         arg1,
         NDIS_NET_PNP_EVENT_LEN_X64,
     )
@@ -37756,9 +37768,7 @@ unsafe fn service_ndis_protocol_pnp_event_callback(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     if provider_buffer_len != 0
-        && component_to_exec_va_for_instance(
-            provider_instance,
-            provider_inst,
+        && marshal_window_source.source_component_to_exec(provider_instance, provider_inst,
             provider_buffer,
             provider_buffer_len,
         )
@@ -37778,9 +37788,7 @@ unsafe fn service_ndis_protocol_pnp_event_callback(
     if provider_buffer_len == 0 {
         write_unaligned((dependent_base_exec + 8) as *mut u64, 0);
     } else {
-        let provider_buffer_exec = component_to_exec_va_for_instance(
-            provider_instance,
-            provider_inst,
+        let provider_buffer_exec = marshal_window_source.source_component_to_exec(provider_instance, provider_inst,
             provider_buffer,
             provider_buffer_len,
         )
@@ -37999,6 +38007,7 @@ unsafe fn service_ndis_protocol_receive_complete_callback(
 unsafe fn service_ndis_protocol_status_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     marshal_window: HostedProviderMarshalWindow,
+    marshal_window_source: HostedProviderMarshalWindowSource,
     provider_instance: usize,
     provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
@@ -38016,7 +38025,7 @@ unsafe fn service_ndis_protocol_status_callback(
     let provider_status_exec = if arg3 == 0 {
         0
     } else {
-        component_to_exec_va_for_instance(provider_instance, provider_inst, arg2, arg3)
+        marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg2, arg3)
             .ok_or(STATUS_INVALID_PARAMETER)?
     };
     let dependent_status_component = if arg3 == 0 {
@@ -38351,6 +38360,11 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     arg1: u64,
     arg2: u64,
 ) -> Option<u64> {
+    let Some((provider_instance, _)) = hosted_provider_call_instance(provider_channel.shared_va)
+    else {
+        return Some(hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY));
+    };
+    let source = hosted_provider_call_source(provider_channel, provider_instance);
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
     args[0] = arg0;
     args[1] = arg1;
@@ -38364,7 +38378,8 @@ pub(crate) unsafe fn service_hosted_provider_callback(
         );
         stack_index += 1;
     }
-    service_hosted_provider_callback_explicit(provider_channel, reply_cap, callback_cookie, args)
+    service_hosted_provider_callback_explicit(
+        provider_channel, reply_cap, callback_cookie, args, source)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
@@ -38372,6 +38387,7 @@ unsafe fn service_hosted_provider_callback_explicit(
     reply_cap: u64,
     callback_cookie: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    marshal_window_source: HostedProviderMarshalWindowSource,
 ) -> Option<u64> {
     use component_scheduler::service_continuation::CallbackQuarantineSlot;
     let caller = match crate::provider_registry_caller::resolve(provider_channel) {
@@ -38392,7 +38408,7 @@ unsafe fn service_hosted_provider_callback_explicit(
         provider_channel,
         callback_cookie,
         args,
-        HostedProviderMarshalWindowSource::LEGACY_SHARED_BANK,
+        marshal_window_source,
         &mut dispatch,
         true,
     );
@@ -38494,7 +38510,7 @@ unsafe fn service_hosted_provider_callback_service(
         stack0, stack1, stack2, stack3, stack4, stack5, stack6, stack7,
     ];
     let Some((provider_instance, provider_inst)) =
-        instance_by_shared_va(provider_channel.shared_va)
+        hosted_provider_call_instance(provider_channel.shared_va)
     else {
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
@@ -38603,6 +38619,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_initialize_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38619,6 +38636,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_query_set_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38637,6 +38655,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_query_set_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38654,6 +38673,7 @@ unsafe fn service_hosted_provider_callback_service(
                     NDIS_MINIPORT_RESET_CALLBACK_OFFSET_X64 => service_ndis_reset_callback(
                         dispatch,
                             marshal_window,
+                        marshal_window_source,
                         provider_instance,
                         provider_inst,
                         record,
@@ -38679,6 +38699,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_reconfigure_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38732,6 +38753,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_send_packets_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38746,6 +38768,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_transfer_data_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38765,6 +38788,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_protocol_bind_adapter_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38781,6 +38805,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_protocol_pnp_event_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -38850,6 +38875,7 @@ unsafe fn service_hosted_provider_callback_service(
                         service_ndis_protocol_status_callback(
                             dispatch,
                             marshal_window,
+                            marshal_window_source,
                             provider_instance,
                             provider_inst,
                             record,
@@ -41868,6 +41894,26 @@ unsafe fn capture_hosted_provider_arguments(
     arguments
 }
 
+/// Hand the register and stack arguments that do not fit the Call to the root. It reads them
+/// from the bank of the lane that made the Call, so a dispatch worker must use its own bank.
+unsafe fn publish_hosted_provider_arguments(
+    arguments: &[u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    caller_rsp: u64,
+) {
+    let shared = hosted_component_resource_shared_va();
+    write_volatile((shared + SH_PROVIDER_EXPORT_ARG2) as *mut u64, arguments[2]);
+    write_volatile((shared + SH_PROVIDER_EXPORT_ARG3) as *mut u64, arguments[3]);
+    write_volatile((shared + SH_PROVIDER_EXPORT_CALLER_RSP) as *mut u64, caller_rsp);
+    let mut index = 0usize;
+    while index < SH_PROVIDER_EXPORT_STACK_QWORDS as usize {
+        write_volatile(
+            (shared + SH_PROVIDER_EXPORT_STACK_BASE + index as u64 * 8) as *mut u64,
+            arguments[4 + index],
+        );
+        index += 1;
+    }
+}
+
 #[no_mangle]
 extern "win64" fn s_hosted_provider_export_gate_body(
     provider_export_rva: u64,
@@ -41907,27 +41953,7 @@ extern "win64" fn s_hosted_provider_export_gate_body(
             }
             return result.values[0];
         }
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_ARG2) as *mut u64,
-            arg2,
-        );
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_ARG3) as *mut u64,
-            arg3,
-        );
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_CALLER_RSP) as *mut u64,
-            caller_rsp,
-        );
-        let mut index = 0u64;
-        while index < SH_PROVIDER_EXPORT_STACK_QWORDS {
-            let value = read_volatile((caller_rsp + 0x28 + index * 8) as *const u64);
-            write_volatile(
-                (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_STACK_BASE + index * 8) as *mut u64,
-                value,
-            );
-            index += 1;
-        }
+        publish_hosted_provider_arguments(&arguments, caller_rsp);
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
             provider_export_rva,
@@ -41983,27 +42009,7 @@ extern "win64" fn s_hosted_provider_callback_gate_body(
             }
             return result.values[0];
         }
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_ARG2) as *mut u64,
-            arg2,
-        );
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_ARG3) as *mut u64,
-            arg3,
-        );
-        write_volatile(
-            (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_CALLER_RSP) as *mut u64,
-            caller_rsp,
-        );
-        let mut index = 0u64;
-        while index < SH_PROVIDER_EXPORT_STACK_QWORDS {
-            let value = read_volatile((caller_rsp + 0x28 + index * 8) as *const u64);
-            write_volatile(
-                (FSD_SHARED_VADDR + SH_PROVIDER_EXPORT_STACK_BASE + index * 8) as *mut u64,
-                value,
-            );
-            index += 1;
-        }
+        publish_hosted_provider_arguments(&arguments, caller_rsp);
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_CALLBACK_LABEL << 12) | 4,
             callback_cookie,
@@ -70837,6 +70843,55 @@ fn instance_by_shared_va(shared_va: u64) -> Option<(usize, DriverInstance)> {
     t.iter().copied().enumerate().find(|(_, entry)| {
         entry.used && entry.exec_shared_va != 0 && entry.exec_shared_va == shared_va
     })
+}
+
+/// The instance whose code made a provider Call, from the bank its lane shares with the root: the
+/// primary's, or that of a dispatch worker running a class IRP or a provider export. A
+/// source-completion worker has only a one-page bank, which cannot carry a provider Call.
+unsafe fn hosted_provider_call_instance(shared_va: u64) -> Option<(usize, DriverInstance)> {
+    instance_by_shared_va(shared_va)
+        .or_else(|| hosted_class_irp_lane::instance_for_shared(shared_va))
+        .or_else(|| hosted_provider_export_lane::instance_for_shared(shared_va))
+}
+
+/// The windows of the exact thread that made a provider Call. A worker's stack and private bank
+/// lie outside the instance's own windows, and the Call may pass pointers into both.
+unsafe fn hosted_provider_call_source(
+    channel: &crate::spawn_hosts::PumpChannel,
+    instance: usize,
+) -> HostedProviderMarshalWindowSource {
+    let runtime = (*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().and_then(|rows| {
+        rows.iter().copied().find(|row| {
+            row.instance == instance && row.tcb == channel.tcb && row.pml4 == channel.pml4
+                && channel.physical_domain == Some(row.domain)
+        })
+    });
+    HostedProviderMarshalWindowSource {
+        source_windows: runtime.map_or([None; 2], hosted_worker_source_windows),
+        ..HostedProviderMarshalWindowSource::LEGACY_SHARED_BANK
+    }
+}
+
+fn hosted_worker_source_windows(
+    runtime: HostedDriverThreadRuntime,
+) -> [Option<HostedProviderMarshalWindow>; 2] {
+    let stack = hosted_worker_component_base_for_slot(runtime.component_slot)
+        .zip(hosted_worker_exec_base_for_alias(runtime.exec_alias_slot))
+        .and_then(|(component, executive)| HostedProviderMarshalWindow::new(
+            component, executive, FSD_WORKER_STACK_FRAMES * 0x1000));
+    let bank = runtime.shared_bank.and_then(|bank| {
+        // The argument pages follow the bank in both address spaces.
+        let argument_bytes = if bank.arg_component == bank.component.checked_add(bank.bytes)
+            && bank.arg_executive == bank.executive.checked_add(bank.bytes)
+        {
+            FSD_ARG_FRAMES * 0x1000
+        } else {
+            0
+        };
+        HostedProviderMarshalWindow::new(
+            bank.component, bank.executive, bank.bytes.checked_add(argument_bytes)?)
+    });
+    [stack, bank]
 }
 
 fn hosted_irq_instance_by_shared_va(shared_va: u64) -> Option<(usize, DriverInstance)> {
