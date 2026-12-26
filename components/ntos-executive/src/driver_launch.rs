@@ -80867,7 +80867,10 @@ unsafe fn begin_driver_unload_inner(
     let finish = DriverUnloadFinish { index, driver_id, domain };
     match unload_state {
         nt_io_manager::DriverUnloadState::Loaded => {
-            if !hosted_driver_device_lifetime_quiesced(index, driver_id, domain) {
+            // The request is recorded once and for all, so the routine must be able to run now.
+            if !hosted_driver_device_lifetime_quiesced(index, driver_id, domain)
+                || driver_primary_busy(index)
+            {
                 return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
             io_manager_mut().request_driver_unload_records(DriverId(driver_id))?;

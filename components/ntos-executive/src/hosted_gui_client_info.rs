@@ -211,6 +211,11 @@ pub(super) unsafe fn service(
     {
         return Ok(reject(b"packet-owner", invalid));
     }
+    // A terminated thread finishes its call but never returns to user mode: nothing reads its
+    // TEB again, and it has no alias any more.
+    if handler.pm.thread_has_exited(thread) {
+        return Ok(0);
+    }
     let admitted = GuiClientInfoOwner {
         process,
         thread,

@@ -107,3 +107,31 @@ fn refusal_kinds() {
         AdoptionRefusal::UnexpectedReply));
 }
 "#;
+
+/// #1222 (KVM 52005323238): a received Call could not be kept, the root stopped, and no line
+/// said why. Every refusal after the classification names itself.
+#[test]
+fn each_refusal_to_keep_a_received_call_names_its_error() {
+    let hosted = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
+    let body = |source: &'static str, from: &str| {
+        let start = source.find(from).unwrap_or_else(|| panic!("missing {from}"));
+        &source[start..start + source[start..].find("\n}\n").unwrap()]
+    };
+    let receive = body(RUNTIME, "pub(crate) unsafe fn receive(");
+    let receive = &receive[receive.find("classify_retry_allowed = false;\n    let receiver").unwrap()..];
+    let retain = body(hosted, "pub(super) unsafe fn retain(");
+    for (source, error) in [
+        (receive, "Error::UnknownPeer"), (receive, "Error::Retain"),
+        (retain, "Error::PhysicalIdentity"), (retain, "Error::Retain"),
+    ] {
+        // The value a closure ends with, not a pattern such as `ReceiveError::Retain(..)`.
+        let exit = format!(" {error}\n");
+        assert_eq!(source.matches(&exit).count(), 1, "{error} has one exit");
+        let closure = &source[..source.find(&exit).unwrap()];
+        let closure = &closure[["map_err(", "ok_or_else("].iter()
+            .filter_map(|start| closure.rfind(start)).max().unwrap()..];
+        assert!(closure.contains("log_retain_refusal(badge, reply, format_args!("), "{error}");
+    }
+    assert!(!retain.contains("map_err(|_| Error::Retain)"));
+    assert!(!receive.contains("map_err(|_| Error::Retain)"));
+}

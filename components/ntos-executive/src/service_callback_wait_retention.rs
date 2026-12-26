@@ -20,7 +20,7 @@ pub(super) enum CallbackWait {
 pub(super) struct RetainedCallbackWait {
     pub(super) wait: CallbackWait,
     pub(super) reply_cap: u64,
-    pub(super) transfer: ComponentCallbackTransfer,
+    pub(super) transfer: NestedWaitTransfer,
     pub(super) destination: HostedContinuationDestination,
 }
 
@@ -52,7 +52,8 @@ impl RetainedCallbackWait {
         Some(Self {
             wait,
             reply_cap,
-            transfer: ComponentCallbackTransfer { token, context },
+            transfer: NestedWaitTransfer::CallbackReturn(
+                ComponentCallbackTransfer { token, context }),
             destination: HostedContinuationDestination::Win32k,
         })
     }
@@ -77,7 +78,7 @@ impl RetainedCallbackWait {
     }
 
     unsafe fn admit(&self, handler: &mut ExecNtHandler) -> RetainedWaitAdmission {
-        let transfer = NestedWaitTransfer::from_completed(Some(self.transfer));
+        let transfer = self.transfer;
         match self.wait {
             CallbackWait::Provider(pending) => provider_wait_admit_with_transfer(
                 handler, pending, self.reply_cap, transfer, self.destination,
@@ -103,7 +104,7 @@ pub(super) unsafe fn has_wait_for_pi(pi: u32) -> bool {
 
 /// Capacity for a possible wait outcome, owned before completing an ordinary user callback.
 /// If that callback does not yield a wait, dropping the token releases only its reservation.
-pub(super) struct WaitRecordReservation {
+pub(crate) struct WaitRecordReservation {
     active: bool,
 }
 
@@ -115,7 +116,7 @@ impl Drop for WaitRecordReservation {
     }
 }
 
-pub(super) unsafe fn reserve_wait_record() -> Option<WaitRecordReservation> {
+pub(crate) unsafe fn reserve_wait_record() -> Option<WaitRecordReservation> {
     (&mut *core::ptr::addr_of_mut!(RETAINED))
         .reserve_one()
         .then_some(WaitRecordReservation { active: true })
@@ -134,6 +135,29 @@ pub(super) unsafe fn admit_reserved_callback_wait(
         trace(b"ordinary callback wait retained", wait.reply_cap);
     }
     disposition
+}
+
+/// Keep the wait that win32k entered after the callback of a dead client was failed. The next
+/// service pass admits it like any other. It ends without a Reply, and then the callbacks
+/// around it can be unwound.
+pub(crate) unsafe fn retain_dead_client_wait(
+    wait: win32k_glue::DispatcherWait,
+    callback_token: u64,
+    mut reservation: WaitRecordReservation,
+) {
+    let wait = RetainedCallbackWait {
+        wait: match wait {
+            win32k_glue::DispatcherWait::Provider(pending) => CallbackWait::Provider(pending),
+            win32k_glue::DispatcherWait::Lpc(pending) => CallbackWait::Lpc(pending),
+        },
+        reply_cap: 0,
+        transfer: NestedWaitTransfer::DeadClient { token: callback_token },
+        destination: HostedContinuationDestination::Win32k,
+    };
+    let _ = (&mut *core::ptr::addr_of_mut!(RETAINED))
+        .retain_reserved(wait, RetainedWaitAdmission::RefusedNoEffect);
+    reservation.active = false;
+    trace(b"dead client wait retained", 0);
 }
 
 /// Hold the wait of a caller that cannot be continued (#729): its callback completed into a

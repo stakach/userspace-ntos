@@ -1,13 +1,16 @@
 //! The component device-reply lock: PASSIVE lanes hold it across device-service root Calls.
 //!
+//! The root cannot answer the holder's Call while it serves another running lane, so a lane that
+//! finds the lock held parks through the spin-lock wait service (#1225).
+//!
 //! A DPC that reached it over a holder could only spin, because root cannot answer the holder's
 //! Call while it drives the DPC (#420, boot 44963863150). Root therefore never starts a DPC on
 //! an instance whose word is held (`nt_hosted_runtime::admit_dpc_over_device_reply_lock`), and
 //! the holder's release wakes root, whose next DPC pass delivers the still-queued DPC.
 
 use super::*;
-use nt_hosted_runtime::{admit_dpc_over_device_reply_lock, release_device_reply_lock,
-    try_acquire_device_reply_lock, DeviceReplyDpcAdmission, DeviceReplyRelease};
+use nt_hosted_runtime::{acquire_device_reply_lock, admit_dpc_over_device_reply_lock,
+    release_device_reply_lock, DeviceReplyAcquire, DeviceReplyDpcAdmission, DeviceReplyRelease};
 
 const COMPONENT_DEVICE_REPLY_LOCK_OFF: u64 = 0x18;
 const _: () = assert!(COMPONENT_DEVICE_REPLY_LOCK_OFF == COMPONENT_POOL_LOCK_OFF + 8
@@ -25,10 +28,10 @@ impl Drop for ComponentDeviceReplyLockGuard {
         match release_device_reply_lock(component_word(), self.0) {
             Ok(DeviceReplyRelease::Released) => {}
             // An IRQ lane holder runs inside root's DPC dispatch, whose return is root's event.
-            Ok(DeviceReplyRelease::WakeDeferredDpc) if unsafe { hosted_irq_lane_context() }.is_some() => {}
-            // The Call is root's event: its next DPC pass delivers the deferred DPC. No lane is
-            // parked on this word, so the wake itself has no other effect.
-            Ok(DeviceReplyRelease::WakeDeferredDpc) =>
+            Ok(DeviceReplyRelease::WakeRoot) if unsafe { hosted_irq_lane_context() }.is_some() => {}
+            // The Call resumes the parked lanes, and is root's event: its next DPC pass delivers
+            // a deferred DPC.
+            Ok(DeviceReplyRelease::WakeRoot) =>
                 hosted_driver_spin_wait::wake(FSD_POOL_VADDR + COMPONENT_DEVICE_REPLY_LOCK_OFF),
             Err(actual) => unsafe {
                 crate::provider_bugcheck::report(0xc4, [0x4452_4c4b, self.0, actual, 0]);
@@ -40,10 +43,12 @@ impl Drop for ComponentDeviceReplyLockGuard {
 pub(super) unsafe fn component_device_reply_lock() -> ComponentDeviceReplyLockGuard {
     let stack_pointer: u64;
     core::arch::asm!("mov {}, rsp", out(reg) stack_pointer, options(nostack, nomem, preserves_flags));
-    while try_acquire_device_reply_lock(component_word(), stack_pointer).is_err() {
-        // Another PASSIVE lane of this component holds it across a root Call that root answers;
-        // a DPC never gets here over a holder (see `dpc_may_start`).
-        crate::yield_now();
+    // A DPC never gets here over a holder (see `dpc_may_start`).
+    while let DeviceReplyAcquire::Park { observed, holder_stack_pointer } =
+        acquire_device_reply_lock(component_word(), stack_pointer)
+    {
+        hosted_driver_spin_wait::park(FSD_POOL_VADDR + COMPONENT_DEVICE_REPLY_LOCK_OFF, observed,
+            true, holder_stack_pointer);
     }
     ComponentDeviceReplyLockGuard(stack_pointer)
 }

@@ -50,6 +50,10 @@ fn gui_copyout_authenticates_before_capture_and_revalidates_before_teb_writes() 
     assert!(index("capture") < index("map_win32k_user_heap_into_client"));
     assert!(index("map_win32k_user_heap_into_client") < index("values_for"));
     assert!(index("values_for") < index("write_volatile"));
+    // #1220: nothing is mapped or written for a thread that never returns to user mode.
+    assert!(index("read_thread_win32") < index("thread_has_exited"));
+    assert!(index("thread_has_exited") < index("hosted_gui_thread_teb_alias_for"));
+    assert!(index("thread_has_exited") < index("map_win32k_user_heap_into_client"));
     let mapping = index("map_win32k_user_heap_into_client");
     let publication = index("write_volatile");
     for name in [

@@ -50,5 +50,14 @@ fn a_dpc_is_admitted_only_when_no_lane_holds_the_device_reply_lock() {
     assert!(calls("hosted_device_reply_lock.rs", "dpc_may_start").iter()
         .any(|call| call == "admit_dpc_over_device_reply_lock"));
     assert!(calls("hosted_device_reply_lock.rs", "component_device_reply_lock").iter()
-        .any(|call| call == "try_acquire_device_reply_lock"));
+        .any(|call| call == "acquire_device_reply_lock"));
+}
+
+/// #1225 (KVM 52005745393): two partitions started at once. One lane of their driver spun on the
+/// lock, and the root, serving that lane, could not answer the Call of the lane that held it.
+#[test]
+fn a_contended_device_reply_lock_parks() {
+    let guard = include_str!("../../../components/ntos-executive/src/hosted_device_reply_lock.rs");
+    assert!(!guard.contains("yield_now"), "a lane spins on the holder");
+    assert!(guard.contains("hosted_driver_spin_wait::park("), "the root can run other lanes");
 }

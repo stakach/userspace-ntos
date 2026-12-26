@@ -631,6 +631,52 @@ fn caller_exit_rejects_new_work_but_preserves_owned_reference_rollback() {
     assert_eq!(reference.release(&mut pm), Err(STATUS_INVALID_HANDLE));
 }
 
+/// KVM 52003066670: conhost was terminated while win32k ran one of its calls, and every later
+/// request of that call was refused.
+#[test]
+fn an_admitted_call_keeps_its_caller_until_the_handle_table_is_run_down() {
+    let (mut pm, _, kernel, pid, tid) = fixture();
+    let thread = kernel.original_thread();
+    let handle = pm.insert_handle(pid, HandleObject::ObjectDirectory(0x55), 0x10000).unwrap();
+    let call = pm.capture_admitted_call_caller(thread).unwrap();
+    assert_eq!(call, kernel, "the same caller");
+    assert_eq!(call.mode(), AccessMode::KernelMode);
+    assert!(!pm.thread_has_exited(thread));
+
+    pm.terminate_process(pid, 0).unwrap();
+    assert!(pm.thread_has_exited(thread));
+    let named = NativeHandleScope::Table { owner: pid, handle, kernel: false };
+    assert_eq!(pm.decode_native_handle(call, u64::from(handle)), Ok(named));
+    let later = pm.capture_admitted_call_caller(thread).unwrap();
+    assert_eq!(pm.decode_native_handle(later, u64::from(handle)), Ok(named));
+    let mut held = pm.reference_native_requestor(later).unwrap();
+    held.release(&mut pm).unwrap();
+    // Nobody else becomes valid again.
+    assert_eq!(pm.validate_native_handle_caller(kernel), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.capture_native_handle_caller(thread, AccessMode::KernelMode),
+        Err(STATUS_INVALID_HANDLE));
+
+    pm.run_down_process_handle_table(pid).unwrap();
+    assert_eq!(pm.validate_native_handle_caller(call), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.capture_admitted_call_caller(thread), Err(STATUS_INVALID_HANDLE));
+    assert!(pm.thread(tid).is_some());
+}
+
+#[test]
+fn an_admitted_call_outlives_only_its_own_threads_exit() {
+    let (mut pm, _, kernel, pid, tid) = fixture();
+    let unstarted = pm.create_thread(pid, 0, 0, true).unwrap();
+    pm.threads.get_mut(&unstarted).unwrap().state = ThreadState::Initialized;
+    assert_eq!(pm.capture_admitted_call_caller(pm.thread_lifetime(unstarted).unwrap()),
+        Err(STATUS_INVALID_HANDLE), "it admitted no call");
+    let call = pm.capture_admitted_call_caller(kernel.original_thread()).unwrap();
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.validate_native_handle_caller(call), Ok(()));
+    pm.threads.get_mut(&tid).unwrap().activation_generation += 1;
+    assert_eq!(pm.validate_native_handle_caller(call), Err(STATUS_INVALID_HANDLE),
+        "another activation of the same slot");
+}
+
 #[test]
 fn replacement_manager_and_changed_activation_cannot_consume_reference() {
     let (mut first, user, _, pid, tid) = fixture();
