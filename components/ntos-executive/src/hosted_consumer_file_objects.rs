@@ -195,7 +195,9 @@ fn related_top_metadata(device_id: DeviceId) -> Result<(Vec<u16>, WdmDeviceObjec
     if device.delete_pending || device.stack_size == 0 {
         return Err(STATUS_INVALID_DEVICE_REQUEST);
     }
-    let driver = io.driver(device.driver_id).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    let driver = io
+        .driver(device.driver_id)
+        .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
     let name = copy_units(&driver.name.to_units())?;
     Ok((
         name,
@@ -354,13 +356,37 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
     Ok(())
 }
 
-unsafe fn authenticate(
+pub(super) unsafe fn authenticate(
     ch: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
 ) -> Result<(DriverInstance, HostedDomainIdentity), i32> {
     let (_, inst) = instance_for_pump_channel(ch, reply_cap).ok_or(STATUS_ACCESS_DENIED)?;
     let domain = instance_domain_identity(inst).ok_or(STATUS_ACCESS_DENIED)?;
     Ok((inst, domain))
+}
+
+/// The File behind a FILE_OBJECT that `domain` may use: one it holds a pointer reference to, or
+/// one its own driver created.
+pub(super) unsafe fn file_for_pointer(
+    domain: HostedDomainIdentity,
+    address: u64,
+) -> Result<(FileId, DeviceId), i32> {
+    if let Some(id) = row_for_pointer(domain, address) {
+        let owner = row(id);
+        let projection = owner.projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
+        if projection.pointer_reference_count() == 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        return Ok((owner.file_id, owner.device_id));
+    }
+    let io = io_manager_mut();
+    let file_id = io
+        .hosted_file_identity_at_address(domain, address)
+        .map_err(|status| status.raw())?
+        .ok_or(STATUS_INVALID_PARAMETER)?
+        .file_id();
+    let device_id = io.file(file_id).ok_or(STATUS_INVALID_HANDLE)?.device_id;
+    Ok((file_id, device_id))
 }
 
 /// Capture the exact source FILE_OBJECT and its registered related DEVICE_OBJECT before a
@@ -557,7 +583,10 @@ pub(super) unsafe fn related_top(
         let top = io_manager_mut()
             .related_device_for_file(file)
             .map_err(|status| status.raw())?;
-        if row(id).device.is_some_and(|opening| opening.device_id() == top) {
+        if row(id)
+            .device
+            .is_some_and(|opening| opening.device_id() == top)
+        {
             let opening = row(id).device.ok_or(STATUS_INVALID_HANDLE)?;
             return projection
                 .related_top_device_address(io_manager_mut(), opening)
@@ -580,7 +609,9 @@ pub(super) unsafe fn related_top(
             .related_top_owners
             .try_reserve(1)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let owner = if let Some(address) = io_manager_mut().hosted_device_address_by_identity(domain, top) {
+        let owner = if let Some(address) =
+            io_manager_mut().hosted_device_address_by_identity(domain, top)
+        {
             let registration = io_manager_mut()
                 .hosted_device_pointer_registration(domain, address)
                 .ok_or(STATUS_INVALID_HANDLE)?;
@@ -590,8 +621,8 @@ pub(super) unsafe fn related_top(
             RelatedTopOwner::Registered(registration)
         } else {
             let (name, init) = related_top_metadata(top)?;
-            let (instance_index, _) = instance_for_pump_channel(ch, reply_cap)
-                .ok_or(STATUS_ACCESS_DENIED)?;
+            let (instance_index, _) =
+                instance_for_pump_channel(ch, reply_cap).ok_or(STATUS_ACCESS_DENIED)?;
             RelatedTopOwner::Projected(acquire_device(
                 instance_index,
                 domain,

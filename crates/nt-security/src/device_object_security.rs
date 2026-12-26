@@ -92,6 +92,12 @@ pub fn assign_device_security(
     )
 }
 
+/// The access a kernel-mode open of any file gets: what it asks for, without looking at the
+/// file's security.
+pub fn kernel_file_access(desired_access: u32) -> u32 {
+    crate::access::kernel_access_grant(desired_access, &FILE_GENERIC_MAPPING).granted_access
+}
+
 /// The access an open of `target` gets, or the status it fails with. Only an open by absolute
 /// path is checked: one relative to an open file was checked when that file was opened.
 pub fn authorize_device_open(

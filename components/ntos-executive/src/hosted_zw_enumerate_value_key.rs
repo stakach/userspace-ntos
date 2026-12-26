@@ -18,28 +18,10 @@ pub(super) unsafe fn service(
     let Ok(slot) = driver_registry_handle_slot(caller, handle, 1) else {
         return (STATUS_INVALID_HANDLE, 0, 0);
     };
-    let (encoded, minimum) =
-        match driver_registry_operations::enumerate_value(slot.target, index, class) {
-            Ok(result) => result,
-            Err(status) => return (status, 0, 0),
-        };
-    if encoded.len() > HOSTED_REGISTRY_VALUE_SCRATCH_MAX || minimum > encoded.len() {
-        return (
-            STATUS_BUFFER_TOO_SMALL,
-            encoded.len() as u64,
-            minimum as u64,
-        );
-    }
-    core::ptr::copy_nonoverlapping(
-        encoded.as_ptr(),
-        (arg + HOSTED_REGISTRY_ARG_DATA_OFF) as *mut u8,
-        encoded.len(),
-    );
-    write_volatile(
-        (arg + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32,
-        encoded.len() as u32,
-    );
-    (STATUS_SUCCESS, encoded.len() as u64, minimum as u64)
+    hosted_zw_key_information::stage_information(
+        arg,
+        driver_registry_operations::enumerate_value(slot.target, index, class),
+    )
 }
 
 /// `NTSTATUS ZwEnumerateValueKey(HANDLE, ULONG, KEY_VALUE_INFORMATION_CLASS, PVOID, ULONG,

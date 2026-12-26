@@ -64,29 +64,72 @@ pub(crate) unsafe fn query_key(
                 information.class_name,
             )
         }
-        DriverRegistryHandleTarget::Generic { key, path } => {
-            let (_, data) = crate::config_manager_runtime_key_operation(
+        DriverRegistryHandleTarget::Generic { key, path } => (
+            String::from(path.as_str()),
+            runtime_key_stats(key)?,
+            crate::config_manager_runtime_key_class(key)?,
+        ),
+    };
+    crate::exec_handler::build_registry_key_query_info(class, &path, stats, class_name.as_deref())
+        .map_err(|status| status as i32)
+}
+
+/// Describe the child at `index` in one of the three classes a key enumeration accepts.
+pub(crate) unsafe fn enumerate_key(
+    target: DriverRegistryHandleTarget,
+    index: u32,
+    class: u32,
+) -> Result<(Vec<u8>, usize), i32> {
+    use crate::exec_handler::RegistryKeyStats;
+    const FULL_INFORMATION: u32 = 2;
+    let (name, stats, class_name) = match target {
+        DriverRegistryHandleTarget::Hosted { key, .. } => {
+            let child = driver_registry_live_handler()?
+                .registry_subkey_by_index(key, index as usize, class == FULL_INFORMATION)
+                .map_err(|status| status as i32)?
+                .ok_or(0x8000_001au32 as i32)?;
+            (child.name, child.stats, child.class_name)
+        }
+        DriverRegistryHandleTarget::System { lease, .. } => {
+            let child = crate::config_manager_enumerate_leased_system_hive_subkey(lease, index)?;
+            let stats = RegistryKeyStats::from_leased_subkey(&child);
+            (child.name, stats, child.class_name)
+        }
+        DriverRegistryHandleTarget::Generic { key, .. } => {
+            let (reply, name) = crate::config_manager_runtime_key_operation(
                 key,
-                nt_config_abi::runtime_key_op::INFO,
-                0,
+                nt_config_abi::runtime_key_op::ENUM_KEY,
+                index,
                 "",
                 0,
                 &[],
             )?;
-            if data.len() != core::mem::size_of::<nt_config_abi::CmRuntimeKeyInfo>() {
-                return Err(0xc000_000du32 as i32);
-            }
-            let info =
-                core::ptr::read_unaligned(data.as_ptr() as *const nt_config_abi::CmRuntimeKeyInfo);
             (
-                String::from(path.as_str()),
-                crate::exec_handler::RegistryKeyStats::from_runtime_key(info),
-                crate::config_manager_runtime_key_class(key)?,
+                decode_name(&name)?,
+                runtime_key_stats(reply.detail0)?,
+                crate::config_manager_runtime_key_class(reply.detail0)?,
             )
         }
     };
-    crate::exec_handler::build_registry_key_query_info(class, &path, stats, class_name.as_deref())
+    crate::exec_handler::build_registry_key_query_info(class, &name, stats, class_name.as_deref())
         .map_err(|status| status as i32)
+}
+
+unsafe fn runtime_key_stats(key: u64) -> Result<crate::exec_handler::RegistryKeyStats, i32> {
+    let (_, data) = crate::config_manager_runtime_key_operation(
+        key,
+        nt_config_abi::runtime_key_op::INFO,
+        0,
+        "",
+        0,
+        &[],
+    )?;
+    if data.len() != core::mem::size_of::<nt_config_abi::CmRuntimeKeyInfo>() {
+        return Err(0xc000_000du32 as i32);
+    }
+    let information =
+        core::ptr::read_unaligned(data.as_ptr() as *const nt_config_abi::CmRuntimeKeyInfo);
+    Ok(crate::exec_handler::RegistryKeyStats::from_runtime_key(information))
 }
 
 pub(crate) unsafe fn enumerate_value(

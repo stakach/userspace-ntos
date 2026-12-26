@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 const OPCODES: &str =
     include_str!("../../../components/ntos-executive/src/hosted_registry_opcodes.rs");
 const BROKER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
-const QUERY_KEY: &str = include_str!("../../../components/ntos-executive/src/hosted_zw_query_key.rs");
+const KEY_INFORMATION: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_zw_key_information.rs");
 const ENUMERATE_VALUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_zw_enumerate_value_key.rs");
 const DEFERRED_VALUE: &str =
@@ -36,14 +37,15 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
     assert_eq!(by_number.len(), 19, "all hosted registry operations must be covered");
     for name in by_number.values() {
         assert!(
-            [BROKER, QUERY_KEY, ENUMERATE_VALUE, DEFERRED_VALUE]
+            [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE]
                 .iter()
                 .any(|source| source.contains(*name)),
             "{name} must be routed by the broker or used by a caller"
         );
     }
     for (name, source) in [
-        ("HOSTED_REGISTRY_OP_QUERY_KEY", QUERY_KEY),
+        ("HOSTED_REGISTRY_OP_QUERY_KEY", KEY_INFORMATION),
+        ("HOSTED_REGISTRY_OP_ENUMERATE_KEY", KEY_INFORMATION),
         ("HOSTED_REGISTRY_OP_ENUMERATE_VALUE", ENUMERATE_VALUE),
         ("HOSTED_REGISTRY_OP_QUERY_KEY", BROKER),
         ("HOSTED_REGISTRY_OP_ENUMERATE_VALUE", BROKER),
@@ -52,7 +54,7 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
     ] {
         assert!(source.contains(name), "{name} must reach its caller or broker branch");
     }
-    for source in [BROKER, QUERY_KEY, ENUMERATE_VALUE, DEFERRED_VALUE] {
+    for source in [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE] {
         assert!(!source.lines().any(|line| line.contains("const HOSTED_REGISTRY_OP_")),
             "hosted registry operation numbers must be allocated in one module");
     }
