@@ -527,6 +527,16 @@ enum HostedSetFileNameTarget {
     },
 }
 
+/// How much of a completed request's output its caller receives. The driver's byte count may be
+/// larger than the buffer, as in the answer to a size query; it is reported unchanged.
+pub(crate) fn completed_output_len(status: u32, information: u64, capacity: usize) -> usize {
+    if nt_io_completion::file_io_status_copies_output(status) {
+        nt_io_manager::completion_output_transfer_len(information, capacity as u64) as usize
+    } else {
+        0
+    }
+}
+
 fn try_zeroed_transfer_buffer(len: usize) -> Result<alloc::vec::Vec<u8>, u32> {
     let mut bytes = alloc::vec::Vec::new();
     bytes
@@ -13116,15 +13126,10 @@ impl ExecNtHandler {
                 self.pending_file_io_wait = synchronous_file;
             }
         } else {
-            if nt_io_completion::file_io_status_copies_output(status) {
-                let copy_len = information as usize;
-                if copy_len > output.len() {
-                    status = STATUS_INVALID_BUFFER_SIZE;
-                    information = 0;
-                } else if copy_len != 0 && !self.xas_try_write_buf(args[8], &output[..copy_len]) {
-                    status = STATUS_ACCESS_VIOLATION;
-                    information = 0;
-                }
+            let copy_len = completed_output_len(status, information, output.len());
+            if copy_len != 0 && !self.xas_try_write_buf(args[8], &output[..copy_len]) {
+                status = STATUS_ACCESS_VIOLATION;
+                information = 0;
             }
             self.complete_terminal_file_io(
                 route.file_id,
@@ -13663,15 +13668,10 @@ impl ExecNtHandler {
             });
             self.pending_file_io_wait = synchronous;
         } else {
-            if nt_io_completion::file_io_status_copies_output(status) {
-                let copy_len = information as usize;
-                if copy_len > output.len() {
-                    status = STATUS_INVALID_BUFFER_SIZE;
-                    information = 0;
-                } else if copy_len != 0 && !self.xas_try_write_buf(buffer, &output[..copy_len]) {
-                    status = STATUS_ACCESS_VIOLATION;
-                    information = 0;
-                }
+            let copy_len = completed_output_len(status, information, output.len());
+            if copy_len != 0 && !self.xas_try_write_buf(buffer, &output[..copy_len]) {
+                status = STATUS_ACCESS_VIOLATION;
+                information = 0;
             }
             self.complete_terminal_file_io(
                 route.file_id,
@@ -34395,16 +34395,11 @@ impl ExecNtHandler {
                                                 );
                                             }
                                         }
-                                        if st as u32 != STATUS_PENDING
-                                            && nt_io_completion::file_io_status_copies_output(
-                                                st as u32,
-                                            )
-                                        {
-                                            let copy_len = completed as usize;
-                                            if copy_len > output.len() {
-                                                status = STATUS_INVALID_BUFFER_SIZE as u64;
-                                                information = 0;
-                                            } else if copy_len != 0
+                                        if st as u32 != STATUS_PENDING {
+                                            let copy_len = completed_output_len(
+                                                st as u32, completed, output.len(),
+                                            );
+                                            if copy_len != 0
                                                 && !self
                                                     .xas_try_write_buf(args[8], &output[..copy_len])
                                             {
@@ -40999,18 +40994,11 @@ impl ExecNtHandler {
                                                 pending_read_irp_id = pending_irp_id;
                                                 let mut driver_status =
                                                     driver_status as u32;
-                                                let copy_len =
-                                                    (completed as usize).min(output.len());
-                                                if driver_status != STATUS_PENDING
-                                                    && nt_io_completion::file_io_status_copies_output(
-                                                        driver_status,
-                                                    )
-                                                {
-                                                    if completed > output.len() as u64 {
-                                                        driver_status =
-                                                            STATUS_INVALID_BUFFER_SIZE;
-                                                        information = 0;
-                                                    } else if copy_len != 0
+                                                if driver_status != STATUS_PENDING {
+                                                    let copy_len = completed_output_len(
+                                                        driver_status, completed, output.len(),
+                                                    );
+                                                    if copy_len != 0
                                                         && self.xas_try_write_buf(
                                                         buffer,
                                                         &output[..copy_len],
