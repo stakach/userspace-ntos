@@ -1,5 +1,31 @@
 use super::*;
 
+/// The divert rule is asked about a lane that a nested scope really stopped (#1198).
+#[test]
+fn a_parent_stopped_for_child_work_lets_its_driver_use_a_worker() {
+    use crate::{primary_child_work_divertible, PrimaryChildWorkObservation,
+        RetainedChildWorkParent};
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    let parent = RetainedChildWorkParent {
+        route, dispatch, reply,
+        retained_child_work: true, physical_held: true, canonical_pending: true,
+    };
+    let observe = |f: &Fixture, scope_sequence| PrimaryChildWorkObservation {
+        route, dispatch: Some(dispatch), reply, scope_sequence,
+        lane_phase: f.lanes.phase(dispatch.lane()).unwrap(),
+        physical_primary: true, stored_admitted_reply: true,
+    };
+    assert!(!primary_child_work_divertible(observe(&f, 1), Some(parent)));
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let sequence = scope.identity().sequence();
+    assert!(primary_child_work_divertible(observe(&f, sequence), Some(parent)));
+    assert!(!primary_child_work_divertible(observe(&f, sequence + 1), Some(parent)));
+}
+
 #[test]
 fn intentionally_parked_parent_waits_for_exact_child_handoff_before_restore() {
     use crate::{NestedRestoreFrame, NestedRestoreFrameError as Error, NestedRestoreKey,

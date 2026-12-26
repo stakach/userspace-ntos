@@ -181,6 +181,7 @@ mod file_reference_retirement;
 mod hosted_termination;
 mod parked_reply;
 mod root_reply_park;
+mod root_stack_room;
 mod native_driver_wall_transfer;
 mod pending_file_caller;
 mod pending_file_create;
@@ -30906,6 +30907,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     map_own_heap();
     // `_start` never returns, so its frame is the outermost on this stack.
     allocator::publish_root_stack(core::ptr::addr_of!(bi) as usize);
+    root_stack_room::publish(bi.ipc_buffer as u64, core::ptr::addr_of!(bi) as u64);
     #[cfg(feature = "executor-fault-supervisor-probe")]
     install_root_fault_supervisor(bi.ipc_buffer as u64, core::ptr::addr_of!(bi) as u64);
     ps_bootstrap::initialize(_start as *const () as u64, bootinfo as u64)
