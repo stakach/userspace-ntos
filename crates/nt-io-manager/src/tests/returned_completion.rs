@@ -164,7 +164,8 @@ fn a_returned_power_completion_is_acknowledged_without_invoking_its_backend() {
     let (client, _, _, device) =
         pnp_test_stack(&mut io, Box::new(PendingPnpBackend { ready, release }));
     let parameters = PowerParameters::device(nt_power_types::IRP_MN_QUERY_POWER, 1).unwrap();
-    let prepared = io.prepare_external_control_to_exact_device(client, device, 11, parameters).unwrap();
+    let prepared = io.prepare_external_control_to_exact_device(client, device, 11,
+        crate::lower_control_request::LowerControlRequest::Power(parameters)).unwrap();
     let irp = prepared.irp_id();
     let invocation = io.begin_prepared_external_control(prepared).unwrap();
     let backend = io.driver(invocation.projection().driver_id).unwrap().backend.0 as usize;

@@ -1,4 +1,5 @@
-//! Exact-device POWER dispatch and completion ownership across foreign calls.
+//! Exact-device dispatch and completion ownership of a lower control request across foreign
+//! calls.
 //! The canonical IRP remains live until an actual backend completion is acknowledged.
 
 use alloc::vec::Vec;
@@ -7,18 +8,17 @@ use nt_types::ClientId;
 
 use crate::completion_ack::{CompletionAckReservation, CompletionAcknowledgement};
 use crate::dispatch::{DispatchContext, IrpProjection, PnpBackendDispatch};
-use crate::irp::{IoParameters, IrpCompletionOrigin, IrpState};
+use crate::irp::{IrpCompletionOrigin, IrpState};
+use crate::lower_control_request::LowerControlRequest;
 use crate::object_port::ObjectManagerPort;
-use crate::power_irp_request::PowerParameters;
 use crate::{CompletedIrp, DeviceId, DriverId, IoManager, IrpId};
-
-const POWER: u8 = nt_io_abi::major::IRP_MJ_POWER;
 
 #[derive(Debug)]
 #[must_use = "dispatch or discard through the issuing I/O Manager"]
 pub struct PreparedExternalControlIrp {
     manager_identity: u64,
     irp_id: IrpId,
+    request: LowerControlRequest,
 }
 
 impl PreparedExternalControlIrp {
@@ -103,7 +103,7 @@ impl ExternalControlTerminalReceipt {
 }
 
 #[derive(Debug)]
-#[must_use = "retain a nonterminal POWER owner"]
+#[must_use = "retain a nonterminal owner"]
 pub enum ExternalControlFinishResult {
     Terminal(ExternalControlTerminalReceipt),
     Retained(RetainedExternalControl),
@@ -153,25 +153,25 @@ impl ExternalControlCompletionReturn {
 impl<P: ObjectManagerPort> IoManager<P> {
     pub fn prepare_external_control_to_exact_device(
         &mut self, client: ClientId, device: DeviceId, requestor_tid: u64,
-        parameters: PowerParameters,
+        request: LowerControlRequest,
     ) -> Result<PreparedExternalControlIrp, NtStatus> {
         if self.device(device).is_none_or(|d| d.delete_pending) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let mut irp = self.build_irp_record_at_device(client, device, None, POWER,
-            IoParameters::Power(parameters))?;
+        let mut irp = self.build_irp_record_at_device(client, device, None, request.major(),
+            request.io_parameters())?;
         irp.requestor_tid = requestor_tid;
         let manager_identity = self.ensure_ownership_identity()?;
         let irp_id = self.allocate_irp(irp)?;
         let route = (|| {
             let record = self.irp(irp_id).ok_or(NtStatus::INVALID_PARAMETER)?;
             let projection = IrpProjection::from_record(record)?;
-            if projection.minor != parameters.minor() ||
-                projection.parameters != IoParameters::Power(parameters) {
+            if projection.minor != request.minor()
+                || projection.parameters != request.io_parameters() {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
             let driver = self.driver(projection.driver_id).ok_or(NtStatus::INVALID_PARAMETER)?;
-            let target = driver.dispatch.get(POWER);
+            let target = driver.dispatch.get(request.major());
             let backend = target.mock_id().map(|id| id.0 as usize)
                 .or_else(|| target.kernel_id().map(|id| id.0 as usize))
                 .or_else(|| target.driver_peer_id().map(|id| id.0 as usize))
@@ -187,7 +187,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             self.free_irp(irp_id);
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        Ok(PreparedExternalControlIrp { manager_identity, irp_id })
+        Ok(PreparedExternalControlIrp { manager_identity, irp_id, request })
     }
 
     pub fn discard_prepared_external_control(&mut self, prepared: PreparedExternalControlIrp)
@@ -209,10 +209,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let irp = self.irp(prepared.irp_id).ok_or(NtStatus::INVALID_PARAMETER)?;
-        if irp.state != state || irp.origin_major != POWER || irp.file_id.is_some()
+        let request = prepared.request;
+        if irp.state != state || irp.origin_major != request.major() || irp.file_id.is_some()
             || !irp.current_stack().is_some_and(|stack|
-                stack.major == POWER && matches!(&stack.parameters,
-                    IoParameters::Power(parameters) if stack.minor == parameters.minor())) {
+                stack.major == request.major() && stack.minor == request.minor()
+                    && stack.parameters == request.io_parameters()) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(())
@@ -249,7 +250,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         let s = &invocation.snapshot;
         if irp.state == IrpState::Allocated || irp.state == IrpState::Initialized
             || irp.id != s.projection.irp_id || irp.client_id != s.client
-            || irp.origin_major != POWER || irp.file_id.is_some()
+            || irp.origin_major != p.request.major() || irp.file_id.is_some()
             || irp.origin_driver_id != s.origin_driver || irp.origin_device_id != s.origin_device
             || irp.origin_minor != s.projection.minor
             || irp.requestor_tid != s.projection.requestor_tid
@@ -257,7 +258,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             || !irp.stack.iter().zip(&s.stack).all(|(entry, pair)|
                 (entry.driver_id, entry.device_id) == *pair)
             || !irp.current_stack().is_some_and(|stack|
-                stack.major == POWER && stack.minor == s.projection.minor
+                stack.major == p.request.major() && stack.minor == s.projection.minor
                     && stack.parameters == s.projection.parameters) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -308,12 +309,12 @@ impl<P: ObjectManagerPort> IoManager<P> {
             }
             let completion = self.completed_irp_snapshot(owner.irp_id()).ok_or(NtStatus::PENDING)?;
             let irp = self.irp(completion.id).ok_or(NtStatus::INVALID_PARAMETER)?;
-            if completion.major != POWER || completion.minor != owner.returned.invocation.snapshot.projection.minor
+            if completion.major != owner.returned.invocation.prepared.request.major() || completion.minor != owner.returned.invocation.snapshot.projection.minor
                 || completion.completion_origin != IrpCompletionOrigin::Driver
                 || completion.status == NtStatus::PENDING || irp.completion_ack_reservation.is_some()
                 || irp.detached_file_owner || !self.completed_irps.contains(&completion.id)
                 || !irp.current_stack().is_some_and(|stack|
-                    stack.major == POWER && stack.parameters == owner.returned.invocation.snapshot.projection.parameters) {
+                    stack.major == completion.major && stack.parameters == owner.returned.invocation.snapshot.projection.parameters) {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
             let backend_index = self.driver(completion.completion_driver_id)
@@ -337,7 +338,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         }
     }
 
-    /// A backend that proved no handler entry transfers no POWER effect. Retire its untouched
+    /// A backend that proved no handler entry transfers no effect. Retire its untouched
     /// canonical packet before replying with the original rejection to the source caller.
     pub fn discard_not_dispatched_external_control(&mut self, owner: RetainedExternalControl)
         -> Result<NtStatus, ExternalControlRejection<RetainedExternalControl>> {

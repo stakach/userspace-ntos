@@ -10375,9 +10375,11 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
+/// Pass a power request or a bus relations query to a device that another driver owns. `Err` is
+/// a refusal: the lower driver was not entered and the IRP is as it was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
-) -> i32 {
+) -> Result<i32, i32> {
     // IoCallDriver publishes the exact target before the source-domain broker captures the
     // forwarded stack. The current-location cursor advances only after accepted entry.
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
@@ -10389,7 +10391,7 @@ unsafe fn forward_hosted_lower_control(
         crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 1, irp, label]);
     }
-    if accepted == 0 { return status as u32 as i32; }
+    if accepted == 0 { return Err(status as u32 as i32); }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
         previous_location - 1);
     write_unaligned((irp + 0xb8) as *mut u64, next);
@@ -10408,7 +10410,14 @@ unsafe fn forward_hosted_lower_control(
         crate::provider_bugcheck::report(0xc4,
             [FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL, 2, irp, ack_status]);
     }
-    status as u32 as i32
+    Ok(status as u32 as i32)
+}
+
+unsafe fn is_bus_relations_query(major: u64, stack: u64) -> bool {
+    let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
+    major == IRP_MJ_PNP
+        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_DEVICE_RELATIONS
+        && stack.parameters[0] as u32 == nt_pnp_abi::BUS_RELATIONS
 }
 
 /// `NTSTATUS IofCallDriver(PDEVICE_OBJECT, PIRP)`.
@@ -10589,7 +10598,16 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     );
                 }
                 if major == major::IRP_MJ_POWER as u64 {
-                    return forward_hosted_lower_control(device, irp, next, previous_location);
+                    return match forward_hosted_lower_control(device, irp, next, previous_location) {
+                        Ok(status) | Err(status) => status,
+                    };
+                }
+                if is_bus_relations_query(major, next) {
+                    if let Ok(status) =
+                        forward_hosted_lower_control(device, irp, next, previous_location)
+                    {
+                        return status;
+                    }
                 }
                 if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
                     if is_hosted_foreign_scsi_pdo(device) {
@@ -10816,7 +10834,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             return status as u32 as i32;
         }
         if major == major::IRP_MJ_POWER as u64 {
-            return forward_hosted_lower_control(device, irp, next, previous_location);
+            return match forward_hosted_lower_control(device, irp, next, previous_location) {
+                Ok(status) | Err(status) => status,
+            };
         }
         if major == IRP_MJ_DEVICE_CONTROL {
             return forward_hosted_buffered_control(
@@ -10838,6 +10858,12 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             if let Some(status) = hosted_bus_interface::try_query_interface(
                 device, irp, next, previous_location,
             ) {
+                return status;
+            }
+        }
+        if is_bus_relations_query(major, next) {
+            // A root bus device has no driver to forward to; the root answers for it below.
+            if let Ok(status) = forward_hosted_lower_control(device, irp, next, previous_location) {
                 return status;
             }
         }
@@ -42141,7 +42167,7 @@ unsafe fn run_irp_with_bank(
         || request.flags & !0xffff != 0
         || !major::is_create_major(request.major)
             && (request.create_security_length != 0 || request.create_client_qos != 0)
-        || request._reserved1 != 0
+        || !nt_io_abi::valid_pnp_initial_status(request.major, request.pnp_initial_status)
         || !nt_io_abi::valid_client_output_address(&request)
         || nt_security::client_qos_word::decode(request.create_client_qos).is_err()
         || nt_io_manager::irp_request_flags::IrpRequestFlags::from_wire(
@@ -43239,7 +43265,7 @@ unsafe fn run_irp_with_bank(
     if major == IRP_MJ_PNP {
         write_unaligned(
             (irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32,
-            STATUS_NOT_SUPPORTED,
+            request.pnp_initial_status as i32,
         );
         if minor == IRP_MN_FILTER_RESOURCE_REQUIREMENTS {
             write_unaligned(
@@ -54137,7 +54163,10 @@ fn hosted_irp_dispatch_request(
             IoParameters::Create(parameters) => parameters.client_qos,
             _ => 0,
         },
-        _reserved1: 0,
+        pnp_initial_status: match &irp.parameters {
+            IoParameters::Pnp(parameters) => parameters.initial_status().raw() as u32,
+            _ => 0,
+        },
         create_endpoint: match &irp.parameters {
             IoParameters::Create(parameters) => parameters.endpoint_block(irp.major)?,
             _ => Default::default(),
@@ -74658,7 +74687,7 @@ pub(crate) unsafe fn redrive_nested_hosted_lower_pnp(
         pass = fold_nested_child_redrive(pass, outcome);
     }
     if hosted_lower_control_work::nested_work_ready() {
-        let outcome = Outcome::from(hosted_lower_control_work::redrive_nested_ready());
+        let outcome = hosted_lower_control_work::redrive_nested_ready();
         if outcome == Outcome::Progressed { return outcome; }
         pass = fold_nested_child_redrive(pass, outcome);
     }

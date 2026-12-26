@@ -39,6 +39,7 @@ pub mod start_io_native_transaction;
 pub mod device_power;
 pub mod power_irp_request;
 pub mod lower_control_cancel;
+pub mod lower_control_request;
 mod device_file_name;
 mod device_reference;
 mod device_control;

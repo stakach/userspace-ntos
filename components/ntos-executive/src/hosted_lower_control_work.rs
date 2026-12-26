@@ -1,4 +1,4 @@
-//! Retained foreign lower POWER dispatch. Source and provider IRPs have separate owners.
+//! Retained dispatch of a control request to a device of another driver. Source and provider IRPs have separate owners.
 
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -8,6 +8,7 @@ use nt_io_manager::{
     ExternalControlReturn, ExternalControlTerminalReceipt, PreparedExternalControlIrp,
     RetainedExternalControl,
 };
+use nt_io_manager::lower_control_request::LowerControlAnswer;
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
 use nt_io_manager::lower_control_cancel::{
     decision as cancellation_decision, LowerControlDecision, LowerControlProgress,
@@ -50,6 +51,9 @@ struct Work {
     native_completed: bool,
     source_released: bool,
     cancel_requested: bool,
+    /// Set by this attempt when the provider's lane was busy. The request never reached the
+    /// driver, so the next redrive sends it again.
+    refused_busy: bool,
     ack: Option<Ack>,
 }
 
@@ -97,36 +101,36 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     };
     let provider = hosted_driver_device_route_by_device_id(source.lower_device_id().raw());
     let Some((provider_index, provider_instance, _)) = provider else {
-        source.release().expect("unentered POWER provider rollback");
+        source.release().expect("unentered lower control provider rollback");
         return Some(INVALID);
     };
     let storage_index = hosted_provider_dispatch_route_for_instance(provider_index)
         .map_or(provider_index, |route| route.provider_instance);
     let Some(storage_instance) = instance(storage_index) else {
-        source.release().expect("unentered POWER storage rollback");
+        source.release().expect("unentered lower control storage rollback");
         return Some(INVALID);
     };
     let Some(storage_domain) = instance_domain_identity(storage_instance) else {
-        source.release().expect("unentered POWER storage domain rollback");
+        source.release().expect("unentered lower control storage domain rollback");
         return Some(INVALID);
     };
     let Ok(dispatch) = runtime::dispatch(route) else {
-        source.release().expect("unentered POWER dispatch rollback");
+        source.release().expect("unentered lower control dispatch rollback");
         return Some(HANDLE);
     };
     let Ok(reply) = runtime::current_reply(route) else {
-        source.release().expect("unentered POWER Reply rollback");
+        source.release().expect("unentered lower control Reply rollback");
         return Some(HANDLE);
     };
     let Ok(caller) = crate::provider_registry_caller::resolve(ch) else {
-        source.release().expect("unentered POWER caller rollback");
+        source.release().expect("unentered lower control caller rollback");
         return Some(HANDLE);
     };
     let actor = match crate::service_sec_image::with_provider_process_manager(|pm|
         pm.reference_native_requestor(caller)) {
         Ok(actor) => actor,
         Err(status) => {
-            source.release().expect("unentered POWER actor rollback");
+            source.release().expect("unentered lower control actor rollback");
             return Some(status as i32);
         }
     };
@@ -134,15 +138,15 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WORK)).try_reserve(1).is_err() {
         let mut actor = actor;
         crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-            .expect("unentered POWER actor release");
-        source.release().expect("unentered POWER allocation rollback");
+            .expect("unentered lower control actor release");
+        source.release().expect("unentered lower control allocation rollback");
         return Some(RESOURCES);
     }
     let Ok(token) = runtime::next_service_wait_token() else {
         let mut actor = actor;
         crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-            .expect("unentered POWER actor release");
-        source.release().expect("unentered POWER token rollback");
+            .expect("unentered lower control actor release");
+        source.release().expect("unentered lower control token rollback");
         return Some(RESOURCES);
     };
     let work = Work { source, source_instance, provider_instance, provider_index,
@@ -150,7 +154,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
         prepared: None, returned: None, retained: None, completion_return: None,
         terminal: None, rejection: None, reply_entered: false, source_published: false,
         native_completed: false,
-        source_released: false, cancel_requested: false, ack: None };
+        source_released: false, cancel_requested: false, refused_busy: false, ack: None };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
         index
@@ -162,8 +166,8 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     if runtime::park_retained_service(route, token).is_err() {
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index].take().unwrap();
         crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
-            .expect("unparked POWER actor release");
-        work.source.release().expect("unparked POWER source release");
+            .expect("unparked lower control actor release");
+        work.source.release().expect("unparked lower control source release");
         return Some(RESOURCES);
     }
     None
@@ -194,7 +198,7 @@ impl Work {
         }
         let prepared = match io_manager_mut().prepare_external_control_to_exact_device(
             ClientId(IO_MANAGER_COMPONENT_ID), self.source.lower_device_id(), 0,
-            self.source.parameters()) {
+            self.source.request()) {
             Ok(prepared) => prepared,
             Err(status) => { self.rejection = Some(status.raw()); return; }
         };
@@ -216,7 +220,11 @@ impl Work {
                     status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
                 };
             }
-            HostedDriverBackend { instance: index }.dispatch_power_irp(context, projection)
+            let mut backend = HostedDriverBackend { instance: index };
+            match projection.major {
+                major::IRP_MJ_POWER => backend.dispatch_power_irp(context, projection),
+                _ => backend.dispatch_pnp_irp(context, projection),
+            }
         });
         self.returned = Some(returned);
         self.settle_dispatch();
@@ -229,6 +237,7 @@ impl Work {
             Ok(ExternalControlFinishResult::Retained(retained)) => {
                 if let PnpBackendDispatch::NotDispatched { .. } = retained.outcome() {
                     match io_manager_mut().discard_not_dispatched_external_control(retained) {
+                        Ok(nt_status::NtStatus::DEVICE_BUSY) => self.refused_busy = true,
                         Ok(status) => self.rejection = Some(status.raw()),
                         Err(rejection) => self.retained = Some(rejection.into_owner()),
                     }
@@ -409,8 +418,9 @@ impl Work {
             }
             if let Some(terminal) = self.terminal {
                 if !self.source_published {
-                    if self.source.publish_terminal(terminal.status(), terminal.information())
-                        .is_err() { return false; }
+                    if self.source.publish_terminal(self.answer(terminal)).is_err() {
+                        return false;
+                    }
                     self.source_published = true;
                 }
                 if self.source.arm_callback_free().is_err() { return false; }
@@ -418,7 +428,7 @@ impl Work {
                 let _ = runtime::wake_hosted_forward_service(
                     self.route, self.dispatch, self.reply, self.token,
                     nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::InlineTerminal(
-                        terminal.status().raw()));
+                        self.answer(terminal).status.raw()));
                 return false;
             }
             if let Some(status) = self.rejection {
@@ -446,6 +456,13 @@ impl Work {
             self.route, self.dispatch, self.reply, self.token).is_ok()
     }
 
+    /// What the source IRP is told. A result it cannot carry fails the request; it is never
+    /// reported as the lower driver's success.
+    fn answer(&self, terminal: ExternalControlTerminalReceipt) -> LowerControlAnswer {
+        self.source.request().answer(terminal.status(), terminal.information())
+            .unwrap_or_else(|status| LowerControlAnswer { status, information: None })
+    }
+
     unsafe fn cancellation_decision(&self) -> LowerControlDecision {
         cancellation_decision(LowerControlProgress {
             cancelled: runtime::retained_service_cancelled(
@@ -457,10 +474,11 @@ impl Work {
     }
 }
 
-unsafe fn redrive_one(nested_only: bool) -> bool {
+unsafe fn redrive_one(nested_only: bool) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
-    if count == 0 { return false; }
+    if count == 0 { return Outcome::Uncertain; }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
@@ -473,18 +491,20 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
             return None;
         }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
-    }) else { return false; };
+    }) else { return Outcome::Uncertain; };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        return false;
+        return Outcome::Uncertain;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((index, work.source_instance,
         work.source.source_irp_address()));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    work.refused_busy = false;
     let done = work.advance();
+    let outcome = if work.refused_busy && !done { Outcome::Waiting } else { Outcome::Progressed };
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
-    true
+    outcome
 }
 
 pub(super) unsafe fn redrive() { let _ = redrive_one(false); }
@@ -496,7 +516,9 @@ pub(super) unsafe fn nested_work_ready() -> bool {
                 || !work.reply_entered && work.provider_ready()
                 || work.ack.as_ref().is_some_and(|ack| !ack.reply_entered)))
 }
-pub(super) unsafe fn redrive_nested_ready() -> bool { redrive_one(true) }
+pub(super) unsafe fn redrive_nested_ready() -> nt_component_suspension::NestedChildRedrive {
+    redrive_one(true)
+}
 
 pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
     badge: u64, source_irp: u64, token: u64) -> Option<i32> {
@@ -526,8 +548,8 @@ pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap
     let Ok(token) = runtime::next_service_wait_token() else { return Some(RESOURCES); };
     runtime::retire_stopped_acknowledged_retained_service(
         work.route, work.dispatch, work.reply, work.token)
-        .expect("POWER original Reply retirement");
-    runtime::park_retained_service(route, token).expect("POWER ACK Reply admission");
+        .expect("lower control original Reply retirement");
+    runtime::park_retained_service(route, token).expect("lower control ACK Reply admission");
     work.ack = Some(Ack { route, dispatch, reply, token, reply_entered: false });
     None
 }
