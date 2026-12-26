@@ -27,6 +27,8 @@ IMPORT NTSTATUS NtQuerySecurityObject(HANDLE, uint32_t, void *, uint32_t, uint32
 IMPORT NTSTATUS NtSetSecurityObject(HANDLE, uint32_t, void *);
 IMPORT NTSTATUS NtFsControlFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, uint32_t,
                                 void *, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtDeviceIoControlFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, uint32_t,
+                                void *, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtSetInformationThread(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtOpenThreadToken(HANDLE, uint32_t, uint8_t, HANDLE *);
 IMPORT NTSTATUS NtQueryInformationToken(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
@@ -819,6 +821,38 @@ static void mailslot_case(void)
     ++completed;
 }
 
+/* An ICMP echo's reply points at the echoed data inside the caller's own buffer. The transport
+   computes that pointer from Irp->UserBuffer, so the driver must see the client's address there. */
+static void icmp_echo_case(void)
+{
+    struct { uint32_t address, timeout; uint16_t data_offset, data_size; uint8_t options[8];
+             unsigned char data[16]; } request;
+    struct { uint32_t address, status, round_trip; uint16_t data_size, replies;
+             unsigned char *data; uint8_t options[16]; unsigned char tail[64]; } reply;
+    _Static_assert(sizeof(request) == 36 && offsetof(__typeof__(reply), tail) == 40, "ICMP layout");
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\Ip", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name);
+    HANDLE transport = 0; IO_STATUS_BLOCK iosb = untouched();
+    status("icmp-open", NtCreateFile(&transport, 0x20000000u | SYNC, &oa, &iosb, 0, 0x80, 3, 3,
+           SYNC_NONALERT, 0, 0), SUCCESS);
+    fill(&request, sizeof(request), 0); fill(&reply, sizeof(reply), 0);
+    request.address = 0x0100007fu; request.timeout = 4000;
+    request.data_offset = 20; request.data_size = sizeof(request.data);
+    __builtin_memcpy(request.data, payload, sizeof(payload));
+    status("icmp-echo", NtDeviceIoControlFile(transport, 0, 0, 0, &iosb, 0x00120000u,
+           &request, sizeof(request), &reply, sizeof(reply)), SUCCESS);
+    eq("icmp-echo", "replies", reply.replies, 1);
+    eq("icmp-echo", "reply-status", reply.status, 0);
+    eq("icmp-echo", "data-size", reply.data_size, sizeof(payload));
+    const uintptr_t start = (uintptr_t)&reply, data = (uintptr_t)reply.data;
+    const int inside = data >= start && data <= start + sizeof(reply) - sizeof(payload);
+    eq("icmp-echo", "data-in-caller-buffer", inside, 1);
+    eq("icmp-echo", "content", inside && same(reply.data, payload, sizeof(payload)), 1);
+    status("icmp-close", NtClose(transport), SUCCESS);
+    ++completed;
+}
+
 /* SMSS launches this source-built image through BootExecute. Its SYSTEM process token owns
    SeCreateTokenPrivilege; enable it only for these real public ntdll calls. The inputs are the
    minimal valid primary Token shape that NtCreateToken captures, with no test-only syscall. */
@@ -1021,7 +1055,8 @@ void NtProcessStartup(void *peb)
     pipe_security_case();
     pipe_impersonation_case();
     mailslot_case();
-    eq("PASS", "cases", completed, 26);
+    icmp_echo_case();
+    eq("PASS", "cases", completed, 27);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

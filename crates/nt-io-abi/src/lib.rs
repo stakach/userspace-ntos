@@ -39,7 +39,7 @@ pub use wire::{
 };
 
 /// ABI version of this wire contract; bumped on any incompatible change.
-pub const IO_ABI_VERSION: u32 = 22;
+pub const IO_ABI_VERSION: u32 = 23;
 
 /// Root-authenticated `IrpDispatchRequest._reserved0` value for a canonical subsidiary File
 /// lifecycle IRP. Native retains an inline terminal until physical completion ACK.
@@ -85,6 +85,20 @@ pub const fn valid_buffered_output_capacity_dispatch(request: &IrpDispatchReques
         && request.buffer_len >= request.output_len
 }
 
+/// Only a buffered control with an output buffer leaves the client's address in the IRP: the other
+/// methods describe that buffer with an MDL, or with captured storage in `UserBuffer`.
+pub const fn valid_client_output_address(request: &IrpDispatchRequest) -> bool {
+    request.client_output_address == 0
+        || (matches!(
+            request.major,
+            major::IRP_MJ_DEVICE_CONTROL
+                | major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+                | major::IRP_MJ_FILE_SYSTEM_CONTROL
+        ) && request._reserved0 == 0
+            && ioctl::method(request.ioctl_code) == ioctl::METHOD_BUFFERED
+            && request.output_len != 0)
+}
+
 #[cfg(test)]
 mod mutable_input_tests {
     use super::*;
@@ -123,6 +137,36 @@ mod mutable_input_tests {
         let mut request = request();
         request._reserved0 = 0;
         assert!(!valid_mutable_input_dispatch(&request));
+    }
+}
+
+#[cfg(test)]
+mod client_output_address_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_buffered_control_with_output_names_the_clients_buffer() {
+        let request = IrpDispatchRequest {
+            major: major::IRP_MJ_DEVICE_CONTROL,
+            ioctl_code: ioctl::ctl_code(0x12, 0, ioctl::METHOD_BUFFERED, ioctl::FILE_ANY_ACCESS),
+            output_len: 40,
+            client_output_address: 0x7fff_0000,
+            ..IrpDispatchRequest::default()
+        };
+        assert!(valid_client_output_address(&request));
+        for change in [
+            (|r| r.major = major::IRP_MJ_READ) as fn(&mut IrpDispatchRequest),
+            |r| r.output_len = 0,
+            |r| r.ioctl_code |= ioctl::METHOD_NEITHER,
+            |r| r.ioctl_code |= ioctl::METHOD_OUT_DIRECT,
+            |r| r._reserved0 = IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY,
+        ] {
+            let mut refused = request;
+            change(&mut refused);
+            assert!(!valid_client_output_address(&refused));
+            refused.client_output_address = 0;
+            assert!(valid_client_output_address(&refused));
+        }
     }
 }
 
@@ -684,8 +728,8 @@ mod tests {
 
     #[test]
     fn initial_information_wire_appends_scalar_without_moving_existing_fields() {
-        assert_eq!(IO_ABI_VERSION, 22);
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
+        assert_eq!(IO_ABI_VERSION, 23);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 344);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, target_domain_id),
             16
@@ -734,7 +778,7 @@ mod tests {
 
     #[test]
     fn create_case_provenance_reuses_reserved_word_without_moving_query_information() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 344);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, create_case_sensitive),
             244
@@ -768,7 +812,7 @@ mod tests {
 
     #[test]
     fn file_create_options_reuses_reserved_word_without_moving_other_fields() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 344);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, file_create_options),
             228

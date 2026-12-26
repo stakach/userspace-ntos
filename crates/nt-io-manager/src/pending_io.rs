@@ -1197,6 +1197,15 @@ impl PendingFileIoTable {
             .any(|slot| slot.is_some_and(|pending| pending.tid == tid))
     }
 
+    /// A driver still owes a device-control caller its completion, from its own timer, DPC, work
+    /// item or interrupt. Such a wait ends without any process running, so an idle check must not
+    /// take it for a wait that nothing can end.
+    pub fn has_pending_device_control(&self) -> bool {
+        self.drain_all().any(|(_, pending)| {
+            pending.major == nt_io_abi::major::IRP_MJ_DEVICE_CONTROL && !pending.consumer_abandoned
+        })
+    }
+
     /// A committed File row whose mutation or result delivery is owned by the root,
     /// not an external completion. Keep `OwnedInline` until exact row retirement.
     /// Reservations and rows awaiting a provider are not this wake source.
@@ -2468,6 +2477,24 @@ mod tests {
         assert_eq!(table.claim_reply_cap_exact(slot, 2), Some(Some(0x50)));
         table.mark_reply_published_exact(slot, 2).unwrap();
         assert!(table.completion_surfaces_settled_exact(slot, 2));
+    }
+
+    #[test]
+    fn a_device_control_is_a_driver_owed_completion_until_it_settles_or_is_abandoned() {
+        let mut table = PendingFileIoTable::new();
+        let mut request = pending(1, 2, 7);
+        request.major = nt_io_abi::major::IRP_MJ_READ;
+        request.control_code = 0;
+        table.park(request).unwrap();
+        assert!(!table.has_pending_device_control());
+
+        request.irp_id = 3;
+        request.major = nt_io_abi::major::IRP_MJ_DEVICE_CONTROL;
+        request.control_code = 0x0012_0000;
+        let slot = table.park(request).unwrap();
+        assert!(table.has_pending_device_control());
+        table.abandon_transfer_exact(slot, 3).unwrap();
+        assert!(!table.has_pending_device_control());
     }
 
     #[test]

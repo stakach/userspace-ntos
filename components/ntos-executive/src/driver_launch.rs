@@ -42100,6 +42100,7 @@ unsafe fn run_irp_with_bank(
         || !major::is_create_major(request.major)
             && (request.create_security_length != 0 || request.create_client_qos != 0)
         || request._reserved1 != 0
+        || !nt_io_abi::valid_client_output_address(&request)
         || nt_security::client_qos_word::decode(request.create_client_qos).is_err()
         || nt_io_manager::irp_request_flags::IrpRequestFlags::from_wire(
             request.major, request.minor, request.irp_flags,
@@ -42529,7 +42530,13 @@ unsafe fn run_irp_with_bank(
             } else {
                 0
             };
-            (data, if outlen != 0 { data } else { 0 }, 0, flags)
+            // The driver reads this as the client's address: it may report pointers computed from
+            // it, but its own output goes to SystemBuffer. A kernel caller's buffer is `data`.
+            let user_buffer = match request.client_output_address {
+                0 if outlen != 0 => data,
+                address => address,
+            };
+            (data, user_buffer, 0, flags)
         }
         Some(ioctl::METHOD_IN_DIRECT | ioctl::METHOD_OUT_DIRECT) => (
             if inlen != 0 { input_data } else { 0 },
@@ -53962,6 +53969,11 @@ fn hosted_irp_dispatch_request(
         } else { 0 },
         flags: irp.flags.bits() as u32 | ((irp.control.bits() as u32) << 8),
         irp_flags: irp.request_flags.bits(),
+        client_output_address: match &irp.parameters {
+            IoParameters::DeviceControl(parameters)
+            | IoParameters::InternalDeviceControl(parameters) => parameters.client_output_address(),
+            _ => 0,
+        },
         target_domain_id: target.hosted_domain_id,
         target_domain_cookie: target.hosted_domain_cookie,
         irp_id: irp.irp_id.raw(),
@@ -54677,6 +54689,7 @@ fn external_irp_parameters(
                 ioctl_code: external_code(fsctl)?,
                 input_len,
                 output_len,
+                output_address: 0,
             }))
         }
         major::IRP_MJ_INTERNAL_DEVICE_CONTROL => Some(IoParameters::InternalDeviceControl(
@@ -54684,6 +54697,7 @@ fn external_irp_parameters(
                 ioctl_code: external_code(fsctl)?,
                 input_len,
                 output_len,
+                output_address: 0,
             },
         )),
         major::IRP_MJ_POWER => None,
@@ -54714,7 +54728,7 @@ fn dispatch_external_irp_to_device_record_result_exact(
     dispatch_external_irp_to_device_record_result_exact_with_origin(
         device_id, canonical_file_id, major, fsctl, file_id, caller, in_data, out,
         create, set_information, query_ea, query_quota, volume_information, lock_control,
-        read_write, stack_flags, initial_information, None,
+        read_write, stack_flags, initial_information, None, 0,
     )
 }
 
@@ -54737,11 +54751,12 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
     stack_flags: StackFlags,
     initial_information: u64,
     origin: Option<FileRpcOrigin>,
+    output_address: u64,
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     let major = external_major(major).ok_or(STATUS_INVALID_PARAMETER as u32)?;
     let (input_len, output_len, _) =
         external_dispatch_buffer_lengths(in_data.len(), out.len())?;
-    let params = external_irp_parameters(
+    let mut params = external_irp_parameters(
         major,
         fsctl,
         input_len,
@@ -54755,6 +54770,9 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
         read_write,
     )
     .ok_or(STATUS_INVALID_PARAMETER as u32)?;
+    if let IoParameters::DeviceControl(control) = &mut params {
+        control.output_address = output_address;
+    }
     if registered_file_target(device_id, major)? == RegisteredFileTarget::Kernel {
         // Kernel-target READ/WRITE bypasses the hosted owner and has no File RPC receipt.
         if !nt_io_abi::valid_initial_information(major, initial_information, input_len, output_len) {
@@ -83079,12 +83097,12 @@ pub(crate) unsafe fn dispatch_hosted_file_irp_result_exact(
     initial_information: u64,
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     dispatch_hosted_file_control_result_exact(
-        file_id, major, fsctl, caller, in_data, out, initial_information, StackFlags::empty(),
+        file_id, major, fsctl, caller, in_data, out, initial_information, StackFlags::empty(), 0,
     )
 }
 
 /// The same for a device or file-system control, whose `stack_flags` say what the sender's
-/// handle allows.
+/// handle allows. `output_address` is the client's own output address, or zero for a kernel caller.
 pub(crate) unsafe fn dispatch_hosted_file_control_result_exact(
     file_id: u64,
     major: u64,
@@ -83094,6 +83112,7 @@ pub(crate) unsafe fn dispatch_hosted_file_control_result_exact(
     out: &mut [u8],
     initial_information: u64,
     stack_flags: StackFlags,
+    output_address: u64,
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     let canonical_file_id = FileId(file_id);
     let device_id = io_manager_mut()
@@ -83102,7 +83121,7 @@ pub(crate) unsafe fn dispatch_hosted_file_control_result_exact(
         .map(|file| file.device_id.raw())
         .ok_or(STATUS_INVALID_HANDLE as u32)?;
     require_file_device_ready_for_dispatch(device_id)?;
-    dispatch_external_irp_to_device_record_result_exact(
+    dispatch_external_irp_to_device_record_result_exact_with_origin(
         device_id,
         Some(canonical_file_id),
         major,
@@ -83120,6 +83139,8 @@ pub(crate) unsafe fn dispatch_hosted_file_control_result_exact(
         None,
         stack_flags,
         initial_information,
+        None,
+        output_address,
     )
 }
 
@@ -83381,6 +83402,7 @@ pub(crate) unsafe fn dispatch_hosted_file_read_write_irp_result_exact_with_origi
         StackFlags::empty(),
         0,
         origin,
+        0,
     )
 }
 

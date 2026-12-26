@@ -12959,6 +12959,7 @@ impl ExecNtHandler {
             &input,
             &mut output,
             access,
+            args[8],
         ) {
             Ok((driver_status, completed, irp_id)) => {
                 information = completed;
@@ -28137,6 +28138,7 @@ impl ExecNtHandler {
         self.dispatch_hosted_file_request_for(
             route, major, fsctl, input, output, initial_information,
             nt_io_manager::StackFlags::empty(),
+            0,
         )
     }
 
@@ -28149,11 +28151,13 @@ impl ExecNtHandler {
         input: &[u8],
         output: &mut [u8],
         granted: u32,
+        output_address: u64,
     ) -> Result<(i32, u64, u64), u32> {
         self.dispatch_hosted_file_request_for(
             route, u64::from(major), u64::from(code), input, output, 0,
             nt_io_manager::StackFlags::from_bits_retain(
                 nt_io_abi::ioctl::granted_access_flags(granted)),
+            output_address,
         )
     }
 
@@ -28166,6 +28170,7 @@ impl ExecNtHandler {
         output: &mut [u8],
         initial_information: u64,
         stack_flags: nt_io_manager::StackFlags,
+        output_address: u64,
     ) -> Result<(i32, u64, u64), u32> {
         let (status, information, pending_irp_id, _) =
             driver_launch::dispatch_hosted_file_control_result_exact(
@@ -28177,6 +28182,7 @@ impl ExecNtHandler {
                 output,
                 initial_information,
                 stack_flags,
+                output_address,
             )?;
         if driver_launch::device_id_by_name("\\Device\\NamedPipe") == Some(route.device_id) {
             NPFS_ROUTED_IRPS.fetch_add(1, Ordering::Relaxed);
@@ -34271,6 +34277,7 @@ impl ExecNtHandler {
                                     &input,
                                     &mut output,
                                     capture.granted_access,
+                                    args[8],
                                 ) {
                                     Ok((st, completed, pending_irp_id)) => {
                                         routed_hosted_fsctl = true;

@@ -635,6 +635,7 @@ fn declared_buffered_control_capture_is_explicit_and_not_information_bounded() {
             ioctl_code: 0x222000,
             input_len: 0,
             output_len: 4,
+            output_address: 0,
         }),
         ..read(&f)
     };

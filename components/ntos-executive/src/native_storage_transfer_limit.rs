@@ -122,6 +122,7 @@ unsafe fn dispatch(owner: &mut Owner) -> usize {
             ioctl_code: IOCTL_STORAGE_QUERY_PROPERTY,
             input_len: STORAGE_PROPERTY_QUERY_LEN as u32,
             output_len: STORAGE_ADAPTER_DESCRIPTOR_QUERY_LEN as u32,
+            output_address: 0,
         }),
         stack_flags: StackFlags::empty(),
         request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,
