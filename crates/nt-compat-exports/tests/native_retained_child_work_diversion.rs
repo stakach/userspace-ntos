@@ -61,7 +61,10 @@ struct PhysicalSource { kind: PhysicalSourceKind, domain: PhysicalDomain }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ParentPhase { Parked, RestorePending, RestoreAttempt, Quarantined }
 struct Scope { route: PeerRoute, dispatch: u64, consumed: bool }
+struct ScopeIdentity;
+impl ScopeIdentity { fn sequence(&self) -> u64 { 0x51 } }
 impl Scope {
+    fn identity(&self) -> ScopeIdentity { ScopeIdentity }
     fn route(&self) -> PeerRoute { self.route }
     fn dispatch(&self) -> u64 { self.dispatch }
     fn is_consumed(&self) -> bool { self.consumed }
@@ -127,7 +130,8 @@ fn reset() {
         CURRENT_REPLY = 0x3344;
         SOURCE_KIND = PhysicalSourceKind::Primary;
         SOURCE_DOMAIN = PhysicalDomain::Hosted(14);
-        LANES.phase = LanePhase::Suspended;
+        // What a nested suspension really leaves behind (#1198).
+        LANES.phase = LanePhase::NestedExecution(0x51);
         OWNER.receiver = Some(Receiver {
             reply: CURRENT_REPLY, route: ROUTE,
             kind: nt_component_suspension::RetainedReplyKind::Stored, admitted: true,
@@ -218,8 +222,10 @@ fn restore_or_uncertainty_revokes_diversion() {
         parent().physical.canonical_pending = false;
         assert!(!retained_child_work_divertible(ROUTE));
         parent().physical.canonical_pending = true;
-        LANES.phase = LanePhase::Running;
-        assert!(!retained_child_work_divertible(ROUTE));
+        for phase in [LanePhase::Running, LanePhase::Suspended, LanePhase::NestedExecution(0x52)] {
+            LANES.phase = phase;
+            assert!(!retained_child_work_divertible(ROUTE));
+        }
     }
 }
 
