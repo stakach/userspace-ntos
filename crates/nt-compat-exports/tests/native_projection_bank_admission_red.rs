@@ -85,6 +85,8 @@ fn actual_projection_preparation_refuses_before_overwriting_retained_bank() {
         fixture.push_str("enum ProjectionBankAuthority<'a> { Independent, AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks), Rollback(&'a hosted_add_device_rollback::Reservation) }\n");
         ""
     };
+    fixture.push_str(item(DRIVER, "unsafe fn admit_device_projection_control("));
+    fixture.push('\n');
     fixture.push_str(prepare);
     fixture.push('\n');
     fixture.push_str(&format!(
@@ -225,6 +227,7 @@ mod hosted_ingress_sources {
 mod nt_component_suspension {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum AdmissionRefusal { ReplyAliased }
+    pub mod peer_registry { pub type PeerRoute = crate::Route; }
 }
 mod spawn_hosts {
     use super::*;

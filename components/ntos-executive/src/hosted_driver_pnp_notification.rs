@@ -1,6 +1,7 @@
 //! Driver PnP interface notifications with root-owned registration and callback tickets.
 
 use super::*;
+use super::component_scheduler::service_continuation::RootRow;
 use nt_io_manager::{DeviceReference, FileReference, HostedDeviceProjectionReference,
     HostedFileIdentity, HostedFilePublicationLease};
 use nt_pnp_manager::{DevnodeIdentity, target_device_change::{
@@ -612,25 +613,78 @@ pub(super) unsafe fn component_dispatch() -> (i32, u64) {
     (STATUS_SUCCESS, result)
 }
 
-/// Timer-driven root dispatch runs only after the originating SetInterfaceState Call replied.
-/// An uncertain callback remains Executing and cannot be retried or discarded during unload.
+/// A timer turn delivers too, but only where [`RootRow`] holds: a turn that runs under a lane
+/// or inside the scheduler has no frame that could keep an unfinished callback.
 pub(crate) unsafe fn wake_due() -> u64 {
-    if resume_pending() { return 1; }
-    if wake_target_due() != 0 { return 1; }
-    let Some(event) = (&*core::ptr::addr_of!(EVENTS)).iter()
-        .copied().find(|event| event.state == EventState::Pending) else { return 0; };
-    let Some(registration) = (&*core::ptr::addr_of!(REGISTRATIONS))
-        .iter().copied().find(|row| row.cookie == event.cookie
-            && row.domain == event.domain && row.class_guid == event.class_guid)
+    redrive() as u64
+}
+
+/// Root boundary only, after the originating SetInterfaceState Call replied: continue the
+/// unfinished callback, or begin the next one. Returns what moved on.
+pub(super) unsafe fn redrive() -> usize {
+    let Some(row) = RootRow::current() else { return 0 };
+    if DELIVERING.swap(true, Ordering::Relaxed) { return 0; }
+    let moved = deliver_next(&row);
+    DELIVERING.store(false, Ordering::Relaxed);
+    usize::from(moved)
+}
+
+unsafe fn deliver_next(row: &RootRow) -> bool {
+    let ready = ready_identity().is_some();
+    if let Some((delivery, pending)) = (&mut *core::ptr::addr_of_mut!(PENDING)).take() {
+        // Callbacks are delivered one at a time: the unfinished one goes first. One that still
+        // waits comes back unchanged, and is no progress.
+        settle(delivery, pending.poll());
+        return ready;
+    }
+    ready && (deliver_target(row) || deliver_event(row))
+}
+
+/// What [`redrive`] would do now. The number changes with progress, never with a refusal.
+pub(super) unsafe fn ready_identity() -> Option<u64> {
+    if let Some((_, pending)) = &*core::ptr::addr_of!(PENDING) {
+        return pending.ready_identity();
+    }
+    let report = (&*core::ptr::addr_of!(TARGET_REPORTS)).iter()
+        .find(|row| row.state == EventState::Pending)
+        .map(|row| [row.ticket, row.next as u64 + 1]);
+    let event = next_event().map(|(event, _)| [event.ticket, 0]);
+    [report, event].into_iter().flatten().map(|words| words.into_iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, value|
+            (hash ^ value).wrapping_mul(0x100_0000_01b3)))
+        .reduce(u64::wrapping_add)
+}
+
+/// The oldest event that can be delivered now, or whose registration is gone. An event for a
+/// busy driver waits, and does not hold up the events of other drivers.
+unsafe fn next_event() -> Option<(Event, Option<Registration>)> {
+    (&*core::ptr::addr_of!(EVENTS)).iter().filter(|event| event.state == EventState::Pending)
+        .find_map(|event| {
+            let registration = (&*core::ptr::addr_of!(REGISTRATIONS)).iter().copied()
+                .find(|row| row.cookie == event.cookie
+                    && row.domain == event.domain && row.class_guid == event.class_guid);
+            let deliverable = registration.is_none_or(|registration| registration_live(&registration)
+                && device_projection_control_admissible(registration.instance));
+            deliverable.then_some((*event, registration))
+        })
+}
+
+unsafe fn registration_live(registration: &Registration) -> bool {
+    instance(registration.instance).is_some_and(|inst| inst.ready
+        && inst.driver_id == registration.driver_id
+        && instance_domain_identity(inst) == Some(registration.domain)
+        && inst.driver_object == registration.driver_object && inst.exec_arg_va != 0)
+}
+
+/// An uncertain callback remains Executing and cannot be retried or discarded during unload.
+unsafe fn deliver_event(root: &RootRow) -> bool {
+    let Some((event, registration)) = next_event() else { return false; };
+    let Some((registration, inst)) = registration.and_then(|registration|
+        Some((registration, instance(registration.instance)?)))
     else {
         (&mut *core::ptr::addr_of_mut!(EVENTS)).retain(|row| row.ticket != event.ticket);
-        return 1;
+        return true;
     };
-    let Some(inst) = instance(registration.instance) else { return 0; };
-    if !inst.ready || inst.driver_id != registration.driver_id
-        || instance_domain_identity(inst) != Some(registration.domain)
-        || inst.driver_object != registration.driver_object || inst.exec_arg_va == 0
-    { return 0; }
     // Begin has an irreversible native callback effect. Retain this event on any uncertain result.
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(EVENTS)).iter_mut()
         .find(|row| row.ticket == event.ticket)
@@ -642,17 +696,17 @@ pub(crate) unsafe fn wake_due() -> u64 {
     for (offset, byte) in event.link.as_bytes().iter().enumerate() {
         write_volatile((arg + ARG_LINK_BUF + offset as u64 * 2) as *mut u16, *byte as u16);
     }
-    let dispatched = dispatch_device_projection_control_retained(
+    let dispatched = dispatch_device_projection_control_kept_at_root(
+        root,
         registration.instance,
         registration.driver_object,
         FSD_DISPATCH_PNP_NOTIFICATION,
         registration.callback,
         registration.context,
         crate::initial_system_driver_caller(),
-        ParkedWait::KeptByOwner,
     );
     settle(Delivery::Event { ticket: event.ticket }, dispatched);
-    1
+    true
 }
 
 /// Which callback a pending dispatch delivers, and what its true result finishes.
@@ -664,36 +718,12 @@ enum Delivery {
 }
 
 /// A callback whose dispatch was still running when this timer turn returned (#420). Its row
-/// stays Executing; the next wake continues the same pump and finishes it with its result.
+/// stays Executing; a later root pass continues the same pump and finishes it with its result.
 static mut PENDING: Option<(Delivery, PendingProjectionControl)> = None;
 
-/// A resumed callback runs passes of the root's own work, and those may deliver a timer turn.
-static RESUMING: AtomicBool = AtomicBool::new(false);
-
-/// `true` when a callback was unfinished: callbacks are delivered one at a time.
-unsafe fn resume_pending() -> bool {
-    if RESUMING.load(Ordering::Relaxed) { return true; }
-    let Some((delivery, pending)) = (&mut *core::ptr::addr_of_mut!(PENDING)).take() else {
-        return false;
-    };
-    RESUMING.store(true, Ordering::Relaxed);
-    let dispatched = pending.poll();
-    RESUMING.store(false, Ordering::Relaxed);
-    settle(delivery, dispatched);
-    true
-}
-
-/// Root boundary only: resume the callback once its driver's next Call is held. It may wait
-/// for a request that only the root's outer loop finishes, so no timer need be due.
-pub(super) unsafe fn redrive_pending() -> usize {
-    if ready_receive_identity().is_none() { return 0; }
-    usize::from(resume_pending())
-}
-
-pub(super) unsafe fn ready_receive_identity() -> Option<u64> {
-    (&*core::ptr::addr_of!(PENDING)).as_ref()
-        .and_then(|(_, pending)| pending.ready_wait_identity())
-}
+/// One delivery at a time: root work that runs inside a callback must not begin another, whose
+/// unfinished pump would take this one's place in [`PENDING`].
+static DELIVERING: AtomicBool = AtomicBool::new(false);
 
 unsafe fn settle(delivery: Delivery, dispatched: ProjectionControl) {
     let result = match dispatched {
@@ -751,12 +781,12 @@ unsafe fn finish_target_report(ticket: u64) -> bool {
     true
 }
 
-unsafe fn wake_target_due() -> u64 {
+unsafe fn deliver_target(root: &RootRow) -> bool {
     let (ticket, pdo, devnode, cookie, completion, reporter_index,
         reporter_driver_id, reporter_domain, reporter_driver_object, completion_context) = {
         let reports = &mut *core::ptr::addr_of_mut!(TARGET_REPORTS);
         let Some(report) = reports.iter_mut().find(|row| row.state == EventState::Pending)
-            else { return 0; };
+            else { return false; };
         if hosted_pnp_manager_mut().devnode_identity_for_pdo(report.pdo.raw()) != Some(report.devnode) {
             report.next = report.subscribers.len();
         }
@@ -772,21 +802,22 @@ unsafe fn wake_target_due() -> u64 {
                     .iter_mut().find(|row| row.ticket == ticket) {
                     report.next += 1;
                 }
-                return 1;
+                return true;
             };
-        let Some(inst) = instance(instance_index) else { return 0; };
+        let Some(inst) = instance(instance_index) else { return false; };
+        if !device_projection_control_admissible(instance_index) { return false; }
         let size = (&*core::ptr::addr_of!(TARGET_REPORTS)).iter()
             .find(|row| row.ticket == ticket).expect("pending target report").notification.bytes().len();
         let Some(allocation) = hosted_instance_pool_alloc(inst, size as u64) else {
             // Resource failure precedes native entry. Leave the report pending for a later wake.
-            return 0;
+            return false;
         };
         let Some(exec) = component_pool_to_exec_va(inst.exec_pool_va, allocation, size as u64) else {
             let report = (&mut *core::ptr::addr_of_mut!(TARGET_REPORTS)).iter_mut()
                 .find(|row| row.ticket == ticket).expect("pending target report");
             report.delivery_allocation = Some((instance_index, allocation));
             report.state = EventState::Executing;
-            return 1;
+            return true;
         };
         {
             let report = (&*core::ptr::addr_of!(TARGET_REPORTS)).iter()
@@ -803,31 +834,32 @@ unsafe fn wake_target_due() -> u64 {
             report.delivery_allocation = Some((instance_index, allocation));
             report.state = EventState::Executing;
         }
-        let result = dispatch_device_projection_control_retained(
-            instance_index, driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-            callback, context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
+        let result = dispatch_device_projection_control_kept_at_root(
+            root, instance_index, driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
+            callback, context, crate::initial_system_driver_caller(),
         );
         settle(Delivery::Target { ticket, inst, allocation }, result);
-        return 1;
+        return true;
     }
     if completion == 0 {
-        return u64::from(finish_target_report(ticket));
+        return finish_target_report(ticket);
     }
-    let Some(inst) = instance(reporter_index) else { return 0; };
+    let Some(inst) = instance(reporter_index) else { return false; };
     if !inst.ready || inst.driver_id != reporter_driver_id
         || instance_domain_identity(inst) != Some(reporter_domain)
-        || inst.driver_object != reporter_driver_object || inst.exec_arg_va == 0 {
-        return 0;
+        || inst.driver_object != reporter_driver_object || inst.exec_arg_va == 0
+        || !device_projection_control_admissible(reporter_index) {
+        return false;
     }
     write_volatile((inst.exec_arg_va + ARG_EVENT_KIND) as *mut u32, DISPATCH_TARGET_COMPLETE);
     (&mut *core::ptr::addr_of_mut!(TARGET_REPORTS)).iter_mut()
         .find(|row| row.ticket == ticket).expect("pending target report").state = EventState::Executing;
-    let result = dispatch_device_projection_control_retained(
-        reporter_index, inst.driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-        completion, completion_context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
+    let result = dispatch_device_projection_control_kept_at_root(
+        root, reporter_index, inst.driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
+        completion, completion_context, crate::initial_system_driver_caller(),
     );
     settle(Delivery::TargetComplete { ticket }, result);
-    1
+    true
 }
 
 pub(crate) unsafe fn retire_domain(domain: HostedDomainIdentity) {

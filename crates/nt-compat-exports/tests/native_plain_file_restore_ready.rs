@@ -57,7 +57,8 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
         fixture.push('\n');
     }
     fixture.push_str("}\nimpl HostedPumpRestore {\n");
-    for signature in ["pub(super) fn child_work_identity(", "pub(super) unsafe fn retained_scheduler_restore(", "pub(super) unsafe fn ready_scheduler_restore("] {
+    for signature in ["pub(super) fn child_work_identity(", "pub(super) unsafe fn retained_scheduler_restore(", "pub(super) unsafe fn ready_scheduler_restore(",
+        "pub(super) unsafe fn ready_identity("] {
         fixture.push_str(&item(SCHEDULER, signature, "\n    }\n"));
         fixture.push('\n');
     }
@@ -247,7 +248,7 @@ impl HostedPumpRestore{
         Self::ParkedDispatchWait(pending)|Self::NestedAcknowledgedWait(pending)=>pending.retryable.then_some(pending.wait),
         _=>None}}
 }
-mod component_scheduler{pub(crate) fn service_wait_identity(wait:crate::Wait)->u64{wait.token}}
+fn service_wait_identity(wait:Wait)->u64{wait.token}
 struct NativeContinuation{pump:Option<HostedPumpRestore>}
 impl NativeContinuation{
     fn pending(&self)->&PendingSchedulerYield{

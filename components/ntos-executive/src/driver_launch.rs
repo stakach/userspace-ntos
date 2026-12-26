@@ -229,18 +229,18 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch and a parked notification once.
+/// dispatch once, and deliver PnP notifications.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
-        .saturating_add(hosted_driver_pnp_notification::redrive_pending())
+        .saturating_add(hosted_driver_pnp_notification::redrive())
 }
 
-/// The kept backend dispatches, and the notification, whose provider's next Call is already
-/// held.
+/// The kept backend dispatches whose provider's next Call is already held, and the next
+/// notification step.
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
-        hosted_driver_pnp_notification::ready_receive_identity()]
+        hosted_driver_pnp_notification::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
 
@@ -77186,6 +77186,24 @@ impl ProjectionBankAuthority<'_> {
     }
 }
 
+/// The driver's primary lane, if it is free for a control request.
+unsafe fn admit_device_projection_control(
+    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
+    let route = hosted_ingress_sources::primary_route(index)
+        .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+    }
+    // A parked IRP can retain this bank even while its lane is unbound. Do not
+    // write a projection request into that bank. Native admission still checks
+    // the exact physical Reply before entering the new component call.
+    bank_authority.check(index, sh)?;
+    Ok(route)
+}
+
 unsafe fn prepare_device_projection_control_for_instance(
     index: usize,
     driver_object: u64,
@@ -77201,17 +77219,7 @@ unsafe fn prepare_device_projection_control_for_instance(
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let sh = inst.exec_shared_va;
-    let route = hosted_ingress_sources::primary_route(index)
-        .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
-    match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
-        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
-    }
-    // A parked IRP can retain this bank even while its lane is unbound. Do not
-    // write a projection request into that bank. Native admission still checks
-    // the exact physical Reply before entering the new component call.
-    bank_authority.check(index, sh)?;
+    let route = admit_device_projection_control(index, sh, bank_authority)?;
     let exec_code_va = ExecVaWindow::try_for_instance(index)
         .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?.code_va;
     write_volatile((sh + SH_DRVOBJ) as *mut u64, driver_object);
@@ -77378,9 +77386,9 @@ impl PendingProjectionControl {
             PendingProjectionPump::Wall(kept) => kept.is_wall(),
         }
     }
-    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
+    pub(crate) unsafe fn ready_identity(&self) -> Option<u64> {
         match &self.pump {
-            PendingProjectionPump::Root(turn) => turn.ready_wait_identity(),
+            PendingProjectionPump::Root(turn) => turn.ready_identity(),
             PendingProjectionPump::Wall(_) => None,
         }
     }
@@ -77443,13 +77451,42 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     }
 }
 
-/// Where a dispatch waits when its driver parks in a wait of its own.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ParkedWait {
-    /// In this frame. The wait must not need the root's outer loop.
-    InPlace,
-    /// In the caller's row, which a root pass resumes once the driver's next Call is held.
-    KeptByOwner,
+/// Whether a control request can enter this driver now. A refusal here has no effect, so the
+/// owner of the request may ask again later.
+pub(crate) unsafe fn device_projection_control_admissible(index: usize) -> bool {
+    instance(index).is_some_and(|inst|
+        admit_device_projection_control(index, inst.exec_shared_va,
+            ProjectionBankAuthority::Independent).is_ok())
+}
+
+/// The same dispatch for a root row that keeps the callback wherever it stops, also in a wait
+/// of the driver's own. The row resumes it from a later root pass.
+pub(crate) unsafe fn dispatch_device_projection_control_kept_at_root(
+    row: &component_scheduler::service_continuation::RootRow,
+    index: usize,
+    driver_object: u64,
+    selector: u64,
+    pdo_object: u64,
+    previous_device_head: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+) -> ProjectionControl {
+    use component_scheduler::service_continuation::RootTurnProgress as Progress;
+    let (mut ch, sh) = match prepare_device_projection_control_for_instance(
+        index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
+    ) {
+        Ok(prepared) => prepared,
+        Err(status) => return ProjectionControl::Done(Err(status)),
+    };
+    ch.caps.parked_dispatch_yield = true;
+    let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
+    match component_scheduler::service_continuation::keep_at_root(row, pump) {
+        Progress::Finished(pr) | Progress::Fenced(pr) =>
+            ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
+        Progress::Pending(turn) =>
+            ProjectionControl::Pending(PendingProjectionControl {
+                pump: PendingProjectionPump::Root(turn), index, sh }),
+    }
 }
 
 /// The same dispatch for a root-level owner with a retained row: a pump still running in a
@@ -77461,17 +77498,15 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     pdo_object: u64,
     previous_device_head: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
-    parked: ParkedWait,
 ) -> ProjectionControl {
     use component_scheduler::service_continuation::ServicePump;
-    let (mut ch, sh) = match prepare_device_projection_control_for_instance(
+    let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
         ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
     };
-    ch.caps.parked_dispatch_yield = parked == ParkedWait::KeptByOwner;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
@@ -81740,14 +81775,9 @@ impl FileIrpPumpContinuation {
         self.child_step.is_some() || self.restore_retryable()
     }
 
-    /// What this continuation could run now, for the root's one-shot readiness observation: a
-    /// ready restore's generation, or the wait whose provider already sent its next Call.
+    /// What this continuation could run now, for the root's one-shot readiness observation.
     pub(super) unsafe fn ready_continuation_identity(&self) -> Option<u64> {
-        let pump = self.pump.as_ref()?;
-        if let Some((ticket, _)) = pump.ready_scheduler_restore() {
-            return Some(ticket.trace_selector().1);
-        }
-        pump.ready_service_wait().map(component_scheduler::service_wait_identity)
+        self.pump.as_ref()?.ready_identity()
     }
 
     /// Read-only phase of the native pump retained by this File dispatch.
