@@ -268,11 +268,8 @@ fn pinned_disk_native_imports_are_all_bound() {
         .split_once("\n        };")
         .expect("end of dependency import resolver")
         .0;
-    if dependency_resolver.contains("seh_unwind_va: Some(") {
-        bound.insert("RtlUnwindEx");
-    }
-    if dependency_resolver.contains("seh_legacy_unwind_va: Some(") {
-        bound.insert("RtlUnwind");
+    if dependency_resolver.contains("seh_linkage: *seh_linkage") {
+        bound.extend(nt_unwind::seh_linkage_image::KERNEL_EXPORTS);
     }
 
     let missing: Vec<_> = expected

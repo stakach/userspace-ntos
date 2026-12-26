@@ -22,6 +22,7 @@ nt-io-completion = { path = "../nt-io-completion" }
 nt-io-manager = { path = "../nt-io-manager" }
 nt-status = { path = "../nt-status" }
 nt-types = { path = "../nt-types" }
+nt-unwind = { path = "../nt-unwind" }
 nt-user-host = { path = "../nt-user-host" }
 nt-address-space = { path = "../nt-address-space" }
 nt-memory-manager = { path = "../nt-memory-manager" }

@@ -6097,10 +6097,6 @@ extern "win64" fn s_hosted_ke_query_performance_counter(frequency: *mut u64) -> 
     read_ordered_tsc()
 }
 
-extern "win64" fn s_probe_for_read(_address: u64, _length: u64, _alignment: u64) {}
-
-extern "win64" fn s_probe_for_write(_address: u64, _length: u64, _alignment: u64) {}
-
 extern "win64" fn s_c_specific_handler(
     exception_record: u64,
     establisher_frame: u64,
@@ -40629,14 +40625,6 @@ fn register_fsd_trampolines() -> bool {
         "KeReleaseSemaphore",
         s_ke_release_semaphore as *const () as usize as u64,
     );
-    reg.bind(
-        "ProbeForRead",
-        s_probe_for_read as *const () as usize as u64,
-    );
-    reg.bind(
-        "ProbeForWrite",
-        s_probe_for_write as *const () as usize as u64,
-    );
     // Se / Ob security helpers
     reg.bind(
         "IoGetFileObjectGenericMapping",
@@ -41189,9 +41177,7 @@ pub fn fsd_export_addr(dll: &str, name: &str) -> Option<u64> {
 
 struct HostedProviderImportResolver<'a> {
     thunks: Option<&'a mut HostedExecutableThunkWriter>,
-    seh_raise_va: Option<u64>,
-    seh_unwind_va: Option<u64>,
-    seh_legacy_unwind_va: Option<u64>,
+    seh_linkage: nt_unwind::seh_linkage_image::SehLinkageImage,
 }
 
 impl DriverImportResolver for HostedProviderImportResolver<'_> {
@@ -41200,14 +41186,10 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
         request: DriverImportRequest<'_>,
     ) -> Option<DriverImportResolution> {
         let _ = request.iat_slot_rva;
-        if hosted_kernel_provider_dll(request.dll) && request.name == "ExRaiseStatus" {
-            return Some(DriverImportResolution::DirectVa(self.seh_raise_va?));
-        }
-        if hosted_kernel_provider_dll(request.dll) && request.name == "RtlUnwindEx" {
-            return Some(DriverImportResolution::DirectVa(self.seh_unwind_va?));
-        }
-        if hosted_kernel_provider_dll(request.dll) && request.name == "RtlUnwind" {
-            return Some(DriverImportResolution::DirectVa(self.seh_legacy_unwind_va?));
+        if hosted_kernel_provider_dll(request.dll) {
+            if let Some(address) = self.seh_linkage.kernel_export(request.name) {
+                return Some(DriverImportResolution::DirectVa(address));
+            }
         }
         if hosted_dependency_provider_dll(request.dll) {
             if unsafe { hosted_provider_is_shared(request.dll) } {
@@ -45249,9 +45231,7 @@ unsafe fn load_hosted_dependency_images(
         let dep_run_va = run_va + dep_offset;
         let mut resolver = HostedProviderImportResolver {
             thunks: executable_thunks.as_deref_mut(),
-            seh_raise_va: Some(seh_linkage.raise_va),
-            seh_unwind_va: Some(seh_linkage.unwind_entry_va),
-            seh_legacy_unwind_va: Some(seh_linkage.legacy_unwind_va),
+            seh_linkage: *seh_linkage,
         };
         let (dep_entry_rva, dep_image_len) = load_pe_into(
             planned.src_va,
@@ -46008,9 +45988,7 @@ unsafe fn load_driver_reserved(
     let primary_rights = &mut rights[primary_frame_offset as usize..];
     let mut resolver = HostedProviderImportResolver {
         thunks: executable_thunk_writer.as_mut(),
-        seh_raise_va: Some(seh_linkage.raise_va),
-        seh_unwind_va: Some(seh_linkage.unwind_entry_va),
-        seh_legacy_unwind_va: Some(seh_linkage.legacy_unwind_va),
+        seh_linkage,
     };
     let (entry_rva, image_len) = load_pe_into(
         src_va,

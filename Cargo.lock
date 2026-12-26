@@ -261,6 +261,7 @@ dependencies = [
  "nt-status",
  "nt-syscall",
  "nt-types",
+ "nt-unwind",
  "nt-user-callback",
  "nt-user-host",
  "sha2",
