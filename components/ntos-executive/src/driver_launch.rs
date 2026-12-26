@@ -53387,6 +53387,7 @@ unsafe fn drain_hosted_pnp_completions() -> usize {
             | HostedPnpTransactionPhase::DetachedDispatchInFlight
             | HostedPnpTransactionPhase::DetachedAckInFlight
             | HostedPnpTransactionPhase::DetachedAckRetry
+            | HostedPnpTransactionPhase::DetachedDispatchRetry
             | HostedPnpTransactionPhase::Terminal
             | HostedPnpTransactionPhase::Indeterminate => {
                 index += 1;
@@ -53452,6 +53453,7 @@ pub(crate) unsafe fn observe_hosted_pnp_start(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpStartObservation::AwaitingCompletion)
@@ -53797,6 +53799,24 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
     }) {
         retry_hosted_detached_pnp_ack(irp_id);
     }
+    if hosted_pnp_transactions_mut().iter().any(|transaction| {
+        transaction.irp_id == irp_id
+            && transaction.minor == expected_minor
+            && transaction.phase == HostedPnpTransactionPhase::DetachedDispatchRetry
+    }) {
+        return Ok(match resend_hosted_pnp_lifecycle(irp_id)? {
+            HostedPnpLifecycleOutcome::Complete { driver_status } => {
+                HostedPnpLifecycleObservation::Terminal { driver_status }
+            }
+            HostedPnpLifecycleOutcome::Pending { .. }
+            | HostedPnpLifecycleOutcome::RepairRequired { .. } => {
+                HostedPnpLifecycleObservation::AwaitingCompletion
+            }
+            HostedPnpLifecycleOutcome::Indeterminate { transport_status, .. } => {
+                HostedPnpLifecycleObservation::Indeterminate { transport_status }
+            }
+        });
+    }
     let transactions = hosted_pnp_transactions_mut();
     let index = transactions
         .iter()
@@ -53828,6 +53848,7 @@ pub(crate) unsafe fn observe_hosted_pnp_lifecycle(
         | HostedPnpTransactionPhase::AwaitingCompletion
         | HostedPnpTransactionPhase::DetachedAckInFlight
         | HostedPnpTransactionPhase::DetachedAckRetry
+        | HostedPnpTransactionPhase::DetachedDispatchRetry
         | HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck
         | HostedPnpTransactionPhase::PostPublicationRepair => {
             Ok(HostedPnpLifecycleObservation::AwaitingCompletion)
@@ -56981,6 +57002,8 @@ enum HostedPnpTransactionPhase {
     AwaitingCompletion,
     DetachedAckInFlight,
     DetachedAckRetry,
+    /// The driver was busy and never saw the request, which stays ready to send.
+    DetachedDispatchRetry,
     LifecycleCommittedAwaitingAck,
     PostPublicationRepair,
     Terminal,
@@ -59457,6 +59480,7 @@ fn hosted_pnp_phase_code(phase: HostedPnpTransactionPhase) -> u64 {
         HostedPnpTransactionPhase::PostPublicationRepair => 9,
         HostedPnpTransactionPhase::Terminal => 10,
         HostedPnpTransactionPhase::Indeterminate => 11,
+        HostedPnpTransactionPhase::DetachedDispatchRetry => 12,
     }
 }
 
@@ -60114,6 +60138,7 @@ pub(crate) unsafe fn print_hosted_pnp_enumeration_evidence() {
             HostedPnpTransactionPhase::AwaitingCompletion => b"awaiting-completion",
             HostedPnpTransactionPhase::DetachedAckInFlight => b"detached-ack",
             HostedPnpTransactionPhase::DetachedAckRetry => b"detached-ack-retry",
+            HostedPnpTransactionPhase::DetachedDispatchRetry => b"detached-dispatch-retry",
             HostedPnpTransactionPhase::LifecycleCommittedAwaitingAck => b"lifecycle-ack",
             HostedPnpTransactionPhase::PostPublicationRepair => b"publication-repair",
             HostedPnpTransactionPhase::Indeterminate => b"indeterminate",
@@ -61233,6 +61258,12 @@ unsafe fn transition_hosted_pnp_transaction_phase(
         ) | (
             HostedPnpTransactionPhase::DetachedAckRetry,
             HostedPnpTransactionPhase::DetachedAckInFlight
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchInFlight,
+            HostedPnpTransactionPhase::DetachedDispatchRetry
+        ) | (
+            HostedPnpTransactionPhase::DetachedDispatchRetry,
+            HostedPnpTransactionPhase::DetachedDispatchInFlight
         ) | (
             HostedPnpTransactionPhase::Dispatching,
             HostedPnpTransactionPhase::PostPublicationRepair
@@ -79655,6 +79686,36 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
         }
     }
 
+    send_hosted_pnp_lifecycle(irp_id, prepared, detached_provider)
+}
+
+/// Send a lifecycle request again that its driver was too busy to take.
+unsafe fn resend_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
+    let transaction = hosted_pnp_transactions_mut()
+        .iter_mut()
+        .find(|transaction| transaction.irp_id == irp_id)
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    let provider = transaction
+        .detached_provider
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    match transaction.detached_owner.take() {
+        Some(HostedDetachedPnpOwner::Prepared(prepared)) => {
+            send_hosted_pnp_lifecycle(irp_id, prepared, provider)
+        }
+        owner => {
+            transaction.detached_owner = owner;
+            Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
+unsafe fn send_hosted_pnp_lifecycle(
+    irp_id: IrpId,
+    prepared: nt_io_manager::PreparedExternalPnpIrp,
+    detached_provider: HostedPnpPhysicalProvider,
+) -> Result<HostedPnpLifecycleOutcome, nt_status::NtStatus> {
     transition_hosted_pnp_transaction_phase(
         irp_id,
         HostedPnpTransactionPhase::DetachedDispatchInFlight,
@@ -79717,14 +79778,16 @@ pub(crate) unsafe fn dispatch_hosted_pnp_lifecycle_canonical(
     };
     let outcome = match finished {
         nt_io_manager::ExternalPnpFinishResult::Terminal(outcome) => outcome,
-        nt_io_manager::ExternalPnpFinishResult::NotEntered { status, prepared } => {
+        nt_io_manager::ExternalPnpFinishResult::NotEntered { prepared, .. } => {
             retain_hosted_detached_pnp_owner(irp_id, HostedDetachedPnpOwner::Prepared(prepared))
                 .expect("unentered hosted lifecycle lost its transaction");
-            set_hosted_pnp_indeterminate(irp_id, status)
-                .expect("unentered hosted lifecycle lost its transaction");
-            return Ok(HostedPnpLifecycleOutcome::Indeterminate {
+            transition_hosted_pnp_transaction_phase(
+                irp_id,
+                HostedPnpTransactionPhase::DetachedDispatchRetry,
+            )
+            .expect("unentered hosted lifecycle lost its transaction");
+            return Ok(HostedPnpLifecycleOutcome::Pending {
                 irp_id: irp_id.raw(),
-                transport_status: status,
             });
         }
         nt_io_manager::ExternalPnpFinishResult::Retained(retained) => {
