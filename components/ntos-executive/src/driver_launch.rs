@@ -643,6 +643,8 @@ mod hosted_driver_thread_hard_errors;
 mod hosted_driver_unload_safe_completion;
 #[path = "hosted_rtl_registry_create.rs"]
 mod hosted_rtl_registry_create;
+#[path = "hosted_driver_named_objects.rs"]
+pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
 #[path = "hosted_lane_dereference.rs"]
@@ -1893,6 +1895,7 @@ pub const FSD_SERVICE_DYNAMIC_OBJECT_DEREFERENCE_LABEL: u64 = hosted_driver_dyna
 pub const FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL: u64 = hosted_driver_ps_handle_reference::LABEL;
 pub const FSD_SERVICE_POFX_LABEL: u64 = hosted_driver_pofx::LABEL;
 pub const FSD_SERVICE_POWER_SETTING_LABEL: u64 = hosted_driver_power_setting::LABEL;
+pub const FSD_SERVICE_NAMED_OBJECT_LABEL: u64 = hosted_driver_named_objects::LABEL;
 pub const FSD_SERVICE_LUID_LABEL: u64 = hosted_driver_luid::LABEL;
 pub const FSD_SERVICE_HAL_BEEP_LABEL: u64 = hosted_driver_hal_beep::LABEL;
 pub const FSD_SERVICE_SPIN_WAIT_LABEL: u64 = hosted_driver_spin_wait::LABEL;
@@ -1955,6 +1958,7 @@ const _: () = {
         FSD_SERVICE_PS_HANDLE_REFERENCE_LABEL,
         FSD_SERVICE_POFX_LABEL,
         FSD_SERVICE_POWER_SETTING_LABEL,
+        FSD_SERVICE_NAMED_OBJECT_LABEL,
         FSD_SERVICE_LUID_LABEL,
         FSD_SERVICE_HAL_BEEP_LABEL,
         FSD_SERVICE_SPIN_WAIT_LABEL,
@@ -40221,6 +40225,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_thread_hard_errors::bind(reg);
     hosted_driver_unload_safe_completion::bind(reg);
     hosted_rtl_registry_create::bind(reg);
+    hosted_driver_named_objects::bind(reg);
     reg.bind(
         "KeInitializeEvent",
         s_ke_initialize_event as *const () as usize as u64,

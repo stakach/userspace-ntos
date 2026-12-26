@@ -40,6 +40,26 @@ const BOUND: &[(&str, &str, &str)] = &[
         "hosted_rtl_registry_create",
         include_str!("../../../components/ntos-executive/src/hosted_rtl_registry_create.rs"),
     ),
+    (
+        "ZwOpenEvent",
+        "hosted_driver_named_objects",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
+    ),
+    (
+        "ZwOpenSymbolicLinkObject",
+        "hosted_driver_named_objects",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
+    ),
+    (
+        "ZwQuerySymbolicLinkObject",
+        "hosted_driver_named_objects",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
+    ),
+    (
+        "ObQueryNameString",
+        "hosted_driver_named_objects",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
+    ),
 ];
 
 #[test]
