@@ -272,8 +272,8 @@ fn pinned_dxgkrnl_wow64_check_uses_exact_process_architecture_proof() {
     let adapter = include_str!("../../../components/ntos-executive/src/hosted_driver_process_bitness.rs");
     assert!(launch.contains("process_wow64_pointer")
         && launch.contains("original_thread")
-        && adapter.contains("provider_bugcheck"),
-        "the pinned NULL-IRP path must use the actual caller process and reject unsupported IRP provenance");
+        && adapter.contains("query_requestor("),
+        "the NULL form must use the actual caller process and an IRP its own requestor");
 }
 
 #[test]
