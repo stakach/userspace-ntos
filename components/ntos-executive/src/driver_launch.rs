@@ -10375,8 +10375,8 @@ unsafe fn forward_hosted_scsi(
 
 /// Foreign POWER dispatch retains the source IRP until its exact provider terminal and local
 /// completion callback both finish. The source adapter may defer an IoFreeIrp while pinned.
-/// Pass a power request or a bus relations query to a device that another driver owns. `Err` is
-/// a refusal: the lower driver was not entered and the IRP is as it was.
+/// Pass a power request, or a PnP request without pointers, to a device that another driver
+/// owns. `Err` is a refusal: the lower driver was not entered and the IRP is as it was.
 unsafe fn forward_hosted_lower_control(
     device: u64, irp: u64, next: u64, previous_location: u8,
 ) -> Result<i32, i32> {
@@ -10409,11 +10409,14 @@ unsafe fn forward_hosted_lower_control(
     Ok(status as u32 as i32)
 }
 
-unsafe fn is_bus_relations_query(major: u64, stack: u64) -> bool {
+/// Whether a PnP request can go to another driver's device as a control request.
+unsafe fn is_lower_pnp_control(major: u64, stack: u64) -> bool {
     let stack = read_unaligned(stack as *const nt_kernel_abi::IoStackLocation);
     major == IRP_MJ_PNP
-        && stack.minor_function == nt_pnp_abi::IRP_MN_QUERY_DEVICE_RELATIONS
-        && stack.parameters[0] as u32 == nt_pnp_abi::BUS_RELATIONS
+        && nt_io_manager::lower_control_request::LowerControlRequest::from_forwarded_stack(
+            &stack, 0, 0,
+        )
+        .is_some()
 }
 
 /// `NTSTATUS IofCallDriver(PDEVICE_OBJECT, PIRP)`.
@@ -10598,7 +10601,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         Ok(status) | Err(status) => status,
                     };
                 }
-                if is_bus_relations_query(major, next) {
+                if is_lower_pnp_control(major, next) {
                     if let Ok(status) =
                         forward_hosted_lower_control(device, irp, next, previous_location)
                     {
@@ -10857,10 +10860,12 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 return status;
             }
         }
-        if is_bus_relations_query(major, next) {
+        let mut lower_refusal = None;
+        if is_lower_pnp_control(major, next) {
             // A root bus device has no driver to forward to; the root answers for it below.
-            if let Ok(status) = forward_hosted_lower_control(device, irp, next, previous_location) {
-                return status;
+            match forward_hosted_lower_control(device, irp, next, previous_location) {
+                Ok(status) => return status,
+                Err(status) => lower_refusal = Some(status),
             }
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS as u64 {
@@ -11062,23 +11067,30 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             device,
         );
 
-        let (_, result, handled, _, _) = call_on4(
+        let (_, result, kind, _, _) = call_on4(
             (FSD_SERVICE_ROOT_PDO_PNP_LABEL << 12) | 2,
             device,
             forwarded_minor,
             0,
             0,
         );
-        let (status, root_pdo_handled) = (result as u32 as i32, handled != 0);
-        if root_pdo_handled {
+        let Some(root) =
+            nt_io_manager::lower_control_request::RootPdoAnswer::from_words(result, kind)
+        else {
+            crate::provider_bugcheck::report(
+                0xc4, [FSD_SERVICE_ROOT_PDO_PNP_LABEL, forwarded_minor, irp, kind]);
+        };
+        if let Some(answer) = root.settle(lower_refusal) {
             write_unaligned(
                 (irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32,
-                status,
+                answer.status.raw(),
             );
-            write_unaligned(
-                (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
-                0,
-            );
+            if let Some(information) = answer.information {
+                write_unaligned(
+                    (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
+                    information,
+                );
+            }
         }
         let completion_status =
             read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32);
@@ -65170,12 +65182,16 @@ pub(crate) fn service_hosted_root_pdo_pnp(
     pdo_object: u64,
     minor: u8,
     active_reply_cap: u64,
-) -> (i32, bool) {
+) -> nt_io_manager::lower_control_request::RootPdoAnswer {
+    use nt_io_manager::lower_control_request::RootPdoAnswer;
     let (instance, inst, device_id) =
-        match authenticated_hosted_root_pdo(ch, pdo_object, active_reply_cap) {
+        match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
             Ok(resolved) => resolved,
-            Err(status) => return (status.raw(), true),
+            Err(status) => return RootPdoAnswer::Handled(status.raw()),
         };
+    if unsafe { hosted_root_bus_mut().pdo(device_id) }.is_none() {
+        return RootPdoAnswer::NotRootDevice;
+    }
     let identity = HostedDomainIdentity {
         domain_id: nt_io_manager::HostedDomainId(inst.hosted_domain_id),
         cookie: inst.hosted_domain_cookie,
@@ -65192,11 +65208,11 @@ pub(crate) fn service_hosted_root_pdo_pnp(
         })
     };
     if !authorized {
-        return (nt_status::NtStatus::ACCESS_DENIED.raw(), true);
+        return RootPdoAnswer::Handled(nt_status::NtStatus::ACCESS_DENIED.raw());
     }
     match unsafe { hosted_root_bus_mut().dispatch_pnp_outcome(device_id, minor) } {
-        nt_root_bus::RootPdoPnpDispatch::Handled(status) => (status, true),
-        nt_root_bus::RootPdoPnpDispatch::Unhandled => (0, false),
+        nt_root_bus::RootPdoPnpDispatch::Handled(status) => RootPdoAnswer::Handled(status),
+        nt_root_bus::RootPdoPnpDispatch::Unhandled => RootPdoAnswer::Unhandled,
     }
 }
 

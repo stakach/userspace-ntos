@@ -67,7 +67,8 @@ impl CapturedLowerControl {
         if next != self.source_stack_address || stack.major_function != self.request.major()
             || stack.minor_function != self.request.minor()
             || stack.device_object.0 != self.target_address || stack.file_object.0 != 0
-            || LowerControlRequest::from_forwarded_stack(&stack, irp.io_status.status)
+            || LowerControlRequest::from_forwarded_stack(
+                &stack, irp.io_status.status, irp.io_status.information)
                 != Some(self.request)
             || current.major_function != self.request.major()
             || current.device_object.0 != self.upper_address
@@ -164,7 +165,8 @@ pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u6
             || stack.file_object.0 != 0 || target_address == 0 {
             return Err(CaptureError::InvalidTarget);
         }
-        let request = LowerControlRequest::from_forwarded_stack(&stack, irp.io_status.status)
+        let request = LowerControlRequest::from_forwarded_stack(
+                &stack, irp.io_status.status, irp.io_status.information)
             .ok_or(CaptureError::InvalidSource)?;
         let upper_address = current.device_object.0;
         let upper_device_id = io_manager_mut().hosted_device_by_identity(domain, upper_address)
