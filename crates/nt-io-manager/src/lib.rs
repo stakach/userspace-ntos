@@ -87,6 +87,7 @@ mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
 mod hosted_file_system_registry;
 pub mod volume_mount;
+pub mod shutdown_notification;
 pub mod hosted_pool_arena;
 pub mod hosted_pool_history;
 pub mod hosted_pool_range;
@@ -413,6 +414,7 @@ pub struct IoManager<P> {
     file_references: file_reference::FileReferenceStore,
     hosted_device_pointers: hosted_device_pointer::HostedDevicePointerStore,
     hosted_file_systems: hosted_file_system_registry::HostedFileSystemRegistry,
+    shutdown_notifications: shutdown_notification::ShutdownNotifications,
     files: GenStore<FileId, FileRecord>,
     irps: GenStore<IrpId, IrpRecord>,
     hosted_domains: GenStore<HostedDomainId, HostedDomainRecord>,
@@ -445,6 +447,7 @@ impl<P> IoManager<P> {
             file_references: file_reference::FileReferenceStore::default(),
             hosted_device_pointers: hosted_device_pointer::HostedDevicePointerStore::default(),
             hosted_file_systems: hosted_file_system_registry::HostedFileSystemRegistry::default(),
+            shutdown_notifications: shutdown_notification::ShutdownNotifications::default(),
             files: GenStore::new(),
             irps: GenStore::new(),
             hosted_domains: GenStore::new(),

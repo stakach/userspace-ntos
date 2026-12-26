@@ -4573,10 +4573,11 @@ impl FileSystem {
         )
     }
 
-    /// Watch a directory of this volume that a layered File has open. The caller ends the request
-    /// with [`Self::finish_directory_watch`] when that File is cleaned up.
+    /// Watch a directory of this volume that a layered File has open. The caller reports the
+    /// File's cleanup with [`Self::cleanup_directory_watch`].
     pub fn watch_directory(
         &mut self,
+        file: u64,
         directory: &str,
         completion_filter: u32,
         watch_tree: bool,
@@ -4584,7 +4585,12 @@ impl FileSystem {
         context: u64,
     ) -> Result<crate::DirectoryNotifyId, u32> {
         self.notifications
-            .watch(directory, completion_filter, watch_tree, buffer_length, context)
+            .watch(file, directory, completion_filter, watch_tree, buffer_length, context)
+    }
+
+    /// End every request of a layered File and drop the changes kept for it.
+    pub fn cleanup_directory_watch(&mut self, file: u64) {
+        self.notifications.cleanup_layered_file(file);
     }
 
     pub fn take_directory_watch(
