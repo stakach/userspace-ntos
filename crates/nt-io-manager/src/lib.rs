@@ -38,7 +38,9 @@ pub mod start_io_selection;
 pub mod start_io_native_transaction;
 pub mod device_power;
 pub mod power_irp_request;
-pub mod power_forward_cancel;
+pub mod lower_control_cancel;
+pub mod lower_control_turn;
+pub mod lower_control_request;
 mod device_file_name;
 mod device_reference;
 mod device_control;
@@ -55,7 +57,7 @@ mod driver_peer;
 mod ea;
 mod external_dispatch;
 pub mod fast_io;
-mod detached_external_power;
+mod detached_external_control;
 pub mod detached_file_irp;
 mod fault;
 mod file;
@@ -247,10 +249,10 @@ pub use external_dispatch::{
     PreparedExternalPnpIrp, PreparedExternalPnpRejection,
 };
 pub use completion_ack::CompletionAcknowledgement;
-pub use detached_external_power::{PreparedExternalPowerIrp, ExternalPowerRejection,
-    ExternalPowerInvocation, ExternalPowerReturn, RetainedExternalPower,
-    ExternalPowerFinishResult, ExternalPowerCompletionInvocation,
-    ExternalPowerCompletionReturn, ExternalPowerTerminalReceipt};
+pub use detached_external_control::{PreparedExternalControlIrp, ExternalControlRejection,
+    ExternalControlInvocation, ExternalControlReturn, RetainedExternalControl,
+    ExternalControlFinishResult, ExternalControlCompletionInvocation,
+    ExternalControlCompletionReturn, ExternalControlTerminalReceipt};
 pub use file::{CreateOptions, FileRecord, FileState, ShareAccess};
 pub use open::{InternalOpenProgress, RetainedInternalOpen};
 pub use file_mode::FileModeState;
@@ -1616,7 +1618,7 @@ mod tests {
     mod exact_external_pnp;
     mod detached_external_pnp;
     mod detached_external_pnp_completion;
-    mod detached_external_power_tests;
+    mod detached_external_control_tests;
     mod paging_read_timing;
     mod returned_completion;
 

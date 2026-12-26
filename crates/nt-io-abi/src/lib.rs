@@ -39,7 +39,7 @@ pub use wire::{
 };
 
 /// ABI version of this wire contract; bumped on any incompatible change.
-pub const IO_ABI_VERSION: u32 = 23;
+pub const IO_ABI_VERSION: u32 = 24;
 
 /// Root-authenticated `IrpDispatchRequest._reserved0` value for a canonical subsidiary File
 /// lifecycle IRP. Native retains an inline terminal until physical completion ACK.
@@ -234,6 +234,13 @@ pub const fn valid_initial_information(
     } else {
         initial_information == 0
     }
+}
+
+/// Only a PnP IRP names the status it starts with, and an IRP on its way to a driver is never
+/// `STATUS_PENDING`.
+pub const fn valid_pnp_initial_status(major: u8, initial_status: u32) -> bool {
+    const STATUS_PENDING: u32 = 0x103;
+    initial_status == 0 || major == major::IRP_MJ_PNP && initial_status != STATUS_PENDING
 }
 
 /// Whether native admission must seed the caller's output allocation. Nonbuffered device
@@ -728,7 +735,7 @@ mod tests {
 
     #[test]
     fn initial_information_wire_appends_scalar_without_moving_existing_fields() {
-        assert_eq!(IO_ABI_VERSION, 23);
+        assert_eq!(IO_ABI_VERSION, 24);
         assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 344);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, target_domain_id),
@@ -907,6 +914,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_pnp_irp_starts_with_a_status() {
+        assert!(valid_pnp_initial_status(major::IRP_MJ_PNP, 0));
+        assert!(valid_pnp_initial_status(major::IRP_MJ_PNP, 0xc000_00bb));
+        assert!(!valid_pnp_initial_status(major::IRP_MJ_PNP, 0x103));
+        assert!(valid_pnp_initial_status(major::IRP_MJ_POWER, 0));
+        assert!(!valid_pnp_initial_status(major::IRP_MJ_POWER, 0xc000_00bb));
     }
 
     #[test]
