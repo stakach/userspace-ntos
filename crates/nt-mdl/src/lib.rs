@@ -193,6 +193,8 @@ impl MdlReadLease {
 struct MdlRecord {
     id: u64,
     key: Option<MdlKey>,
+    /// The generation of the pool block that holds a keyed descriptor.
+    storage_generation: u64,
     generation: u32,
     /// Descriptor bytes accepted at allocation, before any partial bind.
     allocated_bytes: Option<u16>,
@@ -290,7 +292,13 @@ impl MdlRegistry {
         }
     }
 
-    fn allocate_record(&mut self, key: Option<MdlKey>, virtual_address: u64, length: u32) -> u64 {
+    fn allocate_record(
+        &mut self,
+        key: Option<MdlKey>,
+        storage_generation: u64,
+        virtual_address: u64,
+        length: u32,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let generation = self.next_gen;
@@ -298,6 +306,7 @@ impl MdlRegistry {
         self.mdls.push(MdlRecord {
             id,
             key,
+            storage_generation,
             generation,
             allocated_bytes: mdl_allocation_size(virtual_address, length),
             virtual_address,
@@ -313,23 +322,36 @@ impl MdlRegistry {
     /// `IoAllocateMdl` — register a single-buffer MDL over `[virtual_address,
     /// virtual_address+length)`. `ByteOffset` = low 12 bits of the address.
     pub fn allocate(&mut self, virtual_address: u64, length: u32) -> u64 {
-        self.allocate_record(None, virtual_address, length)
+        self.allocate_record(None, 0, virtual_address, length)
     }
 
     /// Register a driver-visible MDL under its authenticated hosted-domain identity.
+    ///
+    /// `storage_generation` identifies the live pool block at `key.component_va`. A driver may
+    /// free an MDL as plain pool, which retires the block without `IoFreeMdl`. A later block at
+    /// the same address therefore proves the earlier MDL is gone, and its row is retired here
+    /// unless a mapping or a retained reader still depends on it.
     pub fn register(
         &mut self,
         key: MdlKey,
+        storage_generation: u64,
         virtual_address: u64,
         length: u32,
     ) -> Result<u64, MdlError> {
-        if key.domain_id == 0 || key.domain_cookie == 0 || key.component_va == 0 {
+        if key.domain_id == 0
+            || key.domain_cookie == 0
+            || key.component_va == 0
+            || storage_generation == 0
+        {
             return Err(MdlError::InvalidKey);
         }
-        if self.find_key(key).is_some() {
-            return Err(MdlError::AlreadyExists);
+        if let Some(row) = self.find_key(key) {
+            if row.storage_generation == storage_generation {
+                return Err(MdlError::AlreadyExists);
+            }
+            self.free(row.id)?;
         }
-        Ok(self.allocate_record(Some(key), virtual_address, length))
+        Ok(self.allocate_record(Some(key), storage_generation, virtual_address, length))
     }
 
     pub fn id_for(&self, key: MdlKey) -> Option<u64> {
@@ -685,6 +707,9 @@ impl MdlRegistry {
 mod tests {
     use super::*;
 
+    /// The pool block generation backing the MDLs of tests that never reuse an address.
+    const STORAGE: u64 = 1;
+
     #[test]
     fn mdl_allocation_covers_exact_null_and_unaligned_page_spans() {
         assert_eq!(mdl_allocation_size(0, 1), Some(56));
@@ -781,23 +806,63 @@ mod tests {
         let mut r = MdlRegistry::new();
         let first = MdlKey::new(7, 11, 0x20_0100).unwrap();
         let replacement = MdlKey::new(7, 12, 0x20_0100).unwrap();
-        let first_id = r.register(first, 0x40_0123, 128).unwrap();
+        let first_id = r.register(first, STORAGE, 0x40_0123, 128).unwrap();
         assert_eq!(r.id_for(first), Some(first_id));
         assert_eq!(
-            r.register(first, 0x50_0000, 64),
+            r.register(first, STORAGE, 0x50_0000, 64),
             Err(MdlError::AlreadyExists)
         );
-        assert!(r.register(replacement, 0x50_0000, 64).is_ok());
+        assert!(r.register(replacement, STORAGE, 0x50_0000, 64).is_ok());
         r.free_key(first).unwrap();
         assert_eq!(r.id_for(first), None);
         assert!(r.id_for(replacement).is_some());
     }
 
     #[test]
+    fn reused_storage_retires_the_mdl_its_driver_freed_as_pool() {
+        // A driver may free an MDL with ExFreePool: the pool block goes, the row
+        // stays, and the next MDL lands on the same address.
+        let mut r = MdlRegistry::new();
+        let key = MdlKey::new(9, 5, 0x20_0100).unwrap();
+        let freed = r.register(key, 41, 0x40_0123, 128).unwrap();
+        r.build_for_nonpaged_key(key).unwrap();
+        assert_eq!(
+            r.register(key, 41, 0x50_0000, 64),
+            Err(MdlError::AlreadyExists)
+        );
+
+        let live = r.register(key, 42, 0x50_0000, 64).unwrap();
+        assert_ne!(freed, live);
+        assert_eq!(r.id_for(key), Some(live));
+        assert_eq!(r.virtual_address(freed), None);
+        assert_eq!(r.virtual_address(live), Some(0x50_0000));
+        assert!(!r.is_locked(live));
+        r.free_key(key).unwrap();
+        assert_eq!(r.id_for(key), None);
+    }
+
+    #[test]
+    fn reused_storage_never_retires_an_mdl_still_in_use() {
+        let mut r = MdlRegistry::new();
+        let key = MdlKey::new(9, 5, 0x20_0100).unwrap();
+        let mapped = r.register(key, 41, 0x40_0000, 128).unwrap();
+        r.build_for_nonpaged_key(key).unwrap();
+        r.add_mapping(mapped).unwrap();
+        assert_eq!(
+            r.register(key, 42, 0x50_0000, 64),
+            Err(MdlError::ActiveMappings)
+        );
+        assert_eq!(r.id_for(key), Some(mapped));
+        r.remove_mapping(mapped).unwrap();
+        assert!(r.register(key, 42, 0x50_0000, 64).is_ok());
+        assert_eq!(r.register(key, 0, 0x50_0000, 64), Err(MdlError::InvalidKey));
+    }
+
+    #[test]
     fn keyed_update_lock_and_free_preserve_mapping_rules() {
         let mut r = MdlRegistry::new();
         let key = MdlKey::new(2, 3, 0x20_0200).unwrap();
-        let id = r.register(key, 0x3000, 256).unwrap();
+        let id = r.register(key, STORAGE, 0x3000, 256).unwrap();
         r.update_key(key, 0x4123, 96).unwrap();
         assert_eq!(r.virtual_address(id), Some(0x4123));
         assert_eq!(r.byte_count(id), Some(96));
@@ -815,7 +880,7 @@ mod tests {
     fn unbound_transfer_packet_mdl_cannot_be_locked_before_partial_binding() {
         let mut registry = MdlRegistry::new();
         let key = MdlKey::new(2, 4, 0x20_0300).unwrap();
-        let id = registry.register(key, 0, 2 * 1024 * 1024).unwrap();
+        let id = registry.register(key, STORAGE, 0, 2 * 1024 * 1024).unwrap();
         assert_eq!(registry.virtual_address(id), Some(0));
         assert_eq!(
             registry.build_for_nonpaged_key(key),
@@ -826,7 +891,7 @@ mod tests {
         assert_eq!(registry.add_mapping(id), Err(MdlError::OutOfRange));
 
         let retired_shell = MdlKey::new(2, 4, 0x20_0400).unwrap();
-        registry.register(retired_shell, 0, 4096).unwrap();
+        registry.register(retired_shell, STORAGE, 0, 4096).unwrap();
         registry.free_key(retired_shell).unwrap();
 
         registry.update_key(key, 0x40_1000, 4096).unwrap();
@@ -840,8 +905,8 @@ mod tests {
         let mut registry = MdlRegistry::new();
         let source = MdlKey::new(7, 11, 0x20_1000).unwrap();
         let target = MdlKey::new(7, 11, 0x20_2000).unwrap();
-        registry.register(source, 0x40_0000, 8192).unwrap();
-        let target_id = registry.register(target, 0, 8192).unwrap();
+        registry.register(source, STORAGE, 0x40_0000, 8192).unwrap();
+        let target_id = registry.register(target, STORAGE, 0, 8192).unwrap();
         let shell_bytes = registry.allocated_bytes_for_key(target);
 
         assert_eq!(
@@ -868,11 +933,11 @@ mod tests {
         let target = MdlKey::new(7, 11, 0x20_2000).unwrap();
         let other_domain = MdlKey::new(7, 12, 0x20_3000).unwrap();
         let small_target = MdlKey::new(7, 11, 0x20_4000).unwrap();
-        registry.register(source, 0x40_0000, 8192).unwrap();
+        registry.register(source, STORAGE, 0x40_0000, 8192).unwrap();
         registry.build_for_nonpaged_key(source).unwrap();
-        registry.register(target, 0, 8192).unwrap();
-        registry.register(other_domain, 0, 8192).unwrap();
-        registry.register(small_target, 0, 4096).unwrap();
+        registry.register(target, STORAGE, 0, 8192).unwrap();
+        registry.register(other_domain, STORAGE, 0, 8192).unwrap();
+        registry.register(small_target, STORAGE, 0, 4096).unwrap();
 
         assert_eq!(
             registry.bind_partial_key(source, other_domain, 0x40_0000, 4096),
@@ -901,9 +966,9 @@ mod tests {
         let mut registry = MdlRegistry::new();
         let source = MdlKey::new(7, 11, 0x20_1000).unwrap();
         let target = MdlKey::new(7, 11, 0x20_2000).unwrap();
-        registry.register(source, 0x40_0000, 4096).unwrap();
+        registry.register(source, STORAGE, 0x40_0000, 4096).unwrap();
         registry.build_for_nonpaged_key(source).unwrap();
-        let target_id = registry.register(target, 0, 4096).unwrap();
+        let target_id = registry.register(target, STORAGE, 0, 4096).unwrap();
         registry
             .bind_partial_key(source, target, 0x40_0000, 4096)
             .unwrap();
@@ -917,7 +982,7 @@ mod tests {
         );
         registry.release_read_lease(lease).unwrap();
         registry.free_key(source).unwrap();
-        registry.register(source, 0x40_0000, 4096).unwrap();
+        registry.register(source, STORAGE, 0x40_0000, 4096).unwrap();
         registry.build_for_nonpaged_key(source).unwrap();
         assert!(!registry.is_locked(target_id));
         assert!(!registry.is_partial_key(target));
@@ -933,8 +998,8 @@ mod tests {
         let mut r = MdlRegistry::new();
         let old = MdlKey::new(9, 4, 0x200100).unwrap();
         let current = MdlKey::new(9, 5, 0x200100).unwrap();
-        let old_id = r.register(old, 0x1000, 64).unwrap();
-        r.register(current, 0x2000, 64).unwrap();
+        let old_id = r.register(old, STORAGE, 0x1000, 64).unwrap();
+        r.register(current, STORAGE, 0x2000, 64).unwrap();
         r.add_mapping(old_id).unwrap();
         assert_eq!(r.revoke_domain(9, 4), Err(MdlError::ActiveMappings));
         r.remove_mapping(old_id).unwrap();
@@ -947,7 +1012,7 @@ mod tests {
     fn read_lease_retains_exact_locked_range_until_release() {
         let mut r = MdlRegistry::new();
         let key = MdlKey::new(15, 7, 0x300100).unwrap();
-        let id = r.register(key, 0x8123, 128).unwrap();
+        let id = r.register(key, STORAGE, 0x8123, 128).unwrap();
         assert_eq!(r.acquire_read_lease(key, 4, 8), Err(MdlError::StaleId));
         r.build_for_nonpaged_key(key).unwrap();
         let lease = r.acquire_read_lease(key, 4, 8).unwrap();
@@ -975,8 +1040,8 @@ mod tests {
         let mut r = MdlRegistry::new();
         let key = MdlKey::new(20, 2, 0x400100).unwrap();
         let other_generation = MdlKey::new(20, 3, 0x400100).unwrap();
-        r.register(key, 0x10000, 32).unwrap();
-        r.register(other_generation, 0x20000, 32).unwrap();
+        r.register(key, STORAGE, 0x10000, 32).unwrap();
+        r.register(other_generation, STORAGE, 0x20000, 32).unwrap();
         r.build_for_nonpaged_key(key).unwrap();
         r.build_for_nonpaged_key(other_generation).unwrap();
         let first = r.acquire_read_lease(key, 0, 16).unwrap();
@@ -1000,8 +1065,8 @@ mod tests {
         let key = MdlKey::new(25, 9, 0x410000).unwrap();
         let mut first = MdlRegistry::new();
         let mut second = MdlRegistry::new();
-        first.register(key, 0x12000, 16).unwrap();
-        second.register(key, 0x12000, 16).unwrap();
+        first.register(key, STORAGE, 0x12000, 16).unwrap();
+        second.register(key, STORAGE, 0x12000, 16).unwrap();
         first.build_for_nonpaged_key(key).unwrap();
         second.build_for_nonpaged_key(key).unwrap();
         let first_lease = first.acquire_read_lease(key, 0, 8).unwrap();
@@ -1019,7 +1084,7 @@ mod tests {
     fn read_lease_rejects_offset_length_and_address_overflow() {
         let mut r = MdlRegistry::new();
         let key = MdlKey::new(30, 1, 0x500100).unwrap();
-        let id = r.register(key, u64::MAX - 3, 16).unwrap();
+        let id = r.register(key, STORAGE, u64::MAX - 3, 16).unwrap();
         r.build_for_nonpaged_key(key).unwrap();
         assert_eq!(r.validate_slice(id, u64::MAX, 8), Err(MdlError::OutOfRange));
         assert_eq!(r.acquire_read_lease(key, 0, 0), Err(MdlError::OutOfRange));

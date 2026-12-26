@@ -78,6 +78,25 @@ pub(super) fn note_refusal(instance: usize, mdl: u64, address: u64, length: u32,
     print_str(b"\n");
 }
 
+static ALLOCATION_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// `IoAllocateMdl` can only return NULL to its driver; name the reason. Runs in the driver's
+/// domain, so the bound is per driver.
+pub(super) fn note_allocation_refusal(mdl: u64, address: u64, length: u32, status: i32) {
+    if ALLOCATION_REFUSALS.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    print_str(b"[mdl-allocate-refused] mdl=0x");
+    print_hex64(mdl);
+    print_str(b" va=0x");
+    print_hex64(address);
+    print_str(b" bytes=");
+    print_u64(u64::from(length));
+    print_str(b" status=0x");
+    print_hex64(u64::from(status as u32));
+    print_str(b"\n");
+}
+
 /// Write the PFN array of the MDL at `mdl_exec` (the executive alias of a live pool allocation of
 /// `allocated` bytes) from its validated header, translating every page before writing any PFN.
 pub(super) unsafe fn populate(

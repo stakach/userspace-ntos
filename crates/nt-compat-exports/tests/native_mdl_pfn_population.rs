@@ -24,7 +24,9 @@ fn arm(operation: &str) -> &'static str {
 fn locked_and_nonpaged_mdls_record_pfns_before_registry_publication() {
     let build = arm("HOSTED_MDL_OP_BUILD_NONPAGED");
     let header = build.find("!= address & !0xfff").unwrap();
-    let populate = build.find("hosted_mdl_pfn::populate(instance_index, inst, mdl_exec, allocated)").unwrap();
+    let populate = build
+        .find("hosted_mdl_pfn::populate(instance_index, inst, mdl_exec, allocated)")
+        .unwrap();
     let publish = build.find(".build_for_nonpaged_key(key)").unwrap();
     assert!(header < populate && populate < publish);
 }
@@ -47,6 +49,20 @@ fn pfns_come_from_owned_frame_capabilities_not_driver_metadata() {
     assert!(PFN.contains("hosted_thread_resources::stack_page_physical("));
     assert!(PFN.contains("hosted_irq_lane_page_physical("));
     for driver_writable in ["hosted_component_physical_address", "FSD_DATA_PHYSICAL_MAP"] {
-        assert!(!PFN.contains(driver_writable), "{driver_writable} is driver-writable metadata");
+        assert!(
+            !PFN.contains(driver_writable),
+            "{driver_writable} is driver-writable metadata"
+        );
+    }
+}
+
+#[test]
+fn every_mdl_registration_names_the_pool_block_that_holds_it() {
+    let registrations: Vec<_> = LAUNCH.match_indices(".register(key,").collect();
+    assert_eq!(registrations.len(), 2, "native and projected MDLs");
+    for (at, _) in registrations {
+        assert!(LAUNCH[at..].starts_with(".register(key, storage, "));
+        let before = &LAUNCH[at.saturating_sub(400)..at];
+        assert!(before.contains("hosted_mdl_storage_generation(inst, "));
     }
 }

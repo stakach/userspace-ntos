@@ -1175,11 +1175,20 @@ fn prepare_dispatch_request(
     let mut request = hosted_irp_dispatch_request(
         instance_index, projection, input_len, output_len,
     )?;
-    if capture == ExternalFileIrpOutputCapture::BufferedDeviceControlCapacity {
-        request._reserved0 = nt_io_abi::IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY;
-        if !nt_io_abi::valid_buffered_output_capacity_dispatch(&request) {
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    let valid = match capture {
+        ExternalFileIrpOutputCapture::BufferedDeviceControlCapacity => {
+            request._reserved0 = nt_io_abi::IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY;
+            nt_io_abi::valid_buffered_output_capacity_dispatch(&request)
         }
+        // This owner copies the input back and acknowledges it when the control returns.
+        ExternalFileIrpOutputCapture::MethodNeitherInput => {
+            request._reserved0 = nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN;
+            nt_io_abi::valid_mutable_input_dispatch(&request)
+        }
+        _ => true,
+    };
+    if !valid {
+        return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
     let Some((route_instance, route_inst, device_object)) =
         hosted_driver_device_route_by_device_id_for_irp(

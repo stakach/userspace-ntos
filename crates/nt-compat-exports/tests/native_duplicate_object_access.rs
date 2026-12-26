@@ -126,11 +126,13 @@ fn a_missing_or_unresolved_target_is_reactos_no_target_handling() {
     assert!(cleared < nt.find("self.pm.resolve_process_handle(caller,args[0]").unwrap());
     // ObDuplicateObject with no target (:2297-2318): the source handle is referenced, then
     // DUPLICATE_CLOSE_SOURCE closes it and succeeds; otherwise STATUS_INVALID_PARAMETER.
-    assert!(nt.contains(&squash(
-        "None if options & DUPLICATE_CLOSE_SOURCE != 0 => self .pm \
-         .lookup_handle(source_pid, source_handle) .map(|_| None) .ok_or(STATUS_INVALID_HANDLE),"
-    )));
-    assert!(nt.contains(&squash("None => Err(STATUS_INVALID_PARAMETER),")));
+    // An invalid source is reported before the missing target.
+    let source = nt.find("letsource=self.pm.duplicate_source(source_pid,").unwrap();
+    let no_target = nt
+        .find(&squash("None if options & DUPLICATE_CLOSE_SOURCE != 0 => source.map(|_| None),"))
+        .unwrap();
+    assert!(source < no_target);
+    assert!(nt.contains(&squash("None => source.and(Err(STATUS_INVALID_PARAMETER)),")));
     assert!(!nt.contains("args[2]==0"), "TargetProcessHandle 0 is not a separate path");
     // TargetHandle is optional; a write fault closes the new handle.
     assert!(nt.contains(&squash("Ok(Some(handle)) if args[3] != 0 =>")));

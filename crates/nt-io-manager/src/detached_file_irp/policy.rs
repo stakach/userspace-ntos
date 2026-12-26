@@ -25,8 +25,8 @@ pub enum ExternalFileIrpDispatchPolicy {
     ScsiAtDevice,
 }
 
-/// The retained Type3InputBuffer return occupies one preallocated page in the provider.
-pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: usize = 4096;
+pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: usize =
+    nt_io_abi::MAX_MUTABLE_METHOD_NEITHER_INPUT as usize;
 
 impl ExternalFileIrpDispatchPolicy {
     pub const fn output_capture(self) -> ExternalFileIrpOutputCapture {

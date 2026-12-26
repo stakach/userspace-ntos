@@ -46,6 +46,8 @@ mod native_priority_by_class;
 mod native_thread_priority;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
+mod duplicate_source;
+pub use duplicate_source::DuplicateSource;
 mod native_object_compare;
 pub use native_object_compare::STATUS_NOT_SAME_OBJECT;
 mod next_object;
@@ -5752,6 +5754,8 @@ mod idle_process_tests;
 mod kernel_job_body_tests;
 #[cfg(test)]
 mod ps_object_security_tests;
+#[cfg(test)]
+mod duplicate_source_tests;
 #[cfg(test)]
 mod native_object_compare_tests;
 #[cfg(test)]

@@ -801,6 +801,8 @@ mod hosted_driver_range_list;
 mod hosted_driver_crt_memchr;
 #[path = "hosted_driver_crt_strchr.rs"]
 mod hosted_driver_crt_strchr;
+#[path = "hosted_driver_thread_teb.rs"]
+pub(crate) mod hosted_driver_thread_teb;
 #[path = "hosted_driver_affinity.rs"]
 pub(crate) mod hosted_driver_affinity;
 #[path = "hosted_driver_power_information.rs"]
@@ -1894,6 +1896,7 @@ pub const FSD_SERVICE_KMUTEX_LABEL: u64 = hosted_driver_kmutex::LABEL;
 pub const FSD_SERVICE_GUARDED_MUTEX_LABEL: u64 = hosted_driver_guarded_mutex::LABEL;
 pub const FSD_SERVICE_AFFINITY_LABEL: u64 = hosted_driver_affinity::LABEL;
 pub const FSD_SERVICE_POWER_INFORMATION_LABEL: u64 = hosted_driver_power_information::LABEL;
+pub const FSD_SERVICE_THREAD_TEB_LABEL: u64 = hosted_driver_thread_teb::LABEL;
 pub const FSD_SERVICE_WMI_LABEL: u64 = hosted_driver_wmi::LABEL;
 pub const FSD_SERVICE_FRAME_CHAIN_LABEL: u64 = hosted_driver_frame_capture::LABEL;
 pub(crate) const FSD_SERVICE_OBJECT_SECURITY_LABEL: u64 = hosted_driver_object_security::LABEL;
@@ -1953,6 +1956,9 @@ const _: () = {
         FSD_SERVICE_RTL_CREATE_USER_THREAD_LABEL,
         FSD_SERVICE_KMUTEX_LABEL,
         FSD_SERVICE_GUARDED_MUTEX_LABEL,
+        FSD_SERVICE_AFFINITY_LABEL,
+        FSD_SERVICE_POWER_INFORMATION_LABEL,
+        FSD_SERVICE_THREAD_TEB_LABEL,
         FSD_SERVICE_WMI_LABEL,
         FSD_SERVICE_FRAME_CHAIN_LABEL,
         FSD_SERVICE_OBJECT_SECURITY_LABEL,
@@ -11503,6 +11509,9 @@ extern "win64" fn s_io_allocate_mdl(
         };
         let mdl = pool_alloc(u64::from(mdl_bytes));
         if mdl == 0 {
+            hosted_mdl_pfn::note_allocation_refusal(
+                mdl, virtual_address, length, nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw(),
+            );
             return 0;
         }
         core::ptr::write_bytes(mdl as *mut u8, 0, usize::from(mdl_bytes));
@@ -11520,9 +11529,10 @@ extern "win64" fn s_io_allocate_mdl(
             (mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *mut u32,
             (virtual_address & 0xFFF) as u32,
         );
-        if hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64)
-            != STATUS_SUCCESS
-        {
+        let status =
+            hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64);
+        if status != STATUS_SUCCESS {
+            hosted_mdl_pfn::note_allocation_refusal(mdl, virtual_address, length, status);
             pool_free(mdl);
             return 0;
         }
@@ -19805,11 +19815,6 @@ fn current_ps_value(selector: u64) -> u64 {
     }
 }
 
-/// `PTEB PsGetCurrentThreadTeb()`.
-extern "win64" fn s_ps_get_current_thread_teb() -> u64 {
-    current_ps_value(5)
-}
-
 /// A malformed or uncertain system-thread publication cannot safely return to its caller.
 /// Use the existing provider PARK Call, which retains the exact lane's Reply at root.
 #[track_caller]
@@ -19987,27 +19992,41 @@ extern "win64" fn s_current_process() -> u64 {
 /// authenticate the retained physical route, dispatch, and actor independently of these writable
 /// bytes. Check stack geometry before touching GS because other component lanes use another layout.
 fn projected_current_thread_from_kpcr() -> Option<u64> {
+    let (layout, rsp) = hosted_kpcr_layout()?;
+    layout.read_projected_thread(rsp, |offset| unsafe { read_gs_word(offset) })
+}
+
+/// The KPCR page of the calling lane, when GS names it.
+fn current_hosted_kpcr() -> Option<u64> {
+    let (layout, rsp) = hosted_kpcr_layout()?;
+    layout.bound_kpcr(rsp, |offset| unsafe { read_gs_word(offset) })
+}
+
+#[inline(always)]
+fn hosted_kpcr_layout() -> Option<(nt_hosted_runtime::HostedCurrentThreadKpcr, u64)> {
     let rsp: u64;
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags));
     }
-    let layout = nt_hosted_runtime::HostedCurrentThreadKpcr::new(
+    nt_hosted_runtime::HostedCurrentThreadKpcr::new(
         FSD_STACK_VADDR, FSD_STACK_BYTES, FSD_KPCR_VA,
         FSD_WORKER_VADDR, FSD_WORKER_STRIDE, FSD_WORKER_STACK_FRAMES * 0x1000,
         FSD_WORKER_KPCR_OFFSET,
-    )?;
-    layout.read_projected_thread(rsp, |offset| {
-        let value: u64;
-        unsafe {
-            core::arch::asm!(
-                "mov {value}, qword ptr gs:[{offset}]",
-                value = out(reg) value,
-                offset = in(reg) offset,
-                options(nostack, preserves_flags, readonly),
-            );
-        }
-        value
-    })
+    )
+    .map(|layout| (layout, rsp))
+}
+
+/// The caller has proved that GS names a mapped KPCR page.
+#[inline(always)]
+unsafe fn read_gs_word(offset: u64) -> u64 {
+    let value: u64;
+    core::arch::asm!(
+        "mov {value}, qword ptr gs:[{offset}]",
+        value = out(reg) value,
+        offset = in(reg) offset,
+        options(nostack, preserves_flags, readonly),
+    );
+    value
 }
 
 extern "win64" fn s_current_thread() -> u64 {
@@ -26512,14 +26531,28 @@ fn hosted_dependent_mdl_key(owner: HostedProviderObjectOwner, component_va: u64)
     )
 }
 
+/// The generation of the live pool block that holds the MDL at `component_va`.
+unsafe fn hosted_mdl_storage_generation(inst: DriverInstance, component_va: u64) -> Option<u64> {
+    let mdl_exec = hosted_instance_pool_allocation_exec_if_live(
+        inst,
+        component_va,
+        nt_mdl::MDL_SIZE as u64,
+    )?;
+    let generation = read_volatile((mdl_exec - 8) as *const u64);
+    (generation != 0).then_some(generation)
+}
+
 unsafe fn register_hosted_projected_mdl(
+    inst: DriverInstance,
     key: MdlKey,
     data_component_va: u64,
     bytes: u64,
 ) -> Result<(), nt_status::NtStatus> {
     let length = u32::try_from(bytes).map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?;
+    let storage = hosted_mdl_storage_generation(inst, key.component_va)
+        .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
     hosted_mdl_registry_mut()
-        .register(key, data_component_va, length)
+        .register(key, storage, data_component_va, length)
         .and_then(|_| hosted_mdl_registry_mut().build_for_nonpaged_key(key))
         .map_err(hosted_mdl_status)
 }
@@ -27200,7 +27233,7 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_dependent_from_provider(
         );
     };
     if let Err(status) =
-        register_hosted_projected_mdl(dependent_key, dependent_data_component_va, bytes)
+        register_hosted_projected_mdl(dependent_inst, dependent_key, dependent_data_component_va, bytes)
     {
         return Err(retain_or_clear_failed_hosted_provider_ndis_buffer_construction(
             construction_index,
@@ -27366,7 +27399,7 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_provider_from_dependent(
         );
     };
     if let Err(status) =
-        register_hosted_projected_mdl(provider_key, provider_data_component_va, bytes)
+        register_hosted_projected_mdl(provider_inst, provider_key, provider_data_component_va, bytes)
     {
         return Err(retain_or_clear_failed_hosted_provider_ndis_buffer_construction(
             construction_index,
@@ -29085,6 +29118,7 @@ unsafe fn complete_provider_ndis_buffer_allocation(
         return;
     };
     if let Err(status) = register_hosted_projected_mdl(
+        dependent_inst,
         dependent_key,
         state.ndis_buffer_out_dependent_data_component_va,
         state.ndis_buffer_out_bytes,
@@ -40588,7 +40622,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "PsGetCurrentThreadTeb",
-        s_ps_get_current_thread_teb as *const () as usize as u64,
+        hosted_driver_thread_teb::ps_get_current_thread_teb as *const () as usize as u64,
     );
     reg.bind(
         "PsCreateSystemThread",
@@ -42122,7 +42156,8 @@ unsafe fn run_irp_with_bank(
                 || (request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB
                     && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                     && request.file_id == 0)
-                || nt_io_abi::valid_buffered_output_capacity_dispatch(&request)))
+                || nt_io_abi::valid_buffered_output_capacity_dispatch(&request)
+                || nt_io_abi::valid_mutable_input_dispatch(&request)))
         || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
             != (request.scsi_relation_generation != 0))
         || !nt_io_abi::valid_create_case_sensitive(request.major, request.create_case_sensitive)
@@ -43335,7 +43370,7 @@ unsafe fn run_irp_with_bank(
     }
 
     let mutable_input_reserved =
-        hosted_mutable_input_completion::eligible(major, control_method, inlen, outlen);
+        request._reserved0 == nt_io_abi::IRP_DISPATCH_MUTABLE_INPUT_RETURN;
     if mutable_input_reserved
         && !hosted_mutable_input_completion::reserve(
             canonical_irp_id,
@@ -72178,7 +72213,10 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             {
                 return STATUS_INVALID_PARAMETER;
             }
-            match hosted_mdl_registry_mut().register(key, virtual_address, length) {
+            let Some(storage) = hosted_mdl_storage_generation(inst, mdl) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            match hosted_mdl_registry_mut().register(key, storage, virtual_address, length) {
                 Ok(_) => STATUS_SUCCESS,
                 Err(error) => hosted_mdl_status(error).raw(),
             }
@@ -82276,7 +82314,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                         && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                         && request.file_id == 0
                         && request.scsi_relation_generation != 0)
-                    || nt_io_abi::valid_buffered_output_capacity_dispatch(request)))
+                    || nt_io_abi::valid_buffered_output_capacity_dispatch(request)
+                    || nt_io_abi::valid_mutable_input_dispatch(request)))
             || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
                 != (request.scsi_relation_generation != 0))
             || request.stack_count == 0
