@@ -1,7 +1,8 @@
-//! Exact source ownership for a file-less, buffered lower device-control IRP.
+//! Exact source ownership for a buffered lower device-control IRP.
 //!
 //! Class drivers can allocate their own IRP and SystemBuffer, then send it to a
-//! foreign PDO. Neither source pointer is meaningful in the provider domain.
+//! foreign PDO. Neither source pointer is meaningful in the provider domain. The IRP may name
+//! a File the source opened; the provider gets its own FILE_OBJECT for it.
 
 use super::*;
 use super::hosted_source_pool_memory::SourcePoolMemory;
@@ -40,6 +41,8 @@ pub(super) struct CapturedBufferedControl {
     stack_address: u64,
     target_address: u64,
     target: Option<HostedForwardTarget>,
+    file_address: u64,
+    file: Option<hosted_consumer_file_objects::ForwardFileOwner>,
     system_address: u64,
     system_identity: Option<SourcePoolAllocationIdentity>,
     request: BufferedControlRequest,
@@ -56,6 +59,13 @@ impl CapturedBufferedControl {
     pub(super) fn address(&self) -> u64 { self.allocation.component_address }
     pub(super) fn device_id(&self) -> nt_io_manager::DeviceId {
         self.target.as_ref().expect("retained target").device_id()
+    }
+    pub(super) fn file_id(&self) -> Option<nt_io_manager::FileId> {
+        self.file.as_ref().map(|file| file.file_id())
+    }
+    /// The device the forwarded request belongs to: the one its File was opened on.
+    pub(super) fn origin_device_id(&self) -> nt_io_manager::DeviceId {
+        self.file.as_ref().map_or_else(|| self.device_id(), |file| file.device_id())
     }
     pub(super) fn request(&self) -> BufferedControlRequest { self.request }
     pub(super) fn input(&self) -> &[u8] { &self.input }
@@ -75,6 +85,9 @@ impl CapturedBufferedControl {
         { return Err(CaptureError::InvalidSource); }
         self.target.as_ref().ok_or(CaptureError::InvalidTarget)?
             .validate(io_manager_mut()).map_err(|_| CaptureError::InvalidTarget)?;
+        if let Some(file) = &self.file {
+            file.validate().map_err(|_| CaptureError::InvalidSource)?;
+        }
         Ok(())
     }
 
@@ -89,7 +102,7 @@ impl CapturedBufferedControl {
         let control = stack.device_io_control();
         if stack.major_function != major::IRP_MJ_DEVICE_CONTROL
             || stack.device_object.0 != self.target_address
-            || stack.file_object.0 != 0
+            || stack.file_object.0 != self.file_address
             || control.io_control_code != self.request.code
             || control.input_buffer_length != self.request.input_len
             || control.output_buffer_length != self.request.output_len
@@ -168,6 +181,10 @@ impl CapturedBufferedControl {
             target.release(io_manager_mut()).map_err(|_| CaptureError::InvalidTarget)?;
             self.target = None;
         }
+        if let Some(file) = self.file.as_mut() {
+            file.release().map_err(|_| CaptureError::InvalidSource)?;
+            self.file = None;
+        }
         Ok(())
     }
 }
@@ -208,7 +225,6 @@ pub(super) unsafe fn capture(
         let control = stack.device_io_control();
         if stack.major_function != major::IRP_MJ_DEVICE_CONTROL
             || stack.device_object.0 != target_address
-            || stack.file_object.0 != 0
             || irp.mdl_address.0 != 0
             || control.io_control_code & 3 != ioctl::METHOD_BUFFERED
         { return Err(CaptureError::Unsupported); }
@@ -228,11 +244,23 @@ pub(super) unsafe fn capture(
             return Err(CaptureError::InvalidSource);
         }
         drop(memory);
-        let target = HostedForwardTarget::capture(io_manager_mut(), domain, target_address)
+        let mut target = HostedForwardTarget::capture(io_manager_mut(), domain, target_address)
             .map_err(|_| CaptureError::InvalidTarget)?;
+        let file_address = stack.file_object.0;
+        let file = match (file_address != 0)
+            .then(|| hosted_consumer_file_objects::capture_source_file(domain, file_address))
+            .transpose()
+        {
+            Ok(file) => file,
+            Err(_) => {
+                target.release(io_manager_mut()).expect("unentered buffered control target rollback");
+                return Err(CaptureError::InvalidSource);
+            }
+        };
         Ok(CapturedBufferedControl {
             instance_index: index, instance: inst, source: ticket, allocation,
-            stack_address, target_address, target: Some(target), system_address,
+            stack_address, target_address, target: Some(target), file_address, file,
+            system_address,
             system_identity: identity,
             request: BufferedControlRequest {
                 code: control.io_control_code,

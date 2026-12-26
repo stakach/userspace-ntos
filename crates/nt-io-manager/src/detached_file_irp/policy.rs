@@ -14,9 +14,9 @@ pub enum ExternalFileIrpDispatchPolicy {
     FileDeviceControl,
     /// A kernel File-less READ enters the exact authenticated Device object.
     ReadAtDevice,
-    /// Kernel File-less controls enter the exact Device and retain method-aware output capture.
+    /// Kernel controls enter the exact Device and retain method-aware output capture.
     DeviceControlAtDevice,
-    /// File-less buffered controls whose source caller copies the declared output capacity,
+    /// Kernel buffered controls whose source caller copies the declared output capacity,
     /// even when the driver's `IoStatus.Information` is zero.
     BufferedDeviceControlAtDevice,
     /// File-less METHOD_NEITHER control whose input bytes are modified by the driver.
@@ -66,13 +66,12 @@ impl ExternalFileIrpDispatchPolicy {
             }
         }
         if self == Self::BufferedDeviceControlAtDevice {
-            let eligible = request.file_id.is_none()
-                && matches!(&request.parameters,
-                    IoParameters::DeviceControl(p) | IoParameters::InternalDeviceControl(p)
-                        if nt_io_abi::ioctl::method(p.ioctl_code)
-                            == nt_io_abi::ioctl::METHOD_BUFFERED
-                            && p.input_len as usize == buffers.input().len()
-                            && p.output_len as usize == buffers.output().len());
+            let eligible = matches!(&request.parameters,
+                IoParameters::DeviceControl(p) | IoParameters::InternalDeviceControl(p)
+                    if nt_io_abi::ioctl::method(p.ioctl_code)
+                        == nt_io_abi::ioctl::METHOD_BUFFERED
+                        && p.input_len as usize == buffers.input().len()
+                        && p.output_len as usize == buffers.output().len());
             if !eligible {
                 return Err(NtStatus::INVALID_PARAMETER);
             }

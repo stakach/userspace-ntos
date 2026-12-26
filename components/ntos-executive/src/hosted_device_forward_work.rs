@@ -71,6 +71,19 @@ impl Source {
             Self::Read(source) => source.device_id(),
         }
     }
+    /// The File the request names; a READ here never has one.
+    fn file_id(&self) -> Option<nt_io_manager::FileId> {
+        match self {
+            Self::Control(source) => source.file_id(),
+            Self::Read(_) => None,
+        }
+    }
+    fn origin_device_id(&self) -> nt_io_manager::DeviceId {
+        match self {
+            Self::Control(source) => source.origin_device_id(),
+            Self::Read(source) => source.device_id(),
+        }
+    }
     fn output_len(&self) -> u32 {
         match self {
             Self::Control(source) => source.request().output_len,
@@ -411,8 +424,12 @@ impl Work {
             return true;
         }
         self.canonical_irp.is_some_and(|irp| {
-            completed_device_irp_exact(irp.raw(), self.source.major()).is_some()
+            self.completed(irp).is_some()
         })
+    }
+
+    unsafe fn completed(&self, irp: IrpId) -> Option<HostedCompletedDeviceControlIrp> {
+        completed_device_irp_exact(irp.raw(), self.source.major(), self.source.file_id())
     }
 
     unsafe fn actor_release(&mut self) -> Result<(), u32> {
@@ -492,7 +509,7 @@ impl Work {
                 let request = ExternalFileIrpRequest {
                     client: nt_types::ClientId(IO_MANAGER_COMPONENT_ID),
                     device_id: self.source.device_id(),
-                    file_id: None,
+                    file_id: self.source.file_id(),
                     user_data: 0,
                     requestor_tid: u64::from(self.caller.original_thread().thread_id()),
                     major,
@@ -558,10 +575,16 @@ impl Work {
 
     unsafe fn poll_provider(&mut self) {
         let Some(irp) = self.canonical_irp else { return; };
-        let Some(completion) = completed_device_irp_exact(irp.raw(), self.source.major()) else { return; };
+        let Some(completion) = self.completed(irp) else { return; };
+        let origin = self.source.origin_device_id();
+        let origin_driver = if origin == self.source.device_id() {
+            Some(self.provider_instance.driver_id)
+        } else {
+            io_manager_mut().device(origin).map(|device| device.driver_id.raw())
+        };
         if completion.client_id != IO_MANAGER_COMPONENT_ID
-            || completion.driver_id != self.provider_instance.driver_id
-            || completion.device_id != self.source.device_id().raw()
+            || Some(completion.driver_id) != origin_driver
+            || completion.device_id != origin.raw()
             || completion.requestor_tid != u64::from(self.caller.original_thread().thread_id())
             || completion.major != self.source.major()
             || !self.provider_exact()

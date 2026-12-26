@@ -398,14 +398,26 @@ pub(super) unsafe fn capture_forward_file(
     device_address: u64,
 ) -> Result<ForwardFileOwner, i32> {
     let id = row_for_pointer(domain, file_address).ok_or(STATUS_INVALID_HANDLE)?;
-    let owner = row(id);
-    let projection = owner.projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
-    if projection.pointer_reference_count() == 0
-        || projection
-            .related_device_address(io_manager_mut())
-            .map_err(|status| status.raw())?
-            != device_address
+    let projection = row(id).projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
+    if projection
+        .related_device_address(io_manager_mut())
+        .map_err(|status| status.raw())?
+        != device_address
     {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    capture_source_file(domain, file_address)
+}
+
+/// Capture a File the source driver holds a pointer reference to, whatever device its request
+/// goes to. `domain` is the source's authenticated domain.
+pub(super) unsafe fn capture_source_file(
+    domain: HostedDomainIdentity,
+    file_address: u64,
+) -> Result<ForwardFileOwner, i32> {
+    let id = row_for_pointer(domain, file_address).ok_or(STATUS_INVALID_HANDLE)?;
+    let projection = row(id).projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
+    if projection.pointer_reference_count() == 0 {
         return Err(STATUS_INVALID_HANDLE);
     }
     let identity = projection.identity();

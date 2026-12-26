@@ -588,8 +588,9 @@ impl<P: ObjectManagerPort> IoManager<P> {
         self.prepare_external_file_irp_owned_with_start(request, buffers, true)
     }
 
-    /// Prepare a File-less kernel IOCTL starting at the exact authenticated Device object,
-    /// matching `IoCallDriver(DeviceObject, Irp)` rather than entering attached devices above it.
+    /// Prepare a kernel IOCTL starting at the exact authenticated Device object, matching
+    /// `IoCallDriver(DeviceObject, Irp)` rather than entering attached devices above it. The
+    /// stack location may name a File that was opened on this device or on one below it.
     /// The caller owns Device authority; dispatch, copy, and ACK retain the ordinary detached
     /// manager-bound owners and must execute outside a manager borrow.
     pub fn prepare_external_device_control_irp_owned_at_device(
@@ -597,16 +598,14 @@ impl<P: ObjectManagerPort> IoManager<P> {
         request: ExternalFileIrpRequest,
         buffers: ExternalFileIrpBuffers,
     ) -> Result<PreparedExternalFileIrp, NtStatus> {
-        if request.file_id.is_some()
-            || !matches!(
-                (&request.parameters, request.major),
-                (IoParameters::DeviceControl(_), major::IRP_MJ_DEVICE_CONTROL)
-                    | (
-                        IoParameters::InternalDeviceControl(_),
-                        major::IRP_MJ_INTERNAL_DEVICE_CONTROL
-                    )
-            )
-        {
+        if !matches!(
+            (&request.parameters, request.major),
+            (IoParameters::DeviceControl(_), major::IRP_MJ_DEVICE_CONTROL)
+                | (
+                    IoParameters::InternalDeviceControl(_),
+                    major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+                )
+        ) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         self.prepare_external_file_irp_owned_with_start(request, buffers, true)
@@ -630,7 +629,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         &mut self,
         mut request: ExternalFileIrpRequest,
         buffers: ExternalFileIrpBuffers,
-        exact_device: bool,
+        mut exact_device: bool,
     ) -> Result<PreparedExternalFileIrp, NtStatus> {
         if !exact_device && (matches!(request.parameters, IoParameters::Scsi(_))
             || request.file_id.is_none() && matches!(request.parameters, IoParameters::Read(_)))
@@ -638,6 +637,14 @@ impl<P: ObjectManagerPort> IoManager<P> {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let (input, output, total) = validate_buffers(&request, &buffers)?;
+        if let Some(file_id) = request.file_id.filter(|_| exact_device) {
+            // The top of the File's own stack is where every request on the File starts. The
+            // request belongs to the File's device.
+            if self.related_device_for_file(file_id)? == request.device_id {
+                request.device_id = self.file(file_id).ok_or(NtStatus::INVALID_HANDLE)?.device_id;
+                exact_device = false;
+            }
+        }
         let device = self
             .device(request.device_id)
             .ok_or(NtStatus::INVALID_PARAMETER)?;

@@ -178,6 +178,32 @@ fn buffered_lower_control_retains_full_header_until_copy_and_ack() {
     assert_eq!(buffers.output(), header);
 }
 
+/// A driver may name the File it opened in the control it builds for that File's device, as the
+/// mount manager does (#1169).
+#[test]
+fn a_kernel_control_may_carry_the_file_opened_on_its_device() {
+    for policy in [ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
+        ExternalFileIrpDispatchPolicy::DeviceControlAtDevice]
+    {
+        let (mut f, lower, _, upper) = stack_fixture();
+        let file = read(&f).file_id;
+        assert!(file.is_some());
+        // The device of the File, or what `IoGetAttachedDeviceReference` returns for it.
+        for device_id in [f.device, upper] {
+            let request = ExternalFileIrpRequest { file_id: file, device_id, ..request(&f, 0, false) };
+            let prepared = policy.prepare(&mut f.io, request, control_buffers()).unwrap();
+            assert_eq!(prepared.route().device_id(), device_id);
+            assert_eq!(prepared.projection().file_id, file);
+            // The request still belongs to the device of the File.
+            assert_eq!(f.io.irp(prepared.irp_id()).unwrap().origin_device_id, f.device);
+            assert!(f.io.discard_prepared_external_file_irp(prepared).is_ok());
+        }
+        let request = ExternalFileIrpRequest { file_id: file, device_id: lower, ..request(&f, 0, false) };
+        assert_eq!(policy.prepare(&mut f.io, request, control_buffers()).err(),
+            Some(NtStatus::INVALID_HANDLE), "a File of another device");
+    }
+}
+
 #[test]
 fn capacity_capture_policy_rejects_other_methods_and_mismatched_lengths() {
     let mut f = fixture();
@@ -392,13 +418,12 @@ fn exact_middle_control_skips_upper_but_ordinary_preparation_keeps_top_routing()
 }
 
 #[test]
-fn exact_control_rejects_file_and_noncontrol_admission_before_retaining_irp() {
+fn exact_control_rejects_noncontrol_admission_before_retaining_irp() {
     let mut f = fixture();
-    for case in 0..7 {
+    for case in 1..7 {
         let mut request = request(&f, 0, false);
         let mut buffers = control_buffers();
         match case {
-            0 => request.file_id = Some(f.file),
             1 => request.major = major::IRP_MJ_FILE_SYSTEM_CONTROL,
             2 => request.major = major::IRP_MJ_INTERNAL_DEVICE_CONTROL,
             3 => request = create(&f, f.file),
