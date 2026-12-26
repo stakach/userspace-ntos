@@ -26512,14 +26512,28 @@ fn hosted_dependent_mdl_key(owner: HostedProviderObjectOwner, component_va: u64)
     )
 }
 
+/// The generation of the live pool block that holds the MDL at `component_va`.
+unsafe fn hosted_mdl_storage_generation(inst: DriverInstance, component_va: u64) -> Option<u64> {
+    let mdl_exec = hosted_instance_pool_allocation_exec_if_live(
+        inst,
+        component_va,
+        nt_mdl::MDL_SIZE as u64,
+    )?;
+    let generation = read_volatile((mdl_exec - 8) as *const u64);
+    (generation != 0).then_some(generation)
+}
+
 unsafe fn register_hosted_projected_mdl(
+    inst: DriverInstance,
     key: MdlKey,
     data_component_va: u64,
     bytes: u64,
 ) -> Result<(), nt_status::NtStatus> {
     let length = u32::try_from(bytes).map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?;
+    let storage = hosted_mdl_storage_generation(inst, key.component_va)
+        .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
     hosted_mdl_registry_mut()
-        .register(key, data_component_va, length)
+        .register(key, storage, data_component_va, length)
         .and_then(|_| hosted_mdl_registry_mut().build_for_nonpaged_key(key))
         .map_err(hosted_mdl_status)
 }
@@ -27200,7 +27214,7 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_dependent_from_provider(
         );
     };
     if let Err(status) =
-        register_hosted_projected_mdl(dependent_key, dependent_data_component_va, bytes)
+        register_hosted_projected_mdl(dependent_inst, dependent_key, dependent_data_component_va, bytes)
     {
         return Err(retain_or_clear_failed_hosted_provider_ndis_buffer_construction(
             construction_index,
@@ -27366,7 +27380,7 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_provider_from_dependent(
         );
     };
     if let Err(status) =
-        register_hosted_projected_mdl(provider_key, provider_data_component_va, bytes)
+        register_hosted_projected_mdl(provider_inst, provider_key, provider_data_component_va, bytes)
     {
         return Err(retain_or_clear_failed_hosted_provider_ndis_buffer_construction(
             construction_index,
@@ -29085,6 +29099,7 @@ unsafe fn complete_provider_ndis_buffer_allocation(
         return;
     };
     if let Err(status) = register_hosted_projected_mdl(
+        dependent_inst,
         dependent_key,
         state.ndis_buffer_out_dependent_data_component_va,
         state.ndis_buffer_out_bytes,
@@ -72178,9 +72193,18 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             {
                 return STATUS_INVALID_PARAMETER;
             }
-            match hosted_mdl_registry_mut().register(key, virtual_address, length) {
+            let Some(storage) = hosted_mdl_storage_generation(inst, mdl) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            match hosted_mdl_registry_mut().register(key, storage, virtual_address, length) {
                 Ok(_) => STATUS_SUCCESS,
-                Err(error) => hosted_mdl_status(error).raw(),
+                Err(error) => {
+                    let status = hosted_mdl_status(error);
+                    hosted_mdl_pfn::note_registration_refusal(
+                        instance_index, mdl, virtual_address, length, status,
+                    );
+                    status.raw()
+                }
             }
         }
         HOSTED_MDL_OP_BUILD_NONPAGED => {
