@@ -3,6 +3,9 @@
 //! incomplete pump and retire the provider (#494, boot 46333149783).
 //! An ACKed nested service wait must keep the same receive owner until its held
 //! next Call is ready (#593, boot 46787479846); it is not a parked-wait yield.
+//! A service that parks the dispatch's own Call stops the pump with neither a wall nor a
+//! yield. Passing that on as finished retired pnpcpu in the middle of two overlapping
+//! processor STARTs (#1153, boot 51879967526).
 
 use std::process::Command;
 
@@ -185,8 +188,21 @@ fn resumed_child_service_wait_remains_owned_by_its_file_row() {
         .replace("crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle", "Parent")
         .replace("unsafe fn entry_file_wait_current(", "fn entry_file_wait_current(")
         .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
+    let promote = SCHEDULER
+        .split_once("unsafe fn promote_parked_service_wait(")
+        .expect("shared parked service wait promotion")
+        .1
+        .split_once("\n}\n")
+        .expect("end of the promotion")
+        .0;
+    let promote = format!("fn promote_parked_service_wait({promote}\n}}")
+        .replace("crate::spawn_hosts::PumpResult", "PumpResult")
+        .replace("crate::spawn_hosts::PumpChannel", "Channel")
+        .replace("nt_component_suspension::peer_registry::PeerRoute", "Route")
+        .replace("crate::win32k_glue::ServiceWaitYield", "ServiceWait")
+        .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
     let fixture = format!(
-        "{SUPPORT}\n{exact}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
+        "{SUPPORT}\n{exact}\n{promote}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-nested-child-dispatch-wait-{}-{}",
@@ -256,8 +272,16 @@ struct PumpResult {
     scheduler_yielded: bool,
     completed: bool,
     reply_cap: u64,
+    service_deferred: bool,
 }
 impl PumpResult {
+    fn service_wait_deferred(&self) -> bool { self.service_deferred }
+    fn promote_deferred_service_wait(&mut self, wait: ServiceWait) -> bool {
+        if self.reply_cap != wait.reply { return false; }
+        self.service_deferred = false;
+        self.service_wait_yield = Some(wait);
+        self.is_service_wait_yield()
+    }
     fn is_service_wait_yield(&self) -> bool {
         self.reply_cap != 0 && self.service_wait_yield.is_some()
             && !self.nested_acknowledged_wait_yield
@@ -381,7 +405,8 @@ fn result(wait: ServiceWait) -> PumpResult {
     PumpResult { service_wait_yield: Some(wait), nested_acknowledged_wait_yield: false,
         nested_child_work: None,
         nested_restore_yield: None, nested_restore_quarantined: None,
-        scheduler_yielded: false, completed: false, reply_cap: wait.reply }
+        scheduler_yielded: false, completed: false, reply_cap: wait.reply,
+        service_deferred: false }
 }
 fn pending() -> PendingChildWorkRestore {
     PendingChildWorkRestore { mode: PendingReceiveMode::ChildWork,
@@ -399,6 +424,31 @@ fn classify_nested_ack(wait: ServiceWait, pending: PendingChildWorkRestore) -> H
     let mut result = result(wait);
     result.nested_acknowledged_wait_yield = true;
     classify(pending, result, channel, Route(7002))
+}
+/// The service parked the lane's own Call; the receive saw no wait, wall or completion.
+fn classify_deferred(reply: u64, pending: PendingChildWorkRestore) -> HostedPumpRestore {
+    let channel = pending.channel;
+    let mut result = result(ServiceWait { route: Route(7002), dispatch: dispatch(), reply, token: 0 });
+    result.service_wait_yield = None;
+    result.service_deferred = true;
+    classify(pending, result, channel, Route(7002))
+}
+#[test]
+fn a_wait_its_own_call_parked_is_a_receive_only_file_continuation() {
+    let HostedPumpRestore::ParkedDispatchWait(saved) = classify_deferred(79045, pending()) else {
+        panic!("a parked provider was passed on as a finished pump and retired");
+    };
+    assert_eq!(saved.wait,
+        ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 54 });
+    assert_eq!(saved.entered.channel.reply_cap, 79045);
+    assert!(saved.entered.result.is_service_wait_yield());
+}
+#[test]
+fn an_unproven_parked_call_stays_with_its_owner() {
+    let HostedPumpRestore::ChildWorkPending(saved) = classify_deferred(79046, pending()) else {
+        panic!("a Reply the parked wait does not own cannot finish or resume the pump");
+    };
+    assert!(!saved.retryable);
 }
 fn nested_pending() -> PendingChildWorkRestore {
     let mut pending = pending();
@@ -576,7 +626,8 @@ fn under_parent(ticket: u64, retained: bool) -> PendingChildWorkRestore {
         mode: PendingReceiveMode::ChildWork,
         result: PumpResult { service_wait_yield: None, nested_acknowledged_wait_yield: false,
             nested_child_work: None, nested_restore_yield: None, nested_restore_quarantined: None,
-            scheduler_yielded: false, completed: false, reply_cap: 79045 },
+            scheduler_yielded: false, completed: false, reply_cap: 79045,
+            service_deferred: false },
         channel: Channel { caps: Caps { parked_dispatch_yield: false,
                 nested_acknowledged_wait_yield: retained, kind: ReqKind::Irp,
                 entry_file_wait: None },

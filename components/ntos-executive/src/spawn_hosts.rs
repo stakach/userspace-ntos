@@ -2702,6 +2702,11 @@ impl PumpResult {
         self.provider_wait_request().is_some() || self.service_deferred
     }
 
+    /// A semantic service parked this dispatch's own Call before the shared receive saw a wait.
+    pub(crate) fn service_wait_deferred(&self) -> bool {
+        self.service_deferred && self.provider_wait_request().is_none()
+    }
+
     /// An entered hosted File service may stop on its own retained Call before the shared
     /// receive observes the wait. Promote that stop only after the ingress owner proves the
     /// exact parked route, dispatch, Reply and token. The resulting receive continuation never
@@ -2710,7 +2715,7 @@ impl PumpResult {
         &mut self,
         wait: crate::win32k_glue::ServiceWaitYield,
     ) -> bool {
-        if !self.service_deferred || self.provider_wait_request().is_some()
+        if !self.service_wait_deferred()
             || self.service_wait_yield.is_some()
             || self.refused_before_entry || self.wall_label != 0 || self.wall_exception != 0
             || self.reply_cap == 0 || self.reply_cap != wait.reply || wait.token == 0
