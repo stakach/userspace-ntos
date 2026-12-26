@@ -902,6 +902,8 @@ mod hosted_driver_kmutex;
 mod hosted_dependency_initialize;
 #[path = "hosted_driver_ctype.rs"]
 mod hosted_driver_ctype;
+#[path = "hosted_driver_resource.rs"]
+mod hosted_driver_resource;
 #[path = "hosted_driver_fast_mutex.rs"]
 mod hosted_driver_fast_mutex;
 #[path = "hosted_driver_guarded_mutex.rs"]
@@ -16206,21 +16208,6 @@ extern "win64" fn s_ex_queue_work_item(work_item: u64, _queue_type: u32) {
     }
 }
 
-/// `NTSTATUS ExInitializeResourceLite(PERESOURCE)` / `void KeInitializeSpinLock(PKSPIN_LOCK)` /
-/// `KeInitializeEvent` / timers / DPCs — zero a small struct + return success. Single-threaded host.
-extern "win64" fn s_init_small_struct(p: u64) -> i32 {
-    if p != 0 {
-        unsafe {
-            let mut i = 0u64;
-            while i < 0x38 {
-                write_unaligned((p + i) as *mut u64, 0);
-                i += 8;
-            }
-        }
-    }
-    0
-}
-
 #[inline]
 unsafe fn hosted_current_irql() -> u8 {
     if let Some((arena, identity, _, _, _)) = hosted_irq_lane_context() {
@@ -18880,30 +18867,6 @@ extern "win64" fn s_ke_flush_queued_dpcs() {
             hosted_irq_lane_protocol_fault(FSD_SERVICE_FLUSH_DPCS_LABEL);
         }
     }
-}
-
-/// `BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE, BOOLEAN Wait)` /
-/// `ExAcquireResourceSharedLite` — uncontended single-threaded host: always granted.
-extern "win64" fn s_acquire_resource(_res: u64, _wait: u64) -> u64 {
-    1 // TRUE — acquired
-}
-/// `void ExReleaseResourceLite(PERESOURCE)` / `ExReleaseResourceForThreadLite` — no-op.
-extern "win64" fn s_release_resource(_res: u64) {}
-
-/// `PVOID ExEnterCriticalRegionAndAcquireResourceExclusive(PERESOURCE)`.
-extern "win64" fn s_ex_enter_critical_region_and_acquire_resource_exclusive(res: u64) -> u64 {
-    let _ = s_acquire_resource(res, 1);
-    0
-}
-
-/// `VOID ExReleaseResourceAndLeaveCriticalRegion(PERESOURCE)`.
-extern "win64" fn s_ex_release_resource_and_leave_critical_region(res: u64) {
-    s_release_resource(res);
-}
-
-/// `BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE)`.
-extern "win64" fn s_ex_is_resource_acquired_exclusive_lite(_res: u64) -> u8 {
-    1
 }
 
 /// A GENERAL_LOOKASIDE default allocate callback.
@@ -39794,44 +39757,7 @@ fn register_fsd_trampolines() -> bool {
         "RtlDeleteElementGenericTable",
         s_rtl_delete_element_generic_table as *const () as usize as u64,
     );
-    // ERESOURCE acquire/release (uncontended single-threaded host)
-    reg.bind(
-        "ExAcquireResourceExclusiveLite",
-        s_acquire_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExAcquireResourceSharedLite",
-        s_acquire_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExAcquireSharedStarveExclusive",
-        s_acquire_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExAcquireSharedWaitForExclusive",
-        s_acquire_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExReleaseResourceLite",
-        s_release_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExReleaseResourceForThreadLite",
-        s_release_resource as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExEnterCriticalRegionAndAcquireResourceExclusive",
-        s_ex_enter_critical_region_and_acquire_resource_exclusive as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExReleaseResourceAndLeaveCriticalRegion",
-        s_ex_release_resource_and_leave_critical_region as *const () as usize as u64,
-    );
-    reg.bind(
-        "ExIsResourceAcquiredExclusiveLite",
-        s_ex_is_resource_acquired_exclusive_lite as *const () as usize as u64,
-    );
-    reg.bind("ExDeleteResourceLite", s_zero as *const () as usize as u64);
+    hosted_driver_resource::bind(reg);
     reg.bind(
         "ExQueryDepthSList",
         s_ex_query_depth_slist as *const () as usize as u64,
@@ -40153,10 +40079,6 @@ fn register_fsd_trampolines() -> bool {
         s_ex_queue_work_item as *const () as usize as u64,
     );
     // small-struct init (spinlock/event/timer/dpc/mutex/semaphore/ERESOURCE init)
-    reg.bind(
-        "ExInitializeResourceLite",
-        s_init_small_struct as *const () as usize as u64,
-    );
     reg.bind(
         "KeInitializeSpinLock",
         hosted_driver_spin_lock::initialize as *const () as usize as u64,
