@@ -440,7 +440,6 @@ static SET_WINDOW_POS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static DEFER_WINDOW_POS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static GET_ATOM_NAME_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static SESSION_ATOM_NAME_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
-static SESSION_BUILTIN_CLASS_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
 static DEF_SET_TEXT_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static SET_CURSOR_ICON_DATA_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -12270,47 +12269,32 @@ unsafe fn capture_cursor_counted_string(
     decode_utf16(&bytes[..length], units).map(CapturedCursorString::Text)
 }
 
-unsafe fn staged_class_name_identity(
+/// The captured text of a staged class name. An integer atom has no text to remember.
+unsafe fn staged_class_atom_name(
     descriptor: u64,
     staged_buffer: u64,
     buffer_cap: u64,
-    allow_none: bool,
-) -> Option<(
-    nt_kernel_exec::user_class::ClassNameIdentity,
-    Option<CapturedClassAtomName>,
-)> {
-    use nt_kernel_exec::user_class::{ClassNameIdentity, CLASS_ATOM_NAME_CAP};
+) -> Option<CapturedClassAtomName> {
+    use nt_kernel_exec::user_class::CLASS_ATOM_NAME_CAP;
     use nt_kernel_exec::user_cursor::{
         decode_utf16, parse_string_descriptor, CursorStringDescriptor, CURSOR_TEXT_CAP,
     };
 
     let mut raw = [0u8; 16];
     core::ptr::copy_nonoverlapping(descriptor as *const u8, raw.as_mut_ptr(), raw.len());
-    let length = u16::from_le_bytes([raw[0], raw[1]]);
-    let buffer = u64::from_le_bytes(raw[8..16].try_into().ok()?);
-    if allow_none && length == 0 && buffer == 0 {
-        return Some((ClassNameIdentity::none(), None));
+    let CursorStringDescriptor::Text { byte_len, buffer } = parse_string_descriptor(&raw, true)?
+    else {
+        return None;
+    };
+    if buffer != staged_buffer || (byte_len as u64).checked_add(2)? > buffer_cap {
+        return None;
     }
-    match parse_string_descriptor(&raw, true)? {
-        CursorStringDescriptor::Atom(atom) => Some((ClassNameIdentity::atom(atom), None)),
-        CursorStringDescriptor::Text { byte_len, buffer } => {
-            if buffer != staged_buffer || (byte_len as u64).checked_add(2)? > buffer_cap {
-                return None;
-            }
-            let bytes = core::slice::from_raw_parts(buffer as *const u8, byte_len);
-            let mut captured = [0u16; CURSOR_TEXT_CAP];
-            let len = decode_utf16(bytes, &mut captured)?;
-            let identity = ClassNameIdentity::name(&captured[..len])?;
-            let atom_name = if len <= CLASS_ATOM_NAME_CAP {
-                let mut units = [0u16; CLASS_ATOM_NAME_CAP];
-                units[..len].copy_from_slice(&captured[..len]);
-                Some(CapturedClassAtomName { len, units })
-            } else {
-                None
-            };
-            Some((identity, atom_name))
-        }
-    }
+    let bytes = core::slice::from_raw_parts(buffer as *const u8, byte_len);
+    let mut captured = [0u16; CURSOR_TEXT_CAP];
+    let len = decode_utf16(bytes, &mut captured)?;
+    let mut units = [0u16; CLASS_ATOM_NAME_CAP];
+    units.get_mut(..len)?.copy_from_slice(&captured[..len]);
+    Some(CapturedClassAtomName { len, units })
 }
 
 unsafe fn capture_cursor_identity_key(
@@ -12683,30 +12667,6 @@ unsafe fn stage_cursor_icon_data_args(
     }
 
     Some((staged_module, staged_resource, base, stage))
-}
-
-unsafe fn capture_builtin_class_key(
-    graph: CapturedRegisterClassGraph,
-    class_name: CapturedStringArg,
-    class_version: CapturedStringArg,
-    fn_id: u32,
-    flags: u32,
-) -> Option<nt_kernel_exec::user_class::BuiltinClassKey> {
-    use nt_kernel_exec::user_class::{BuiltinClassKey, WNDCLASSEXW_SIZE};
-
-    let mut wnd = [0u8; WNDCLASSEXW_SIZE];
-    core::ptr::copy_nonoverlapping(graph.wnd as *const u8, wnd.as_mut_ptr(), wnd.len());
-    let class_name = staged_class_name_identity(
-        class_name.desc, class_name.desc + 0x20, RC_ARG_BUF_CAP, false,
-    )?.0;
-    let class_version = staged_class_name_identity(
-        class_version.desc, class_version.desc + 0x20, RC_ARG_BUF_CAP, false,
-    )?.0;
-    let menu_name = staged_class_name_identity(
-        graph.menu_desc, graph.menu_buffer,
-        RC_ARG_CAPTURE_SLOT - RC_CLASS_MENU_BUF_OFF, true,
-    )?.0;
-    BuiltinClassKey::decode(&wnd, class_name, class_version, menu_name, fn_id, flags)
 }
 
 /// Initialize the live executive once and service its hosted processes, starting with the primary

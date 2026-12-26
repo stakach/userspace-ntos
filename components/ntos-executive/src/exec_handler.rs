@@ -8095,30 +8095,6 @@ impl ExecNtHandler {
         self.win32k_session.record_userinit_cursor_hit(handle);
     }
 
-    pub(crate) fn observe_builtin_class_atom(
-        &mut self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-        atom: u16,
-    ) {
-        self.win32k_session.observe_builtin_class(key, atom);
-    }
-
-    pub(crate) fn lookup_builtin_class_atom(
-        &mut self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-    ) -> Option<u16> {
-        self.win32k_session.lookup_builtin_class(key)
-    }
-
-    pub(crate) fn record_userinit_builtin_class_hit(&mut self, fn_id: u32, atom: u16) {
-        self.win32k_session
-            .record_userinit_builtin_class_hit(fn_id, atom);
-    }
-
-    pub(crate) fn record_userinit_builtin_class_miss(&mut self) {
-        self.win32k_session.record_userinit_builtin_class_miss();
-    }
-
     pub(crate) fn observe_class_atom_name(&mut self, atom: u16, units: &[u16]) -> bool {
         self.win32k_session.observe_class_atom_name(atom, units)
     }
