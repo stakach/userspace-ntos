@@ -35,6 +35,8 @@ pub use fresh_hosted_thread::FreshHostedThreadPreparation;
 #[cfg(test)]
 mod fresh_hosted_thread_tests;
 pub use initial_thread_creation::InitialThreadCreationPlan;
+mod irp_requestor_query;
+pub use irp_requestor_query::IrpRequestorQuery;
 pub mod native_handle;
 mod native_font_mitigation;
 mod native_object_handle_flags;

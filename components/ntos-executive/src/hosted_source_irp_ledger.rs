@@ -2671,7 +2671,11 @@ pub(super) fn query_checked_requestor_process(
     instance_index: usize,
     inst: DriverInstance,
     irp: u64,
+    query: u64,
 ) -> (i32, u64) {
+    let Some(query) = nt_process::IrpRequestorQuery::from_raw(query) else {
+        return (STATUS_INVALID_PARAMETER, 0);
+    };
     let (requestor_guard, reference, apc_environment) = {
         let Some(domain) = instance_domain_identity(inst) else {
             return (STATUS_INVALID_HANDLE, 0);
@@ -2721,9 +2725,11 @@ pub(super) fn query_checked_requestor_process(
     let result = match reference {
         Some(reference) => unsafe {
             crate::service_sec_image::with_provider_process_manager(|pm| {
-                reference.checked_process_body_for_apc_environment(pm, apc_environment)
+                let process =
+                    reference.checked_process_body_for_apc_environment(pm, apc_environment)?;
+                query.answer(pm, process)
             })
-        }.map(|process| process.unwrap_or(0)),
+        },
         None => Ok(0),
     };
     drop(requestor_guard);
@@ -3108,12 +3114,12 @@ pub(super) fn service(
         return (STATUS_INVALID_HANDLE, 0, 0);
     }
     match op {
-        QUERY_REQUESTOR_PROCESS if bytes == 0 && stack_count == 0 => {
+        QUERY_REQUESTOR_PROCESS if stack_count == 0 => {
             if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
                 return (STATUS_INVALID_HANDLE, 0, 0);
             }
             let (status, process) =
-                query_checked_requestor_process(instance_index, inst, component_address);
+                query_checked_requestor_process(instance_index, inst, component_address, bytes);
             (status, process, 0)
         }
         BIND_REQUESTOR if stack_count == 0 => {

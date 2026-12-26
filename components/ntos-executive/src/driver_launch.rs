@@ -1129,6 +1129,7 @@ use nt_kernel_exec::{
     InterruptMode as KernelInterruptMode, InterruptRundownState, InterruptScan,
     InterruptScanProgress, HOSTED_DRIVER_THREAD_HANDLE_BASE, SEMAPHORE_OBJECT,
 };
+use nt_process::IrpRequestorQuery;
 use nt_resource_manager::{
     HalError, MemoryResourceDelegation, PortResourceDelegation, ResourceManager, ResourceOwner,
 };
@@ -20054,12 +20055,12 @@ extern "win64" fn s_io_thread_to_process(thread: u64) -> u64 {
 
 /// The source owner validates the exact packet generation and retained thread/process reference.
 /// An IRQ lane uses its typed arena service; it cannot send the primary source label.
-fn query_checked_requestor_process(irp: u64) -> u64 {
+fn query_requestor(irp: u64, query: IrpRequestorQuery) -> u64 {
     unsafe {
         match hosted_irq_lane_request(
             nt_hosted_runtime::HostedIrqServiceKind::QueryIrpRequestorProcess,
             FSD_SERVICE_SOURCE_IRP_LABEL,
-            &[irp],
+            &[irp, query as u64],
         ) {
             Some(result) if result.value_count == 1 && result.status == STATUS_SUCCESS => {
                 return result.values[0];
@@ -20069,7 +20070,7 @@ fn query_checked_requestor_process(irp: u64) -> u64 {
         }
         let (label, status, process, _, _) = call_on4(
             (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-            hosted_source_irp_ledger::QUERY_REQUESTOR_PROCESS, irp, 0, 0,
+            hosted_source_irp_ledger::QUERY_REQUESTOR_PROCESS, irp, query as u64, 0,
         );
         if label == 0 && status as u32 as i32 == STATUS_SUCCESS { return process; }
         crate::provider_bugcheck::report(0xc4,
@@ -20080,7 +20081,7 @@ fn query_checked_requestor_process(irp: u64) -> u64 {
 
 /// Requestor identity belongs to the retained IRP thread, not the thread completing its I/O.
 extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
-    query_checked_requestor_process(irp)
+    query_requestor(irp, IrpRequestorQuery::Process)
 }
 
 /// `PVOID IoGetCurrentProcess()` — same as above.

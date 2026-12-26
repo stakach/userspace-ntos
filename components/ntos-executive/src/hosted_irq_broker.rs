@@ -3574,7 +3574,7 @@ impl HostedIrqRootSession {
             Err(refused) => return refused,
         };
         let (status, process) = hosted_source_irp_ledger::query_checked_requestor_process(
-            index, inst, command.arguments[0],
+            index, inst, command.arguments[0], command.arguments[1],
         );
         if status != STATUS_SUCCESS { return fatal_service_result(status); }
         values_result(status, &[process])
