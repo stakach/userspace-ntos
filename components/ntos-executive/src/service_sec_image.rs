@@ -2731,7 +2731,8 @@ unsafe fn service_wait_admit_with_transfer(
     // 1: inside an active callback, 2: a callback return's wait, 3: no callback.
     let (transfer_kind, transfer_callback_token) = match transfer {
         NestedWaitTransfer::InCallback { token, .. } => (1, token),
-        NestedWaitTransfer::CallbackReturn(completed) => (2, completed.token),
+        NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, .. })
+        | NestedWaitTransfer::DeadClient { token } => (2, token),
         NestedWaitTransfer::None => (3, 0),
     };
     let admitted = match transfer {
@@ -2740,10 +2741,11 @@ unsafe fn service_wait_admit_with_transfer(
                 yielded.route.identity().lane, yielded.reply, yielded.dispatch,
                 token, yielded.token, key, sequence, owner, continuation,
             ),
-        NestedWaitTransfer::CallbackReturn(completed) =>
+        NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, .. })
+        | NestedWaitTransfer::DeadClient { token } =>
             lanes.transfer_callback_to_service_wait_external_owned(
                 yielded.route.identity().lane, yielded.reply, yielded.dispatch,
-                completed.token, yielded.token, key, sequence, owner, continuation,
+                token, yielded.token, key, sequence, owner, continuation,
             ),
         NestedWaitTransfer::None => lanes.admit_service_wait_external_owned(
             yielded.route.identity().lane, yielded.reply, yielded.dispatch,
