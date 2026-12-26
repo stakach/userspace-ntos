@@ -166,3 +166,16 @@ fn a_port_dpc_waits_for_the_class_domain_its_callback_enters() {
     note_released(&class_held).unwrap();
     assert!(dpc_may_start(reachable(&[&port_held, &class_held])));
 }
+
+/// Network probe 51914093812: the e1000 Send held its lock when its own register write raised the
+/// interrupt. ndis.sys owns the DPC that then entered e1000, so its own count was zero.
+#[test]
+fn a_lock_held_in_any_domain_the_dpc_enters_keeps_it_queued() {
+    const NDIS: u8 = 1;
+    const E1000: u8 = 2;
+    const OTHER: u8 = 3;
+    let enters = |domain| domain == E1000;
+    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 0), (E1000, 1), (OTHER, 0)]), Some((E1000, 1)));
+    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 2), (E1000, 0)]), Some((NDIS, 2)));
+    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 0), (E1000, 0), (OTHER, 4)]), None);
+}

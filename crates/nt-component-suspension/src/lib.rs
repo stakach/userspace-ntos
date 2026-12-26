@@ -188,6 +188,8 @@ pub use parked_dispatch::{
     ParkedDispatch, ParkedDispatchReceive, UnfinishedSettle,
 };
 mod root_pump_wait;
+mod service_loop_hold;
+pub use service_loop_hold::{ServiceLoopHold, ServiceLoopHolds};
 pub use root_pump_wait::{await_root_pump, await_root_pump_refusable, RootPass, RootPumpWait};
 mod kept_tail_chain;
 pub use kept_tail_chain::{run_tails, ChainEnd, TailRun};

@@ -103,7 +103,7 @@ mod spawn_hosts { pub(super) type PumpChannel = super::Channel; }
 fn instance(index: usize) -> Option<Instance> {
     (index == 1).then_some(Instance { exec_shared_va: SOURCE.channel.shared_va, cnode: 3 })
 }
-fn instance_by_shared_va(shared: u64) -> Option<(usize, Instance)> {
+fn hosted_provider_call_instance(shared: u64) -> Option<(usize, Instance)> {
     instance(1).filter(|inst| inst.exec_shared_va == shared).map(|inst| (1, inst))
 }
 mod hosted_irq_broker {

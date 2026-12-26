@@ -118,3 +118,10 @@ fn a_kernel_open_is_not_checked() {
         Ok(GENERIC_READ)
     );
 }
+
+#[test]
+fn a_kernel_mode_file_handle_gets_every_right_it_asks_for() {
+    assert_eq!(kernel_file_access(GENERIC_READ), FILE_READ);
+    assert_eq!(kernel_file_access(MAXIMUM_ALLOWED), FILE_ALL);
+    assert_eq!(kernel_file_access(0), 0);
+}

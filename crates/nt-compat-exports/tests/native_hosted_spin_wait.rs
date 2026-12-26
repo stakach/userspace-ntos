@@ -82,3 +82,21 @@ fn the_dpc_gate_counts_the_class_domains_its_callbacks_enter() {
     let entered = thunk.split("fn class_domains_entered_by(").nth(1).unwrap();
     assert!(entered[..entered.find("\n}\n").unwrap()].contains("Phase::Published"));
 }
+
+// Network probe 51914093812, second boot: ndis.sys's DPC entered e1000's HandleInterrupt while
+// e1000's Send held the adapter lock in a stopped lane. The gate read only ndis.sys's count.
+#[test]
+fn the_dpc_gate_counts_the_drivers_its_provider_calls_back() {
+    let launch = native("driver_launch.rs");
+    let body = |name: &str| {
+        let rest = launch.split(name).nth(1).unwrap_or_else(|| panic!("{name}")).to_owned();
+        rest[..rest.find("\n}\n").unwrap()].to_owned()
+    };
+    let gate = body("unsafe fn hosted_domain_dpc_may_start(");
+    assert!(gate.contains("hosted_provider_calls_back_into(port, domain)"));
+    let entered = body("unsafe fn hosted_provider_calls_back_into(");
+    for check in ["HostedProviderConstructionState::Published", "record.provider_domain == provider",
+        "record.dependent_domain == dependent"] {
+        assert!(entered.contains(check), "{check}");
+    }
+}

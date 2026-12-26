@@ -165,3 +165,130 @@ fn installed_driverless_configuration_is_a_valid_binding() {
     assert_eq!(binding.matched_id, id);
     assert_eq!(binding.service_name, None);
 }
+
+struct Package {
+    inf: &'static str,
+    feature_score: u8,
+    signer_score: u32,
+    date: u64,
+    version: u64,
+    service: &'static str,
+}
+
+const E1000: Package = Package {
+    inf: "nete1000.inf",
+    feature_score: 0xff,
+    signer_score: 0x0d00_0003,
+    date: 0x01d4_b1e5_6aeb_0000,
+    version: 1 << 48,
+    service: "e1000",
+};
+const E1000E: Package = Package {
+    inf: "nete1000e.inf",
+    service: "e1000e",
+    ..E1000
+};
+
+/// The service bound to a device that every one of `packages` claims.
+fn bound_service(packages: &[Package]) -> Option<String> {
+    let id = r"PCI\VEN_8086&DEV_100E";
+    let mut keys = BTreeMap::new();
+    let mut names = Vec::new();
+    let mut claims = Vec::new();
+    for package in packages {
+        let name = format!("{}_amd64_d61f765cf4f84f5b", package.inf);
+        let path = format!(r"{}\DriverPackages\{}", ROOT, name);
+        let mut version = vec![0; 48];
+        version[24..32].copy_from_slice(&package.date.to_le_bytes());
+        version[32..40].copy_from_slice(&package.version.to_le_bytes());
+        for snapshot in [
+            key(
+                &path,
+                &[],
+                &[
+                    ("Version", 3, version),
+                    (
+                        "SignerScore",
+                        4,
+                        package.signer_score.to_le_bytes().to_vec(),
+                    ),
+                ],
+            ),
+            key(
+                &format!(r"{}\Descriptors\{}", path, id),
+                &[],
+                &[("Configuration", 1, sz("Inst.NT"))],
+            ),
+            key(
+                &format!(r"{}\Configurations\Inst.NT", path),
+                &[],
+                &[("Service", 1, sz(package.service))],
+            ),
+        ] {
+            keys.insert(snapshot.path.clone(), snapshot);
+        }
+        claims.push((package.inf, 3, vec![1, package.feature_score, 0, 0]));
+        names.push(name);
+    }
+    // Registry subkeys enumerate in name order, whatever order the INFs were claimed in.
+    names.sort();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for snapshot in [
+        key(&format!(r"{}\DeviceIds\{}", ROOT, id), &[], &claims),
+        key(&format!(r"{}\DriverPackages", ROOT), &names, &[]),
+    ] {
+        keys.insert(snapshot.path.clone(), snapshot);
+    }
+    resolve_driver_database_binding(id, 7, |path| keys.get(path).cloned().ok_or(MISSING))
+        .expect("competing packages are an ordinary choice")
+        .and_then(|binding| binding.service_name)
+}
+
+#[test]
+fn the_first_inf_wins_an_exact_tie() {
+    assert_eq!(bound_service(&[E1000, E1000E]).as_deref(), Some("e1000"));
+    assert_eq!(bound_service(&[E1000E, E1000]).as_deref(), Some("e1000e"));
+}
+
+#[test]
+fn competing_packages_rank_by_score_then_date_then_version() {
+    let newer_version = Package {
+        version: E1000E.version + 1,
+        ..E1000E
+    };
+    assert_eq!(
+        bound_service(&[E1000, newer_version]).as_deref(),
+        Some("e1000e")
+    );
+
+    let newer_date = Package {
+        date: E1000E.date + 1,
+        version: 0,
+        ..E1000E
+    };
+    assert_eq!(
+        bound_service(&[E1000, newer_date]).as_deref(),
+        Some("e1000e")
+    );
+
+    let better_feature = Package {
+        feature_score: 0x7f,
+        date: 0,
+        ..E1000E
+    };
+    assert_eq!(
+        bound_service(&[E1000, better_feature]).as_deref(),
+        Some("e1000e")
+    );
+
+    // An unsigned package loses to a signed one, whatever its feature score.
+    let unsigned = Package {
+        signer_score: 0x8000_0000,
+        feature_score: 0,
+        ..E1000
+    };
+    assert_eq!(
+        bound_service(&[unsigned, E1000E]).as_deref(),
+        Some("e1000e")
+    );
+}
