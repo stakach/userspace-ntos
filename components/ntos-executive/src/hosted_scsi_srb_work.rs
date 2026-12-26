@@ -388,8 +388,9 @@ pub(super) unsafe fn submit(
         cancel_requested: false,
     };
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    let index = if let Some(index) = rows.iter().position(Option::is_none) {
-        rows[index] = Some(work);
+    let index = if let Some(index) = nt_hosted_runtime::free_row(rows, |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index)) {
+        nt_hosted_runtime::fill_row(&mut rows[index], work);
         index
     } else {
         rows.push(Some(work));
@@ -979,7 +980,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, scope: ReadyScope) -> bool {
         .try_reserve(1)
         .is_err()
     {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return false;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
@@ -1008,7 +1009,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, scope: ReadyScope) -> bool {
     );
     let newly_pending = before.0.is_none() && after.0.is_some() && !done;
     if !done {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
     } else {
         assert!(wake.is_none(), "retired SCSI row cannot expose an unowned Reply");
     }

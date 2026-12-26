@@ -130,7 +130,8 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
             return Some(status as i32);
         }
     };
-    let slot = (&*core::ptr::addr_of!(WORK)).iter().position(Option::is_none);
+    let slot = nt_hosted_runtime::free_row(&*core::ptr::addr_of!(WORK), |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index));
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WORK)).try_reserve(1).is_err() {
         let mut actor = actor;
         crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
@@ -152,7 +153,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
         native_completed: false,
         source_released: false, cancel_requested: false, ack: None };
     let index = if let Some(index) = slot {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -475,14 +476,14 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
     }) else { return false; };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return false;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((index, work.source_instance,
         work.source.source_irp_address()));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let done = work.advance();
-    if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+    if !done { nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop().map(|row| row.0), Some(index));
     true
 }
