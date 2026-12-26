@@ -1337,6 +1337,14 @@ pub(crate) unsafe fn retain_child_work_parent(
 ) -> Result<Option<NestedRestoreTicket>, Error> {
     let Some(parent_handle) = handle.as_ref() else { return Ok(None) };
     retain_parked_parent_for_restore(parent_handle, true)?;
+    let parent = (&*core::ptr::addr_of!(PARENTS))
+        .get(parent_handle.index)
+        .and_then(Option::as_ref)
+        .ok_or(Error::Admission)?;
+    // The caller unwinds its frames now, and the child may need an older parent (#1196).
+    lanes()
+        .leave_nested_order(parent.scope.as_ref().ok_or(Error::Admission)?)
+        .map_err(|_| Error::Admission)?;
     Ok(claim_refused(handle))
 }
 

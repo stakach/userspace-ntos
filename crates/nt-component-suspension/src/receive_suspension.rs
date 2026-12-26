@@ -262,6 +262,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
     }
 
+    /// Newer parents on the root stack. A parent that left it has no older one below it.
     pub(crate) fn newer_nested_executions(
         &self,
         scope: &NestedExecutionScope,
@@ -270,7 +271,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         self.slots.iter().enumerate().filter_map(move |(index, slot)| {
             let lane = slot.lane.as_ref()?;
             let LanePhase::NestedExecution(sequence) = lane.phase else { return None };
-            (sequence > parent_sequence).then_some((
+            (sequence > parent_sequence && !lane.nested_off_stack).then_some((
                 LaneHandle { index: index as u32, generation: slot.generation },
                 sequence,
                 lane.binding,
@@ -278,7 +279,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         })
     }
 
-    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
+    pub(crate) fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
         self.newer_nested_executions(scope).next().is_some()
     }
 
