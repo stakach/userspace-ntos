@@ -1871,6 +1871,38 @@ mod tests {
     }
 
     #[test]
+    fn profiles_that_run_setup_leave_the_network_to_it() {
+        for profile in [
+            GeneratedHiveProfile::Production,
+            GeneratedHiveProfile::FontCleanup,
+            GeneratedHiveProfile::FocusObserver,
+            GeneratedHiveProfile::Win32kSehProbe,
+            GeneratedHiveProfile::ProcessorProbe,
+            GeneratedHiveProfile::ClassOutputProbe,
+        ] {
+            let hive = build_hive_with_configuration(
+                generated_e1000_adapters(1),
+                GeneratedDisplayMode::DEFAULT,
+                profile,
+            );
+            for key in [
+                r"Services\E1000",
+                r"Services\Ndis",
+                r"Services\Tcpip",
+                r"Services\Afd",
+                r"Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}",
+                r"Control\Network",
+                r"Control\CriticalDeviceDatabase\PCI#VEN_8086&DEV_100E",
+            ] {
+                assert!(
+                    hive.open_key(&format!(r"ControlSet001\{key}")).is_none(),
+                    "{profile:?} image must not write {key}, which setup installs"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn desktop_profiles_wait_for_native_pci_relation_identity() {
         for profile in [GeneratedHiveProfile::Production, GeneratedHiveProfile::FontCleanup,
                         GeneratedHiveProfile::FocusObserver] {
@@ -1891,20 +1923,6 @@ mod tests {
             assert_eq!(
                 hive.query_value(bochs_policy, "Service"),
                 Some((RegistryValueType::Sz, utf16le_sz("bochsmp").as_slice()))
-            );
-            let cm = import_generated_hive_config_manager(&hive);
-            let e1000 = cm
-                .resolve_critical_device_id(r"PCI\VEN_8086&DEV_100E")
-                .unwrap()
-                .expect("E1000 native hardware ID must select its service");
-            assert_eq!(e1000.service_name.as_deref(), Some("E1000"));
-            let tcpip_linkage = cm
-                .registry()
-                .open_key(r"\Registry\Machine\System\CurrentControlSet\Services\Tcpip\Linkage")
-                .expect("network setup must survive removal of fabricated Enum instances");
-            assert_eq!(
-                cm.registry().query_multi_string(tcpip_linkage, "Bind"),
-                Some(vec![String::from(E1000_EXPORT_NAME)])
             );
         }
     }
