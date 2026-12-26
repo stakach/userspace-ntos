@@ -508,6 +508,15 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// What this continuation could run now, for the root's one-shot readiness observation: a
+    /// ready restore's generation, or the wait whose provider already sent its next Call.
+    pub(super) unsafe fn ready_identity(&self) -> Option<u64> {
+        if let Some((ticket, _)) = self.ready_scheduler_restore() {
+            return Some(ticket.trace_selector().1);
+        }
+        self.ready_service_wait().map(service_wait_identity)
+    }
+
     /// Read-only receipt of a held service wait, for the root's report before it blocks:
     /// route, epoch, token, retryable, exact rows, phase, resumable, next Call held, its label.
     pub(super) unsafe fn held_wait_receipt(&self) -> Option<[u64; 9]> {
