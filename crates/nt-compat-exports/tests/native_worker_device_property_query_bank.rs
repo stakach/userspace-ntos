@@ -205,8 +205,13 @@ fn device_property_query_client_reads_the_active_worker_arg_bank() {
     // The real fixed VA is remapped to a test-owned primary buffer. The transport body and its
     // choice between primary and worker remain production source.
     let transport = &source[start..start + end];
-    let transport = transport.replace("FSD_ARG_VADDR", "primary_arg()");
-    let fixture = format!("{CLIENT_SUPPORT}\n{transport}\n{CLIENT_CASES}");
+    // The production choice of the lane, without root's half and the file's inner docs.
+    let window = include_str!("../../../components/ntos-executive/src/hosted_lane_window.rs");
+    let choice = &window[window.find("pub(super) fn component_arg()").expect("lane choice")..];
+    let choice = &choice[..choice.find("\n}\n").expect("end of lane choice") + 3];
+    let window = format!("mod hosted_lane_window {{\nuse super::*;\n{choice}\n}}")
+        .replace("FSD_ARG_VADDR", "primary_arg()");
+    let fixture = format!("{CLIENT_SUPPORT}\n{window}\n{transport}\n{CLIENT_CASES}");
     syn::parse_file(&fixture).expect("production transport remains complete Rust");
     let directory = std::env::temp_dir().join(format!(
         "nt-worker-device-property-client-{}",

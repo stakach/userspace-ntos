@@ -137,8 +137,7 @@ impl IrpTransport for LaneIrpTransport {
 
 /// Pulls `len` bytes in ARG-window chunks through `service_label` op 3.
 unsafe fn pull_request_bytes(service_label: u64, transfer_id: u64, dst: u64, len: u64) -> bool {
-    let arg = hosted_provider_export_lane::current_component_arg()
-        .or_else(hosted_class_irp_lane::current_component_arg).unwrap_or(FSD_ARG_VADDR);
+    let arg = hosted_lane_window::component_arg();
     let mut offset = 0u64;
     while offset < len {
         let chunk = (len - offset).min(FSD_ARG_BYTES);
