@@ -605,6 +605,15 @@ impl AcceptedPdoPnpReturn {
                     rejected_payload: None,
                 })
             }
+            ExternalPnpFinishResult::NotEntered { status, prepared } => {
+                AcceptedPdoPnpResult::NotEntered {
+                    error: AcceptedPdoPnpError::Dispatch(status),
+                    prepared: PreparedAcceptedPdoPnp {
+                        owner,
+                        provider_irp: prepared,
+                    },
+                }
+            }
         })
     }
 }
