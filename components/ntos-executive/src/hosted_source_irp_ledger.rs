@@ -1639,6 +1639,14 @@ fn retire_allocation_inner(
     let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
         return (nt_hosted_runtime::HOSTED_POOL_BUSY, 0, 0);
     };
+    let pool_identity = if op == 3 {
+        unsafe { exact_pool_identity_unlocked(inst, component_address, 1) }
+    } else { None };
+    if op == 3 && pool_identity.is_none() {
+        // Nothing is allocated there: the block was already freed, or never was one.
+        unsafe { trace_free_of_unallocated(inst.exec_pool_va, component_address); }
+        return (STATUS_INVALID_HANDLE, 0, 0);
+    }
     // Refuse before prepare_driver_free changes a registered source-IRP row. The common
     // low-level free repeats this fence for every internal retirement path.
     if op == 3 && unsafe {
@@ -1667,9 +1675,6 @@ fn retire_allocation_inner(
             else { nt_status::NtStatus::PENDING };
         return (status.raw(), 0, 0);
     }
-    let pool_identity = if op == 3 {
-        unsafe { exact_pool_identity_unlocked(inst, component_address, 1) }
-    } else { None };
     let mutex_pool = pool_identity.map(|identity| (identity.component_address, identity.pool_generation));
     if mutex_pool.is_some_and(|pool| !hosted_driver_kmutex::pool_free_admission(domain, pool)
         || !hosted_driver_guarded_mutex::pool_free_admission(domain, pool)) {

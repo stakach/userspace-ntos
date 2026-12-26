@@ -32,9 +32,7 @@ pub(super) extern "win64" fn ps_get_current_thread_teb() -> u64 {
             }
             write_volatile(slot, copy);
         }
-        let page = hosted_provider_export_lane::current_component_arg()
-            .or_else(hosted_class_irp_lane::current_component_arg)
-            .unwrap_or(FSD_ARG_VADDR);
+        let page = hosted_lane_window::component_arg();
         let _reply_guard = component_device_reply_lock();
         let (words, status, length, _, _) = call_on4_raw((LABEL << 12) | 1, TEB_BYTES, 0, 0, 0);
         if words != 2 || status as u32 as i32 != STATUS_SUCCESS || length != TEB_BYTES {
@@ -58,9 +56,7 @@ pub(crate) unsafe fn service(
         let (_, provider) =
             instance_for_pump_channel(channel, reply_cap).ok_or(STATUS_INVALID_HANDLE)?;
         hosted_driver_pump_caller_tcb(channel, reply_cap, badge).ok_or(STATUS_INVALID_HANDLE)?;
-        let page = hosted_provider_export_lane::executive_arg_for_shared(channel.shared_va)
-            .or_else(|| hosted_class_irp_lane::executive_arg_for_shared(channel.shared_va))
-            .unwrap_or(provider.exec_arg_va);
+        let page = hosted_lane_window::executive_arg(channel.shared_va, provider.exec_arg_va);
         if page == 0 || length != TEB_BYTES {
             return Err(STATUS_INVALID_PARAMETER);
         }

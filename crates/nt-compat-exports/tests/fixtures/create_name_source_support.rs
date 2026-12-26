@@ -600,6 +600,7 @@ unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
 ) -> Option<bool> {
     Some(false)
 }
+unsafe fn trace_free_of_unallocated(_: u64, _: u64) {}
 unsafe fn hosted_instance_pool_free_unlocked(_: DriverInstance, _: u64) -> bool {
     FREED.fetch_add(1, Ordering::Relaxed);
     true

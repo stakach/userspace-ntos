@@ -28,7 +28,7 @@ pub(super) extern "win64" fn register(
         let _guard = component_device_reply_lock();
         core::ptr::copy_nonoverlapping(
             setting_guid as *const u8,
-            FSD_ARG_VADDR as *mut u8,
+            hosted_lane_window::component_arg() as *mut u8,
             GUID_BYTES,
         );
         let (info, status, handle, _, _) = call_on4_raw(
@@ -78,7 +78,8 @@ pub(crate) fn service(
         // authoritative publishers. A guessed/stale handle owns nothing.
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if op != REGISTER || callback == 0 || inst.exec_arg_va == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+    if op != REGISTER || callback == 0 || arg == 0 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
     if device_or_handle != 0
@@ -95,7 +96,7 @@ pub(crate) fn service(
     {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    let _guid: [u8; GUID_BYTES] = unsafe { read_unaligned(inst.exec_arg_va as *const _) };
+    let _guid: [u8; GUID_BYTES] = unsafe { read_unaligned(arg as *const _) };
     let _ = context;
     // PowerManager has no observed AC/DC or lid setting publication. Returning
     // success would require an immediate callback carrying a made-up value.

@@ -75,7 +75,7 @@ extern "win64" fn zw_open_symbolic_link_object(
 /// The name an operation answered with, from this lane's argument page.
 unsafe fn answered_name() -> Option<ObjectName> {
     read_registry_arg_ascii_at(
-        FSD_ARG_VADDR,
+        hosted_lane_window::component_arg(),
         HOSTED_REGISTRY_ARG_KEY_LEN,
         HOSTED_REGISTRY_ARG_KEY_OFF,
         true,
@@ -174,10 +174,11 @@ unsafe fn serve(
     [operation, a1, a2, a3]: [u64; 4],
 ) -> Result<u64, u32> {
     const INVALID: u32 = nt_process::STATUS_INVALID_PARAMETER;
-    let (_, instance) = instance_for_pump_channel(channel, reply_cap)
-        .filter(|(_, instance)| instance.exec_arg_va != 0)
-        .ok_or(INVALID)?;
-    let arguments = instance.exec_arg_va;
+    let (_, instance) = instance_for_pump_channel(channel, reply_cap).ok_or(INVALID)?;
+    let arguments = hosted_lane_window::executive_arg(channel.shared_va, instance.exec_arg_va);
+    if arguments == 0 {
+        return Err(INVALID);
+    }
     if operation == DEVICE_NAME {
         return answer_name(arguments, &device_name(instance, a1)?).map(|()| 0);
     }

@@ -76,11 +76,11 @@ unsafe fn manager() -> &'static mut PofxManager {
 }
 
 unsafe fn shared<T: Copy>(offset: u64) -> T {
-    read_unaligned((FSD_ARG_VADDR + offset) as *const T)
+    read_unaligned((hosted_lane_window::component_arg() + offset) as *const T)
 }
 
 unsafe fn write_shared<T: Copy>(offset: u64, value: T) {
-    write_unaligned((FSD_ARG_VADDR + offset) as *mut T, value);
+    write_unaligned((hosted_lane_window::component_arg() + offset) as *mut T, value);
 }
 
 fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u64, i32> {
@@ -286,6 +286,7 @@ pub(crate) fn service(
     };
     let Some(domain) = instance_domain_identity(inst) else { return (STATUS_ACCESS_DENIED, 0); };
     if hosted_driver_caller(index, inst, badge).is_none() { return (STATUS_ACCESS_DENIED, 0); }
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
     let rows = unsafe { &mut *core::ptr::addr_of_mut!(REGISTRATIONS) };
     if op == BEGIN {
         let (_, _, pdo_id) = match authenticated_hosted_pdo(ch, a, reply_cap) {
@@ -295,10 +296,10 @@ pub(crate) fn service(
         if unsafe { crate::power_manager::started_device_state(pdo_id.raw()) }
             != Ok(nt_power_manager::DevicePowerState::D0)
         { return (STATUS_DEVICE_NOT_READY, 0); }
-        if inst.exec_arg_va == 0 || b == 0 || b > MAX_COMPONENTS as u64 {
+        if arg == 0 || b == 0 || b > MAX_COMPONENTS as u64 {
             return (STATUS_INVALID_PARAMETER, 0);
         }
-        let header: PoFxDeviceV3 = unsafe { read_unaligned(inst.exec_arg_va as *const _) };
+        let header: PoFxDeviceV3 = unsafe { read_unaligned(arg as *const _) };
         if header.version != PO_FX_VERSION_V3 || header.flags != 0 || header.component_count as u64 != b
             || rows.iter().any(|row| row.pdo == pdo_id.raw() && row.domain == domain)
         { return (STATUS_INVALID_PARAMETER, 0); }
@@ -332,9 +333,9 @@ pub(crate) fn service(
     }
     if op == COMPONENT {
         let row = &mut rows[position];
-        if row.core.is_some() || b >= row.count as u64 || inst.exec_arg_va == 0
+        if row.core.is_some() || b >= row.count as u64 || arg == 0
             || row.components[b as usize].is_some() { return (STATUS_INVALID_PARAMETER, 0); }
-        let mut raw: PoFxComponentV2 = unsafe { read_unaligned(inst.exec_arg_va as *const _) };
+        let mut raw: PoFxComponentV2 = unsafe { read_unaligned(arg as *const _) };
         if raw.idle_state_count == 0 || raw.idle_state_count > MAX_IDLE_STATES
             || raw.provider_count > MAX_PROVIDERS || raw.flags & !VALID_COMPONENT_FLAGS != 0
         { return (STATUS_INVALID_PARAMETER, 0); }
@@ -344,10 +345,10 @@ pub(crate) fn service(
             || providers.try_reserve_exact(raw.provider_count as usize).is_err()
         { return (STATUS_INSUFFICIENT_RESOURCES, 0); }
         for state in 0..raw.idle_state_count {
-            idle_states.push(unsafe { read_unaligned((inst.exec_arg_va + ARG_IDLE + state as u64 * 24) as *const _) });
+            idle_states.push(unsafe { read_unaligned((arg + ARG_IDLE + state as u64 * 24) as *const _) });
         }
         for provider in 0..raw.provider_count {
-            let index: u32 = unsafe { read_unaligned((inst.exec_arg_va + ARG_PROVIDERS + provider as u64 * 4) as *const _) };
+            let index: u32 = unsafe { read_unaligned((arg + ARG_PROVIDERS + provider as u64 * 4) as *const _) };
             if index >= row.count || index == b as u32 || providers.contains(&index) {
                 return (STATUS_INVALID_PARAMETER, 0);
             }

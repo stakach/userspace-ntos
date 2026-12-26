@@ -69,9 +69,7 @@ struct Answer {
 
 /// Ask root about `subject_context`, or the device of a `SetDevice`. The argument page belongs to this call until it is copied.
 unsafe fn ask(subject_context: u64, request: &DriverSecurityRequest<'_>) -> Result<Answer, i32> {
-    let page = hosted_provider_export_lane::current_component_arg()
-        .or_else(hosted_class_irp_lane::current_component_arg)
-        .unwrap_or(FSD_ARG_VADDR);
+    let page = hosted_lane_window::component_arg();
     let _reply_guard = component_device_reply_lock();
     let output = core::slice::from_raw_parts_mut(page as *mut u8, FSD_ARG_BYTES as usize);
     let length = request.encode(output).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -475,9 +473,7 @@ pub(super) unsafe fn service(
             .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
         hosted_driver_pump_caller_tcb(channel, reply_cap, caller_badge)
             .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
-        let page = hosted_provider_export_lane::executive_arg_for_shared(channel.shared_va)
-            .or_else(|| hosted_class_irp_lane::executive_arg_for_shared(channel.shared_va))
-            .unwrap_or(provider.exec_arg_va);
+        let page = hosted_lane_window::executive_arg(channel.shared_va, provider.exec_arg_va);
         if page == 0 || length > FSD_ARG_BYTES {
             return Err(STATUS_INVALID_PARAMETER);
         }
