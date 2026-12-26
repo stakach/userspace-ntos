@@ -3,6 +3,11 @@
 //! The I/O Manager owns the pending IRP and its user-visible completion surfaces. An FSD owns the
 //! watched namespace, change filters, relative names, buffering, and cleanup of requests attached
 //! to a `FILE_OBJECT`. This module models that latter boundary without kernel or transport state.
+//!
+//! Each open directory has one watcher from its first request until its cleanup, and that request
+//! sets the filter and the buffer size for all later ones. Changes collect in the watcher while no
+//! request waits, so a caller that asks again after every result misses none
+//! (`FsRtlNotifyFullReportChange`).
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -59,16 +64,85 @@ pub struct DirectoryChange<'a> {
     pub action: u32,
 }
 
+/// The open File a watcher belongs to. The two kinds are numbered independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchOwner {
+    /// A handle of this filesystem.
+    Handle(u64),
+    /// A File of a layered volume, which this filesystem does not hold open itself.
+    LayeredFile(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DirectoryNotifyRequest<C> {
+struct WaitingRequest<C> {
     id: DirectoryNotifyId,
-    /// The open File whose cleanup ends the request; `None` when the caller ends it by id.
-    file_object: Option<u64>,
+    buffer_length: u32,
+    context: C,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectoryWatcher<C> {
+    owner: WatchOwner,
     directory: String,
     completion_filter: u32,
     watch_tree: bool,
-    buffer_length: u32,
-    context: C,
+    changes: ChangeBuffer,
+    /// In arrival order. Empty while changes are kept.
+    waiting: VecDeque<WaitingRequest<C>>,
+}
+
+/// `FILE_NOTIFY_INFORMATION` records that no request has taken yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangeBuffer {
+    capacity: usize,
+    bytes: Vec<u8>,
+    last_record: usize,
+    /// A change did not fit. The caller has to list the directory again.
+    overflowed: bool,
+}
+
+impl ChangeBuffer {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && !self.overflowed
+    }
+
+    fn append(&mut self, action: u32, name: &str) {
+        if !self.overflowed && self.try_append(action, name).is_none() {
+            self.bytes = Vec::new();
+            self.overflowed = true;
+        }
+    }
+
+    fn try_append(&mut self, action: u32, name: &str) -> Option<()> {
+        let name_length = name.encode_utf16().count().checked_mul(2)?;
+        let start = self.bytes.len().checked_next_multiple_of(4)?;
+        let end = start.checked_add(FILE_NOTIFY_INFORMATION_NAME_OFFSET)?.checked_add(name_length)?;
+        if end > self.capacity {
+            return None;
+        }
+        self.bytes.try_reserve(end - self.bytes.len()).ok()?;
+        if start != 0 {
+            let link = ((start - self.last_record) as u32).to_le_bytes();
+            self.bytes[self.last_record..self.last_record + 4].copy_from_slice(&link);
+        }
+        self.bytes.resize(start + 4, 0);
+        self.bytes.extend_from_slice(&action.to_le_bytes());
+        self.bytes.extend_from_slice(&(name_length as u32).to_le_bytes());
+        self.bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        self.last_record = start;
+        Some(())
+    }
+
+    /// Everything kept so far, as the result of a request with room for `length` bytes.
+    fn take(&mut self, length: u32) -> (u32, Vec<u8>) {
+        let bytes = core::mem::take(&mut self.bytes);
+        self.last_record = 0;
+        if core::mem::take(&mut self.overflowed) || bytes.len() > length as usize {
+            (STATUS_NOTIFY_ENUM_DIR, Vec::new())
+        } else {
+            (STATUS_SUCCESS, bytes)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +157,7 @@ pub struct DirectoryNotifyCompletion<C> {
 #[derive(Clone, Debug)]
 pub struct DirectoryNotifyTable<C> {
     next_id: u64,
-    pending: VecDeque<DirectoryNotifyRequest<C>>,
+    watchers: Vec<DirectoryWatcher<C>>,
     completions: VecDeque<DirectoryNotifyCompletion<C>>,
 }
 
@@ -97,13 +171,13 @@ impl<C> DirectoryNotifyTable<C> {
     pub const fn new() -> Self {
         Self {
             next_id: 1,
-            pending: VecDeque::new(),
+            watchers: Vec::new(),
             completions: VecDeque::new(),
         }
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.watchers.iter().map(|watcher| watcher.waiting.len()).sum()
     }
 
     pub fn register(
@@ -116,26 +190,30 @@ impl<C> DirectoryNotifyTable<C> {
         context: C,
     ) -> Result<DirectoryNotifyId, u32> {
         self.admit(
-            Some(file_object), directory, completion_filter, watch_tree, buffer_length, context,
+            WatchOwner::Handle(file_object), directory, completion_filter, watch_tree, buffer_length, context,
         )
     }
 
     /// Watch `directory` for a File this filesystem does not hold open itself. Its owner ends the
-    /// request with [`Self::finish`].
+    /// request with [`Self::finish`], and the watcher with [`Self::cleanup_layered_file`].
     pub fn watch(
         &mut self,
+        file: u64,
         directory: &str,
         completion_filter: u32,
         watch_tree: bool,
         buffer_length: u32,
         context: C,
     ) -> Result<DirectoryNotifyId, u32> {
-        self.admit(None, directory, completion_filter, watch_tree, buffer_length, context)
+        self.admit(
+            WatchOwner::LayeredFile(file), directory, completion_filter, watch_tree, buffer_length,
+            context,
+        )
     }
 
     fn admit(
         &mut self,
-        file_object: Option<u64>,
+        owner: WatchOwner,
         directory: &str,
         completion_filter: u32,
         watch_tree: bool,
@@ -149,25 +227,69 @@ impl<C> DirectoryNotifyTable<C> {
         {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        self.pending
-            .try_reserve(1)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let index = match self.watchers.iter().position(|watcher| watcher.owner == owner) {
+            Some(index) => index,
+            None => self.add_watcher(
+                owner, directory, completion_filter, watch_tree, buffer_length,
+            )?,
+        };
+        let watcher = &mut self.watchers[index];
+        watcher.waiting.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        self.completions.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let id = DirectoryNotifyId(self.next_id.max(1));
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        watcher.waiting.push_back(WaitingRequest { id, buffer_length, context });
+        self.deliver(index);
+        Ok(id)
+    }
+
+    fn add_watcher(
+        &mut self,
+        owner: WatchOwner,
+        directory: &str,
+        completion_filter: u32,
+        watch_tree: bool,
+        buffer_length: u32,
+    ) -> Result<usize, u32> {
+        self.watchers.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let mut normalized = directory.to_string();
         while normalized.len() > 1 && normalized.ends_with('\\') {
             normalized.pop();
         }
-        let id = DirectoryNotifyId(self.next_id.max(1));
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.pending.push_back(DirectoryNotifyRequest {
-            id,
-            file_object,
+        self.watchers.push(DirectoryWatcher {
+            owner,
             directory: normalized,
             completion_filter,
             watch_tree,
-            buffer_length,
-            context,
+            changes: ChangeBuffer {
+                capacity: buffer_length as usize,
+                bytes: Vec::new(),
+                last_record: 0,
+                overflowed: false,
+            },
+            waiting: VecDeque::new(),
         });
-        Ok(id)
+        Ok(self.watchers.len() - 1)
+    }
+
+    /// Give what a watcher has kept to its oldest request. Returns whether one took it.
+    fn deliver(&mut self, index: usize) -> bool {
+        let watcher = &mut self.watchers[index];
+        if watcher.changes.is_empty() {
+            return false;
+        }
+        let Some(request) = watcher.waiting.pop_front() else {
+            return false;
+        };
+        let (status, bytes) = watcher.changes.take(request.buffer_length);
+        self.completions.push_back(DirectoryNotifyCompletion {
+            id: request.id,
+            context: request.context,
+            status,
+            information: bytes.len() as u32,
+            bytes,
+        });
+        true
     }
 
     pub fn cancel(&mut self, id: DirectoryNotifyId) -> bool {
@@ -176,18 +298,36 @@ impl<C> DirectoryNotifyTable<C> {
 
     /// End one waiting request with `status`. False when it already has a result.
     pub fn finish(&mut self, id: DirectoryNotifyId, status: u32) -> bool {
-        self.complete_matching(|request| request.id == id, status)
+        for watcher in &mut self.watchers {
+            let waiting = watcher.waiting.iter().position(|request| request.id == id);
+            if let Some(request) = waiting.and_then(|index| watcher.waiting.remove(index)) {
+                self.completions.push_back(request.ended(status));
+                return true;
+            }
+        }
+        false
     }
 
+    /// The handle is cleaned up: end its requests and drop the changes it never asked for.
+    /// Returns how many requests ended.
     pub fn cleanup_file_object(&mut self, file_object: u64) -> usize {
-        let mut completed = 0;
-        while self.complete_matching(
-            |request| request.file_object == Some(file_object),
-            STATUS_NOTIFY_CLEANUP,
-        ) {
-            completed += 1;
-        }
-        completed
+        self.cleanup(WatchOwner::Handle(file_object))
+    }
+
+    /// The same for a File of a layered volume.
+    pub fn cleanup_layered_file(&mut self, file: u64) -> usize {
+        self.cleanup(WatchOwner::LayeredFile(file))
+    }
+
+    fn cleanup(&mut self, owner: WatchOwner) -> usize {
+        let Some(index) = self.watchers.iter().position(|watcher| watcher.owner == owner) else {
+            return 0;
+        };
+        let waiting = self.watchers.remove(index).waiting;
+        let ended = waiting.len();
+        self.completions
+            .extend(waiting.into_iter().map(|request| request.ended(STATUS_NOTIFY_CLEANUP)));
+        ended
     }
 
     pub fn report_change(&mut self, change: DirectoryChange<'_>) -> usize {
@@ -195,43 +335,23 @@ impl<C> DirectoryNotifyTable<C> {
     }
 
     /// Report one atomic filesystem mutation. A rename supplies the old and new records together
-    /// so a waiting request cannot observe half of the namespace transition.
+    /// so a waiting request cannot observe half of the namespace transition. Returns how many
+    /// requests got a result; a watcher without one keeps the change.
     pub fn report_changes(&mut self, changes: &[DirectoryChange<'_>]) -> usize {
-        if changes.is_empty() {
-            return 0;
-        }
         let mut completed = 0;
-        let mut index = 0;
-        while index < self.pending.len() {
-            let matches = {
-                let request = &self.pending[index];
-                changes.iter().any(|change| {
-                    change.filter & request.completion_filter != 0
-                        && relative_name(&request.directory, change.full_path, request.watch_tree)
-                            .is_some()
-                })
-            };
-            if !matches {
-                index += 1;
-                continue;
-            }
-            let request = self.pending.remove(index).unwrap();
-            let bytes = encode_matching_changes(&request, changes);
-            let (status, bytes) = match bytes {
-                Ok(bytes) if bytes.len() <= request.buffer_length as usize => {
-                    (STATUS_SUCCESS, bytes)
+        for index in 0..self.watchers.len() {
+            let watcher = &mut self.watchers[index];
+            for change in changes {
+                if change.filter & watcher.completion_filter == 0 {
+                    continue;
                 }
-                Ok(_) | Err(()) => (STATUS_NOTIFY_ENUM_DIR, Vec::new()),
-            };
-            let information = bytes.len() as u32;
-            self.completions.push_back(DirectoryNotifyCompletion {
-                id: request.id,
-                context: request.context,
-                status,
-                information,
-                bytes,
-            });
-            completed += 1;
+                if let Some(name) =
+                    relative_name(&watcher.directory, change.full_path, watcher.watch_tree)
+                {
+                    watcher.changes.append(change.action, name);
+                }
+            }
+            completed += usize::from(self.deliver(index));
         }
         completed
     }
@@ -245,24 +365,17 @@ impl<C> DirectoryNotifyTable<C> {
             .iter()
             .find(|completion| completion.id == id)
     }
+}
 
-    fn complete_matching(
-        &mut self,
-        predicate: impl Fn(&DirectoryNotifyRequest<C>) -> bool,
-        status: u32,
-    ) -> bool {
-        let Some(index) = self.pending.iter().position(predicate) else {
-            return false;
-        };
-        let request = self.pending.remove(index).unwrap();
-        self.completions.push_back(DirectoryNotifyCompletion {
-            id: request.id,
-            context: request.context,
+impl<C> WaitingRequest<C> {
+    fn ended(self, status: u32) -> DirectoryNotifyCompletion<C> {
+        DirectoryNotifyCompletion {
+            id: self.id,
+            context: self.context,
             status,
             information: 0,
             bytes: Vec::new(),
-        });
-        true
+        }
     }
 }
 
@@ -363,68 +476,6 @@ fn relative_name<'a>(directory: &str, full_path: &'a str, watch_tree: bool) -> O
         None
     } else {
         Some(suffix)
-    }
-}
-
-fn encode_matching_changes<C>(
-    request: &DirectoryNotifyRequest<C>,
-    changes: &[DirectoryChange<'_>],
-) -> Result<Vec<u8>, ()> {
-    let mut encoded = Vec::new();
-    for change in changes {
-        if change.filter & request.completion_filter == 0 {
-            continue;
-        }
-        let Some(relative) =
-            relative_name(&request.directory, change.full_path, request.watch_tree)
-        else {
-            continue;
-        };
-        let utf16_len = relative.encode_utf16().count().checked_mul(2).ok_or(())?;
-        let record_len = FILE_NOTIFY_INFORMATION_NAME_OFFSET
-            .checked_add(utf16_len)
-            .ok_or(())?;
-        let aligned_len = record_len.checked_add(3).ok_or(())? & !3;
-        encoded.try_reserve(aligned_len).map_err(|_| ())?;
-        let record_offset = encoded.len();
-        encoded.resize(record_offset + aligned_len, 0);
-        encoded[record_offset + 4..record_offset + 8].copy_from_slice(&change.action.to_le_bytes());
-        encoded[record_offset + 8..record_offset + 12]
-            .copy_from_slice(&(utf16_len as u32).to_le_bytes());
-        for (index, unit) in relative.encode_utf16().enumerate() {
-            let offset = record_offset + FILE_NOTIFY_INFORMATION_NAME_OFFSET + index * 2;
-            encoded[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
-        }
-        if record_offset != 0 {
-            let previous = previous_record_offset(&encoded[..record_offset]);
-            let next = (record_offset - previous) as u32;
-            encoded[previous..previous + 4].copy_from_slice(&next.to_le_bytes());
-        }
-    }
-    if encoded.is_empty() {
-        return Err(());
-    }
-    while encoded.last() == Some(&0) && encoded.len() > FILE_NOTIFY_INFORMATION_NAME_OFFSET {
-        let record = previous_record_offset(&encoded);
-        let name_len =
-            u32::from_le_bytes(encoded[record + 8..record + 12].try_into().unwrap()) as usize;
-        let actual_len = record + FILE_NOTIFY_INFORMATION_NAME_OFFSET + name_len;
-        if encoded.len() <= actual_len {
-            break;
-        }
-        encoded.pop();
-    }
-    Ok(encoded)
-}
-
-fn previous_record_offset(encoded: &[u8]) -> usize {
-    let mut offset = 0;
-    loop {
-        let next = u32::from_le_bytes(encoded[offset..offset + 4].try_into().unwrap()) as usize;
-        if next == 0 {
-            return offset;
-        }
-        offset += next;
     }
 }
 
@@ -592,7 +643,7 @@ mod tests {
     fn a_layered_watch_ends_only_by_its_own_identity() {
         let mut table = DirectoryNotifyTable::new();
         let watch = table
-            .watch(r"\Desktop", FILE_NOTIFY_CHANGE_FILE_NAME, false, 256, 9)
+            .watch(5, r"\Desktop", FILE_NOTIFY_CHANGE_FILE_NAME, false, 256, 9)
             .unwrap();
         // The layered File's number belongs to another namespace than this volume's handles.
         assert_eq!(table.cleanup_file_object(0), 0);
@@ -608,7 +659,7 @@ mod tests {
     fn a_change_elsewhere_with_a_long_character_is_not_compared_mid_character() {
         let mut table = DirectoryNotifyTable::new();
         table
-            .watch(r"\Temp", FILE_NOTIFY_CHANGE_FILE_NAME, true, 256, 9)
+            .watch(5, r"\Temp", FILE_NOTIFY_CHANGE_FILE_NAME, true, 256, 9)
             .unwrap();
         // The watched path's length falls inside the three-byte character.
         let change = DirectoryChange {
@@ -617,5 +668,81 @@ mod tests {
             action: FILE_ACTION_ADDED,
         };
         assert_eq!(table.report_change(change), 0);
+    }
+
+    const NAME: u32 = FILE_NOTIFY_CHANGE_FILE_NAME;
+
+    fn added(path: &str) -> DirectoryChange<'_> {
+        DirectoryChange { full_path: path, filter: NAME, action: FILE_ACTION_ADDED }
+    }
+
+    #[test]
+    fn changes_between_two_requests_answer_the_second() {
+        let mut table = DirectoryNotifyTable::new();
+        table.watch(5, r"\Temp", NAME, false, 256, 1).unwrap();
+        assert_eq!(table.report_change(added(r"\Temp\first")), 1);
+        assert_eq!(names(&table.pop_completion().unwrap().bytes), vec![(1, "first".into())]);
+        for path in [r"\Temp\odd", r"\Temp\second", r"\Other\x", r"\Temp\third"] {
+            assert_eq!(table.report_change(added(path)), 0, "no request waits");
+        }
+        let second = table.watch(5, r"\Temp", NAME, false, 256, 2).unwrap();
+        let completion = table.pop_completion().unwrap();
+        assert_eq!((completion.id, completion.context, completion.status), (second, 2, STATUS_SUCCESS));
+        assert_eq!(completion.information as usize, completion.bytes.len());
+        assert_eq!(
+            names(&completion.bytes),
+            vec![(1, "odd".into()), (1, "second".into()), (1, "third".into())]
+        );
+        table.watch(5, r"\Temp", NAME, false, 256, 3).unwrap();
+        assert_eq!((table.pending_len(), table.pop_completion()), (1, None), "each is told once");
+    }
+
+    #[test]
+    fn a_full_buffer_asks_for_a_new_listing_once() {
+        let mut table = DirectoryNotifyTable::new();
+        table.watch(5, r"\", NAME, false, 32, 1).unwrap();
+        table.report_change(added(r"\a"));
+        table.pop_completion().unwrap();
+        // 14 bytes, padded to 16, and 14 more fit. The third does not.
+        for path in [r"\b", r"\c", r"\d"] {
+            table.report_change(added(path));
+        }
+        table.watch(5, r"\", NAME, false, 32, 2).unwrap();
+        let completion = table.pop_completion().unwrap();
+        assert_eq!((completion.status, completion.information), (STATUS_NOTIFY_ENUM_DIR, 0));
+        table.report_change(added(r"\e"));
+        table.watch(5, r"\", NAME, false, 32, 3).unwrap();
+        assert_eq!(names(&table.pop_completion().unwrap().bytes), vec![(1, "e".into())]);
+        // A later request may be smaller than the first, which sized the buffer.
+        table.report_change(added(r"\f"));
+        table.watch(5, r"\", NAME, false, 13, 4).unwrap();
+        assert_eq!(table.pop_completion().unwrap().status, STATUS_NOTIFY_ENUM_DIR);
+    }
+
+    #[test]
+    fn the_first_request_sets_the_filter_and_one_change_answers_one_request() {
+        let mut table = DirectoryNotifyTable::new();
+        let first = table.watch(5, r"\", NAME, false, 64, 1).unwrap();
+        let second = table.watch(5, r"\", FILE_NOTIFY_CHANGE_SIZE, false, 64, 2).unwrap();
+        for expected in [first, second] {
+            assert_eq!(table.report_change(added(r"\a")), 1);
+            assert_eq!(table.pop_completion().unwrap().id, expected);
+        }
+    }
+
+    #[test]
+    fn a_closed_directory_keeps_nothing() {
+        let mut table = DirectoryNotifyTable::new();
+        table.watch(5, r"\", NAME, false, 64, 1).unwrap();
+        table.register(5, r"\", NAME, false, 64, 2).unwrap();
+        table.report_change(added(r"\a"));
+        table.report_change(added(r"\b"));
+        while table.pop_completion().is_some() {}
+        assert_eq!(table.cleanup_layered_file(5), 0);
+        // The same number names another open now; the handle of that number is not affected.
+        table.watch(5, r"\", NAME, false, 64, 3).unwrap();
+        assert_eq!(table.pop_completion(), None);
+        table.register(5, r"\", NAME, false, 64, 4).unwrap();
+        assert_eq!(names(&table.pop_completion().unwrap().bytes), vec![(1, "b".into())]);
     }
 }

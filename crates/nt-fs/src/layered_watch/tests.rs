@@ -82,3 +82,31 @@ fn a_request_the_table_refuses_reports_that_status() {
     watches.advance(&mut fs);
     assert_eq!(watches.next_completion(), Some((70, STATUS_INVALID_PARAMETER, 0)));
 }
+
+#[test]
+fn a_change_between_two_requests_answers_the_second_until_the_file_closes() {
+    let (mut fs, mut watches) = (volume(), LayeredWatches::new());
+    watches.begin(70, 7, desktop()).unwrap();
+    watches.advance(&mut fs);
+    create(&mut fs, r"\??\C:\users\desktop\a.txt");
+    watches.advance(&mut fs);
+    assert_eq!(watches.next_completion(), Some((70, STATUS_SUCCESS, 22)));
+    assert!(watches.acknowledge(70));
+
+    create(&mut fs, r"\??\C:\users\desktop\b.txt");
+    watches.begin(71, 7, desktop()).unwrap();
+    watches.advance(&mut fs);
+    watches.advance(&mut fs);
+    assert_eq!(watches.next_completion(), Some((71, STATUS_SUCCESS, 22)));
+    assert!(watches.acknowledge(71));
+
+    create(&mut fs, r"\??\C:\users\desktop\c.txt");
+    watches.cleanup_file(7);
+    assert!(watches.needs_volume(), "the volume keeps a change for it");
+    assert_eq!(watches.advance(&mut fs), 0);
+    assert!(!watches.needs_volume());
+    watches.begin(72, 7, desktop()).unwrap();
+    watches.advance(&mut fs);
+    watches.advance(&mut fs);
+    assert_eq!(watches.next_completion(), None, "a new open starts with nothing");
+}

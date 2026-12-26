@@ -37,15 +37,26 @@ struct Watch {
 #[derive(Default)]
 pub struct LayeredWatches {
     rows: Vec<Watch>,
+    /// Files that have asked for changes. The volume keeps later ones for each until its cleanup.
+    files: Vec<WatchedFile>,
+}
+
+struct WatchedFile {
+    file: u64,
+    closed: bool,
 }
 
 impl LayeredWatches {
     pub const fn new() -> Self {
-        Self { rows: Vec::new() }
+        Self { rows: Vec::new(), files: Vec::new() }
     }
 
     pub fn begin(&mut self, irp: u64, file: u64, request: WatchRequest) -> Result<(), u32> {
         self.rows.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        if !self.files.iter().any(|watched| watched.file == file && !watched.closed) {
+            self.files.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            self.files.push(WatchedFile { file, closed: false });
+        }
         self.rows.push(Watch { irp, file, phase: Phase::Starting(request), ending: None });
         Ok(())
     }
@@ -55,6 +66,9 @@ impl LayeredWatches {
         for row in self.rows.iter_mut().filter(|row| row.file == file) {
             row.end(STATUS_NOTIFY_CLEANUP);
         }
+        for watched in self.files.iter_mut().filter(|watched| watched.file == file) {
+            watched.closed = true;
+        }
     }
 
     /// False when `irp` is not a watch, or already has its result.
@@ -63,14 +77,23 @@ impl LayeredWatches {
             .is_some_and(|row| row.end(STATUS_CANCELLED))
     }
 
-    /// Whether a request needs the volume before it can finish.
+    /// Whether a request needs the volume before it can finish, or a closed File has changes there.
     pub fn needs_volume(&self) -> bool {
         self.rows.iter().any(|row| !matches!(row.phase, Phase::Done { .. }))
+            || self.files.iter().any(|watched| watched.closed)
     }
 
     /// Start, end and collect requests on the volume. Returns how many moved.
     pub fn advance(&mut self, volume: &mut FileSystem) -> usize {
-        self.rows.iter_mut().map(|row| usize::from(row.advance(volume))).sum()
+        let moved = self.rows.iter_mut().map(|row| usize::from(row.advance(volume))).sum();
+        // Its requests have their results now, so only unclaimed changes are left to drop.
+        self.files.retain(|watched| {
+            if watched.closed {
+                volume.cleanup_directory_watch(watched.file);
+            }
+            !watched.closed
+        });
+        moved
     }
 
     /// The next result to report: the IRP, its status and its byte count. Each is given once.
@@ -117,7 +140,7 @@ impl Watch {
     fn advance(&mut self, volume: &mut FileSystem) -> bool {
         match &self.phase {
             Phase::Starting(request) => {
-                self.phase = match volume.watch_directory(&request.directory,
+                self.phase = match volume.watch_directory(self.file, &request.directory,
                     request.completion_filter, request.watch_tree, request.buffer_length, self.irp)
                 {
                     Ok(id) => Phase::Waiting(id),
