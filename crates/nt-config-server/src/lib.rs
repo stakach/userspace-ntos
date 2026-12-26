@@ -41,7 +41,7 @@ use nt_config_abi::{
     device_action_kind, device_action_service, device_action_transfer, device_property_transfer,
     driver_service_class, driver_service_transfer, hive_checkpoint_transfer, hive_import_transfer,
     hive_key_transfer, hive_mount, hive_mutation_transfer, key_flags,
-    launch_plan_kind, launch_plan_transfer, leased_hive_record_kind, network_plan_kind, opcode,
+    launch_plan_kind, launch_plan_transfer, leased_hive_record_kind, opcode,
     pnp_query_kind, pnp_query_transfer, raw_value_query_transfer, raw_value_transfer, read_utf16,
     win32_service_plan_kind, win32_service_process_kind, CmDeviceActionRequest,
     CmDevicePropertyRequest, CmDevpropSetRequest, CmDriverServiceRequest, CmEnumerateKeyRequest, CmHiveCheckpointHeader,
@@ -62,8 +62,8 @@ use nt_config_abi::{
     CM_LAUNCH_PLAN_CHUNK_BYTES, CM_LAUNCH_PLAN_SNAPSHOT_HEADER_BYTES,
     CM_LAUNCH_PLAN_SNAPSHOT_MAGIC, CM_LAUNCH_PLAN_SNAPSHOT_VERSION, CM_MAX_HIVE_PATH_UNITS,
     CM_MAX_HIVE_VALUE_NAME_UNITS, CM_MAX_INSTANCE_UNITS, CM_MAX_PNP_AUX_BYTES,
-    CM_MAX_SERVICE_UNITS, CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES, CM_NETWORK_PLAN_SNAPSHOT_MAGIC,
-    CM_NETWORK_PLAN_SNAPSHOT_VERSION, CM_OPTIONAL_BLOB_ABSENT, CM_OPTIONAL_STRING_ABSENT,
+    CM_MAX_SERVICE_UNITS,
+    CM_OPTIONAL_BLOB_ABSENT, CM_OPTIONAL_STRING_ABSENT,
     CM_OPTIONAL_U32_ABSENT, CM_PNP_QUERY_SNAPSHOT_HEADER_BYTES, CM_PNP_QUERY_SNAPSHOT_MAGIC,
     CM_PNP_QUERY_SNAPSHOT_VERSION, CM_RAW_VALUE_CHUNK_BYTES,
     CM_WIN32_SERVICE_PLAN_SNAPSHOT_HEADER_BYTES, CM_WIN32_SERVICE_PLAN_SNAPSHOT_MAGIC,
@@ -77,9 +77,9 @@ use nt_config_manager::{
     SERVICE_DEMAND_START, SERVICE_SYSTEM_START,
 };
 use nt_hive_core::{
-    collect_reactos_network_adapter_bindings, decode_image, try_encode_image,
+    decode_image, try_encode_image,
     try_encode_subtree_image, CellId, CurrentControlSet, Hive, HiveEncodeError, HiveKind,
-    HiveLogOp, HiveSubtreeEncodeError, HiveTransaction, ReactOsNetworkAdapterBinding,
+    HiveLogOp, HiveSubtreeEncodeError, HiveTransaction,
     SYSTEM_HIVE_PATH,
 };
 
@@ -907,36 +907,6 @@ fn encode_pnp_query_snapshot(
     Some(out)
 }
 
-fn encode_network_adapter_plan(
-    generation: u64,
-    plan_kind: u16,
-    adapters: &[ReactOsNetworkAdapterBinding],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    push_u32(&mut out, CM_NETWORK_PLAN_SNAPSHOT_MAGIC);
-    push_u16(&mut out, CM_NETWORK_PLAN_SNAPSHOT_VERSION);
-    push_u16(&mut out, plan_kind);
-    out.extend_from_slice(&generation.to_le_bytes());
-    push_u32(&mut out, u32::try_from(adapters.len()).ok()?);
-    push_u32(&mut out, 0);
-    debug_assert_eq!(out.len(), CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES);
-    for adapter in adapters {
-        for value in [
-            &adapter.instance_id,
-            &adapter.class_key_path,
-            &adapter.linkage_key_path,
-            &adapter.interface_name,
-            &adapter.device_name,
-            &adapter.tcpip_export_name,
-            &adapter.driver_desc,
-            &adapter.component_id,
-        ] {
-            push_string(&mut out, value)?;
-        }
-    }
-    Some(out)
-}
-
 fn encode_device_action_event(event: &DeviceActionEvent) -> Option<Vec<u8>> {
     let kind = match event.kind {
         DeviceActionKind::Arrival => device_action_kind::ARRIVAL,
@@ -1170,7 +1140,6 @@ pub struct CmServer {
     driver_launch_plan_snapshots: SnapshotBank<u16>,
     win32_service_launch_plan_snapshots: SnapshotBank<u16>,
     pnp_query_snapshots: SnapshotBank<PnpQuerySnapshotKey>,
-    network_adapter_plan_snapshots: SnapshotBank<u16>,
     device_action_journal: DeviceActionJournal,
     device_action_claim: Option<DeviceActionClaim>,
     identities: Rc<CmIdentitySource>,
@@ -1238,7 +1207,6 @@ impl CmServer {
             driver_launch_plan_snapshots: SnapshotBank::new(),
             win32_service_launch_plan_snapshots: SnapshotBank::new(),
             pnp_query_snapshots: SnapshotBank::new(),
-            network_adapter_plan_snapshots: SnapshotBank::new(),
             device_action_journal: DeviceActionJournal::new(),
             device_action_claim: None,
             identities: identities.clone(),
@@ -1312,7 +1280,6 @@ impl CmServer {
                 self.op_query_win32_service_plan(in_buf, out_buf)
             }
             opcode::CM_OP_QUERY_PNP => self.op_query_pnp(in_buf, out_buf),
-            opcode::CM_OP_QUERY_NETWORK_PLAN => self.op_query_network_plan(in_buf, out_buf),
             opcode::CM_OP_DEVICE_ACTION => self.op_device_action(in_buf, out_buf),
             _ => reply(STATUS_INVALID_SYSTEM_SERVICE, 0),
         }
@@ -3305,80 +3272,6 @@ impl CmServer {
                     || req.chunk_capacity != 0
                     || !self
                         .win32_service_launch_plan_snapshots
-                        .abort(req.transfer_token, |plan_kind| *plan_kind == req.plan_kind)
-                {
-                    return reply(STATUS_INVALID_PARAMETER, 0);
-                }
-                reply(STATUS_SUCCESS, 0)
-            }
-            _ => reply(STATUS_INVALID_PARAMETER, 0),
-        }
-    }
-
-    fn op_query_network_plan(&mut self, buf: &[u8], out_buf: &mut [u8]) -> CmReply {
-        let Some(req) = CmLaunchPlanRequest::from_bytes(buf) else {
-            return reply(STATUS_INVALID_PARAMETER, 0);
-        };
-        let header_size = core::mem::size_of::<CmLaunchPlanRequest>();
-        if req.abi_size as usize != header_size
-            || req.abi_version != CM_ABI_VERSION
-            || buf.len() != header_size
-            || req.chunk_capacity as usize > CM_LAUNCH_PLAN_CHUNK_BYTES
-            || req.chunk_capacity as usize > out_buf.len()
-            || req.plan_kind != network_plan_kind::ADAPTER_BINDINGS
-        {
-            return reply(STATUS_INVALID_PARAMETER, 0);
-        }
-
-        match req.operation {
-            launch_plan_transfer::BEGIN => {
-                if req.transfer_token != 0 || req.value_offset != 0 || req.chunk_capacity == 0 {
-                    return reply(STATUS_INVALID_PARAMETER, 0);
-                }
-                let Some(generation) = self.system_hive.as_ref().map(|mounted| mounted.generation)
-                else {
-                    return reply(STATUS_DEVICE_NOT_READY, 0);
-                };
-                self.cm.refresh_registry_devnodes();
-                let adapters = collect_reactos_network_adapter_bindings(&self.cm);
-                let Some(value) = encode_network_adapter_plan(
-                    generation,
-                    network_plan_kind::ADAPTER_BINDINGS,
-                    &adapters,
-                ) else {
-                    return reply(STATUS_INSUFFICIENT_RESOURCES, 0);
-                };
-                let Some(chunk) = self.network_adapter_plan_snapshots.begin(
-                    req.plan_kind,
-                    value,
-                    req.chunk_capacity as usize,
-                    out_buf,
-                ) else {
-                    return reply(STATUS_INSUFFICIENT_RESOURCES, 0);
-                };
-                snapshot_reply(chunk)
-            }
-            launch_plan_transfer::PULL => {
-                if req.transfer_token == 0 || req.chunk_capacity == 0 {
-                    return reply(STATUS_INVALID_PARAMETER, 0);
-                }
-                let Some(chunk) = self.network_adapter_plan_snapshots.pull(
-                    req.transfer_token,
-                    req.value_offset as usize,
-                    req.chunk_capacity as usize,
-                    out_buf,
-                    |plan_kind| *plan_kind == req.plan_kind,
-                ) else {
-                    return reply(STATUS_INVALID_PARAMETER, 0);
-                };
-                snapshot_reply(chunk)
-            }
-            launch_plan_transfer::ABORT => {
-                if req.transfer_token == 0
-                    || req.value_offset != 0
-                    || req.chunk_capacity != 0
-                    || !self
-                        .network_adapter_plan_snapshots
                         .abort(req.transfer_token, |plan_kind| *plan_kind == req.plan_kind)
                 {
                     return reply(STATUS_INVALID_PARAMETER, 0);

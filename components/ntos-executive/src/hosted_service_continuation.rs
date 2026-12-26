@@ -1152,6 +1152,7 @@ unsafe fn await_root_unguarded(pump: HostedPumpRestore) -> RootTurnProgress {
         trace_root(b"root-turn");
         return RootTurnProgress::Pending(RootTurnPump { pump });
     }
+    let _held = crate::component_resume::hold_service_loop();
     let waited = nt_component_suspension::await_root_pump_refusable(
         pump,
         || match crate::service_sec_image::root_progress_pass() {

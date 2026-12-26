@@ -21,6 +21,18 @@ pub(crate) use maintenance::{run_root_maintenance, RootMaintenanceResumeOutcome}
 mod bootstrap;
 pub(crate) use bootstrap::{run_bootstrap_outer, BootstrapPassOutcome};
 
+/// Root frames now waiting above the service loop, which alone runs hosted threads.
+static SERVICE_LOOP_HOLDS: nt_component_suspension::ServiceLoopHolds =
+    nt_component_suspension::ServiceLoopHolds::new();
+
+/// For a root frame that waits in place while it resumes components.
+pub(crate) fn hold_service_loop() -> nt_component_suspension::ServiceLoopHold<'static> {
+    SERVICE_LOOP_HOLDS.enter()
+}
+
+/// Whether a component may park for a hosted thread: the service loop can take it now.
+pub(crate) fn hosted_thread_admissible() -> bool { SERVICE_LOOP_HOLDS.hosted_thread_admissible() }
+
 pub(crate) unsafe fn await_bootstrap_completion(
     target: nt_user_host::provider_kernel_activation::KernelProviderCaller,
 ) -> Result<bool, u32> {

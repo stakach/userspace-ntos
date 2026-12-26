@@ -106,7 +106,7 @@ use nt_config_abi::{
     driver_service_class, driver_service_transfer, hive_checkpoint_transfer, hive_import_transfer,
     hive_key_transfer, hive_mount, hive_mutation_flags,
     hive_mutation_kind, hive_mutation_transfer, key_flags, launch_plan_kind, launch_plan_transfer,
-    leased_hive_record_kind, network_plan_kind, opcode, pnp_query_kind, pnp_query_transfer,
+    leased_hive_record_kind, opcode, pnp_query_kind, pnp_query_transfer,
     raw_value_query_transfer, raw_value_transfer, win32_service_plan_kind,
     win32_service_process_kind, CmDeviceActionRequest, CmDevicePropertyRequest, CmDevpropSetRequest,
     CmDriverServiceRequest, CmEnumerateKeyRequest, CmHiveCheckpointHeader, CmHiveCheckpointRequest,
@@ -128,8 +128,7 @@ use nt_config_abi::{
     CM_LAUNCH_PLAN_SNAPSHOT_HEADER_BYTES, CM_LAUNCH_PLAN_SNAPSHOT_MAGIC,
     CM_LAUNCH_PLAN_SNAPSHOT_VERSION, CM_MAX_HIVE_PATH_UNITS, CM_MAX_HIVE_VALUE_NAME_UNITS,
     CM_MAX_INSTANCE_UNITS, CM_MAX_PNP_AUX_BYTES, CM_MAX_SERVICE_UNITS,
-    CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES, CM_NETWORK_PLAN_SNAPSHOT_MAGIC,
-    CM_NETWORK_PLAN_SNAPSHOT_VERSION, CM_OPTIONAL_BLOB_ABSENT, CM_OPTIONAL_STRING_ABSENT,
+    CM_OPTIONAL_BLOB_ABSENT, CM_OPTIONAL_STRING_ABSENT,
     CM_OPTIONAL_U32_ABSENT, CM_PNP_QUERY_SNAPSHOT_HEADER_BYTES, CM_PNP_QUERY_SNAPSHOT_MAGIC,
     CM_PNP_QUERY_SNAPSHOT_VERSION, CM_RAW_VALUE_CHUNK_BYTES,
     CM_WIN32_SERVICE_PLAN_SNAPSHOT_HEADER_BYTES, CM_WIN32_SERVICE_PLAN_SNAPSHOT_MAGIC,
@@ -485,24 +484,6 @@ pub struct DeviceActionEvent {
     pub claim_token: u64,
     pub kind: DeviceActionKind,
     pub publication: DeviceActionPublication,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkAdapterBinding {
-    pub instance_id: String,
-    pub class_key_path: String,
-    pub linkage_key_path: String,
-    pub interface_name: String,
-    pub device_name: String,
-    pub tcpip_export_name: String,
-    pub driver_desc: String,
-    pub component_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkAdapterPlanSnapshot {
-    pub mount_generation: u64,
-    pub adapters: Vec<NetworkAdapterBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1153,45 +1134,6 @@ fn decode_device_action_event(bytes: &[u8]) -> Option<DeviceActionEvent> {
             hardware_ids,
             compatible_ids,
         },
-    })
-}
-
-fn decode_network_adapter_plan(bytes: &[u8]) -> Option<NetworkAdapterPlanSnapshot> {
-    if bytes.len() < CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES {
-        return None;
-    }
-    let mut reader = SnapshotReader::new(bytes);
-    if reader.u32()? != CM_NETWORK_PLAN_SNAPSHOT_MAGIC
-        || reader.u16()? != CM_NETWORK_PLAN_SNAPSHOT_VERSION
-        || reader.u16()? != network_plan_kind::ADAPTER_BINDINGS
-    {
-        return None;
-    }
-    let mount_generation = reader.u64()?;
-    if mount_generation == 0 {
-        return None;
-    }
-    let adapter_count = usize::try_from(reader.u32()?).ok()?;
-    if reader.u32()? != 0 {
-        return None;
-    }
-    let mut adapters = Vec::new();
-    adapters.try_reserve_exact(adapter_count).ok()?;
-    for _ in 0..adapter_count {
-        adapters.push(NetworkAdapterBinding {
-            instance_id: reader.string()?,
-            class_key_path: reader.string()?,
-            linkage_key_path: reader.string()?,
-            interface_name: reader.string()?,
-            device_name: reader.string()?,
-            tcpip_export_name: reader.string()?,
-            driver_desc: reader.string()?,
-            component_id: reader.string()?,
-        });
-    }
-    reader.finished().then_some(NetworkAdapterPlanSnapshot {
-        mount_generation,
-        adapters,
     })
 }
 
@@ -2958,15 +2900,6 @@ impl<B: Backend> ConfigClient<B> {
             CM_WIN32_SERVICE_PLAN_SNAPSHOT_HEADER_BYTES,
         )?;
         decode_win32_service_launch_plan(&value).ok_or(STATUS_INVALID_PARAMETER)
-    }
-
-    pub fn query_network_adapter_plan(&mut self) -> Result<NetworkAdapterPlanSnapshot, i32> {
-        let value = self.query_launch_plan_bytes(
-            opcode::CM_OP_QUERY_NETWORK_PLAN,
-            network_plan_kind::ADAPTER_BINDINGS,
-            CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES,
-        )?;
-        decode_network_adapter_plan(&value).ok_or(STATUS_INVALID_PARAMETER)
     }
 
     pub fn query_pnp(
@@ -5068,15 +5001,6 @@ mod tests {
             client.query_pnp(pnp_query_kind::INTERFACE_LINKS, 2, r"ROOT\BOOTDEV\0000", &interface_guid_bytes),
             Err(STATUS_INVALID_PARAMETER)
         );
-        let network = client
-            .query_network_adapter_plan()
-            .expect("network adapter plan");
-        assert_eq!(network.mount_generation, 1);
-        assert_eq!(network.adapters.len(), 1);
-        assert_eq!(network.adapters[0].instance_id, r"ROOT\BOOTDEV\0000");
-        assert_eq!(network.adapters[0].interface_name, "NIC_BOOT");
-        assert_eq!(network.adapters[0].device_name, r"\Device\NIC_BOOT");
-        assert_eq!(network.adapters[0].driver_desc, "Boot NIC");
     }
 
     #[test]

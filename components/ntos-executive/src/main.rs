@@ -15961,22 +15961,6 @@ pub(crate) unsafe fn config_manager_query_pnp(
     Ok(snapshot)
 }
 
-pub(crate) unsafe fn config_manager_query_network_adapter_plan(
-) -> Result<nt_config_client::NetworkAdapterPlanSnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_network_adapter_plan()?;
-    if snapshot.mount_generation != expected_generation {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(snapshot)
-}
-
 pub(crate) unsafe fn config_manager_query_system_hive_key(
     path: &str,
 ) -> Result<nt_config_client::HiveKeySnapshot, i32> {

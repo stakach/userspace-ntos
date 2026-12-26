@@ -662,3 +662,26 @@ fn repeated_receive_uses_exact_scope_rearm_without_disabling_the_live_invocation
     assert!(!RECEIVE.contains("hosted_receive_yield = false"),
         "a receive-only continuation cannot disable all subsequent child faults of a long-lived dispatch");
 }
+
+#[test]
+fn a_root_frame_waiting_above_the_service_loop_is_never_handed_a_receive_child() {
+    let source = syn::parse_file(RECEIVE).unwrap();
+    let prepare = audit(function(&source, "prepare_receive_yield"));
+    let admissible = call_position(&prepare, "hosted_thread_admissible");
+    for later in ["hold_snapshot", "prepare_receive_settlement", "park_current"] {
+        assert!(admissible < call_position(&prepare, later),
+            "only the service loop runs the child, so ask before {later}");
+    }
+    // Each frame that resumes components while it waits holds the loop first.
+    for (text, name, resumes) in [
+        (include_str!("../../../components/ntos-executive/src/hosted_service_continuation.rs"),
+            "await_root_unguarded", "await_root_pump_refusable"),
+        (include_str!("../../../components/ntos-executive/src/kernel_provider_activation.rs"),
+            "drive_kernel_job", "run_outer"),
+    ] {
+        let source = syn::parse_file(text).unwrap();
+        let frame = audit(function(&source, name));
+        assert!(call_position(&frame, "hold_service_loop") < call_position(&frame, resumes),
+            "{name} waits above the service loop");
+    }
+}
