@@ -85,6 +85,7 @@ fn actual_projection_preparation_refuses_before_overwriting_retained_bank() {
         fixture.push_str("enum ProjectionBankAuthority<'a> { Independent, AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks), Rollback(&'a hosted_add_device_rollback::Reservation) }\n");
         ""
     };
+    fixture.push_str(item(DRIVER, "unsafe fn admissible_primary_route("));
     fixture.push_str(item(DRIVER, "unsafe fn admit_device_projection_control("));
     fixture.push('\n');
     fixture.push_str(prepare);
