@@ -54,6 +54,9 @@ unsafe fn invoke(effect: RetirementEffect, cap: u64) -> RetirementOutcome {
         Ok(slot) => slot,
         Err(status) => return RetirementOutcome::NoEffects(status),
     };
+    if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(cap) {
+        return invoke_at_ingress(effect, cap);
+    }
     match effect {
         RetirementEffect::Delete => invocation_outcome(effect, cnode_delete_r(cap)),
         RetirementEffect::Retype => invocation_outcome(
@@ -70,6 +73,23 @@ unsafe fn invoke(effect: RetirementEffect, cap: u64) -> RetirementOutcome {
                 )
             }
         }
+    }
+}
+
+/// The shared ingress owns the Reply of a hosted call. It cancels the call, keeps the capability
+/// for its own reuse and frees the pool slot itself. Each refusal leaves the call as it was.
+unsafe fn invoke_at_ingress(effect: RetirementEffect, cap: u64) -> RetirementOutcome {
+    use spawn_hosts::shared_ingress::owner::runtime;
+    let result = match effect {
+        RetirementEffect::Delete => parked_reply::revoke(cap),
+        RetirementEffect::Retype => runtime::hosted_reply_cancelled(cap)
+            .then_some(()).ok_or(nt_fs::STATUS_INVALID_HANDLE),
+        RetirementEffect::ReleasePool => runtime::release_hosted_reply(cap)
+            .map_err(|_| nt_fs::STATUS_INVALID_HANDLE),
+    };
+    match result {
+        Ok(()) => RetirementOutcome::Acknowledged,
+        Err(status) => RetirementOutcome::NoEffects(status),
     }
 }
 
