@@ -81,7 +81,9 @@ impl EntryFileWait { fn parent_is(self, ticket: u64) -> bool { self.0 == ticket 
 impl Parent { fn ticket(&self) -> u64 { self.ticket } }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)] pub struct PumpResult {
     completed: bool, scheduler_yielded: bool, nested_acknowledged_wait_yield: bool,
+    service_deferred: bool,
 }
+impl PumpResult { fn service_wait_deferred(&self) -> bool { self.service_deferred } }
 thread_local! {
     static RUNNING: Cell<Option<Lane>> = const { Cell::new(None) };
     static EPOCH: Cell<u64> = const { Cell::new(1743) };
@@ -180,12 +182,17 @@ fn another_running_lane_keeps_the_child_waiting() {
 }
 #[test]
 fn a_wait_that_parks_the_child_lets_the_parent_run() {
-    let wait = PumpResult { nested_acknowledged_wait_yield: true, ..PumpResult::default() };
-    let HostedPumpRestore::Classified(pending, channel) = received(child(), wait)
-        else { panic!("the wait keeps its own classification") };
-    assert!(pending.outer_restored && pending.parent.is_none());
-    assert!(channel.caps.parked_dispatch_yield && channel.caps.entry_file_wait.is_none());
-    assert_eq!(RUNNING.get(), Some(OUTER));
+    for wait in [
+        PumpResult { nested_acknowledged_wait_yield: true, ..PumpResult::default() },
+        PumpResult { service_deferred: true, ..PumpResult::default() },
+    ] {
+        RUNNING.set(None);
+        let HostedPumpRestore::Classified(pending, channel) = received(child(), wait)
+            else { panic!("the wait keeps its own classification") };
+        assert!(pending.outer_restored && pending.parent.is_none());
+        assert!(channel.caps.parked_dispatch_yield && channel.caps.entry_file_wait.is_none());
+        assert_eq!(RUNNING.get(), Some(OUTER));
+    }
 }
 #[test]
 fn every_other_ending_carries_the_parent() {

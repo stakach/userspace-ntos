@@ -266,8 +266,9 @@ pub(crate) struct OwnedHostedPnpStartBatch {
         DeferredVideoOwner<driver_launch::HostedVideoPublicationIdentity>,
         bool,
     )>,
-    pending_bus_relation_devnode: Option<usize>,
-    bootstrap_required_bus_pdos: Vec<usize>,
+    /// Bus children that may only start on a PDO their parent bus reported: an earlier
+    /// enumerator must supply it, or admission already deferred the devnode to its relation.
+    required_bus_pdos: Vec<usize>,
     single_start_evidence: SingleStartEvidence,
 }
 
@@ -430,8 +431,7 @@ impl OwnedHostedPnpStartBatch {
             pending_grant_admission: None,
             pending_relations: None,
             pending_video_publication: None,
-            pending_bus_relation_devnode: None,
-            bootstrap_required_bus_pdos: Vec::new(),
+            required_bus_pdos: Vec::new(),
             single_start_evidence: SingleStartEvidence::NotDispatched,
         }
     }
@@ -441,7 +441,7 @@ impl OwnedHostedPnpStartBatch {
     pub(crate) fn require_bootstrap_bus_pdos(&mut self, devnodes: Vec<usize>) {
         assert!(self.coordinator.phase() == nt_driver_start::BatchPhase::Ready);
         assert!(devnodes.iter().all(|index| *index < self.spec.devnodes.len()));
-        self.bootstrap_required_bus_pdos = devnodes;
+        self.required_bus_pdos = devnodes;
     }
 
     pub(crate) fn service_name(&self) -> &str {
@@ -900,29 +900,35 @@ impl OwnedHostedPnpStartBatch {
             && pending.devnode_index == self.coordinator.next_devnode()) {
             return nt_driver_start::AddDeviceReadiness::Ready;
         }
-        if self.wait_stage() != HostedPnpWaitStage::DevnodeAdmission
-            || self.coordinator.phase() != nt_driver_start::BatchPhase::Ready
-        {
+        if self.wait_stage() != HostedPnpWaitStage::DevnodeAdmission {
             return nt_driver_start::AddDeviceReadiness::NotReady;
         }
-        let devnode_index = self.coordinator.next_devnode();
-        nt_driver_start::AddDeviceReadiness::for_unentered_devnode(
-            self.requires_accepted_bus_pdo(devnode_index),
-            driver_launch::hosted_bus_reported_device_id(
-                &self.spec.devnodes[devnode_index].instance_id,
-            ).is_some(),
-        )
+        self.next_admissible_devnode()
+            .map_or(nt_driver_start::AddDeviceReadiness::NotReady, |(_, readiness)| readiness)
     }
 
-    /// The devnode was deferred to its bus relation, or an earlier enumerator must supply it.
+    /// The devnode the next flat root turn enters. The registry keeps devnodes of hardware that
+    /// is gone, so one no bus reports is passed over rather than holding back its siblings.
+    fn next_admissible_devnode(&self) -> Option<(usize, nt_driver_start::AddDeviceReadiness)> {
+        self.coordinator.next_admissible(|devnode_index| {
+            nt_driver_start::AddDeviceReadiness::for_unentered_devnode(
+                self.requires_accepted_bus_pdo(devnode_index),
+                driver_launch::hosted_bus_reported_device_id(
+                    &self.spec.devnodes[devnode_index].instance_id,
+                ).is_some(),
+            )
+        })
+    }
+
     fn requires_accepted_bus_pdo(&self, devnode_index: usize) -> bool {
-        self.pending_bus_relation_devnode == Some(devnode_index)
-            || self.bootstrap_required_bus_pdos.contains(&devnode_index)
+        self.required_bus_pdos.contains(&devnode_index)
     }
 
     /// Service and next unentered devnode instance, for selection evidence.
     pub(crate) fn next_devnode_identity(&self) -> (&str, Option<&str>) {
-        let devnode = self.spec.devnodes.get(self.coordinator.next_devnode());
+        let next = self.next_admissible_devnode()
+            .map_or(self.coordinator.next_devnode(), |(devnode_index, _)| devnode_index);
+        let devnode = self.spec.devnodes.get(next);
         (&self.spec.service_name, devnode.map(|devnode| devnode.instance_id.as_str()))
     }
 
@@ -1017,8 +1023,8 @@ impl OwnedHostedPnpStartBatch {
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
             HostedPnpDevnodeProgress::BusRelationPending { require_accepted_bus_pdo } => {
-                if require_accepted_bus_pdo {
-                    self.pending_bus_relation_devnode = Some(devnode_index);
+                if require_accepted_bus_pdo && !self.requires_accepted_bus_pdo(devnode_index) {
+                    self.required_bus_pdos.push(devnode_index);
                 }
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
@@ -1099,10 +1105,6 @@ impl OwnedHostedPnpStartBatch {
                 ));
             }
             _ => {}
-        }
-
-        if self.pending_bus_relation_devnode == Some(devnode_index) {
-            self.pending_bus_relation_devnode = None;
         }
 
         let token = self
@@ -1627,7 +1629,10 @@ impl OwnedHostedPnpStartBatch {
                         return OwnedHostedPnpStartProgress::AwaitingCompletion;
                     }
                     flat_root_add_device_permit = false;
-                    let devnode_index = self.coordinator.next_devnode();
+                    let (devnode_index, _) = self.next_admissible_devnode()
+                        .expect("Ready START batch has no unentered devnode");
+                    self.coordinator.bring_forward(devnode_index)
+                        .expect("an unentered devnode could not take the START cursor");
                     let devnode = &self.spec.devnodes[devnode_index];
                     let progress = start_one_devnode(
                         self.coordinator.driver_id(),

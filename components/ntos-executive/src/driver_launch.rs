@@ -82743,6 +82743,13 @@ impl FileIrpPumpContinuation {
         print_u64(dispatch_index as u64);
         print_str(b" addr=0x");
         print_hex(pr.wall_addr as u32);
+        print_str(b" label=");
+        print_u64(pr.wall_label);
+        print_str(b" ip=");
+        print_hex64(pr.wall_ip);
+        // Label 0 is no fault: an unfinished stop reached here without its continuation.
+        print_str(b" unfinished-stop=");
+        print_u64(u64::from(pr.page_yielded()));
         print_str(b" -> instance RETIRED (component suspended by the pump)\n");
         // ★ Transport risk R2: the pump has SUSPENDED this component's TCB, and its reply object is
         // left bound to a thread that will never run again. Retire the instance so no later dispatch
