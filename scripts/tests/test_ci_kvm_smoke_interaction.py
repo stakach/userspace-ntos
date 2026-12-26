@@ -1679,6 +1679,12 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             self.assertFalse(runner.halted, "one scene transition should allow bounded rearm")
             self.assertEqual(script.steps[runner.index].name, "start-menu")
             self.assertIn('"event": "rearm"', (root / "interaction.jsonl").read_text())
+            # Runs 51957959483 and 51959890617: closing the menu alone took 35 of the 120 seconds
+            # that all four repeated steps had to share.
+            repeated = script.steps[runner.index:runner.index + 4]
+            self.assertEqual(repeated[-1].name, "command-prompt")
+            self.assertEqual(runner._command_prompt_retry_deadline - clock[0],
+                             sum(step.wait_seconds for step in repeated))
 
     def test_second_occlusion_fails_boundedly_without_button(self):
         with tempfile.TemporaryDirectory() as directory:
