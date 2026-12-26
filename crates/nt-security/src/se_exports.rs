@@ -16,33 +16,33 @@
 //! [`AccessToken`](crate::AccessToken)/[`Sid`](crate::Sid) types (which use `alloc`) cannot be used
 //! at win32k runtime. This module instead exposes the well-known SIDs as fixed `const` byte blobs in
 //! the exact in-memory SID encoding and lays out the `SE_EXPORTS` struct into caller-owned memory
-//! with pointers into a caller-owned SID pool. The *definitions* (SID bytes, LUID values, struct
+//! followed by the SIDs it points to. The *definitions* (SID bytes, LUID values, struct
 //! offsets) live here, host-tested; the win32k glue (placing the blobs in the DATA region, pointing
 //! win32k's import cell at the struct) stays in the host component.
 //!
-//! Real semantics reference: `references/nt5/base/ntos/inc/se.h` (`SE_EXPORTS` layout),
+//! Real semantics reference: `references/windows-kits/.../km/ntifs.h` (`SE_EXPORTS` layout),
 //! `references/nt5/base/ntos/se/` (`SeCaptureSubjectContext`), `references/windows-kits/.../km/wdm.h`
 //! (`SE_*_PRIVILEGE` LUID values).
 
 use core::mem::size_of;
 
 /// In-memory encoding of a well-known SID: `Revision(1) SubAuthorityCount(1)
-/// IdentifierAuthority[6, big-endian] SubAuthority[Count, little-endian u32]`. Fixed 16-byte storage
-/// (the largest well-known SID here has 2 sub-authorities = 8+2*4 = 16 bytes); the used length is
+/// IdentifierAuthority[6, big-endian] SubAuthority[Count, little-endian u32]`. Fixed 32-byte storage
+/// (the largest well-known SID here has 6 sub-authorities = 8+6*4 = 32 bytes); the used length is
 /// [`len`](WellKnownSid::len).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WellKnownSid {
-    bytes: [u8; 16],
+    bytes: [u8; 32],
     len: u8,
 }
 
 impl WellKnownSid {
     /// Build a well-known SID from its identifier authority + sub-authorities. `subs.len()` must be
-    /// `<= 2` (all the SIDs `SE_EXPORTS` carries fit). Encodes the authority big-endian into the low
-    /// 6 bytes (byte [7] holds the common small authorities 0..5) and each sub-authority
+    /// `<= 6` (all the SIDs `SE_EXPORTS` carries fit). Encodes the authority big-endian into the low
+    /// 6 bytes (byte [7] holds the small authorities) and each sub-authority
     /// little-endian, matching the on-disk/in-memory SID format.
     pub const fn new(authority: u8, subs: &[u32]) -> Self {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0u8; 32];
         bytes[0] = 1; // Revision
         bytes[1] = subs.len() as u8; // SubAuthorityCount
         bytes[7] = authority; // IdentifierAuthority[5] (big-endian; low byte)
@@ -105,6 +105,15 @@ pub const NETWORK_SERVICE_SID: WellKnownSid = WellKnownSid::new(5, &[20]);
 pub const ALIAS_ADMINS_SID: WellKnownSid = WellKnownSid::new(5, &[32, 544]);
 /// `S-1-5-32-545` — Builtin Users (`SeAliasUsersSid`).
 pub const ALIAS_USERS_SID: WellKnownSid = WellKnownSid::new(5, &[32, 545]);
+/// `S-1-5-12` — Restricted code (`SeRestrictedSid`).
+pub const RESTRICTED_SID: WellKnownSid = WellKnownSid::new(5, &[12]);
+/// `S-1-5-80-…` — the TrustedInstaller service (`SeTrustedInstallerSid`).
+pub const TRUSTED_INSTALLER_SID: WellKnownSid = WellKnownSid::new(
+    5,
+    &[
+        80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
+    ],
+);
 
 // --- well-known privilege LUID low-parts (wdm.h `SE_*_PRIVILEGE`) -----------------------------
 
@@ -222,159 +231,146 @@ pub unsafe fn se_privilege_check_raw(
     }
 }
 
-// --- SE_EXPORTS struct layout (se.h) ----------------------------------------------------------
+// --- SE_EXPORTS (ntifs.h) ---------------------------------------------------------------------
 
-/// Byte offsets of the fields win32k / drivers read out of `SE_EXPORTS`. The first 23 members are
-/// `LUID`s (8 bytes each, `0x00..0xB8`); the SID pointer members follow (8 bytes each). Values are
-/// grounded in `references/nt5/base/ntos/inc/se.h` `struct _SE_EXPORTS`.
-pub mod se_exports_offset {
-    // Privilege LUIDs (each 8 bytes).
-    /// `SeTcbPrivilege` — 6th LUID member.
-    pub const TCB_PRIVILEGE: usize = 5 * 8;
-    /// `SeSecurityPrivilege` — 7th LUID member.
-    pub const SECURITY_PRIVILEGE: usize = 6 * 8;
-    /// `SeTakeOwnershipPrivilege` — 8th LUID member.
-    pub const TAKE_OWNERSHIP_PRIVILEGE: usize = 7 * 8;
-    /// `SeLoadDriverPrivilege` — 9th LUID member.
-    pub const LOAD_DRIVER_PRIVILEGE: usize = 8 * 8;
-    /// `SeChangeNotifyPrivilege` — 22nd LUID member.
-    pub const CHANGE_NOTIFY_PRIVILEGE: usize = 21 * 8;
-
-    /// The 23 privilege `LUID`s occupy `0x00..PSID_BASE`.
-    pub const PSID_BASE: usize = 23 * 8; // 0xB8
-
-    // SID pointers (each 8 bytes), in se.h order after the LUIDs.
-    /// `PSID SeNullSid`.
-    pub const NULL_SID: usize = PSID_BASE; // 0xB8
-    /// `PSID SeWorldSid`.
-    pub const WORLD_SID: usize = PSID_BASE + 0x08; // 0xC0
-    /// `PSID SeLocalSid`.
-    pub const LOCAL_SID: usize = PSID_BASE + 0x10; // 0xC8
-    /// `PSID SeCreatorOwnerSid`.
-    pub const CREATOR_OWNER_SID: usize = PSID_BASE + 0x18; // 0xD0
-    /// `PSID SeCreatorGroupSid`.
-    pub const CREATOR_GROUP_SID: usize = PSID_BASE + 0x20; // 0xD8
-    /// `PSID SeNtAuthoritySid`.
-    pub const NT_AUTHORITY_SID: usize = PSID_BASE + 0x28; // 0xE0
-    /// `PSID SeLocalSystemSid` (5 universal + 5 nt SIDs precede it: null,world,local,owner,group,
-    /// ntauth,dialup,network,batch,interactive → it is the 11th SID pointer).
-    pub const LOCAL_SYSTEM_SID: usize = PSID_BASE + 0x50; // 0x108
-    /// `PSID SeAliasAdminsSid`.
-    pub const ALIAS_ADMINS_SID: usize = PSID_BASE + 0x58; // 0x110
-    /// `PSID SeAliasUsersSid`.
-    pub const ALIAS_USERS_SID: usize = PSID_BASE + 0x60; // 0x118
-    /// `PSID SeLocalServiceSid`.
-    pub const LOCAL_SERVICE_SID: usize = PSID_BASE + 0xC8; // 0x180
-    /// `PSID SeNetworkServiceSid`.
-    pub const NETWORK_SERVICE_SID: usize = PSID_BASE + 0xD0; // 0x188
-
-    /// Total `SE_EXPORTS` size to reserve (rounded to include all members se.h defines, headroom).
-    pub const STRUCT_SIZE: usize = 0x1A0;
+/// One 8-byte `SE_EXPORTS` member.
+#[derive(Clone, Copy)]
+enum Member {
+    /// A privilege `LUID` with this low part; the high part is zero.
+    Luid(u32),
+    /// A `PSID`.
+    Sid(WellKnownSid),
+    /// A `PSID` that stays NULL.
+    NoSid,
 }
 
-/// A single (field-offset, SID) mapping the [`build_se_exports`] layout writes.
-struct SidPlacement {
-    /// The `SE_EXPORTS` field offset that holds the pointer to this SID.
-    field_offset: usize,
-    sid: WellKnownSid,
-}
+/// Every member in `ntifs.h` order. All are 8 bytes, so a member's offset is eight times its index.
+const MEMBERS: [Member; 75] = {
+    use Member::{Luid, NoSid, Sid};
+    const fn nt(rid: u32) -> Member {
+        Member::Sid(WellKnownSid::new(5, &[rid]))
+    }
+    const fn alias(rid: u32) -> Member {
+        Member::Sid(WellKnownSid::new(5, &[32, rid]))
+    }
+    const fn mandatory(level: u32) -> Member {
+        Member::Sid(WellKnownSid::new(16, &[level]))
+    }
+    [
+        Luid(2),                    // SeCreateTokenPrivilege
+        Luid(3),                    // SeAssignPrimaryTokenPrivilege
+        Luid(4),                    // SeLockMemoryPrivilege
+        Luid(5),                    // SeIncreaseQuotaPrivilege
+        Luid(6),                    // SeUnsolicitedInputPrivilege
+        Luid(LUID_TCB),             // SeTcbPrivilege
+        Luid(LUID_SECURITY),        // SeSecurityPrivilege
+        Luid(LUID_TAKE_OWNERSHIP),  // SeTakeOwnershipPrivilege
+        Luid(LUID_LOAD_DRIVER),     // SeLoadDriverPrivilege
+        Luid(15),                   // SeCreatePagefilePrivilege
+        Luid(14),                   // SeIncreaseBasePriorityPrivilege
+        Luid(11),                   // SeSystemProfilePrivilege
+        Luid(12),                   // SeSystemtimePrivilege
+        Luid(13),                   // SeProfileSingleProcessPrivilege
+        Luid(16),                   // SeCreatePermanentPrivilege
+        Luid(17),                   // SeBackupPrivilege
+        Luid(18),                   // SeRestorePrivilege
+        Luid(LUID_SHUTDOWN),        // SeShutdownPrivilege
+        Luid(20),                   // SeDebugPrivilege
+        Luid(21),                   // SeAuditPrivilege
+        Luid(22),                   // SeSystemEnvironmentPrivilege
+        Luid(LUID_CHANGE_NOTIFY),   // SeChangeNotifyPrivilege
+        Luid(LUID_REMOTE_SHUTDOWN), // SeRemoteShutdownPrivilege
+        Sid(NULL_SID),
+        Sid(WORLD_SID),
+        Sid(LOCAL_SID),
+        Sid(CREATOR_OWNER_SID),
+        Sid(CREATOR_GROUP_SID),
+        Sid(NT_AUTHORITY_SID),
+        nt(1), // SeDialupSid
+        nt(2), // SeNetworkSid
+        nt(3), // SeBatchSid
+        nt(4), // SeInteractiveSid
+        Sid(LOCAL_SYSTEM_SID),
+        Sid(ALIAS_ADMINS_SID),
+        Sid(ALIAS_USERS_SID),
+        alias(546), // SeAliasGuestsSid
+        alias(547), // SeAliasPowerUsersSid
+        alias(548), // SeAliasAccountOpsSid
+        alias(549), // SeAliasSystemOpsSid
+        alias(550), // SeAliasPrintOpsSid
+        alias(551), // SeAliasBackupOpsSid
+        Sid(AUTHENTICATED_USERS_SID),
+        Sid(RESTRICTED_SID),
+        nt(7),    // SeAnonymousLogonSid
+        Luid(25), // SeUndockPrivilege
+        Luid(26), // SeSyncAgentPrivilege
+        Luid(27), // SeEnableDelegationPrivilege
+        Sid(LOCAL_SERVICE_SID),
+        Sid(NETWORK_SERVICE_SID),
+        Luid(28),                                        // SeManageVolumePrivilege
+        Luid(29),                                        // SeImpersonatePrivilege
+        Luid(30),                                        // SeCreateGlobalPrivilege
+        Luid(31),                                        // SeTrustedCredManAccessPrivilege
+        Luid(32),                                        // SeRelabelPrivilege
+        Luid(33),                                        // SeIncreaseWorkingSetPrivilege
+        Luid(34),                                        // SeTimeZonePrivilege
+        Luid(35),                                        // SeCreateSymbolicLinkPrivilege
+        nt(17),                                          // SeIUserSid
+        mandatory(0x0000),                               // SeUntrustedMandatorySid
+        mandatory(0x1000),                               // SeLowMandatorySid
+        mandatory(0x2000),                               // SeMediumMandatorySid
+        mandatory(0x3000),                               // SeHighMandatorySid
+        mandatory(0x4000),                               // SeSystemMandatorySid
+        Sid(WellKnownSid::new(3, &[4])),                 // SeOwnerRightsSid
+        Sid(WellKnownSid::new(15, &[2, 1])),             // SeAllAppPackagesSid
+        Sid(WellKnownSid::new(5, &[84, 0, 0, 0, 0, 0])), // SeUserModeDriversSid
+        Sid(WellKnownSid::new(19, &[512, 8192])),        // SeProcTrustWinTcbSid
+        Sid(TRUSTED_INSTALLER_SID),
+        Luid(36), // SeDelegateSessionUserImpersonatePrivilege
+        // There are no app silos.
+        NoSid, // SeAppSiloSid
+        NoSid, // SeAppSiloVolumeRootMinimalCapabilitySid
+        NoSid, // SeAppSiloProfilesRootMinimalCapabilitySid
+        NoSid, // SeAppSiloPromptForAccessCapabilitySid
+        NoSid, // SeAppSiloAccessToPublisherDirectoryCapabilitySid
+    ]
+};
 
-/// The SID pointer members `SE_EXPORTS` exposes, paired with their struct field offset. The order
-/// here determines their placement in the SID pool.
-const SID_PLACEMENTS: &[SidPlacement] = &[
-    SidPlacement {
-        field_offset: se_exports_offset::NULL_SID,
-        sid: NULL_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::WORLD_SID,
-        sid: WORLD_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::LOCAL_SID,
-        sid: LOCAL_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::CREATOR_OWNER_SID,
-        sid: CREATOR_OWNER_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::CREATOR_GROUP_SID,
-        sid: CREATOR_GROUP_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::NT_AUTHORITY_SID,
-        sid: NT_AUTHORITY_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::LOCAL_SYSTEM_SID,
-        sid: LOCAL_SYSTEM_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::ALIAS_ADMINS_SID,
-        sid: ALIAS_ADMINS_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::ALIAS_USERS_SID,
-        sid: ALIAS_USERS_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::LOCAL_SERVICE_SID,
-        sid: LOCAL_SERVICE_SID,
-    },
-    SidPlacement {
-        field_offset: se_exports_offset::NETWORK_SERVICE_SID,
-        sid: NETWORK_SERVICE_SID,
-    },
-];
+const STRUCT_BYTES: usize = MEMBERS.len() * 8;
 
-/// The `(offset, luid_low)` privilege members `build_se_exports` writes (LUID high-part is 0).
-const LUID_PLACEMENTS: &[(usize, u32)] = &[
-    (se_exports_offset::TCB_PRIVILEGE, LUID_TCB),
-    (se_exports_offset::SECURITY_PRIVILEGE, LUID_SECURITY),
-    (
-        se_exports_offset::TAKE_OWNERSHIP_PRIVILEGE,
-        LUID_TAKE_OWNERSHIP,
-    ),
-    (se_exports_offset::LOAD_DRIVER_PRIVILEGE, LUID_LOAD_DRIVER),
-    (
-        se_exports_offset::CHANGE_NOTIFY_PRIVILEGE,
-        LUID_CHANGE_NOTIFY,
-    ),
-];
+/// Bytes [`build_se_exports`] writes: the `SE_EXPORTS` struct, then the SIDs it points to.
+pub const SE_EXPORTS_BYTES: usize = {
+    let mut bytes = STRUCT_BYTES;
+    let mut index = 0;
+    while index < MEMBERS.len() {
+        if let Member::Sid(sid) = MEMBERS[index] {
+            bytes += (sid.len as usize + 7) & !7;
+        }
+        index += 1;
+    }
+    bytes
+};
 
-/// Bytes to reserve for the SID pool that [`build_se_exports`] fills (each well-known SID rounded up
-/// to its 16-byte slot for simple, aligned placement).
-pub const SID_POOL_SIZE: usize = 16 * 16;
-
-/// Lay out a real `SE_EXPORTS` into caller-owned memory.
-///
-/// `struct_ptr` receives the `SE_EXPORTS` struct ([`STRUCT_SIZE`](se_exports_offset::STRUCT_SIZE)
-/// bytes, must be zeroed by the caller). `sid_pool` receives the encoded well-known SID blobs
-/// ([`SID_POOL_SIZE`] bytes) and `sid_pool_va` is the address `struct_ptr`'s consumers will see that
-/// pool at (so the written `PSID` pointers are correct in the consumer's address space — in this
-/// single-AS host it equals `sid_pool as u64`). The privilege `LUID` members are written inline.
+/// Lay out `SE_EXPORTS` at `block`. `block_va` is where its readers see the block.
 ///
 /// # Safety
-/// `struct_ptr` must point to at least [`STRUCT_SIZE`](se_exports_offset::STRUCT_SIZE) writable,
-/// zeroed bytes; `sid_pool` to at least [`SID_POOL_SIZE`] writable bytes; `sid_pool_va` must be the
-/// address at which `sid_pool`'s bytes are visible to whoever dereferences the struct.
-pub unsafe fn build_se_exports(struct_ptr: *mut u8, sid_pool: *mut u8, sid_pool_va: u64) {
-    // Privilege LUIDs (low-part = value, high-part = 0).
-    for &(off, low) in LUID_PLACEMENTS {
-        core::ptr::write_unaligned(struct_ptr.add(off) as *mut u32, low);
-        core::ptr::write_unaligned(struct_ptr.add(off + 4) as *mut u32, 0);
-    }
-    // SID blobs into the pool + their pointers into the struct.
-    let mut pool_off = 0usize;
-    for p in SID_PLACEMENTS {
-        let bytes = p.sid.as_bytes();
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), sid_pool.add(pool_off), bytes.len());
-        core::ptr::write_unaligned(
-            struct_ptr.add(p.field_offset) as *mut u64,
-            sid_pool_va + pool_off as u64,
-        );
-        pool_off += 16; // fixed 16-byte slot per SID
+/// `block` must be valid for [`SE_EXPORTS_BYTES`] writes, and `block_va` must be the address at
+/// which the same bytes are visible to whoever reads the struct.
+pub unsafe fn build_se_exports(block: *mut u8, block_va: u64) {
+    let mut sid_offset = STRUCT_BYTES;
+    for (index, member) in MEMBERS.iter().enumerate() {
+        let value = match member {
+            Member::Luid(low) => u64::from(*low),
+            Member::Sid(sid) => {
+                let bytes = sid.as_bytes();
+                let va = block_va + sid_offset as u64;
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), block.add(sid_offset), bytes.len());
+                sid_offset += (bytes.len() + 7) & !7;
+                va
+            }
+            Member::NoSid => 0,
+        };
+        core::ptr::write_unaligned(block.add(index * 8) as *mut u64, value);
     }
 }
 
@@ -431,7 +427,6 @@ pub unsafe fn subject_context_token(ctx: *const u8) -> u64 {
     }
 }
 
-const _: () = assert!(se_exports_offset::PSID_BASE == 0xB8);
 const _: () = assert!(subject_context_offset::SIZE == 0x20);
 const _: () = assert!(size_of::<u64>() == 8);
 
@@ -584,80 +579,69 @@ mod tests {
     }
 
     #[test]
-    fn se_exports_layout_places_sids_and_luids() {
-        let mut st = [0u8; se_exports_offset::STRUCT_SIZE];
-        let mut pool = [0u8; SID_POOL_SIZE];
-        let pool_va = pool.as_ptr() as u64; // single-AS host: pool VA == pool address
-        unsafe {
-            build_se_exports(st.as_mut_ptr(), pool.as_mut_ptr(), pool_va);
+    fn se_exports_members_sit_where_ntifs_h_puts_them() {
+        // Built at one address and read at another, as a driver's page is.
+        let mut block = [0xAAu8; SE_EXPORTS_BYTES];
+        let va = 0x1_0000u64;
+        unsafe { build_se_exports(block.as_mut_ptr(), va) };
+        let member =
+            |offset: usize| u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap());
+        for (offset, luid) in [
+            (0x00, 2),   // SeCreateTokenPrivilege
+            (0x28, 7),   // SeTcbPrivilege
+            (0x30, 8),   // SeSecurityPrivilege
+            (0x38, 9),   // SeTakeOwnershipPrivilege
+            (0x40, 10),  // SeLoadDriverPrivilege
+            (0x48, 15),  // SeCreatePagefilePrivilege
+            (0xA8, 23),  // SeChangeNotifyPrivilege
+            (0xB0, 24),  // SeRemoteShutdownPrivilege
+            (0x168, 25), // SeUndockPrivilege
+            (0x198, 29), // SeImpersonatePrivilege
+            (0x1C8, 35), // SeCreateSymbolicLinkPrivilege
+            (0x228, 36), // SeDelegateSessionUserImpersonatePrivilege
+        ] {
+            assert_eq!(member(offset), luid, "{offset:#x}");
         }
-        // Privilege LUIDs are written at their offsets.
-        let rd_u32 =
-            |off: usize| unsafe { core::ptr::read_unaligned(st.as_ptr().add(off) as *const u32) };
-        assert_eq!(rd_u32(se_exports_offset::TCB_PRIVILEGE), LUID_TCB);
-        assert_eq!(
-            rd_u32(se_exports_offset::TCB_PRIVILEGE + 4),
-            0,
-            "LUID high-part"
-        );
-        assert_eq!(rd_u32(se_exports_offset::SECURITY_PRIVILEGE), LUID_SECURITY);
-        assert_eq!(
-            rd_u32(se_exports_offset::LOAD_DRIVER_PRIVILEGE),
-            LUID_LOAD_DRIVER
-        );
-        assert_eq!(
-            rd_u32(se_exports_offset::CHANGE_NOTIFY_PRIVILEGE),
-            LUID_CHANGE_NOTIFY
-        );
-
-        // Each SID pointer field points at a correctly-encoded SID in the pool.
-        let rd_ptr =
-            |off: usize| unsafe { core::ptr::read_unaligned(st.as_ptr().add(off) as *const u64) };
-        let check = |field: usize, sid: WellKnownSid| {
-            let p = rd_ptr(field);
-            assert_ne!(p, 0, "SID pointer field 0x{field:x} must be non-null");
-            let idx = (p - pool_va) as usize;
-            assert_eq!(&pool[idx..idx + sid.len()], sid.as_bytes());
+        let sid = |offset: usize| {
+            let start = (member(offset) - va) as usize;
+            &block[start..start + 8 + usize::from(block[start + 1]) * 4]
         };
-        check(se_exports_offset::WORLD_SID, WORLD_SID);
-        check(se_exports_offset::LOCAL_SYSTEM_SID, LOCAL_SYSTEM_SID);
-        check(se_exports_offset::ALIAS_ADMINS_SID, ALIAS_ADMINS_SID);
-        check(se_exports_offset::LOCAL_SERVICE_SID, LOCAL_SERVICE_SID);
-        check(se_exports_offset::NETWORK_SERVICE_SID, NETWORK_SERVICE_SID);
-        check(se_exports_offset::CREATOR_OWNER_SID, CREATOR_OWNER_SID);
-        check(se_exports_offset::NULL_SID, NULL_SID);
+        for (offset, expected) in [
+            (0xB8, NULL_SID),
+            (0xC0, WORLD_SID),
+            (0xD0, CREATOR_OWNER_SID),
+            (0xE0, NT_AUTHORITY_SID),
+            (0x108, LOCAL_SYSTEM_SID),
+            (0x110, ALIAS_ADMINS_SID),
+            (0x118, ALIAS_USERS_SID),
+            (0x150, AUTHENTICATED_USERS_SID),
+            (0x158, RESTRICTED_SID),
+            (0x180, LOCAL_SERVICE_SID),
+            (0x188, NETWORK_SERVICE_SID),
+            (0x1D0, WellKnownSid::new(5, &[17])),
+            (0x1F8, WellKnownSid::new(16, &[0x4000])),
+            (0x220, TRUSTED_INSTALLER_SID),
+        ] {
+            assert_eq!(sid(offset), expected.as_bytes(), "{offset:#x}");
+        }
+        assert_eq!(member(0x230), 0);
     }
 
     #[test]
-    fn se_exports_offsets_are_distinct_and_ordered() {
-        // The SID pointers all live at or above the 23-LUID block and are 8-aligned + distinct.
-        let sid_offsets = [
-            se_exports_offset::NULL_SID,
-            se_exports_offset::WORLD_SID,
-            se_exports_offset::LOCAL_SID,
-            se_exports_offset::CREATOR_OWNER_SID,
-            se_exports_offset::CREATOR_GROUP_SID,
-            se_exports_offset::NT_AUTHORITY_SID,
-            se_exports_offset::LOCAL_SYSTEM_SID,
-            se_exports_offset::ALIAS_ADMINS_SID,
-            se_exports_offset::ALIAS_USERS_SID,
-            se_exports_offset::LOCAL_SERVICE_SID,
-            se_exports_offset::NETWORK_SERVICE_SID,
-        ];
-        for (i, &o) in sid_offsets.iter().enumerate() {
-            assert!(
-                o >= se_exports_offset::PSID_BASE,
-                "SID ptr below LUID block"
-            );
-            assert_eq!(o % 8, 0, "SID ptr not 8-aligned");
-            assert!(
-                o + 8 <= se_exports_offset::STRUCT_SIZE,
-                "SID ptr past struct"
-            );
-            for &o2 in &sid_offsets[i + 1..] {
-                assert_ne!(o, o2, "duplicate SID field offset");
+    fn every_sid_member_points_at_its_own_aligned_sid() {
+        let mut block = [0u8; SE_EXPORTS_BYTES];
+        unsafe { build_se_exports(block.as_mut_ptr(), 0) };
+        let mut end = STRUCT_BYTES;
+        for (index, member) in MEMBERS.iter().enumerate() {
+            if let Member::Sid(sid) = member {
+                let at = u64::from_le_bytes(block[index * 8..index * 8 + 8].try_into().unwrap());
+                assert_eq!(at as usize, end);
+                assert_eq!(at % 8, 0);
+                assert_eq!(&block[end..end + sid.len()], sid.as_bytes());
+                end += (sid.len() + 7) & !7;
             }
         }
+        assert_eq!(end, SE_EXPORTS_BYTES);
     }
 
     #[test]

@@ -744,9 +744,10 @@ impl HostedIrqServiceCommand {
                 }
                 HostedIrqServiceKind::QueryIrpRequestorProcess => {
                     self.authority_cookie == 0
-                        && self.argument_count == 1
+                        && self.argument_count == 2
                         && self.arguments[0] != 0
-                        && self.arguments[1..].iter().all(|argument| *argument == 0)
+                        && self.arguments[1] <= 1
+                        && self.arguments[2..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::BindProjectedIrp => {
                     self.authority_cookie == 0
@@ -3537,20 +3538,25 @@ mod tests {
     }
 
     #[test]
-    fn irq_requestor_query_carries_only_one_registered_irp_pointer() {
+    fn irq_requestor_query_carries_one_registered_irp_pointer_and_one_known_question() {
         let mut query = service();
         query.kind = HostedIrqServiceKind::QueryIrpRequestorProcess;
         query.authority_cookie = 0;
-        query.argument_count = 1;
+        query.argument_count = 2;
         query.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
         query.arguments[0] = 0x9000;
         assert!(query.valid());
+        query.arguments[1] = 1;
+        assert!(query.valid());
+        query.arguments[1] = 2;
+        assert!(!query.valid());
+        query.arguments[1] = 0;
         query.arguments[0] = 0;
         assert!(!query.valid());
         query.arguments[0] = 0x9000;
-        query.arguments[1] = 1;
+        query.arguments[2] = 1;
         assert!(!query.valid());
-        query.arguments[1] = 0;
+        query.arguments[2] = 0;
         query.authority_cookie = 1;
         assert!(!query.valid());
     }

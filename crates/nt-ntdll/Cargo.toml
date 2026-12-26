@@ -17,6 +17,7 @@ nt-unwind = { workspace = true }
 nt-alpc-abi = { workspace = true }
 nt-syscall-abi = { path = "../nt-syscall-abi" }
 nt-ntdll-layout = { workspace = true }
+nt-ctype = { workspace = true }
 nt-printf = { workspace = true }
 nt-compat-exports = { workspace = true }
 nt-kernel-exec = { workspace = true }

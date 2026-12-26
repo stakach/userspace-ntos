@@ -72,6 +72,9 @@ pub(crate) unsafe fn service_hosted_timer_work() -> u64 {
         return 0;
     }
     let now = nt_time_snapshot();
+    // A woken driver reads the time from its shared page, which no service loop refreshes yet.
+    // Published after `now` is taken, that time is never before the deadline that woke it.
+    publish_kuser_clocks();
     let work = timer_hosted_driver_wake_due(now, None);
     let provider_work = scan_owned_timer_work(now)
         .expect("bootstrap timer selection lost its canonical continuation");

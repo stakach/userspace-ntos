@@ -16,6 +16,7 @@ fn every_descriptor_call_is_bound_to_its_implementation() {
         ("SeOpenObjectAuditAlarm", "se_open_object_audit_alarm"),
         ("SeQuerySecurityDescriptorInfo", "se_query_security_descriptor_info"),
         ("SeSetSecurityDescriptorInfo", "se_set_security_descriptor_info"),
+        ("ObSetSecurityObjectByPointer", "ob_set_security_object_by_pointer"),
         ("ObLogSecurityDescriptor", "ob_log_security_descriptor"),
         ("ObReferenceSecurityDescriptor", "ob_reference_security_descriptor"),
         ("ObDereferenceSecurityDescriptor", "ob_dereference_security_descriptor"),
@@ -55,4 +56,13 @@ fn a_reply_is_checked_by_its_message_length() {
     let ask = &ask[..ask.find("\n}\n").unwrap()];
     assert!(ask.contains("call_on4_raw((LABEL << 12) | 2,"));
     assert!(ask.contains("words != 4"));
+}
+
+#[test]
+fn a_driver_changes_only_the_security_of_a_device_it_owns() {
+    let service = &SECURITY[SECURITY.find("unsafe fn service(").unwrap()..];
+    let service = &service[..service.find("\n}\n").unwrap()];
+    let set = &service[service.find("DriverSecurityOperation::SetDevice").unwrap()..];
+    let owned = set.find("instance_hosted_device(provider, ").unwrap();
+    assert!(owned < set.find("set_device_security(").unwrap());
 }

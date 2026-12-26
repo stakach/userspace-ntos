@@ -326,6 +326,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-ctype"
+version = "0.1.0"
+
+[[package]]
 name = "nt-delay-execution"
 version = "0.1.0"
 dependencies = [
@@ -590,6 +594,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-netbuffer"
+version = "0.1.0"
+
+[[package]]
 name = "nt-nls"
 version = "0.1.0"
 
@@ -599,6 +607,7 @@ version = "0.1.0"
 dependencies = [
  "nt-alpc-abi",
  "nt-compat-exports",
+ "nt-ctype",
  "nt-kernel-exec",
  "nt-nls",
  "nt-ntdll-layout",

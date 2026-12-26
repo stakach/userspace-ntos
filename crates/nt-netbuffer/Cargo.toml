@@ -1,0 +1,8 @@
+[package]
+name = "nt-netbuffer"
+description = "The NDIS 6 NET_BUFFER and NET_BUFFER_LIST library calls that work on their caller's own memory. no_std."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true

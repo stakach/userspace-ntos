@@ -47,7 +47,7 @@ fn requestor_process_lookup_uses_checked_owner_instead_of_raw_ethread() {
         "extern \"win64\" fn s_io_get_requestor_process(",
         "\n/// `PVOID IoGetCurrentProcess()`",
     );
-    assert!(calls(query).iter().any(|call| call == "query_checked_requestor_process"));
+    assert!(calls(query).iter().any(|call| call == "query_requestor"));
     for forbidden in ["read_unaligned", "s_io_thread_to_process"] {
         assert!(!calls(query).iter().any(|call| call == forbidden),
             "IoGetRequestorProcess must not trust raw IRP/ETHREAD memory through {forbidden}");
@@ -67,4 +67,17 @@ fn requestor_process_lookup_uses_checked_owner_instead_of_raw_ethread() {
         assert!(effects.0.iter().any(|call| call == effect),
             "checked query must execute {effect}");
     }
+}
+
+/// tcpip.sys asks this for every device control that carries a user structure (#1141).
+#[test]
+fn a_32_bit_check_follows_the_irp_to_its_own_requestor() {
+    let adapter = include_str!(
+        "../../../components/ntos-executive/src/hosted_driver_process_bitness.rs"
+    );
+    let check = adapter.split_once("fn io_is_32bit_process(").expect("export").1;
+    let kernel = check.find("WDM_X64_IRP_REQUESTOR_MODE_OFFSET").expect("requestor mode");
+    let query = check.find("query_requestor(irp, IrpRequestorQuery::Is32Bit)").expect("query");
+    assert!(kernel < query, "a kernel-mode request has no 32-bit caller to ask about");
+    assert!(check.contains("if irp == 0"), "only the NULL form asks about the current process");
 }

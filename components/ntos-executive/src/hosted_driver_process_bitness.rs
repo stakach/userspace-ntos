@@ -2,20 +2,15 @@
 
 use super::*;
 
-/// BOOLEAN IoIs32bitProcess(PIRP OPTIONAL).
-/// LiberNT dxgkrnl calls the NULL form for its current D3DKMT caller. A non-NULL IRP requires
-/// a separate retained requestor-thread identity and cannot borrow the current caller's proof.
+/// `BOOLEAN IoIs32bitProcess(PIRP OPTIONAL)`. An IRP answers for the process that issued it, which
+/// need not be the current one; only the NULL form asks about the current process.
 pub(super) extern "win64" fn io_is_32bit_process(irp: u64) -> u8 {
-    if irp != 0 {
-        unsafe { crate::provider_bugcheck::report(
-            0xc4, [FSD_SERVICE_PS_GET_CURRENT_THREAD_ID_LABEL, irp, 6, 0],
-        ); }
+    if irp == 0 {
+        return (current_ps_value(6) != 0) as u8;
     }
-    let result = current_ps_value(6);
-    if result > 1 {
-        unsafe { crate::provider_bugcheck::report(
-            0xc4, [FSD_SERVICE_PS_GET_CURRENT_THREAD_ID_LABEL, result, 6, 1],
-        ); }
+    let mode = irp + nt_io_manager::WDM_X64_IRP_REQUESTOR_MODE_OFFSET as u64;
+    if unsafe { read_unaligned(mode as *const u8) } == 0 {
+        return 0;
     }
-    result as u8
+    query_requestor(irp, IrpRequestorQuery::Is32Bit) as u8
 }

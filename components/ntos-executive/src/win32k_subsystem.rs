@@ -216,14 +216,9 @@ pub const WIN32K_TOKEN_USER_SID_VADDR: u64 = WIN32K_DATA_VADDR + 0x5000;
 /// The component's GS base — a zeroed KPCR placeholder (win32k, a kernel driver, reads `gs:[..]`
 /// expecting the Processor Control Region). Page 2 of the DATA region (mapped, RW, zeroed).
 pub const WIN32K_KPCR_VA: u64 = WIN32K_DATA_VADDR + 0x2000;
-/// The real `SE_EXPORTS` struct (well-known SID pointers + privilege LUIDs) that win32k's `SeExports`
-/// data-export cell points at, built by [`nt_security::se_exports::build_se_exports`]. Lives in DATA
-/// page 0 (the old zeroed placeholder region, clear of the SeExports/Nls placeholders at +0x1C0/
-/// +0x200). win32k reads only `SeAliasAdminsSid` (+0x110), off the interactive boot/paint path
-/// (`IntCreateServiceSecurity`, non-interactive service window-station).
+/// The `SE_EXPORTS` table and its SIDs, which take the rest of DATA page 0.
 const WIN32K_SE_EXPORTS_VA: u64 = WIN32K_DATA_VADDR + 0x800;
-/// The SID blob pool the `SE_EXPORTS` pointer members reference (DATA page 0, after the struct).
-const WIN32K_SE_SID_POOL_VA: u64 = WIN32K_DATA_VADDR + 0xA00;
+const _: () = assert!(nt_security::se_exports::SE_EXPORTS_BYTES <= 0x800);
 const WIN32K_NLS_MB_TAG_VA: u64 = WIN32K_DATA_VADDR + 0x200;
 const WIN32K_NLS_STATE_VA: u64 = WIN32K_DATA_VADDR + 0x208;
 const WIN32K_NLS_STATE_MAGIC: u32 = u32::from_le_bytes(*b"NLS1");
@@ -17316,15 +17311,10 @@ pub unsafe fn load_into(src_va: u64, _src_size: usize, nls_sizes: [usize; 3]) ->
         );
     }
 
-    // SeExports (backlog item 3, Se→nt-security): build a REAL SE_EXPORTS in DATA page 0 so
-    // win32k's `SeExports->SeAliasAdminsSid` deref (IntCreateServiceSecurity, the non-interactive
-    // service-window-station SD path — off the interactive boot/paint path) reads a genuine SID
-    // instead of NULL. The DATA frames are retype-zeroed, so the SID-pointer members win32k never
-    // reads stay NULL (matching NT, which only populates what a driver asks for at this stage).
+    // win32k dereferences `SeExports->SeAliasAdminsSid` in IntCreateServiceSecurity.
     nt_security::se_exports::build_se_exports(
         WIN32K_SE_EXPORTS_VA as *mut u8,
-        WIN32K_SE_SID_POOL_VA as *mut u8,
-        WIN32K_SE_SID_POOL_VA,
+        WIN32K_SE_EXPORTS_VA,
     );
 
     // Bind only native imports here. Static driver dependencies are loaded into this VSpace and
@@ -17484,13 +17474,7 @@ pub unsafe extern "C" fn win32k_subsystem_entry(heap_frames: u64) -> ! {
             pool: pool_alloc_export,
             pre_driver_entry: None,
             foreign_call2_va: read_volatile(WIN32K_SEH_FOREIGN_CALL2_VA as *const u64),
-            support_entry_rva_off: u64::MAX,
-            support_count_off: u64::MAX,
-            support_records_off: u64::MAX,
-            support_record_capacity: 0,
-            support_record_size: 0,
-            support_status_off: u64::MAX,
-            support_verdict_off: u64::MAX,
+            initialize_dependencies: None,
             default_major_function: 0,
         },
         SH_REQ_STATUS,      // win32k status offset (0x78)
