@@ -344,9 +344,8 @@ pub(super) unsafe fn submit(
             return Some(status as i32);
         }
     };
-    let index = (&*core::ptr::addr_of!(WORK))
-        .iter()
-        .position(Option::is_none);
+    let index = nt_hosted_runtime::free_row(&*core::ptr::addr_of!(WORK), |index| (&*core::ptr::addr_of!(EXECUTING))
+            .iter().any(|row| row.0 == index));
     if index.is_none()
         && (&mut *core::ptr::addr_of_mut!(WORK))
             .try_reserve(1)
@@ -397,7 +396,7 @@ pub(super) unsafe fn submit(
         nested_step: None,
     };
     let index = if let Some(index) = index {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         index
     } else {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -1061,7 +1060,7 @@ unsafe fn redrive_one(nested_only: bool) -> Option<nt_component_suspension::Nest
         .try_reserve(1)
         .is_err()
     {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
         return Some(Outcome::Waiting);
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
@@ -1079,7 +1078,7 @@ unsafe fn redrive_one(nested_only: bool) -> Option<nt_component_suspension::Nest
         work.nested_step.unwrap_or(Outcome::Uncertain)
     };
     if !done {
-        (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+        nt_hosted_runtime::fill_row(&mut (&mut *core::ptr::addr_of_mut!(WORK))[index], work);
     }
     assert_eq!(
         (&mut *core::ptr::addr_of_mut!(EXECUTING))
