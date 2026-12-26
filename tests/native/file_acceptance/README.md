@@ -77,8 +77,8 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Every group b
   no read time-out answers IO_TIMEOUT, and two messages come back one per read.
 - An ICMP echo to 127.0.0.1 through `\Device\Ip` returns its data, and the reply's `Data` pointer
   lies in the caller's own output buffer.
-- A directory opened for asynchronous I/O reports a created file through a completion routine,
-  as the shell's directory watcher asks for it.
+- A directory opened for asynchronous I/O reports a created and a deleted file through a completion
+  routine, as the shell's directory watcher asks for it, and ends the last request when it closes.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without

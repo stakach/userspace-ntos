@@ -862,6 +862,32 @@ static IO_STATUS_BLOCK *watch_iosb;
 static void watch_completed(void *context, IO_STATUS_BLOCK *iosb, uint32_t reserved)
 { (void)reserved; watch_context = context; watch_iosb = iosb; }
 
+static uint8_t watch_changes[0x1000] __attribute__((aligned(8)));
+static IO_STATUS_BLOCK watch_result;
+
+static void watch_start(const char *name, HANDLE folder)
+{
+    watch_context = 0; watch_iosb = 0;
+    watch_result = (IO_STATUS_BLOCK){0x103, 0};
+    status(name, NtNotifyChangeDirectoryFile(folder, 0, (void *)watch_completed, watch_changes,
+           &watch_result, watch_changes, sizeof(watch_changes), 0x4fu, 0), (NTSTATUS)0x103);
+}
+
+/* Wait for the completion routine. An action of zero expects a result without a change. */
+static void watch_finish(const char *name, HANDLE never, uint32_t result, uint32_t action,
+                         const UNICODE_STRING *child)
+{
+    int64_t limit = -100000000;
+    status(name, NtWaitForSingleObject(never, 1, &limit), (NTSTATUS)0xc0);
+    eq(name, "context", watch_context == watch_changes && watch_iosb == &watch_result, 1);
+    eq(name, "iosb-status", (uint32_t)watch_result.Status, result);
+    eq(name, "information", watch_result.Information, action ? 12u + child->Length : 0);
+    if (!action) return;
+    eq(name, "action", u32(watch_changes + 4), action);
+    eq(name, "name", u32(watch_changes + 8) == child->Length &&
+       same(watch_changes + 12, child->Buffer, child->Length), 1);
+}
+
 /* The shell's directory watcher: an asynchronous handle, a completion routine and no event.
    ReadDirectoryChangesW asks for the active activation context before the native call. */
 static void directory_watch_case(void)
@@ -877,22 +903,19 @@ static void directory_watch_case(void)
     status("watch-open", NtOpenFile(&folder, 1u | 0x80u | SYNC, &folder_attrs, &iosb, 7,
            0x4000u), SUCCESS);
     status("watch-event", NtCreateEvent(&never, 0x001f0003u, 0, 0, 0), SUCCESS);
-    static uint8_t changes[0x1000] __attribute__((aligned(8)));
-    IO_STATUS_BLOCK watch = {0x103, 0};
-    status("watch-start", NtNotifyChangeDirectoryFile(folder, 0, (void *)watch_completed, changes,
-           &watch, changes, sizeof(changes), 0x4fu, 0), (NTSTATUS)0x103);
+    watch_start("watch-start", folder);
     OBJECT_ATTRIBUTES child_attrs = attributes(folder, &child_name);
     status("watch-create", NtCreateFile(&child, 0x00010081u | SYNC, &child_attrs, &iosb, 0, 0x80,
            7, 2, NON_DIRECTORY | SYNC_NONALERT | DELETE_ON_CLOSE, 0, 0), SUCCESS);
-    int64_t limit = -100000000;
-    status("watch-completion", NtWaitForSingleObject(never, 1, &limit), (NTSTATUS)0xc0);
-    eq("watch-completion", "context", watch_context == changes && watch_iosb == &watch, 1);
-    eq("watch-completion", "iosb-status", (uint32_t)watch.Status, 0);
-    eq("watch-completion", "information", watch.Information, 12u + child_name.Length);
-    eq("watch-completion", "action", u32(changes + 4), 1);
-    eq("watch-completion", "name", u32(changes + 8) == child_name.Length &&
-       same(changes + 12, child_name.Buffer, child_name.Length), 1);
-    close_handle(child); close_handle(never); close_handle(folder);
+    watch_finish("watch-added", never, 0, 1, &child_name);
+    watch_start("watch-again", folder);
+    close_handle(child);
+    watch_finish("watch-removed", never, 0, 2, &child_name);
+    /* Closing the folder ends its waiting request with STATUS_NOTIFY_CLEANUP. */
+    watch_start("watch-last", folder);
+    close_handle(folder);
+    watch_finish("watch-closed", never, 0x10b, 0, 0);
+    close_handle(never);
     ++completed;
 }
 
