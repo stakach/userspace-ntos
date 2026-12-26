@@ -66,6 +66,8 @@ impl NtStatus {
 
 thread_local! {
     static ABORTS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static TOKEN: Cell<Result<PnpDispatchToken, NtStatus>> =
+        const { Cell::new(Ok(PnpDispatchToken(41))) };
     static ABORT_FAIL: Cell<bool> = const { Cell::new(false) };
     static COMPLETIONS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
@@ -138,6 +140,11 @@ mod driver_launch {
             },
         }
     }
+    pub fn begin_hosted_raw_pdo_start_dispatch(
+        _pdo: u64, _irp: IrpId,
+    ) -> Result<PnpDispatchToken, NtStatus> {
+        TOKEN.with(Cell::get)
+    }
     pub fn abort_hosted_raw_pdo_start_dispatch(
         token: &PnpDispatchToken, irp: IrpId,
     ) -> Result<(), NtStatus> {
@@ -167,9 +174,9 @@ fn reset() {
 #[test]
 fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
     reset();
-    let mut start = OwnedHostedRawPdoStart::new(
-        17, owner(&[Step::Ready], 0), IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
+        17, owner(&[Step::Ready], 0), IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert!(matches!(unsafe { start.drive(HELD) }, RawPdoStartProgress::Awaiting));
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
     ABORTS.with(|log| assert!(log.borrow().is_empty()));
@@ -182,9 +189,9 @@ fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
 #[test]
 fn synchronous_terminal_commits_exact_token_and_pdo_before_success() {
     reset();
-    let mut start = OwnedHostedRawPdoStart::new(
-        17, owner(&[Step::Ready], 0), IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
+        17, owner(&[Step::Ready], 0), IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert_eq!(start.provider_irp(), 61);
     match unsafe { start.drive(RUNNING) } {
         RawPdoStartProgress::Complete { request, receipt, status } => {
@@ -202,10 +209,10 @@ fn synchronous_terminal_commits_exact_token_and_pdo_before_success() {
 #[test]
 fn pending_provider_retains_owner_until_terminal() {
     reset();
-    let mut start = OwnedHostedRawPdoStart::new(
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
         17, owner(&[Step::Awaiting, Step::Ready], 0),
-        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+        IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Awaiting));
     assert!(start.needs_completion_redrive());
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
@@ -218,10 +225,10 @@ fn pending_provider_retains_owner_until_terminal() {
 #[test]
 fn proven_no_entry_aborts_exact_token_before_no_irp_failure() {
     reset();
-    let mut start = OwnedHostedRawPdoStart::new(
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
         17, owner(&[Step::NotEntered], 0),
-        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+        IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::NotEntered {
         request: Some(StartDeviceRequestIdentity(9)), status: 0xc0000034,
     }));
@@ -233,10 +240,10 @@ fn proven_no_entry_aborts_exact_token_before_no_irp_failure() {
 #[test]
 fn uncertain_provider_and_rejected_ack_keep_owner_after_reply_is_consumed() {
     reset();
-    let mut start = OwnedHostedRawPdoStart::new(
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
         17, owner(&[Step::Indeterminate, Step::Ready], 1),
-        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+        IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000001,
     }));
@@ -256,10 +263,10 @@ fn uncertain_provider_and_rejected_ack_keep_owner_after_reply_is_consumed() {
 fn abort_rejection_retains_exact_token_without_second_caller_reply() {
     reset();
     ABORT_FAIL.with(|flag| flag.set(true));
-    let mut start = OwnedHostedRawPdoStart::new(
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
         17, owner(&[Step::NotEntered, Step::NotEntered], 0),
-        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
-    );
+        IrpId(61), StartDeviceRequestIdentity(9),
+    ) };
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000034,
     }));
@@ -271,5 +278,31 @@ fn abort_rejection_retains_exact_token_without_second_caller_reply() {
     ABORTS.with(|log| assert_eq!(&*log.borrow(), &[(41, 61), (41, 61)]));
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
     assert!(!start.needs_completion_redrive());
+}
+
+/// The kernel starts a child itself: the queue claim is the request, and its result and its
+/// loss reach the claim like a caller's.
+#[test]
+fn a_kernel_owned_start_reports_to_its_claim() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Claim(u8);
+    reset();
+    let mut start = unsafe { OwnedHostedRawPdoStart::begin(
+        17, owner(&[Step::Awaiting, Step::Ready], 0), IrpId(61), Claim(3),
+    ) };
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Awaiting));
+    assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Complete {
+        request: Some(Claim(3)), status: 0, ..
+    }));
+
+    TOKEN.with(|token| token.set(Err(NtStatus(0x80000011))));
+    let mut refused = unsafe { OwnedHostedRawPdoStart::begin(
+        17, owner(&[], 0), IrpId(61), Claim(4),
+    ) };
+    TOKEN.with(|token| token.set(Ok(PnpDispatchToken(41))));
+    assert!(matches!(unsafe { refused.drive(RUNNING) }, RawPdoStartProgress::NotEntered {
+        request: Some(Claim(4)), status: 0x80000011,
+    }));
+    assert!(!refused.needs_completion_redrive());
 }
 "#;
