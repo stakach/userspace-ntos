@@ -193,22 +193,34 @@ fn provider_projected_irp_uses_only_an_exact_independent_worker() {
         .split("\nimpl FileIrpPumpContinuation {")
         .next()
         .unwrap();
-    assert!(dispatch.contains("transient_nested_primary_worker_divertible("),
-        "provider projection needs the typed parent and independent-worker contract");
-    assert!(dispatch.contains("runtime::nested::transient_nested_parent("),
-        "provider selection must recheck the exact native parent");
+    assert!(dispatch.contains(
+        "hosted_class_irp_lane::select_nested_primary_worker(dispatch_index).ok()"),
+        "provider projection needs the shared nested-worker selection");
+    let select = LANE
+        .split("pub(super) unsafe fn select_nested_primary_worker(")
+        .nth(1)
+        .expect("nested worker selection")
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(select.contains("transient_nested_primary_worker("),
+        "the selection needs the typed parent and independent-worker contract");
+    assert!(select.contains("runtime::nested::transient_nested_parent("),
+        "the selection must recheck the exact native parent");
     assert!(!dispatch.contains("if provider_route.is_some() {\n            return Some(HostedIrpTransportResult::NotDispatched {\n                status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,"),
         "an authenticated provider worker must not hit the blanket projection rejection");
     assert!(dispatch.contains("selection.cnode"),
         "selected worker projection must use its own capability space");
 }
 
+const LANE: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+
 /// #850: readiness promised a worker that the dispatcher gave only to projected IRPs. The row
-/// stayed ready and refused, and every other START pump yielded to it forever.
+/// stayed ready and refused, and every other START pump yielded to it forever. #1196: it still
+/// promised one when the dispatcher's stricter proof of the worker failed.
 #[test]
 fn readiness_and_dispatch_ask_one_rule_for_a_nested_primary() {
-    const LANE: &str =
-        include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
     const LOWER_PNP: &str =
         include_str!("../../../components/ntos-executive/src/hosted_lower_pnp_work.rs");
     let body = |source: &'static str, declaration: &str, end: &str| {
@@ -217,13 +229,15 @@ fn readiness_and_dispatch_ask_one_rule_for_a_nested_primary() {
     };
     let rule = body(LANE, "pub(super) unsafe fn nested_primary_uses_worker(", "\n}\n");
     for part in ["ready_for_admission(route), Ok(false)", "transient_nested_parent(route)",
-        "OrdinaryPrimaryDisposition::ParkedUnderChild", "ordinary_ready("]
+        "OrdinaryPrimaryDisposition::ParkedUnderChild",
+        "select_nested_primary_worker(instance_index)"]
     {
         assert!(rule.contains(part), "{part}");
     }
     let ready = body(LOWER_PNP, "unsafe fn provider_dispatch_ready(&self) -> bool {", "\n    }\n");
     assert!(ready.contains("hosted_class_irp_lane::nested_primary_uses_worker(index)"));
     assert!(!ready.contains("ordinary_ready("), "no second copy of the rule");
+    assert!(!rule.contains("ordinary_ready("), "an idle worker alone is not enough");
     let dispatch = body(DRIVER, "unsafe fn dispatch_irp_for_instance_exact_inner(",
         "\nimpl FileIrpPumpContinuation {");
     assert!(dispatch.contains("hosted_class_irp_lane::nested_primary_uses_worker(dispatch_index)"));
