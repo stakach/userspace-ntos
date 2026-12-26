@@ -88,7 +88,7 @@ fn lower_pnp_marks_only_accepted_zero_before_the_irp_cursor_moves() {
         .split_once("if forwarded_minor == nt_pnp_abi::IRP_MN_START_DEVICE as u64")
         .unwrap()
         .1
-        .split_once("let (_, result, handled")
+        .split_once("let (_, result, kind")
         .unwrap()
         .0;
     assert!(start.contains(
