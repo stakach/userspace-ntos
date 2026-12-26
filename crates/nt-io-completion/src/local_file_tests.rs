@@ -10,7 +10,7 @@ const FAT: FileCompletionId = FileCompletionId::local_readonly(3);
 
 #[test]
 fn local_files_bind_once_and_honour_skip_on_success() {
-    let mut table = FileCompletionTable::<4>::new();
+    let mut table = FileCompletionTable::new();
     assert_eq!(
         table.insert_local_file(OVERLAY, FileIoMode::Asynchronous),
         Ok(())
@@ -25,7 +25,7 @@ fn local_files_bind_once_and_honour_skip_on_success() {
         Err(STATUS_INVALID_PARAMETER)
     );
 
-    let queue = |table: &FileCompletionTable<4>, status, inline| {
+    let queue = |table: &FileCompletionTable, status, inline| {
         table.should_queue_completion_packet(OVERLAY, 0xabc, status, inline, false)
     };
     assert_eq!(queue(&table, STATUS_SUCCESS, true), Ok(true));
@@ -44,7 +44,7 @@ fn local_files_bind_once_and_honour_skip_on_success() {
 
 #[test]
 fn synchronous_local_files_cannot_bind() {
-    let mut table = FileCompletionTable::<4>::new();
+    let mut table = FileCompletionTable::new();
     assert_eq!(
         table.insert_local_file(FAT, FileIoMode::SynchronousNonAlertable),
         Ok(())
@@ -62,7 +62,7 @@ fn synchronous_local_files_cannot_bind() {
 
 #[test]
 fn destroying_a_local_file_returns_its_port_without_a_packet() {
-    let mut table = FileCompletionTable::<1>::new();
+    let mut table = FileCompletionTable::new();
     assert_eq!(
         table.insert_local_file(FAT, FileIoMode::Asynchronous),
         Ok(())
@@ -92,7 +92,7 @@ fn destroying_a_local_file_returns_its_port_without_a_packet() {
 
 #[test]
 fn hosted_files_keep_their_numeric_identity() {
-    let mut table = FileCompletionTable::<2>::new();
+    let mut table = FileCompletionTable::new();
     table.insert_file(5, 1, false).unwrap();
     table.associate(5, BINDING).unwrap();
     assert_eq!(table.binding(5u64), Some(BINDING));
@@ -102,7 +102,7 @@ fn hosted_files_keep_their_numeric_identity() {
 
 #[test]
 fn a_refused_local_binding_has_no_effect() {
-    let mut table = FileCompletionTable::<1>::new();
+    let mut table = FileCompletionTable::new();
     assert_eq!(
         table.associate_local_file(FAT, FileIoMode::SynchronousNonAlertable, BINDING),
         Err(STATUS_INVALID_PARAMETER)
@@ -118,16 +118,11 @@ fn a_refused_local_binding_has_no_effect() {
         Err(STATUS_INVALID_PARAMETER)
     );
     assert_eq!(table.binding(OVERLAY), Some(BINDING));
-    assert_eq!(
-        table.associate_local_file(FAT, FileIoMode::Asynchronous, BINDING),
-        Err(STATUS_INSUFFICIENT_RESOURCES)
-    );
-    assert_eq!(table.notification_modes(FAT), Err(STATUS_INVALID_HANDLE));
 }
 
 #[test]
 fn a_file_with_modes_binds_without_readmission() {
-    let mut table = FileCompletionTable::<1>::new();
+    let mut table = FileCompletionTable::new();
     table
         .insert_local_file(FAT, FileIoMode::Asynchronous)
         .unwrap();

@@ -15,7 +15,7 @@ use nt_types::{AccessMask, ClientId, HandleValue, NtPath};
 
 struct Fixture {
     io: IoManager<MockObjectPort>,
-    policy: FileCompletionTable<1>,
+    policy: FileCompletionTable,
     captures: FileIoCaptureTable,
     client: ClientId,
     handle: HandleValue,

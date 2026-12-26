@@ -73,7 +73,7 @@ impl CompletionOutput {
     }
 }
 
-impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
+impl CompletionPortTable {
     /// Associate a thread with the port it removes from. A thread has one port at a time.
     pub fn associate_thread(&mut self, id: u32, thread_id: u64) -> Result<(), u32> {
         self.port(id)?;
