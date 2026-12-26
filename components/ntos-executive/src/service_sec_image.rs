@@ -439,7 +439,6 @@ static MESSAGE_CALL_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static SET_WINDOW_POS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static DEFER_WINDOW_POS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static GET_ATOM_NAME_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
-static SESSION_ATOM_NAME_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
 static DEF_SET_TEXT_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static SET_CURSOR_ICON_DATA_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -569,7 +568,6 @@ pub(crate) fn trace_cursor_lookup_lane(
         dispatch_id, lane, ssn);
     sel4_rt::print_record(record.bytes());
 }
-static SESSION_CURSOR_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
 static EXT_TEXT_OUT_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static PAINTSTRUCT_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static USER_RECT_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -12039,29 +12037,6 @@ unsafe fn copy_back_get_atom_name(
     Ok(())
 }
 
-unsafe fn stage_session_atom_name(
-    nt_handler: &mut ExecNtHandler,
-    atom: u16,
-    capture: CapturedGetAtomName,
-) -> Option<u64> {
-    let mut units = [0u16; nt_kernel_exec::user_class::CLASS_ATOM_NAME_CAP];
-    let len = nt_handler.lookup_class_atom_name(atom, &mut units)?;
-    let byte_len = len.checked_mul(2)?;
-    let total_len = byte_len.checked_add(2)?;
-    let max = (capture.maximum as usize).min(RC_ARG_BUF_CAP as usize);
-    if total_len > max {
-        nt_handler.record_class_atom_name_serve(false);
-        return None;
-    }
-    for (index, unit) in units[..len].iter().enumerate() {
-        core::ptr::write_unaligned((capture.buffer_out + index as u64 * 2) as *mut u16, *unit);
-    }
-    core::ptr::write_unaligned((capture.buffer_out + byte_len as u64) as *mut u16, 0);
-    core::ptr::write_unaligned(capture.desc_out as *mut u16, byte_len as u16);
-    nt_handler.record_class_atom_name_serve(true);
-    Some(len as u64)
-}
-
 unsafe fn stage_unicode_string_output_for_win32k(
     arg_capture: &mut CaptureScope,
     pi: u64,
@@ -12218,148 +12193,6 @@ struct CapturedRegisterClassGraph {
     menu_buffer: u64,
 }
 
-enum CapturedCursorString {
-    Atom(u16),
-    Text(usize),
-}
-
-#[derive(Clone, Copy)]
-struct CapturedClassAtomName {
-    len: usize,
-    units: [u16; nt_kernel_exec::user_class::CLASS_ATOM_NAME_CAP],
-}
-
-impl CapturedClassAtomName {
-    fn as_slice(&self) -> &[u16] {
-        &self.units[..self.len]
-    }
-}
-
-/// Capture one `UNICODE_STRING` used by `NtUserFindExistingCursorIcon`. A zero-length resource is
-/// the MAKEINTRESOURCE form: its Buffer field is the integer identity and is never dereferenced.
-unsafe fn capture_cursor_counted_string(
-    pi: u64,
-    descriptor: u64,
-    allow_atom: bool,
-    units: &mut [u16; nt_kernel_exec::user_cursor::CURSOR_TEXT_CAP],
-    scratch_base: u64,
-) -> Option<CapturedCursorString> {
-    use nt_kernel_exec::user_cursor::{
-        decode_utf16, parse_string_descriptor, CursorStringDescriptor,
-    };
-
-    let mut raw = [0u8; 16];
-    if descriptor == 0
-        || !img_spawn::client_copyin_mapped(
-            pi, descriptor, &mut raw, scratch_base,
-        )
-    {
-        return None;
-    }
-    let (length, buffer) = match parse_string_descriptor(&raw, allow_atom)? {
-        CursorStringDescriptor::Atom(atom) => return Some(CapturedCursorString::Atom(atom)),
-        CursorStringDescriptor::Text { byte_len, buffer } => (byte_len, buffer),
-    };
-    let mut bytes = [0u8; nt_kernel_exec::user_cursor::CURSOR_TEXT_CAP * 2];
-    if !img_spawn::client_copyin_mapped(
-        pi, buffer, &mut bytes[..length], scratch_base,
-    ) {
-        return None;
-    }
-    decode_utf16(&bytes[..length], units).map(CapturedCursorString::Text)
-}
-
-/// The captured text of a staged class name. An integer atom has no text to remember.
-unsafe fn staged_class_atom_name(
-    descriptor: u64,
-    staged_buffer: u64,
-    buffer_cap: u64,
-) -> Option<CapturedClassAtomName> {
-    use nt_kernel_exec::user_class::CLASS_ATOM_NAME_CAP;
-    use nt_kernel_exec::user_cursor::{
-        decode_utf16, parse_string_descriptor, CursorStringDescriptor, CURSOR_TEXT_CAP,
-    };
-
-    let mut raw = [0u8; 16];
-    core::ptr::copy_nonoverlapping(descriptor as *const u8, raw.as_mut_ptr(), raw.len());
-    let CursorStringDescriptor::Text { byte_len, buffer } = parse_string_descriptor(&raw, true)?
-    else {
-        return None;
-    };
-    if buffer != staged_buffer || (byte_len as u64).checked_add(2)? > buffer_cap {
-        return None;
-    }
-    let bytes = core::slice::from_raw_parts(buffer as *const u8, byte_len);
-    let mut captured = [0u16; CURSOR_TEXT_CAP];
-    let len = decode_utf16(bytes, &mut captured)?;
-    let mut units = [0u16; CLASS_ATOM_NAME_CAP];
-    units.get_mut(..len)?.copy_from_slice(&captured[..len]);
-    Some(CapturedClassAtomName { len, units })
-}
-
-unsafe fn capture_cursor_identity_key(
-    pi: u64,
-    module_descriptor: u64,
-    resource_descriptor: u64,
-    icon_kind: u32,
-    scratch_base: u64,
-) -> Option<nt_kernel_exec::user_cursor::CursorLookupKey> {
-    use nt_kernel_exec::user_cursor::{CursorLookupKey, CursorResource, CURSOR_TEXT_CAP};
-
-    let mut module = [0u16; CURSOR_TEXT_CAP];
-    let module_len = match capture_cursor_counted_string(
-        pi,
-        module_descriptor,
-        false,
-        &mut module,
-        scratch_base,
-    )? {
-        CapturedCursorString::Text(len) => len,
-        CapturedCursorString::Atom(_) => return None,
-    };
-    let mut resource_name = [0u16; CURSOR_TEXT_CAP];
-    let resource = match capture_cursor_counted_string(
-        pi,
-        resource_descriptor,
-        true,
-        &mut resource_name,
-        scratch_base,
-    )? {
-        CapturedCursorString::Atom(atom) => CursorResource::atom(atom),
-        CapturedCursorString::Text(len) => CursorResource::name(&resource_name[..len])?,
-    };
-    CursorLookupKey::new(&module[..module_len], resource, icon_kind)
-}
-
-unsafe fn capture_find_existing_cursor_key(
-    pi: u64,
-    module_descriptor: u64,
-    resource_descriptor: u64,
-    parameter: u64,
-    scratch_base: u64,
-) -> Option<nt_kernel_exec::user_cursor::CursorLookupKey> {
-    if parameter == 0 {
-        return None;
-    }
-    let mut params = [0u8; 12];
-    if !img_spawn::client_copyin_mapped(
-        pi,
-        parameter,
-        &mut params,
-        scratch_base,
-    ) {
-        return None;
-    }
-    let icon_kind = (u32::from_le_bytes(params[0..4].try_into().ok()?) != 0) as u32;
-    capture_cursor_identity_key(
-        pi,
-        module_descriptor,
-        resource_descriptor,
-        icon_kind,
-        scratch_base,
-    )
-}
-
 unsafe fn stage_cursor_lookup_args(
     arg_capture: &mut CaptureScope,
     pi: u64,
@@ -12400,40 +12233,6 @@ unsafe fn stage_cursor_lookup_args(
     core::ptr::write_bytes(param_out as *mut u8, 0, RC_ARG_CAPTURE_SLOT as usize);
     core::ptr::copy_nonoverlapping(params.as_ptr(), param_out as *mut u8, params.len());
     Some((module.desc, resource.desc, param_out))
-}
-
-/// Capture the identity assigned by a real `NtUserSetCursorIconData`. `CURSORDATA.rt` is RT_CURSOR
-/// (1) or RT_ICON (3); normalize it to the canonical BOOL stored by a later lookup key.
-unsafe fn capture_cursor_set_data_key(
-    pi: u64,
-    module_descriptor: u64,
-    resource_descriptor: u64,
-    cursor_data: u64,
-    scratch_base: u64,
-) -> Option<nt_kernel_exec::user_cursor::CursorLookupKey> {
-    let mut data_prefix = [0u8; 18];
-    if cursor_data == 0
-        || !img_spawn::client_copyin_mapped(
-            pi,
-            cursor_data,
-            &mut data_prefix,
-            scratch_base,
-        )
-    {
-        return None;
-    }
-    let icon_kind = match u16::from_le_bytes([data_prefix[16], data_prefix[17]]) {
-        1 => 0,
-        3 => 1,
-        _ => return None,
-    };
-    capture_cursor_identity_key(
-        pi,
-        module_descriptor,
-        resource_descriptor,
-        icon_kind,
-        scratch_base,
-    )
 }
 
 unsafe fn stage_optional_cursor_string_arg(

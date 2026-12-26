@@ -1,7 +1,6 @@
 //! Layout helpers for USER32 window-class registration.
 
 pub const WNDCLASSEXW_SIZE: usize = 0x50;
-pub const CLASS_ATOM_NAME_CAP: usize = 255;
 
 /// Fields that ReactOS validates before registering any window class. Its invalid-parameter
 /// path can still call UserRegisterClass with an empty captured name, so reject these at the
@@ -53,34 +52,6 @@ pub const SCROLLBAR_CLASS_NAME: [u16; 9] = [
 
 pub fn is_scrollbar_class_name(units: &[u16]) -> bool {
     units == SCROLLBAR_CLASS_NAME
-}
-
-pub fn integer_atom_name(atom: u16, out: &mut [u16]) -> Option<usize> {
-    if atom >= 0xC000 {
-        return None;
-    }
-    let mut digits = [0u16; 5];
-    let mut n = atom as u32;
-    let mut digit_count = 0usize;
-    if n == 0 {
-        digits[0] = b'0' as u16;
-        digit_count = 1;
-    } else {
-        while n > 0 {
-            digits[digit_count] = (b'0' + (n % 10) as u8) as u16;
-            n /= 10;
-            digit_count += 1;
-        }
-    }
-    let len = 1 + digit_count;
-    if out.len() < len {
-        return None;
-    }
-    out[0] = b'#' as u16;
-    for index in 0..digit_count {
-        out[1 + index] = digits[digit_count - 1 - index];
-    }
-    Some(len)
 }
 
 #[cfg(test)]
@@ -138,16 +109,6 @@ mod tests {
         raw[0x18..0x20].copy_from_slice(&0x0040_0000u64.to_le_bytes());
         raw[0x28..0x30].copy_from_slice(&0x0002_0044u64.to_le_bytes());
         raw
-    }
-
-    #[test]
-    fn integer_atom_name_uses_makeintatom_decimal_form() {
-        let mut out = [0u16; 8];
-        let len = integer_atom_name(0x8002, &mut out).unwrap();
-        let expected: alloc::vec::Vec<u16> = "#32770".encode_utf16().collect();
-        assert_eq!(&out[..len], &expected[..]);
-        assert_eq!(integer_atom_name(0xc000, &mut out), None);
-        assert_eq!(integer_atom_name(42, &mut [0u16; 2]), None);
     }
 
     #[test]
