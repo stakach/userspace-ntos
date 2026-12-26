@@ -230,6 +230,7 @@ mod service_sec_image {
     pub fn parked_turn_snapshot()->Turns{let f=FENCE.load(Ordering::SeqCst);Turns{queued_callback_exclusive:f==3,add_device_exclusive:f==5}}
 }
 mod hosted_backend_pumps {pub(crate) use crate::ready_receive_identity;}
+mod hosted_driver_reinitialization {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod hosted_driver_pnp_notification {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod driver_launch {
     use super::*;

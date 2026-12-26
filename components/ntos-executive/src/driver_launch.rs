@@ -229,18 +229,20 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch once, and deliver PnP notifications.
+/// dispatch and an unfinished reinitialization callback once, and deliver PnP notifications.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
-/// The kept backend dispatches whose provider's next Call is already held, and the next
-/// notification step.
+/// The kept backend dispatches whose provider's next Call is already held, the next
+/// notification step, and an unfinished reinitialization callback.
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
-        hosted_driver_pnp_notification::ready_identity()]
+        hosted_driver_pnp_notification::ready_identity(),
+        hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
 
@@ -77425,41 +77427,6 @@ pub(crate) unsafe fn dispatch_device_projection_control_kept_at_root(
         Progress::Finished(pr) | Progress::Fenced(pr) =>
             ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
         Progress::Pending(turn) =>
-            ProjectionControl::Pending(PendingProjectionControl {
-                pump: PendingProjectionPump::Root(turn), index, sh }),
-    }
-}
-
-/// The same dispatch for a root-level owner with a retained row: a pump still running in a
-/// turn that may not block comes back as [`ProjectionControl::Pending`].
-pub(crate) unsafe fn dispatch_device_projection_control_retained(
-    index: usize,
-    driver_object: u64,
-    selector: u64,
-    pdo_object: u64,
-    previous_device_head: u64,
-    caller: nt_process::native_handle::NativeHandleCaller,
-) -> ProjectionControl {
-    use component_scheduler::service_continuation::ServicePump;
-    let (ch, sh) = match prepare_device_projection_control_for_instance(
-        index, driver_object, selector, pdo_object, previous_device_head, false, None,
-        ProjectionBankAuthority::Independent,
-    ) {
-        Ok(prepared) => prepared,
-        Err(status) => return ProjectionControl::Done(Err(status)),
-    };
-    let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
-    match component_scheduler::service_continuation::settle(pump) {
-        ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
-            ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
-        ServicePump::Kept(kept) => match kept.fence() {
-            component_scheduler::service_continuation::KeptFence::Result(pr) =>
-                ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
-            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
-                ProjectionControl::Pending(PendingProjectionControl {
-                    pump: PendingProjectionPump::Wall(kept), index, sh }),
-        },
-        ServicePump::RootTurn(turn) =>
             ProjectionControl::Pending(PendingProjectionControl {
                 pump: PendingProjectionPump::Root(turn), index, sh }),
     }
