@@ -77,7 +77,6 @@ pub const fn valid_buffered_output_capacity_dispatch(request: &IrpDispatchReques
             request.major,
             major::IRP_MJ_DEVICE_CONTROL | major::IRP_MJ_INTERNAL_DEVICE_CONTROL
         )
-        && request.file_id == 0
         && request.scsi_relation_generation == 0
         && ioctl::method(request.ioctl_code) == ioctl::METHOD_BUFFERED
         && request.output_len != 0
@@ -175,7 +174,7 @@ mod buffered_capture_tests {
     use super::*;
 
     #[test]
-    fn capacity_capture_requires_fileless_buffered_device_control() {
+    fn capacity_capture_requires_buffered_device_control() {
         let mut request = IrpDispatchRequest {
             _reserved0: IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY,
             major: major::IRP_MJ_DEVICE_CONTROL,
@@ -191,9 +190,9 @@ mod buffered_capture_tests {
             ..IrpDispatchRequest::default()
         };
         assert!(valid_buffered_output_capacity_dispatch(&request));
+        // A driver may name the File it opened, as the mount manager does (#1169).
         request.file_id = 1;
-        assert!(!valid_buffered_output_capacity_dispatch(&request));
-        request.file_id = 0;
+        assert!(valid_buffered_output_capacity_dispatch(&request));
         request.ioctl_code |= ioctl::METHOD_NEITHER;
         assert!(!valid_buffered_output_capacity_dispatch(&request));
         request.ioctl_code &= !ioctl::METHOD_NEITHER;
