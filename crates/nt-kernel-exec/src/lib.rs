@@ -74,7 +74,6 @@ pub mod stall;
 mod timer;
 pub mod timezone;
 pub mod user_class;
-pub mod user_cursor;
 pub mod user_string;
 pub mod user_window_list;
 pub mod uuid_v1;

@@ -4311,7 +4311,6 @@ impl ExecNtHandler {
             native_alpc_port_security::SecuredPortRegistry::new());
         write_field!(access_denials, crate::access_denial_trace::AccessDenialTrace::new());
         write_field!(desktop_observations, DesktopObservations::new());
-        write_field!(win32k_session, Win32kSessionRuntime::reset());
         write_field!(token_store, token_store);
         write_field!(low_box_handles, LowBoxHandles::default());
         write_field!(job_token_policies, nt_security::JobTokenPolicyStore::new());
@@ -7958,49 +7957,6 @@ impl ExecNtHandler {
         slot: usize,
     ) -> Option<nt_process::ThreadId> {
         self.thread_mechanisms.pool_tid_for_slot(pi, slot)
-    }
-
-    pub(crate) fn observe_win32k_stock_object(&mut self, object_id: u32, handle: u32) -> bool {
-        self.win32k_session.observe_stock_object(object_id, handle)
-    }
-
-    pub(crate) fn observe_global_cursor_identity(
-        &mut self,
-        key: &nt_kernel_exec::user_cursor::CursorLookupKey,
-        handle: u32,
-    ) {
-        self.win32k_session.observe_cursor_identity(key, handle);
-    }
-
-    pub(crate) fn lookup_global_cursor_identity(
-        &mut self,
-        key: &nt_kernel_exec::user_cursor::CursorLookupKey,
-    ) -> Option<u32> {
-        self.win32k_session.lookup_cursor(key)
-    }
-
-    pub(crate) fn promote_global_cursor(&mut self, handle: u32) {
-        self.win32k_session.promote_cursor(handle);
-    }
-
-    pub(crate) fn record_userinit_global_cursor_hit(&mut self, handle: u32) {
-        self.win32k_session.record_userinit_cursor_hit(handle);
-    }
-
-    pub(crate) fn observe_class_atom_name(&mut self, atom: u16, units: &[u16]) -> bool {
-        self.win32k_session.observe_class_atom_name(atom, units)
-    }
-
-    pub(crate) fn lookup_class_atom_name(
-        &mut self,
-        atom: u16,
-        out: &mut [u16; nt_kernel_exec::user_class::CLASS_ATOM_NAME_CAP],
-    ) -> Option<usize> {
-        self.win32k_session.lookup_class_atom_name(atom, out)
-    }
-
-    pub(crate) fn record_class_atom_name_serve(&mut self, success: bool) {
-        self.win32k_session.record_class_atom_name_serve(success);
     }
 
     pub(crate) fn publish_hosted_process_vspace(
