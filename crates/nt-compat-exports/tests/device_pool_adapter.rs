@@ -317,6 +317,8 @@ unsafe fn hosted_pool_allocation_exec_range(exec: u64, address: u64) -> Option<(
     (found.base == address - FSD_POOL_VADDR).then_some((exec + found.base, found.capacity))
 }
 
+fn trace_pool_free_refusal(_address: u64, _in_use_by: &[u8]) {}
+
 #[path = "../../../components/ntos-executive/src/hosted_device_allocations.rs"]
 mod native;
 

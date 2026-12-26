@@ -988,29 +988,50 @@ fn projection_protects_address(
     address: u64,
     exempt_file_name: Option<usize>,
 ) -> bool {
-    ledger().protects_address(domain, address)
-        || dma_adapter_pair::protects(inst, address)
-        || dma_private_graph::protects(inst, address)
-        || interrupt_projection::protects(inst, address)
-        || rows().iter().any(|row| {
-            same_pool(row.instance, inst)
-                && (contains_allocation(row.allocation, address)
-                    || row.owned_vpb.is_some_and(|vpb| contains_allocation(vpb, address)))
-        })
-        || file_rows().iter().enumerate().any(|(index, row)| {
-            same_pool(row.instance, inst)
-                && if Some(index) == exempt_file_name {
-                    !row.file_freed && contains_allocation(row.file, address)
-                } else {
-                    protects_file_member(row, address)
-                }
-        })
-        || temporary_pins().iter().any(|row| {
-            same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
-        })
-        || video_pins().iter().any(|row| {
-            same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
-        })
+    projection_protector(inst, domain, address, exempt_file_name).is_some()
+}
+
+/// What still uses the pool allocation at `address`, if anything does.
+fn projection_protector(
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    address: u64,
+    exempt_file_name: Option<usize>,
+) -> Option<&'static [u8]> {
+    if ledger().protects_address(domain, address) {
+        return Some(b"device-projection");
+    }
+    if dma_adapter_pair::protects(inst, address) || dma_private_graph::protects(inst, address) {
+        return Some(b"dma-adapter");
+    }
+    if interrupt_projection::protects(inst, address) {
+        return Some(b"interrupt");
+    }
+    if rows().iter().any(|row| {
+        same_pool(row.instance, inst)
+            && (contains_allocation(row.allocation, address)
+                || row.owned_vpb.is_some_and(|vpb| contains_allocation(vpb, address)))
+    }) {
+        return Some(b"device");
+    }
+    if file_rows().iter().enumerate().any(|(index, row)| {
+        same_pool(row.instance, inst)
+            && if Some(index) == exempt_file_name {
+                !row.file_freed && contains_allocation(row.file, address)
+            } else {
+                protects_file_member(row, address)
+            }
+    }) {
+        return Some(b"file");
+    }
+    if temporary_pins().iter().any(|row| {
+        same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
+    }) {
+        return Some(b"temporary-pin");
+    }
+    video_pins().iter().any(|row| {
+        same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
+    }).then_some(b"video-pin")
 }
 
 fn create_name_row(
@@ -1052,7 +1073,8 @@ pub(super) fn source_create_name_free_admission(
     let guard = lock();
     let domain = validate_arena(inst)?;
     let selected = owner.and_then(|owner| create_name_row(inst, domain, owner, address));
-    if projection_protects_address(inst, domain, address, selected) {
+    if let Some(protector) = projection_protector(inst, domain, address, selected) {
+        trace_pool_free_refusal(address, protector);
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
     Ok((guard, selected.is_some()))

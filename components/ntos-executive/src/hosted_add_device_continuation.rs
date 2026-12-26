@@ -459,7 +459,7 @@ pub(super) unsafe fn dispatch_add_device_for_instance_progress(
         write_volatile((sh + SH_REQ_STATUS) as *mut i32, 0);
         write_volatile((sh + SH_REQ_INFO) as *mut u64, 0);
         write_volatile((sh + SH_ACTIVE_DEVICE_OBJECT) as *mut u64, 0);
-        clear_shared_path_len_at(sh, SH_DEVICE_NAME_LEN);
+        hosted_lane_names::clear_at(sh, SH_DEVICE_NAME_LEN);
         let ch = crate::spawn_hosts::PumpChannel {
             fault_ep: pump_inst.fault_ep, pml4: pump_inst.pml4,
             physical_domain: instance_domain_identity(pump_inst),
