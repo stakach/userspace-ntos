@@ -77,21 +77,23 @@ pub enum BatchError {
 ///
 /// The caller owns dispatch, completion observation, reports, and transport. This type only
 /// enforces that a devnode is dispatched once, an exact pending IRP is observed once, and later
-/// devnodes cannot pass an unfinished or indeterminate predecessor.
+/// devnodes cannot pass an unfinished or indeterminate predecessor. A devnode that was never
+/// entered is no predecessor: the caller may bring a later one forward past it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DriverStartBatch {
     driver_id: u64,
-    devnode_count: usize,
-    next_devnode: usize,
+    /// Devnode indices in dispatch order; those before `cursor` are finished.
+    order: Vec<usize>,
+    cursor: usize,
     phase: BatchPhase,
 }
 
 impl DriverStartBatch {
-    pub const fn new(driver_id: u64, devnode_count: usize) -> Self {
+    pub fn new(driver_id: u64, devnode_count: usize) -> Self {
         Self {
             driver_id,
-            devnode_count,
-            next_devnode: 0,
+            order: (0..devnode_count).collect(),
+            cursor: 0,
             phase: if devnode_count == 0 {
                 BatchPhase::Complete
             } else {
@@ -104,12 +106,54 @@ impl DriverStartBatch {
         self.driver_id
     }
 
-    pub const fn devnode_count(&self) -> usize {
-        self.devnode_count
+    pub fn devnode_count(&self) -> usize {
+        self.order.len()
     }
 
-    pub const fn next_devnode(&self) -> usize {
-        self.next_devnode
+    /// The devnode at the cursor, or `devnode_count()` once every devnode is finished.
+    pub fn next_devnode(&self) -> usize {
+        self.order
+            .get(self.cursor)
+            .copied()
+            .unwrap_or(self.order.len())
+    }
+
+    /// The first unentered devnode that may enter AddDevice now, or the one at the cursor with
+    /// what it waits for. `None` unless the batch stands at an unentered devnode.
+    pub fn next_admissible(
+        &self,
+        readiness: impl Fn(usize) -> AddDeviceReadiness,
+    ) -> Option<(usize, AddDeviceReadiness)> {
+        if self.phase != BatchPhase::Ready {
+            return None;
+        }
+        let unentered = &self.order[self.cursor..];
+        unentered
+            .iter()
+            .map(|&devnode| (devnode, readiness(devnode)))
+            .find(|&(_, readiness)| readiness == AddDeviceReadiness::Ready)
+            .or_else(|| {
+                unentered
+                    .first()
+                    .map(|&devnode| (devnode, readiness(devnode)))
+            })
+    }
+
+    /// Place one unentered devnode at the cursor. The others keep their order behind it.
+    pub fn bring_forward(&mut self, devnode_index: usize) -> Result<(), BatchError> {
+        match self.phase {
+            BatchPhase::Ready => {}
+            BatchPhase::Complete => return Err(BatchError::Complete),
+            BatchPhase::OwnershipLost { .. } => return Err(BatchError::OwnershipLost),
+            _ => return Err(BatchError::WrongPhase),
+        }
+        let unentered = &mut self.order[self.cursor..];
+        let position = unentered
+            .iter()
+            .position(|&devnode| devnode == devnode_index)
+            .ok_or(BatchError::WrongDevnode)?;
+        unentered[..=position].rotate_right(1);
+        Ok(())
     }
 
     pub const fn phase(&self) -> BatchPhase {
@@ -118,14 +162,13 @@ impl DriverStartBatch {
 
     pub fn begin_next(&mut self) -> Result<DispatchToken, BatchError> {
         match self.phase {
-            BatchPhase::Ready if self.next_devnode < self.devnode_count => {
+            BatchPhase::Ready if self.cursor < self.order.len() => {
+                let devnode_index = self.next_devnode();
                 let token = DispatchToken {
                     driver_id: self.driver_id,
-                    devnode_index: self.next_devnode,
+                    devnode_index,
                 };
-                self.phase = BatchPhase::Dispatching {
-                    devnode_index: self.next_devnode,
-                };
+                self.phase = BatchPhase::Dispatching { devnode_index };
                 Ok(token)
             }
             BatchPhase::Complete => Err(BatchError::Complete),
@@ -183,7 +226,7 @@ impl DriverStartBatch {
     /// batch keeps its cursor and never dispatches, completes or replays it again.
     pub fn fail_entered_add_device(&mut self, status: u32) -> Result<(), BatchError> {
         match self.phase {
-            BatchPhase::Ready if self.next_devnode < self.devnode_count => {
+            BatchPhase::Ready if self.cursor < self.order.len() => {
                 self.phase = BatchPhase::OwnershipLost { status };
                 Ok(())
             }
@@ -203,7 +246,7 @@ impl DriverStartBatch {
         if token.driver_id != self.driver_id {
             return Err(BatchError::WrongDriver);
         }
-        if token.devnode_index != self.next_devnode {
+        if token.devnode_index != self.next_devnode() {
             return Err(BatchError::WrongDevnode);
         }
         match self.phase {
@@ -219,7 +262,7 @@ impl DriverStartBatch {
             BatchPhase::Awaiting {
                 devnode_index,
                 irp_id: expected,
-            } if devnode_index == self.next_devnode && expected == irp_id => Ok(()),
+            } if devnode_index == self.next_devnode() && expected == irp_id => Ok(()),
             BatchPhase::Awaiting { .. } => Err(BatchError::WrongIrp),
             BatchPhase::Complete => Err(BatchError::Complete),
             BatchPhase::OwnershipLost { .. } => Err(BatchError::OwnershipLost),
@@ -228,8 +271,8 @@ impl DriverStartBatch {
     }
 
     fn advance_terminal(&mut self) {
-        self.next_devnode += 1;
-        self.phase = if self.next_devnode == self.devnode_count {
+        self.cursor += 1;
+        self.phase = if self.cursor == self.order.len() {
             BatchPhase::Complete
         } else {
             BatchPhase::Ready
