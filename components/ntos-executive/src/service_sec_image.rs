@@ -9485,6 +9485,11 @@ impl NestedChildStep {
         !matches!(self.outcome, NestedChildStepOutcome::NoReady)
     }
 
+    /// Whether the selected child provably moved.
+    pub(crate) fn progressed(&self) -> bool {
+        matches!(self.outcome, NestedChildStepOutcome::Progressed)
+    }
+
     pub(crate) fn into_decision(self) -> NestedChildStepDecision {
         match self.outcome {
             NestedChildStepOutcome::NoReady | NestedChildStepOutcome::Progressed
@@ -17040,8 +17045,18 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     if crate::driver_launch::queued_callback_root_action() != Some(action) {
         return FilePumpTurn::Progressed;
     }
-    // The next settlement reselects RetryRestore only after the wait Reply is ACKed.
-    if matches!(action, Action::ServiceOwnedWait(_)) { return FilePumpTurn::Retained; }
+    // The callback can wait for a request that only the root runs, and no other event need
+    // arrive while this callback holds the root (#1229). Run that work here. It answers the
+    // wait, never the callback, so the step is no child turn of the callback. The next
+    // settlement reselects RetryRestore only after the wait Reply is ACKed.
+    if matches!(action, Action::ServiceOwnedWait(_)) {
+        let progressed = drive_one_nested_file_child_step().progressed();
+        return if progressed || crate::driver_launch::queued_callback_root_action() != Some(action) {
+            FilePumpTurn::Progressed
+        } else {
+            FilePumpTurn::Retained
+        };
+    }
     if let Action::NeedsChild(selector) = action {
         let step = match hook_parent {
             Some(row) => drive_one_nested_hook_class_child_step_for_parent_file(row),
