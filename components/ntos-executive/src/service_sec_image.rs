@@ -608,6 +608,9 @@ enum NestedWaitTransfer {
     None,
     CallbackReturn(ComponentCallbackTransfer),
     InCallback { lane: nt_component_suspension::LaneHandle, token: u64 },
+    /// The callback was failed because its client died. Its token moves to the wait, and the
+    /// wait has no Reply.
+    DeadClient { token: u64 },
 }
 
 impl NestedWaitTransfer {
@@ -619,14 +622,24 @@ impl NestedWaitTransfer {
         match self {
             Self::None => None,
             Self::CallbackReturn(transfer) => Some(transfer.token),
-            Self::InCallback { token, .. } => Some(token),
+            Self::InCallback { token, .. } | Self::DeadClient { token } => Some(token),
         }
     }
 
     fn context(self) -> Option<win32k_glue::StagedUserCallbackContext> {
         match self {
             Self::CallbackReturn(transfer) => Some(transfer.context),
-            Self::None | Self::InCallback { .. } => None,
+            Self::None | Self::InCallback { .. } | Self::DeadClient { .. } => None,
+        }
+    }
+
+    fn return_target(self, reply_cap: u64) -> Result<
+        HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
+        nt_user_host::hosted_return_target::HostedReturnTargetError,
+    > {
+        match self {
+            Self::DeadClient { .. } => Ok(HostedReturnTarget::abandoned()),
+            _ => HostedReturnTarget::new(reply_cap, self.context()),
         }
     }
 
@@ -636,6 +649,9 @@ impl NestedWaitTransfer {
         match self {
             Self::None => true,
             Self::CallbackReturn(transfer) => transfer.token != 0,
+            Self::DeadClient { token } => token != 0
+                && (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+                    .external_top(lane).ok().flatten() == Some(token),
             Self::InCallback { lane: captured, token } => captured == lane
                 && win32k_glue::in_callback_nested_wait_token_is_current(
                     client, captured, token,
@@ -649,6 +665,9 @@ impl NestedWaitTransfer {
 use crate::retained_admissions::RetainedWaitAdmission;
 #[path = "service_callback_wait_retention.rs"]
 mod callback_wait_retention;
+pub(crate) use callback_wait_retention::{
+    reserve_wait_record, retain_dead_client_wait, WaitRecordReservation,
+};
 use callback_wait_retention::{admit_callback_wait, RetainedCallbackWait};
 
 const COMPONENT_SUSPENSION_MAX_DEPTH: usize = 64;
@@ -2448,9 +2467,7 @@ unsafe fn provider_wait_admit_with_transfer(
             print_str(b"\n");
         }
     }
-    let Ok(return_target) = HostedReturnTarget::new(
-        reply_cap, transfer.context(),
-    ) else {
+    let Ok(return_target) = transfer.return_target(reply_cap) else {
         return RetainedWaitAdmission::RefusedNoEffect;
     };
     let Some(owner) = provider_wait_expected_owner(pending) else {
@@ -2632,9 +2649,7 @@ unsafe fn receive_admit_with_transfer(
         || pending.snapshot.callback_token != transfer.token()
         || !transfer.admits(pending.snapshot.client, pending.snapshot.dispatch.lane)
     { return RetainedWaitAdmission::RefusedNoEffect; }
-    let Ok(return_target) = HostedReturnTarget::new(
-        reply_cap, transfer.context(),
-    ) else { return RetainedWaitAdmission::RefusedNoEffect; };
+    let Ok(return_target) = transfer.return_target(reply_cap) else { return RetainedWaitAdmission::RefusedNoEffect; };
     let key = nt_component_suspension::SuspensionKey::receive(pending.yielded.child.admission_sequence());
     let sequence = next_dispatcher_wait_sequence();
     let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
@@ -2698,9 +2713,7 @@ unsafe fn service_wait_admit_with_transfer(
         trace_win32k_handoff_refusal(b"service-wait-callback-origin");
         return RetainedWaitAdmission::RefusedNoEffect;
     }
-    let Ok(return_target) = HostedReturnTarget::new(
-        reply_cap, transfer.context(),
-    ) else {
+    let Ok(return_target) = transfer.return_target(reply_cap) else {
         trace_win32k_handoff_refusal(b"service-wait-return-target");
         return RetainedWaitAdmission::RefusedNoEffect;
     };
@@ -2868,9 +2881,7 @@ unsafe fn lpc_wait_admit_with_transfer(
         // must retain and quarantine its original result, not reinsert it for replay.
         nt_lpc_continuation::ReservationRelease::Indeterminate => RetainedWaitAdmission::Indeterminate,
     };
-    let Ok(return_target) = HostedReturnTarget::new(
-        reply_cap, transfer.context(),
-    ) else {
+    let Ok(return_target) = transfer.return_target(reply_cap) else {
         return cancel();
     };
     let Some(owner) = lpc_wait_expected_owner(pending) else {
@@ -4297,7 +4308,7 @@ unsafe fn admit_or_quarantine_deferred_callback_wait(
         }
         Err(unrecorded) => {
             quarantine_deferred_user_callback_return(
-                slot, deferred, Some(unrecorded.transfer.context), Some(unrecorded),
+                slot, deferred, unrecorded.transfer.context(), Some(unrecorded),
             );
             false
         }
@@ -4870,7 +4881,7 @@ unsafe fn drain_deferred_user_callback_returns(
                         print_u64(deferred.tid);
                         print_str(b"\n");
                         quarantine_deferred_user_callback_return(
-                            slot, deferred, Some(wait.transfer.context), Some(wait),
+                            slot, deferred, wait.transfer.context(), Some(wait),
                         );
                         continue;
                     }

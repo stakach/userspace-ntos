@@ -1045,6 +1045,42 @@ pub(crate) struct PendingLpcWaitDispatch {
     pub arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 }
 
+/// A wait on kernel objects or on an LPC reply, taken from a dispatch that a finished callback
+/// resumed.
+#[derive(Clone, Copy)]
+pub(crate) enum DispatcherWait {
+    Provider(PendingProviderWaitDispatch),
+    Lpc(PendingLpcWaitDispatch),
+}
+
+/// `Ok(None)`: the dispatch did not stop in such a wait. `Err`: its request is not readable.
+pub(super) unsafe fn capture_dispatcher_wait(
+    component: &crate::spawn_hosts::PumpResult,
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    nested_user_callback: bool,
+    arg_snapshot_len: u32,
+    arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
+) -> Result<Option<DispatcherWait>, ()> {
+    if let Some(request) = component.provider_wait_request() {
+        return Ok(Some(DispatcherWait::Provider(PendingProviderWaitDispatch {
+            request,
+            dispatch,
+            client,
+            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
+            nested_user_callback,
+            arg_snapshot_len,
+            arg_snapshot,
+        })));
+    }
+    if component.lpc_wait_suspended {
+        return capture_lpc_wait_repark(
+            dispatch, client, nested_user_callback, arg_snapshot_len, arg_snapshot,
+        ).map(|pending| Some(DispatcherWait::Lpc(pending))).ok_or(());
+    }
+    Ok(None)
+}
+
 pub(super) static mut LPC_WAIT_PENDING_DISPATCH: Option<PendingLpcWaitDispatch> = None;
 
 static UNOWNED_PUMP_PAUSE_TRACES: core::sync::atomic::AtomicU64 =

@@ -251,3 +251,13 @@ fn exhausted_nonce_counter_never_wraps_or_changes_ready_state() {
     ));
     assert_eq!(target, before);
 }
+
+#[test]
+fn a_client_that_ended_first_has_nothing_to_retire_or_deliver() {
+    let mut target = HostedReturnTarget::<u32>::abandoned();
+    assert!(target.is_abandoned() && target.can_resume());
+    assert_eq!((target.delivery(), target.retirement()), (None, None));
+    target.request_abandonment();
+    assert_eq!(target.begin_retirement().unwrap_err(), HostedReturnTargetError::NotRetiring);
+    assert!(target.is_abandoned());
+}

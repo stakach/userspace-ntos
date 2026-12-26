@@ -102,7 +102,7 @@ fn the_deferred_drain_never_admits_an_unpublished_callback_wait() {
         "retained_reply = true;");
     let guard = arm.find("if !effects_ok {").expect("the arm checks the publication first");
     let quarantine = arm.find(
-        "quarantine_deferred_user_callback_return(\n                            slot, deferred, Some(wait.transfer.context), Some(wait),\n                        );")
+        "quarantine_deferred_user_callback_return(\n                            slot, deferred, wait.transfer.context(), Some(wait),\n                        );")
         .expect("an unpublished wait stays in its deferred row");
     let admit = arm.find("admit_or_quarantine_deferred_callback_wait(").expect("admission");
     assert!(guard < quarantine && quarantine < admit, "quarantine before any admission:\n{arm}");

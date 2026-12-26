@@ -40,6 +40,7 @@ pub(crate) use receive::{prepare_receive_yield, prepare_service_wait_yield,
     NestedRestorePumpCompletion,
     settle_nested_restore_result};
 pub(crate) use pending_dispatch::{
+    DispatcherWait,
     shared_page_client_identity, trace_unowned_pump_pause, try_capture_exact_shared_resume_snapshot,
     select_and_restore_shared_resume_snapshot,
     select_and_restore_claimed_page_snapshot,
@@ -68,7 +69,7 @@ pub(crate) use pending_dispatch::{
     restore_pending_nested_restore_dispatch, pending_nested_restore_dispatch_is_some,
 };
 use pending_dispatch::{
-    capture_initial_arg_snapshot, capture_lpc_wait_repark, capture_provider_wait_repark,
+    capture_dispatcher_wait, capture_initial_arg_snapshot, capture_lpc_wait_repark, capture_provider_wait_repark,
     capture_shared_resume_snapshot, park_callback_suspended_page, park_deferred_source_ioctl_page,
     reacquire_parked_callback_page,
     settle_pump_page, settle_service_wait_pump_page,
@@ -6033,7 +6034,9 @@ pub(crate) unsafe fn dump_client_callback_crash_state(client_pi: usize, tcb: u64
 /// 2. unwind that callback continuation and pop the active frame (restoring the client TEB's
 ///    per-callback window cache exactly as a real return would);
 /// 3. resume win32k's parked continuation and pump it until it re-parks at its normal dispatch
-///    receive loop, then unwind the win32k dispatch continuation underneath it.
+///    receive loop, then unwind the win32k dispatch continuation underneath it. win32k may have to
+///    wait first; that wait gets the owner of every other wait, without a Reply, and the next
+///    pass over this client continues with the frame outside it.
 ///
 /// The dead `pi` is latched in `USER_CALLBACK_DEAD_CLIENTS` FIRST, so any FURTHER callback win32k
 /// requests while unwinding fails closed through the existing non-redirect path in
@@ -6077,6 +6080,10 @@ pub(crate) unsafe fn unwind_dead_client_user_callbacks(client_pi: u32) -> u64 {
         };
         let correlation = nt_user_callback::CallbackCorrelation::from_request(&request);
         let dispatch_context = *frame.dispatch_context();
+        // win32k may have to wait before it is done; that wait needs an owner's row.
+        let Some(wait_record) = crate::service_sec_image::reserve_wait_record() else {
+            return unwound;
+        };
         // (1) Fail the withheld KeUserModeCallback: a header write, so take the page back first.
         if !reacquire_parked_callback_page(
             dispatch_context, win32k_client_context_from_callback_client(client),
@@ -6137,7 +6144,21 @@ pub(crate) unsafe fn unwind_dead_client_user_callbacks(client_pi: u32) -> u64 {
             return unwound;
         }
         if !finish_callback_resume(claim) { return unwound; }
-        if !component.callback_suspended {
+        let arg_snapshot_len = popped.arg_snapshot_len();
+        let mut arg_snapshot = [0u8; COMPLETED_ARG_SNAPSHOT_BYTES];
+        if let (Some(kept), Some(source)) = (
+            arg_snapshot.get_mut(..arg_snapshot_len as usize),
+            popped.arg_snapshot().get(..arg_snapshot_len as usize),
+        ) { kept.copy_from_slice(source); }
+        let context = win32k_client_context_from_callback_client(client);
+        let nested = (&*core::ptr::addr_of!(USER_CALLBACK_ACTIVE)).top_for(
+            &nt_user_callback::ClientThreadIdentity::new(client.pi, client.tid, client.badge),
+        ).is_some();
+        let wait = capture_dispatcher_wait(
+            &component, dispatch_context, context, nested, arg_snapshot_len, arg_snapshot,
+        );
+        let waits = matches!(wait, Ok(Some(_)));
+        if !component.callback_suspended && !waits {
             release_dispatch_output_stage(dispatch_context);
         }
         USER_CALLBACK_DEAD_CLIENT_UNWINDS.fetch_add(1, Ordering::Relaxed);
@@ -6156,6 +6177,13 @@ pub(crate) unsafe fn unwind_dead_client_user_callbacks(client_pi: u32) -> u64 {
         print_str(b" depth=");
         print_u64((&*core::ptr::addr_of!(USER_CALLBACK_ACTIVE)).len() as u64);
         print_str(b"\n");
+        if let Ok(Some(wait)) = wait {
+            // win32k is not back in its receive loop yet. The frames around this one are
+            // unwound by the termination pass that follows the end of the wait.
+            crate::service_sec_image::retain_dead_client_wait(
+                wait, popped.external_token(), wait_record);
+            return unwound;
+        }
         if !component.completed
             || component.callback_suspended
             || !unwind_controlled_dispatch(request)
@@ -6171,10 +6199,8 @@ pub(crate) unsafe fn unwind_dead_client_user_callbacks(client_pi: u32) -> u64 {
         print_u64(unwound);
         print_str(b" continuation-depth=");
         print_u64(stack.len() as u64);
-        print_str(b" (win32k back in its dispatch receive loop)\n");
-        if !stack.is_empty() {
-            abort_controlled_user_callbacks();
-        }
+        // What is left belongs to other clients, or to a frame of this one that is not free yet.
+        print_str(b"\n");
     }
     unwound
 }
@@ -6714,23 +6740,22 @@ pub(crate) unsafe fn complete_controlled_user_callback(
             pending, callback_token, callback_context,
         });
     }
-    if let Some(wait_request) = component.provider_wait_request() {
-        let pending = PendingProviderWaitDispatch {
-            request: wait_request,
-            dispatch: dispatch_context,
-            client: completed_context,
-            shared_resume: try_capture_exact_shared_resume_snapshot(dispatch_context, completed_context),
-            nested_user_callback,
-            arg_snapshot_len,
-            arg_snapshot,
+    let Ok(wait) = capture_dispatcher_wait(
+        &component, dispatch_context, completed_context, nested_user_callback,
+        arg_snapshot_len, arg_snapshot,
+    ) else {
+        release_dispatch_output_stage(dispatch_context);
+        abort_controlled_user_callbacks();
+        return None;
+    };
+    if let Some(wait) = wait {
+        let phase: &[u8] = match wait {
+            DispatcherWait::Provider(_) => b"provider-wait-outer",
+            DispatcherWait::Lpc(_) => b"lpc-wait-outer",
         };
         let Some(callback_context) = stage_returned_user_callback_context(
-            completed_frame,
-            completed_context,
-            request.api_index,
-            component.result,
-            return_rsp,
-            b"provider-wait-outer",
+            completed_frame, completed_context, request.api_index, component.result,
+            return_rsp, phase,
         ) else {
             release_dispatch_output_stage(dispatch_context);
             abort_controlled_user_callbacks();
@@ -6738,44 +6763,20 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         };
         record_completed_user_callback(completed_client, request, callback_status);
         USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
-        print_str(b"[user-callback] B transferred callback return to provider wait\n");
-        return Some(CompletedUserCallback::ProviderWaitSuspended {
-            pending,
-            callback_token: completed_frame.external_token(),
-            callback_context,
-        });
-    }
-    if component.lpc_wait_suspended {
-        let Some(pending) = capture_lpc_wait_repark(
-            dispatch_context,
-            completed_context,
-            nested_user_callback,
-            arg_snapshot_len,
-            arg_snapshot,
-        ) else {
-            release_dispatch_output_stage(dispatch_context);
-            abort_controlled_user_callbacks();
-            return None;
-        };
-        let Some(callback_context) = stage_returned_user_callback_context(
-            completed_frame,
-            completed_context,
-            request.api_index,
-            component.result,
-            return_rsp,
-            b"lpc-wait-outer",
-        ) else {
-            release_dispatch_output_stage(dispatch_context);
-            abort_controlled_user_callbacks();
-            return None;
-        };
-        record_completed_user_callback(completed_client, request, callback_status);
-        USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
-        print_str(b"[user-callback] B transferred callback return to LPC wait\n");
-        return Some(CompletedUserCallback::LpcWaitSuspended {
-            pending,
-            callback_token: completed_frame.external_token(),
-            callback_context,
+        let callback_token = completed_frame.external_token();
+        return Some(match wait {
+            DispatcherWait::Provider(pending) => {
+                print_str(b"[user-callback] B transferred callback return to provider wait\n");
+                CompletedUserCallback::ProviderWaitSuspended {
+                    pending, callback_token, callback_context,
+                }
+            }
+            DispatcherWait::Lpc(pending) => {
+                print_str(b"[user-callback] B transferred callback return to LPC wait\n");
+                CompletedUserCallback::LpcWaitSuspended {
+                    pending, callback_token, callback_context,
+                }
+            }
         });
     }
     if !component.completed {
