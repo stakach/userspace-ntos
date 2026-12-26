@@ -15473,6 +15473,14 @@ unsafe fn running_lane_gate(
             add_device_owner = add_device;
             trace_running_lane_gate(running, passes, add_device.is_some());
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
+            // A wait that win32k entered after a callback is kept until it is admitted. Its
+            // lane counts as running until then.
+            if callback_wait_retention::retry_callback_waits(handler) != 0
+                && runtime::hold_snapshot().running.is_none_or(|now|
+                    now.lane != running.lane || now.dispatch != running.dispatch)
+            {
+                return ControlFlow::Continue(());
+            }
             // The receive preparation's own classification: a Blocked settlement stops the
             // root with its own reason, whatever this pass did to the lane.
             match loop_receive::settle_queued_callbacks_before_receive() {
