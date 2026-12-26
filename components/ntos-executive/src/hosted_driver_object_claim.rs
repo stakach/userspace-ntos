@@ -7,6 +7,17 @@ pub(super) fn published_identity(provisional: u64, published: u64) -> Option<u64
     (provisional != 0 && provisional == published).then_some(provisional)
 }
 
+/// The driver object of a driver whose code runs. Until DriverEntry has returned that is only
+/// claimed, and DriverEntry may already register for callbacks with it.
+pub(super) fn running_identity(inst: DriverInstance) -> Option<u64> {
+    let identity = if inst.driver_object != 0 {
+        inst.driver_object
+    } else {
+        inst.provisional_driver_object
+    };
+    (identity != 0).then_some(identity)
+}
+
 /// The shared harness calls this immediately after allocating and publishing `SH_DRVOBJ`.
 /// A refused or malformed acknowledgement prevents the image from executing; it is never retried.
 pub(super) unsafe fn claim_before_entry(_shared_va: u64, driver_object: u64) -> i32 {

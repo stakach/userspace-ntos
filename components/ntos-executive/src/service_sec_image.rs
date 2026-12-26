@@ -18352,10 +18352,11 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
     let Some(_guard) = CriticalChildLoadProgressGuard::enter() else {
         return 0;
     };
+    let mut progress = nt_handler.critical_raw_starts
+        .drive(PnpDeviceActions::of(&nt_handler.pnp_freeze));
     let Some(mount) = LIVE_CONFIG_MANAGER_SYSTEM_MOUNT else {
-        return 0;
+        return progress;
     };
-    let mut progress = 0u64;
     for _ in 0..8 {
         // A terminal bus START can queue its initial relations during the redrive above or
         // during an earlier iteration. Admit no sibling START before that query dispatches.
@@ -18419,7 +18420,7 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
             nt_pnp_manager::ExistingDeviceStartDisposition::RequiresAction => {}
         }
         progress += 1;
-        let spec = match live_config_existing_device_launch_spec(instance, SERVICE_DEMAND_START, false) {
+        let spec = match live_config_existing_device_start_service(instance, SERVICE_DEMAND_START, false) {
             Ok(spec) if spec.class == driver_launch::DriverClass::Device && spec.devnodes.len() == 1 => spec,
             Ok(_) => {
                 driver_launch::complete_hosted_critical_child_start(
@@ -18428,7 +18429,11 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
                 );
                 continue;
             }
-            Err(status) => {
+            Err(nt_pnp_manager::ExistingDeviceStartServiceError::MissingService) => {
+                nt_handler.critical_raw_starts.begin(claim, instance);
+                continue;
+            }
+            Err(nt_pnp_manager::ExistingDeviceStartServiceError::Failure(status)) => {
                 driver_launch::complete_hosted_critical_child_start(claim, status as u32);
                 continue;
             }
@@ -18653,6 +18658,7 @@ fn pending_driver_start_redrive_needed(nt_handler: &ExecNtHandler) -> bool {
         || !nt_handler.boot_launch_controller.finished()
         || nt_handler.pending_critical_child_loads.iter().any(|slot|
             matches!(slot, CriticalChildDriverLoadSlot::Pending(_)))
+        || nt_handler.critical_raw_starts.needs_redrive()
         || nt_handler
             .pending_pnp_operations
             .occupied_slots()
