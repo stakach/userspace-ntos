@@ -1637,7 +1637,7 @@ fn retire_allocation_inner(
             Err(status) => return (status.raw(), 0, 0),
         };
     let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
-        return (STATUS_INVALID_HANDLE, 0, 0);
+        return (nt_hosted_runtime::HOSTED_POOL_BUSY, 0, 0);
     };
     // Refuse before prepare_driver_free changes a registered source-IRP row. The common
     // low-level free repeats this fence for every internal retirement path.
