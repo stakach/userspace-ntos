@@ -647,6 +647,8 @@ mod hosted_rtl_registry_create;
 pub(crate) mod hosted_driver_named_objects;
 #[path = "hosted_start_io.rs"]
 mod hosted_start_io;
+#[path = "hosted_shutdown_notification.rs"]
+mod hosted_shutdown_notification;
 #[path = "hosted_lane_dereference.rs"]
 mod hosted_lane_dereference;
 #[path = "hosted_kd_debug.rs"]
@@ -6790,6 +6792,9 @@ const HOSTED_DEVICE_OP_REFERENCE_BY_POINTER: u64 = 40;
 /// IoStartPacket with a CancelFunction: the caller holds the cancel lock and has stored
 /// Irp->CancelRoutine and Irp->CancelIrql before the root's insertion.
 const HOSTED_DEVICE_OP_START_PACKET_CANCELABLE: u64 = 41;
+/// arg2 is 1 for a last-chance registration.
+const HOSTED_DEVICE_OP_REGISTER_SHUTDOWN: u64 = 44;
+const HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN: u64 = 45;
 /// Reply generation that tells IoStartPacket to call its CancelFunction with the lock held.
 const START_PACKET_REPLY_CANCEL: u64 = u64::MAX;
 const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN: u64 = 0;
@@ -9431,18 +9436,6 @@ extern "win64" fn s_io_set_device_interface_state(symbolic_link_name: u64, enabl
         status
     }
 }
-
-extern "win64" fn s_io_register_shutdown_notification(device: u64) -> i32 {
-    unsafe {
-        if hosted_device_object_known(device) {
-            STATUS_SUCCESS
-        } else {
-            STATUS_INVALID_PARAMETER
-        }
-    }
-}
-
-extern "win64" fn s_io_unregister_shutdown_notification(_device: u64) {}
 
 fn nt_path_ascii_string(path: &NtPath) -> Option<String> {
     let mut out = String::new();
@@ -39412,14 +39405,7 @@ fn register_fsd_trampolines() -> bool {
         "IoSetDeviceInterfaceState",
         s_io_set_device_interface_state as *const () as usize as u64,
     );
-    reg.bind(
-        "IoRegisterShutdownNotification",
-        s_io_register_shutdown_notification as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoUnregisterShutdownNotification",
-        s_io_unregister_shutdown_notification as *const () as usize as u64,
-    );
+    hosted_shutdown_notification::bind(reg);
     reg.bind(
         "IoAttachDeviceToDeviceStack",
         s_io_attach_device_to_device_stack as *const () as usize as u64,
@@ -65477,6 +65463,8 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
             | HOSTED_DEVICE_OP_UNREGISTER_FILE_SYSTEM
+            | HOSTED_DEVICE_OP_REGISTER_SHUTDOWN
+            | HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN
             | HOSTED_DEVICE_OP_REPORT_POWER_STATE
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
             | HOSTED_DEVICE_OP_START_PACKET
@@ -65689,6 +65677,11 @@ pub(crate) fn service_hosted_device(
             Ok(()) => (STATUS_SUCCESS, 0, 0, 0),
             Err(status) => (status.raw(), 0, 0, 0),
         };
+    }
+    if op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN || op == HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN {
+        return hosted_shutdown_notification::service(
+            ch, op == HOSTED_DEVICE_OP_REGISTER_SHUTDOWN, pdo_object, arg2, arg3, active_reply_cap,
+        );
     }
     if op == HOSTED_DEVICE_OP_REFERENCE_BY_POINTER {
         hosted_driver_object_reference::trace_root_request(
