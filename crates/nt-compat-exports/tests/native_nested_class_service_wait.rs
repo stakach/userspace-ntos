@@ -38,6 +38,10 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
         "    // A semantic service can park the worker's exact Call before shared receive sees the wait.",
         "    match result.nested_child_work {",
     );
+    let promote = section(SCHEDULER, "unsafe fn promote_parked_service_wait(", "\n}\n")
+        .replace("unsafe fn", "fn")
+        .replace("nt_component_suspension::peer_registry::PeerRoute", "Route")
+        .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
     let promotion = section(
         SPAWN,
         "    pub(crate) fn provider_wait_suspended(&self) -> bool {",
@@ -49,7 +53,7 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
         "\n}\n\n/// One operation on a dedicated hosted-interrupt lane.",
     );
     let fixture = format!(
-        "{SUPPORT}\nimpl PumpResult {{\n{promotion}\n{service_wait_authority}\n}}\n\
+        "{SUPPORT}\nimpl PumpResult {{\n{promotion}\n{service_wait_authority}\n}}\n{promote}\n}}\n\
          fn file_child(mode: Option<FilePumpMode>, owner: Option<Owner>, caller: Caller, ch: Channel) -> HostedPumpRestore {{\n\
              let entry_file_wait = None;\n\
              match (mode, owner.as_ref()) {{\n{child_arms}\n\
@@ -122,7 +126,7 @@ struct Channel {
     child_work_capable: bool,
 }
 mod spawn_hosts {
-    pub(crate) use super::{Caps as HostCaps, Channel as PumpChannel};
+    pub(crate) use super::{Caps as HostCaps, Channel as PumpChannel, PumpResult};
 }
 #[derive(Clone, Copy, Debug)]
 struct PumpResult {

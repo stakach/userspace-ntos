@@ -22,6 +22,26 @@ unsafe fn reject_typed_preentry(
     HostedAddDeviceProgress::Completed(Err(status))
 }
 
+/// Why no AddDevice was prepared. Nothing entered the driver in either case.
+enum PreparationRefusal {
+    /// Another operation of this driver holds the claim. The same request can be made again.
+    Busy,
+    Failed(nt_status::NtStatus),
+}
+
+impl From<nt_status::NtStatus> for PreparationRefusal {
+    fn from(status: nt_status::NtStatus) -> Self {
+        Self::Failed(status)
+    }
+}
+
+impl PreparationRefusal {
+    /// The refusal of an exclusive claim, where busy describes the holder and not the device.
+    fn from_claim(status: nt_status::NtStatus) -> Self {
+        if status == nt_status::NtStatus::DEVICE_BUSY { Self::Busy } else { Self::Failed(status) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn start_typed_add_device(
     driver_id: u64,
@@ -33,22 +53,22 @@ unsafe fn start_typed_add_device(
     bus_information: Option<nt_pnp_manager::PnpBusInformation>,
     pdo_address: u32,
     epoch: u64,
-) -> HostedAddDeviceProgress {
-    let prepared = (|| -> Result<AddDeviceTransaction, nt_status::NtStatus> {
+) -> Result<HostedAddDeviceProgress, AddDeviceNotAdmitted> {
+    let prepared = (|| -> Result<AddDeviceTransaction, PreparationRefusal> {
         let pdo_device = nt_io_manager::DeviceId(pdo_device_id);
         let (index, inst) = instance_by_driver_id(driver_id)
             .ok_or(nt_status::NtStatus::OBJECT_NAME_NOT_FOUND)?;
-        if inst.faulted { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED); }
+        if inst.faulted { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED.into()); }
         let provider_route = hosted_provider_dispatch_route_for_instance(index);
         let projection_instance = provider_route.map(|route| route.provider_instance)
             .unwrap_or(index);
         let projection_inst = instance(projection_instance)
             .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
         if projection_inst.faulted {
-            return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+            return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED.into());
         }
         if projection_inst.hosted_domain_id == 0 || projection_inst.hosted_domain_cookie == 0 {
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
+            return Err(nt_status::NtStatus::INVALID_PARAMETER.into());
         }
         let projection_domain = HostedDomainIdentity {
             domain_id: nt_io_manager::HostedDomainId(projection_inst.hosted_domain_id),
@@ -57,19 +77,19 @@ unsafe fn start_typed_add_device(
         if io_manager_mut().hosted_domain_identity(projection_domain.domain_id)
             != Some(projection_domain)
         {
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
+            return Err(nt_status::NtStatus::INVALID_PARAMETER.into());
         }
         if !io_manager_mut().device(pdo_device)
             .is_some_and(|device| device.top_of_stack == pdo_device && !device.delete_pending)
         {
-            return Err(nt_status::NtStatus::OBJECT_NAME_COLLISION);
+            return Err(nt_status::NtStatus::OBJECT_NAME_COLLISION.into());
         }
         let registry_identity = build_hosted_registry_identity(
             class_guid, driver_key, linkage_export, instance_path,
         )?;
         let rollback = hosted_add_device_rollback::reserve(
             projection_instance, projection_domain, pdo_device_id, driver_id,
-        )?;
+        ).map_err(PreparationRefusal::from_claim)?;
         let provider_add_device_shared = provider_route.and_then(|route| {
             instance(route.provider_instance).map(|provider| provider.exec_shared_va)
         });
@@ -80,7 +100,7 @@ unsafe fn start_typed_add_device(
             Ok(bank) => bank,
             Err(status) => {
                 hosted_add_device_rollback::abort(rollback);
-                return Err(status);
+                return Err(PreparationRefusal::from_claim(status));
             }
         };
         let bank_ticket = hosted_add_device_rollback::attach_bank_ticket(&rollback, bank).err();
@@ -93,7 +113,7 @@ unsafe fn start_typed_add_device(
                 Ok(id) => id,
                 Err(status) => {
                     hosted_add_device_rollback::abort(rollback);
-                    return Err(status);
+                    return Err(status.into());
                 }
             }
         };
@@ -113,8 +133,18 @@ unsafe fn start_typed_add_device(
     })();
     let transaction = match prepared {
         Ok(transaction) => transaction,
-        Err(status) => return HostedAddDeviceProgress::Completed(Err(status)),
+        Err(PreparationRefusal::Busy) => return Err(AddDeviceNotAdmitted),
+        Err(PreparationRefusal::Failed(status)) =>
+            return Ok(HostedAddDeviceProgress::Completed(Err(status))),
     };
+    Ok(enter_prepared_add_device(transaction, epoch))
+}
+
+/// Project the PDO if its driver has not seen it, then enter AddDevice.
+unsafe fn enter_prepared_add_device(
+    transaction: AddDeviceTransaction, epoch: u64,
+) -> HostedAddDeviceProgress {
+    let pdo_device_id = transaction.pdo_device_id;
     if transaction.banks.held() {
         return HostedAddDeviceProgress::RetainedRefusal(
             HostedAddDeviceContinuation::retain_preentry(
@@ -268,15 +298,15 @@ pub(super) unsafe fn call_add_device_for_existing_pdo_progress(
     pdo_device_id: u64,
     bus_information: Option<nt_pnp_manager::PnpBusInformation>,
     pdo_address: u32,
-) -> HostedAddDeviceProgress {
+) -> Result<HostedAddDeviceProgress, AddDeviceNotAdmitted> {
     let _durable = crate::allocator::enter_durable();
     // Exhaustion is checked before any PDO or native effect, so no move-only owner can be lost.
     let epoch = match NEXT_ADD_DEVICE_CONTINUATION_EPOCH.try_update(
         Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1),
     ) {
         Ok(epoch) => epoch,
-        Err(_) => return HostedAddDeviceProgress::Completed(
-            Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES)),
+        Err(_) => return Ok(HostedAddDeviceProgress::Completed(
+            Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES))),
     };
     start_typed_add_device(
         driver_id, class_guid, driver_key, linkage_export, instance_path,

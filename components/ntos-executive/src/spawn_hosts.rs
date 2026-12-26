@@ -2702,6 +2702,11 @@ impl PumpResult {
         self.provider_wait_request().is_some() || self.service_deferred
     }
 
+    /// A semantic service parked this dispatch's own Call before the shared receive saw a wait.
+    pub(crate) fn service_wait_deferred(&self) -> bool {
+        self.service_deferred && self.provider_wait_request().is_none()
+    }
+
     /// An entered hosted File service may stop on its own retained Call before the shared
     /// receive observes the wait. Promote that stop only after the ingress owner proves the
     /// exact parked route, dispatch, Reply and token. The resulting receive continuation never
@@ -2710,7 +2715,7 @@ impl PumpResult {
         &mut self,
         wait: crate::win32k_glue::ServiceWaitYield,
     ) -> bool {
-        if !self.service_deferred || self.provider_wait_request().is_some()
+        if !self.service_wait_deferred()
             || self.service_wait_yield.is_some()
             || self.refused_before_entry || self.wall_label != 0 || self.wall_exception != 0
             || self.reply_cap == 0 || self.reply_cap != wait.reply || wait.token == 0
@@ -5543,6 +5548,38 @@ unsafe fn component_pump_loop(
             pump_reply_recv4_into!(
                 ch, *reply_cap, msg, 2,
                 status as u32 as u64, previous, 0, 0
+            );
+            continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_AFFINITY_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, previous) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_AFFINITY_LABEL << 12) | 1)
+            {
+                crate::driver_launch::hosted_driver_affinity::service(
+                    ch, msg.m0, msg.badge, *reply_cap,
+                )
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, 0)
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 2,
+                status as u32 as u64, previous, 0, 0
+            );
+            continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_POWER_INFORMATION_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, record) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_POWER_INFORMATION_LABEL << 12) | 2)
+            {
+                crate::driver_launch::hosted_driver_power_information::service(msg.m0, msg.m1)
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, [0; 3])
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 4,
+                status as u32 as u64, record[0], record[1], record[2]
             );
             continue;
         } else if label == crate::driver_launch::FSD_SERVICE_KE_STACK_ATTACH_LABEL

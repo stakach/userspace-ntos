@@ -8,6 +8,9 @@ static mut CONSTRUCTIONS: Vec<SchedContextConstruction> = Vec::new();
 // SEC_IMAGE main threads use core zero; worker construction selects an allowed core.
 pub(crate) const GUEST_SCHED_CONTROL_CORE: u8 = 0;
 
+/// Every hosted thread may use its whole period.
+const BUDGET: u64 = 10;
+
 /// #351 switch: place hosted worker threads on cores from their NT affinity. Build with
 /// `NTOS_GUEST_WORKER_MULTICORE=0` to keep every guest thread on core 0 if a boot regresses.
 pub(crate) const GUEST_WORKER_MULTICORE: bool = !switched_off(option_env!("NTOS_GUEST_WORKER_MULTICORE"));
@@ -87,6 +90,13 @@ impl SchedContextIo for Backend {
     }
 }
 
+/// Move a bound context, and the thread it runs, to `core`. The kernel takes a running thread off
+/// its old processor first.
+pub(crate) unsafe fn move_sched_context(cap: u64, core: u8) -> Result<(), u64> {
+    validate_sched_control_core(core)?;
+    Backend { core }.configure(cap, BUDGET, BUDGET)
+}
+
 pub(super) unsafe fn attach_sched_context(tcb: u64) -> Result<u64, u64> {
     attach_sched_context_on_core(tcb, GUEST_SCHED_CONTROL_CORE)
 }
@@ -95,7 +105,7 @@ pub(super) unsafe fn attach_sched_context(tcb: u64) -> Result<u64, u64> {
 /// Refuse an unavailable SchedControl before allocating any capability or construction row.
 pub(super) unsafe fn attach_sched_context_on_core(tcb: u64, core: u8) -> Result<u64, u64> {
     validate_sched_control_core(core)?;
-    let construction = SchedContextConstruction::new(tcb, 10, 10).ok_or(u64::MAX)?;
+    let construction = SchedContextConstruction::new(tcb, BUDGET, BUDGET).ok_or(u64::MAX)?;
     let _durable = allocator::enter_durable();
     let rows = &mut *core::ptr::addr_of_mut!(CONSTRUCTIONS);
     let mut backend = Backend { core };

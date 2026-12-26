@@ -1625,27 +1625,11 @@ unsafe fn drive_entered_pump(
     // A semantic service can park the worker's exact Call before shared receive sees the wait.
     // The File owner already retains this invocation; attach the authenticated wait to its
     // receive-only continuation instead of treating the unfinished result as a fault wall.
-    if result.provider_wait_suspended() && result.provider_wait_request().is_none()
-        && channel.caps.parked_dispatch_yield && parent.is_none()
+    if result.service_wait_deferred() && channel.caps.parked_dispatch_yield && parent.is_none()
+        && !promote_parked_service_wait(channel, &mut result, route)
     {
-        let parked = route.and_then(|route| runtime::dispatch(route).ok().and_then(|dispatch|
-            runtime::parked_service_wait_identity(route, dispatch).ok().flatten()
-                .map(|(reply, token)| crate::win32k_glue::ServiceWaitYield {
-                    route, dispatch, reply, token,
-                })));
-        let promoted = parked.is_some_and(|wait| {
-            if !result.promote_deferred_service_wait(wait) {
-                return false;
-            }
-            // Shared receive may have adopted a later Call after the entry snapshot.
-            // Retain the Reply authenticated by the live parked-service owner.
-            channel.reply_cap = wait.reply;
-            true
-        });
-        if !promoted {
-            refusal::retain_uncertain(
-                refusal::Invariant::YieldedReceiveContinuation, channel, &mut result, false);
-        }
+        refusal::retain_uncertain(
+            refusal::Invariant::YieldedReceiveContinuation, channel, &mut result, false);
     }
     // The provider parked a wait inside this File dispatch: leave the root loop running and
     // keep the receive half for the File owner (#420, #427 A).
@@ -2859,7 +2843,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     trace_connect_child_result(0, &result);
     // A wait parked this lane, so the outer parent can run now, and may be what ends the wait.
     if !pending.outer_restored
-        && !(result.nested_acknowledged_wait_yield && restore_outer_parent(&mut pending))
+        && !((result.nested_acknowledged_wait_yield || result.service_wait_deferred())
+            && restore_outer_parent(&mut pending))
     {
         return finish_under_outer_parent(&scope, pending, result, route);
     }
@@ -2995,6 +2980,11 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         trace_child_pending_reason(15, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
+    if result.service_wait_deferred()
+        && !promote_parked_service_wait(&mut channel, &mut result, Some(route))
+    {
+        return retain_uncertain_receive(pending, result, channel, 16);
+    }
     if let Some(wait) = result.service_wait_yield {
         if result.nested_acknowledged_wait_yield {
             // The lower service may have ACKed its old Call before this child receive
@@ -3077,4 +3067,29 @@ unsafe fn retain_uncertain_receive(
     pending.retryable = false;
     trace_connect_child_restore(reason, &pending);
     HostedPumpRestore::ChildWorkPending(pending)
+}
+
+/// Attach the wait a semantic service parked on this pump's own exact Call to its receive-only
+/// continuation. Every path that classifies an unfinished receive must use this: such a result
+/// carries no wall and no yield of its own, so passing it on would retire a healthy driver.
+unsafe fn promote_parked_service_wait(
+    channel: &mut crate::spawn_hosts::PumpChannel,
+    result: &mut crate::spawn_hosts::PumpResult,
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let Some(route) = route else { return false };
+    let Ok(dispatch) = runtime::dispatch(route) else { return false };
+    let Some((reply, token)) =
+        runtime::parked_service_wait_identity(route, dispatch).ok().flatten()
+    else { return false };
+    if !result.promote_deferred_service_wait(
+        crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token },
+    ) {
+        return false;
+    }
+    // Shared receive may have adopted a later Call after the entry snapshot.
+    // Retain the Reply authenticated by the live parked-service owner.
+    channel.reply_cap = reply;
+    true
 }
