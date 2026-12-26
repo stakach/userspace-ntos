@@ -951,6 +951,8 @@ mod hosted_kernel_file_control;
 mod hosted_kernel_file_transport;
 #[path = "hosted_kernel_file_read_query.rs"]
 mod hosted_kernel_file_read_query;
+#[path = "hosted_driver_zw_file_information.rs"]
+mod hosted_driver_zw_file_information;
 pub(crate) use hosted_kernel_file_read_query::FileDeliveryAck;
 #[path = "hosted_kernel_win32k_async_read.rs"]
 mod hosted_kernel_win32k_async_read;
@@ -40074,14 +40076,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwWaitForSingleObject",
         hosted_kernel_file_control::s_zw_wait_for_single_object as *const () as usize as u64,
     );
-    reg.bind(
-        "ZwQueryInformationFile",
-        hosted_kernel_file_read_query::s_zw_query_information_file as *const () as usize as u64,
-    );
-    reg.bind(
-        "ZwReadFile",
-        hosted_kernel_file_read_query::s_zw_read_file as *const () as usize as u64,
-    );
+    hosted_driver_zw_file_information::bind(reg);
     reg.bind(
         "ExInterlockedInsertTailList",
         s_ex_interlocked_insert_tail_list as *const () as usize as u64,

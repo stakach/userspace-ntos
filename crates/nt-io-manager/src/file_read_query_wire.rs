@@ -1,10 +1,16 @@
-//! Pointer-free packet shared by hosted kernel File read and information-query callers.
+//! Pointer-free packet shared by hosted kernel File read, information and volume callers.
 
-use crate::{query_information_contract, ReadWriteParameters};
+use crate::{
+    query_information_contract, query_volume_information_contract, set_information_contract,
+    ReadWriteParameters,
+};
 
 pub const HEADER_BYTES: usize = 40;
 pub const KIND_READ: u32 = 1;
 pub const KIND_QUERY: u32 = 2;
+// 3 is `file_directory_query_wire::KIND_DIRECTORY`.
+pub const KIND_QUERY_VOLUME: u32 = 4;
+pub const KIND_SET: u32 = 5;
 
 const KIND_OFF: usize = 0;
 const CODE_OFF: usize = 4;
@@ -19,13 +25,19 @@ const INFORMATION_OFF: usize = 32;
 pub enum FileReadQueryRequest {
     Read(ReadWriteParameters),
     Query { class: u32, length: u32 },
+    QueryVolume { class: u32, length: u32 },
+    /// The body carries the new information to the provider; nothing comes back in it.
+    Set { class: u32, length: u32 },
 }
 
 impl FileReadQueryRequest {
-    pub const fn output_len(self) -> u32 {
+    /// Bytes after the header.
+    pub const fn body_len(self) -> u32 {
         match self {
             Self::Read(parameters) => parameters.length,
-            Self::Query { length, .. } => length,
+            Self::Query { length, .. }
+            | Self::QueryVolume { length, .. }
+            | Self::Set { length, .. } => length,
         }
     }
 }
@@ -60,18 +72,30 @@ pub fn packet_len(length: u32) -> Result<usize, FileReadQueryWireError> {
         .ok_or(FileReadQueryWireError::LengthMismatch)
 }
 
+fn admit_length(minimum: Option<usize>, length: u32) -> Result<(), FileReadQueryWireError> {
+    let minimum = minimum.ok_or(FileReadQueryWireError::InvalidClass)?;
+    if (length as usize) < minimum {
+        return Err(FileReadQueryWireError::LengthMismatch);
+    }
+    Ok(())
+}
+
 fn validate_request(request: FileReadQueryRequest) -> Result<(), FileReadQueryWireError> {
     match request {
         FileReadQueryRequest::Read(parameters) if (parameters.offset as i64) >= 0 => Ok(()),
         FileReadQueryRequest::Read(_) => Err(FileReadQueryWireError::Malformed),
-        FileReadQueryRequest::Query { class, length } => {
-            let contract = query_information_contract(class)
-                .ok_or(FileReadQueryWireError::InvalidClass)?;
-            if (length as usize) < contract.minimum_length() {
-                return Err(FileReadQueryWireError::LengthMismatch);
-            }
-            Ok(())
-        }
+        FileReadQueryRequest::Query { class, length } => admit_length(
+            query_information_contract(class).map(|contract| contract.minimum_length()),
+            length,
+        ),
+        FileReadQueryRequest::QueryVolume { class, length } => admit_length(
+            query_volume_information_contract(class).map(|contract| contract.minimum_length()),
+            length,
+        ),
+        FileReadQueryRequest::Set { class, length } => admit_length(
+            set_information_contract(class).map(|contract| contract.minimum_length()),
+            length,
+        ),
     }
 }
 
@@ -81,7 +105,7 @@ pub fn encode_request(
     packet: &mut [u8],
 ) -> Result<(), FileReadQueryWireError> {
     validate_request(request)?;
-    if packet.len() != packet_len(request.output_len())? {
+    if packet.len() != packet_len(request.body_len())? {
         return Err(FileReadQueryWireError::BufferTooSmall);
     }
     packet[..HEADER_BYTES].fill(0);
@@ -96,8 +120,16 @@ pub fn encode_request(
             write_u32(packet, KIND_OFF, KIND_QUERY);
             write_u32(packet, CODE_OFF, class);
         }
+        FileReadQueryRequest::QueryVolume { class, .. } => {
+            write_u32(packet, KIND_OFF, KIND_QUERY_VOLUME);
+            write_u32(packet, CODE_OFF, class);
+        }
+        FileReadQueryRequest::Set { class, .. } => {
+            write_u32(packet, KIND_OFF, KIND_SET);
+            write_u32(packet, CODE_OFF, class);
+        }
     }
-    write_u32(packet, LENGTH_OFF, request.output_len());
+    write_u32(packet, LENGTH_OFF, request.body_len());
     Ok(())
 }
 
@@ -126,6 +158,14 @@ pub fn decode_request(packet: &[u8]) -> Result<FileReadQueryRequest, FileReadQue
             class: code,
             length,
         },
+        KIND_QUERY_VOLUME if offset == 0 && key == 0 => FileReadQueryRequest::QueryVolume {
+            class: code,
+            length,
+        },
+        KIND_SET if offset == 0 && key == 0 => FileReadQueryRequest::Set {
+            class: code,
+            length,
+        },
         _ => return Err(FileReadQueryWireError::Malformed),
     };
     validate_request(request)?;
@@ -141,7 +181,7 @@ pub fn publish_completion(
     information: u64,
 ) -> Result<(), FileReadQueryWireError> {
     let request = decode_request(packet)?;
-    if output.len() != request.output_len() as usize {
+    if output.len() != request.body_len() as usize {
         return Err(FileReadQueryWireError::LengthMismatch);
     }
     packet[HEADER_BYTES..].copy_from_slice(output);
@@ -235,5 +275,36 @@ mod tests {
             publish_completion(&mut packet, &[1], 0, 1),
             Err(FileReadQueryWireError::Malformed)
         );
+    }
+
+    #[test]
+    fn volume_queries_and_set_requests_use_their_own_class_tables() {
+        // FileFsDeviceInformation and FileEndOfFileInformation.
+        for request in [
+            FileReadQueryRequest::QueryVolume { class: 4, length: 8 },
+            FileReadQueryRequest::Set { class: 20, length: 8 },
+        ] {
+            let mut packet = [7; HEADER_BYTES + 8];
+            encode_request(request, &mut packet).unwrap();
+            assert_eq!(decode_request(&packet), Ok(request));
+            assert_eq!(packet[HEADER_BYTES..], [7; 8]);
+        }
+        let mut packet = [0; HEADER_BYTES + 8];
+        for (request, error) in [
+            (
+                FileReadQueryRequest::QueryVolume { class: 4, length: 7 },
+                FileReadQueryWireError::LengthMismatch,
+            ),
+            (
+                FileReadQueryRequest::QueryVolume { class: 2, length: 8 },
+                FileReadQueryWireError::InvalidClass,
+            ),
+            (
+                FileReadQueryRequest::Set { class: 5, length: 24 },
+                FileReadQueryWireError::InvalidClass,
+            ),
+        ] {
+            assert_eq!(encode_request(request, &mut packet), Err(error));
+        }
     }
 }

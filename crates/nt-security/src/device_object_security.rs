@@ -22,6 +22,22 @@ const NETWORK_FILE_SYSTEM: u32 = 0x14;
 const TAPE_FILE_SYSTEM: u32 = 0x20;
 const VIRTUAL_DISK: u32 = 0x24;
 
+/// The self-relative descriptor of a volume's `System Volume Information` folder: full control
+/// for the system, inherited by everything below it, and nothing for anyone else
+/// (`RtlpSysVolCreateSecurityDescriptor`, `sdk/lib/rtl/sysvol.c`).
+#[rustfmt::skip]
+pub const SYSTEM_VOLUME_FOLDER_DESCRIPTOR: [u8; 48] = [
+    1, 0, 0x04, 0x80,       // revision; SE_DACL_PRESENT | SE_SELF_RELATIVE
+    0, 0, 0, 0,             // no owner
+    0, 0, 0, 0,             // no group
+    0, 0, 0, 0,             // no SACL
+    20, 0, 0, 0,            // DACL offset
+    2, 0, 28, 0, 1, 0, 0, 0, // ACL: one entry
+    0, 3, 20, 0,            // allow; object and container inherit
+    0xff, 0xff, 0x1f, 0,    // STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL
+    1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0, // S-1-5-18
+];
+
 /// What `IopParseDevice` looks at on the device being opened.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DeviceOpenTarget {

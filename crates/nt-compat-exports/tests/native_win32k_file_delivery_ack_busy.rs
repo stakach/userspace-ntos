@@ -21,8 +21,7 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 }
 
 fn fixture_source() -> String {
-    let ack = between(ROOT, "pub(crate) enum FileDeliveryAck {",
-        "\nfn invoke(");
+    let ack = &ROOT[ROOT.find("pub(crate) enum FileDeliveryAck {").expect("native ACK boundary")..];
     let arm = between(PUMP,
         "} else if label == crate::win32k_subsystem::W32_FILE_QUERY_DELIVERED_LABEL",
         "} else if label == crate::win32k_subsystem::W32_FILE_CANCEL_LABEL");

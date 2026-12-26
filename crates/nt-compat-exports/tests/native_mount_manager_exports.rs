@@ -60,6 +60,26 @@ const BOUND: &[(&str, &str, &str)] = &[
         "hosted_driver_named_objects",
         include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
     ),
+    (
+        "ZwQueryDirectoryFile",
+        "hosted_driver_zw_file_information",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_zw_file_information.rs"),
+    ),
+    (
+        "ZwQueryVolumeInformationFile",
+        "hosted_driver_zw_file_information",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_zw_file_information.rs"),
+    ),
+    (
+        "ZwSetInformationFile",
+        "hosted_driver_zw_file_information",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_zw_file_information.rs"),
+    ),
+    (
+        "RtlCreateSystemVolumeInformationFolder",
+        "hosted_driver_zw_file_information",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_zw_file_information.rs"),
+    ),
 ];
 
 #[test]
