@@ -1218,6 +1218,9 @@ pub const FSD_IMAGE_MAX_FRAMES: u64 = (FSD_POOL_VADDR - FSD_CODE_VA) / 0x1000;
 pub const FSD_POOL_VADDR: u64 = 0x0000_0100_0E80_0000;
 pub const FSD_POOL_FRAMES: u64 = 2048; // 8 MiB, pre-mapped
 
+/// Where the images of a component are.
+pub(crate) const FSD_IMAGE_LANE: core::ops::Range<u64> = FSD_CODE_VA..FSD_POOL_VADDR;
+
 /// The component's own stack (32 frames = 128 KiB, own PT). An FSD's dispatch call chains
 /// (NpFsdCreate → Np*) are moderately deep.
 pub const FSD_STACK_VADDR: u64 = 0x0000_0100_0F00_0000;
@@ -17365,6 +17368,17 @@ fn hosted_worker_component_base_from_rsp(rsp: u64) -> Option<u64> {
     }
     let slot = relative / FSD_WORKER_STRIDE;
     FSD_WORKER_VADDR.checked_add(slot.checked_mul(FSD_WORKER_STRIDE)?)
+}
+
+/// The part of the running driver thread's stack that is in use.
+pub(crate) fn current_component_stack() -> Option<core::ops::Range<u64>> {
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)); }
+    if (FSD_STACK_VADDR..FSD_STACK_VADDR + FSD_STACK_BYTES).contains(&rsp) {
+        return Some(rsp..FSD_STACK_VADDR + FSD_STACK_BYTES);
+    }
+    hosted_worker_component_base_from_rsp(rsp)
+        .map(|base| rsp..base + FSD_WORKER_STACK_FRAMES * 0x1000)
 }
 
 /// The bank a dedicated worker lane published in its scratch page, when the current thread is
