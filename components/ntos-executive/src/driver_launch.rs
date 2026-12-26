@@ -229,18 +229,20 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch once, and deliver PnP notifications.
+/// dispatch and an unfinished reinitialization callback once, and deliver PnP notifications.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
-/// The kept backend dispatches whose provider's next Call is already held, and the next
-/// notification step.
+/// The kept backend dispatches whose provider's next Call is already held, the next
+/// notification step, and an unfinished reinitialization callback.
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
-        hosted_driver_pnp_notification::ready_identity()]
+        hosted_driver_pnp_notification::ready_identity(),
+        hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
 
@@ -36704,6 +36706,10 @@ unsafe fn drain_hosted_work_queue_for_instance(
         let Some(pending) = admission.peek_ready() else {
             break;
         };
+        if driver_primary_busy(instance_index) {
+            // The entry stays in the driver's queue. A later pass, or the receive poll, finds it.
+            break;
+        }
         let head = pending.sequence();
         let slot = hosted_work_queue_slot(shared, head);
         let entry = hosted_work_queue_owner::QueueEntry {
@@ -77189,17 +77195,30 @@ impl ProjectionBankAuthority<'_> {
     }
 }
 
-/// The driver's primary lane, if it is free for a control request.
-unsafe fn admit_device_projection_control(
-    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+/// The driver's primary lane, if the pump would let a new call enter it now.
+unsafe fn admissible_primary_route(
+    index: usize,
 ) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
     let route = hosted_ingress_sources::primary_route(index)
         .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
-        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+        Ok(Ok(())) => Ok(route),
+        Ok(Err(_)) => Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => Err(nt_status::NtStatus::INVALID_HANDLE),
     }
+}
+
+/// Whether an earlier call still holds the driver's primary lane. A lane that is gone or was
+/// replaced is not busy: a dispatch there must report what is wrong.
+unsafe fn driver_primary_busy(index: usize) -> bool {
+    admissible_primary_route(index) == Err(nt_status::NtStatus::DEVICE_BUSY)
+}
+
+/// The driver's primary lane, if it is free for a control request.
+unsafe fn admit_device_projection_control(
+    index: usize, sh: u64, bank_authority: ProjectionBankAuthority<'_>,
+) -> Result<nt_component_suspension::peer_registry::PeerRoute, nt_status::NtStatus> {
+    let route = admissible_primary_route(index)?;
     // A parked IRP can retain this bank even while its lane is unbound. Do not
     // write a projection request into that bank. Native admission still checks
     // the exact physical Reply before entering the new component call.
@@ -77487,41 +77506,6 @@ pub(crate) unsafe fn dispatch_device_projection_control_kept_at_root(
         Progress::Finished(pr) | Progress::Fenced(pr) =>
             ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
         Progress::Pending(turn) =>
-            ProjectionControl::Pending(PendingProjectionControl {
-                pump: PendingProjectionPump::Root(turn), index, sh }),
-    }
-}
-
-/// The same dispatch for a root-level owner with a retained row: a pump still running in a
-/// turn that may not block comes back as [`ProjectionControl::Pending`].
-pub(crate) unsafe fn dispatch_device_projection_control_retained(
-    index: usize,
-    driver_object: u64,
-    selector: u64,
-    pdo_object: u64,
-    previous_device_head: u64,
-    caller: nt_process::native_handle::NativeHandleCaller,
-) -> ProjectionControl {
-    use component_scheduler::service_continuation::ServicePump;
-    let (ch, sh) = match prepare_device_projection_control_for_instance(
-        index, driver_object, selector, pdo_object, previous_device_head, false, None,
-        ProjectionBankAuthority::Independent,
-    ) {
-        Ok(prepared) => prepared,
-        Err(status) => return ProjectionControl::Done(Err(status)),
-    };
-    let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
-    match component_scheduler::service_continuation::settle(pump) {
-        ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
-            ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
-        ServicePump::Kept(kept) => match kept.fence() {
-            component_scheduler::service_continuation::KeptFence::Result(pr) =>
-                ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
-            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
-                ProjectionControl::Pending(PendingProjectionControl {
-                    pump: PendingProjectionPump::Wall(kept), index, sh }),
-        },
-        ServicePump::RootTurn(turn) =>
             ProjectionControl::Pending(PendingProjectionControl {
                 pump: PendingProjectionPump::Root(turn), index, sh }),
     }

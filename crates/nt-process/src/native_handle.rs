@@ -39,7 +39,7 @@ pub fn system_thread_client_id_word(pid: u32, tid: u32) -> Option<u64> {
 
 /// Exact original thread plus a separately represented effective process. Neither is supplied
 /// by an untrusted request; only ProcessManager can create this context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct NativeHandleCaller {
     system: InitialSystemIdentity,
     original_thread: ThreadLifetime,
@@ -48,7 +48,21 @@ pub struct NativeHandleCaller {
     /// the effective process is the original thread's own process.
     attached_sequence: Option<u64>,
     mode: AccessMode,
+    /// The caller is inside a call that was admitted while its thread was alive.
+    in_admitted_call: bool,
 }
+
+/// `in_admitted_call` says how long the caller is valid, not who it is.
+impl PartialEq for NativeHandleCaller {
+    fn eq(&self, other: &Self) -> bool {
+        self.system == other.system
+            && self.original_thread == other.original_thread
+            && self.effective_process == other.effective_process
+            && self.attached_sequence == other.attached_sequence
+            && self.mode == other.mode
+    }
+}
+impl Eq for NativeHandleCaller {}
 
 impl NativeHandleCaller {
     pub const fn original_thread(self) -> ThreadLifetime {
@@ -784,6 +798,26 @@ impl ProcessManager {
         thread: ThreadLifetime,
         mode: AccessMode,
     ) -> Result<NativeHandleCaller, u32> {
+        self.capture_caller(thread, mode, false)
+    }
+
+    /// Capture the kernel-mode caller of a call that was admitted while its thread was alive
+    /// and has not returned. A thread that is terminated in kernel code keeps its identity and
+    /// its process's handles until that code is done: `PspExitThread` runs after it, and
+    /// `ObKillProcess` later still. The native adapter proves that the call is still running.
+    pub fn capture_admitted_call_caller(
+        &self,
+        thread: ThreadLifetime,
+    ) -> Result<NativeHandleCaller, u32> {
+        self.capture_caller(thread, AccessMode::KernelMode, true)
+    }
+
+    fn capture_caller(
+        &self,
+        thread: ThreadLifetime,
+        mode: AccessMode,
+        in_admitted_call: bool,
+    ) -> Result<NativeHandleCaller, u32> {
         let system = self
             .initial_system_identity()
             .ok_or(STATUS_INVALID_HANDLE)?;
@@ -793,6 +827,7 @@ impl ProcessManager {
             effective_process: thread.process_id(),
             attached_sequence: None,
             mode,
+            in_admitted_call,
         };
         self.validate_native_handle_caller(caller)?;
         Ok(caller)
@@ -850,17 +885,26 @@ impl ProcessManager {
         let thread = self
             .thread(caller.original_thread.thread_id())
             .ok_or(STATUS_INVALID_HANDLE)?;
-        if process.state != ProcessState::Running
-            || process.exit_status.is_some()
-            || thread.exit_status.is_some()
-            || matches!(
+        let live = process.state == ProcessState::Running
+            && process.exit_status.is_none()
+            && thread.exit_status.is_none()
+            && !matches!(
                 thread.state,
                 ThreadState::Initialized | ThreadState::Terminated
-            )
-        {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        Ok(())
+            );
+        let finishing = caller.in_admitted_call
+            && self.thread_has_exited(caller.original_thread)
+            && !process.handle_table_run_down;
+        if live || finishing { Ok(()) } else { Err(STATUS_INVALID_HANDLE) }
+    }
+
+    /// Whether this exact thread, or its whole process, has been terminated. It never returns
+    /// to user mode.
+    pub fn thread_has_exited(&self, thread: ThreadLifetime) -> bool {
+        self.validate_thread_lifetime(thread)
+            && (self.thread(thread.thread_id()).is_some_and(|thread| thread.exit_status.is_some())
+                || self.process(thread.process_id())
+                    .is_some_and(|process| process.state == ProcessState::Terminated))
     }
 
     /// Admit the anonymous PsCreateSystemThread handle scope before native construction.

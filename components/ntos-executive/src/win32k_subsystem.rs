@@ -14617,12 +14617,7 @@ pub(crate) unsafe fn service_registry_request(
     let previous_mode = op & WIN32K_REGISTRY_USE_PREVIOUS_MODE != 0
         || read_volatile((WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_PREVIOUS_MODE) as *const u32) != 0;
     let caller = if previous_mode && channel.logical_caller.is_some() {
-        match crate::with_provider_process_manager(|pm| {
-            pm.capture_native_handle_caller(caller.original_thread(), nt_types::AccessMode::UserMode)
-        }) {
-            Ok(caller) => caller,
-            Err(status) => return ProviderRegistryResult::Ready((status as i32, 0, 0)),
-        }
+        caller.restricted_to(nt_types::AccessMode::UserMode)
     } else {
         caller
     };
@@ -14683,10 +14678,7 @@ unsafe fn service_registry_request_sync(
         && read_volatile((WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_PREVIOUS_MODE) as *const u32) != 0))
         && channel.logical_caller.is_some()
     {
-        match crate::with_provider_process_manager(|pm| pm.capture_native_handle_caller(caller.original_thread(), nt_types::AccessMode::UserMode)) {
-            Ok(caller) => caller,
-            Err(status) => return (status as i32, 0, 0),
-        }
+        caller.restricted_to(nt_types::AccessMode::UserMode)
     } else { caller };
     let dispatch = match crate::driver_launch::driver_registry_handles::RegistryPublicationDispatch::capture(channel) {
         Ok(dispatch) => dispatch,

@@ -120,7 +120,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 14 passed"),
+        stdout.contains("test result: ok. 16 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -235,13 +235,15 @@ struct State {
     connect_settled: bool,
     maintenance: Vec<MaintenanceOwner>,
     gui: Vec<GuiCopyoutOwner>,
+    /// The dispatches whose wait is kept until the ingress admits it.
+    waits: Vec<RunningSnapshot>,
     effects: Vec<&'static str>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     running: None, receives: 0, stage: Stage::AddDevice, retry_parent: false, fence: false,
     queued: ConnectPumpSettlement::Settled, queued_retires_lane: false,
     connect: ConnectPumpSettlement::Settled, queued_settled: false, connect_settled: false,
-    maintenance: Vec::new(), gui: Vec::new(), effects: Vec::new(),
+    maintenance: Vec::new(), gui: Vec::new(), waits: Vec::new(), effects: Vec::new(),
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -385,6 +387,20 @@ mod nested_restore_owner {
 }
 mod root_maintenance_owner {
     pub fn trace_running_lane_owner(_: &crate::RunningSnapshot) {}
+}
+mod callback_wait_retention {
+    /// Every kept wait is admitted; the lane of a running one stops there.
+    pub unsafe fn retry_callback_waits(_: &mut crate::ExecNtHandler) -> usize {
+        let mut state = crate::state();
+        let waits = std::mem::take(&mut state.waits);
+        for wait in &waits {
+            state.effects.push("admit-wait");
+            if state.running.is_some_and(|running| running.dispatch == wait.dispatch) {
+                state.running = None;
+            }
+        }
+        waits.len()
+    }
 }
 mod component_resume {
     use crate::{state, ExecNtHandler, MaintenanceWitness, RunningSnapshot, CLOCK};
@@ -708,6 +724,33 @@ fn an_unsettled_connect_owner_defers_a_gui_copyout() {
     let outcome = gui_gate(&[GUI_OWNER], ConnectPumpSettlement::Retained);
     assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
     assert_eq!(outcome.effects, ["settle-connect"]);
+}
+
+/// KVM 52003066670: a killed program's callback was failed and win32k went on into a wait. The
+/// wait was kept for the next pass, and the root's receive came first.
+#[test]
+fn a_kept_callback_wait_is_admitted_before_the_receive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    state().waits = vec![OTHER_LANE];
+    let outcome = gui_gate(&[], ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"),
+        "the wait of another lane does not account for this one");
+    assert_eq!(outcome.effects, ["admit-wait"]);
+    state().waits = vec![GUI_LANE];
+    let outcome = gui_gate(&[], ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason), None);
+    assert!(matches!(outcome.flow, ControlFlow::Continue(())));
+    assert_eq!(outcome.effects, ["admit-wait"]);
+}
+
+/// The admission of another lane's wait does not take the running lane's own owner away.
+#[test]
+fn the_running_lanes_owner_still_runs_after_another_lanes_wait() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    state().waits = vec![OTHER_LANE];
+    let outcome = gui_gate(&[GUI_OWNER], ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason), None);
+    assert_eq!(outcome.effects, ["admit-wait", "gui-copyout"]);
 }
 
 /// KVM 47970263104: the turn's owner left AddDevice in one pass and its START took lane 45.

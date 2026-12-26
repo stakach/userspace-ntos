@@ -1,6 +1,7 @@
 //! Retained `IoRegisterDriverReinitialization` callbacks for isolated hosted drivers.
 
 use super::*;
+use super::component_scheduler::service_continuation::RootRow;
 use nt_io_manager::driver_reinitialization::{
     DriverReinitializationError, DriverReinitializationIdentity,
     DriverReinitializationQueue,
@@ -197,11 +198,14 @@ impl PendingLoadReinit {
         (kept, ReinitKept { index, ticket, finish, caller }, outer)
     }
     pub(crate) unsafe fn resume(self) -> ReinitRun {
-        let Self { pending, index, caller } = self;
-        match pending.resume() {
-            Ok(ReinitStep::Acknowledged) => begin_pending_for_instance(index, caller),
-            Ok(ReinitStep::Pending(pending)) => ReinitRun::Pending(Self { pending, index, caller }),
-            Err(status) => ReinitRun::Done(Err(status)),
+        let Self { pending: PendingReinit { ticket, dispatch }, index, caller } = self;
+        match dispatch.resume() {
+            ProjectionControl::Done(count) => match count.and_then(|count| acknowledge(ticket, count)) {
+                Ok(()) => begin_pending_for_instance(index, caller),
+                Err(status) => ReinitRun::Done(Err(status)),
+            },
+            ProjectionControl::Pending(dispatch) => ReinitRun::Pending(Self {
+                pending: PendingReinit { ticket, dispatch }, index, caller }),
         }
     }
 }
@@ -274,55 +278,84 @@ pub(super) unsafe fn begin_pending_for_instance(
     }
 }
 
-/// One reinitialization callback dispatched from a root drain turn (#420).
-pub(super) enum ReinitStep {
-    Acknowledged,
-    /// Its dispatch was still running when this turn returned; the drain keeps it Executing
-    /// and the next drain turn continues the same pump.
-    Pending(PendingReinit),
-}
+/// The callback whose dispatch has not finished, boot or ordinary: callbacks run one at a time.
+/// It stays Executing, and a later root pass continues the same pump (#420).
+static mut PENDING: Option<PendingReinit> = None;
 
-#[must_use = "an executing reinitialization callback is owed its acknowledgement"]
-pub(super) struct PendingReinit {
+struct PendingReinit {
     ticket: nt_io_manager::driver_reinitialization::DriverReinitializationTicket,
     dispatch: PendingProjectionControl,
 }
 
-pub(super) unsafe fn dispatch_ticket(
-    index: usize,
-    ticket: nt_io_manager::driver_reinitialization::DriverReinitializationTicket,
-    selector: u64,
-) -> Result<ReinitStep, nt_status::NtStatus> {
-    let dispatched = dispatch_device_projection_control_retained(
-        index, ticket.identity.driver_object, selector, ticket.identity.routine,
-        ticket.identity.context, crate::initial_system_driver_caller(),
-    );
-    settle_ticket(ticket, dispatched)
+pub(super) fn callback_pending() -> bool {
+    unsafe { (*core::ptr::addr_of!(PENDING)).is_some() }
 }
 
-impl PendingReinit {
-    pub(super) unsafe fn resume(self) -> Result<ReinitStep, nt_status::NtStatus> {
-        settle_ticket(self.ticket, self.dispatch.resume())
-    }
+/// Callbacks need the published DriverObject, even when no device makes the instance ready
+/// for ordinary IRPs. A provisional DriverObject alone never satisfies this predicate.
+pub(super) fn ticket_matches_published_instance(
+    inst: DriverInstance,
+    identity: nt_io_manager::driver_reinitialization::DriverReinitializationIdentity,
+) -> bool {
+    inst.driver_object == identity.driver_object
+        && instance_domain_identity(inst).is_some_and(|domain| {
+            domain.domain_id.raw() == identity.domain_id
+                && domain.cookie == identity.domain_cookie
+        })
+}
+
+/// Whether a callback can begin now in the published instance `identity` names. A busy driver's
+/// callback stays queued.
+pub(super) fn callback_admissible(
+    identity: nt_io_manager::driver_reinitialization::DriverReinitializationIdentity,
+) -> bool {
+    instance_by_driver_id(identity.driver_id).is_some_and(|(index, inst)| {
+        ticket_matches_published_instance(inst, identity)
+            && unsafe { device_projection_control_admissible(index) }
+    })
+}
+
+/// Begin the callback of an admitted ticket. Returns whether it is over.
+pub(super) unsafe fn dispatch_ticket(
+    row: &RootRow,
+    ticket: nt_io_manager::driver_reinitialization::DriverReinitializationTicket,
+    selector: u64,
+) -> Result<bool, nt_status::NtStatus> {
+    let (index, _) = instance_by_driver_id(ticket.identity.driver_id)
+        .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
+    settle_ticket(ticket, dispatch_device_projection_control_kept_at_root(
+        row, index, ticket.identity.driver_object, selector, ticket.identity.routine,
+        ticket.identity.context, crate::initial_system_driver_caller(),
+    ))
+}
+
+/// Root boundary only: continue the unfinished callback once. It may wait for a START or a
+/// relation, so nothing but its own wait decides when it goes on.
+pub(super) unsafe fn redrive() -> usize {
+    if RootRow::current().is_none() { return 0; }
+    let ready = ready_identity().is_some();
+    let Some(pending) = (&mut *core::ptr::addr_of_mut!(PENDING)).take() else { return 0; };
+    settle_ticket(pending.ticket, pending.dispatch.poll())
+        .expect("driver reinitialization lost its exact callback terminal");
+    usize::from(ready)
+}
+
+pub(super) unsafe fn ready_identity() -> Option<u64> {
+    (*core::ptr::addr_of!(PENDING)).as_ref()?.dispatch.ready_identity()
 }
 
 unsafe fn settle_ticket(
     ticket: nt_io_manager::driver_reinitialization::DriverReinitializationTicket,
     dispatched: ProjectionControl,
-) -> Result<ReinitStep, nt_status::NtStatus> {
-    let count = match dispatched {
-        ProjectionControl::Done(result) => result?,
-        ProjectionControl::Pending(dispatch) =>
-            return Ok(ReinitStep::Pending(PendingReinit { ticket, dispatch })),
-    };
-    if count != u64::from(ticket.count) {
-        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+) -> Result<bool, nt_status::NtStatus> {
+    match dispatched {
+        ProjectionControl::Done(result) => acknowledge(ticket, result?).map(|()| true),
+        ProjectionControl::Pending(dispatch) => {
+            *core::ptr::addr_of_mut!(PENDING) = Some(PendingReinit { ticket, dispatch });
+            Ok(false)
+        }
     }
-    queue().acknowledge(ticket).map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-    Ok(ReinitStep::Acknowledged)
 }
-
-static mut PENDING_ORDINARY: Option<PendingReinit> = None;
 
 /// A boot callback can register an ordinary callback after DriverEntry's one-time drain. Claim
 /// those rows only after the boot callback has acknowledged its exact terminal and Count.
@@ -331,39 +364,11 @@ pub(super) unsafe fn run_pending_ordinary_callbacks() -> Result<usize, nt_status
         || ORDINARY_DRAIN_ACTIVE.swap(true, Ordering::AcqRel)
     { return Ok(0); }
     let _guard = OrdinaryDrainGuard;
+    let Some(row) = RootRow::current() else { return Ok(0) };
     let mut completed = 0usize;
-    if let Some(pending) = (&mut *core::ptr::addr_of_mut!(PENDING_ORDINARY)).take() {
-        match pending.resume()? {
-            ReinitStep::Acknowledged => completed += 1,
-            ReinitStep::Pending(pending) => {
-                *core::ptr::addr_of_mut!(PENDING_ORDINARY) = Some(pending);
-                return Ok(0);
-            }
-        }
-    }
-    while let Some(ticket) = queue().begin_next_ready(|identity| {
-        instance_by_driver_id(identity.driver_id).is_some_and(|(_, inst)| {
-            inst.driver_object == identity.driver_object
-                && instance_domain_identity(inst).is_some_and(|domain| {
-                    domain.domain_id.raw() == identity.domain_id
-                        && domain.cookie == identity.domain_cookie
-                })
-        })
-    }) {
-        let (index, inst) = instance_by_driver_id(ticket.identity.driver_id)
-            .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
-        let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::ACCESS_DENIED)?;
-        if domain.domain_id.raw() != ticket.identity.domain_id
-            || domain.cookie != ticket.identity.domain_cookie
-            || inst.driver_object != ticket.identity.driver_object
-        { return Err(nt_status::NtStatus::ACCESS_DENIED); }
-        match dispatch_ticket(index, ticket, FSD_DISPATCH_DRIVER_REINIT)? {
-            ReinitStep::Acknowledged => completed += 1,
-            ReinitStep::Pending(pending) => {
-                *core::ptr::addr_of_mut!(PENDING_ORDINARY) = Some(pending);
-                return Ok(completed);
-            }
-        }
+    while !callback_pending() {
+        let Some(ticket) = queue().begin_next_ready(callback_admissible) else { break };
+        completed += usize::from(dispatch_ticket(&row, ticket, FSD_DISPATCH_DRIVER_REINIT)?);
     }
     Ok(completed)
 }

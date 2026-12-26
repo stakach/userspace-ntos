@@ -1191,3 +1191,9 @@ diagnosis-free failure.
   and trace each new refusal to its creator before merging.
 - A new refusal can expose an object the kernel should have created. NT pre-creates that Event
   with `SePublicDefaultSd`; here LSASS had been creating it with SYSTEM's default DACL.
+
+## Two branches that each pass their boot can still fail together
+
+- #1191 (volumes start) and #1203 each passed their own KVM pair. Merged, main stopped at boot.
+- When two open PRs both change what happens at boot, join them and run the pair on the joined tree before merging the second.
+- A capped trace that goes quiet proves nothing. Print what each held wait is waiting for before guessing at the cause.
