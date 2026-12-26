@@ -17,6 +17,7 @@ class DesktopSearchFlowTests(unittest.TestCase):
             "kvm_filebasic_interaction_steps.json",
             "kvm_processor_route_interaction_steps.json",
             "kvm_class_output_interaction_steps.json",
+            "kvm_loopback_ping_interaction_steps.json",
         ):
             with self.subTest(profile=name):
                 steps = load_script(scripts / name).steps
