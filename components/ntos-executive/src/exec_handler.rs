@@ -2326,7 +2326,7 @@ impl RegistryKeyStats {
         }
     }
 
-    fn from_leased_subkey(subkey: &nt_config_client::LeasedHiveSubkey) -> Self {
+    pub(crate) fn from_leased_subkey(subkey: &nt_config_client::LeasedHiveSubkey) -> Self {
         Self {
             subkeys: subkey.subkey_count,
             max_subkey_name_bytes: subkey.max_subkey_name_bytes,

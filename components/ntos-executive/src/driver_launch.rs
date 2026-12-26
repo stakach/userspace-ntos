@@ -134,8 +134,8 @@ mod hosted_exception_images;
 pub(crate) mod hosted_zw_load_driver;
 #[path = "hosted_zw_enumerate_value_key.rs"]
 mod hosted_zw_enumerate_value_key;
-#[path = "hosted_zw_query_key.rs"]
-mod hosted_zw_query_key;
+#[path = "hosted_zw_key_information.rs"]
+mod hosted_zw_key_information;
 #[path = "hosted_registry_opcodes.rs"]
 mod hosted_registry_opcodes;
 use hosted_registry_opcodes::*;
@@ -15938,7 +15938,6 @@ const REG_EXPAND_SZ: u32 = 2;
 const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
-const KEY_BASIC_INFORMATION_CLASS: u32 = 0;
 const KEY_VALUE_PARTIAL_INFORMATION_CLASS: u32 = 2;
 
 /// `NTSTATUS RtlQueryRegistryValues(...)` for hosted FSD service parameters.
@@ -20113,32 +20112,6 @@ unsafe fn write_key_value_partial_raw(
     STATUS_SUCCESS
 }
 
-unsafe fn write_key_basic_information(
-    last_write_time: u64,
-    name_utf16: &[u8],
-    key_information: u64,
-    length: u32,
-    result_length: u64,
-) -> i32 {
-    let need = 16usize.saturating_add(name_utf16.len());
-    if result_length != 0 {
-        write_unaligned(result_length as *mut u32, need as u32);
-    }
-    if need > u32::MAX as usize || key_information == 0 || length < need as u32 {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    write_unaligned(key_information as *mut u64, last_write_time);
-    write_unaligned((key_information + 8) as *mut u32, 0);
-    write_unaligned((key_information + 12) as *mut u32, name_utf16.len() as u32);
-    let name = key_information + 16;
-    let mut i = 0usize;
-    while i < name_utf16.len() {
-        write_unaligned((name + i as u64) as *mut u8, name_utf16[i]);
-        i += 1;
-    }
-    STATUS_SUCCESS
-}
-
 unsafe fn write_allocated_unicode_string_from_utf16le_data(us: u64, data: &[u8]) -> i32 {
     if us == 0 || (data.len() & 1) != 0 {
         return STATUS_INVALID_PARAMETER;
@@ -20291,42 +20264,6 @@ extern "win64" fn s_zw_open_key(
         let published = acknowledge_registry_handle_output(handle);
         if published != STATUS_SUCCESS { write_unaligned(handle_out as *mut u64, 0); }
         published
-    }
-}
-
-/// `NTSTATUS ZwEnumerateKey(...)`.
-extern "win64" fn s_zw_enumerate_key(
-    handle: u64,
-    index: u32,
-    key_information_class: u32,
-    key_information: u64,
-    length: u32,
-    result_length: u64,
-) -> i32 {
-    unsafe {
-        if key_information_class != KEY_BASIC_INFORMATION_CLASS {
-            if result_length != 0 {
-                write_unaligned(result_length as *mut u32, 0);
-            }
-            return STATUS_NOT_SUPPORTED;
-        }
-        let (status, name_len, last_write_time) =
-            hosted_registry_broker_call(HOSTED_REGISTRY_OP_ENUMERATE_KEY, handle, index as u64, 0);
-        match status {
-            STATUS_SUCCESS => write_key_basic_information(
-                last_write_time,
-                registry_arg_data_slice(name_len as u32),
-                key_information,
-                length,
-                result_length,
-            ),
-            status => {
-                if result_length != 0 {
-                    write_unaligned(result_length as *mut u32, 0);
-                }
-                status
-            }
-        }
     }
 }
 
@@ -40047,7 +39984,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("ZwOpenKey", s_zw_open_key as *const () as usize as u64);
     reg.bind(
         "ZwEnumerateKey",
-        s_zw_enumerate_key as *const () as usize as u64,
+        hosted_zw_key_information::s_zw_enumerate_key as *const () as usize as u64,
     );
     reg.bind(
         "ZwEnumerateValueKey",
@@ -40057,7 +39994,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwQueryValueKey",
         s_zw_query_value_key as *const () as usize as u64,
     );
-    reg.bind("ZwQueryKey", hosted_zw_query_key::s_zw_query_key as *const () as usize as u64);
+    reg.bind("ZwQueryKey", hosted_zw_key_information::s_zw_query_key as *const () as usize as u64);
     reg.bind(
         "ZwSetValueKey",
         s_zw_set_value_key as *const () as usize as u64,
@@ -74847,70 +74784,13 @@ fn service_hosted_driver_registry_sync(
                 finish_driver_registry_close(ch, registry_close)
             }
             HOSTED_REGISTRY_OP_ENUMERATE_KEY => {
-                let Ok(slot) = driver_registry_handle_slot(caller, a1, 8) else {
-                    return (STATUS_INVALID_HANDLE, 0, 0);
-                };
-                let data = core::slice::from_raw_parts_mut(
-                    (arg + HOSTED_REGISTRY_ARG_DATA_OFF) as *mut u8,
-                    HOSTED_REGISTRY_VALUE_SCRATCH_MAX,
-                );
-                let result = match slot.target {
-                    DriverRegistryHandleTarget::Hosted { key, .. } => {
-                        driver_registry_live_handler().and_then(|handler| {
-                            handler.registry_subkey_by_index(key, a2 as usize, false)
-                                .map_err(|status| status as i32)?
-                                .map(|entry| (entry.name, entry.stats.last_write_time))
-                                .ok_or(0x8000_001au32 as i32)
-                        }).and_then(|(name, time)| {
-                            if name.len() > data.len() { Err(STATUS_BUFFER_TOO_SMALL) } else {
-                                data[..name.len()].copy_from_slice(name.as_bytes());
-                                Ok((name.len(), time))
-                            }
-                        })
-                    }
-                    DriverRegistryHandleTarget::System { lease, .. } => {
-                        crate::config_manager_enumerate_leased_system_hive_subkey(lease, a2 as u32)
-                            .and_then(|subkey| {
-                                if subkey.name.len() > data.len() {
-                                    Err(STATUS_BUFFER_TOO_SMALL)
-                                } else {
-                                    data[..subkey.name.len()]
-                                        .copy_from_slice(subkey.name.as_bytes());
-                                    Ok((subkey.name.len(), subkey.last_write_time))
-                                }
-                            })
-                    }
-                    DriverRegistryHandleTarget::Generic { key, .. } => {
-                        crate::config_manager_runtime_key_operation(
-                            key,
-                            nt_config_abi::runtime_key_op::ENUM_KEY,
-                            a2 as u32,
-                            "",
-                            0,
-                            &[],
-                        )
-                            .and_then(|(_, bytes)| driver_registry_operations::decode_name(&bytes))
-                            .and_then(|name| {
-                                if name.len() > data.len() { return Err(STATUS_BUFFER_TOO_SMALL); }
-                                data[..name.len()].copy_from_slice(name.as_bytes());
-                                // The CM runtime registry does not record key times.
-                                Ok((name.len(), 0))
-                            })
-                    }
-                };
-                match result {
-                    Ok((n, last_write_time)) => {
-                        write_volatile((arg + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32, n as u32);
-                        (STATUS_SUCCESS, n as u64, last_write_time)
-                    }
-                    Err(status) => (status, 0, 0),
-                }
+                hosted_zw_key_information::service_enumerate(caller, arg, a1, a2, a3)
             }
             HOSTED_REGISTRY_OP_ENUMERATE_VALUE => {
                 hosted_zw_enumerate_value_key::service(caller, arg, a1, a2, a3)
             }
             HOSTED_REGISTRY_OP_QUERY_KEY => {
-                hosted_zw_query_key::service(caller, arg, a1, a2)
+                hosted_zw_key_information::service_query(caller, arg, a1, a2)
             }
             HOSTED_REGISTRY_OP_QUERY_HANDLE_VALUE => {
                 let Ok(slot) = driver_registry_handle_slot(caller, a1, 1) else {
