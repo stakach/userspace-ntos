@@ -20,7 +20,7 @@ fn reject(operation: u64, thread: *mut u8) -> ! {
 }
 
 /// `VOID KeEnterCriticalRegion(VOID)`.
-extern "win64" fn enter_critical_region() {
+pub(super) extern "win64" fn enter_critical_region() {
     let thread = current_thread();
     if unsafe { nt_kernel_exec::executive_sync::enter_critical_region(thread) }.is_err() {
         reject(1, thread);
@@ -28,7 +28,7 @@ extern "win64" fn enter_critical_region() {
 }
 
 /// `VOID KeLeaveCriticalRegion(VOID)`.
-extern "win64" fn leave_critical_region() {
+pub(super) extern "win64" fn leave_critical_region() {
     let thread = current_thread();
     if unsafe { nt_kernel_exec::executive_sync::leave_critical_region(thread) }.is_err() {
         reject(2, thread);
