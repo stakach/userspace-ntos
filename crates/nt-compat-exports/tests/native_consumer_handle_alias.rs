@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 #[allow(dead_code, clippy::undocumented_unsafe_blocks)]
 #[path = "../../../components/ntos-executive/src/hosted_consumer_file_objects.rs"]
 mod consumer;
+use consumer as hosted_consumer_file_objects;
+#[allow(clippy::undocumented_unsafe_blocks)]
+#[path = "../../../components/ntos-executive/src/hosted_file_pointer_open.rs"]
+mod pointer_open;
 
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_ACCESS_DENIED: i32 = nt_status::NtStatus::ACCESS_DENIED.raw();
@@ -29,6 +33,9 @@ struct DriverInstance {
 thread_local! {
     static DURING_ALLOC: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static IO: Cell<*mut Io> = const { Cell::new(std::ptr::null_mut()) };
+    static FILES: Cell<*mut nt_io_completion::FileCompletionTable> =
+        const { Cell::new(std::ptr::null_mut()) };
+    static USER_ACCESS: Cell<Result<u32, i32>> = const { Cell::new(Err(0)) };
     static PM: RefCell<ProcessManager> = RefCell::new(ProcessManager::new());
     static DRIVERS: RefCell<Vec<DriverInstance>> = const { RefCell::new(Vec::new()) };
     static POOL: RefCell<BTreeMap<(u64,u64),Box<[u8]>>> = const { RefCell::new(BTreeMap::new()) };
@@ -44,6 +51,28 @@ mod service_sec_image {
         operation: impl FnOnce(&mut ProcessManager) -> Result<T, u32>,
     ) -> Result<T, u32> {
         PM.with_borrow_mut(operation)
+    }
+}
+mod provider_file_handles {
+    use super::*;
+    pub(super) fn with_file_completion<R>(
+        operation: impl FnOnce(&mut nt_io_completion::FileCompletionTable) -> R,
+    ) -> R {
+        // SAFETY: the test lends its table for the length of one adapter call.
+        operation(unsafe { FILES.with(Cell::get).as_mut().unwrap() })
+    }
+    pub(super) fn release_handle_reference(file: u64) {
+        with_file_completion(|files| files.release_handle(file).map(|_| ()).unwrap());
+    }
+}
+mod hosted_file_user_access {
+    pub(super) fn authorize(
+        _: super::NativeHandleCaller,
+        _: u64,
+        desired_access: u32,
+    ) -> Result<u32, i32> {
+        assert_eq!(desired_access, 0x0200_0000);
+        super::USER_ACCESS.with(std::cell::Cell::get)
     }
 }
 mod spawn_hosts {
@@ -146,6 +175,72 @@ fn close(
     }
 }
 
+/// A driver holding only a pointer opens handles through it, as AFD does for a bound socket.
+unsafe fn open_by_pointer(caller: NativeHandleCaller, file: FileId, device: DeviceId) {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const KERNEL_AND_INHERIT: u32 = 0x202;
+    let mut files = nt_io_completion::FileCompletionTable::new();
+    files.insert_file(file.raw(), device.raw(), false).unwrap();
+    let base = publish(caller, file, device, 3, 0);
+    let (holder, stranger) = (PumpChannel(0, caller), PumpChannel(1, caller));
+    let (status, pointer, _, _) = consumer::reference_handle(&holder, 1, base, 3, 1);
+    assert_eq!(status, 0);
+    let open = |files: &mut nt_io_completion::FileCompletionTable, channel: &PumpChannel, mode| {
+        FILES.with(|cell| cell.set(files));
+        let request = pointer_open::Request {
+            desired_access: MAXIMUM_ALLOWED,
+            attributes: KERNEL_AND_INHERIT,
+            mode,
+        };
+        pointer_open::open(channel, 1, pointer, request)
+    };
+    let information = |handle| {
+        PM.with_borrow(|pm| {
+            let target = pm.inspect_native_close_target(caller, handle).unwrap();
+            assert_eq!(
+                target.object(),
+                nt_process::HandleObject::RoutedFile {
+                    file_id: file.raw(),
+                    device_id: device.raw()
+                }
+            );
+            let information = target.information();
+            (information.granted_access.unwrap(), information.attributes)
+        })
+    };
+
+    // Another driver's pointer value opens nothing.
+    assert_eq!(
+        open(&mut files, &stranger, AccessMode::KernelMode),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+    // The caller's own access decides for user mode, and it never gets a kernel handle.
+    USER_ACCESS.with(|access| access.set(Err(STATUS_ACCESS_DENIED)));
+    assert_eq!(
+        open(&mut files, &holder, AccessMode::UserMode),
+        Err(STATUS_ACCESS_DENIED)
+    );
+    USER_ACCESS.with(|access| access.set(Ok(0x0012_0089)));
+    let user = open(&mut files, &holder, AccessMode::UserMode).unwrap();
+    assert_eq!(user & nt_process::native_handle::KERNEL_HANDLE_TAG, 0);
+    assert_eq!(information(user), (0x0012_0089, 2));
+    let kernel = open(&mut files, &holder, AccessMode::KernelMode).unwrap();
+    assert_ne!(kernel & nt_process::native_handle::KERNEL_HANDLE_TAG, 0);
+    assert_eq!(information(kernel).0, 0x001f_01ff);
+
+    // Each handle keeps the file open by itself; the refused opens left nothing behind.
+    let alive = |io: &mut Io| {
+        io.hosted_file_identity_at_address(DRIVERS.with_borrow(|d| d[0].domain), pointer)
+    };
+    close(&mut files, caller, base);
+    close(&mut files, caller, kernel);
+    assert_eq!(consumer::dereference_pointer(&holder, 1, pointer), 0);
+    assert!(alive(io_manager_mut()).unwrap().is_some());
+    close(&mut files, caller, user);
+    assert!(alive(io_manager_mut()).unwrap().is_none());
+    assert!(POOL.with_borrow(|p| p.is_empty()));
+}
+
 #[test]
 fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
     let mut io = Box::new(Io::new(MockObjectPort::new()));
@@ -185,6 +280,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
     let file = open();
     let sibling = open();
     let cancelled = open();
+    let reopened = open();
     let domain = io.register_hosted_domain();
     let other = io.register_hosted_domain();
     DRIVERS.with_borrow_mut(|v| {
@@ -304,6 +400,8 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         close(&mut files, caller, distinct);
         assert_eq!(consumer::dereference_pointer(&a, 1, second), 0);
         assert!(POOL.with_borrow(|p| p.is_empty()));
+
+        open_by_pointer(caller, reopened, device);
 
         // A nested close cancels a building row. Maintenance must leave the
         // allocation owned by the builder until it can roll back safely.

@@ -1776,24 +1776,6 @@ pub fn seed_reactos_network_bindings_from_config_manager_into_target<T: ReactOsS
     seed_reactos_network_adapter_bindings_into_target(target, &adapters, stats);
 }
 
-/// Seed TCPIP/linkage/interface registry state from an already enumerated set of PnP driver
-/// bindings. This is useful when the caller needs to observe or cache the Configuration Manager
-/// binding pass while keeping registry materialization in this crate.
-pub fn seed_reactos_network_bindings_from_pnp_driver_bindings_into_target<
-    T: ReactOsSetupSeedTarget,
-    I,
->(
-    target: &mut T,
-    cm: &nt_config_manager::ConfigManager,
-    bindings: I,
-    stats: &mut ReactOsNetworkSetupSeedStats,
-) where
-    I: IntoIterator<Item = nt_config_manager::PnpDriverBinding>,
-{
-    let adapters = collect_reactos_network_adapter_bindings_from_pnp_driver_bindings(cm, bindings);
-    seed_reactos_network_adapter_bindings_into_target(target, &adapters, stats);
-}
-
 pub fn seed_reactos_print_setup_into_target<T: ReactOsSetupSeedTarget>(
     target: &mut T,
 ) -> ReactOsPrintSetupSeedStats {
