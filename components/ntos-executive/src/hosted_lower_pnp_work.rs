@@ -310,7 +310,8 @@ fn source_work_index(source_instance: DriverInstance, source_irp_address: u64) -
             .iter()
             .position(|slot| {
                 slot.as_ref().is_some_and(|work| {
-                    work.source_instance.pml4 == source_instance.pml4
+                    !work.source_released
+                        && work.source_instance.pml4 == source_instance.pml4
                         && work.source_instance.exec_pool_va == source_instance.exec_pool_va
                         && work.source_instance.hosted_domain_id == source_instance.hosted_domain_id
                         && work.source_instance.hosted_domain_cookie
@@ -335,6 +336,16 @@ pub(super) unsafe fn submit(
     if hosted_driver_pump_caller_tcb(ch, active_reply_cap, caller_badge).is_none() {
         return Some(STATUS_INVALID_HANDLE_LOCAL);
     }
+    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
+        return Some(STATUS_INVALID_HANDLE_LOCAL);
+    };
+    if !nt_component_suspension::retire_finished_rows(
+        &mut *core::ptr::addr_of_mut!(WORK),
+        |work| work.ack.as_ref().filter(|ack| ack.route == route).map(|ack| ack.reply_entered),
+        |work| work.advance_ack(),
+    ) {
+        return Some(STATUS_DEVICE_BUSY_LOCAL);
+    }
     if source_work_index(source_instance, source_irp_address).is_some() {
         return Some(STATUS_DEVICE_BUSY_LOCAL);
     }
@@ -346,12 +357,6 @@ pub(super) unsafe fn submit(
     ) {
         Ok(source) => source,
         Err(error) => return Some(status_for_capture(error)),
-    };
-    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
-        source
-            .release()
-            .expect("unentered lower PnP route rollback");
-        return Some(STATUS_INVALID_HANDLE_LOCAL);
     };
     let Ok(dispatch) = runtime::dispatch(route) else {
         source

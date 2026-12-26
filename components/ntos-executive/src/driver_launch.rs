@@ -11077,6 +11077,24 @@ extern "win64" fn s_io_forward_sync_completion(_device: u64, _irp: u64, context:
     nt_status::NtStatus::MORE_PROCESSING_REQUIRED.raw()
 }
 
+/// `IoForwardIrpSynchronously` can only answer `FALSE`, so the refusal status is lost unless it
+/// is recorded here.
+unsafe fn trace_refused_forward(device: u64, stack: u64, status: i32) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[wdm-forward-refused] device/major/minor/status=0x");
+    print_hex_u64(device);
+    print_str(b"/");
+    print_u64(u64::from(read_unaligned(stack as *const u8)));
+    print_str(b"/");
+    print_u64(u64::from(read_unaligned((stack + 1) as *const u8)));
+    print_str(b"/0x");
+    print_hex(status as u32);
+    print_str(b"\n");
+}
+
 /// The caller retains the IRP after the completion routine stops its unwind.
 extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
     unsafe {
@@ -11151,6 +11169,7 @@ extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
                 (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
                 original_information,
             );
+            trace_refused_forward(device, original_stack, status);
             return 0;
         }
         if status == nt_status::NtStatus::PENDING.raw() {

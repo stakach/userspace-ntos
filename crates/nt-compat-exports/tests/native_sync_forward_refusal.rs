@@ -101,7 +101,7 @@ fn lower_pnp_marks_only_accepted_zero_before_the_irp_cursor_moves() {
 
 const SUPPORT: &str = r#"
 use std::ptr::{read_unaligned, write_unaligned};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const WDM_X64_IO_STACK_LOCATION_SIZE: usize = 0x48;
 const WDM_X64_IO_STACK_CONTROL_OFFSET: u64 = 0x03;
@@ -138,6 +138,10 @@ extern "win64" fn s_io_copy_current_irp_stack_location_to_next(irp: u64) {
         write_unaligned((next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8, 0);
     }
 }
+fn print_str(_: &[u8]) {}
+fn print_u64(_: u64) {}
+fn print_hex_u64(_: u64) {}
+fn print_hex(_: u32) {}
 extern "win64" fn s_ke_initialize_event(_: u64, _: u32, _: u32) {}
 extern "win64" fn s_ke_set_event(_: u64, _: i32, _: u8) -> i32 { 0 }
 extern "win64" fn s_ke_wait_for_single_object(_: u64, _: u32, _: u8, _: u8, _: u64) -> i32 { 0 }

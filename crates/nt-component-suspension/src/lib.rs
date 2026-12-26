@@ -84,7 +84,7 @@ pub use nested_child_receive::{
 };
 mod resume_refusal;
 pub use resume_refusal::RefusedClientDelivery;
-pub use service_wait::{ServiceWaitOccupancy, ServiceWaitTokenIssuer};
+pub use service_wait::{retire_finished_rows, ServiceWaitOccupancy, ServiceWaitTokenIssuer};
 mod receive_probe;
 pub mod peer_registry;
 mod lane_peer;

@@ -68,7 +68,8 @@ unsafe fn work_index(instance: DriverInstance, source_irp: u64) -> Option<usize>
         .find(|(_, active, address)| same_instance(*active, instance) && *address == source_irp)
         .map(|(index, _, _)| *index)
         .or_else(|| (&*core::ptr::addr_of!(WORK)).iter().position(|row|
-            row.as_ref().is_some_and(|work| same_instance(work.source_instance, instance)
+            row.as_ref().is_some_and(|work| !work.source_released
+                && same_instance(work.source_instance, instance)
                 && work.source.source_irp_address() == source_irp)))
 }
 
@@ -77,6 +78,16 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     let Some((_, source_instance)) = instance_for_pump_channel(ch, reply_cap) else { return Some(HANDLE); };
     if hosted_driver_pump_caller_tcb(ch, reply_cap, badge).is_none() {
         return Some(HANDLE);
+    }
+    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
+        return Some(HANDLE);
+    };
+    if !nt_component_suspension::retire_finished_rows(
+        &mut *core::ptr::addr_of_mut!(WORK),
+        |work| work.ack.as_ref().filter(|ack| ack.route == route).map(|ack| ack.reply_entered),
+        |work| work.advance_ack(),
+    ) {
+        return Some(BUSY);
     }
     if work_index(source_instance, source_irp).is_some() { return Some(BUSY); }
     let mut source = match hosted_lower_power_capture::capture(ch, reply_cap,
@@ -98,10 +109,6 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     let Some(storage_domain) = instance_domain_identity(storage_instance) else {
         source.release().expect("unentered POWER storage domain rollback");
         return Some(INVALID);
-    };
-    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
-        source.release().expect("unentered POWER route rollback");
-        return Some(HANDLE);
     };
     let Ok(dispatch) = runtime::dispatch(route) else {
         source.release().expect("unentered POWER dispatch rollback");
