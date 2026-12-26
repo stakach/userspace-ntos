@@ -902,8 +902,7 @@ pub(super) unsafe fn select_nested_primary_worker(
             && hosted_ingress_sources::verify(source)
             && enrollment.phase == hosted_ingress_sources::EnrollmentPhase::Published
             && enrollment.route == Some(route)
-            && enrollment.cnode == cnode
-            && enrollment.reply == reply)
+            && enrollment.cnode == cnode)
             .then_some((source.kind, reply))
     };
     let (primary_kind, primary_reply) = enrolled(primary_route, inst.tcb, inst.cnode)

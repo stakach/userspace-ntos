@@ -31,10 +31,10 @@ mod hosted_ingress_sources {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Enrollment {
         pub phase: EnrollmentPhase, pub physical: PhysicalSource, pub cnode: u64,
-        pub reply: u64, pub route: Option<u64>,
+        pub first_reply: u64, pub route: Option<u64>,
     }
     pub static mut ENROLLMENT: Enrollment = Enrollment { phase: EnrollmentPhase::Published,
-        physical: SOURCE, cnode: 8, reply: 44, route: Some(3) };
+        physical: SOURCE, cnode: 8, first_reply: 44, route: Some(3) };
     pub fn thread_enrollment(instance: usize, handle: u64) -> Option<Enrollment> {
         assert_eq!((instance, handle), (0, 7));
         Some(unsafe { ENROLLMENT })
@@ -105,9 +105,9 @@ fn cancelled_worker_retries_only_its_exact_retained_generation() {
         ENROLLMENT.physical.kind = PhysicalSourceKind::Ordinary;
         assert_eq!(unstarted_runtime(0), None);
         ENROLLMENT.physical = SOURCE;
-        ENROLLMENT.reply += 1;
+        ENROLLMENT.first_reply += 1;
         assert_eq!(unstarted_runtime(0), None);
-        ENROLLMENT.reply -= 1;
+        ENROLLMENT.first_reply -= 1;
         defer_unstarted_abort(owner(0));
         assert_eq!((WAKE, ABORTS, RETIREMENTS), (1, 0, 0));
         assert_eq!(unstarted_runtime(0), None);
