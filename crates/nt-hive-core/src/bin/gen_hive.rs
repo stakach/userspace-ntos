@@ -1287,7 +1287,9 @@ fn build_hive_with_configuration(
         }
     }
 
-    let initial_network_devnodes = match profile {
+    // These profiles boot their fixture without running setup, so the image carries the network
+    // configuration that setup would write. Every other profile leaves it to setup.
+    let network_fixture_devnodes = match profile {
         GeneratedHiveProfile::PendingStartIntegration
         | GeneratedHiveProfile::MupProviderIntegration
         | GeneratedHiveProfile::SourceIrpIntegration
@@ -1295,24 +1297,26 @@ fn build_hive_with_configuration(
         | GeneratedHiveProfile::SehDriverIntegration
         | GeneratedHiveProfile::SehTerminalUnhandledIntegration
         | GeneratedHiveProfile::SehTerminalExitIntegration => {
-            network_adapters.len()
+            Some(network_adapters.len())
         }
         GeneratedHiveProfile::LiveDeviceActionIntegration => {
             assert!(
                 network_adapters.len() >= 2,
                 "live-device-action profile requires at least two generated NICs"
             );
-            1
+            Some(1)
         }
         GeneratedHiveProfile::Production
         | GeneratedHiveProfile::FontCleanup
         | GeneratedHiveProfile::FocusObserver
         | GeneratedHiveProfile::Win32kSehProbe
         | GeneratedHiveProfile::ProcessorProbe
-        | GeneratedHiveProfile::ClassOutputProbe => 0,
+        | GeneratedHiveProfile::ClassOutputProbe => None,
     };
-    install_generated_network_adapters(&mut hive, &network_adapters, initial_network_devnodes);
-    seed_generated_network_setup(&mut hive, &network_adapters);
+    if let Some(initial_devnodes) = network_fixture_devnodes {
+        install_generated_network_adapters(&mut hive, &network_adapters, initial_devnodes);
+        seed_generated_network_setup(&mut hive, &network_adapters);
+    }
 
     let bochs = bochs_display_install_from_staged_inf()
         .expect("pinned LiberNT bochsmp.inf must describe the display miniport");
@@ -1327,6 +1331,16 @@ fn build_hive_with_network_adapters(network_adapters: Vec<GeneratedNetworkAdapte
         network_adapters,
         GeneratedDisplayMode::DEFAULT,
         GeneratedHiveProfile::Production,
+    )
+}
+
+/// A profile that boots without setup and so carries the network fixture.
+#[cfg(test)]
+fn build_network_fixture_hive() -> Hive {
+    build_hive_with_configuration(
+        generated_e1000_adapters(1),
+        GeneratedDisplayMode::DEFAULT,
+        GeneratedHiveProfile::MupProviderIntegration,
     )
 }
 
@@ -1929,7 +1943,7 @@ mod tests {
 
     #[test]
     fn generated_hive_declares_registry_selected_e1000_pci_driver() {
-        let hive = build_hive();
+        let hive = build_network_fixture_hive();
         let key = hive
             .open_key(r"ControlSet001\Services\E1000")
             .expect("service key");
@@ -2117,7 +2131,7 @@ mod tests {
 
     #[test]
     fn generated_hive_declares_network_stack_driver_services() {
-        let hive = build_hive();
+        let hive = build_network_fixture_hive();
         assert!(hive
             .open_key(r"ControlSet001\Control\ServiceGroupOrder")
             .is_none());
@@ -2238,7 +2252,7 @@ mod tests {
 
     #[test]
     fn generated_hive_orders_network_drivers_through_config_manager() {
-        let mut hive = build_hive();
+        let mut hive = build_network_fixture_hive();
         let group_key = hive.create_key(r"ControlSet001\Control\ServiceGroupOrder");
         hive.set_value(
             group_key,
@@ -2513,8 +2527,8 @@ mod tests {
             decode_image(&bytes).expect("generated hive profile decodes");
         }
 
-        let bytes = encode_image(&build_hive());
-        let hive = decode_image(&bytes).expect("production generated hive decodes");
+        let bytes = encode_image(&build_network_fixture_hive());
+        let hive = decode_image(&bytes).expect("network fixture hive decodes");
         let linkage = hive
             .open_key(
                 r"ControlSet001\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}\0000\Linkage",
@@ -2538,13 +2552,12 @@ mod tests {
 
     #[test]
     fn decoded_generated_hive_import_keeps_network_setup_idempotent() {
-        let bytes = encode_image(&build_hive());
+        let bytes = encode_image(&build_network_fixture_hive());
         let hive = decode_image(&bytes).expect("generated hive decodes");
         let mut cm = import_generated_hive_config_manager(&hive);
 
         let devnodes_before = cm.devnode_count();
-        // Production waits for the native PCI bus relation instead of fabricating Enum devnodes.
-        assert_eq!(devnodes_before, 0);
+        assert_eq!(devnodes_before, 1);
         let stats = nt_hive_core::seed_reactos_network_setup_in_config_manager(&mut cm);
         assert_eq!(stats, nt_hive_core::ReactOsNetworkSetupSeedStats::default());
         assert_eq!(cm.devnode_count(), devnodes_before);
@@ -2557,7 +2570,7 @@ mod tests {
             cm.registry().query_multi_string(tcpip_linkage, "Bind"),
             Some(vec![String::from(E1000_EXPORT_NAME)])
         );
-        assert!(cm.devnode(E1000_INSTANCE_ID).is_none());
+        assert!(cm.devnode(E1000_INSTANCE_ID).is_some());
         let e1000 = cm
             .resolve_critical_device_id(r"PCI\VEN_8086&DEV_100E")
             .unwrap()

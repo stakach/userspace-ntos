@@ -4396,7 +4396,6 @@ impl ExecNtHandler {
             self.provision_default_user_shell_folders();
             trace_setup_provision_phase(b"profile-shell-end", 0);
             trace_setup_provision_phase(b"network-begin", 0);
-            self.provision_reactos_network_setup();
             trace_setup_provision_phase(b"network-end", 0);
             trace_setup_provision_phase(b"print-begin", 0);
             self.provision_reactos_print_setup();
@@ -4652,113 +4651,6 @@ impl ExecNtHandler {
             );
         }
         Ok(outcome.generation)
-    }
-
-    /// Seed ReactOS network setup state that `hivesys.inf`, `nettcpip.inf`, and `afd_reg.inf`
-    /// normally materialize. This publishes installed-boot service and TCPIP parameter metadata into
-    /// CM's mounted SYSTEM hive; registry consumers still perform ordinary opens, queries, ordering,
-    /// and driver selection.
-    fn provision_reactos_network_setup(&mut self) {
-        trace_setup_provision_phase(b"network-snapshot-begin", 0);
-        let network_adapters = match unsafe { config_manager_query_network_adapter_plan() } {
-            Ok(plan) => plan,
-            Err(status) => {
-                trace_setup_provision_phase(b"network-snapshot-end", u64::MAX);
-                print_str(b"[network-setup] CM network-adapter plan query failed status=0x");
-                print_hex(status as u32);
-                print_str(b"\n");
-                panic!("network setup requires a CM adapter plan");
-            }
-        };
-        let expected_generation = network_adapters.mount_generation;
-        trace_setup_provision_phase(
-            b"network-snapshot-end",
-            network_adapters.adapters.len() as u64,
-        );
-        let (stats, mutations, failed, hostname_present) = {
-            let mut target = CollectSystemSetupSeedTarget::new(expected_generation);
-            trace_setup_provision_phase(b"network-seed-core-begin", 0);
-            let mut stats = nt_hive_core::seed_reactos_network_setup_into_target(&mut target);
-            trace_setup_provision_phase(b"network-seed-core-end", stats.total_values() as u64);
-            trace_setup_provision_phase(
-                b"network-bindings-begin",
-                network_adapters.adapters.len() as u64,
-            );
-            let adapters: Vec<_> = network_adapters
-                .adapters
-                .iter()
-                .map(|adapter| nt_hive_core::ReactOsNetworkAdapterBinding {
-                    instance_id: adapter.instance_id.clone(),
-                    class_key_path: adapter.class_key_path.clone(),
-                    linkage_key_path: adapter.linkage_key_path.clone(),
-                    interface_name: adapter.interface_name.clone(),
-                    device_name: adapter.device_name.clone(),
-                    tcpip_export_name: adapter.tcpip_export_name.clone(),
-                    driver_desc: adapter.driver_desc.clone(),
-                    component_id: adapter.component_id.clone(),
-                })
-                .collect();
-            trace_setup_provision_phase(b"network-bindings-seed-begin", adapters.len() as u64);
-            nt_hive_core::seed_reactos_network_adapter_bindings_into_target(
-                &mut target,
-                &adapters,
-                &mut stats,
-            );
-            trace_setup_provision_phase(b"network-bindings-end", stats.total_values() as u64);
-            let hostname_present = nt_hive_core::ReactOsSetupSeedTarget::has_value(
-                &target,
-                r"\Registry\Machine\System\CurrentControlSet\Services\Tcpip\Parameters",
-                "Hostname",
-            );
-            let (mutations, failed) = target.finish();
-            (stats, mutations, failed, hostname_present)
-        };
-        if failed {
-            print_str(b"[network-setup] SYSTEM mutation collection rejected a non-SYSTEM path\n");
-            panic!("network setup SYSTEM mutation collection failed");
-        }
-        if mutations.is_empty() {
-            if hostname_present {
-                print_str(b"[network-setup] ReactOS network setup already present\n");
-            } else {
-                print_str(b"[network-setup] ReactOS network setup not provisioned\n");
-            }
-            return;
-        }
-        let generation = match self
-            .persist_and_publish_system_mutations(
-                crate::boot_registry_mutation_work::BootRegistryStage::Network,
-                expected_generation,
-                &mutations,
-            )
-        {
-            Ok(generation) => generation,
-            Err(status) => {
-                print_str(b"[network-setup] CM-owned SYSTEM commit failed status=0x");
-                print_hex(status);
-                print_str(b"\n");
-                panic!("network setup CM mutation did not reach exact ACK");
-            }
-        };
-        print_str(b"[network-setup] HKLM\\SYSTEM committed through CM generation ");
-        print_u64(generation);
-        print_str(b": ndis=");
-        print_u64(stats.ndis_service_values as u64);
-        print_str(b" tcpip-service=");
-        print_u64(stats.tcpip_service_values as u64);
-        print_str(b" tcpip-params=");
-        print_u64(stats.tcpip_parameter_values as u64);
-        print_str(b" tcpip-linkage=");
-        print_u64(stats.tcpip_linkage_values as u64);
-        print_str(b" tcpip-ifaces=");
-        print_u64(stats.tcpip_interface_values as u64);
-        print_str(b" net-adapter-class=");
-        print_u64(stats.network_adapter_class_values as u64);
-        print_str(b" net-connections=");
-        print_u64(stats.network_connection_values as u64);
-        print_str(b" afd=");
-        print_u64(stats.afd_service_values as u64);
-        print_str(b"\n");
     }
 
     /// Seed ReactOS shell COM classes that explorer reaches through `rshell.cpp` fallback

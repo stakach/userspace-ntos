@@ -60410,6 +60410,12 @@ pub(crate) unsafe fn complete_hosted_critical_child_start(
     claim: nt_pnp_manager::CriticalChildStartClaim,
     status: u32,
 ) {
+    // The claim retires here, so this is the only record of a critical device that did not start.
+    if (status as i32) < 0 {
+        print_str(b"[pnp-critical-start] failed status=0x");
+        print_hex(status);
+        print_str(b"\n");
+    }
     let queue = hosted_critical_child_starts_mut();
     queue.complete(claim, status).expect("critical child lost its exact START claim");
     queue.retire(claim).expect("critical child START result lost its terminal owner");
