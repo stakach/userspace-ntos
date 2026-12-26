@@ -145,8 +145,9 @@ pub(crate) unsafe fn resolve(
                 STATUS_INVALID_HANDLE,
             ));
         }
+        // The dispatch above is still running, so its thread may have been terminated in it.
         return service_sec_image::with_provider_process_manager(|pm| {
-            pm.capture_native_handle_caller(caller.thread(), nt_types::AccessMode::KernelMode)
+            pm.capture_admitted_call_caller(caller.thread())
         })
         .map_err(|status| reject(channel, b"fresh-native-handle-caller", status));
     }
