@@ -19,7 +19,7 @@ pub(super) enum CaptureError {
 }
 
 #[must_use = "retain the source ticket through local callback and ACK"]
-pub(super) struct CapturedLowerPower {
+pub(super) struct CapturedLowerControl {
     instance_index: usize,
     allocation: SourceIrpAllocation,
     ticket: SourceIrpTicket,
@@ -32,7 +32,7 @@ pub(super) struct CapturedLowerPower {
     pinned: bool,
 }
 
-impl CapturedLowerPower {
+impl CapturedLowerControl {
     pub(super) fn source_irp_address(&self) -> u64 { self.allocation.component_address }
     pub(super) fn source_domain(&self) -> HostedDomainIdentity { self.allocation.domain }
     pub(super) fn target_address(&self) -> u64 { self.target_address }
@@ -164,7 +164,7 @@ fn decode_power(stack: &IoStackLocation) -> Option<PowerParameters> {
 
 pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
     source_address: u64, target_address: u64)
-    -> Result<CapturedLowerPower, CaptureError> {
+    -> Result<CapturedLowerControl, CaptureError> {
     let (instance_index, instance) = instance_for_pump_channel(ch, reply_cap)
         .ok_or(CaptureError::InvalidCaller)?;
     let domain = instance_domain_identity(instance).ok_or(CaptureError::InvalidCaller)?;
@@ -193,7 +193,7 @@ pub(super) unsafe fn capture(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u6
                 != Some(lower_device_id) {
             return Err(CaptureError::InvalidTarget);
         }
-        Ok(CapturedLowerPower { instance_index, allocation, ticket,
+        Ok(CapturedLowerControl { instance_index, allocation, ticket,
             source_stack_address: next, upper_address, upper_device_id, lower_device_id,
             target_address, parameters, pinned: true })
     })();

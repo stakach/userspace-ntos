@@ -16,23 +16,23 @@ const POWER: u8 = nt_io_abi::major::IRP_MJ_POWER;
 
 #[derive(Debug)]
 #[must_use = "dispatch or discard through the issuing I/O Manager"]
-pub struct PreparedExternalPowerIrp {
+pub struct PreparedExternalControlIrp {
     manager_identity: u64,
     irp_id: IrpId,
 }
 
-impl PreparedExternalPowerIrp {
+impl PreparedExternalControlIrp {
     pub fn irp_id(&self) -> IrpId { self.irp_id }
 }
 
 #[derive(Debug)]
 #[must_use = "recover the retained owner from this rejection"]
-pub struct ExternalPowerRejection<T> {
+pub struct ExternalControlRejection<T> {
     status: NtStatus,
     owner: T,
 }
 
-impl<T> ExternalPowerRejection<T> {
+impl<T> ExternalControlRejection<T> {
     pub fn status(&self) -> NtStatus { self.status }
     pub fn into_owner(self) -> T { self.owner }
     pub fn owner(&self) -> &T { &self.owner }
@@ -50,52 +50,52 @@ struct Snapshot {
 
 #[derive(Debug)]
 #[must_use = "invoke the exact foreign route once"]
-pub struct ExternalPowerInvocation {
-    prepared: PreparedExternalPowerIrp,
+pub struct ExternalControlInvocation {
+    prepared: PreparedExternalControlIrp,
     snapshot: Snapshot,
 }
 
-impl ExternalPowerInvocation {
+impl ExternalControlInvocation {
     pub fn projection(&self) -> &IrpProjection { &self.snapshot.projection }
     pub fn irp_id(&self) -> IrpId { self.prepared.irp_id }
 
-    pub fn invoke<F>(self, invoke: F) -> ExternalPowerReturn
+    pub fn invoke<F>(self, invoke: F) -> ExternalControlReturn
     where F: FnOnce(DispatchContext<'_>, &IrpProjection) -> PnpBackendDispatch {
         let mut empty = [];
         let context = DispatchContext::new(self.snapshot.projection.driver_id,
             self.snapshot.client, &mut empty);
         let outcome = invoke(context, &self.snapshot.projection);
-        ExternalPowerReturn { invocation: self, outcome }
+        ExternalControlReturn { invocation: self, outcome }
     }
 }
 
 #[derive(Debug)]
 #[must_use = "reconcile through the issuing I/O Manager"]
-pub struct ExternalPowerReturn {
-    invocation: ExternalPowerInvocation,
+pub struct ExternalControlReturn {
+    invocation: ExternalControlInvocation,
     outcome: PnpBackendDispatch,
 }
 
 #[derive(Debug)]
 #[must_use = "retain until terminal completion and exact ACK"]
-pub struct RetainedExternalPower {
-    returned: ExternalPowerReturn,
+pub struct RetainedExternalControl {
+    returned: ExternalControlReturn,
 }
 
-impl RetainedExternalPower {
+impl RetainedExternalControl {
     pub fn irp_id(&self) -> IrpId { self.returned.invocation.irp_id() }
     pub fn outcome(&self) -> PnpBackendDispatch { self.returned.outcome }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExternalPowerTerminalReceipt {
+pub struct ExternalControlTerminalReceipt {
     irp_id: IrpId,
     status: NtStatus,
     information: u64,
     driver_pending: bool,
 }
 
-impl ExternalPowerTerminalReceipt {
+impl ExternalControlTerminalReceipt {
     pub fn irp_id(&self) -> IrpId { self.irp_id }
     pub fn status(&self) -> NtStatus { self.status }
     pub fn information(&self) -> u64 { self.information }
@@ -104,15 +104,15 @@ impl ExternalPowerTerminalReceipt {
 
 #[derive(Debug)]
 #[must_use = "retain a nonterminal POWER owner"]
-pub enum ExternalPowerFinishResult {
-    Terminal(ExternalPowerTerminalReceipt),
-    Retained(RetainedExternalPower),
+pub enum ExternalControlFinishResult {
+    Terminal(ExternalControlTerminalReceipt),
+    Retained(RetainedExternalControl),
 }
 
 #[derive(Debug)]
 #[must_use = "invoke the exact completion ACK once"]
-pub struct ExternalPowerCompletionInvocation {
-    owner: RetainedExternalPower,
+pub struct ExternalControlCompletionInvocation {
+    owner: RetainedExternalControl,
     completion: CompletedIrp,
     reservation: CompletionAckReservation,
     backend_index: usize,
@@ -120,7 +120,7 @@ pub struct ExternalPowerCompletionInvocation {
     backend_owed: bool,
 }
 
-impl ExternalPowerCompletionInvocation {
+impl ExternalControlCompletionInvocation {
     pub fn completion(&self) -> &CompletedIrp { &self.completion }
     pub fn backend_index(&self) -> usize { self.backend_index }
     /// Whether a backend retains this completion and is owed its ACK. A returned completion
@@ -128,33 +128,33 @@ impl ExternalPowerCompletionInvocation {
     pub fn owes_backend_acknowledgement(&self) -> bool { self.backend_owed }
     /// Issue the backend ACK once. A returned completion has no backend owner, so `invoke` is
     /// never called: the I/O Manager's own release is its whole acknowledgement.
-    pub fn invoke<F>(self, invoke: F) -> ExternalPowerCompletionReturn
+    pub fn invoke<F>(self, invoke: F) -> ExternalControlCompletionReturn
     where F: FnOnce(&CompletedIrp) -> CompletionAcknowledgement {
         let acknowledgement = if self.backend_owed {
             invoke(&self.completion)
         } else {
             CompletionAcknowledgement::Acknowledged
         };
-        ExternalPowerCompletionReturn { invocation: self, acknowledgement }
+        ExternalControlCompletionReturn { invocation: self, acknowledgement }
     }
 }
 
 #[derive(Debug)]
 #[must_use = "settle the foreign ACK result without replay"]
-pub struct ExternalPowerCompletionReturn {
-    invocation: ExternalPowerCompletionInvocation,
+pub struct ExternalControlCompletionReturn {
+    invocation: ExternalControlCompletionInvocation,
     acknowledgement: CompletionAcknowledgement,
 }
 
-impl ExternalPowerCompletionReturn {
+impl ExternalControlCompletionReturn {
     pub fn acknowledgement(&self) -> CompletionAcknowledgement { self.acknowledgement }
 }
 
 impl<P: ObjectManagerPort> IoManager<P> {
-    pub fn prepare_external_power_to_exact_device(
+    pub fn prepare_external_control_to_exact_device(
         &mut self, client: ClientId, device: DeviceId, requestor_tid: u64,
         parameters: PowerParameters,
-    ) -> Result<PreparedExternalPowerIrp, NtStatus> {
+    ) -> Result<PreparedExternalControlIrp, NtStatus> {
         if self.device(device).is_none_or(|d| d.delete_pending) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -187,11 +187,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
             self.free_irp(irp_id);
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        Ok(PreparedExternalPowerIrp { manager_identity, irp_id })
+        Ok(PreparedExternalControlIrp { manager_identity, irp_id })
     }
 
-    pub fn discard_prepared_external_power(&mut self, prepared: PreparedExternalPowerIrp)
-        -> Result<(), ExternalPowerRejection<PreparedExternalPowerIrp>> {
+    pub fn discard_prepared_external_control(&mut self, prepared: PreparedExternalControlIrp)
+        -> Result<(), ExternalControlRejection<PreparedExternalControlIrp>> {
         let result = (|| {
             self.validate_prepared(&prepared, IrpState::Initialized)?;
             if !self.irp_mut(prepared.irp_id).unwrap().transition(IrpState::Failed) {
@@ -200,10 +200,10 @@ impl<P: ObjectManagerPort> IoManager<P> {
             self.free_irp(prepared.irp_id).ok_or(NtStatus::INVALID_PARAMETER)?;
             Ok(())
         })();
-        result.map_err(|status| ExternalPowerRejection { status, owner: prepared })
+        result.map_err(|status| ExternalControlRejection { status, owner: prepared })
     }
 
-    fn validate_prepared(&self, prepared: &PreparedExternalPowerIrp, state: IrpState)
+    fn validate_prepared(&self, prepared: &PreparedExternalControlIrp, state: IrpState)
         -> Result<(), NtStatus> {
         if prepared.manager_identity == 0 || prepared.manager_identity != self.ownership_identity() {
             return Err(NtStatus::INVALID_PARAMETER);
@@ -218,8 +218,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
         Ok(())
     }
 
-    pub fn begin_prepared_external_power(&mut self, prepared: PreparedExternalPowerIrp)
-        -> Result<ExternalPowerInvocation, ExternalPowerRejection<PreparedExternalPowerIrp>> {
+    pub fn begin_prepared_external_control(&mut self, prepared: PreparedExternalControlIrp)
+        -> Result<ExternalControlInvocation, ExternalControlRejection<PreparedExternalControlIrp>> {
         let snapshot = (|| {
             self.validate_prepared(&prepared, IrpState::Initialized)?;
             let irp = self.irp(prepared.irp_id).unwrap();
@@ -231,15 +231,15 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 origin_driver: irp.origin_driver_id, origin_device: irp.origin_device_id, stack })
         })();
         match snapshot {
-            Err(status) => Err(ExternalPowerRejection { status, owner: prepared }),
+            Err(status) => Err(ExternalControlRejection { status, owner: prepared }),
             Ok(snapshot) => {
                 assert!(self.irp_mut(prepared.irp_id).unwrap().transition(IrpState::Dispatched));
-                Ok(ExternalPowerInvocation { prepared, snapshot })
+                Ok(ExternalControlInvocation { prepared, snapshot })
             }
         }
     }
 
-    fn validate_invocation(&self, invocation: &ExternalPowerInvocation)
+    fn validate_invocation(&self, invocation: &ExternalControlInvocation)
         -> Result<(), NtStatus> {
         let p = &invocation.prepared;
         if p.manager_identity == 0 || p.manager_identity != self.ownership_identity() {
@@ -264,14 +264,14 @@ impl<P: ObjectManagerPort> IoManager<P> {
         Ok(())
     }
 
-    pub fn finish_external_power(&mut self, returned: ExternalPowerReturn)
-        -> Result<ExternalPowerFinishResult, ExternalPowerRejection<ExternalPowerReturn>> {
+    pub fn finish_external_control(&mut self, returned: ExternalControlReturn)
+        -> Result<ExternalControlFinishResult, ExternalControlRejection<ExternalControlReturn>> {
         if let Err(status) = self.validate_invocation(&returned.invocation) {
-            return Err(ExternalPowerRejection { status, owner: returned });
+            return Err(ExternalControlRejection { status, owner: returned });
         }
         let id = returned.invocation.irp_id();
         if self.irp(id).is_none_or(|irp| irp.state != IrpState::Dispatched) {
-            return Ok(ExternalPowerFinishResult::Retained(RetainedExternalPower { returned }));
+            return Ok(ExternalControlFinishResult::Retained(RetainedExternalControl { returned }));
         }
         match returned.outcome {
             PnpBackendDispatch::Returned { status, information } => {
@@ -281,7 +281,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 assert!(irp.transition(IrpState::Completing));
                 assert!(irp.transition(IrpState::Completed));
                 self.free_irp(id);
-                Ok(ExternalPowerFinishResult::Terminal(ExternalPowerTerminalReceipt {
+                Ok(ExternalControlFinishResult::Terminal(ExternalControlTerminalReceipt {
                     irp_id: id, status, information, driver_pending: false,
                 }))
             }
@@ -289,18 +289,18 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 let irp = self.irp_mut(id).unwrap();
                 irp.status = NtStatus::PENDING;
                 assert!(irp.transition(IrpState::Pending));
-                Ok(ExternalPowerFinishResult::Retained(RetainedExternalPower { returned }))
+                Ok(ExternalControlFinishResult::Retained(RetainedExternalControl { returned }))
             }
             PnpBackendDispatch::NotDispatched { .. }
             | PnpBackendDispatch::Indeterminate { .. } => {
                 assert!(self.irp_mut(id).unwrap().transition(IrpState::Indeterminate));
-                Ok(ExternalPowerFinishResult::Retained(RetainedExternalPower { returned }))
+                Ok(ExternalControlFinishResult::Retained(RetainedExternalControl { returned }))
             }
         }
     }
 
-    pub fn prepare_external_power_completion(&mut self, owner: RetainedExternalPower)
-        -> Result<ExternalPowerCompletionInvocation, ExternalPowerRejection<RetainedExternalPower>> {
+    pub fn prepare_external_control_completion(&mut self, owner: RetainedExternalControl)
+        -> Result<ExternalControlCompletionInvocation, ExternalControlRejection<RetainedExternalControl>> {
         let valid = (|| {
             self.validate_invocation(&owner.returned.invocation)?;
             if !matches!(owner.returned.outcome, PnpBackendDispatch::Pending) {
@@ -327,10 +327,10 @@ impl<P: ObjectManagerPort> IoManager<P> {
             Ok((completion, reservation, backend_index, backend_owed))
         })();
         match valid {
-            Err(status) => Err(ExternalPowerRejection { status, owner }),
+            Err(status) => Err(ExternalControlRejection { status, owner }),
             Ok((completion, reservation, backend_index, backend_owed)) => {
                 self.irps.get_mut(completion.id).unwrap().completion_ack_reservation = Some(reservation);
-                Ok(ExternalPowerCompletionInvocation {
+                Ok(ExternalControlCompletionInvocation {
                     owner, completion, reservation, backend_index, backend_owed,
                 })
             }
@@ -339,8 +339,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
 
     /// A backend that proved no handler entry transfers no POWER effect. Retire its untouched
     /// canonical packet before replying with the original rejection to the source caller.
-    pub fn discard_not_dispatched_external_power(&mut self, owner: RetainedExternalPower)
-        -> Result<NtStatus, ExternalPowerRejection<RetainedExternalPower>> {
+    pub fn discard_not_dispatched_external_control(&mut self, owner: RetainedExternalControl)
+        -> Result<NtStatus, ExternalControlRejection<RetainedExternalControl>> {
         let result = (|| {
             self.validate_invocation(&owner.returned.invocation)?;
             let PnpBackendDispatch::NotDispatched { status } = owner.returned.outcome else {
@@ -353,11 +353,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
             self.free_irp(owner.irp_id()).ok_or(NtStatus::INVALID_PARAMETER)?;
             Ok(status)
         })();
-        result.map_err(|status| ExternalPowerRejection { status, owner })
+        result.map_err(|status| ExternalControlRejection { status, owner })
     }
 
-    pub fn finish_external_power_completion(&mut self, returned: ExternalPowerCompletionReturn)
-        -> Result<ExternalPowerTerminalReceipt, ExternalPowerRejection<ExternalPowerCompletionReturn>> {
+    pub fn finish_external_control_completion(&mut self, returned: ExternalControlCompletionReturn)
+        -> Result<ExternalControlTerminalReceipt, ExternalControlRejection<ExternalControlCompletionReturn>> {
         let invocation = &returned.invocation;
         let valid = (|| {
             self.validate_invocation(&invocation.owner.returned.invocation)?;
@@ -373,22 +373,22 @@ impl<P: ObjectManagerPort> IoManager<P> {
             returned.acknowledgement.checked_status()
         })();
         if let Err(status) = valid {
-            return Err(ExternalPowerRejection { status, owner: returned });
+            return Err(ExternalControlRejection { status, owner: returned });
         }
         if let Err(status) = self.retire_acknowledged_completion(&invocation.completion,
             Some(invocation.reservation)) {
-            return Err(ExternalPowerRejection { status, owner: returned });
+            return Err(ExternalControlRejection { status, owner: returned });
         }
         let c = invocation.completion;
-        Ok(ExternalPowerTerminalReceipt { irp_id: c.id, status: c.status,
+        Ok(ExternalControlTerminalReceipt { irp_id: c.id, status: c.status,
             information: c.information, driver_pending: true })
     }
 
     /// Only a checked no-entry ACK can be attempted again. The same reserved completion and
     /// backend route remain attached to the returned invocation.
-    pub fn retry_external_power_completion(&mut self, returned: ExternalPowerCompletionReturn)
-        -> Result<ExternalPowerCompletionInvocation,
-            ExternalPowerRejection<ExternalPowerCompletionReturn>> {
+    pub fn retry_external_control_completion(&mut self, returned: ExternalControlCompletionReturn)
+        -> Result<ExternalControlCompletionInvocation,
+            ExternalControlRejection<ExternalControlCompletionReturn>> {
         let result = (|| {
             if !matches!(returned.acknowledgement,
                 CompletionAcknowledgement::NotEntered { .. }) {
@@ -410,7 +410,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         })();
         match result {
             Ok(()) => Ok(returned.invocation),
-            Err(status) => Err(ExternalPowerRejection { status, owner: returned }),
+            Err(status) => Err(ExternalControlRejection { status, owner: returned }),
         }
     }
 }

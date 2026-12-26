@@ -3,14 +3,14 @@
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::{
-    CompletionAcknowledgement, ExternalPowerCompletionInvocation, ExternalPowerCompletionReturn,
-    ExternalPowerFinishResult,
-    ExternalPowerReturn, ExternalPowerTerminalReceipt, PreparedExternalPowerIrp,
-    RetainedExternalPower,
+    CompletionAcknowledgement, ExternalControlCompletionInvocation, ExternalControlCompletionReturn,
+    ExternalControlFinishResult,
+    ExternalControlReturn, ExternalControlTerminalReceipt, PreparedExternalControlIrp,
+    RetainedExternalControl,
 };
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
-use nt_io_manager::power_forward_cancel::{
-    decision as cancellation_decision, PowerForwardDecision, PowerForwardProgress,
+use nt_io_manager::lower_control_cancel::{
+    decision as cancellation_decision, LowerControlDecision, LowerControlProgress,
 };
 
 const INVALID: i32 = nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw();
@@ -27,7 +27,7 @@ struct Ack {
 }
 
 struct Work {
-    source: hosted_lower_power_capture::CapturedLowerPower,
+    source: hosted_lower_control_capture::CapturedLowerControl,
     source_instance: DriverInstance,
     provider_instance: DriverInstance,
     provider_index: usize,
@@ -39,11 +39,11 @@ struct Work {
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply: u64,
     token: u64,
-    prepared: Option<PreparedExternalPowerIrp>,
-    returned: Option<ExternalPowerReturn>,
-    retained: Option<RetainedExternalPower>,
-    completion_return: Option<ExternalPowerCompletionReturn>,
-    terminal: Option<ExternalPowerTerminalReceipt>,
+    prepared: Option<PreparedExternalControlIrp>,
+    returned: Option<ExternalControlReturn>,
+    retained: Option<RetainedExternalControl>,
+    completion_return: Option<ExternalControlCompletionReturn>,
+    terminal: Option<ExternalControlTerminalReceipt>,
     rejection: Option<i32>,
     reply_entered: bool,
     source_published: bool,
@@ -90,7 +90,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
         return Some(BUSY);
     }
     if work_index(source_instance, source_irp).is_some() { return Some(BUSY); }
-    let mut source = match hosted_lower_power_capture::capture(ch, reply_cap,
+    let mut source = match hosted_lower_control_capture::capture(ch, reply_cap,
         source_irp, target_address) {
         Ok(source) => source,
         Err(_) => return Some(INVALID),
@@ -192,13 +192,13 @@ impl Work {
             self.rejection = Some(INVALID);
             return;
         }
-        let prepared = match io_manager_mut().prepare_external_power_to_exact_device(
+        let prepared = match io_manager_mut().prepare_external_control_to_exact_device(
             ClientId(IO_MANAGER_COMPONENT_ID), self.source.lower_device_id(), 0,
             self.source.parameters()) {
             Ok(prepared) => prepared,
             Err(status) => { self.rejection = Some(status.raw()); return; }
         };
-        let invocation = match io_manager_mut().begin_prepared_external_power(prepared) {
+        let invocation = match io_manager_mut().begin_prepared_external_control(prepared) {
             Ok(invocation) => invocation,
             Err(rejection) => {
                 self.prepared = Some(rejection.into_prepared());
@@ -224,11 +224,11 @@ impl Work {
 
     unsafe fn settle_dispatch(&mut self) {
         let Some(returned) = self.returned.take() else { return; };
-        match io_manager_mut().finish_external_power(returned) {
-            Ok(ExternalPowerFinishResult::Terminal(receipt)) => self.terminal = Some(receipt),
-            Ok(ExternalPowerFinishResult::Retained(retained)) => {
+        match io_manager_mut().finish_external_control(returned) {
+            Ok(ExternalControlFinishResult::Terminal(receipt)) => self.terminal = Some(receipt),
+            Ok(ExternalControlFinishResult::Retained(retained)) => {
                 if let PnpBackendDispatch::NotDispatched { .. } = retained.outcome() {
-                    match io_manager_mut().discard_not_dispatched_external_power(retained) {
+                    match io_manager_mut().discard_not_dispatched_external_control(retained) {
                         Ok(status) => self.rejection = Some(status.raw()),
                         Err(rejection) => self.retained = Some(rejection.into_owner()),
                     }
@@ -244,7 +244,7 @@ impl Work {
         if let Some(returned) = self.completion_return.take() {
             let returned = if matches!(returned.acknowledgement(),
                 CompletionAcknowledgement::NotEntered { .. }) {
-                match io_manager_mut().retry_external_power_completion(returned) {
+                match io_manager_mut().retry_external_control_completion(returned) {
                     Ok(invocation) => self.invoke_provider_ack(invocation),
                     Err(rejection) => {
                         self.completion_return = Some(rejection.into_owner());
@@ -252,7 +252,7 @@ impl Work {
                     }
                 }
             } else { returned };
-            match io_manager_mut().finish_external_power_completion(returned) {
+            match io_manager_mut().finish_external_control_completion(returned) {
                 Ok(receipt) => self.terminal = Some(receipt),
                 Err(rejection) => self.completion_return = Some(rejection.into_owner()),
             }
@@ -264,7 +264,7 @@ impl Work {
             return;
         }
         pump_io_manager();
-        let invocation = match io_manager_mut().prepare_external_power_completion(retained) {
+        let invocation = match io_manager_mut().prepare_external_control_completion(retained) {
             Ok(invocation) => invocation,
             Err(rejection) => {
                 self.retained = Some(rejection.into_owner());
@@ -272,14 +272,14 @@ impl Work {
             }
         };
         let returned = self.invoke_provider_ack(invocation);
-        match io_manager_mut().finish_external_power_completion(returned) {
+        match io_manager_mut().finish_external_control_completion(returned) {
             Ok(receipt) => self.terminal = Some(receipt),
             Err(rejection) => self.completion_return = Some(rejection.into_owner()),
         }
     }
 
     unsafe fn invoke_provider_ack(&self,
-        invocation: ExternalPowerCompletionInvocation) -> ExternalPowerCompletionReturn {
+        invocation: ExternalControlCompletionInvocation) -> ExternalControlCompletionReturn {
         let irp = invocation.completion().id;
         let storage = self.storage_index;
         let domain = self.storage_domain;
@@ -336,7 +336,7 @@ impl Work {
 
     unsafe fn advance_cancelled(&mut self) -> bool {
         if let Some(prepared) = self.prepared.take() {
-            if let Err(rejection) = io_manager_mut().discard_prepared_external_power(prepared) {
+            if let Err(rejection) = io_manager_mut().discard_prepared_external_control(prepared) {
                 self.prepared = Some(rejection.into_prepared());
                 return false;
             }
@@ -351,7 +351,7 @@ impl Work {
         }
         if let Some(retained) = self.retained.take() {
             if matches!(retained.outcome(), PnpBackendDispatch::NotDispatched { .. }) {
-                match io_manager_mut().discard_not_dispatched_external_power(retained) {
+                match io_manager_mut().discard_not_dispatched_external_control(retained) {
                     Ok(_) => {},
                     Err(rejection) => self.retained = Some(rejection.into_owner()),
                 }
@@ -385,17 +385,17 @@ impl Work {
     unsafe fn advance(&mut self) -> bool {
         if self.ack.is_some() { return self.advance_ack(); }
         match self.cancellation_decision() {
-            PowerForwardDecision::RetainLiveCallback => return false,
-            PowerForwardDecision::RetireStoppedSource
-            | PowerForwardDecision::RetireAfterNativeCompletion =>
+            LowerControlDecision::RetainLiveCallback => return false,
+            LowerControlDecision::RetireStoppedSource
+            | LowerControlDecision::RetireAfterNativeCompletion =>
                 return self.advance_cancelled(),
-            PowerForwardDecision::MayDispatch => {},
+            LowerControlDecision::MayDispatch => {},
         }
         if !self.reply_entered {
             if self.rejection.is_none() && self.terminal.is_none() {
                 if self.prepared.is_some() {
                     let prepared = self.prepared.take().unwrap();
-                    match io_manager_mut().discard_prepared_external_power(prepared) {
+                    match io_manager_mut().discard_prepared_external_control(prepared) {
                         Ok(()) => {},
                         Err(rejection) => self.prepared = Some(rejection.into_prepared()),
                     }
@@ -446,8 +446,8 @@ impl Work {
             self.route, self.dispatch, self.reply, self.token).is_ok()
     }
 
-    unsafe fn cancellation_decision(&self) -> PowerForwardDecision {
-        cancellation_decision(PowerForwardProgress {
+    unsafe fn cancellation_decision(&self) -> LowerControlDecision {
+        cancellation_decision(LowerControlProgress {
             cancelled: runtime::retained_service_cancelled(
                 self.route, self.dispatch, self.reply, self.token),
             reply_entered: self.reply_entered,
@@ -467,7 +467,7 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
         if (&*core::ptr::addr_of!(EXECUTING)).iter().any(|(active, _, _)| *active == index)
             || nested_only && !(&*core::ptr::addr_of!(WORK))[index].as_ref()
                 .is_some_and(|work| work.cancellation_decision()
-                        != PowerForwardDecision::MayDispatch
+                        != LowerControlDecision::MayDispatch
                     || !work.reply_entered && work.provider_ready()
                     || work.ack.as_ref().is_some_and(|ack| !ack.reply_entered)) {
             return None;
@@ -492,7 +492,7 @@ pub(super) unsafe fn nested_work_ready() -> bool {
     (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)|
         !(&*core::ptr::addr_of!(EXECUTING)).iter().any(|(active, _, _)| *active == index)
             && row.as_ref().is_some_and(|work| work.cancellation_decision()
-                    != PowerForwardDecision::MayDispatch
+                    != LowerControlDecision::MayDispatch
                 || !work.reply_entered && work.provider_ready()
                 || work.ack.as_ref().is_some_and(|ack| !ack.reply_entered)))
 }

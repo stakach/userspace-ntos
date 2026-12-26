@@ -6803,7 +6803,7 @@ unsafe fn component_pump_loop(
             || label == crate::driver_launch::FSD_SERVICE_FLUSH_FORWARD_LABEL
             || label == crate::driver_launch::FSD_SERVICE_QUERY_INFORMATION_FORWARD_LABEL
             || label == crate::driver_launch::FSD_SERVICE_LOWER_PNP_FORWARD_LABEL
-            || label == crate::driver_launch::FSD_SERVICE_LOWER_POWER_FORWARD_LABEL
+            || label == crate::driver_launch::FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL
             || label == crate::driver_launch::FSD_SERVICE_LOWER_FILE_FORWARD_LABEL
             || label == crate::driver_launch::FSD_SERVICE_CONNECT_FORWARD_LABEL
             || label == crate::driver_launch::FSD_SERVICE_HOOK_FORWARD_LABEL)
@@ -6850,8 +6850,8 @@ unsafe fn component_pump_loop(
                         crate::driver_launch::service_hosted_lower_pnp_forward(
                             ch, *reply_cap, msg.badge, msg.m0, msg.m1, msg.m2,
                         )
-                    } else if label == crate::driver_launch::FSD_SERVICE_LOWER_POWER_FORWARD_LABEL {
-                        crate::driver_launch::service_hosted_lower_power_forward(
+                    } else if label == crate::driver_launch::FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL {
+                        crate::driver_launch::service_hosted_lower_control_forward(
                             ch, *reply_cap, msg.badge, msg.m0, msg.m1, msg.m2,
                         )
                     } else if label == crate::driver_launch::FSD_SERVICE_LOWER_FILE_FORWARD_LABEL {
