@@ -14,3 +14,17 @@ fn target_device_report_has_a_real_owned_async_route() {
     assert!(notification.contains("EventState::Executing"));
     assert!(notification.contains("FSD_DISPATCH_PNP_NOTIFICATION"));
 }
+
+/// The mount manager asks for the volumes that were announced before it started.
+#[test]
+fn a_registration_can_ask_for_the_interfaces_that_already_exist() {
+    let notification = include_str!("../../../components/ntos-executive/src/hosted_driver_pnp_notification.rs");
+    let register = notification.split_once("pub(super) extern \"win64\" fn register(").unwrap().1
+        .split_once("\n}").unwrap().0;
+    assert!(register.contains("supported_registration(category, flags)"));
+    let service = notification.split_once("pub(crate) fn service(").unwrap().1
+        .split_once("unsafe fn target_pdo_for_file(").unwrap().0;
+    let recorded = service.find("rows.push(registration)").unwrap();
+    let existing = service.find("queue_existing_interfaces(").expect("existing interfaces");
+    assert!(existing < recorded, "a registration that cannot queue its arrivals must not be kept");
+}

@@ -9,6 +9,7 @@ use nt_pnp_manager::{DevnodeIdentity, target_device_change::{
 
 const EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE: u32 = 2;
 const EVENT_CATEGORY_TARGET_DEVICE_CHANGE: u32 = 3;
+const PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES: u32 = 1;
 const GUID_DEVICE_INTERFACE_ARRIVAL: [u8; 16] = [
     0x04, 0x40, 0x3a, 0xcb, 0xf0, 0x46, 0xd0, 0x11,
     0xb0, 0x8f, 0x00, 0x60, 0x97, 0x13, 0x05, 0x3f,
@@ -98,6 +99,15 @@ struct Event {
     state: EventState,
 }
 
+fn supported_registration(category: u32, flags: u32) -> bool {
+    match category {
+        EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE =>
+            flags & !PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES == 0,
+        EVENT_CATEGORY_TARGET_DEVICE_CHANGE => flags == 0,
+        _ => false,
+    }
+}
+
 /// NTSTATUS IoRegisterPlugPlayNotification(..., PVOID *NotificationEntry).
 pub(super) extern "win64" fn register(
     category: u32,
@@ -110,10 +120,7 @@ pub(super) extern "win64" fn register(
 ) -> i32 {
     if output == 0 { return STATUS_INVALID_PARAMETER; }
     unsafe { write_unaligned(output as *mut u64, 0); }
-    if !matches!(category, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE | EVENT_CATEGORY_TARGET_DEVICE_CHANGE)
-        || flags != 0 {
-        return STATUS_NOT_SUPPORTED;
-    }
+    if !supported_registration(category, flags) { return STATUS_NOT_SUPPORTED; }
     if class_guid == 0 || driver_object == 0 || callback == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -221,9 +228,10 @@ pub(crate) fn service(
         if arg3 != 0 { return (STATUS_INVALID_PARAMETER, 0); }
         return unsafe { report_target(ch, index, inst, domain, arg1, arg2, reply_cap) };
     }
-    if op != OP_REGISTER || arg2 != 0 || !matches!(arg1,
-        x if x == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE as u64
-            || x == EVENT_CATEGORY_TARGET_DEVICE_CHANGE as u64) {
+    let (Ok(category), Ok(flags)) = (u32::try_from(arg1), u32::try_from(arg2)) else {
+        return (STATUS_NOT_SUPPORTED, 0);
+    };
+    if op != OP_REGISTER || !supported_registration(category, flags) {
         return (STATUS_NOT_SUPPORTED, 0);
     }
     if inst.exec_arg_va == 0 || arg3 == 0 || inst.driver_id == 0 {
@@ -238,7 +246,7 @@ pub(crate) fn service(
     let callback = unsafe { read_volatile((inst.exec_arg_va + ARG_CALLBACK) as *const u64) };
     let context = unsafe { read_volatile((inst.exec_arg_va + ARG_CONTEXT) as *const u64) };
     if callback < FSD_CODE_VA || callback >= image_end { return (STATUS_INVALID_PARAMETER, 0); }
-    if arg1 == EVENT_CATEGORY_TARGET_DEVICE_CHANGE as u64 {
+    if category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE {
         let file_address = unsafe { read_volatile((inst.exec_arg_va + ARG_LINK_BUF) as *const u64) };
         return unsafe { register_target(index, inst, domain, file_address, arg3, callback, context) };
     }
@@ -249,10 +257,16 @@ pub(crate) fn service(
         Ok(last) => last + 1,
         Err(_) => return (STATUS_INSUFFICIENT_RESOURCES, 0),
     };
-    rows.push(Registration {
+    let registration = Registration {
         cookie, instance: index, driver_id: inst.driver_id, domain,
         driver_object: arg3, callback, context, class_guid: guid,
-    });
+    };
+    if flags & PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES != 0 {
+        if let Err(status) = unsafe { queue_existing_interfaces(&registration) } {
+            return (status.raw(), 0);
+        }
+    }
+    rows.push(registration);
     (STATUS_SUCCESS, cookie)
 }
 
@@ -468,6 +482,31 @@ unsafe fn report_target(
     (nt_status::NtStatus::PENDING.raw(), 0)
 }
 
+/// Room and tickets for `count` more events, so queueing them afterwards cannot fail.
+unsafe fn reserve_events(count: usize) -> Result<u64, nt_status::NtStatus> {
+    (&mut *core::ptr::addr_of_mut!(EVENTS)).try_reserve(count)
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    NEXT_EVENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| last.checked_add(count as u64))
+        .map(|last| last + 1)
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)
+}
+
+impl Registration {
+    fn event(&self, ticket: u64, link: HostedAscii<HOSTED_INTERFACE_LINK_MAX>, enabled: bool) -> Event {
+        Event {
+            ticket, cookie: self.cookie, domain: self.domain, class_guid: self.class_guid,
+            link, enabled, state: EventState::Pending,
+        }
+    }
+}
+
+fn class_guid_bytes(class_guid: [u64; 2]) -> [u8; 16] {
+    let mut guid = [0u8; 16];
+    guid[..8].copy_from_slice(&class_guid[0].to_le_bytes());
+    guid[8..].copy_from_slice(&class_guid[1].to_le_bytes());
+    guid
+}
+
 /// Reserve every matching delivery before the interface state becomes visible. Caller performs
 /// this after all canonical PDO/link checks and immediately before changing `enabled`.
 pub(super) unsafe fn set_hosted_device_interface_state(
@@ -475,26 +514,27 @@ pub(super) unsafe fn set_hosted_device_interface_state(
     symbolic_link: HostedAscii<HOSTED_INTERFACE_LINK_MAX>,
     enable: bool,
 ) -> Result<(), nt_status::NtStatus> {
-    let mut guid = [0u8; 16];
-    guid[..8].copy_from_slice(&class_guid[0].to_le_bytes());
-    guid[8..].copy_from_slice(&class_guid[1].to_le_bytes());
-    let registrations = &*core::ptr::addr_of!(REGISTRATIONS);
-    let matches = registrations.iter().filter(|row| row.class_guid == guid).count();
+    let guid = class_guid_bytes(class_guid);
+    let subscribers = || (&*core::ptr::addr_of!(REGISTRATIONS)).iter()
+        .filter(|row| row.class_guid == guid);
+    let first = reserve_events(subscribers().count())?;
     let events = &mut *core::ptr::addr_of_mut!(EVENTS);
-    events.try_reserve(matches).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    let first = NEXT_EVENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-        last.checked_add(matches as u64)
-    }).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    for (offset, row) in registrations.iter().filter(|row| row.class_guid == guid).enumerate() {
-        events.push(Event {
-            ticket: first + offset as u64 + 1,
-            cookie: row.cookie,
-            domain: row.domain,
-            class_guid: guid,
-            link: symbolic_link,
-            enabled: enable,
-            state: EventState::Pending,
-        });
+    for (ticket, row) in (first..).zip(subscribers()) {
+        events.push(row.event(ticket, symbolic_link, enable));
+    }
+    Ok(())
+}
+
+/// One arrival for each interface of the class that is already enabled. They are delivered with
+/// the later ones, after the registering call has returned.
+unsafe fn queue_existing_interfaces(registration: &Registration) -> Result<(), nt_status::NtStatus> {
+    let existing = || hosted_device_interface_registrations_mut().iter().filter(|row| {
+        row.used && row.enabled && class_guid_bytes(row.class_guid) == registration.class_guid
+    });
+    let first = reserve_events(existing().count())?;
+    let events = &mut *core::ptr::addr_of_mut!(EVENTS);
+    for (ticket, row) in (first..).zip(existing()) {
+        events.push(registration.event(ticket, row.symbolic_link, true));
     }
     Ok(())
 }
