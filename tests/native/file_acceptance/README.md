@@ -75,6 +75,8 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two co
   opens the pipe with an identification-only quality of service gives the server that level.
 - A mailslot cannot be opened before `NtCreateMailslotFile` makes it. An empty one with
   no read time-out answers IO_TIMEOUT, and two messages come back one per read.
+- An ICMP echo to 127.0.0.1 through `\Device\Ip` returns its data, and the reply's `Data` pointer
+  lies in the caller's own output buffer.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without

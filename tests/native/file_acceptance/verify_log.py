@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 26,
+    ("PASS", "cases"): 27,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -255,6 +255,14 @@ REQUIRED.update({
     ("mailslot-second-read", "content"): 1,
     ("mailslot-client-close", "status"): 0,
     ("mailslot-server-close", "status"): 0,
+    ("icmp-open", "status"): 0,
+    ("icmp-echo", "status"): 0,
+    ("icmp-echo", "replies"): 1,
+    ("icmp-echo", "reply-status"): 0,
+    ("icmp-echo", "data-size"): 16,
+    ("icmp-echo", "data-in-caller-buffer"): 1,
+    ("icmp-echo", "content"): 1,
+    ("icmp-close", "status"): 0,
 })
 
 REPEATED = {
