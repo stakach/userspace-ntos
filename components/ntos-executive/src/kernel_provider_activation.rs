@@ -301,6 +301,7 @@ unsafe fn drive_kernel_job(
         }
         }
         if redrive_nested_hosted_file_work().1 { continue; }
+        if settle_parked_callbacks(caller)? { continue; }
         {
             // Root level: no continuation keeps a parent this service could not restore, so
             // the dropped handle makes the root its owner. Drain it before receiving (#333).
@@ -352,6 +353,22 @@ unsafe fn drive_kernel_job(
             spawn_hosts::pump_handle_executive_event_badge(message.badge());
         }
     }
+}
+
+/// A callback that was already parked when this job began holds its driver, and the job may be
+/// waiting for that driver. Only the root settles it, and the runner owns the root until the job
+/// ends (#1165). True once no callback is left unsettled. The service loop still owns the
+/// callback's turn and lowers its fence.
+#[inline(never)]
+unsafe fn settle_parked_callbacks(caller: KernelProviderCaller) -> Result<bool, u32> {
+    if !driver_launch::unsettled_queued_callback() { return Ok(false); }
+    if matches!(super::settle_queued_callbacks(),
+        super::ConnectPumpSettlement::Fault(_))
+    {
+        source_work::trace_stop(caller, b"callback-fault", nt_process::STATUS_UNSUCCESSFUL);
+        return Err(nt_process::STATUS_UNSUCCESSFUL);
+    }
+    Ok(!driver_launch::unsettled_queued_callback())
 }
 
 unsafe fn runner_handler(caller: KernelProviderCaller) -> Result<*mut ExecNtHandler, u32> {
