@@ -368,7 +368,7 @@ pub use wdm_x64::{
     initialize_wdm_irp_packet, reuse_wdm_irp_packet,
     read_wdm_irp_requestor,
     write_wdm_irp_requestor,
-    write_wdm_device_object, write_wdm_driver_object,
+    write_wdm_device_object, write_wdm_driver_object, DispatchStack,
     write_wdm_file_object, write_wdm_io_stack_location, write_wdm_irp,
     write_wdm_irp_completion_targets,
     write_wdm_open_device_projection, wdm_file_object_transfer_offset,

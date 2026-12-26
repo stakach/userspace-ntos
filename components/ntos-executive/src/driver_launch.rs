@@ -9862,12 +9862,7 @@ extern "win64" fn s_io_build_device_io_control_request(
     if device_object == 0 || unsafe { hosted_current_irql() } > APC_LEVEL {
         return 0;
     }
-    let stack_size = unsafe {
-        component_pool_allocation_capacity(device_object)
-            .filter(|capacity| *capacity >= 0x50)
-            .map(|_| read_unaligned((device_object + 0x4c) as *const u8).max(1))
-            .unwrap_or(1)
-    };
+    let stack_size = unsafe { component_device_stack_size(device_object) };
     let irp = s_io_allocate_irp(stack_size, 0);
     if irp == 0 {
         return 0;
@@ -10219,6 +10214,7 @@ unsafe fn forward_hosted_internal_control(
     irp: u64,
     next: u64,
     current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     let (reply_label, status, accepted, _, _) = call_on4(
         (FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL << 12) | 4,
@@ -10234,7 +10230,7 @@ unsafe fn forward_hosted_internal_control(
         );
     }
     if accepted == 0 {
-        return status as u32 as i32;
+        return entry.refuse(status as u32 as i32);
     }
     write_unaligned(
         (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10273,7 +10269,7 @@ unsafe fn forward_hosted_internal_control(
 /// source-local completion and exact acknowledgement.
 unsafe fn forward_hosted_fileless_device(
     label: u64, device: u64, irp: u64, next: u64,
-    current_location_after_forward: u8,
+    current_location_after_forward: u8, entry: &mut ForwardEntry,
 ) -> i32 {
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     let (reply_label, status, disposition_word, token, _) = call_on4(
@@ -10295,11 +10291,7 @@ unsafe fn forward_hosted_fileless_device(
         );
     }
     if matches!(disposition, Some(nt_io_manager::hosted_forward_progress::HostedForwardDispatchReply::Rejected(_))) {
-        // A source may inspect IoStatus even after a definite dispatch refusal.
-        // Publish that failure without running a completion callback.
-        write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
-        write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
-        return status;
+        return entry.refuse(status);
     }
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
         current_location_after_forward);
@@ -10331,16 +10323,18 @@ unsafe fn forward_hosted_fileless_device(
 
 unsafe fn forward_hosted_buffered_control(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     forward_hosted_fileless_device(FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL,
-        device, irp, next, current_location_after_forward)
+        device, irp, next, current_location_after_forward, entry)
 }
 
 unsafe fn forward_hosted_device_read(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     forward_hosted_fileless_device(FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
-        device, irp, next, current_location_after_forward)
+        device, irp, next, current_location_after_forward, entry)
 }
 
 /// Major 0x0f overloads internal control and SCSI. Resolve the exact foreign accepted PDO
@@ -10359,9 +10353,10 @@ unsafe fn is_hosted_foreign_scsi_pdo(device: u64) -> bool {
 
 unsafe fn forward_hosted_scsi(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
+    entry: &mut ForwardEntry,
 ) -> i32 {
     if !reserve_held_scsi_completion(irp) {
-        return nt_status::NtStatus::DEVICE_BUSY.raw();
+        return entry.refuse(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     let (label, status, accepted, token, _) = call_on4(
@@ -10378,7 +10373,7 @@ unsafe fn forward_hosted_scsi(
                 0xc4, [FSD_SERVICE_SCSI_FORWARD_LABEL, 10, irp, token],
             );
         }
-        return status as u32 as i32;
+        return entry.refuse(status as u32 as i32);
     }
     if !bind_held_scsi_completion(irp, token) {
         crate::provider_bugcheck::report(
@@ -10594,13 +10589,47 @@ enum ForwardEntry {
     RejectedBeforeDispatch,
 }
 
+impl ForwardEntry {
+    /// The lower driver was not entered and the IRP is as the caller left it.
+    fn refuse(&mut self, status: i32) -> i32 {
+        *self = Self::RejectedBeforeDispatch;
+        status
+    }
+}
+
+/// How many stack locations the driver says a request to this device needs. A driver raises
+/// `StackSize` itself when it passes requests on to a device it is not attached to.
+unsafe fn component_device_stack_size(device: u64) -> u8 {
+    component_pool_allocation_capacity(device)
+        .filter(|capacity| *capacity >= 0x50)
+        .map_or(1, |_| read_unaligned((device + 0x4c) as *const u8).max(1))
+}
+
+/// End a request whose forward was refused. `IofCallDriver` never hands an IRP back: the next
+/// stack location becomes current and is completed with the refusal, as its driver would do.
+unsafe fn complete_refused_forward(device: u64, irp: u64, status: i32) -> i32 {
+    let next = irp_next_stack_location(irp);
+    let location = (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8;
+    write_unaligned(location, read_unaligned(location) - 1);
+    write_unaligned((irp + 0xb8) as *mut u64, next);
+    write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
+    write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
+    write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
+    s_io_complete_request(irp, 0);
+    status
+}
+
 unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut ForwardEntry) -> i32 {
     unsafe {
         let Some((_, previous_location, _)) = validate_hosted_irp_packet(irp) else {
             return 0xC000_0010u32 as i32; // STATUS_INVALID_DEVICE_REQUEST
         };
-        if previous_location <= 1 || device == 0 {
+        if device == 0 {
             return 0xC000_0010u32 as i32;
+        }
+        if previous_location <= 1 {
+            // NO_MORE_IRP_STACK_LOCATIONS: the caller already wrote its next location over the IRP.
+            crate::provider_bugcheck::report(0x35, [irp, 0, 0, 0]);
         }
         let current_location_after_forward = previous_location - 1;
         let next = irp_next_stack_location(irp);
@@ -10617,7 +10646,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 || component_pool_allocation_capacity(driver_object)
                     .is_none_or(|capacity| capacity < WDM_X64_DRIVER_OBJECT_SIZE as u64)
             {
-                return 0xC000_0010u32 as i32;
+                return entry.refuse(0xC000_0010u32 as i32);
             }
             let handler = read_unaligned(
                 (driver_object + WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64 + major * 8)
@@ -10635,12 +10664,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         .file_object.0 == 0
                 {
                     return forward_hosted_device_read(
-                        device, irp, next, current_location_after_forward,
+                        device, irp, next, current_location_after_forward, entry,
                     );
                 }
                 if major == major::IRP_MJ_POWER as u64 {
                     return match forward_hosted_lower_control(device, irp, next, previous_location) {
-                        Ok(status) | Err(status) => status,
+                        Ok(status) => status,
+                        Err(status) => entry.refuse(status),
                     };
                 }
                 if is_lower_pnp_control(major, next) {
@@ -10652,7 +10682,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 }
                 if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
                     if is_hosted_foreign_scsi_pdo(device) {
-                        return forward_hosted_scsi(device, irp, next, current_location_after_forward);
+                        return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
                     }
                     let control = read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
                         .device_io_control()
@@ -10668,7 +10698,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         && control != keyboard_hook
                         && control != mouse_hook
                     {
-                        return forward_hosted_internal_control(device, irp, next, current_location_after_forward);
+                        return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
                     }
                 }
                 if let Some(projection) = ForwardProjectionCaller::for_major(major as u8) {
@@ -10676,7 +10706,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         device, irp, next, current_location_after_forward, entry,
                     );
                 }
-                return 0xC000_0010u32 as i32;
+                return entry.refuse(0xC000_0010u32 as i32);
             }
             write_unaligned(
                 (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
@@ -10707,7 +10737,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
 
         if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
             if is_hosted_foreign_scsi_pdo(device) {
-                return forward_hosted_scsi(device, irp, next, current_location_after_forward);
+                return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
             }
             let control = read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
                 .device_io_control()
@@ -10825,7 +10855,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 return status as u32 as i32;
             }
 
-            return forward_hosted_internal_control(device, irp, next, current_location_after_forward);
+            return forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry);
         }
         if matches!(major as u8,
             major::IRP_MJ_CREATE | major::IRP_MJ_CLEANUP | major::IRP_MJ_CLOSE)
@@ -10876,12 +10906,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
         }
         if major == major::IRP_MJ_POWER as u64 {
             return match forward_hosted_lower_control(device, irp, next, previous_location) {
-                Ok(status) | Err(status) => status,
+                Ok(status) => status,
+                        Err(status) => entry.refuse(status),
             };
         }
         if major == IRP_MJ_DEVICE_CONTROL {
             return forward_hosted_buffered_control(
-                device, irp, next, current_location_after_forward,
+                device, irp, next, current_location_after_forward, entry,
             );
         }
         if major == major::IRP_MJ_READ as u64
@@ -10889,11 +10920,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 .file_object.0 == 0
         {
             return forward_hosted_device_read(
-                device, irp, next, current_location_after_forward,
+                device, irp, next, current_location_after_forward, entry,
             );
         }
         if major != IRP_MJ_PNP {
-            return nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw();
+            return entry.refuse(nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw());
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_QUERY_INTERFACE as u64 {
             if let Some(status) = hosted_bus_interface::try_query_interface(
@@ -10912,7 +10943,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
         }
         if forwarded_minor == nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS as u64 {
             if !reserve_held_pnp_completion(irp, 5) {
-                return nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw();
+                return entry.refuse(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
             }
             let (label, status, accepted, filter_token, _) = call_on4(
                 (FSD_SERVICE_LOWER_PNP_FORWARD_LABEL << 12) | 4,
@@ -10994,7 +11025,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             }
             if exact_fdo != 0 {
                 if !reserve_held_pnp_completion(irp, 8) {
-                    return nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw();
+                    return entry.refuse(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw());
                 }
                 write_unaligned(
                     (next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64,
@@ -11152,7 +11183,13 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
 
 extern "win64" fn s_iof_call_driver(device: u64, irp: u64) -> i32 {
     let mut entry = ForwardEntry::Entered;
-    unsafe { s_iof_call_driver_with_entry(device, irp, &mut entry) }
+    unsafe {
+        let status = s_iof_call_driver_with_entry(device, irp, &mut entry);
+        match entry {
+            ForwardEntry::Entered => status,
+            ForwardEntry::RejectedBeforeDispatch => complete_refused_forward(device, irp, status),
+        }
+    }
 }
 
 #[repr(C)]
@@ -42748,8 +42785,21 @@ unsafe fn run_irp_with_bank(
     // Read/Write: Length@+0x08. QueryFile/SetFile: Length@+0x08, FileInformationClass@+0x10.
     // FS/DeviceControl: OutputBufferLength@+0x08, InputBufferLength@+0x10, IoControlCode@+0x18,
     // Type3InputBuffer@+0x20. `Irp->UserBuffer` carries the output buffer.
-    let stack_count = request.stack_count as u8;
-    let current_location = stack_count - request.stack_location as u8;
+    let Some(nt_io_manager::DispatchStack { stack_count, current_location }) =
+        nt_io_manager::DispatchStack::for_device(
+            request.stack_count as u8,
+            request.stack_location as u8,
+            component_device_stack_size(devobj),
+        )
+    else {
+        pool_free_request_buffers(data, aux_data, mdl);
+        if owns_fo {
+            free_pre_entry_created_file_storage(
+                created_file_storage.expect("CREATE lost its constructor storage"),
+            );
+        }
+        return (STATUS_INVALID_PARAMETER, 0);
+    };
     let iosl_len = (stack_count as u64).saturating_mul(WDM_X64_IO_STACK_LOCATION_SIZE as u64);
     let irp_packet_len = (WDM_X64_IRP_SIZE as u64).saturating_add(iosl_len);
     let irp = pool_alloc(irp_packet_len);
