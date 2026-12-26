@@ -198,7 +198,8 @@ unsafe fn work_index(inst: DriverInstance, source_irp: u64) -> Option<usize> {
         .or_else(|| {
             (&*core::ptr::addr_of!(WORK)).iter().position(|slot| {
                 slot.as_ref().is_some_and(|work| {
-                    same_instance(work.source_instance, inst)
+                    !work.source_released
+                        && same_instance(work.source_instance, inst)
                         && work.source.source_irp_address() == source_irp
                 })
             })
@@ -262,6 +263,16 @@ pub(super) unsafe fn submit(
     if hosted_driver_pump_caller_tcb(ch, reply_cap, caller_badge).is_none() {
         return Some(INVALID);
     }
+    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
+        return Some(INVALID);
+    };
+    if !nt_component_suspension::retire_finished_rows(
+        &mut *core::ptr::addr_of_mut!(WORK),
+        |work| work.ack.as_ref().filter(|ack| ack.route == route).map(|ack| ack.reply_entered),
+        |work| work.advance_ack(),
+    ) {
+        return Some(BUSY);
+    }
     if work_index(source_instance, source_irp_address).is_some() {
         return Some(BUSY);
     }
@@ -309,10 +320,6 @@ pub(super) unsafe fn submit(
         return Some(INVALID);
     };
     let Some(physical) = hosted_pnp_physical_provider(lower_instance, driver_id) else {
-        source.release_unentered().expect("unentered START source");
-        return Some(INVALID);
-    };
-    let Some(route) = runtime::channel_route(ch).ok().flatten() else {
         source.release_unentered().expect("unentered START source");
         return Some(INVALID);
     };
