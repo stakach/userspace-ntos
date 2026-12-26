@@ -128,12 +128,12 @@ pub(super) extern "win64" fn register(
         let _guard = component_device_reply_lock();
         if category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE {
             let guid = read_unaligned(class_guid as *const [u8; 16]);
-            core::ptr::copy_nonoverlapping(guid.as_ptr(), (FSD_ARG_VADDR + ARG_GUID) as *mut u8, 16);
+            core::ptr::copy_nonoverlapping(guid.as_ptr(), (hosted_lane_window::component_arg() + ARG_GUID) as *mut u8, 16);
         } else {
-            write_volatile((FSD_ARG_VADDR + ARG_LINK_BUF) as *mut u64, class_guid);
+            write_volatile((hosted_lane_window::component_arg() + ARG_LINK_BUF) as *mut u64, class_guid);
         }
-        write_volatile((FSD_ARG_VADDR + ARG_CALLBACK) as *mut u64, callback);
-        write_volatile((FSD_ARG_VADDR + ARG_CONTEXT) as *mut u64, context);
+        write_volatile((hosted_lane_window::component_arg() + ARG_CALLBACK) as *mut u64, callback);
+        write_volatile((hosted_lane_window::component_arg() + ARG_CONTEXT) as *mut u64, context);
         let (info, status, cookie, _, _) = call_on4_raw(
             (FSD_SERVICE_PNP_NOTIFICATION_LABEL << 12) | 4,
             OP_REGISTER, category as u64, flags as u64, driver_object,
@@ -155,8 +155,8 @@ pub(super) extern "win64" fn report_target_async(
     if pdo == 0 || notification == 0 { return STATUS_INVALID_PARAMETER; }
     unsafe {
         let _guard = component_device_reply_lock();
-        write_volatile((FSD_ARG_VADDR + ARG_CALLBACK) as *mut u64, callback);
-        write_volatile((FSD_ARG_VADDR + ARG_CONTEXT) as *mut u64, context);
+        write_volatile((hosted_lane_window::component_arg() + ARG_CALLBACK) as *mut u64, callback);
+        write_volatile((hosted_lane_window::component_arg() + ARG_CONTEXT) as *mut u64, context);
         let (info, status, reserved0, reserved1, reserved2) = call_on4_raw(
             (FSD_SERVICE_PNP_NOTIFICATION_LABEL << 12) | 4,
             OP_REPORT_TARGET, pdo, notification, 0,
@@ -234,7 +234,8 @@ pub(crate) fn service(
     if op != OP_REGISTER || !supported_registration(category, flags) {
         return (STATUS_NOT_SUPPORTED, 0);
     }
-    if inst.exec_arg_va == 0 || arg3 == 0 || inst.driver_id == 0 {
+    let arg = unsafe { hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va) };
+    if arg == 0 || arg3 == 0 || inst.driver_id == 0 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
     let Some(image_end) = inst.image_frames.checked_mul(0x1000)
@@ -243,14 +244,14 @@ pub(crate) fn service(
     if current_driver != arg3 || hosted_driver_object_claim::running_identity(inst) != Some(arg3) {
         return (STATUS_ACCESS_DENIED, 0);
     }
-    let callback = unsafe { read_volatile((inst.exec_arg_va + ARG_CALLBACK) as *const u64) };
-    let context = unsafe { read_volatile((inst.exec_arg_va + ARG_CONTEXT) as *const u64) };
+    let callback = unsafe { read_volatile((arg + ARG_CALLBACK) as *const u64) };
+    let context = unsafe { read_volatile((arg + ARG_CONTEXT) as *const u64) };
     if callback < FSD_CODE_VA || callback >= image_end { return (STATUS_INVALID_PARAMETER, 0); }
     if category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE {
-        let file_address = unsafe { read_volatile((inst.exec_arg_va + ARG_LINK_BUF) as *const u64) };
+        let file_address = unsafe { read_volatile((arg + ARG_LINK_BUF) as *const u64) };
         return unsafe { register_target(index, inst, domain, file_address, arg3, callback, context) };
     }
-    let guid = unsafe { read_unaligned((inst.exec_arg_va + ARG_GUID) as *const [u8; 16]) };
+    let guid = unsafe { read_unaligned((arg + ARG_GUID) as *const [u8; 16]) };
     let rows = unsafe { &mut *core::ptr::addr_of_mut!(REGISTRATIONS) };
     if rows.try_reserve(1).is_err() { return (STATUS_INSUFFICIENT_RESOURCES, 0); }
     let cookie = match NEXT_COOKIE.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| last.checked_add(1)) {
@@ -437,8 +438,9 @@ unsafe fn report_target(
     let Some(devnode) = hosted_pnp_manager_mut().devnode_identity_for_pdo(pdo.raw()) else {
         return (STATUS_INVALID_DEVICE_REQUEST, 0);
     };
-    let completion = read_volatile((inst.exec_arg_va + ARG_CALLBACK) as *const u64);
-    let completion_context = read_volatile((inst.exec_arg_va + ARG_CONTEXT) as *const u64);
+    let arg = hosted_lane_window::executive_arg(ch.shared_va, inst.exec_arg_va);
+    let completion = read_volatile((arg + ARG_CALLBACK) as *const u64);
+    let completion_context = read_volatile((arg + ARG_CONTEXT) as *const u64);
     let image_end = inst.image_frames.checked_mul(0x1000)
         .and_then(|bytes| FSD_CODE_VA.checked_add(bytes)).unwrap_or(0);
     if completion != 0 && (completion < FSD_CODE_VA || completion >= image_end) {
@@ -647,6 +649,7 @@ pub(crate) unsafe fn wake_due() -> u64 {
         registration.callback,
         registration.context,
         crate::initial_system_driver_caller(),
+        ParkedWait::KeptByOwner,
     );
     settle(Delivery::Event { ticket: event.ticket }, dispatched);
     1
@@ -664,12 +667,32 @@ enum Delivery {
 /// stays Executing; the next wake continues the same pump and finishes it with its result.
 static mut PENDING: Option<(Delivery, PendingProjectionControl)> = None;
 
+/// A resumed callback runs passes of the root's own work, and those may deliver a timer turn.
+static RESUMING: AtomicBool = AtomicBool::new(false);
+
+/// `true` when a callback was unfinished: callbacks are delivered one at a time.
 unsafe fn resume_pending() -> bool {
+    if RESUMING.load(Ordering::Relaxed) { return true; }
     let Some((delivery, pending)) = (&mut *core::ptr::addr_of_mut!(PENDING)).take() else {
         return false;
     };
-    settle(delivery, pending.resume());
+    RESUMING.store(true, Ordering::Relaxed);
+    let dispatched = pending.poll();
+    RESUMING.store(false, Ordering::Relaxed);
+    settle(delivery, dispatched);
     true
+}
+
+/// Root boundary only: resume the callback once its driver's next Call is held. It may wait
+/// for a request that only the root's outer loop finishes, so no timer need be due.
+pub(super) unsafe fn redrive_pending() -> usize {
+    if ready_receive_identity().is_none() { return 0; }
+    usize::from(resume_pending())
+}
+
+pub(super) unsafe fn ready_receive_identity() -> Option<u64> {
+    (&*core::ptr::addr_of!(PENDING)).as_ref()
+        .and_then(|(_, pending)| pending.ready_wait_identity())
 }
 
 unsafe fn settle(delivery: Delivery, dispatched: ProjectionControl) {
@@ -782,7 +805,7 @@ unsafe fn wake_target_due() -> u64 {
         }
         let result = dispatch_device_projection_control_retained(
             instance_index, driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-            callback, context, crate::initial_system_driver_caller(),
+            callback, context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
         );
         settle(Delivery::Target { ticket, inst, allocation }, result);
         return 1;
@@ -801,7 +824,7 @@ unsafe fn wake_target_due() -> u64 {
         .find(|row| row.ticket == ticket).expect("pending target report").state = EventState::Executing;
     let result = dispatch_device_projection_control_retained(
         reporter_index, inst.driver_object, FSD_DISPATCH_PNP_NOTIFICATION,
-        completion, completion_context, crate::initial_system_driver_caller(),
+        completion, completion_context, crate::initial_system_driver_caller(), ParkedWait::KeptByOwner,
     );
     settle(Delivery::TargetComplete { ticket }, result);
     1

@@ -439,10 +439,10 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 8] {
         ),
         (
             ReadyNow {
-                kept_start_receive: Some(18),
+                kept_receive: Some(18),
                 ..ReadyNow::NONE
             },
-            WakeSource::KeptStartReceive,
+            WakeSource::KeptReceive,
         ),
     ]
 }
@@ -509,7 +509,7 @@ fn ready_work_polls_once_per_identity() {
             queued_settlement: ready.queued_settlement.map(|identity| identity + 1),
             ps_exit_retry: ready.ps_exit_retry.map(|identity| identity + 1),
             plain_file_restore: ready.plain_file_restore.map(|identity| identity + 1),
-            kept_start_receive: ready.kept_start_receive.map(|identity| identity + 1),
+            kept_receive: ready.kept_receive.map(|identity| identity + 1),
         };
         assert_eq!(
             wake.before_receive(epochs, progressed),

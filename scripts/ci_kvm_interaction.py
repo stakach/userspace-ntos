@@ -1234,7 +1234,11 @@ class InteractionRunner:
                                              self._search_focus_retry_deadline,
                                              self._command_prompt_retry_deadline)
                          if value is not None]
-            deadline = min(deadlines) if deadlines else self.clock() + step.wait_seconds
+            # A step that has not acted yet hands its own time and that of the steps
+            # to repeat to the second try. There is only one.
+            repeated = self.script.steps[start:self.index + 1]
+            deadline = (min(deadlines) if deadlines
+                        else self.clock() + sum(entry.wait_seconds for entry in repeated))
             # The menu's first Escape only clears a typed query; the next one closes it.
             query_typed = step.name in ("command-prompt", "command-prompt-search")
             escape = chord_batches(("esc",)) * (2 if query_typed else 1)

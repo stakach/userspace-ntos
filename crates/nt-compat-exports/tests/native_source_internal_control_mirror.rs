@@ -10,11 +10,11 @@ fn foreign_device_mirror_with_empty_major_function_routes_internal_control() {
         .split("if handler == 0 {")
         .nth(1)
         .expect("empty consumer mirror dispatch handler")
-        .split("return 0xC000_0010u32 as i32;")
+        .split("return entry.refuse(0xC000_0010u32 as i32);\n            }\n            write_unaligned(")
         .next()
         .expect("empty handler rejection");
     assert!(
-        empty_handler.contains("forward_hosted_internal_control(device, irp, next, current_location_after_forward)"),
+        empty_handler.contains("forward_hosted_internal_control(device, irp, next, current_location_after_forward, entry)"),
         "file-less internal control must route before the empty mirror handler rejects it"
     );
 }

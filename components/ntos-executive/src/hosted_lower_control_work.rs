@@ -96,7 +96,7 @@ unsafe fn work_index(instance: DriverInstance, source_irp: u64) -> Option<usize>
 }
 
 pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
-    badge: u64, target_address: u64, source_irp: u64) -> Option<i32> {
+    badge: u64, target_address: u64, source_irp: u64, capabilities: u64) -> Option<i32> {
     let Some((_, source_instance)) = instance_for_pump_channel(ch, reply_cap) else { return Some(HANDLE); };
     if hosted_driver_pump_caller_tcb(ch, reply_cap, badge).is_none() {
         return Some(HANDLE);
@@ -113,7 +113,7 @@ pub(super) unsafe fn submit(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64
     }
     if work_index(source_instance, source_irp).is_some() { return Some(BUSY); }
     let mut source = match hosted_lower_control_capture::capture(ch, reply_cap,
-        source_irp, target_address) {
+        source_irp, target_address, capabilities) {
         Ok(source) => source,
         Err(_) => return Some(INVALID),
     };
@@ -444,7 +444,8 @@ impl Work {
             }
             if let Some(terminal) = self.terminal {
                 if !self.source_published {
-                    if self.source.publish_terminal(self.answer(terminal)).is_err() {
+                    if self.source.publish_terminal(
+                        self.answer(terminal), terminal.capabilities()).is_err() {
                         return false;
                     }
                     self.source_published = true;
@@ -620,10 +621,12 @@ pub(super) unsafe fn acknowledge(ch: &crate::spawn_hosts::PumpChannel, reply_cap
 }
 
 pub(super) unsafe fn service(ch: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
-    badge: u64, operation: u64, address: u64, other: u64) -> Option<(i32, bool)> {
+    badge: u64, operation: u64, address: u64, other: u64, capabilities: u64,
+) -> Option<(i32, bool)> {
     match operation {
-        1 => submit(ch, reply_cap, badge, address, other).map(|status| (status, false)),
-        2 => acknowledge(ch, reply_cap, badge, address, other).map(|status| (status, false)),
+        1 => submit(ch, reply_cap, badge, address, other, capabilities)
+            .map(|status| (status, false)),
+        2 if capabilities == 0 => acknowledge(ch, reply_cap, badge, address, other).map(|status| (status, false)),
         _ => Some((INVALID, false)),
     }
 }

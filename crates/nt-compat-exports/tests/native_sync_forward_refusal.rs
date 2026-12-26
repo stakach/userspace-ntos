@@ -22,8 +22,22 @@ fn synchronous_forward_distinguishes_refusal_from_uncompleted_entry() {
         .split_once("\n\nunsafe fn trace_wdm_forward_call(")
         .expect("end of native sync-forward path")
         .0;
+    let refusal = SOURCE
+        .split_once("/// End a request whose forward was refused.")
+        .expect("refused forward completion")
+        .1
+        .split_once("\nunsafe fn s_iof_call_driver_with_entry(")
+        .expect("typed CallDriver entry")
+        .0;
+    let call = SOURCE
+        .split_once("extern \"win64\" fn s_iof_call_driver(")
+        .expect("CallDriver ABI")
+        .1
+        .split_once("\n}\n")
+        .expect("end of CallDriver")
+        .0;
     let fixture = format!(
-        "{SUPPORT}\n#[repr(C)]\nstruct HostedSyncForwardContext {{{forwarding}\n{CASES}"
+        "{SUPPORT}\n//{refusal}\nextern \"win64\" fn s_iof_call_driver({call}\n}}\n#[repr(C)]\nstruct HostedSyncForwardContext {{{forwarding}\n{CASES}"
     ).replace("extern \"win64\"", "extern \"C\"");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-sync-forward-refusal-{}-{}",
@@ -49,7 +63,7 @@ fn synchronous_forward_distinguishes_refusal_from_uncompleted_entry() {
         "native sync-forward fixture compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr),
     );
-    for (mode, expected_exit) in [("rejected", 0), ("entered", 99), ("inline", 0)] {
+    for (mode, expected_exit) in [("rejected", 0), ("entered", 99), ("inline", 0), ("call-driver", 0)] {
         let run = Command::new(&binary)
             .env("NT_SYNC_FORWARD_MODE", mode)
             .arg("--test-threads=1")
@@ -145,7 +159,13 @@ fn print_hex(_: u32) {}
 extern "win64" fn s_ke_initialize_event(_: u64, _: u32, _: u32) {}
 extern "win64" fn s_ke_set_event(_: u64, _: i32, _: u8) -> i32 { 0 }
 extern "win64" fn s_ke_wait_for_single_object(_: u64, _: u32, _: u8, _: u8, _: u64) -> i32 { 0 }
-extern "win64" fn s_iof_call_driver(device: u64, irp: u64) -> i32 {
+const WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET: u64 = 0x28;
+static COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Completion starts at the location that is current when it is called.
+extern "win64" fn s_io_complete_request(irp: u64, _: u64) {
+    COMPLETED.store(unsafe { read_unaligned((irp + 0xb8) as *const u64) }, Ordering::SeqCst);
+}
+fn entered_call(device: u64, irp: u64) -> i32 {
     unsafe {
         let mode = std::env::var("NT_SYNC_FORWARD_MODE").unwrap();
         if mode == "inline" {
@@ -167,12 +187,12 @@ enum ForwardEntry { RejectedBeforeDispatch, Entered }
 unsafe fn s_iof_call_driver_with_entry(
     device: u64, irp: u64, entry: &mut ForwardEntry,
 ) -> i32 {
-    if std::env::var("NT_SYNC_FORWARD_MODE").unwrap() == "rejected" {
+    if matches!(std::env::var("NT_SYNC_FORWARD_MODE").unwrap().as_str(), "rejected" | "call-driver") {
         *entry = ForwardEntry::RejectedBeforeDispatch;
         return 0x8000_0011u32 as i32;
     }
     *entry = ForwardEntry::Entered;
-    s_iof_call_driver(device, irp)
+    entered_call(device, irp)
 }
 "#;
 
@@ -191,6 +211,15 @@ fn source_irp_ownership_after_synchronous_forward() {
         std::ptr::write_bytes(current as *mut u8, 0xa5, WDM_X64_IO_STACK_LOCATION_SIZE);
         let original = std::slice::from_raw_parts(next as *const u8, WDM_X64_IO_STACK_LOCATION_SIZE)
             .to_vec();
+        if mode == "call-driver" {
+            let refused = 0x8000_0011u32 as i32;
+            assert_eq!(s_iof_call_driver(0x1234, irp), refused);
+            assert_eq!(COMPLETED.load(Ordering::SeqCst), next, "the lower location is completed");
+            assert_eq!(read_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *const u8), 2);
+            assert_eq!(read_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *const u64), 0x1234);
+            assert_eq!(read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32), refused);
+            return;
+        }
         let returned = s_io_forward_irp_synchronously(0x1234, irp);
         if mode == "rejected" {
             assert_eq!(returned, 0, "the lower dispatch was never entered");

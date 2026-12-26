@@ -3094,12 +3094,22 @@ pub(super) unsafe fn plain_restore_ready_identity() -> Option<u64> {
         if !owner.live_route() || pump.continuation.child_work_ready()
             || pump.continuation.awaiting_own_wake()
         { return None; }
-        let generation = pump.continuation.ready_scheduler_restore_generation()?;
+        let generation = pump.continuation.ready_continuation_identity()?;
         // Mix the retained row and ticket without depending on the Vec's swap-remove order.
         // A no-effect resume retains the same ticket; neither its retry count nor time is a wake.
         Some([owner.id, irp.raw(), generation].into_iter().fold(0xcbf2_9ce4_8422_2325u64,
             |hash, value| (hash ^ value).wrapping_mul(0x100_0000_01b3)))
     }).reduce(u64::wrapping_add)
+}
+
+/// The held waits of plain rows, for the root's report before it blocks.
+pub(super) unsafe fn held_wait_receipts(visit: &mut dyn FnMut(u64, [u64; 9])) {
+    for owner in rows().iter() {
+        let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { continue };
+        if let Some(receipt) = pump.continuation.held_wait_receipt() {
+            visit(owner.irp_id.map_or(0, |irp| irp.raw()), receipt);
+        }
+    }
 }
 
 /// Root boundary only: continue each ordinary row's kept pump once (#420). A return stays in
