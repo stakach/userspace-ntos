@@ -1,6 +1,66 @@
 //! Ps provider requests use one canonical manager before and after live-handler transfer.
 
 use super::*;
+use nt_process::native_handle::{NativeHandleCaller, PsHandleType};
+use nt_types::AccessMode;
+
+/// What `ObReferenceObjectByHandle` asks of a Process or Thread handle, in one message word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandleReference {
+    /// `None` accepts either type.
+    pub expected: Option<PsHandleType>,
+    pub mode: AccessMode,
+    pub desired_access: u32,
+}
+
+impl HandleReference {
+    pub(crate) fn encode(self) -> u64 {
+        let expected = match self.expected {
+            None => 0,
+            Some(PsHandleType::Process) => 1,
+            Some(PsHandleType::Thread) => 2,
+        };
+        let user = u64::from(self.mode == AccessMode::UserMode);
+        u64::from(self.desired_access) | expected << 32 | user << 34
+    }
+
+    fn decode(word: u64) -> Option<Self> {
+        let expected = match (word >> 32) & 3 {
+            0 => None,
+            1 => Some(PsHandleType::Process),
+            2 => Some(PsHandleType::Thread),
+            _ => return None,
+        };
+        let mode = match word >> 34 {
+            0 => AccessMode::KernelMode,
+            1 => AccessMode::UserMode,
+            _ => return None,
+        };
+        Some(Self { expected, mode, desired_access: word as u32 })
+    }
+}
+
+/// Reference the Process or Thread a handle of `caller` names. Replies with the body, the granted
+/// access and the handle's attributes; the provider releases the pointer it was given.
+pub(crate) fn reference_handle(
+    pm: &mut nt_process::ProcessManager,
+    caller: NativeHandleCaller,
+    handle: u64,
+    request: u64,
+    mut project: impl FnMut(&nt_process::ProcessManager, u64) -> Result<(), u32>,
+) -> Result<(u64, u64, u64), u32> {
+    let request = HandleReference::decode(request).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+    let reference = pm.reference_native_ps_handle(
+        caller.restricted_to(request.mode),
+        handle,
+        request.expected,
+        request.desired_access,
+    )?;
+    let information = reference.information();
+    let (body, _) = project_reference(pm, reference.into_body()?, 0, &mut project)?;
+    let granted = information.granted_access.unwrap_or(u32::MAX);
+    Ok((body, u64::from(granted), u64::from(information.attributes)))
+}
 
 /// The enclosing pump authenticates the caller before entering this request decoder. No borrowed
 /// manager state crosses provider IPC; yielding below only yields the executive's physical TCB.

@@ -8871,6 +8871,20 @@ pub(crate) unsafe fn service_win32k_ps_request(
         });
         return (result.err().unwrap_or(0) as i32, 0, 0, 0);
     }
+    if op == win32k_subsystem::W32_PS_OP_REFERENCE_HANDLE {
+        let referenced = provider_ps_projection::authenticated_target(channel).and_then(|target| {
+            let caller = provider_registry_caller::resolve(channel)?;
+            with_provider_process_manager(|pm| {
+                provider_ps::reference_handle(pm, caller, object, value, |pm, body| {
+                    provider_ps_projection::grant(target, pm, body)
+                })
+            })
+        });
+        return match referenced {
+            Ok((body, granted, attributes)) => (0, body, granted, attributes),
+            Err(status) => (status as i32, 0, 0, 0),
+        };
+    }
     if let Some(caller) = channel.kernel_caller {
         return kernel_provider_activation::service_ps(channel, caller, op, object, value);
     }

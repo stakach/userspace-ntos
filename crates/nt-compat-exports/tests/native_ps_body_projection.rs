@@ -701,3 +701,56 @@ fn returned_ethread_projects_its_validated_published_process_before_thread_body(
         "acknowledge owning EPROCESS before publishing ETHREAD with embedded process pointer"
     );
 }
+
+#[test]
+fn a_thread_handle_of_the_caller_gives_its_body_with_one_reference() {
+    use nt_process::native_handle::{PsHandleType, STATUS_OBJECT_TYPE_MISMATCH};
+    use nt_types::AccessMode;
+    let (mut pm, _, other_pid, other_tid) = fixture();
+    let system = pm.create_process("System", None, None);
+    let system_thread = pm.create_thread(system, 0, 0, true).unwrap();
+    pm.designate_initial_system(system, system_thread).unwrap();
+    let owner = pm.create_process("csrss.exe", None, None);
+    let owner_thread = pm.create_thread(owner, 0, 0, false).unwrap();
+    let lifetime = pm.thread_lifetime(owner_thread).unwrap();
+    let caller = pm.capture_native_handle_caller(lifetime, AccessMode::KernelMode).unwrap();
+    let thread_handle = u64::from(pm
+        .insert_handle(owner, nt_process::HandleObject::Thread(other_tid), 0x20).unwrap());
+    let process_handle = u64::from(pm
+        .insert_handle(owner, nt_process::HandleObject::Process(other_pid), 0x400).unwrap());
+    let before = thread_references(&pm, other_tid);
+    let word = |expected, mode, desired_access| {
+        provider_ps::HandleReference { expected, mode, desired_access }.encode()
+    };
+    let (thread, user) = (Some(PsHandleType::Thread), AccessMode::UserMode);
+
+    for expected in [thread, None] {
+        assert_eq!(
+            provider_ps::reference_handle(&mut pm, caller, thread_handle,
+                word(expected, user, 0x20), |_, body| { assert_eq!(body, 0x4000); Ok(()) }),
+            Ok((0x4000, 0x20, 0))
+        );
+    }
+    assert_eq!(thread_references(&pm, other_tid), before + 2, "the provider owns each reference");
+
+    let refused = |_: &nt_process::ProcessManager, _| -> Result<(), u32> { panic!("not resolved") };
+    for (handle, request, status) in [
+        (process_handle, word(thread, user, 0), STATUS_OBJECT_TYPE_MISMATCH),
+        (thread_handle, word(thread, user, 0x21), nt_process::STATUS_ACCESS_DENIED),
+        (0x7ff0, word(thread, user, 0), nt_process::STATUS_INVALID_HANDLE),
+        (thread_handle, 3 << 32, nt_process::STATUS_INVALID_PARAMETER),
+        (thread_handle, 1 << 35, nt_process::STATUS_INVALID_PARAMETER),
+    ] {
+        assert_eq!(
+            provider_ps::reference_handle(&mut pm, caller, handle, request, refused),
+            Err(status)
+        );
+    }
+    // Kernel mode is not limited by the handle's access. A failed projection keeps no reference.
+    let kernel = word(thread, AccessMode::KernelMode, u32::MAX);
+    assert_eq!(
+        provider_ps::reference_handle(&mut pm, caller, thread_handle, kernel, |_, _| Err(5)),
+        Err(5)
+    );
+    assert_eq!(thread_references(&pm, other_tid), before + 2);
+}
