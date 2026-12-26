@@ -6354,19 +6354,20 @@ unsafe fn component_pump_loop(
         } else if label == crate::driver_launch::FSD_SERVICE_ROOT_PDO_PNP_LABEL
             && ch.caps.kind == ReqKind::Irp
         {
-            let (status, handled) = crate::driver_launch::service_hosted_root_pdo_pnp(
+            let (status, kind) = crate::driver_launch::service_hosted_root_pdo_pnp(
                 ch,
                 msg.m0,
                 msg.m1 as u8,
                 *reply_cap,
-            );
+            )
+            .to_words();
             pump_reply_recv4_into!(
                 ch,
                 *reply_cap,
                 msg,
                 2,
-                status as u32 as u64,
-                handled as u64,
+                status,
+                kind,
                 0,
                 0
             );

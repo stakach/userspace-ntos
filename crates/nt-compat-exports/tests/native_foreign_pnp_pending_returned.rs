@@ -13,7 +13,7 @@ fn accepted_pending_foreign_start_marks_the_unwound_lower_frame() {
         .split_once("if foreign != 0 {")
         .expect("foreign PDO START path")
         .1
-        .split_once("let (_, result, handled")
+        .split_once("let (_, result, kind")
         .expect("root PDO fallback")
         .0;
     let accepted = foreign
