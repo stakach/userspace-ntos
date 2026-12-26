@@ -10,12 +10,6 @@ struct SessionCursorRecord {
 }
 
 #[derive(Clone, Copy)]
-struct SessionBuiltinClassRecord {
-    key: nt_kernel_exec::user_class::BuiltinClassKey,
-    atom: u16,
-}
-
-#[derive(Clone, Copy)]
 struct SessionAtomNameRecord {
     atom: u16,
     len: u16,
@@ -31,12 +25,6 @@ struct Win32kSessionRuntimeState {
     cursor_promotions: u64,
     userinit_cursor_hits: u64,
     userinit_cursor_handle: u64,
-    builtin_class_records: Vec<SessionBuiltinClassRecord>,
-    builtin_classes_observed: u64,
-    userinit_builtin_class_hits: u64,
-    userinit_builtin_class_misses: u64,
-    userinit_builtin_class_mask: u64,
-    userinit_dialog_class_atom: u64,
     class_atom_name_records: Vec<SessionAtomNameRecord>,
     class_atom_names_observed: u64,
     class_atom_name_serves: u64,
@@ -54,12 +42,6 @@ impl Win32kSessionRuntimeState {
             cursor_promotions: 0,
             userinit_cursor_hits: 0,
             userinit_cursor_handle: 0,
-            builtin_class_records: Vec::new(),
-            builtin_classes_observed: 0,
-            userinit_builtin_class_hits: 0,
-            userinit_builtin_class_misses: 0,
-            userinit_builtin_class_mask: 0,
-            userinit_dialog_class_atom: 0,
             class_atom_name_records: Vec::new(),
             class_atom_names_observed: 0,
             class_atom_name_serves: 0,
@@ -77,12 +59,6 @@ impl Win32kSessionRuntimeState {
         self.cursor_promotions = 0;
         self.userinit_cursor_hits = 0;
         self.userinit_cursor_handle = 0;
-        self.builtin_class_records.clear();
-        self.builtin_classes_observed = 0;
-        self.userinit_builtin_class_hits = 0;
-        self.userinit_builtin_class_misses = 0;
-        self.userinit_builtin_class_mask = 0;
-        self.userinit_dialog_class_atom = 0;
         self.class_atom_name_records.clear();
         self.class_atom_names_observed = 0;
         self.class_atom_name_serves = 0;
@@ -162,51 +138,6 @@ impl Win32kSessionRuntimeState {
         self.userinit_cursor_handle = handle as u64;
     }
 
-    fn observe_builtin_class(
-        &mut self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-        atom: u16,
-    ) {
-        if atom == 0 {
-            return;
-        }
-        self.builtin_classes_observed = self.builtin_classes_observed.saturating_add(1);
-        for record in self.builtin_class_records.iter_mut() {
-            if record.key.same_identity(key) {
-                record.atom = atom;
-                return;
-            }
-        }
-        if self.builtin_class_records.try_reserve_exact(1).is_ok() {
-            self.builtin_class_records
-                .push(SessionBuiltinClassRecord { key: *key, atom });
-        }
-    }
-
-    fn lookup_builtin_class(
-        &self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-    ) -> Option<u16> {
-        self.builtin_class_records
-            .iter()
-            .find(|record| record.atom != 0 && record.key.same_identity(key))
-            .map(|record| record.atom)
-    }
-
-    fn record_userinit_builtin_class_hit(&mut self, fn_id: u32, atom: u16) {
-        self.userinit_builtin_class_hits = self.userinit_builtin_class_hits.saturating_add(1);
-        if (0x02a1..=0x02aa).contains(&fn_id) {
-            self.userinit_builtin_class_mask |= 1u64 << (fn_id - 0x02a1);
-        }
-        if fn_id == 0x02a4 {
-            self.userinit_dialog_class_atom = atom as u64;
-        }
-    }
-
-    fn record_userinit_builtin_class_miss(&mut self) {
-        self.userinit_builtin_class_misses = self.userinit_builtin_class_misses.saturating_add(1);
-    }
-
     fn observe_class_atom_name(&mut self, atom: u16, units: &[u16]) -> bool {
         let observed = atom != 0
             && !units.is_empty()
@@ -280,16 +211,11 @@ pub(crate) struct Win32kSessionRuntime {
     state: *mut Win32kSessionRuntimeState,
 }
 
-pub(crate) struct Win32kSessionCursorClassCounters {
+pub(crate) struct Win32kSessionCursorCounters {
     pub(crate) cursor_identities_observed: u64,
     pub(crate) cursor_promotions: u64,
     pub(crate) userinit_cursor_hits: u64,
     pub(crate) userinit_cursor_handle: u64,
-    pub(crate) builtin_classes_observed: u64,
-    pub(crate) userinit_builtin_class_hits: u64,
-    pub(crate) userinit_builtin_class_misses: u64,
-    pub(crate) userinit_builtin_class_mask: u64,
-    pub(crate) userinit_dialog_class_atom: u64,
 }
 
 pub(crate) struct Win32kSessionAtomNameCounters {
@@ -339,33 +265,6 @@ impl Win32kSessionRuntime {
         unsafe { (&mut *self.state).record_userinit_cursor_hit(handle) };
     }
 
-    pub(crate) fn observe_builtin_class(
-        &mut self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-        atom: u16,
-    ) {
-        // SAFETY: this wrapper is the sole mutable owner while its handler is live.
-        unsafe { (&mut *self.state).observe_builtin_class(key, atom) };
-    }
-
-    pub(crate) fn lookup_builtin_class(
-        &mut self,
-        key: &nt_kernel_exec::user_class::BuiltinClassKey,
-    ) -> Option<u16> {
-        // SAFETY: this wrapper is the sole mutable owner while its handler is live.
-        unsafe { (&mut *self.state).lookup_builtin_class(key) }
-    }
-
-    pub(crate) fn record_userinit_builtin_class_hit(&mut self, fn_id: u32, atom: u16) {
-        // SAFETY: this wrapper is the sole mutable owner while its handler is live.
-        unsafe { (&mut *self.state).record_userinit_builtin_class_hit(fn_id, atom) };
-    }
-
-    pub(crate) fn record_userinit_builtin_class_miss(&mut self) {
-        // SAFETY: this wrapper is the sole mutable owner while its handler is live.
-        unsafe { (&mut *self.state).record_userinit_builtin_class_miss() };
-    }
-
     pub(crate) fn observe_class_atom_name(&mut self, atom: u16, units: &[u16]) -> bool {
         // SAFETY: this wrapper is the sole mutable owner while its handler is live.
         unsafe { (&mut *self.state).observe_class_atom_name(atom, units) }
@@ -395,32 +294,22 @@ pub(crate) fn win32k_session_stock_counters() -> u64 {
     }
 }
 
-pub(crate) fn win32k_session_cursor_class_counters() -> Win32kSessionCursorClassCounters {
+pub(crate) fn win32k_session_cursor_counters() -> Win32kSessionCursorCounters {
     // SAFETY: post-loop gates run after `service_sec_image` quiesces; there is no concurrent writer.
     unsafe {
         let Some(state) = win32k_session_runtime_ref() else {
-            return Win32kSessionCursorClassCounters {
+            return Win32kSessionCursorCounters {
                 cursor_identities_observed: 0,
                 cursor_promotions: 0,
                 userinit_cursor_hits: 0,
                 userinit_cursor_handle: 0,
-                builtin_classes_observed: 0,
-                userinit_builtin_class_hits: 0,
-                userinit_builtin_class_misses: 0,
-                userinit_builtin_class_mask: 0,
-                userinit_dialog_class_atom: 0,
             };
         };
-        Win32kSessionCursorClassCounters {
+        Win32kSessionCursorCounters {
             cursor_identities_observed: state.cursor_identities_observed,
             cursor_promotions: state.cursor_promotions,
             userinit_cursor_hits: state.userinit_cursor_hits,
             userinit_cursor_handle: state.userinit_cursor_handle,
-            builtin_classes_observed: state.builtin_classes_observed,
-            userinit_builtin_class_hits: state.userinit_builtin_class_hits,
-            userinit_builtin_class_misses: state.userinit_builtin_class_misses,
-            userinit_builtin_class_mask: state.userinit_builtin_class_mask,
-            userinit_dialog_class_atom: state.userinit_dialog_class_atom,
         }
     }
 }

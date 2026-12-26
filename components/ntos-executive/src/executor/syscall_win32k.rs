@@ -3087,33 +3087,9 @@ pub(super) unsafe fn syscall_win32k_route(
     } else {
         None
     };
-    let builtin_class_args = if lp.msg.m0 == 0x10b4
-        && !register_class_probe_failed
-        && register_class_stack_arg_count == register_class_stack_args.len()
-    {
-        Some((
-            register_class_stack_args[0] as u32,
-            register_class_stack_args[1] as u32,
-        ))
-    } else {
-        None
-    };
-    let builtin_class_attempt = builtin_class_args.is_some_and(|(fn_id, flags)| {
-        (nt_kernel_exec::user_class::FNID_BUILTIN_FIRST
-            ..=nt_kernel_exec::user_class::FNID_BUILTIN_LAST)
-            .contains(&fn_id)
-            && flags == 0
-    });
-    let builtin_class_key = builtin_class_args.and_then(|(fn_id, flags)| {
-        let graph = register_class_graph?;
-        let (name, version) = register_class_strings?;
-        capture_builtin_class_key(graph, name, version, fn_id, flags)
-    });
     let registered_class_atom_name = if lp.msg.m0 == 0x10b4 && !register_class_probe_failed {
         register_class_strings.and_then(|(name, _)| {
-            staged_class_name_identity(
-                name.desc, name.desc + 0x20, RC_ARG_BUF_CAP, false,
-            ).and_then(|(_, atom_name)| atom_name)
+            staged_class_atom_name(name.desc, name.desc + 0x20, RC_ARG_BUF_CAP)
         })
     } else {
         None
@@ -3328,27 +3304,6 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b"\n");
         }
     }
-    let session_builtin_class_atom = if lp.msg.m0 == 0x10b4 && builtin_class_attempt {
-        builtin_class_key
-            .as_ref()
-            .and_then(|key| nt_handler.lookup_builtin_class_atom(key))
-    } else {
-        None
-    };
-    if let Some(atom) = session_builtin_class_atom {
-        let n = SESSION_BUILTIN_CLASS_SERVE_TRACE.fetch_add(1, Ordering::Relaxed);
-        if n < 32 {
-            print_str(b"[win32k-session] ");
-            print_str(win32k_client_label(&nt_handler, pi));
-            print_str(b" NtUserRegisterClassExWOW builtin atom=0x");
-            print_hex(atom as u32);
-            if let Some(key) = builtin_class_key.as_ref() {
-                print_str(b" fnid=0x");
-                print_hex(key.fn_id());
-            }
-            print_str(b"\n");
-        }
-    }
     let session_atom_name_chars = if lp.msg.m0 == 0x10ad {
         get_atom_name_capture.and_then(|capture| {
             stage_session_atom_name(&mut nt_handler, a0 as u16, capture)
@@ -3421,8 +3376,6 @@ pub(super) unsafe fn syscall_win32k_route(
         (0, true)
     } else if let Some(handle) = session_cursor_hit {
         (handle as u64, true)
-    } else if let Some(atom) = session_builtin_class_atom {
-        (atom as u64, true)
     } else if let Some(chars) = session_atom_name_chars {
         (chars, true)
     } else if find_cursor_icon_probe_failed {
@@ -4775,15 +4728,6 @@ pub(super) unsafe fn syscall_win32k_route(
         if lp.msg.m0 == 0x103d && st != 0 {
             nt_handler.record_userinit_global_cursor_hit(st as u32);
         }
-        if lp.msg.m0 == 0x10b4 && builtin_class_attempt {
-            if registered_atom != 0 {
-                if let Some((fn_id, _)) = builtin_class_args {
-                    nt_handler.record_userinit_builtin_class_hit(fn_id, registered_atom);
-                }
-            } else {
-                nt_handler.record_userinit_builtin_class_miss();
-            }
-        }
     }
     if ok
         && !sc.redirected_user_callback
@@ -4815,11 +4759,6 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         } else if lp.msg.m0 == 0x1283 && st != 0 {
             nt_handler.promote_global_cursor(a0 as u32);
-        }
-        if lp.msg.m0 == 0x10b4 && registered_atom != 0 {
-            if let Some(key) = builtin_class_key.as_ref() {
-                nt_handler.observe_builtin_class_atom(key, registered_atom);
-            }
         }
     }
     if has_buf && ok && st == 0 && !sc.redirected_user_callback {

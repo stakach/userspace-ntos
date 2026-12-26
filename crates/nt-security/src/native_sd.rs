@@ -38,7 +38,8 @@ pub use public_default_security::public_default_security_descriptor;
 #[path = "device_object_security.rs"]
 mod device_object_security;
 pub use device_object_security::{
-    assign_device_security, authorize_device_open, default_device_security_descriptor, SYSTEM_VOLUME_FOLDER_DESCRIPTOR,
+    assign_device_security, authorize_device_open, default_device_security_descriptor,
+    kernel_file_access, SYSTEM_VOLUME_FOLDER_DESCRIPTOR,
     DeviceOpenTarget,
 };
 #[path = "device_sddl.rs"]

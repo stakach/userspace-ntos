@@ -129,3 +129,10 @@ fn the_system_volume_folder_is_open_to_the_system_only() {
     let user = AccessToken::user(1001);
     assert_eq!(open(&user, &descriptor, device(OTHER_TYPE), GENERIC_READ), DENIED);
 }
+
+#[test]
+fn a_kernel_mode_file_handle_gets_every_right_it_asks_for() {
+    assert_eq!(kernel_file_access(GENERIC_READ), FILE_READ);
+    assert_eq!(kernel_file_access(MAXIMUM_ALLOWED), FILE_ALL);
+    assert_eq!(kernel_file_access(0), 0);
+}

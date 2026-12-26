@@ -86,9 +86,52 @@ fn class_guid(snapshot: &HiveKeySnapshot) -> Result<String, i32> {
     ))
 }
 
+/// How well a package serves a device: the lowest score wins, then the newest date, then the
+/// highest version.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PackageRank {
+    score: u32,
+    driver: core::cmp::Reverse<(u64, u64)>,
+}
+
+impl PackageRank {
+    fn new(feature_score: u8, package: &HiveKeySnapshot) -> Self {
+        let value = |name: &str, value_type: u32| {
+            package
+                .values
+                .iter()
+                .find(|value| {
+                    value.value_type == value_type && value.name.eq_ignore_ascii_case(name)
+                })
+                .map(|value| value.data.as_slice())
+        };
+        // A package that carries no signer score ranks as unsigned.
+        let signer = value("SignerScore", 4)
+            .and_then(|data| data.try_into().ok())
+            .map_or(0xFF00_0000, u32::from_le_bytes);
+        let signer = if signer & 0xF000_0000 != 0 {
+            signer & 0xFF00_0000
+        } else {
+            0
+        };
+        // The driver date and version follow the setup-class GUID.
+        let number = |range| {
+            value("Version", 3)
+                .and_then(|data| data.get(range))
+                .and_then(|data: &[u8]| data.try_into().ok())
+                .map_or(0, u64::from_le_bytes)
+        };
+        Self {
+            score: signer | u32::from(feature_score) << 16,
+            driver: core::cmp::Reverse((number(24..32), number(32..40))),
+        }
+    }
+}
+
 /// Follow the exact DeviceIds → INF → package descriptor → configuration chain.
-/// A missing device ID or descriptor is not an installed binding; malformed or ambiguous
-/// installed policy is an error rather than a reason to guess a service.
+/// A missing device ID or descriptor is not an installed binding. Several packages may claim one
+/// ID; the best ranked is chosen, and the first INF listed wins an exact tie. Malformed policy is
+/// an error rather than a reason to guess a service.
 pub fn resolve_driver_database_binding<F>(
     id: &str,
     expected_generation: u64,
@@ -108,11 +151,12 @@ where
     };
     let packages_path = format!(r"{}\DriverPackages", ROOT);
     let packages = checked_snapshot(lookup(&packages_path)?, &packages_path, expected_generation)?;
-    let mut selected = None;
+    let mut selected: Option<(PackageRank, CriticalDeviceBinding)> = None;
     for inf in &device.values {
         if inf.value_type != 3 || inf.data.is_empty() || !valid_component(&inf.name) {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        let feature_score = inf.data.get(1).copied().unwrap_or(u8::MAX);
         for package in &packages.subkeys {
             let name = package.name.as_str();
             if !name
@@ -141,16 +185,17 @@ where
                 checked_snapshot(lookup(&config_path)?, &config_path, expected_generation)?;
             let package =
                 checked_snapshot(lookup(&package_path)?, &package_path, expected_generation)?;
+            let rank = PackageRank::new(feature_score, &package);
             let binding = CriticalDeviceBinding {
                 mount_generation: expected_generation,
                 matched_id: String::from(id),
                 class_guid: class_guid(&package)?,
                 service_name: optional_string(&config, "Service")?,
             };
-            if selected.replace(binding).is_some() {
-                return Err(STATUS_INVALID_PARAMETER);
+            if selected.as_ref().is_none_or(|(best, _)| rank < *best) {
+                selected = Some((rank, binding));
             }
         }
     }
-    Ok(selected)
+    Ok(selected.map(|(_, binding)| binding))
 }

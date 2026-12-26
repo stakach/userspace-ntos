@@ -21,7 +21,6 @@ pub(crate) enum BootRegistryStage {
     AcpiRoot,
     TimeZone,
     Locale,
-    Network,
     Print,
 }
 

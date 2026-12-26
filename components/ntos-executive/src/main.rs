@@ -4306,7 +4306,7 @@ fn userinit_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     let explorer_attempts = USERINIT_EXPLORER_IMAGE_ATTEMPTS.load(Ordering::Relaxed);
     let wallpaper_spi_captures = USERINIT_WALLPAPER_SPI_CAPTURES.load(Ordering::Relaxed);
     let gdi_mapped = userinit.map_or(0, |receipt| receipt.gui_count(DesktopGuiFact::GdiMapped));
-    let cursor_class = win32k_session_cursor_class_counters();
+    let cursors = win32k_session_cursor_counters();
     let atom_names = win32k_session_atom_name_counters();
     let stock_observed = win32k_session_stock_counters();
     let (font_seeds, font_successes, font_failures) = win32k_subsystem::client_system_font_proofs();
@@ -4335,25 +4335,15 @@ fn userinit_image_pipeline_spec(passed: &mut u64, report: &DesktopAcceptanceRepo
     print_str(b" gdi-mapped=");
     print_u64(gdi_mapped);
     print_str(b" cursor-identities=");
-    print_u64(cursor_class.cursor_identities_observed);
+    print_u64(cursors.cursor_identities_observed);
     print_str(b" promotions=");
-    print_u64(cursor_class.cursor_promotions);
+    print_u64(cursors.cursor_promotions);
     print_str(b" cache-hits=");
-    print_u64(cursor_class.userinit_cursor_hits);
+    print_u64(cursors.userinit_cursor_hits);
     print_str(b" cursor=0x");
-    print_hex(cursor_class.userinit_cursor_handle as u32);
-    print_str(b" classes-observed=");
-    print_u64(cursor_class.builtin_classes_observed);
+    print_hex(cursors.userinit_cursor_handle as u32);
     print_str(b" gdi-stock-observed=");
     print_u64(stock_observed);
-    print_str(b" class-hits/misses=");
-    print_u64(cursor_class.userinit_builtin_class_hits);
-    print_str(b"/");
-    print_u64(cursor_class.userinit_builtin_class_misses);
-    print_str(b" class-mask=0x");
-    print_hex(cursor_class.userinit_builtin_class_mask as u32);
-    print_str(b" dialog-atom=0x");
-    print_hex(cursor_class.userinit_dialog_class_atom as u32);
     print_str(b" class-atom-names=");
     print_u64(atom_names.class_atom_names_observed);
     print_str(b" atom-name-session-serves/failures=");
@@ -15965,22 +15955,6 @@ pub(crate) unsafe fn config_manager_query_pnp(
         .as_mut()
         .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
     let snapshot = client.query_pnp(query_kind, selector, instance, auxiliary)?;
-    if snapshot.mount_generation != expected_generation {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(snapshot)
-}
-
-pub(crate) unsafe fn config_manager_query_network_adapter_plan(
-) -> Result<nt_config_client::NetworkAdapterPlanSnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_network_adapter_plan()?;
     if snapshot.mount_generation != expected_generation {
         return Err(CONFIG_STATUS_DEVICE_NOT_READY);
     }

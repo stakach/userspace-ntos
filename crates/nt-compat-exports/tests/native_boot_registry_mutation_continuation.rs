@@ -81,9 +81,8 @@ fn bootstrap_ack_barriers_keep_acpi_before_driver_plan_and_setup_in_order() {
     let setup = &setup[activation..];
     let timezone = setup.find("provision_reactos_time_zone_setup()").unwrap();
     let locale = setup.find("provision_default_user_locale()").unwrap();
-    let network = setup.find("provision_reactos_network_setup()").unwrap();
     let print = setup.find("provision_reactos_print_setup()").unwrap();
-    assert!(timezone < locale && locale < network && network < print,
+    assert!(timezone < locale && locale < print,
         "boot setup stages must use fresh CM generations in their original order");
 }
 
@@ -180,8 +179,6 @@ fn setup_cm_stage_driver_cannot_reenter_the_handler_constructor() {
 fn required_setup_collection_refusal_cannot_advance_to_later_stages() {
     let setup = source("exec_handler.rs");
     for (stage, end, marker) in [
-        ("fn provision_reactos_network_setup(", "fn provision_reactos_explorer_shell_com_classes(",
-            "[network-setup] SYSTEM mutation collection rejected a non-SYSTEM path"),
         ("fn provision_reactos_print_setup(", "fn provision_default_user_shell_folders(",
             "[print-setup] SYSTEM mutation collection rejected a non-SYSTEM path"),
     ] {
@@ -317,4 +314,13 @@ fn empty_durable_preparation_commits_without_a_storage_writer() {
     assert!(owner.contains("cm_mutation_transport::commit(prepared)")
         && owner.contains("cm_mutation_transport::acknowledge(receipt)"),
         "CM retains and acknowledges the exact semantic publication");
+}
+
+#[test]
+fn the_executive_writes_no_network_configuration() {
+    let setup = source("exec_handler.rs");
+    for invented in ["network_setup", "network_adapter", "[network-setup]"] {
+        assert!(!setup.contains(invented),
+            "LiberNT's class installer owns the network keys; the executive must not write them: {invented}");
+    }
 }

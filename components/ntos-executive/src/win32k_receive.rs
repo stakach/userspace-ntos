@@ -890,6 +890,9 @@ pub(crate) unsafe fn prepare_receive_yield(
         || channel.kernel_caller.is_some()
         || channel.caps.kind != crate::spawn_hosts::ReqKind::Syscall
         || crate::writable_fs::volume_owner::owns_volume()
+        // The child runs only on the service loop. Under a frame waiting above it, this
+        // provider keeps receiving instead: a parked parent would outlast that wait (#1163).
+        || !crate::component_resume::hosted_thread_admissible()
     {
         return Ok(None);
     }

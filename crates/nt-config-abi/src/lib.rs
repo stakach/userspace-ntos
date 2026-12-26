@@ -67,9 +67,6 @@ pub const CM_PNP_QUERY_SNAPSHOT_MAGIC: u32 = 0x5150_4D43; // `CMPQ`
 pub const CM_PNP_QUERY_SNAPSHOT_VERSION: u16 = 1;
 pub const CM_PNP_QUERY_SNAPSHOT_HEADER_BYTES: usize = 24;
 pub const CM_MAX_PNP_AUX_BYTES: usize = 16;
-pub const CM_NETWORK_PLAN_SNAPSHOT_MAGIC: u32 = 0x504E_4D43; // `CMNP`
-pub const CM_NETWORK_PLAN_SNAPSHOT_VERSION: u16 = 1;
-pub const CM_NETWORK_PLAN_SNAPSHOT_HEADER_BYTES: usize = 24;
 /// Maximum payload carried by one device-action completion frame.
 pub const CM_DEVICE_ACTION_CHUNK_BYTES: usize = 4096;
 pub const CM_DEVICE_ACTION_SNAPSHOT_MAGIC: u32 = 0x4144_4D43; // `CMDA`
@@ -123,8 +120,6 @@ pub mod opcode {
     pub const CM_OP_QUERY_WIN32_SERVICE_PLAN: u16 = 0x2153;
     /// Return one immutable, generation-bound semantic PnP query snapshot.
     pub const CM_OP_QUERY_PNP: u16 = 0x2154;
-    /// Return one immutable, generation-bound installed network-adapter binding plan.
-    pub const CM_OP_QUERY_NETWORK_PLAN: u16 = 0x2155;
     /// Apply one generation-checked atomic mutation journal to the mounted SYSTEM hive.
     pub const CM_OP_MUTATE_SYSTEM_HIVE: u16 = 0x2156;
     /// Resolve a mounted SYSTEM path without acquiring a key lease.
@@ -390,10 +385,6 @@ pub mod device_action_kind {
 pub mod device_action_service {
     pub const ABSENT: u16 = 0;
     pub const PRESENT: u16 = 1;
-}
-
-pub mod network_plan_kind {
-    pub const ADAPTER_BINDINGS: u16 = 1;
 }
 
 /// Mount identifiers carried by mounted-hive operations.
@@ -1328,7 +1319,6 @@ mod tests {
         assert_eq!(opcode::CM_OP_QUERY_LAUNCH_PLAN, 0x2152);
         assert_eq!(opcode::CM_OP_QUERY_WIN32_SERVICE_PLAN, 0x2153);
         assert_eq!(opcode::CM_OP_QUERY_PNP, 0x2154);
-        assert_eq!(opcode::CM_OP_QUERY_NETWORK_PLAN, 0x2155);
         assert_eq!(opcode::CM_OP_RESOLVE_SYSTEM_HIVE_PATH, 0x2157);
         assert_eq!(opcode::CM_OP_QUERY_LEASED_HIVE_KEY, 0x2158);
         assert_eq!(opcode::CM_OP_QUERY_LEASED_HIVE_RECORD, 0x2159);
