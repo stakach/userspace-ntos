@@ -596,10 +596,8 @@ impl RootTurnPump {
         self.retry_once()
     }
 
-    /// The wait this pump can leave now: its provider's next Call is already held.
-    pub(crate) unsafe fn ready_wait_identity(&self) -> Option<u64> {
-        self.pump.ready_service_wait().map(component_scheduler::service_wait_identity)
-    }
+    /// What this pump could continue now, as one number that changes with its progress.
+    pub(crate) unsafe fn ready_identity(&self) -> Option<u64> { self.pump.ready_identity() }
 
     unsafe fn retry_once(self) -> RootTurnProgress {
         if matches!(self.pump, HostedPumpRestore::WallRetained { .. }) {
@@ -698,6 +696,25 @@ pub(in crate::driver_launch) unsafe fn settle_at_root(
             // No lane was running, so the pump's park found no parent to hold.
             assert!(!unfinished.has_outer_parent(), "a root row's pump parked no lane");
             await_root(unfinished)
+        }
+    }
+}
+
+/// The same for a row that keeps its pump and continues it from later root passes. It never
+/// waits in this frame, so the pump may wait for work that only the root's outer loop runs.
+pub(in crate::driver_launch) unsafe fn keep_at_root(
+    _row: &RootRow, pump: HostedPumpRestore,
+) -> RootTurnProgress {
+    match pump {
+        HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
+            RootTurnProgress::Finished(result),
+        HostedPumpRestore::Retained { result, ticket, .. } => {
+            crate::spawn_hosts::defer_reply_until_ticket_restored(ticket);
+            RootTurnProgress::Finished(result)
+        }
+        unfinished => {
+            assert!(!unfinished.has_outer_parent(), "a root row's pump parked no lane");
+            RootTurnProgress::Pending(RootTurnPump { pump: unfinished })
         }
     }
 }
