@@ -30,7 +30,9 @@ const SH_HOSTED_CURRENT_IRQL: u64 = 0x990;
 const FSD_WORKER_KPCR_OFFSET: u64 = 0x1000;
 static mut MEMORY: [[u8; 0x4000]; 3] = [[0; 0x4000]; 3];
 fn page(n: usize) -> u64 { unsafe { std::ptr::addr_of!(MEMORY[n]) as u64 } }
-fn hosted_worker_exec_base_for_alias(slot: u64) -> Option<u64> { (slot == 7).then(|| page(2)) }
+fn hosted_worker_kpcr(runtime: HostedDriverThreadRuntime) -> Option<(u64, u64)> {
+    (runtime.exec_alias_slot == 7).then(|| (0x7000, page(2) + FSD_WORKER_KPCR_OFFSET))
+}
 const THREAD: HostedDriverThreadRuntime =
     HostedDriverThreadRuntime { tcb: 20, exec_alias_slot: 7, shared_bank: None };
 const WORKER: HostedDriverThreadRuntime =

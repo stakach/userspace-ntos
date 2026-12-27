@@ -17616,6 +17616,14 @@ fn hosted_worker_exec_base_for_alias(exec_alias_slot: u64) -> Option<u64> {
         .then_some(base)
 }
 
+/// A worker's KPCR page: its own address, and root's alias of it.
+fn hosted_worker_kpcr(runtime: HostedDriverThreadRuntime) -> Option<(u64, u64)> {
+    let component = hosted_worker_component_base_for_slot(runtime.component_slot)?;
+    let executive = hosted_worker_exec_base_for_alias(runtime.exec_alias_slot)?;
+    Some((component.checked_add(FSD_WORKER_KPCR_OFFSET)?,
+        executive.checked_add(FSD_WORKER_KPCR_OFFSET)?))
+}
+
 fn hosted_worker_component_base_from_rsp(rsp: u64) -> Option<u64> {
     if rsp < FSD_WORKER_VADDR {
         return None;
@@ -70105,9 +70113,7 @@ fn hosted_driver_caller(
             Some(runtime)
         }
         PhysicalSourceKind::DispatchWorker { ordinal } => {
-            let runtime = unsafe { hosted_source_completion_lane::worker(instance, ordinal)
-                .or_else(|| hosted_class_irp_lane::worker(instance, ordinal))
-                .or_else(|| hosted_provider_export_lane::worker(instance, ordinal))? };
+            let runtime = unsafe { hosted_ingress_sources::dispatch_worker(instance, ordinal)? };
             if runtime.domain != domain || runtime.tcb != source.tcb
                 || runtime.pml4 != source.pml4 || runtime.ingress_route != Some(route)
             { return None; }

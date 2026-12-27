@@ -13,6 +13,19 @@ pub struct ThreadProjection {
     pub thread_body: u64,
 }
 
+/// What entering a dispatch does with its lane's KPCR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionEntry {
+    /// The lane already holds this dispatch's thread, or the bootstrap row it binds once.
+    Bind,
+    /// A newly admitted Call: the lane now runs in its caller's thread.
+    Capture,
+    /// A worker that is still starting runs in the system thread it was created with.
+    KeepOwn,
+    /// A primary is never entered without its bootstrap row or an admitted Call.
+    Refuse,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Running, HoldReserved(u64), Held, ReleaseEntered }
 
@@ -107,6 +120,21 @@ impl<R: Copy + Eq, D: Copy + Eq> ProjectionOwners<R, D> {
 
     pub fn has_bootstrap(&self, route: R) -> bool {
         self.entries.iter().any(|entry| entry.route == route && entry.dispatch.is_none())
+    }
+
+    /// Every lane that runs a caller's request presents that caller as the current thread,
+    /// whichever lane admission chose (#1181).
+    pub fn entry(&self, route: R, dispatch: D, primary: bool, admitted_call: bool)
+        -> ProjectionEntry {
+        if self.contains_dispatch(route, dispatch) || self.has_bootstrap(route) {
+            ProjectionEntry::Bind
+        } else if admitted_call {
+            ProjectionEntry::Capture
+        } else if primary {
+            ProjectionEntry::Refuse
+        } else {
+            ProjectionEntry::KeepOwn
+        }
     }
 
     /// A retained physical hold prevents this exact dispatch from receiving again until its
