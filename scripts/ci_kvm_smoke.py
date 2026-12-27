@@ -40,7 +40,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_loopback_ping,
+                                      prove_hovered_command_prompt_search_result, prove_ping, LOOPBACK_ADDRESS, GATEWAY_ADDRESS,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -71,7 +71,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_loopback_ping,
+                                    prove_hovered_command_prompt_search_result, prove_ping, LOOPBACK_ADDRESS, GATEWAY_ADDRESS,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -1402,7 +1402,8 @@ def main():
                 # The console can paint the typed command and its result long after
                 # cmd.exe read it (KVM 47830493355); poll the same proof the gate uses.
                 checks["ver"] = lambda name: prove_ver_result(ROOT / name)
-            checks["loopback-ping"] = lambda name: prove_loopback_ping(ROOT / name)
+            checks["loopback-ping"] = lambda name: prove_ping(ROOT / name, LOOPBACK_ADDRESS)
+            checks["gateway-ping"] = lambda name: prove_ping(ROOT / name, GATEWAY_ADDRESS)
             interaction = InteractionRunner(
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,
