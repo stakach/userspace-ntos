@@ -39,6 +39,7 @@ FAULT_RECORDS = (
     ("executive panic", EXECUTIVE_PANIC),
     ("win32k retired", re.compile(rb"(?:^|[\r\n])" + WIN32K_RETIRED_RECORD + rb"\r?\n")),
     ("provider bugcheck", re.compile(rb"\[provider-bugcheck\] [^\r\n]*")),
+    ("driver bugcheck", re.compile(rb"\[fsd-bugcheck\] [^\r\n]*")),
     ("main spawn quarantine", re.compile(rb"^\[sec-image-main\] fatal [^\r\n]*", re.M)),
     ("primary publication refusal", re.compile(rb"^\[sec-init\] primary publication refused stage=[^\r\n]*", re.M)),
     ("service-loop exit", re.compile(rb"\[service-loop-exit\] reason=[^\r\n]*")),
