@@ -404,6 +404,7 @@ pub mod component_scheduler {
         std::sync::atomic::AtomicBool::new(false);
     pub static PARKED_WAIT_READY: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    pub unsafe fn settle_chain_on_root(_: Option<()>) -> bool { true }
     impl HostedPumpRestore {
         pub fn trace_queued_callback_returned(&self, _: u64) {}
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
@@ -421,6 +422,7 @@ pub mod component_scheduler {
                 || matches!(self, Self::ParkedDispatchWait { .. }
                     if PARKED_WAIT_READY.load(std::sync::atomic::Ordering::Relaxed))
         }
+        pub fn chain_parent(&self) -> Option<()> { None }
         pub fn awaits_root_service(&self) -> bool {
             matches!(self, Self::SchedulerYieldRetained(PendingYield { epoch, .. })
                 if *epoch == SERVICE_EPOCH.load(std::sync::atomic::Ordering::Relaxed))

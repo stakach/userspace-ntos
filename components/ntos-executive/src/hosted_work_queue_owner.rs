@@ -265,8 +265,9 @@ pub(crate) enum QueuedCallbackProgress {
     /// No driver-turn member was admissible: the unrun step is back in its row, and a
     /// member's release wakes the turn (#382 T3).
     AwaitingMember,
-    /// The row's retained yield owes root's scheduler service: no member turn ran, and root's
-    /// queued-callback park runs that service before it next retries (#382 C').
+    /// The row's retained yield owes root's scheduler service, or a call served below its parent
+    /// has not settled: no member turn ran, and root's queued-callback park runs that service
+    /// before it next retries (#382 C').
     AwaitingRootService,
     /// The resumed child's effect is uncertain, or the returned callback's terminal was
     /// refused. The row keeps its claim, pump, Reply and parents for good, leaves root
@@ -1248,7 +1249,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
     selector: QueuedCallbackSelector,
 ) -> QueuedCallbackProgress {
     let index = selector.claim.index;
-    let (floor, has_step, retry, awaits_root_service) = {
+    let (floor, has_step, retry, awaits_root_service, chain) = {
         let rows = &*core::ptr::addr_of!(CLAIMS);
         let Some(row) = rows.get(index).and_then(Option::as_ref) else {
             return QueuedCallbackProgress::Blocked;
@@ -1262,7 +1263,8 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation);
         let awaits_root_service = parked
             .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
-        (row.file_floor, row.child_step.is_some(), retry, awaits_root_service)
+        let chain = parked.and_then(component_scheduler::HostedPumpRestore::chain_parent);
+        (row.file_floor, row.child_step.is_some(), retry, awaits_root_service, chain)
     };
     if crate::driver_launch::generic_file_pump_fences_after(floor) {
         return QueuedCallbackProgress::InnerFilePending;
@@ -1272,9 +1274,13 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
     // A driver-turn member's yield still owes root's scheduler service: no member turn can
     // move it until root's queued-callback park runs that service (#382 C').
     if retry && awaits_root_service { return QueuedCallbackProgress::AwaitingRootService; }
+    if !component_scheduler::settle_chain_on_root(chain) {
+        return QueuedCallbackProgress::AwaitingRootService;
+    }
     let (pump, step) = {
         let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
-            .get_mut(index).and_then(Option::as_mut) else {
+            .get_mut(index).and_then(Option::as_mut)
+            .filter(|row| same_selector(row, selector)) else {
             return QueuedCallbackProgress::Blocked;
         };
         let Some(pump) = row.continuation.begin_resume() else {

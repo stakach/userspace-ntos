@@ -221,6 +221,17 @@ unsafe fn redrive_autonomous_restore_dependency(
         && nested::restore_ready_ticket(ticket)
 }
 
+/// Advance the autonomous calls below a kept pump's stopped parent, on root. The pump's own step
+/// runs on a pool member, which may not resume them. Returns whether that step can run now: with
+/// no such call left, or with a fenced one, which the step reports.
+pub(crate) unsafe fn settle_chain_on_root(
+    parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
+) -> bool {
+    let Some(ticket) = parent else { return true; };
+    redrive_autonomous_restore_dependency(ticket)
+        || crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+}
+
 /// The restore a stopped receive still owes, if its lane is held for a nested turn (#333).
 pub(crate) fn owed_nested_restore(
     result: &crate::spawn_hosts::PumpResult,
@@ -966,10 +977,20 @@ impl HostedPumpRestore {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
             || matches!(self, Self::ChildWorkPending(pending)
-                if pending.waiting_on_projection() || pending.waiting_on_execution()
-                    || autonomous_parent_waiting(if pending.inner_restored { None } else { pending.inner_ticket }))
-            || matches!(self, Self::SchedulerYieldRetained(pending)
-                if autonomous_parent_waiting(pending.entered.step.parent()))
+                if pending.waiting_on_projection() || pending.waiting_on_execution())
+            || autonomous_parent_waiting(self.chain_parent())
+    }
+
+    /// The stopped parent this continuation restores next. Autonomous calls served below it have
+    /// to settle first.
+    pub(crate) fn chain_parent(
+        &self,
+    ) -> Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket> {
+        match self {
+            Self::ChildWorkPending(pending) if !pending.inner_restored => pending.inner_ticket,
+            Self::SchedulerYieldRetained(pending) => pending.entered.step.parent(),
+            _ => None,
+        }
     }
 
     /// A typed service wait still owns its receive half. Projection and execution waits use
