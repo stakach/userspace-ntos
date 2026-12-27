@@ -8,6 +8,7 @@ use std::process::Command;
 const IRQ: &str = include_str!("../../../components/ntos-executive/src/hosted_irq_broker.rs");
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const ARENA: &str = include_str!("../../nt-hosted-runtime/src/hosted_irq_arena.rs");
+const BANK: &str = include_str!("../../nt-hosted-runtime/src/irq_target_bank.rs");
 const STACK: &str = include_str!("../../nt-hosted-runtime/src/hosted_irq_call_stack.rs");
 
 fn block<'a>(source: &'a str, marker: &str) -> &'a str {
@@ -30,6 +31,7 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
     let gate = include_str!("../../nt-dma-manager/src/allocation_gate.rs");
     let gate = gate.split("\n#[cfg(test)]").next().unwrap();
     let mut fixture = format!("mod retained_dispatch_context {{\n{contexts}\n}}\nmod allocation_gate {{\n{gate}\n}}\n{SUPPORT}");
+    fixture.push_str(BANK.split("#[cfg(test)]").next().unwrap());
     for marker in [
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct HostedIrqLaneIdentity {",
         "impl HostedIrqLaneIdentity {",
@@ -262,6 +264,7 @@ const TARGET: HostedIrqLaneView = HostedIrqLaneView { identity: TARGET_ID, chann
 struct HostedDeviceBinding { device_id: u64, used: bool, projection_instance: usize, projection_domain: HostedDomainIdentity, pdo_device_id: u64 }
 const BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 107, used: true, projection_instance: 1, projection_domain: SOURCE_DOMAIN, pdo_device_id: 179 };
 const TARGET_BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 187, used: true, projection_instance: 2, projection_domain: TARGET_DOMAIN, pdo_device_id: 181 };
+fn hosted_dpc_binding_for_driver(_: u64, _: usize) -> Option<HostedDeviceBinding> { panic!("the DPC's own lane holds its grant") }
 fn hosted_dpc_binding_for_resource(resource: u64, instance: usize) -> Option<HostedDeviceBinding> {
     assert_eq!((resource, instance), (109, SOURCE.projection_instance)); Some(BINDING)
 }
@@ -366,7 +369,7 @@ impl DispatchPage {
     }
 }
 
-struct HostedIrqActiveLane { lane: HostedIrqLaneView, transaction: HostedIrqTransaction, owns_transaction: bool, parked_services: Vec<HostedIrqArenaToken> }
+struct HostedIrqActiveLane { lane: HostedIrqLaneView, transaction: HostedIrqTransaction, owns_transaction: bool, bank: Option<HostedDeviceBinding>, parked_services: Vec<HostedIrqArenaToken> }
 struct Session {
     class_acks: Vec<ClassAck>,
     lanes: Vec<HostedIrqActiveLane>, call_frames: Vec<HostedIrqCallFrame>,
@@ -525,7 +528,7 @@ unsafe fn prepare_hosted_provider_export(channel: &Channel, rva: u64, cookie: u6
     assert_eq!((bank.source_instance, bank.source_identity, bank.source_shared), (SOURCE.projection_instance, SOURCE_ID, SOURCE.shared_va));
     assert_eq!((bank.target_instance, bank.target_identity, bank.target_shared, bank.target_cnode), (TARGET.projection_instance, TARGET_ID, TARGET.shared_va, TARGET.cnode));
     assert_eq!(bank.binding, Some(BINDING));
-    assert!(bank.target_owns_transaction);
+    assert!(bank.target_bank.is_owned());
     PREPARES.fetch_add(1, Ordering::SeqCst);
     if REFUSE_PREPARE.load(Ordering::SeqCst) { return Err(ProviderExportService::Fenced); }
     let lease = acquire_hosted_provider_dependency_dispatch_lease(2, 1, COOKIE).unwrap();
@@ -693,7 +696,7 @@ unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
     REFUSE_SUSPEND.store(false, Ordering::SeqCst); FENCED.store(0, Ordering::SeqCst);
     PARK.store(park, Ordering::SeqCst);
     let cursor = HostedIrqServiceCursor::new(SOURCE_ID, SOURCE_TX, SOURCE_DISPATCH, SOURCE_SERVICE).unwrap();
-    (Session { class_acks: vec![], lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), dma_gate_wait: None, deferred_class_step: None, wall: None, dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
+    (Session { class_acks: vec![], lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, bank: None, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), dma_gate_wait: None, deferred_class_step: None, wall: None, dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
      HostedIrqServiceStep { lane_index: 0, cursor, route: SOURCE_ROUTE, reply: SOURCE_REPLY, command: COMMAND })
 }
 #[test]
