@@ -14,6 +14,7 @@ pub(super) enum CallbackWait {
     Lpc(win32k_glue::PendingLpcWaitDispatch),
     Receive(win32k_glue::PendingReceiveDispatch),
     Service(win32k_glue::PendingServiceWaitDispatch),
+    NestedRestore(win32k_glue::PendingNestedRestoreDispatch),
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,9 @@ impl RetainedCallbackWait {
             win32k_glue::CompletedUserCallback::ServiceWaitSuspended {
                 pending, callback_token, callback_context,
             } => (CallbackWait::Service(pending), callback_token, callback_context),
+            win32k_glue::CompletedUserCallback::NestedRestoreSuspended {
+                pending, callback_token, callback_context,
+            } => (CallbackWait::NestedRestore(pending), callback_token, callback_context),
             win32k_glue::CompletedUserCallback::PageBusy
             | win32k_glue::CompletedUserCallback::PageFenced
             | win32k_glue::CompletedUserCallback::Completed { .. }
@@ -65,6 +69,7 @@ impl RetainedCallbackWait {
             CallbackWait::Lpc(pending) => pending.dispatch.dispatch_id,
             CallbackWait::Receive(pending) => pending.snapshot.dispatch.dispatch_id,
             CallbackWait::Service(pending) => pending.snapshot.dispatch.dispatch_id,
+            CallbackWait::NestedRestore(pending) => pending.snapshot.dispatch.dispatch_id,
         }
     }
 
@@ -74,6 +79,7 @@ impl RetainedCallbackWait {
             CallbackWait::Lpc(pending) => pending.client.pi,
             CallbackWait::Receive(pending) => pending.snapshot.client.pi,
             CallbackWait::Service(pending) => pending.snapshot.client.pi,
+            CallbackWait::NestedRestore(pending) => pending.snapshot.client.pi,
         }
     }
 
@@ -90,6 +96,9 @@ impl RetainedCallbackWait {
                 pending, self.reply_cap, transfer, self.destination,
             ),
             CallbackWait::Service(pending) => service_wait_admit_with_transfer(
+                pending, self.reply_cap, transfer, self.destination,
+            ),
+            CallbackWait::NestedRestore(pending) => nested_restore_owner::admit_callback_return(
                 pending, self.reply_cap, transfer, self.destination,
             ),
         }

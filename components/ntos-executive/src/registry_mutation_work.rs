@@ -255,6 +255,13 @@ impl Caller {
         }
     }
 
+    /// Whether a stale BEGIN is repeated once the leased Key it names answers again.
+    fn rebases_by_key(&self) -> bool {
+        !matches!(self, Self::Provider(provider::ProviderCaller {
+            admission: provider::ProviderAdmission::InterfaceRegister(_), ..
+        }))
+    }
+
     fn leaf(&self) -> &str {
         match self {
             Self::Hosted(HostedCaller { completion: HostedCompletion::Create { leaf, .. }, .. }) => leaf,
@@ -2070,7 +2077,7 @@ unsafe fn advance(
                     return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as i32);
                 } else if attempt.outcome_status() == Some(0xC000_0059u32 as i32)
                     && !work.cancelled
-                    && matches!(&work.caller, Caller::Hosted(_))
+                    && work.caller.rebases_by_key()
                 {
                     let rebase = (|| {
                         let generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
@@ -2082,12 +2089,15 @@ unsafe fn advance(
                         if generation <= attempt.expected_generation() {
                             return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as i32);
                         }
-                        let Caller::Hosted(caller) = &mut work.caller else { unreachable!() };
-                        match retry::revalidate_hosted_revision(caller, mount, generation)? {
+                        match retry::revalidate_revision(&mut work.caller, mount, generation)? {
                             Some(path) => attempts.retry_acknowledged_revision_at_path(
                                 attempt, mount, generation, &path),
                             None => attempts.retry_acknowledged_revision(attempt, mount, generation),
+                        }?;
+                        if let Caller::Provider(caller) = &mut work.caller {
+                            caller.rebased_to(generation);
                         }
+                        Ok(())
                     })();
                     match rebase {
                         Ok(()) => return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as i32),

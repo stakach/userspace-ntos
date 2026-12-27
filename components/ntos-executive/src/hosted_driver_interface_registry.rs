@@ -190,26 +190,23 @@ pub(super) extern "win64" fn open(link: u64, desired_access: u32, handle_out: u6
         let Some(symbolic_link) = unicode_string_to_hosted_ascii::<HOSTED_INTERFACE_LINK_MAX>(link, false) else {
             return STATUS_INVALID_PARAMETER;
         };
-        if !write_registry_arg_ascii(
-            HOSTED_REGISTRY_ARG_KEY_LEN,
-            HOSTED_REGISTRY_ARG_KEY_OFF,
-            &symbolic_link,
-        ) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if let Err(status) = stage_registry_open_metadata(
-            desired_access,
-            nt_process::native_handle::OBJ_KERNEL_HANDLE | 0x40,
-            0,
-        ) {
-            return status;
-        }
-        let (status, handle, _) = hosted_registry_broker_call(
-            HOSTED_REGISTRY_OP_OPEN_INTERFACE_KEY,
-            0,
-            0,
-            0,
-        );
+        let (status, handle, _) = nt_hosted_runtime::request_registry_create(|| {
+            if !write_registry_arg_ascii(
+                HOSTED_REGISTRY_ARG_KEY_LEN,
+                HOSTED_REGISTRY_ARG_KEY_OFF,
+                &symbolic_link,
+            ) {
+                return (STATUS_INVALID_PARAMETER, 0, 0);
+            }
+            if let Err(status) = stage_registry_open_metadata(
+                desired_access,
+                nt_process::native_handle::OBJ_KERNEL_HANDLE | 0x40,
+                0,
+            ) {
+                return (status, 0, 0);
+            }
+            hosted_registry_broker_call(HOSTED_REGISTRY_OP_OPEN_INTERFACE_KEY, 0, 0, 0)
+        }, crate::yield_now);
         if status != STATUS_SUCCESS {
             return status;
         }

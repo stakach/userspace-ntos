@@ -1,4 +1,4 @@
-//! Authority checks for retrying an acknowledged, no-effect hosted SYSTEM BEGIN.
+//! Authority checks for retrying an acknowledged, no-effect SYSTEM BEGIN.
 //!
 //! The retained caller, Reply, and mutation journal live in the parent work row. A newer
 //! generation alone cannot authorize replay: the same CM mount and exact retained Key must
@@ -15,19 +15,30 @@ fn retained_target_matches(key: KeyRef, expected: SystemHiveKeyLease) -> Result<
 }
 
 /// The path the journal must be readdressed to, when the Key was renamed since it was encoded.
-pub(super) unsafe fn revalidate_hosted_revision(
-    caller: &mut HostedCaller,
+/// Never called for an interface registration, which checks its live device instead.
+pub(super) unsafe fn revalidate_revision(
+    caller: &mut Caller,
     mount: SystemHiveMount,
     expected_generation: u64,
 ) -> Result<Option<String>, i32> {
     // A child is created under its parent's lease, so only an existing Key's journal has a path.
-    let (lease, physical_path, retained_key, addressed) = match &mut caller.completion {
-        HostedCompletion::Create { parent, parent_target, .. } =>
-            (parent_target.lease, &mut parent_target.physical_path, Some(*parent), false),
-        HostedCompletion::Existing { key, target, .. } =>
-            (target.lease, &mut target.physical_path, Some(*key), true),
-        HostedCompletion::SystemLocale { lease, physical_path, .. } =>
-            (*lease, physical_path, None, true),
+    let (lease, physical_path, retained_key, addressed) = match caller {
+        Caller::Hosted(caller) => match &mut caller.completion {
+            HostedCompletion::Create { parent, parent_target, .. } =>
+                (parent_target.lease, Some(&mut parent_target.physical_path), Some(*parent), false),
+            HostedCompletion::Existing { key, target, .. } =>
+                (target.lease, Some(&mut target.physical_path), Some(*key), true),
+            HostedCompletion::SystemLocale { lease, physical_path, .. } =>
+                (*lease, Some(physical_path), None, true),
+        },
+        // A driver's admission owns a publication that keeps this Key and its lease alive.
+        Caller::Provider(caller) => match &mut caller.admission {
+            provider::ProviderAdmission::Create(admission) =>
+                (admission.parent_lease, None, None, false),
+            provider::ProviderAdmission::Existing(admission) =>
+                (admission.lease, Some(&mut admission.physical_path), None, true),
+            provider::ProviderAdmission::InterfaceRegister(_) => return Err(INVALID_KEY),
+        },
     };
     // A hidden PM handle keeps the Key alive. Check its target again because a numeric
     // KeyRef alone is not authority across a concurrent publication or retirement.
@@ -41,6 +52,7 @@ pub(super) unsafe fn revalidate_hosted_revision(
     if let Some(key) = retained_key {
         retained_target_matches(key, lease)?;
     }
+    let Some(physical_path) = physical_path else { return Ok(None); };
     if nt_hive_core::canon_path(&information.path) == nt_hive_core::canon_path(physical_path) {
         return Ok(None);
     }

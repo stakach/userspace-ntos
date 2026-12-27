@@ -20605,27 +20605,29 @@ extern "win64" fn s_zw_create_key(
         if create_options & !5 != 0 {
             return STATUS_NOT_SUPPORTED;
         }
-        if let Err(status) = stage_registry_object_attributes(desired_access, object_attributes) {
-            return status;
-        }
-        let Some((root, name)) =
-            object_attributes_root_and_name::<HOSTED_REGISTRY_PATH_MAX>(object_attributes)
-        else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        if !write_registry_arg_ascii(
-            HOSTED_REGISTRY_ARG_KEY_LEN,
-            HOSTED_REGISTRY_ARG_KEY_OFF,
-            &name,
-        ) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let (status, handle, create_disposition) = hosted_registry_broker_call(
-            HOSTED_REGISTRY_OP_CREATE_RELATIVE_KEY,
-            root,
-            create_options as u64,
-            0,
-        );
+        let (status, handle, create_disposition) = nt_hosted_runtime::request_registry_create(|| {
+            if let Err(status) = stage_registry_object_attributes(desired_access, object_attributes) {
+                return (status, 0, 0);
+            }
+            let Some((root, name)) =
+                object_attributes_root_and_name::<HOSTED_REGISTRY_PATH_MAX>(object_attributes)
+            else {
+                return (STATUS_INVALID_PARAMETER, 0, 0);
+            };
+            if !write_registry_arg_ascii(
+                HOSTED_REGISTRY_ARG_KEY_LEN,
+                HOSTED_REGISTRY_ARG_KEY_OFF,
+                &name,
+            ) {
+                return (STATUS_INVALID_PARAMETER, 0, 0);
+            }
+            hosted_registry_broker_call(
+                HOSTED_REGISTRY_OP_CREATE_RELATIVE_KEY,
+                root,
+                create_options as u64,
+                0,
+            )
+        }, crate::yield_now);
         if status != STATUS_SUCCESS {
             return status;
         }

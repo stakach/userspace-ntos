@@ -477,3 +477,27 @@ fn a_stop_proven_by_a_pass_is_never_discarded() {
     );
     assert_eq!(gate, ControlFlow::Break("stop"));
 }
+
+#[test]
+fn a_returned_callback_keeps_a_nested_restore_and_an_unwound_one_does_not() {
+    use crate::pump_pause::PumpPause;
+    for pause in [PumpPause::NestedRestore, PumpPause::NestedRestoreQuarantined] {
+        for enclosing_callback in [false, true] {
+            assert!(callback_resume_keeps_pause(
+                CallbackResumeOrigin::Return { enclosing_callback }, pause));
+        }
+        assert!(!callback_resume_keeps_pause(CallbackResumeOrigin::Unwind, pause));
+    }
+}
+
+#[test]
+fn a_callback_resume_keeps_only_pauses_that_have_an_owner() {
+    use crate::pump_pause::PumpPause;
+    let origin = CallbackResumeOrigin::Return { enclosing_callback: false };
+    let owned = [PumpPause::Receive, PumpPause::ServiceWait, PumpPause::NestedRestore,
+        PumpPause::NestedRestoreQuarantined, PumpPause::ProviderWait,
+        PumpPause::ServiceDeferred, PumpPause::LpcWait];
+    for pause in PumpPause::ALL {
+        assert_eq!(callback_resume_keeps_pause(origin, pause), owned.contains(&pause), "{pause:?}");
+    }
+}

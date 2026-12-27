@@ -1979,6 +1979,12 @@ pub(crate) enum CompletedUserCallback {
         callback_token: u64,
         callback_context: StagedUserCallbackContext,
     },
+    /// The call's lane was lent to a nested provider and could not be taken back yet.
+    NestedRestoreSuspended {
+        pending: PendingNestedRestoreDispatch,
+        callback_token: u64,
+        callback_context: StagedUserCallbackContext,
+    },
     /// The physical provider Call and popped callback frame are retained by the lane-local
     /// callback resume owner. This marker is not authority to release either Reply.
     CaptureRefused {
@@ -4965,6 +4971,24 @@ pub(crate) unsafe fn confined_pump_dispatch_trace() -> [u64; 3] {
         (&*core::ptr::addr_of!(USER_CALLBACK_ACTIVE)).len() as u64]
 }
 
+/// A refused resume stops its lane for good, so its pause must be visible (#1295).
+#[cold]
+#[inline(never)]
+fn trace_callback_resume_refusal(
+    lane: nt_component_suspension::LaneHandle,
+    dispatch_id: u64,
+    callback_token: u64,
+    pause: nt_user_host::pump_pause::PumpPause,
+) {
+    print_str(b"[callback-resume-refused] lane/generation/dispatch/token/pause=");
+    for value in [u64::from(lane.index), lane.generation, dispatch_id, callback_token,
+        pause as u64] {
+        print_str(b"/");
+        print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn resume_suspended_user_callback_component(
     request: nt_user_callback::CallbackHeader,
     client: crate::spawn_hosts::UserCallbackClient,
@@ -5061,30 +5085,31 @@ unsafe fn resume_suspended_user_callback_component(
         pr.dispatch_return_receipt, request.dispatch_id, dispatch.ssn, pr.result, pr.completed,
     );
     retire_win32k_on_wall(&pr);
-    if pr.receive_yield().is_some() || pr.service_wait_yield.is_some() {
+    use nt_user_host::pump_pause::PumpPause;
+    let pause = pr.pause();
+    // The native NtCallbackReturn continuation must be attached before this callback token is
+    // removed. Its service-loop consumer performs one atomic token-to-wait transfer.
+    let kept = nt_user_host::component_pump::callback_resume_keeps_pause(origin, pause);
+    // These owners also keep the channel; a provider or LPC wait makes its own again.
+    if kept && matches!(pause, PumpPause::Receive | PumpPause::ServiceWait
+        | PumpPause::NestedRestore | PumpPause::NestedRestoreQuarantined)
+    {
         assert!((*core::ptr::addr_of!(USER_CALLBACK_YIELDED_CHANNEL)).is_none());
         core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_YIELDED_CHANNEL), Some(channel));
     }
-    let transition_ok = if pr.callback_suspended {
-        pending_callback_token_on_lane(win32k_client_context_from_callback_client(client), lane)
-            .is_some_and(|next_token| {
-                crate::service_sec_image::replace_external_component_execution_lane(
-                    lane,
-                    callback_token,
-                    next_token,
-                )
-            })
-    } else if pr.provider_wait_suspended() || pr.lpc_wait_suspended
-        || pr.receive_yield().is_some() || pr.service_wait_yield.is_some() {
-        // The native NtCallbackReturn continuation must be attached before this callback token is
-        // removed. Its service-loop consumer performs one atomic token-to-wait transfer.
-        true
-    } else if pr.completed {
-        finish_win32k_callback_return(lane, callback_token, pr.reply_cap)
-    } else {
-        false
+    let transition_ok = match pause {
+        PumpPause::Callback => pending_callback_token_on_lane(
+            win32k_client_context_from_callback_client(client), lane,
+        ).is_some_and(|next_token| {
+            crate::service_sec_image::replace_external_component_execution_lane(
+                lane, callback_token, next_token,
+            )
+        }),
+        PumpPause::Completed => finish_win32k_callback_return(lane, callback_token, pr.reply_cap),
+        _ => kept,
     };
     if !transition_ok {
+        trace_callback_resume_refusal(lane, request.dispatch_id, callback_token, pause);
         let _ = retain_callback_resume_refusal(claim, channel, pr);
         return pr;
     }
@@ -6737,6 +6762,42 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         record_completed_user_callback(completed_client, request, callback_status);
         USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
         return Some(CompletedUserCallback::ServiceWaitSuspended {
+            pending, callback_token, callback_context,
+        });
+    }
+    if component.nested_restore_yield.is_some() || component.nested_restore_quarantined.is_some() {
+        // Owned at any depth, like a service wait: the nested restore owner takes only this
+        // completed callback's token (#1295).
+        let Some(channel) = core::ptr::replace(
+            core::ptr::addr_of_mut!(USER_CALLBACK_YIELDED_CHANNEL), None,
+        ) else {
+            panic!("nested restore pause lost its callback pump channel");
+        };
+        let callback_token = completed_frame.external_token();
+        let pending = PendingNestedRestoreDispatch {
+            snapshot: SuspendedPumpSnapshot {
+                pump: component, channel, dispatch: dispatch_context,
+                client: completed_context, callback_token: Some(callback_token),
+                shared_resume: capture_shared_resume_snapshot(dispatch_context, completed_context),
+                arg_snapshot_len, arg_snapshot,
+            },
+            origin: NestedRestoreOrigin {
+                nested_user_callback, service_wait: false, outer_callback: None,
+                registered_client: true,
+                owner: hosted_call_owner(dispatch_context.dispatch_id, completed_context),
+            },
+        };
+        let Some(callback_context) = stage_returned_user_callback_context(
+            completed_frame, completed_context, request.api_index, component.result,
+            return_rsp, b"nested-restore-outer",
+        ) else {
+            release_dispatch_output_stage(dispatch_context);
+            abort_controlled_user_callbacks();
+            return None;
+        };
+        record_completed_user_callback(completed_client, request, callback_status);
+        USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
+        return Some(CompletedUserCallback::NestedRestoreSuspended {
             pending, callback_token, callback_context,
         });
     }
@@ -8523,6 +8584,28 @@ unsafe fn publish_initial_root_maintenance(
         }));
 }
 
+/// The exact owner of one hosted client's win32k call, whatever later keeps its pump.
+unsafe fn hosted_call_owner(
+    dispatch_id: u64,
+    client: Win32kClientContext,
+) -> Option<nt_component_suspension::SuspensionOwner> {
+    let provider = crate::current_win32k_provider_domain()?;
+    let owner = nt_component_suspension::SuspensionOwner {
+        provider_domain: provider.domain,
+        provider_generation: provider.generation,
+        dispatch_id,
+        caller: nt_component_suspension::SuspensionCaller::Hosted(
+            nt_component_suspension::SuspensionHostedClient {
+                client_pi: client.pi,
+                client_generation: client.generation,
+                client_tid: client.tid,
+                client_badge: client.badge,
+            },
+        ),
+    };
+    owner.is_valid().then_some(owner)
+}
+
 #[inline(never)]
 unsafe fn publish_initial_nested_restore(
     pr: &crate::spawn_hosts::PumpResult,
@@ -8874,22 +8957,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         && !nested_user_callback && outer_callback.is_none();
     ch.caps.nested_service_wait_yield = request_kind == win32k_subsystem::WIN32K_REQUEST_SSDT
         && nested_user_callback && outer_callback.is_some();
-    let nested_restore_owner = crate::current_win32k_provider_domain().and_then(|provider| {
-        let owner = nt_component_suspension::SuspensionOwner {
-            provider_domain: provider.domain,
-            provider_generation: provider.generation,
-            dispatch_id,
-            caller: nt_component_suspension::SuspensionCaller::Hosted(
-                nt_component_suspension::SuspensionHostedClient {
-                    client_pi: client.pi,
-                    client_generation: client.generation,
-                    client_tid: client.tid,
-                    client_badge: client.badge,
-                },
-            ),
-        };
-        owner.is_valid().then_some(owner)
-    });
+    let nested_restore_owner = hosted_call_owner(dispatch_id, client);
     let standard_slot = if matches!(&mode, DispatchMode::Standard) {
         let Some(slot) = retained_initial_pump_slot(lane) else {
             quarantine_source_terminal_route(&ch);

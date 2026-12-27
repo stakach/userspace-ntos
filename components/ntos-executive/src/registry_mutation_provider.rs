@@ -25,8 +25,8 @@ pub(crate) struct DeferredRegistryExisting {
     caller: NativeHandleCaller,
     pub(super) dispatch: RegistryPublicationDispatch,
     key_owner: OwnedDriverRegistryPublication,
-    lease: SystemHiveKeyLease,
-    physical_path: String,
+    pub(super) lease: SystemHiveKeyLease,
+    pub(super) physical_path: String,
     pub(super) expected_generation: u64,
     pub(super) mutation: ProviderValueMutation,
 }
@@ -145,6 +145,8 @@ pub(super) struct ProviderCaller {
     token: u64,
     child_handle: Option<u64>,
     reply_entered: bool,
+    /// BEGIN was repeated after another writer's commit.
+    rebased: bool,
 }
 
 
@@ -228,7 +230,7 @@ unsafe fn submit_provider_inner(
     let route = admission.dispatch().route();
     let caller = ProviderCaller {
         admission, logical: channel.logical_caller, subject, reference,
-        reply, token, child_handle: None, reply_entered: false,
+        reply, token, child_handle: None, reply_entered: false, rebased: false,
     };
     let work = Some(Work {
         id: next_work_id(),
@@ -258,6 +260,15 @@ unsafe fn submit_provider_inner(
 }
 
 impl ProviderCaller {
+    pub(super) fn rebased_to(&mut self, generation: u64) {
+        self.rebased = true;
+        match &mut self.admission {
+            ProviderAdmission::Create(value) => value.expected_generation = generation,
+            ProviderAdmission::Existing(value) => value.expected_generation = generation,
+            ProviderAdmission::InterfaceRegister(value) => value.expected_generation = generation,
+        }
+    }
+
     pub(super) unsafe fn cancelled(&self) -> bool {
         self.service_cancelled() || with_provider_process_manager(|pm| {
             let thread = self.admission.caller().original_thread();
@@ -369,6 +380,9 @@ impl ProviderCaller {
             return Ok(true);
         }
         if self.reply_entered { return Err(0xC000_00A3u32 as i32); }
+        let status = if matches!(&self.admission, ProviderAdmission::Create(_)) {
+            nt_hosted_runtime::registry_create_status(status as i32, self.rebased) as u32
+        } else { status };
         let status = if publish && status == 0 {
             match &mut self.admission {
                 ProviderAdmission::InterfaceRegister(value) => match value.publish() {
