@@ -50,5 +50,5 @@ fn system_handles_take_the_new_name_with_the_commit_receipt() {
     assert!(receipt < renamed && renamed < durable);
     assert!(body(SYSTEM, "fn rename_committed_key(").contains("registry_key_targets::rename_system("));
     assert!(SYSTEM.contains("retry_acknowledged_revision_at_path("));
-    assert!(body(RETRY, "unsafe fn revalidate_hosted_revision(").contains("information.path"));
+    assert!(body(RETRY, "unsafe fn revalidate_revision(").contains("information.path"));
 }

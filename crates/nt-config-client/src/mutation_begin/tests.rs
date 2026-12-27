@@ -1079,3 +1079,34 @@ fn real_server_unwind_after_begin_keeps_epoch_busy_and_caller_owned() {
         .is_err());
     assert!(manager.take_upload(&mut attempt).is_err());
 }
+
+/// #1293: a driver's creation is repeated after another writer's commit. It must not touch a key
+/// of the same name that the other writer created.
+#[test]
+fn real_server_rebased_child_creation_never_replaces_the_other_writers_child() {
+    for same_name in [false, true] {
+        let mut client = client();
+        let mount = client.query_system_hive_mount(1).unwrap().mount();
+        let services = r"\Registry\Machine\System\ControlSet001\Services";
+        let mut manager = CmMutationBeginAttempts::with_slot_limit(1).unwrap();
+        let create = |descriptor| SystemHiveMutation::CreateChild {
+            volatile: false, parent: services, name: "Child", class_name: None, descriptor,
+        };
+        let mut attempt = manager.reserve(mount, 1, &[create(b"driver")], 7).unwrap();
+        let winner = if same_name { create(b"winner") } else {
+            SystemHiveMutation::CreateKey { path: r"\Registry\Machine\System\ControlSet001\Other" }
+        };
+        let prepared = client.prepare_system_hive_mutation(1, &[winner]).unwrap();
+        client.publish_system_hive_mutation(&prepared).unwrap();
+        for op in [CmMutationBeginOperation::Query, CmMutationBeginOperation::Begin,
+            CmMutationBeginOperation::Acknowledge] {
+            exchange(&mut manager, &mut attempt, &mut client, op).unwrap();
+        }
+        assert_eq!(attempt.outcome_status(), Some(REVISION_MISMATCH));
+        manager.retry_acknowledged_revision(&mut attempt, mount, 2).unwrap();
+        assert_eq!(attempt.expected_generation(), 2);
+        assert_eq!(attempt.continuation(), Some(&7));
+        let repeated = client.prepare_system_hive_mutation(2, &[create(b"driver")]);
+        assert_eq!(repeated.err(), same_name.then_some(0xC000_0035u32 as i32));
+    }
+}
