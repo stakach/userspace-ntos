@@ -55290,6 +55290,16 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
     if let IoParameters::DeviceControl(control) = &mut params {
         control.output_address = output_address;
     }
+    let control_code = match &params {
+        IoParameters::DeviceControl(parameters)
+        | IoParameters::InternalDeviceControl(parameters) => parameters.ioctl_code,
+        _ => 0,
+    };
+    let output_len_for_caller = |status: nt_status::NtStatus, information| {
+        nt_io_manager::caller_output_transfer_len(
+            major, control_code, status.raw() as u32, information, u64::from(output_len),
+        ) as usize
+    };
     if registered_file_target(device_id, major)? == RegisteredFileTarget::Kernel {
         // Kernel-target READ/WRITE bypasses the hosted owner and has no File RPC receipt.
         if !nt_io_abi::valid_initial_information(major, initial_information, input_len, output_len) {
@@ -55305,11 +55315,6 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
             .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32)?;
         buffer.resize(capacity, 0);
         buffer[..in_data.len()].copy_from_slice(in_data);
-        let control_code = match &params {
-            IoParameters::DeviceControl(parameters)
-            | IoParameters::InternalDeviceControl(parameters) => parameters.ioctl_code,
-            _ => 0,
-        };
         if nt_io_abi::initial_output_required(major, control_code, output_len) {
             buffer[..out.len()].copy_from_slice(out);
         }
@@ -55336,9 +55341,7 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
                 file_context,
                 ..
             } => {
-                let copied =
-                    nt_io_manager::irp_output_transfer_len(major, information, out.len() as u64)
-                        as usize;
+                let copied = output_len_for_caller(status, information);
                 out[..copied].copy_from_slice(&buffer[..copied]);
                 (status.raw(), information, None, file_context)
             }
@@ -55363,7 +55366,7 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
         },
         in_data,
         out,
-        nt_io_manager::detached_file_irp::ExternalFileIrpDispatchPolicy::File,
+        nt_io_manager::detached_file_irp::ExternalFileIrpDispatchPolicy::for_file_request(major),
         origin,
     ).map_err(|status| status.raw() as u32)?;
     match result {
@@ -55375,8 +55378,7 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
             buffers,
         } => {
             assert_eq!(buffers.output().len(), out.len());
-            let copy_len =
-                nt_io_manager::irp_output_transfer_len(major, information, out.len() as u64) as usize;
+            let copy_len = output_len_for_caller(status, information);
             out[..copy_len].copy_from_slice(&buffers.output()[..copy_len]);
             Ok((status.raw(), information, None, file_context))
         }

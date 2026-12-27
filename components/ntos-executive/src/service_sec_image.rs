@@ -20142,7 +20142,7 @@ unsafe fn pending_file_io_redrive_pass(
             && delivery_state & nt_io_manager::IO_DELIVERY_BUFFER_PUBLISHED == 0
         {
             let delivery_len = crate::exec_handler::completed_output_len(
-                terminal_status, terminal_information, pending.output_len as usize,
+                pending.major, pending.control_code, terminal_status, terminal_information, pending.output_len as usize,
             ) as u32;
             let mut offset = (&*core::ptr::addr_of!(PENDING_FILE_IO))
                 .get_exact(identity)

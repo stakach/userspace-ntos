@@ -341,7 +341,7 @@ pub use read_write::{
     FILE_USE_FILE_POINTER_POSITION, FILE_WRITE_TO_END_OF_FILE,
 };
 pub use retained_completion::{
-    completion_output_transfer_len, irp_output_transfer_len,
+    caller_output_transfer_len, completion_output_transfer_len, irp_output_transfer_len,
     retained_control_output_transfer_len, RetainedCompletion,
     RetainedCompletionError, RetainedIrpCompletion,
 };

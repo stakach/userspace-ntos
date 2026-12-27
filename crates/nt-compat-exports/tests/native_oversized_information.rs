@@ -2,6 +2,7 @@
 //! query with success. NT passes that count on; only the copy is bounded (#1141).
 
 const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+const DISPATCH: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const DELIVERY: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 
 #[test]
@@ -11,8 +12,25 @@ fn an_inline_completion_keeps_the_drivers_status_and_count() {
     assert!(HANDLER.matches("completed_output_len(").count() >= 5, "four callers and the rule");
     let rule = HANDLER.split_once("fn completed_output_len(").expect("the rule").1;
     let rule = &rule[..rule.find("\n}\n").unwrap()];
-    assert!(rule.contains("file_io_status_copies_output(status)"));
-    assert!(rule.contains("completion_output_transfer_len("));
+    assert!(rule.contains("caller_output_transfer_len("));
+}
+
+/// A driver writes direct and neither output into the caller's buffer, and may complete with a
+/// count of zero, as afd does for getsockname. Its caller must not find its own old bytes.
+#[test]
+fn a_nonbuffered_control_returns_what_its_driver_wrote() {
+    let service = HANDLER.split_once("fn nt_device_io_control_file_service(").unwrap().1;
+    let service = &service[..service.find("\n    }\n").unwrap()];
+    assert!(service.contains("method != nt_io_abi::ioctl::METHOD_BUFFERED {\n            self.capture_user_into(args[8], &mut output)"),
+        "bytes the driver leaves alone stay the caller's");
+    assert!(service.contains("completed_output_len(\n                major::IRP_MJ_DEVICE_CONTROL, ioctl, status, information"));
+    assert!(DELIVERY.contains("completed_output_len(\n                pending.major, pending.control_code, terminal_status"));
+    let dispatch = DISPATCH
+        .split_once("fn dispatch_external_irp_to_device_record_result_exact_with_origin(").unwrap().1;
+    let dispatch = &dispatch[..dispatch.find("\n}\n").unwrap()];
+    assert_eq!(dispatch.matches("output_len_for_caller(status, information)").count(), 2);
+    assert!(dispatch.contains("caller_output_transfer_len("));
+    assert!(dispatch.contains("ExternalFileIrpDispatchPolicy::for_file_request(major)"));
 }
 
 #[test]

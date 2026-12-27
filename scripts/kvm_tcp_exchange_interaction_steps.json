@@ -11,11 +11,10 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "service-create", "actions": [{"type": "sc create tcpsvcs binPath= tcpsvcs.exe\n"}], "wait_seconds": 15},
     {"name": "service-start", "actions": [{"type": "sc start tcpsvcs\n"}], "wait_seconds": 30},
     {"name": "listeners", "actions": [{"type": "netstat -a\n"}], "wait_seconds": 20},
-    {"name": "loopback-quote", "actions": [{"type": "telnet 127.0.0.1 17\n"}], "wait_seconds": 40},
     {"name": "lookup", "actions": [{"type": "nslookup example.com\n"}], "wait_seconds": 40},
-    {"name": "listeners-after", "actions": [{"type": "netstat -a\n"}], "wait_seconds": 20}
+    {"name": "loopback-quote", "actions": [{"type": "telnet 127.0.0.1 17\n"}], "wait_seconds": 60},
+    {"name": "console-after", "actions": [{"type": "netstat -a\n"}], "wait_seconds": 20}
   ]
 }

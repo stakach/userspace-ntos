@@ -489,6 +489,9 @@ impl<P: ObjectManagerPort> IoManager<P> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize, NtStatus> {
+        if self.irp(irp_id).is_some_and(|irp| irp.device_control_method.is_some()) {
+            return self.copy_completed_device_control_output(irp_id, offset, output);
+        }
         if self
             .irp(irp_id)
             .is_some_and(|irp| irp.has_external_retirement_owner())

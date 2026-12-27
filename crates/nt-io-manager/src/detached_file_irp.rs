@@ -418,6 +418,10 @@ impl ExternalFileIrpCompletionInvocation {
     pub fn capture_len(&self) -> usize {
         self.capture_len
     }
+    /// The caller's output buffer, with what has been captured so far.
+    pub fn output(&self) -> &[u8] {
+        &self.owner.buffers.output
+    }
     pub fn capture_complete(&self) -> bool {
         self.captured == self.capture_len
     }
@@ -1302,7 +1306,11 @@ impl<P: ObjectManagerPort> IoManager<P> {
             .completed_irp_snapshot(retained.irp_id())
             .ok_or(NtStatus::PENDING)?;
         if completed.completion_origin == IrpCompletionOrigin::NoBackendEntry
-            && capture != ExternalFileIrpOutputCapture::Information
+            && !matches!(
+                capture,
+                ExternalFileIrpOutputCapture::Information
+                    | ExternalFileIrpOutputCapture::DeviceControl
+            )
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -1327,9 +1335,13 @@ impl<P: ObjectManagerPort> IoManager<P> {
         match self.external_file_irp_completion(&retained, capture) {
             Ok((completion, capture_len)) => Ok(ExternalFileIrpCompletionInvocation {
                 owner: retained.owner,
+                // No driver touched the output, so the request already holds all of it.
+                captured: match completion.completion_origin {
+                    IrpCompletionOrigin::NoBackendEntry => capture_len,
+                    _ => 0,
+                },
                 completion,
                 capture,
-                captured: 0,
                 capture_len,
                 synchronous_return: false,
             }),
