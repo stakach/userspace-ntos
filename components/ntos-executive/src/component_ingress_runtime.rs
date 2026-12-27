@@ -1199,6 +1199,22 @@ pub(crate) unsafe fn running_lane() -> Option<nt_component_suspension::LaneHandl
     lanes().running()
 }
 
+/// Whether a lock that the running lane's component holds only for a moment is held now. The
+/// holder is that lane or a thread it preempted, and releases it without root's help.
+pub(crate) unsafe fn running_lane_holds_short_lock() -> bool {
+    let Some(route) = lanes().running()
+        .and_then(|lane| lanes().peer_route(lane).ok().flatten())
+    else {
+        return false;
+    };
+    match physical_source(route).map(|source| source.domain) {
+        Ok(PhysicalDomain::Provider { .. }) => crate::win32k_subsystem::short_lock_held(),
+        Ok(PhysicalDomain::Hosted(domain)) =>
+            crate::driver_launch::hosted_pool_lock::domain_pool_locked(domain),
+        Err(_) => false,
+    }
+}
+
 /// Read-only wake hint for a stopped bootstrap worker. A cleared running lane alone is not
 /// enough: an entered terminal owner can still hold execution. Admission remains authoritative.
 pub(crate) unsafe fn bootstrap_retry_ready_edge() -> Option<u64> {
