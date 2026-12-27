@@ -69,6 +69,7 @@ fn a_frame_given_up_while_locked_comes_back_with_the_last_unlock() {
     );
     assert_eq!(ledger.adopt(0x5000, 42), Ok(true));
     assert_eq!(ledger.adopt(0x5000, 43), Err(PageLockError::AlreadyAdopted));
+    assert_eq!(ledger.adopted(0x5000), Some(42));
     assert!(unlock(&mut ledger, first).is_empty());
     assert_eq!(unlock(&mut ledger, second), [42]);
     assert_eq!(ledger.adopt(0x5000, 44), Ok(false));

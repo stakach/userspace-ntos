@@ -221,6 +221,14 @@ impl FrameLockLedger {
         Ok(true)
     }
 
+    /// The capability of a locked frame that its owner gave up.
+    pub fn adopted(&self, physical: u64) -> Option<u64> {
+        self.frames
+            .iter()
+            .find(|frame| frame.physical == physical)?
+            .adopted
+    }
+
     /// Every place where a driver sees the frame. A revoke by the former owner removed them all.
     pub fn mappings(&self, physical: u64) -> impl Iterator<Item = LockedMapping> + '_ {
         self.locks.iter().flat_map(move |lock| {

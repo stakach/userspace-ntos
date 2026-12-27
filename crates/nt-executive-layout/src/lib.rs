@@ -377,6 +377,9 @@ pub mod component {
     /// Provider views of section objects.
     pub const SECTION_VIEWS: Region =
         Region::spanning("provider section views", HEAP.end(), 0x0000_0100_3000_0000);
+    /// Pages of callers that the driver host has locked, above every address a caller can have.
+    pub const LOCKED_PAGES: Region =
+        Region::new("locked caller pages", root::PS_OBJECTS.end(), GIB);
 
     /// A driver host's own bands, in ascending order.
     pub const REGIONS: &[Region] = &[
@@ -385,6 +388,7 @@ pub mod component {
         RESOURCE_WINDOWS,
         HEAP,
         SECTION_VIEWS,
+        LOCKED_PAGES,
     ];
 
     /// Whether only the driver host itself has mappings at `address`.

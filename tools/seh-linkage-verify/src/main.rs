@@ -81,8 +81,9 @@ const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
     unwind_codes: &[5, 0x72, 1, 0x30],
     length: 147,
     sha256: [
-        0xd4, 0x61, 0x3c, 0xd2, 0xac, 0xb9, 0x74, 0x9b, 0xa7, 0x31, 0xfd, 0x83, 0x11, 0x5e, 0xbf, 0x33,
-        0x42, 0x76, 0x77, 0x01, 0x94, 0x06, 0xb1, 0x3d, 0x42, 0xbf, 0x49, 0xf7, 0xc9, 0x87, 0x24, 0x8e,
+        0xd4, 0x61, 0x3c, 0xd2, 0xac, 0xb9, 0x74, 0x9b, 0xa7, 0x31, 0xfd, 0x83, 0x11, 0x5e, 0xbf,
+        0x33, 0x42, 0x76, 0x77, 0x01, 0x94, 0x06, 0xb1, 0x3d, 0x42, 0xbf, 0x49, 0xf7, 0xc9, 0x87,
+        0x24, 0x8e,
     ],
 };
 const RESUME_CODE_SHA256: [u8; 32] = [
@@ -675,13 +676,10 @@ fn verify_reviewed_entry(
             .bytes
             .get(export.rva as usize..export.rva as usize + reviewed.prologue.len())
             != Some(reviewed.prologue)
-        || mapped
-            .bytes
-            .get(
-                function.unwind_info as usize + 4
-                    ..function.unwind_info as usize + 4 + reviewed.unwind_codes.len(),
-            )
-            != Some(reviewed.unwind_codes)
+        || mapped.bytes.get(
+            function.unwind_info as usize + 4
+                ..function.unwind_info as usize + 4 + reviewed.unwind_codes.len(),
+        ) != Some(reviewed.unwind_codes)
         || mapped
             .bytes
             .get(function.end as usize - 2..function.end as usize)

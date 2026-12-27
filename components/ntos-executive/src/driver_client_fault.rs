@@ -38,6 +38,11 @@ unsafe fn client(ch: &PumpChannel) -> Option<Client> {
     Some(Client { owner: WindowOwner { pi, process, vspace: ch.pml4 }, generation, caller })
 }
 
+/// The process whose memory the lane's driver may use, for a lock that outlives the lane.
+pub(crate) unsafe fn window_owner(ch: &PumpChannel) -> Option<WindowOwner> {
+    client(ch).map(|client| client.owner)
+}
+
 /// Addresses at which a driver has mappings of its own, or the executive places them for it.
 unsafe fn is_driver_address(ch: &PumpChannel, page: u64) -> bool {
     page >= crate::USER_ADDRESS_LIMIT
@@ -70,6 +75,9 @@ pub(super) unsafe fn leave(ch: &PumpChannel) {
 #[inline(never)]
 pub(super) unsafe fn service(ch: &PumpChannel, addr: u64, fsr: u64) -> Option<Result<(), CpuFault>> {
     let page = addr & !0xFFF;
+    if fsr & 1 == 0 && crate::driver_launch::locked_pages::mapped_again(ch.pml4, page) {
+        return Some(Ok(()));
+    }
     if ch.caps.kind != ReqKind::Irp || fsr & 0x10 != 0 || addr < 0x10000 || is_driver_address(ch, page) {
         return None;
     }

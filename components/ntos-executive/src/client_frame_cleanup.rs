@@ -124,7 +124,8 @@ pub(super) unsafe fn pageout(
     let Some(mut record) = (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY)).get(pi, page) else {
         return Ok(false);
     };
-    if !record.owns_frame {
+    // A driver can still write to a page that it has locked.
+    if !record.owns_frame || driver_launch::locked_pages::holds(record.owned_backing_cap) {
         return Ok(false);
     }
     admit(record, access)?;
