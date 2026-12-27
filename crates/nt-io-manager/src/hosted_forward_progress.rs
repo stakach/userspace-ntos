@@ -79,6 +79,9 @@ pub struct HostedForwardOriginProgress {
     pub disposition: Option<HostedForwardDispatchReply>,
     pub phase: crate::source_terminal::OriginCallPhase,
     pub terminal_entered: bool,
+    /// Slices of the terminal's completion routine that ran. One may stop at its next wait
+    /// without changing any other field.
+    pub terminal_slices: u64,
     pub terminal_completed: bool,
     pub terminal_held: bool,
     pub lane_acknowledged: bool,
@@ -242,6 +245,7 @@ mod tests {
                 disposition: Some(HostedForwardDispatchReply::Pending),
                 phase: crate::source_terminal::OriginCallPhase::Armed(1),
                 terminal_entered: false,
+                terminal_slices: 0,
                 terminal_completed: false,
                 terminal_held: false,
                 lane_acknowledged: false,
@@ -250,6 +254,14 @@ mod tests {
             }),
             ack: None,
         }
+    }
+
+    #[test]
+    fn a_completion_slice_that_stops_at_its_next_wait_is_progress() {
+        let before = pending_progress();
+        let mut after = before;
+        after.origin.as_mut().unwrap().terminal_slices += 1;
+        assert!(HostedForwardWorkProgress::advanced(before, after, false));
     }
 
     #[test]

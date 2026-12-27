@@ -27,7 +27,8 @@ mod shared_pump;
 pub(crate) use shared_pump::{
     autonomous_continuation_next_deadline, autonomous_continuation_wake_due,
     autonomous_continuation_due, autonomous_continuation_parent_current,
-    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
+    autonomous_continuation_parent_due, autonomous_continuation_parent_turn,
+    autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
     redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 #[path = "hosted_file_pump_diagnostic.rs"]
