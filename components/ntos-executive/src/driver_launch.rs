@@ -58802,7 +58802,7 @@ unsafe fn authenticated_hosted_dma_free_lease(
         .iter()
         .copied()
         .find(|lease| lease.lease_id == lease_id)
-        .ok_or_else(|| hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST))?;
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     if lease.consumer_domain != domain
         || lease.adapter_id != adapter_id
         || hosted_dma_owner_is_quarantined(lease.owner)
@@ -58815,7 +58815,7 @@ unsafe fn authenticated_hosted_dma_free_lease(
             lease.pdo_generation,
         )
     {
-        return Err(hosted_irq_broker::lease_refused(nt_status::NtStatus::ACCESS_DENIED));
+        return Err(nt_status::NtStatus::ACCESS_DENIED);
     }
     let binding = hosted_device_bindings()
         .and_then(|bindings| {
@@ -58827,37 +58827,36 @@ unsafe fn authenticated_hosted_dma_free_lease(
                     && hosted_dma_owner(*binding) == lease.owner
             })
         })
-        .ok_or_else(|| hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST))?;
-    let inst = instance(instance_index).ok_or_else(|| hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST))?;
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    let inst = instance(instance_index).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     // The calling service authenticates the exact physical lane before reaching this lease
     // check. The lease belongs to the driver/PDO generation, not to its primary request bank:
     // an ordinary dispatch worker may free a buffer after the issuing dispatch has yielded.
     if instance_domain_identity(inst) != Some(domain) {
-        return Err(hosted_irq_broker::lease_refused(nt_status::NtStatus::ACCESS_DENIED));
+        return Err(nt_status::NtStatus::ACCESS_DENIED);
     }
     let state = hosted_device_resource_state_by_device_id(binding.device_id)
-        .ok_or_else(|| hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST))?;
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let context_lease = state.pnp_context_lease
-        .ok_or_else(|| hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST))?;
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     if state.interface_type != HOSTED_INTERFACE_TYPE_PCIBUS
         || state.dma_frame_base == 0
         || state.address & !0x001F_0007 != 0
     {
-        return Err(hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
     let window = crate::request_hosted_pnp_pci_dma_window(
         context_lease,
         state.bus_number as u8,
         (state.address >> 16) as u8,
         state.address as u8,
-    )
-    .map_err(|status| hosted_irq_broker::lease_refused(status))?;
+    )?;
     if state.dma_frame_base != window.dma_frame_base
         || state.dma_pages != window.dma_pages
         || state.dma_broker_va != window.dma_seed_va
         || lease.grant != Some((window.dma_va, window.dma_len, window.dma_logical))
     {
-        return Err(hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
     Ok((lease, window))
 }
