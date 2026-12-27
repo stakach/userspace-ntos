@@ -2167,7 +2167,6 @@ impl HostedIrqSlotPage {
                         || class == HostedIrqTransactionClass::Interrupt)
                     && (kind != HostedIrqDispatchKind::DeferredProcedure
                         || (class == HostedIrqTransactionClass::Dpc && token.depth == 0))
-                    && (kind != HostedIrqDispatchKind::ProviderImport || token.depth == 0)
                     && (kind != HostedIrqDispatchKind::ClassServiceCallback
                         || class == HostedIrqTransactionClass::Callback)
                     && (kind != HostedIrqDispatchKind::IrpDispatch
@@ -2412,7 +2411,6 @@ impl HostedIrqDispatchPage {
                 && transaction.class != HostedIrqTransactionClass::Interrupt)
             || (command.kind == HostedIrqDispatchKind::DeferredProcedure
                 && (transaction.class != HostedIrqTransactionClass::Dpc || depth != 0))
-            || (command.kind == HostedIrqDispatchKind::ProviderImport && depth != 0)
             || (command.kind == HostedIrqDispatchKind::ClassServiceCallback
                 && transaction.class != HostedIrqTransactionClass::Callback)
             || (command.kind == HostedIrqDispatchKind::IrpDispatch
@@ -2895,7 +2893,7 @@ mod tests {
                     Err(HostedIrqArenaError::InvalidCommand));
             }
             assert_eq!(page.root_publish(&control, identity(), transaction, 1, command),
-                Err(HostedIrqArenaError::InvalidCommand));
+                Err(HostedIrqArenaError::NestingViolation));
             let token = page.root_publish(&control, identity(), transaction, 0, command).unwrap();
             assert_eq!(page.0.kind.load(Ordering::Relaxed), 6);
             assert_eq!(page.worker_begin(&control, identity(), token), Ok(command));
@@ -2906,6 +2904,53 @@ mod tests {
             page.worker_complete(&control, identity(), token, success(1)).unwrap();
             assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
             page.root_acknowledge(&control, identity(), token).unwrap();
+            control.root_finish_transaction(identity(), transaction).unwrap();
+        }
+    }
+
+    /// NDIS's interrupt DPC calls a miniport, and the miniport calls NDIS back: the import
+    /// enters the lane that waits for the miniport.
+    #[test]
+    fn a_provider_import_enters_the_lane_that_waits_for_its_caller() {
+        use HostedIrqDispatchKind as Kind;
+        use HostedIrqTransactionClass as Class;
+        for (parent_kind, class) in [
+            (Kind::DeferredProcedure, Class::Dpc),
+            (Kind::InterruptService, Class::Interrupt),
+            (Kind::ProviderImport, Class::Dpc),
+        ] {
+            let control = active_control();
+            let [parent_page, page] = [(); 2].map(|_| HostedIrqDispatchPage::new(identity()));
+            let service_page = HostedIrqServicePage::new(identity());
+            let transaction = control.root_begin_transaction(identity(), class).unwrap();
+            let mut import = dispatch(Kind::ProviderImport);
+            import.object = 0;
+            import.context = 0;
+            import.argument_count = HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8;
+            let parent_command =
+                if parent_kind == Kind::ProviderImport { import } else { dispatch(parent_kind) };
+            let parent = parent_page
+                .root_publish(&control, identity(), transaction, 0, parent_command).unwrap();
+            parent_page.worker_begin(&control, identity(), parent).unwrap();
+            // The parent runs driver code, but waits for nobody.
+            assert_eq!(page.root_publish(&control, identity(), transaction, 1, import),
+                Err(HostedIrqArenaError::NestingViolation));
+            let wait = service_page
+                .worker_publish(&control, identity(), transaction, 0, service()).unwrap();
+            service_page.root_begin(&control, identity(), wait).unwrap();
+
+            let token = page.root_publish(&control, identity(), transaction, 1, import).unwrap();
+            assert_eq!(page.worker_begin(&control, identity(), token), Ok(import));
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(Kind::ProviderImport));
+            assert_eq!(parent_page.running_kind(&control, identity(), parent), Ok(parent_kind));
+            page.worker_complete(&control, identity(), token, success(1)).unwrap();
+            assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
+            page.root_acknowledge(&control, identity(), token).unwrap();
+
+            service_page.root_complete(&control, identity(), wait, success(0)).unwrap();
+            service_page.worker_acknowledge(&control, identity(), wait).unwrap();
+            parent_page.worker_complete(&control, identity(), parent, success(0)).unwrap();
+            parent_page.root_acknowledge(&control, identity(), parent).unwrap();
             control.root_finish_transaction(identity(), transaction).unwrap();
         }
     }
