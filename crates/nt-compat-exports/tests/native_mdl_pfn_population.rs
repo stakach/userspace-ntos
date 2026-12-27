@@ -22,7 +22,7 @@ fn arm(operation: &str) -> &'static str {
 
 #[test]
 fn locked_and_nonpaged_mdls_record_pfns_before_registry_publication() {
-    let build = arm("HOSTED_MDL_OP_BUILD_NONPAGED");
+    let build = arm("HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES");
     let header = build.find("!= address & !0xfff").unwrap();
     let populate = build
         .find("hosted_mdl_pfn::populate(instance_index, inst, mdl_exec, allocated)")

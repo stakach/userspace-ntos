@@ -63,7 +63,7 @@ fn synchronous_forward_distinguishes_refusal_from_uncompleted_entry() {
         "native sync-forward fixture compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr),
     );
-    for (mode, expected_exit) in [("rejected", 0), ("entered", 99), ("inline", 0), ("call-driver", 0)] {
+    for (mode, expected_exit) in [("rejected", 0), ("entered", 99), ("inline", 0), ("call-driver", 0), ("transport", 0)] {
         let run = Command::new(&binary)
             .env("NT_SYNC_FORWARD_MODE", mode)
             .arg("--test-threads=1")
@@ -161,9 +161,20 @@ extern "win64" fn s_ke_set_event(_: u64, _: i32, _: u8) -> i32 { 0 }
 extern "win64" fn s_ke_wait_for_single_object(_: u64, _: u32, _: u8, _: u8, _: u64) -> i32 { 0 }
 const WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET: u64 = 0x28;
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static COMPLETED_PENDING: AtomicBool = AtomicBool::new(false);
+const PENDING_RETURNED: u8 = 1;
+unsafe fn transport_request_always_pends(_: u64) -> bool {
+    std::env::var("NT_SYNC_FORWARD_MODE").unwrap() == "transport"
+}
+unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
+    write_unaligned((next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8, PENDING_RETURNED);
+}
 /// Completion starts at the location that is current when it is called.
 extern "win64" fn s_io_complete_request(irp: u64, _: u64) {
-    COMPLETED.store(unsafe { read_unaligned((irp + 0xb8) as *const u64) }, Ordering::SeqCst);
+    let current = unsafe { read_unaligned((irp + 0xb8) as *const u64) };
+    let control = unsafe { read_unaligned((current + WDM_X64_IO_STACK_CONTROL_OFFSET) as *const u8) };
+    COMPLETED_PENDING.store(control == PENDING_RETURNED, Ordering::SeqCst);
+    COMPLETED.store(current, Ordering::SeqCst);
 }
 fn entered_call(device: u64, irp: u64) -> i32 {
     unsafe {
@@ -187,7 +198,7 @@ enum ForwardEntry { RejectedBeforeDispatch, Entered }
 unsafe fn s_iof_call_driver_with_entry(
     device: u64, irp: u64, entry: &mut ForwardEntry,
 ) -> i32 {
-    if matches!(std::env::var("NT_SYNC_FORWARD_MODE").unwrap().as_str(), "rejected" | "call-driver") {
+    if matches!(std::env::var("NT_SYNC_FORWARD_MODE").unwrap().as_str(), "rejected" | "call-driver" | "transport") {
         *entry = ForwardEntry::RejectedBeforeDispatch;
         return 0x8000_0011u32 as i32;
     }
@@ -211,6 +222,13 @@ fn source_irp_ownership_after_synchronous_forward() {
         std::ptr::write_bytes(current as *mut u8, 0xa5, WDM_X64_IO_STACK_LOCATION_SIZE);
         let original = std::slice::from_raw_parts(next as *const u8, WDM_X64_IO_STACK_LOCATION_SIZE)
             .to_vec();
+        // afd finishes its own request in the completion routine, and again after a final status.
+        if mode == "transport" {
+            assert_eq!(s_iof_call_driver(0x1234, irp), 0x103);
+            assert_eq!(COMPLETED.load(Ordering::SeqCst), next, "the lower location is completed");
+            assert!(COMPLETED_PENDING.load(Ordering::SeqCst), "it is marked before it completes");
+            return;
+        }
         if mode == "call-driver" {
             let refused = 0x8000_0011u32 as i32;
             assert_eq!(s_iof_call_driver(0x1234, irp), refused);

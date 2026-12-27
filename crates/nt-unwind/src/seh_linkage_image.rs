@@ -15,7 +15,7 @@ use nt_pe_loader::{
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 20] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -34,7 +34,11 @@ const NAMES: [&str; 18] = [
     "SehProbeForWrite",
     "SehProbePaintMarker",
     "SehProbeForRead",
+    "SehProbeAndLockPages",
+    "SehLockPagesStep",
 ];
+/// The entries of [`NAMES`] that are data: a zeroed pointer that the loader fills.
+const SLOTS: [usize; 5] = [6, 8, 12, 16, 19];
 const RAISE_LEN: u32 = 0x12a;
 const ACCESS_VIOLATION_LEN: u32 = 10;
 const RESUME_LEN: u32 = 0xb4;
@@ -61,6 +65,7 @@ pub struct SehLinkageImage {
     pub access_violation_va: u64,
     pub probe_for_write_va: u64,
     pub probe_for_read_va: u64,
+    pub probe_and_lock_pages_va: u64,
     pub unwind_entry_va: u64,
     pub legacy_unwind_va: u64,
     pub foreign_call2_va: u64,
@@ -71,6 +76,7 @@ pub struct SehLinkageImage {
     pub unwind_dispatch_slot_rva: u32,
     pub fault_dispatch_slot_rva: u32,
     pub probe_paint_marker_slot_rva: u32,
+    pub lock_pages_step_slot_rva: u32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -104,7 +110,33 @@ fn exact_function(
     )
 }
 
+/// The kernel exports that raise or unwind. They are entries of the SEH image, not of the
+/// component that loads it: a walk needs unwind data for the frame it starts in.
+pub const KERNEL_EXPORTS: [&str; 7] = [
+    "ExRaiseAccessViolation",
+    "ExRaiseStatus",
+    "MmProbeAndLockPages",
+    "ProbeForRead",
+    "ProbeForWrite",
+    "RtlUnwind",
+    "RtlUnwindEx",
+];
+
 impl SehLinkageImage {
+    /// The address of one of [`KERNEL_EXPORTS`].
+    pub fn kernel_export(&self, name: &str) -> Option<u64> {
+        Some(match name {
+            "ExRaiseStatus" => self.raise_va,
+            "ExRaiseAccessViolation" => self.access_violation_va,
+            "MmProbeAndLockPages" => self.probe_and_lock_pages_va,
+            "ProbeForRead" => self.probe_for_read_va,
+            "ProbeForWrite" => self.probe_for_write_va,
+            "RtlUnwindEx" => self.unwind_entry_va,
+            "RtlUnwind" => self.legacy_unwind_va,
+            _ => return None,
+        })
+    }
+
     /// End a walk at the frames that entered the component, and lead it out of each dispatch whose
     /// handler is still running.
     pub fn bound_walk(
@@ -194,6 +226,7 @@ impl SehLinkageImage {
             self.access_violation_va,
             self.probe_for_write_va,
             self.probe_for_read_va,
+            self.probe_and_lock_pages_va,
             self.unwind_entry_va,
             self.legacy_unwind_va,
             self.foreign_call2_va,
@@ -256,54 +289,27 @@ fn checked_export_rvas(
         if export.rva >= export_directory.virtual_address && export.rva < directory_end {
             return Err(SehLinkageImageError::Forwarder);
         }
-        if index != 6 && index != 8 && index != 12 && index != 16 && !placed_in_section(sections, export.rva, 1, true) {
+        if !SLOTS.contains(&index) && !placed_in_section(sections, export.rva, 1, true) {
             return Err(SehLinkageImageError::SectionRights);
         }
-    }
-    let raise = found[4].ok_or(SehLinkageImageError::Exports)?;
-    let resume = found[5].ok_or(SehLinkageImageError::Exports)?;
-    let slot = found[6].ok_or(SehLinkageImageError::Exports)?;
-    let unwind_entry = found[7].ok_or(SehLinkageImageError::Exports)?;
-    let unwind_slot = found[8].ok_or(SehLinkageImageError::Exports)?;
-    let foreign_call2 = found[9].ok_or(SehLinkageImageError::Exports)?;
-    let foreign_call16 = found[10].ok_or(SehLinkageImageError::Exports)?;
-    let fault_entry = found[11].ok_or(SehLinkageImageError::Exports)?;
-    let fault_slot = found[12].ok_or(SehLinkageImageError::Exports)?;
-    let access_violation = found[13].ok_or(SehLinkageImageError::Exports)?;
-    let legacy_unwind = found[14].ok_or(SehLinkageImageError::Exports)?;
-    let probe_for_write = found[15].ok_or(SehLinkageImageError::Exports)?;
-    let probe_paint_marker_slot = found[16].ok_or(SehLinkageImageError::Exports)?;
-    let probe_for_read = found[17].ok_or(SehLinkageImageError::Exports)?;
-    if !placed_in_section(sections, raise, RAISE_LEN, true)
-        || !placed_in_section(sections, access_violation, ACCESS_VIOLATION_LEN, true)
-        || !placed_in_section(sections, resume, RESUME_LEN, true)
-        || !placed_in_section(sections, slot, 8, false)
-        || slot & 7 != 0
-        || !placed_in_section(sections, unwind_entry, 1, true)
-        || !placed_in_section(sections, legacy_unwind, 1, true)
-        || !placed_in_section(sections, probe_for_write, 1, true)
-        || !placed_in_section(sections, probe_for_read, 1, true)
-        || !placed_in_section(sections, probe_paint_marker_slot, 8, false)
-        || probe_paint_marker_slot & 7 != 0
-        || probe_paint_marker_slot.abs_diff(slot) < 8
-        || probe_paint_marker_slot.abs_diff(unwind_slot) < 8
-        || probe_paint_marker_slot.abs_diff(fault_slot) < 8
-        || !placed_in_section(sections, foreign_call2, 1, true)
-        || !placed_in_section(sections, foreign_call16, 1, true)
-        || !placed_in_section(sections, fault_entry, 1, true)
-        || !placed_in_section(sections, fault_slot, 8, false)
-        || fault_slot & 7 != 0
-        || !placed_in_section(sections, unwind_slot, 8, false)
-        || unwind_slot & 7 != 0
-        || slot.abs_diff(unwind_slot) < 8
-        || slot.abs_diff(fault_slot) < 8
-        || unwind_slot.abs_diff(fault_slot) < 8
-    {
-        return Err(SehLinkageImageError::SectionRights);
     }
     let mut rvas = [0; NAMES.len()];
     for (index, rva) in found.into_iter().enumerate() {
         rvas[index] = rva.ok_or(SehLinkageImageError::Exports)?;
+    }
+    let slots = SLOTS.map(|index| rvas[index]);
+    let slots_are_valid = slots.iter().enumerate().all(|(index, slot)| {
+        placed_in_section(sections, *slot, 8, false)
+            && slot & 7 == 0
+            && slots[..index].iter().all(|other| other.abs_diff(*slot) >= 8)
+    });
+    // The other code entries were checked above; the length of these is known.
+    if !slots_are_valid
+        || !placed_in_section(sections, rvas[4], RAISE_LEN, true)
+        || !placed_in_section(sections, rvas[5], RESUME_LEN, true)
+        || !placed_in_section(sections, rvas[13], ACCESS_VIOLATION_LEN, true)
+    {
+        return Err(SehLinkageImageError::SectionRights);
     }
     Ok(rvas)
 }
@@ -319,31 +325,19 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read] =
+    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot] =
         checked_export_rvas(
             &exports,
             pe.sections(),
             pe.headers().data_directory(DIRECTORY_ENTRY_EXPORT),
         )?;
-    if !slot_is_zero(
-        pe.bytes_at_rva(slot, 8),
-        mapped.bytes.get(slot as usize..slot as usize + 8),
-    ) || !slot_is_zero(
-        pe.bytes_at_rva(unwind_slot, 8),
-        mapped
-            .bytes
-            .get(unwind_slot as usize..unwind_slot as usize + 8),
-    ) || !slot_is_zero(
-        pe.bytes_at_rva(fault_slot, 8),
-        mapped
-            .bytes
-            .get(fault_slot as usize..fault_slot as usize + 8),
-    ) || !slot_is_zero(
-        pe.bytes_at_rva(probe_paint_marker_slot, 8),
-        mapped
-            .bytes
-            .get(probe_paint_marker_slot as usize..probe_paint_marker_slot as usize + 8),
-    ) {
+    let slots = [slot, unwind_slot, fault_slot, probe_paint_marker_slot, lock_pages_step_slot];
+    if !slots.into_iter().all(|slot| {
+        slot_is_zero(
+            pe.bytes_at_rva(slot, 8),
+            mapped.bytes.get(slot as usize..slot as usize + 8),
+        )
+    }) {
         return Err(SehLinkageImageError::DispatchSlot);
     }
     let raise_va = mapped
@@ -405,6 +399,10 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(probe_for_read))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
+        probe_and_lock_pages_va: mapped
+            .load_base
+            .checked_add(u64::from(probe_and_lock_pages))
+            .ok_or(SehLinkageImageError::AddressOverflow)?,
         unwind_entry_va,
         legacy_unwind_va,
         foreign_call2_va,
@@ -415,6 +413,7 @@ pub fn admit(
         unwind_dispatch_slot_rva: unwind_slot,
         fault_dispatch_slot_rva: fault_slot,
         probe_paint_marker_slot_rva: probe_paint_marker_slot,
+        lock_pages_step_slot_rva: lock_pages_step_slot,
     })
 }
 
@@ -437,6 +436,7 @@ mod tests {
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
             0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
+            0x1e00, 0x3020,
         ];
         let exports = NAMES
             .iter()
@@ -476,7 +476,7 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00])
+            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020])
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -831,6 +831,7 @@ mod tests {
             access_violation_va: 0x5a00,
             probe_for_write_va: 0x5c00,
             probe_for_read_va: 0x5d00,
+            probe_and_lock_pages_va: 0x5e00,
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,
             foreign_call2_va: 0x5700,
@@ -841,7 +842,29 @@ mod tests {
             unwind_dispatch_slot_rva: 0x3008,
             fault_dispatch_slot_rva: 0x3010,
             probe_paint_marker_slot_rva: 0x3018,
+            lock_pages_step_slot_rva: 0x3020,
         }
+    }
+
+    /// An export that raises must be code of this image: the walk begins at its return address,
+    /// and only an admitted image has unwind data for its own frame.
+    #[test]
+    fn exports_that_raise_or_unwind_are_entries_of_this_image() {
+        let linkage = raise_linkage();
+        for (name, address) in [
+            ("ExRaiseStatus", linkage.raise_va),
+            ("ExRaiseAccessViolation", linkage.access_violation_va),
+            ("MmProbeAndLockPages", linkage.probe_and_lock_pages_va),
+            ("ProbeForRead", linkage.probe_for_read_va),
+            ("ProbeForWrite", linkage.probe_for_write_va),
+            ("RtlUnwindEx", linkage.unwind_entry_va),
+            ("RtlUnwind", linkage.legacy_unwind_va),
+        ] {
+            assert_eq!(linkage.kernel_export(name), Some(address), "{name}");
+        }
+        assert!(KERNEL_EXPORTS.iter().all(|name| linkage.kernel_export(name).is_some()));
+        assert_eq!(linkage.kernel_export("ExAllocatePool"), None);
+        assert_eq!(linkage.kernel_export("probeforread"), None, "export names are exact");
     }
 
     #[test]

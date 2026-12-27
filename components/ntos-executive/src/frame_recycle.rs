@@ -73,6 +73,9 @@ pub(super) unsafe fn publish(frame: u64) -> Result<(), u32> {
     if ps_object_backing::owns_root_cap(frame) {
         return Err(nt_address_space::STATUS_INVALID_PARAMETER);
     }
+    if driver_launch::locked_pages::adopt(frame)? {
+        return Ok(());
+    }
     publish_inner(frame)
 }
 

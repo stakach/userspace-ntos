@@ -922,6 +922,8 @@ pub(crate) mod hosted_driver_ps_handle_reference;
 mod hosted_driver_create_mdl;
 #[path = "hosted_mdl_pfn.rs"]
 mod hosted_mdl_pfn;
+#[path = "hosted_locked_pages.rs"]
+pub(crate) mod locked_pages;
 #[path = "hosted_driver_pci_root.rs"]
 pub(crate) mod hosted_driver_pci_root;
 pub(crate) const FSD_SERVICE_PCI_ROOT_LABEL: u64 = hosted_driver_pci_root::LABEL;
@@ -2083,6 +2085,13 @@ const HOSTED_MDL_OP_BUILD_NONPAGED: u64 = 2;
 const HOSTED_MDL_OP_BIND_PARTIAL: u64 = 3;
 const HOSTED_MDL_OP_UNLOCK: u64 = 4;
 const HOSTED_MDL_OP_FREE: u64 = 5;
+/// `MmProbeAndLockPages`: whether the lock is for writing, and how often it was asked for.
+const HOSTED_MDL_OP_LOCK_PAGES: u64 = 6;
+/// The lock needs the pages in memory: touch each one for reading or for writing, and ask again.
+const HOSTED_MDL_TOUCH_FOR_READ: i32 = 1;
+const HOSTED_MDL_TOUCH_FOR_WRITE: i32 = 2;
+/// A page can be trimmed again between a touch and the next request.
+const HOSTED_MDL_LOCK_ATTEMPTS: u64 = 16;
 const HOSTED_KINTERRUPT_MAGIC: u64 = 0x4B49_4E54_5250_5431;
 const HOSTED_KINTERRUPT_SIZE: u64 = 0x70;
 const HOSTED_KINTERRUPT_VECTOR: u64 = 0x00;
@@ -6098,10 +6107,6 @@ extern "win64" fn s_hosted_ke_query_performance_counter(frequency: *mut u64) -> 
     read_ordered_tsc()
 }
 
-extern "win64" fn s_probe_for_read(_address: u64, _length: u64, _alignment: u64) {}
-
-extern "win64" fn s_probe_for_write(_address: u64, _length: u64, _alignment: u64) {}
-
 extern "win64" fn s_c_specific_handler(
     exception_record: u64,
     establisher_frame: u64,
@@ -6122,6 +6127,7 @@ const STATUS_SUCCESS: i32 = 0;
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
+const STATUS_IN_PAGE_ERROR: i32 = 0xC000_0006u32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 const STATUS_INVALID_PARAMETER_MIX: i32 = 0xC000_0030u32 as i32;
 const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
@@ -9724,6 +9730,14 @@ unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
     write_unaligned(control, read_unaligned(control) | WDM_X64_SL_PENDING_RETURNED);
 }
 
+/// Whether the stack location holds a TDI request whose sender expects `STATUS_PENDING`.
+unsafe fn transport_request_always_pends(next: u64) -> bool {
+    let stack = read_unaligned(next as *const nt_kernel_abi::IoStackLocation);
+    stack.major_function == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+        && stack.file_object.0 != 0
+        && nt_io_manager::tdi_request::always_pends(stack.minor_function)
+}
+
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
 
 /// `PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP)`.
@@ -10698,8 +10712,13 @@ unsafe fn complete_refused_forward(device: u64, irp: u64, status: i32) -> i32 {
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
     write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
+    // The completion can free the request, so its contract is read first.
+    let pends = transport_request_always_pends(next);
+    if pends {
+        mark_forwarded_stack_pending_returned(next);
+    }
     s_io_complete_request(irp, 0);
-    status
+    if pends { nt_status::NtStatus::PENDING.raw() } else { status }
 }
 
 unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut ForwardEntry) -> i32 {
@@ -11889,25 +11908,22 @@ extern "win64" fn s_mm_build_mdl_for_nonpaged_pool(mdl: u64) {
     }
 }
 
-/// `VOID MmProbeAndLockPages(PMDL, KPROCESSOR_MODE, LOCK_OPERATION)`.
-extern "win64" fn s_mm_probe_and_lock_pages(mdl: u64, _access_mode: u8, _operation: u32) {
-    unsafe {
-        if mdl == 0 {
-            return;
-        }
-        let flags = read_unaligned((mdl + nt_mdl::MDL_OFF_FLAGS) as *const i16);
-        write_unaligned(
-            (mdl + nt_mdl::MDL_OFF_FLAGS) as *mut i16,
-            flags | nt_mdl::MDL_PAGES_LOCKED | nt_mdl::MDL_MAPPED_TO_SYSTEM_VA,
-        );
-        let start = read_unaligned((mdl + nt_mdl::MDL_OFF_START_VA) as *const u64);
-        let offset = read_unaligned((mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32);
-        write_unaligned(
-            (mdl + nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA) as *mut u64,
-            start + offset as u64,
-        );
-        require_hosted_mdl_service(HOSTED_MDL_OP_BUILD_NONPAGED, mdl, 0, 0);
+/// One step of `VOID MmProbeAndLockPages(PMDL, KPROCESSOR_MODE, LOCK_OPERATION)`, which the SEH
+/// image exports: it touches the pages when told to, and raises a failure in the driver. The
+/// access mode is not used: the buffers of a request are copies in the driver's pool, whose
+/// addresses the driver locks in the mode of its requester.
+extern "win64" fn s_mm_lock_pages_step(
+    mdl: u64,
+    _access_mode: u8,
+    operation: u32,
+    attempt: u32,
+) -> i32 {
+    const IO_READ_ACCESS: u32 = 0;
+    if mdl == 0 {
+        return STATUS_INVALID_PARAMETER;
     }
+    let write = u64::from(operation != IO_READ_ACCESS);
+    unsafe { hosted_mdl_service(HOSTED_MDL_OP_LOCK_PAGES, mdl, write, u64::from(attempt)) }
 }
 
 /// `VOID MmUnlockPages(PMDL)`.
@@ -39813,10 +39829,6 @@ fn register_fsd_trampolines() -> bool {
         hosted_image_paging::unlock_pagable_image_section as *const () as usize as u64,
     );
     reg.bind(
-        "MmProbeAndLockPages",
-        s_mm_probe_and_lock_pages as *const () as usize as u64,
-    );
-    reg.bind(
         "MmUnlockPages",
         s_mm_unlock_pages as *const () as usize as u64,
     );
@@ -40632,14 +40644,6 @@ fn register_fsd_trampolines() -> bool {
         "KeReleaseSemaphore",
         s_ke_release_semaphore as *const () as usize as u64,
     );
-    reg.bind(
-        "ProbeForRead",
-        s_probe_for_read as *const () as usize as u64,
-    );
-    reg.bind(
-        "ProbeForWrite",
-        s_probe_for_write as *const () as usize as u64,
-    );
     // Se / Ob security helpers
     reg.bind(
         "IoGetFileObjectGenericMapping",
@@ -41192,9 +41196,7 @@ pub fn fsd_export_addr(dll: &str, name: &str) -> Option<u64> {
 
 struct HostedProviderImportResolver<'a> {
     thunks: Option<&'a mut HostedExecutableThunkWriter>,
-    seh_raise_va: Option<u64>,
-    seh_unwind_va: Option<u64>,
-    seh_legacy_unwind_va: Option<u64>,
+    seh_linkage: nt_unwind::seh_linkage_image::SehLinkageImage,
 }
 
 impl DriverImportResolver for HostedProviderImportResolver<'_> {
@@ -41203,14 +41205,10 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
         request: DriverImportRequest<'_>,
     ) -> Option<DriverImportResolution> {
         let _ = request.iat_slot_rva;
-        if hosted_kernel_provider_dll(request.dll) && request.name == "ExRaiseStatus" {
-            return Some(DriverImportResolution::DirectVa(self.seh_raise_va?));
-        }
-        if hosted_kernel_provider_dll(request.dll) && request.name == "RtlUnwindEx" {
-            return Some(DriverImportResolution::DirectVa(self.seh_unwind_va?));
-        }
-        if hosted_kernel_provider_dll(request.dll) && request.name == "RtlUnwind" {
-            return Some(DriverImportResolution::DirectVa(self.seh_legacy_unwind_va?));
+        if hosted_kernel_provider_dll(request.dll) {
+            if let Some(address) = self.seh_linkage.kernel_export(request.name) {
+                return Some(DriverImportResolution::DirectVa(address));
+            }
         }
         if hosted_dependency_provider_dll(request.dll) {
             if unsafe { hosted_provider_is_shared(request.dll) } {
@@ -45252,9 +45250,7 @@ unsafe fn load_hosted_dependency_images(
         let dep_run_va = run_va + dep_offset;
         let mut resolver = HostedProviderImportResolver {
             thunks: executable_thunks.as_deref_mut(),
-            seh_raise_va: Some(seh_linkage.raise_va),
-            seh_unwind_va: Some(seh_linkage.unwind_entry_va),
-            seh_legacy_unwind_va: Some(seh_linkage.legacy_unwind_va),
+            seh_linkage: *seh_linkage,
         };
         let (dep_entry_rva, dep_image_len) = load_pe_into(
             planned.src_va,
@@ -45382,6 +45378,14 @@ unsafe fn load_hosted_auxiliary_image(
     write_volatile(
         fault_slot_exec_va as *mut u64,
         hosted_seh_component::fault_dispatch as *const () as usize as u64,
+    );
+    let lock_slot_exec_va = exec_va.checked_add(u64::from(linkage.lock_pages_step_slot_rva))?;
+    if read_volatile(lock_slot_exec_va as *const u64) != 0 {
+        return None;
+    }
+    write_volatile(
+        lock_slot_exec_va as *mut u64,
+        s_mm_lock_pages_step as *const () as usize as u64,
     );
     let image = hosted_exception_images::capture(
         instance,
@@ -46011,9 +46015,7 @@ unsafe fn load_driver_reserved(
     let primary_rights = &mut rights[primary_frame_offset as usize..];
     let mut resolver = HostedProviderImportResolver {
         thunks: executable_thunk_writer.as_mut(),
-        seh_raise_va: Some(seh_linkage.raise_va),
-        seh_unwind_va: Some(seh_linkage.unwind_entry_va),
-        seh_legacy_unwind_va: Some(seh_linkage.legacy_unwind_va),
+        seh_linkage,
     };
     let (entry_rva, image_len) = load_pe_into(
         src_va,
@@ -70825,6 +70827,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             shadow_failures += clear_hosted_provider_ndis_work_item_shadows_for_instance(i, domain);
             shadow_failures +=
                 clear_hosted_provider_ndis_miniport_block_mirrors_for_instance(i, domain);
+            shadow_failures += locked_pages::release_domain(domain);
             if shadow_failures == 0
                 && hosted_mdl_registry_mut()
                     .revoke_domain(domain.domain_id.raw(), domain.cookie)
@@ -71079,6 +71082,15 @@ fn instance(i: usize) -> Option<DriverInstance> {
     } else {
         None
     }
+}
+
+/// The address space of a driver that is loaded, or that is being taken down.
+fn hosted_domain_pml4(domain: HostedDomainIdentity) -> Option<u64> {
+    unsafe { driver_instances()? }
+        .iter()
+        .find(|inst| inst.used && instance_domain_identity(**inst) == Some(domain))
+        .map(|inst| inst.pml4)
+        .filter(|pml4| *pml4 != 0)
 }
 
 fn instance_domain_identity(inst: DriverInstance) -> Option<HostedDomainIdentity> {
@@ -72593,6 +72605,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
     mdl: u64,
     virtual_address: u64,
     length: u64,
+    client: Option<nt_user_host::client_alias_window::WindowOwner>,
 ) -> i32 {
     let Some(inst) = instance(instance_index) else {
         return STATUS_ACCESS_DENIED;
@@ -72629,14 +72642,21 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             let Some(storage) = hosted_mdl_storage_generation(inst, mdl) else {
                 return STATUS_INVALID_PARAMETER;
             };
-            match hosted_mdl_registry_mut().register(key, storage, virtual_address, length) {
-                Ok(_) => STATUS_SUCCESS,
-                Err(error) => hosted_mdl_status(error).raw(),
+            if let Err(error) =
+                hosted_mdl_registry_mut().register(key, storage, virtual_address, length)
+            {
+                return hosted_mdl_status(error).raw();
             }
+            // An MDL that was freed as plain pool can have left a lock behind.
+            locked_pages::release(key).map_or_else(|status| status as i32, |_| STATUS_SUCCESS)
         }
-        HOSTED_MDL_OP_BUILD_NONPAGED => {
+        HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES => {
             // MmBuildMdlForNonPagedPool / MmProbeAndLockPages: record the real PFN of every
-            // spanned page, from owned frames, before the registry marks the MDL built.
+            // spanned page before the registry marks the MDL built. Only a lock can describe
+            // pages of the caller; the driver's own pages are always in memory.
+            let locks = operation == HOSTED_MDL_OP_LOCK_PAGES;
+            let write = virtual_address != 0;
+            let attempt = length;
             let registry = hosted_mdl_registry_mut();
             let Some(allocated) = registry.allocated_bytes_for_key(key) else {
                 return STATUS_INVALID_PARAMETER;
@@ -72660,14 +72680,37 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             {
                 return STATUS_INVALID_PARAMETER;
             }
+            let mut mapped = address;
             if let Err(error) = hosted_mdl_pfn::populate(instance_index, inst, mdl_exec, allocated) {
-                hosted_mdl_pfn::note_refusal(instance_index, mdl, address, length, error);
-                return STATUS_INVALID_PARAMETER;
+                let Some(client) = client.filter(|_| locks) else {
+                    hosted_mdl_pfn::note_refusal(instance_index, mdl, address, length, error);
+                    return if locks { STATUS_ACCESS_VIOLATION } else { STATUS_INVALID_PARAMETER };
+                };
+                let pfns = mdl_exec + nt_mdl::MDL_SIZE as u64;
+                let locked = locked_pages::lock(key, client, address, length, write, |index, pfn| {
+                    write_unaligned((pfns + index * 8) as *mut u64, pfn)
+                });
+                mapped = match locked {
+                    Ok(mapped) => mapped,
+                    Err(locked_pages::Refusal::Status(status)) => return status as i32,
+                    Err(locked_pages::Refusal::Touch) if attempt >= HOSTED_MDL_LOCK_ATTEMPTS => {
+                        return STATUS_IN_PAGE_ERROR;
+                    }
+                    Err(locked_pages::Refusal::Touch) if write => return HOSTED_MDL_TOUCH_FOR_WRITE,
+                    Err(locked_pages::Refusal::Touch) => return HOSTED_MDL_TOUCH_FOR_READ,
+                };
             }
-            match hosted_mdl_registry_mut().build_for_nonpaged_key(key) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(error) => hosted_mdl_status(error).raw(),
+            if let Err(error) = hosted_mdl_registry_mut().build_for_nonpaged_key(key) {
+                let _ = locked_pages::release(key);
+                return hosted_mdl_status(error).raw();
             }
+            if locks {
+                let flags = (mdl_exec + nt_mdl::MDL_OFF_FLAGS) as *mut i16;
+                write_unaligned(flags, read_unaligned(flags)
+                    | nt_mdl::MDL_PAGES_LOCKED | nt_mdl::MDL_MAPPED_TO_SYSTEM_VA);
+                write_unaligned((mdl_exec + nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA) as *mut u64, mapped);
+            }
+            STATUS_SUCCESS
         }
         HOSTED_MDL_OP_BIND_PARTIAL => {
             let source_mdl = virtual_address;
@@ -72708,6 +72751,8 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             let Some(source_length) = registry.byte_count(source_id) else {
                 return STATUS_INVALID_PARAMETER;
             };
+            let system_address = locked_pages::system_address(source_key, source_address)
+                .unwrap_or(source_address);
             let source_flags = read_unaligned((source_exec + nt_mdl::MDL_OFF_FLAGS) as *const i16);
             let source_start = read_unaligned((source_exec + nt_mdl::MDL_OFF_START_VA) as *const u64);
             let source_offset = read_unaligned((source_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32);
@@ -72719,7 +72764,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
                     != source_length
                 || source_start != source_address & !0xfff
                 || source_offset != (source_address & 0xfff) as u32
-                || source_mapped != source_address
+                || source_mapped != system_address
                 || source_flags & (nt_mdl::MDL_PAGES_LOCKED
                     | nt_mdl::MDL_SOURCE_IS_NONPAGED_POOL) == 0
             {
@@ -72749,7 +72794,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
                 || read_unaligned((target_exec + nt_mdl::MDL_OFF_PROCESS) as *const u64)
                     != source_process
                 || read_unaligned((target_exec + nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA) as *const u64)
-                    != address
+                    != system_address.wrapping_add(address.wrapping_sub(source_address))
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -72771,9 +72816,29 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             ) {
                 return nt_status::NtStatus::PENDING.raw();
             }
-            match hosted_mdl_registry_mut().unlock_key(key) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(error) => hosted_mdl_status(error).raw(),
+            let registry = hosted_mdl_registry_mut();
+            if let Err(error) = registry.unlock_key(key) {
+                return hosted_mdl_status(error).raw();
+            }
+            let allocated = registry.allocated_bytes_for_key(key).unwrap_or(0);
+            match locked_pages::release(key) {
+                Ok(false) => STATUS_SUCCESS,
+                Ok(true) => {
+                    if let Some(mdl_exec) =
+                        hosted_instance_pool_allocation_exec_if_live(inst, mdl, u64::from(allocated))
+                    {
+                        let flags = (mdl_exec + nt_mdl::MDL_OFF_FLAGS) as *mut i16;
+                        write_unaligned(
+                            flags,
+                            read_unaligned(flags) & !nt_mdl::MDL_MAPPED_TO_SYSTEM_VA,
+                        );
+                        write_unaligned(
+                            (mdl_exec + nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA) as *mut u64, 0,
+                        );
+                    }
+                    STATUS_SUCCESS
+                }
+                Err(status) => status as i32,
             }
         }
         HOSTED_MDL_OP_FREE => {
@@ -72794,6 +72859,9 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             }
             if let Err(error) = hosted_mdl_registry_mut().can_free_key(key) {
                 return hosted_mdl_status(error).raw();
+            }
+            if let Err(status) = locked_pages::release(key) {
+                return status as i32;
             }
             if hosted_instance_pool_allocation_exec_if_live(inst, mdl, nt_mdl::MDL_SIZE as u64)
             .is_none()
@@ -72829,6 +72897,9 @@ pub(crate) fn service_hosted_driver_mdl(
         return STATUS_ACCESS_DENIED;
     };
     unsafe {
+        let client = (operation == HOSTED_MDL_OP_LOCK_PAGES)
+            .then(|| crate::spawn_hosts::driver_client_fault::window_owner(ch))
+            .flatten();
         service_hosted_driver_mdl_for_instance(
             instance_index,
             caller_domain,
@@ -72836,6 +72907,7 @@ pub(crate) fn service_hosted_driver_mdl(
             mdl,
             virtual_address,
             length,
+            client,
         )
     }
 }
@@ -72891,6 +72963,7 @@ pub(crate) unsafe fn service_hosted_irq_lane_mdl(
         mdl,
         virtual_address,
         length,
+        None,
     )
 }
 

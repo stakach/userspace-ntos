@@ -15,6 +15,7 @@
  * void SehRaiseAccessViolation(void);  // does not return
  * void SehProbeForWrite(void *address, size_t length, size_t alignment);
  * void SehProbeForRead(const void *address, size_t length, size_t alignment);
+ * void SehProbeAndLockPages(void *mdl, uint8_t access_mode, uint32_t operation);
  * void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
  *                  void *return_value, void *context_record, void *history_table);
  * void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -474,7 +475,7 @@ SehProbeForWrite:
     movq 0x30(%rsp), %r8
     movq SehProbePaintMarker(%rip), %rax
     testq %rax, %rax
-    jz .Lprobe_unbound
+    jz .Lprobe_done                 /* only win32k has a paint witness */
     callq *%rax
     testq %rax, %rax
     jz .Lprobe_done
@@ -576,6 +577,67 @@ SehValidateUserProbe:
     retq
     .seh_endproc
 
+    /* MmProbeAndLockPages. The component answers each step through SehLockPagesStep(mdl, mode,
+       operation, attempt): 0 locked, 1 or 2 touch every page for reading or writing and ask
+       again, negative an NTSTATUS to raise. The touch is made here, in an admitted PE frame. An
+       address that the caller may not use then faults like any other access of the driver, and
+       the driver's own handler catches it. */
+    .globl SehProbeAndLockPages
+    .seh_proc SehProbeAndLockPages
+SehProbeAndLockPages:
+    pushq %rbx
+    .seh_pushreg %rbx
+    subq $0x40, %rsp
+    .seh_stackalloc 0x40
+    .seh_endprologue
+    movq %rcx, 0x20(%rsp)
+    movq %rdx, 0x28(%rsp)
+    movq %r8, 0x30(%rsp)
+    xorl %ebx, %ebx
+.Llock_step:
+    movq SehLockPagesStep(%rip), %rax
+    testq %rax, %rax
+    jz .Llock_unbound
+    movq 0x20(%rsp), %rcx
+    movq 0x28(%rsp), %rdx
+    movq 0x30(%rsp), %r8
+    movl %ebx, %r9d
+    callq *%rax
+    testl %eax, %eax
+    jz .Llock_done
+    js .Llock_raise
+    incl %ebx
+    movq 0x20(%rsp), %rcx
+    movl 44(%rcx), %r10d            /* MDL.ByteOffset */
+    addq 32(%rcx), %r10             /* MDL.StartVa */
+    movl 40(%rcx), %r11d            /* MDL.ByteCount, not zero */
+    leaq -1(%r10,%r11), %r11
+    shrq $12, %r11
+.Llock_page:
+    movb (%r10), %dl
+    cmpl $2, %eax
+    jne .Llock_next
+    movb %dl, (%r10)
+.Llock_next:
+    movq %r10, %r9
+    shrq $12, %r9
+    cmpq %r11, %r9
+    je .Llock_step
+    andq $-4096, %r10
+    addq $4096, %r10
+    jmp .Llock_page
+.Llock_done:
+    addq $0x40, %rsp
+    popq %rbx
+    retq
+.Llock_unbound:
+    movl $0xc0000002, %eax
+.Llock_raise:
+    movl %eax, %ecx
+    callq SehRaiseStatus
+    ud2
+    .seh_endproc
+
     .section .rdata,"dr"
     .p2align 3
     .globl SehRaiseDispatch
@@ -592,4 +654,8 @@ SehFaultDispatch:
     .p2align 3
     .globl SehProbePaintMarker
 SehProbePaintMarker:
+    .quad 0
+    .p2align 3
+    .globl SehLockPagesStep
+SehLockPagesStep:
     .quad 0

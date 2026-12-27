@@ -21,7 +21,7 @@ pub(crate) use reply_binding::query as query_component_reply_binding;
 pub(crate) mod shared_ingress;
 
 #[path = "driver_client_fault.rs"]
-mod driver_client_fault;
+pub(crate) mod driver_client_fault;
 #[path = "component_shared_pump.rs"]
 mod shared_pump;
 pub(crate) use shared_pump::{
