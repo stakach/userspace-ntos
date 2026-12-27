@@ -85,6 +85,7 @@ pub mod win32k_class_output;
 mod work_item;
 pub mod x86_io;
 pub mod x86_cr8;
+pub mod x86_lane_instruction;
 
 pub use completion::{CancelResult, CompleteResult, CompletionState, CompletionTracker};
 pub use cyclic_ids::{select_cyclic_ids, CyclicIdSelection};

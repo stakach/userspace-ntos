@@ -24,6 +24,8 @@ impl DeviceType {
     pub const NULL: DeviceType = DeviceType(0x0000_0015);
     pub const SERIAL_PORT: DeviceType = DeviceType(0x0000_001b);
     pub const UNKNOWN: DeviceType = DeviceType(0x0000_0022);
+    /// The function driver of the system's own power.
+    pub const ACPI: DeviceType = DeviceType(0x0000_0032);
 }
 
 bitflags::bitflags! {

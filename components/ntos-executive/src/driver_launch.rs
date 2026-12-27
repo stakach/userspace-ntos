@@ -48156,7 +48156,8 @@ pub(crate) unsafe fn completed_device_irp_exact(
         nt_io_abi::major::IRP_MJ_READ
             | nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
             | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL
-            | nt_io_abi::major::IRP_MJ_SHUTDOWN)
+            | nt_io_abi::major::IRP_MJ_SHUTDOWN
+            | nt_io_abi::major::IRP_MJ_POWER)
     { return None; }
     let completion = completed_irp_snapshot_exact(irp_id)?;
     if completion.file_id != expected_file || completion.major != expected_major { return None; }
@@ -59910,6 +59911,11 @@ unsafe fn hosted_pnp_manager_mut() -> &'static mut nt_pnp_manager::PnpManager {
         *slot = Some(nt_pnp_manager::PnpManager::new());
     }
     slot.as_mut().unwrap()
+}
+
+/// The PDOs of the started devices, in the order in which a shutdown switches them off.
+pub(crate) unsafe fn started_pdos_children_first() -> Vec<u64> {
+    hosted_pnp_manager_mut().started_pdos_children_first()
 }
 
 unsafe fn hosted_device_relation_invalidations_mut(

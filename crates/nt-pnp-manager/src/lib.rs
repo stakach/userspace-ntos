@@ -1515,6 +1515,28 @@ impl PnpManager {
             })
     }
 
+    /// The PDOs of the started devices, every child before its parent: the order in which a
+    /// system that goes down switches its devices off.
+    pub fn started_pdos_children_first(&self) -> Vec<u64> {
+        let depth = |devnode: &Devnode| {
+            core::iter::successors(devnode.parent_relation, |relation| {
+                self.find(relation.parent.devnode_id)?.parent_relation
+            })
+            .take(self.devnodes.len())
+            .count()
+        };
+        let mut started: Vec<(usize, u64)> = self
+            .devnodes
+            .iter()
+            .filter(|devnode| {
+                devnode.state == DeviceState::Started && devnode.pdo_object_id != 0
+            })
+            .map(|devnode| (depth(devnode), devnode.pdo_object_id))
+            .collect();
+        started.sort_by_key(|&(depth, _)| core::cmp::Reverse(depth));
+        started.into_iter().map(|(_, pdo)| pdo).collect()
+    }
+
     pub fn devnode_identity_is_started(&self, identity: DevnodeIdentity) -> bool {
         self.devnodes.iter().any(|devnode| {
             devnode.id == identity.devnode_id
@@ -3215,6 +3237,13 @@ mod tests {
         );
         p.commit_resource_assignment_for_current_relation(&relations, 0x1234, vec![1], vec![2])
             .unwrap();
+
+        // Only started devices are told, and a child before its parent.
+        assert_eq!(p.started_pdos_children_first(), [parent_pdo]);
+        let child = p.devnodes.iter().find(|devnode| devnode.pdo_object_id == 0x1234).unwrap().id;
+        p.find_mut(child).unwrap().state = DeviceState::Started;
+        create_started_parent(&mut p, 0x9100);
+        assert_eq!(p.started_pdos_children_first(), [0x1234, parent_pdo, 0x9100]);
 
         p.commit_device_stack(0x1235, 0x2235, 0x3235).unwrap();
         relations.seed_bus_relations(0xa000, &[]).unwrap();
