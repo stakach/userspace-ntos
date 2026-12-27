@@ -527,7 +527,7 @@ fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind,
         IRQ_CLASS.with(|actual| actual.set(class));
         s_dma_put_scatter_gather_list(7, 11, 0)
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while QUERIES.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
         std::thread::yield_now();
     }

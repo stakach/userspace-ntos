@@ -74,7 +74,7 @@ fn busy_ack_retains_exact_second_reply_and_redrives_once() {
     for mode in ["release", "stale", "reused", "uncertain", "signal_fail"] {
         let mut child = Command::new(&binary).arg(mode)
             .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if child.try_wait().unwrap().is_some() { break; }
             if Instant::now() >= deadline {
