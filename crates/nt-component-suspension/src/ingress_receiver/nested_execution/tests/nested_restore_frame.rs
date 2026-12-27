@@ -432,6 +432,96 @@ fn resumed_nested_callback_terminal_must_retain_new_token_after_ack() {
     assert_eq!(f.lanes.external_top(lane), Ok(Some(88)));
 }
 
+/// A lane whose user callback has returned: `tokens` were published in order, the last one is the
+/// returned callback's. Its call was then lent to a nested provider and restored (#1295).
+fn returned_callback(f: &mut Fixture, tokens: &[u64]) -> (
+    crate::peer_registry::PeerRoute, crate::LaneDispatchIdentity, crate::NestedRestoreKey, u64,
+) {
+    let (route, dispatch) = f.parent(1);
+    let lane = dispatch.lane();
+    let reply = f.lanes.binding(lane).unwrap().reply_object;
+    for token in tokens {
+        f.lanes.suspend_running(lane, reply, *token).unwrap();
+        f.lanes.resume_external(lane, reply, *token).unwrap();
+    }
+    let mut scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let key = crate::NestedRestoreKey::new(scope.identity(), reply, 501, receive_owner(dispatch))
+        .unwrap();
+    f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound).unwrap();
+    (route, dispatch, key, reply)
+}
+
+fn acknowledge_terminal(f: &mut Fixture, terminal: crate::TerminalIdentity, reply: u64) {
+    use crate::{TerminalStage, TerminalStageOutcome};
+    for stage in [TerminalStage::Output, TerminalStage::Context,
+        TerminalStage::Publication, TerminalStage::Reply] {
+        let mut attempt = f.lanes.begin_terminal_stage(terminal, reply, stage).unwrap();
+        f.lanes.record_terminal_stage(&mut attempt, reply, TerminalStageOutcome::Acknowledged)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_returned_callback_gives_up_its_token_with_the_terminal() {
+    let mut f = Fixture::new();
+    let (route, dispatch, key, reply) = returned_callback(&mut f, &[77]);
+    let lane = dispatch.lane();
+    // A foreign token takes nothing.
+    assert!(matches!(f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 78, None, 1, 123, ()), Err((_, 123, ()))));
+    assert_eq!(f.lanes.external_top(lane), Ok(Some(77)));
+    // Nor does a terminal the lane refuses after the token matched.
+    assert!(matches!(f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply + 1, 77, None, 1, 123, ()), Err((_, 123, ()))));
+    assert!(matches!(f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 77, None, 0, 123, ()), Err((_, 123, ()))));
+    assert_eq!(f.lanes.external_top(lane), Ok(Some(77)));
+    assert_eq!(f.lanes.phase(lane), Ok(LanePhase::Running));
+
+    let terminal = f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 77, None, 1, 123, ()).unwrap();
+    assert_eq!(terminal.external_token(), None);
+    assert_eq!(f.lanes.external_depth(lane), Ok(0));
+    acknowledge_terminal(&mut f, terminal, reply);
+    f.lanes.finish_shared_nested_restore_terminal(
+        route, dispatch, terminal, reply, Ok(())).unwrap().unwrap();
+    assert_eq!(f.lanes.external_depth(lane), Ok(0));
+}
+
+#[test]
+fn a_returned_callback_leaves_its_enclosing_callback_live() {
+    let mut f = Fixture::new();
+    let (route, dispatch, key, reply) = returned_callback(&mut f, &[70, 77]);
+    let lane = dispatch.lane();
+    let terminal = f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 77, None, 1, 123, ()).unwrap();
+    assert_eq!(terminal.external_token(), Some(70));
+    acknowledge_terminal(&mut f, terminal, reply);
+    f.lanes.finish_shared_nested_restore_terminal(
+        route, dispatch, terminal, reply, Ok(())).unwrap().unwrap();
+    assert_eq!(f.lanes.external_top(lane), Ok(Some(70)));
+    assert_eq!(f.lanes.external_depth(lane), Ok(1));
+}
+
+#[test]
+fn a_returned_callback_is_replaced_by_the_next_callback_of_its_call() {
+    let mut f = Fixture::new();
+    let (route, dispatch, key, reply) = returned_callback(&mut f, &[70, 77]);
+    let lane = dispatch.lane();
+    // The returned callback cannot be published again as the new one.
+    assert!(matches!(f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 77, Some(77), 1, 123, ()), Err((_, 123, ()))));
+    assert_eq!(f.lanes.external_top(lane), Ok(Some(77)));
+    let terminal = f.lanes.retain_nested_restored_callback_return_owned(
+        key, reply, 77, Some(88), 1, 123, ()).unwrap();
+    acknowledge_terminal(&mut f, terminal, reply);
+    f.lanes.finish_shared_nested_restore_terminal(
+        route, dispatch, terminal, reply, Ok(())).unwrap().unwrap();
+    assert_eq!(f.lanes.external_tokens(lane), Ok(&[70, 88][..]));
+}
+
 #[test]
 fn restored_nested_continuation_moves_to_a_real_wait_only_after_admission() {
     use crate::{NestedRestoreFrame, NestedRestoreFrameError as Error, NestedRestoreKey,

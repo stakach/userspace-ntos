@@ -489,7 +489,8 @@ unsafe fn complete_ready_user_callback_return(
             win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
             | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
             | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
-            | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
+            | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. }
+            | win32k_glue::CompletedUserCallback::NestedRestoreSuspended { .. } => {
                 let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
                     panic!("callback wait must retain its original Reply");
                 };

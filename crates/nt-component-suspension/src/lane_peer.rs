@@ -132,12 +132,9 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
                 .shared_peer
                 .ok_or(PeerLaneError::Lane(LaneError::DuplicateBinding))?;
             let identity = route.identity();
+            // A retiring lane still holds its slot, executor and Reply, so it excludes only
+            // itself. Its provider's other lanes keep working and can still grow (#1295).
             peers.validate_lane(route, identity.domain, identity.domain_generation, self)?;
-            if peers.state(route).map_err(PeerLaneError::Peer)?.0
-                == crate::peer_registry::PeerPhase::Retiring
-            {
-                return Err(PeerLaneError::Peer(PeerError::WrongPhase));
-            }
         }
         let new_domain = !self.domain_idle_epochs.iter().any(|row|
             row.domain == domain && row.generation == domain_generation);

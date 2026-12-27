@@ -98,7 +98,7 @@ const SERVICE: &str =
 fn the_deferred_drain_never_admits_an_unpublished_callback_wait() {
     let drain = between(SERVICE, "unsafe fn drain_deferred_user_callback_returns(", "\n}\n");
     let arm = between(drain,
-        "| win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {",
+        "| win32k_glue::CompletedUserCallback::NestedRestoreSuspended { .. } => {",
         "retained_reply = true;");
     let guard = arm.find("if !effects_ok {").expect("the arm checks the publication first");
     let quarantine = arm.find(

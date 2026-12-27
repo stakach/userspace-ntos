@@ -1,6 +1,6 @@
 use super::*;
 use crate::peer_registry::PeerPhase;
-use crate::{LaneBinding, LanePhase};
+use crate::{LaneBinding, LaneError, LanePhase};
 
 type Lanes = ComponentSuspensionLanes<(), (), ()>;
 
@@ -151,12 +151,6 @@ fn shared_allocation_rejects_foreign_registry_zero_identity_and_retired_identity
     }
     let route = peers.publish_lane(&mut ticket, 7, 8, &lanes).unwrap();
     peers.begin_retirement(route).unwrap();
-    assert_eq!(
-        lanes
-            .allocate_shared_staged(&mut peers, 9, 10, second_binding())
-            .unwrap_err(),
-        PeerLaneError::Peer(PeerError::WrongPhase)
-    );
     peers.finish_retirement(route).unwrap();
     assert_eq!(
         lanes
@@ -165,6 +159,31 @@ fn shared_allocation_rejects_foreign_registry_zero_identity_and_retired_identity
         PeerLaneError::Peer(PeerError::WrongOwner)
     );
     assert_eq!(lanes.len(), 1);
+}
+
+/// KVM 52167745846 (#1295): one win32k lane was stopped, and every later lane was refused.
+#[test]
+fn a_retiring_lane_keeps_its_own_slot_and_does_not_stop_a_new_lane() {
+    let mut lanes = Lanes::new(3, 4);
+    let mut peers = PeerRegistry::new(22, 3);
+    let (first, mut ticket) = lanes
+        .allocate_shared_staged(&mut peers, 7, 8, binding())
+        .unwrap();
+    let route = peers.publish_lane(&mut ticket, 7, 8, &lanes).unwrap();
+    peers.begin_retirement(route).unwrap();
+    // The retiring lane still owns its executor and Reply.
+    assert_eq!(
+        lanes
+            .allocate_shared_staged(&mut peers, 7, 8, binding())
+            .unwrap_err(),
+        PeerLaneError::Lane(LaneError::DuplicateBinding)
+    );
+    let (second, _ticket) = lanes
+        .allocate_shared_staged(&mut peers, 7, 8, second_binding())
+        .unwrap();
+    assert_ne!(first.index, second.index);
+    assert_eq!(peers.state(route), Ok((PeerPhase::Retiring, 0)));
+    assert_eq!(lanes.len(), 2);
 }
 
 #[test]
