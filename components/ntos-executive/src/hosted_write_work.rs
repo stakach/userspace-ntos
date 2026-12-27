@@ -242,6 +242,7 @@ impl Work {
         HostedForwardWorkProgress {
             initial_status: self.initial_status,
             canonical_irp: self.canonical_irp.map(|irp| irp.raw()),
+            kept_pump: self.kept_pump.is_some(),
             retained: self.retained.is_some(),
             terminal: self.terminal.is_some(),
             completion: self.completion.is_some(),
@@ -269,7 +270,11 @@ impl Work {
     unsafe fn ready_for_nested_step(&self) -> bool {
         if let Some(ack) = &self.ack { return !ack.reply_entered; }
         if self.reply_entered { return false; }
-        if self.initial_status.is_none() || self.terminal.is_some() { return true; }
+        if self.terminal.is_some() { return true; }
+        if let Some(kept) = self.kept_pump {
+            return hosted_file_owners::kept_pump_ready(kept);
+        }
+        if self.initial_status.is_none() { return true; }
         self.retained.is_some() && self.canonical_irp
             .is_some_and(|irp| completed_irp_exact(irp.raw()).is_some())
     }
