@@ -25,6 +25,8 @@ mod badge_census;
 pub mod badge_ssn_census;
 mod shared_receive_census;
 mod timer_deadline_census;
+mod untyped_handle;
+pub use untyped_handle::reference_by_first_owner;
 mod work_deadline;
 mod dll_initialize;
 pub use dll_initialize::dll_initialize_registry_path;

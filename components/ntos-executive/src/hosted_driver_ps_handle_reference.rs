@@ -21,7 +21,8 @@ struct TypedLease {
 
 static mut LEASES: Vec<TypedLease> = Vec::new();
 
-/// `NTSTATUS ObReferenceObjectByHandle` for the two Ps OBJECT_TYPE exports.
+/// `NTSTATUS ObReferenceObjectByHandle` for the two Ps OBJECT_TYPE exports, or for either one
+/// when `object_type` is NULL.
 /// `OBJECT_HANDLE_INFORMATION` is copied only when ProcessManager supplied a
 /// real granted mask; pseudo handles have no synthetic maximum-access grant.
 pub(super) extern "win64" fn ob_reference_object_by_handle(
@@ -40,8 +41,9 @@ pub(super) extern "win64" fn ob_reference_object_by_handle(
         return STATUS_INVALID_HANDLE;
     }
     let expected = match object_type {
-        value if value == nt_object_manager::object_type::process_object_type_addr() => 1u64,
-        value if value == nt_object_manager::object_type::thread_object_type_addr() => 2u64,
+        0 => 0u64,
+        value if value == nt_object_manager::object_type::process_object_type_addr() => 1,
+        value if value == nt_object_manager::object_type::thread_object_type_addr() => 2,
         _ => return nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH as i32,
     };
     let packed = expected | (u64::from(access_mode) << 8)
@@ -276,8 +278,9 @@ pub(crate) fn service(
         match op {
             REFERENCE => {
                 let expected = match packed & 0xff {
-                    1 => PsHandleType::Process,
-                    2 => PsHandleType::Thread,
+                    0 => None,
+                    1 => Some(PsHandleType::Process),
+                    2 => Some(PsHandleType::Thread),
                     _ => return (STATUS_INVALID_PARAMETER, 0, 0, 0),
                 };
                 let mode = (packed >> 8) & 1;
@@ -306,7 +309,7 @@ pub(crate) fn service(
                     let mut reference = pm.reference_native_ps_handle(
                         access_caller,
                         value,
-                        Some(expected),
+                        expected,
                         desired_access as u32,
                     )?;
                     let info = reference.information();
@@ -315,9 +318,10 @@ pub(crate) fn service(
                         return Err(nt_process::native_handle::STATUS_NOT_SUPPORTED);
                     }
                     let body = reference.body();
-                    let body_bytes = match expected {
-                        PsHandleType::Process => nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES,
-                        PsHandleType::Thread => nt_kernel_abi::ps_hosted_x64::ETHREAD_BODY_BYTES,
+                    let body_bytes = if pm.pid_for_kernel_process_object(body).is_some() {
+                        nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES
+                    } else {
+                        nt_kernel_abi::ps_hosted_x64::ETHREAD_BODY_BYTES
                     };
                     let projected = if driver_ps_pool_alias::contains(
                         body,
