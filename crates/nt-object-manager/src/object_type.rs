@@ -90,8 +90,9 @@ impl ObjectTypeInitializer {
         self.object_type_flags & Self::MAINTAIN_TYPE_LIST != 0
     }
 
-    /// The hosted Object Manager currently owns exactly one native callback: DeleteProcedure.
-    pub fn supports_hosted_delete(&self) -> bool {
+    /// The hosted Object Manager calls a driver's CloseProcedure and DeleteProcedure. The second
+    /// is required: without it nobody would learn that the object can go.
+    pub fn supports_hosted_callbacks(&self) -> bool {
         self.length as usize == core::mem::size_of::<Self>()
             && self.object_type_flags & !(Self::USE_DEFAULT_OBJECT | Self::SECURITY_REQUIRED) == 0
             && self.object_type_code == 0
@@ -101,7 +102,7 @@ impl ObjectTypeInitializer {
             && self.wait_object_flag_offset == 0
             && self.wait_object_pointer_offset == 0
             && self.methods[3] != 0
-            && self.methods.iter().enumerate().all(|(index, method)| index == 3 || *method == 0)
+            && self.methods.iter().enumerate().all(|(index, method)| matches!(index, 2 | 3) || *method == 0)
     }
 
     const fn zeroed() -> Self {

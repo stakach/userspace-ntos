@@ -1,11 +1,11 @@
-//! Final reference and DeleteProcedure delivery for hosted dynamic object types.
+//! Final reference, CloseProcedure and DeleteProcedure delivery for hosted dynamic object types.
 //!
 //! The registry row is the durable queue. A callback is claimed only after its original driver
 //! has acknowledged the primary Reply and an independent PASSIVE worker is ready. A wall retains
 //! the in-flight row and body; it never permits callback replay or address reuse.
 
 use super::*;
-use nt_object_manager::hosted_dynamic_type::DynamicHandleOwner;
+use nt_object_manager::hosted_dynamic_type::{DynamicCallback, DynamicCallbackTicket, DynamicHandleOwner};
 
 pub(super) const DEREFERENCE_LABEL: u64 = 0x7cd;
 
@@ -63,6 +63,19 @@ pub(super) fn release_reference_for(index: usize, inst: DriverInstance, body: u6
             Err(status) => (status.raw(), 0),
         }
     }
+}
+
+/// The arguments of `ObjectType->CloseProcedure(Process, Object, ProcessHandleCount,
+/// SystemHandleCount)` or `ObjectType->DeleteProcedure(Object)`. The counts include the closed
+/// handle. A process that is gone by now has no `EPROCESS` to name; the parameter is optional.
+pub(super) unsafe fn callback_arguments(ticket: DynamicCallbackTicket) -> [u64; 4] {
+    let DynamicCallback::Close(owner) = ticket.kind else { return [ticket.object, 0, 0, 0]; };
+    let process = crate::service_sec_image::with_provider_process_manager(|pm| {
+        let process = pm.process_kernel_object(owner.process_id)?;
+        (pm.process_sequence_for_kernel_process_object(process) == Ok(owner.creation_sequence))
+            .then_some(process)
+    });
+    [process.unwrap_or(0), ticket.object, 1, 1]
 }
 
 pub(crate) unsafe fn close_native_handle(
@@ -140,7 +153,7 @@ pub(crate) unsafe fn drain() -> usize {
     }
     loop {
         let Some(lease) = hosted_driver_dynamic_type::registry_mut()
-            .and_then(|registry| registry.next_ready_delete())
+            .and_then(|registry| registry.next_ready_callback())
         else { break; };
         let Some((index, inst, _callback)) =
             hosted_driver_dynamic_type::pending_delete_binding(lease)
@@ -190,11 +203,10 @@ unsafe fn settle_completed_delete(index: usize) -> bool {
         return false;
     };
     let Some(inst) = instance(index) else { return false; };
-    if hosted_driver_dynamic_type::registry_mut()
-        .is_none_or(|registry| registry.complete_delete(ticket).is_err())
-    { return false; }
+    let Some(Ok(retired)) = hosted_driver_dynamic_type::registry_mut()
+        .map(|registry| registry.complete_callback(ticket)) else { return false; };
     if !hosted_class_irp_lane::acknowledge_completed_delete(index, ticket) {
         return false;
     }
-    hosted_instance_pool_free(inst, ticket.object)
+    !retired || hosted_instance_pool_free(inst, ticket.object)
 }
