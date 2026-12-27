@@ -123,8 +123,8 @@ fn completed_gui_receipts_are_recorded_at_every_real_callback_return() {
     let mut returns = Returns(0);
     returns.visit_item_fn(&complete);
     assert_eq!(
-        returns.0, 5,
-        "cover chained, Receive, service and dispatcher waits (provider, LPC and nested restore share one), and completed outer return"
+        returns.0, 4,
+        "cover chained, Receive and dispatcher waits (provider, LPC, service and nested restore share one), and completed outer return"
     );
     struct Hooks(usize);
     impl<'ast> Visit<'ast> for Hooks {
@@ -137,7 +137,7 @@ fn completed_gui_receipts_are_recorded_at_every_real_callback_return() {
     let mut hooks = Hooks(0);
     hooks.visit_file(&source("win32k_glue.rs"));
     assert_eq!(
-        hooks.0, 5,
+        hooks.0, 4,
         "no extra callback receipts at redirect or retry intent"
     );
 }

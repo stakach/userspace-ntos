@@ -1065,12 +1065,13 @@ pub(crate) struct PendingLpcWaitDispatch {
     pub arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 }
 
-/// A wait on kernel objects, on an LPC reply or for the call's own lent lane, taken from a
-/// dispatch that a finished callback resumed.
+/// A wait on kernel objects, on an LPC reply, for a service or for the call's own lent lane,
+/// taken from a dispatch that a finished callback resumed.
 #[derive(Clone, Copy)]
 pub(crate) enum DispatcherWait {
     Provider(PendingProviderWaitDispatch),
     Lpc(PendingLpcWaitDispatch),
+    Service(PendingServiceWaitDispatch),
     NestedRestore(PendingNestedRestoreDispatch),
 }
 
@@ -1090,6 +1091,15 @@ pub(super) unsafe fn capture_dispatcher_wait(
             component, dispatch, client, callback_token, nested_user_callback,
             arg_snapshot_len, arg_snapshot,
         ))));
+    }
+    if let Some(yielded) = component.service_wait_yield {
+        return Ok(Some(DispatcherWait::Service(PendingServiceWaitDispatch {
+            direct_page_restore: DirectSourcePageRestore::None,
+            yielded,
+            snapshot: capture_callback_pump(
+                component, dispatch, client, callback_token, arg_snapshot_len, arg_snapshot,
+            ),
+        })));
     }
     if let Some(request) = component.provider_wait_request() {
         return Ok(Some(DispatcherWait::Provider(PendingProviderWaitDispatch {

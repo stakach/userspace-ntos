@@ -31,7 +31,8 @@ pub enum CallbackResumeOrigin {
     /// outer callback, so the resumed dispatch is itself nested in that callback.
     Return { enclosing_callback: bool },
     /// The client died in the callback, and its provider is unwound. The client will not run
-    /// again, so no receive boundary can be left at the root for it.
+    /// again, so no receive boundary can be left at the root for it. A service of the unwound
+    /// call may still wait there, as at any depth.
     Unwind,
     /// The callback could not be delivered to its live client, and its provider is unwound.
     /// The client's own system call still waits for the outcome, so nothing else may keep it.
@@ -39,7 +40,7 @@ pub enum CallbackResumeOrigin {
 }
 
 /// The typed receive boundaries a callback resume may yield through. A returned callback is
-/// an ordinary resumed provider and keeps the authority of its nesting; an unwind has none.
+/// an ordinary resumed provider and keeps the authority of its nesting; a cancelled one has none.
 pub const fn callback_resume_yield_caps(
     origin: CallbackResumeOrigin,
     has_logical_caller: bool,
@@ -48,7 +49,11 @@ pub const fn callback_resume_yield_caps(
         CallbackResumeOrigin::Return { enclosing_callback } => {
             resume_yield_caps(enclosing_callback, has_logical_caller)
         }
-        CallbackResumeOrigin::Unwind | CallbackResumeOrigin::Cancel => ResumeYieldCaps {
+        CallbackResumeOrigin::Unwind => ResumeYieldCaps {
+            hosted_receive: false,
+            nested_service_wait: has_logical_caller,
+        },
+        CallbackResumeOrigin::Cancel => ResumeYieldCaps {
             hosted_receive: false,
             nested_service_wait: false,
         },

@@ -52,7 +52,8 @@ fn outermost_callback_return_resume_keeps_its_receive_and_service_yield() {
 fn unwound_or_ownerless_callback_resume_is_refused_every_yield() {
     const NONE: ResumeYieldCaps = ResumeYieldCaps { hosted_receive: false, nested_service_wait: false };
     for has_logical_caller in [false, true] {
-        assert_eq!(callback_resume_yield_caps(CallbackResumeOrigin::Unwind, has_logical_caller), NONE);
+        assert_eq!(callback_resume_yield_caps(CallbackResumeOrigin::Unwind, has_logical_caller),
+            ResumeYieldCaps { hosted_receive: false, nested_service_wait: has_logical_caller });
         assert_eq!(callback_resume_yield_caps(CallbackResumeOrigin::Cancel, has_logical_caller), NONE);
     }
     for enclosing_callback in [false, true] {

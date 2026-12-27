@@ -47,8 +47,12 @@ fn a_returned_callback_hands_its_nested_restore_to_the_nested_owner() {
         "if !component.completed {",
     ]);
     in_order("capture", body(GLUE, "unsafe fn capture_callback_nested_restore("), &[
-        "callback_token: Some(callback_token)",
+        "capture_callback_pump(",
         "outer_callback: None",
+    ]);
+    in_order("pump", body(GLUE, "unsafe fn capture_callback_pump("), &[
+        "USER_CALLBACK_YIELDED_CHANNEL), None)",
+        "callback_token: Some(callback_token)",
     ]);
     let admit = body(WAITS, "impl RetainedCallbackWait {");
     assert!(admit.contains("nested_restore_owner::admit_finished_callback("));

@@ -158,6 +158,7 @@ pub(crate) unsafe fn retain_dead_client_wait(
         wait: match wait {
             win32k_glue::DispatcherWait::Provider(pending) => CallbackWait::Provider(pending),
             win32k_glue::DispatcherWait::Lpc(pending) => CallbackWait::Lpc(pending),
+            win32k_glue::DispatcherWait::Service(pending) => CallbackWait::Service(pending),
             win32k_glue::DispatcherWait::NestedRestore(pending) =>
                 CallbackWait::NestedRestore(pending),
         },
