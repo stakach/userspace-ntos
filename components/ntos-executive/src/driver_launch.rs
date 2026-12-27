@@ -237,6 +237,7 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_driver_fs_change::redrive())
         .saturating_add(hosted_volume_mount::redrive())
         .saturating_add(hosted_drive_letter::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
@@ -247,6 +248,7 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
         hosted_driver_pnp_notification::ready_identity(),
+        hosted_driver_fs_change::ready_identity(),
         hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
@@ -827,6 +829,8 @@ mod hosted_driver_top_level_irp;
 mod hosted_driver_transactions;
 #[path = "hosted_driver_object_handle.rs"]
 mod hosted_driver_object_handle;
+#[path = "hosted_driver_fs_change.rs"]
+mod hosted_driver_fs_change;
 #[path = "hosted_driver_fsrtl_filter.rs"]
 mod hosted_driver_fsrtl_filter;
 #[path = "hosted_driver_requestor_session.rs"]
@@ -1008,6 +1012,7 @@ mod hosted_driver_client_security;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
+pub(crate) use hosted_driver_fs_change::service as service_hosted_driver_fs_change;
 pub(crate) use hosted_driver_guarded_mutex::service as service_hosted_driver_guarded_mutex;
 pub(crate) use hosted_driver_pofx::service as service_hosted_driver_pofx;
 pub(crate) use hosted_driver_power_setting::service as service_hosted_driver_power_setting;
@@ -1956,6 +1961,7 @@ pub const FSD_SERVICE_CONNECT_FORWARD_LABEL: u64 = 0x7A7;
 pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
 pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
+pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2032,6 +2038,7 @@ const _: () = {
         FSD_SERVICE_GOP_QUERY_LABEL,
         FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL,
         FSD_SERVICE_PNP_NOTIFICATION_LABEL,
+        FSD_SERVICE_FS_CHANGE_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -2099,6 +2106,7 @@ pub const FSD_DISPATCH_DRAIN_FILE_RETIREMENTS: u64 = u64::MAX - 0x781;
 pub const FSD_DISPATCH_DRIVER_REINIT: u64 = u64::MAX - 0x782;
 pub const FSD_DISPATCH_BOOT_DRIVER_REINIT: u64 = u64::MAX - 0x787;
 pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
+pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -40105,6 +40113,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_top_level_irp::bind(reg);
     hosted_driver_transactions::bind(reg);
     hosted_driver_object_handle::bind(reg);
+    hosted_driver_fs_change::bind(reg);
     hosted_driver_fsrtl_filter::bind(reg);
     hosted_driver_requestor_session::bind(reg);
     reg.bind(
@@ -41967,6 +41976,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     }
     if major == FSD_DISPATCH_PNP_NOTIFICATION {
         return hosted_driver_pnp_notification::component_dispatch();
+    }
+    if major == FSD_DISPATCH_FS_CHANGE {
+        return hosted_driver_fs_change::component_dispatch();
     }
     let request_drv = match read_volatile((FSD_SHARED_VADDR + SH_DRVOBJ) as *const u64) {
         0 => req.drv,
@@ -71242,6 +71254,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             hosted_device_property_transfers_mut().remove_domain(domain);
             hosted_driver_device_interfaces::retire_domain(domain);
             hosted_driver_pnp_notification::retire_domain(domain);
+            io_manager_mut().retire_file_system_notifications(domain);
             hosted_driver_pofx::retire_domain(domain);
             hosted_driver_kmutex::retire_domain(domain);
             hosted_driver_guarded_mutex::retire_domain(domain);

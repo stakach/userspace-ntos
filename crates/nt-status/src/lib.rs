@@ -143,6 +143,8 @@ statuses! {
     PORT_MESSAGE_TOO_LONG = 0xC000_002Fu32;
     /// A communication port has lost its connected peer.
     PORT_DISCONNECTED = 0xC000_0037u32;
+    /// `STATUS_DEVICE_ALREADY_ATTACHED` — the driver asked for this once already.
+    DEVICE_ALREADY_ATTACHED = 0xC000_0038u32;
     /// A listening LPC server explicitly refused the connection request.
     PORT_CONNECTION_REFUSED = 0xC000_0041u32;
     /// A handle does not name a valid LPC communication/connection port for the requested operation.
