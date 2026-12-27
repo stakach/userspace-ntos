@@ -55,10 +55,12 @@ impl ChangeRecords {
         buffer[start + 4..start + 8].copy_from_slice(&action.to_le_bytes());
         buffer[start + 8..start + 12].copy_from_slice(&(units as u32 * 2).to_le_bytes());
         for (to, unit) in buffer[start + RECORD_NAME..end]
-            .chunks_exact_mut(2)
+            .as_chunks_mut()
+            .0
+            .iter_mut()
             .zip(name)
         {
-            to.copy_from_slice(&unit.to_le_bytes());
+            *to = unit.to_le_bytes();
         }
         self.last = start;
         self.length = end;

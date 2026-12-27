@@ -22,6 +22,7 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("IoGetDeviceAttachmentBaseRef", base as *const () as usize as u64);
     reg.bind("IoGetBaseFileSystemDeviceObject", base_file_system as *const () as usize as u64);
     reg.bind("IoGetDiskDeviceObject", disk as *const () as usize as u64);
+    reg.bind("FsRtlNotifyVolumeEvent", notify_volume_event as *const () as usize as u64);
 }
 
 /// The device at `position`, with a reference for the caller; zero when there is none or root
@@ -118,4 +119,28 @@ unsafe extern "win64" fn disk(file_system_device: u64, out: u64) -> i32 {
     s_obf_reference_object(real);
     write_unaligned(out as *mut u64, real);
     STATUS_SUCCESS
+}
+
+/// `NTSTATUS FsRtlNotifyVolumeEvent(PFILE_OBJECT, ULONG)`: tell the drivers that watch the device
+/// a volume is on. They hear of it after this returned, also where NT waits for them.
+unsafe extern "win64" fn notify_volume_event(file: u64, code: u32) -> i32 {
+    use nt_fsrtl::volume_event::{event_guid, CustomNotification};
+    let Some(event) = event_guid(code) else { return STATUS_INVALID_PARAMETER; };
+    let vpb = pointer(file + FILE_OBJECT_VPB);
+    let volume = if vpb == 0 { 0 } else { pointer(vpb + VPB_REAL_DEVICE) };
+    let target = base(if volume != 0 { volume } else { pointer(file + FILE_OBJECT_DEVICE_OBJECT) });
+    if target == 0 { return STATUS_INVALID_DEVICE_REQUEST; }
+    let size = core::mem::size_of::<CustomNotification>() as u64;
+    let notification = pool_alloc(size) as *mut CustomNotification;
+    let status = if notification.is_null() {
+        STATUS_INSUFFICIENT_RESOURCES
+    } else {
+        notification.write(CustomNotification::new(event));
+        let status =
+            hosted_driver_pnp_notification::report_target_async(target, notification as u64, 0, 0);
+        s_ex_free_pool(notification as u64);
+        status
+    };
+    s_obf_dereference_object(target);
+    status
 }

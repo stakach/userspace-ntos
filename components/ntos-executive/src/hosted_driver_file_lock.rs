@@ -19,6 +19,8 @@ struct AccessLocation {
     length: u64,
     key: u32,
     offset: u64,
+    /// The rest of the parameter union.
+    _parameters: u64,
     device: u64,
     file_object: u64,
 }
@@ -27,6 +29,7 @@ const _: () = {
     assert!(core::mem::offset_of!(AccessLocation, key) == 0x10);
     assert!(core::mem::offset_of!(AccessLocation, offset) == 0x18);
     assert!(core::mem::offset_of!(AccessLocation, device) == WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET as usize);
+    assert!(core::mem::offset_of!(AccessLocation, file_object) == 0x30);
     assert!(core::mem::offset_of!(AccessLocation, control) == WDM_X64_IO_STACK_CONTROL_OFFSET as usize);
 };
 

@@ -76,16 +76,14 @@ unsafe extern "win64" fn dissect_name(
     let path = units(path);
     let (first_part, rest) = file_name::dissect(path);
     let string = |part: core::ops::Range<usize>| {
-        let bytes = (part.len() * 2) as u16;
-        UnicodeString {
-            length: bytes,
-            maximum_length: bytes,
-            buffer: path[part].as_ptr() as u64,
-        }
+        let mut string = UnicodeString::default();
+        string.length = (part.len() * 2) as u16;
+        string.maximum_length = string.length;
+        string.buffer = path[part].as_ptr() as u64;
+        string
     };
-    let none = || UnicodeString { length: 0, maximum_length: 0, buffer: 0 };
-    first.write_unaligned(if path.is_empty() { none() } else { string(first_part) });
-    remaining.write_unaligned(rest.map_or_else(none, string));
+    first.write_unaligned(if path.is_empty() { UnicodeString::default() } else { string(first_part) });
+    remaining.write_unaligned(rest.map_or_else(UnicodeString::default, string));
 }
 
 /// `BOOLEAN FsRtlIsFatDbcsLegal(ANSI_STRING, BOOLEAN, BOOLEAN, BOOLEAN)`. The system's OEM code
