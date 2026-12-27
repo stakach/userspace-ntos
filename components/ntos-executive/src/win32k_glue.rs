@@ -5910,7 +5910,7 @@ pub(crate) unsafe fn cancel_suspended_user_callback() -> (i32, bool) {
         );
         let result = resume_suspended_user_callback_component(
             request, client, callback_token,
-            nt_user_host::component_pump::CallbackResumeOrigin::Unwind, claim,
+            nt_user_host::component_pump::CallbackResumeOrigin::Cancel, claim,
         );
         core::ptr::write(
             core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH),
@@ -6180,7 +6180,8 @@ pub(crate) unsafe fn unwind_dead_client_user_callbacks(client_pi: u32) -> u64 {
             &nt_user_callback::ClientThreadIdentity::new(client.pi, client.tid, client.badge),
         ).is_some();
         let wait = capture_dispatcher_wait(
-            &component, dispatch_context, context, nested, arg_snapshot_len, arg_snapshot,
+            &component, dispatch_context, context, popped.external_token(), nested,
+            arg_snapshot_len, arg_snapshot,
         );
         let waits = matches!(wait, Ok(Some(_)));
         if !component.callback_suspended && !waits {
@@ -6765,45 +6766,10 @@ pub(crate) unsafe fn complete_controlled_user_callback(
             pending, callback_token, callback_context,
         });
     }
-    if component.nested_restore_yield.is_some() || component.nested_restore_quarantined.is_some() {
-        // Owned at any depth, like a service wait: the nested restore owner takes only this
-        // completed callback's token (#1295).
-        let Some(channel) = core::ptr::replace(
-            core::ptr::addr_of_mut!(USER_CALLBACK_YIELDED_CHANNEL), None,
-        ) else {
-            panic!("nested restore pause lost its callback pump channel");
-        };
-        let callback_token = completed_frame.external_token();
-        let pending = PendingNestedRestoreDispatch {
-            snapshot: SuspendedPumpSnapshot {
-                pump: component, channel, dispatch: dispatch_context,
-                client: completed_context, callback_token: Some(callback_token),
-                shared_resume: capture_shared_resume_snapshot(dispatch_context, completed_context),
-                arg_snapshot_len, arg_snapshot,
-            },
-            origin: NestedRestoreOrigin {
-                nested_user_callback, service_wait: false, outer_callback: None,
-                registered_client: true,
-                owner: hosted_call_owner(dispatch_context.dispatch_id, completed_context),
-            },
-        };
-        let Some(callback_context) = stage_returned_user_callback_context(
-            completed_frame, completed_context, request.api_index, component.result,
-            return_rsp, b"nested-restore-outer",
-        ) else {
-            release_dispatch_output_stage(dispatch_context);
-            abort_controlled_user_callbacks();
-            return None;
-        };
-        record_completed_user_callback(completed_client, request, callback_status);
-        USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
-        return Some(CompletedUserCallback::NestedRestoreSuspended {
-            pending, callback_token, callback_context,
-        });
-    }
+    // Owned at any depth: the wait takes only this completed callback's token.
     let Ok(wait) = capture_dispatcher_wait(
-        &component, dispatch_context, completed_context, nested_user_callback,
-        arg_snapshot_len, arg_snapshot,
+        &component, dispatch_context, completed_context, completed_frame.external_token(),
+        nested_user_callback, arg_snapshot_len, arg_snapshot,
     ) else {
         release_dispatch_output_stage(dispatch_context);
         abort_controlled_user_callbacks();
@@ -6813,6 +6779,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         let phase: &[u8] = match wait {
             DispatcherWait::Provider(_) => b"provider-wait-outer",
             DispatcherWait::Lpc(_) => b"lpc-wait-outer",
+            DispatcherWait::NestedRestore(_) => b"nested-restore-outer",
         };
         let Some(callback_context) = stage_returned_user_callback_context(
             completed_frame, completed_context, request.api_index, component.result,
@@ -6838,6 +6805,10 @@ pub(crate) unsafe fn complete_controlled_user_callback(
                     pending, callback_token, callback_context,
                 }
             }
+            DispatcherWait::NestedRestore(pending) =>
+                CompletedUserCallback::NestedRestoreSuspended {
+                    pending, callback_token, callback_context,
+                },
         });
     }
     if !component.completed {
@@ -8604,6 +8575,34 @@ unsafe fn hosted_call_owner(
         ),
     };
     owner.is_valid().then_some(owner)
+}
+
+/// The pump a finished callback's call stopped in, because its lane is lent to a nested
+/// provider (#1295). The callback's token stays on the lane until the call's real result.
+unsafe fn capture_callback_nested_restore(
+    component: &crate::spawn_hosts::PumpResult,
+    dispatch: UserCallbackDispatchContext,
+    client: Win32kClientContext,
+    callback_token: u64,
+    nested_user_callback: bool,
+    arg_snapshot_len: u32,
+    arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
+) -> PendingNestedRestoreDispatch {
+    let channel = core::ptr::replace(core::ptr::addr_of_mut!(USER_CALLBACK_YIELDED_CHANNEL), None)
+        .expect("nested restore pause lost its callback pump channel");
+    PendingNestedRestoreDispatch {
+        snapshot: SuspendedPumpSnapshot {
+            pump: *component, channel, dispatch, client,
+            callback_token: Some(callback_token),
+            shared_resume: capture_shared_resume_snapshot(dispatch, client),
+            arg_snapshot_len, arg_snapshot,
+        },
+        origin: NestedRestoreOrigin {
+            nested_user_callback, service_wait: false, outer_callback: None,
+            registered_client: true,
+            owner: hosted_call_owner(dispatch.dispatch_id, client),
+        },
+    }
 }
 
 #[inline(never)]

@@ -1065,23 +1065,32 @@ pub(crate) struct PendingLpcWaitDispatch {
     pub arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 }
 
-/// A wait on kernel objects or on an LPC reply, taken from a dispatch that a finished callback
-/// resumed.
+/// A wait on kernel objects, on an LPC reply or for the call's own lent lane, taken from a
+/// dispatch that a finished callback resumed.
 #[derive(Clone, Copy)]
 pub(crate) enum DispatcherWait {
     Provider(PendingProviderWaitDispatch),
     Lpc(PendingLpcWaitDispatch),
+    NestedRestore(PendingNestedRestoreDispatch),
 }
 
+/// `callback_token` is the finished callback's token, which the wait takes over.
 /// `Ok(None)`: the dispatch did not stop in such a wait. `Err`: its request is not readable.
 pub(super) unsafe fn capture_dispatcher_wait(
     component: &crate::spawn_hosts::PumpResult,
     dispatch: nt_user_callback::DispatchContext,
     client: Win32kClientContext,
+    callback_token: u64,
     nested_user_callback: bool,
     arg_snapshot_len: u32,
     arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
 ) -> Result<Option<DispatcherWait>, ()> {
+    if component.nested_restore_yield.is_some() || component.nested_restore_quarantined.is_some() {
+        return Ok(Some(DispatcherWait::NestedRestore(capture_callback_nested_restore(
+            component, dispatch, client, callback_token, nested_user_callback,
+            arg_snapshot_len, arg_snapshot,
+        ))));
+    }
     if let Some(request) = component.provider_wait_request() {
         return Ok(Some(DispatcherWait::Provider(PendingProviderWaitDispatch {
             request,

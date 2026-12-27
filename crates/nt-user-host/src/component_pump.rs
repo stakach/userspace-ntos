@@ -30,9 +30,12 @@ pub enum CallbackResumeOrigin {
     /// The client's NtCallbackReturn. `enclosing_callback` says the client is still inside an
     /// outer callback, so the resumed dispatch is itself nested in that callback.
     Return { enclosing_callback: bool },
-    /// The callback is being cancelled or failed and its provider unwound. The client will not
-    /// run again, so no receive boundary can be left at the root for it.
+    /// The client died in the callback, and its provider is unwound. The client will not run
+    /// again, so no receive boundary can be left at the root for it.
     Unwind,
+    /// The callback could not be delivered to its live client, and its provider is unwound.
+    /// The client's own system call still waits for the outcome, so nothing else may keep it.
+    Cancel,
 }
 
 /// The typed receive boundaries a callback resume may yield through. A returned callback is
@@ -45,7 +48,7 @@ pub const fn callback_resume_yield_caps(
         CallbackResumeOrigin::Return { enclosing_callback } => {
             resume_yield_caps(enclosing_callback, has_logical_caller)
         }
-        CallbackResumeOrigin::Unwind => ResumeYieldCaps {
+        CallbackResumeOrigin::Unwind | CallbackResumeOrigin::Cancel => ResumeYieldCaps {
             hosted_receive: false,
             nested_service_wait: false,
         },
@@ -81,15 +84,15 @@ pub const fn callback_resume_flush_word(
 /// The caller transfers the callback's token to that owner. A completed call and a further
 /// callback end the resume here, and every other pause is refused.
 ///
-/// A lane lent to a nested provider can need its restore while a returned callback's call goes
-/// on, as in any other resumed call (#1295). The client of an unwound callback is gone, so its
-/// pump has no Reply to wait with and no owner for that pause.
+/// A lane lent to a nested provider can need its restore while the callback's call goes on, as
+/// in any other resumed call (#1295). Its owner needs no Reply when the client is gone (#1297).
+/// A cancelled callback has no owner for that pause.
 pub const fn callback_resume_keeps_pause(origin: CallbackResumeOrigin, pause: PumpPause) -> bool {
     match pause {
         PumpPause::Receive | PumpPause::ServiceWait | PumpPause::ProviderWait
         | PumpPause::ServiceDeferred | PumpPause::LpcWait => true,
         PumpPause::NestedRestore | PumpPause::NestedRestoreQuarantined =>
-            matches!(origin, CallbackResumeOrigin::Return { .. }),
+            !matches!(origin, CallbackResumeOrigin::Cancel),
         PumpPause::Completed | PumpPause::Callback | PumpPause::CaptureRefused
         | PumpPause::RootMaintenance | PumpPause::NestedChildReady
         | PumpPause::NestedChildQuarantined | PumpPause::Scheduler

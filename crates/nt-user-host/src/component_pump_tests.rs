@@ -53,6 +53,7 @@ fn unwound_or_ownerless_callback_resume_is_refused_every_yield() {
     const NONE: ResumeYieldCaps = ResumeYieldCaps { hosted_receive: false, nested_service_wait: false };
     for has_logical_caller in [false, true] {
         assert_eq!(callback_resume_yield_caps(CallbackResumeOrigin::Unwind, has_logical_caller), NONE);
+        assert_eq!(callback_resume_yield_caps(CallbackResumeOrigin::Cancel, has_logical_caller), NONE);
     }
     for enclosing_callback in [false, true] {
         assert_eq!(
@@ -479,14 +480,15 @@ fn a_stop_proven_by_a_pass_is_never_discarded() {
 }
 
 #[test]
-fn a_returned_callback_keeps_a_nested_restore_and_an_unwound_one_does_not() {
+fn a_finished_callback_keeps_a_nested_restore_and_a_cancelled_one_does_not() {
     use crate::pump_pause::PumpPause;
     for pause in [PumpPause::NestedRestore, PumpPause::NestedRestoreQuarantined] {
         for enclosing_callback in [false, true] {
             assert!(callback_resume_keeps_pause(
                 CallbackResumeOrigin::Return { enclosing_callback }, pause));
         }
-        assert!(!callback_resume_keeps_pause(CallbackResumeOrigin::Unwind, pause));
+        assert!(callback_resume_keeps_pause(CallbackResumeOrigin::Unwind, pause));
+        assert!(!callback_resume_keeps_pause(CallbackResumeOrigin::Cancel, pause));
     }
 }
 
