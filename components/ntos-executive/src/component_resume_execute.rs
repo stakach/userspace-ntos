@@ -127,7 +127,12 @@ pub(crate) unsafe fn run_hosted(
         trace_preclaim_refusal(b"terminal-evidence-capacity", trace_lane, trace_key, trace_owner, 0);
         return None;
     };
-    let reserved = HostedResumeReservations { callback_transfer, evidence };
+    // #1243: a pump that pauses on its parent's restore needs a nested restore row.
+    let Some(nested) = nested_restore_owner::CapacityHold::new() else {
+        trace_preclaim_refusal(b"nested-owner-capacity", trace_lane, trace_key, trace_owner, 0);
+        return None;
+    };
+    let reserved = HostedResumeReservations { callback_transfer, evidence, nested };
     // #671: reserve the GUI copyout owner before the provider can pause on a GUI copyout.
     // Dropping the unused reservation releases it; a retained row keeps its owner.
     let Some(gui_reservation) = win32k_glue::ordinary_gui_copyout_owner::Reservation::new() else {
@@ -203,10 +208,12 @@ struct ClaimedHosted<'a> {
 }
 
 /// Storage reserved before a provider pump enters, so no handoff it yields can fail on
-/// allocation after its effects: a callback transfer and the terminal's retained evidence.
+/// allocation after its effects: a callback transfer, the terminal's retained evidence and a
+/// nested restore row.
 struct HostedResumeReservations {
     callback_transfer: component_callback_transfer::CallbackTransfer,
     evidence: component_terminal::EvidenceReservation,
+    nested: nested_restore_owner::CapacityHold,
 }
 
 impl ClaimedHosted<'_> {
@@ -218,8 +225,7 @@ impl ClaimedHosted<'_> {
     ) -> Option<ComponentSuspensionRuntimeOutcome> {
         finish_hosted_resume(
             self.nt_handler, self.lane, self.binding, self.dispatch, self.resume, self.frame,
-            self.continuation, reserved.callback_transfer, reserved.evidence, pump_completion,
-            trace_nested_provider,
+            self.continuation, reserved, pump_completion, trace_nested_provider,
         )
     }
 }
@@ -247,7 +253,7 @@ unsafe fn pump_hosted_provider(
             );
             return claimed.finish(reserved, &gui, false);
         }
-        // #628: no owner yet; the raw pump and Reply stay with the prior owner.
+        // Its nested restore row or the terminal quarantine takes the raw pump and Reply.
         win32k_glue::ProviderWaitResume::PauseRetained(pause, pump, channel) => {
             clock.pump_finished();
             let paused = ComponentPumpCompletion::PauseRetained(*previous, pump, channel, pause);
@@ -426,7 +432,8 @@ pub(crate) unsafe fn resume_gui_copyout(
     let Some(evidence) = component_terminal::EvidenceReservation::reserve() else {
         return None;
     };
-    let reserved = HostedResumeReservations { callback_transfer, evidence };
+    let Some(nested) = nested_restore_owner::CapacityHold::new() else { return None; };
+    let reserved = HostedResumeReservations { callback_transfer, evidence, nested };
     match gui::resume_capture_and_reply(ticket) {
         Ok(Some(_)) => {}
         Ok(None) => return None,
@@ -451,7 +458,7 @@ pub(crate) unsafe fn resume_gui_copyout(
 unsafe fn finish_gui_copyout(
     nt_handler: *mut ExecNtHandler,
     ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
-    origin: &win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin,
+    origin: &win32k_glue::ResumedOrigin,
     resume: &nt_component_suspension::SuspensionResume<ComponentSuspensionCompletion>,
     frame: &nt_component_suspension::SuspensionFrame<
         ComponentNativeContinuation,
@@ -477,8 +484,93 @@ unsafe fn finish_gui_copyout(
     let Some(completion) = &completion else { return None; };
     finish_hosted_resume(
         nt_handler, origin.lane, origin.binding, origin.dispatch, resume, frame, continuation,
-        reserved.callback_transfer, reserved.evidence, completion, false,
+        reserved, completion, false,
     )
+}
+
+/// #1243: finish a resumed frame whose pump paused until its parent's lane could be restored.
+/// The nested restore owner has restored that lane and run the receive half once; the result
+/// is settled once and finishes the frame, still Resuming, through its own key.
+#[inline(never)]
+pub(crate) unsafe fn resume_nested_restore(
+    nt_handler: *mut ExecNtHandler,
+    ticket: nested_restore_owner::NestedRestoreOwnerTicket,
+) -> Option<ComponentSuspensionRuntimeOutcome> {
+    use nested_restore_owner as nested;
+    let origin = nested::resumed_origin(ticket)?;
+    let Some(frame) = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+        .frame(origin.lane, origin.key).ok().flatten().cloned() else {
+        nested::quarantine_resumed(ticket);
+        return None;
+    };
+    let nt_component_suspension::SuspensionPhase::Resuming { completion, cancelled } =
+        frame.phase.clone() else {
+        nested::quarantine_resumed(ticket);
+        return None;
+    };
+    let ComponentNativeContinuation::Hosted(continuation) = &frame.continuation else {
+        nested::quarantine_resumed(ticket);
+        return None;
+    };
+    if frame.owner != origin.owner || frame.admission_sequence != origin.admission_sequence {
+        nested::quarantine_resumed(ticket);
+        return None;
+    }
+    // The result stays in its row until this storage exists; a refusal is retried.
+    let evidence = component_terminal::EvidenceReservation::reserve()?;
+    let hold = nested::CapacityHold::new()?;
+    let (Some(result), Some(callback_transfer)) =
+        (nested::settle_result(ticket), nested::take_callback_reservation(ticket)) else {
+        nested::quarantine_resumed(ticket);
+        return None;
+    };
+    let reserved = HostedResumeReservations { callback_transfer, evidence, nested: hold };
+    let completion_kind = nested_completion(ticket, &result, &continuation.pending, &origin);
+    let Some(pump_completion) = &completion_kind else {
+        nested::quarantine_resumed(ticket);
+        return None;
+    };
+    let resume = nt_component_suspension::SuspensionResume { key: frame.key, completion, cancelled };
+    let outcome = finish_hosted_resume(
+        nt_handler, origin.lane, origin.binding, origin.dispatch, &resume, &frame, continuation,
+        reserved, pump_completion, false,
+    );
+    if outcome.is_none() || !nested::retire_resumed(ticket) {
+        nested::quarantine_resumed(ticket);
+    }
+    outcome
+}
+
+/// Map a restored parent's settled result to its resumed frame's completion. A stop with no
+/// wait owner keeps its raw pump, as every resumed pump's does.
+#[inline(never)]
+unsafe fn nested_completion(
+    ticket: nested_restore_owner::NestedRestoreOwnerTicket,
+    result: &win32k_glue::NestedRestorePumpCompletion,
+    previous: &PendingComponentDispatch,
+    origin: &win32k_glue::ResumedOrigin,
+) -> Option<ComponentPumpCompletion> {
+    use nt_user_host::pump_pause::ResumePumpPause;
+    use win32k_glue::NestedRestorePumpCompletion as Nested;
+    match *result {
+        Nested::Restored(completion) => component_completion(
+            &completion, previous, origin.lane, origin.key, origin.owner,
+        ),
+        Nested::ReceiveReparked(next) =>
+            Some(ComponentPumpCompletion::Reparked(PendingComponentDispatch::Receive(next))),
+        Nested::ServiceReparked(next) =>
+            Some(ComponentPumpCompletion::Reparked(PendingComponentDispatch::ServiceWait(next))),
+        Nested::NestedReparked(_) | Nested::MaintenanceReparked(_)
+        | Nested::RetainedFailure(_) => {
+            let snapshot = nested_restore_owner::pending(ticket)?.snapshot;
+            Some(match snapshot.pump.pause().resumed() {
+                ResumePumpPause::CaptureRefused => ComponentPumpCompletion::CaptureRefused(
+                    *previous, snapshot.pump, snapshot.channel),
+                pause => ComponentPumpCompletion::PauseRetained(
+                    *previous, snapshot.pump, snapshot.channel, pause),
+            })
+        }
+    }
 }
 
 /// Resume only the exact Receive child boundary retained by the physical parent owner.
@@ -499,6 +591,9 @@ pub(crate) unsafe fn run_receive(
     let Some(gui_reservation) = win32k_glue::ordinary_gui_copyout_owner::Reservation::new() else {
         return Ok(Some(boundary));
     };
+    let Some(nested) = nested_restore_owner::CapacityHold::new() else {
+        return Ok(Some(boundary));
+    };
     let mut frame_begun = false;
     // Matched in place: moving the prepared frame out would copy it into a second slot that
     // stays live across the Receive pump (#703).
@@ -513,7 +608,7 @@ pub(crate) unsafe fn run_receive(
         return Ok(Some(boundary));
     };
     let pumped = win32k_glue::resume_suspended_receive_component(prepared.pending(), boundary);
-    finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket(), evidence)
+    finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket(), evidence, nested)
 }
 
 /// Retire or rearm the exact Receive frame from its returned pump. It runs after the pump
@@ -525,6 +620,7 @@ unsafe fn finish_receive(
     pumped: win32k_glue::ReceivePumpCompletion,
     gui_ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
     evidence: component_terminal::EvidenceReservation,
+    nested: nested_restore_owner::CapacityHold,
 ) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::ReceiveSettlementBoundary>, ()> {
     let (lane, frame, continuation) = (prepared.lane, &prepared.frame, prepared.continuation());
     let (pump_completion, callback_transfer) = match pumped {
@@ -567,8 +663,7 @@ unsafe fn finish_receive(
         &prepared.resume,
         frame,
         continuation,
-        callback_transfer,
-        evidence,
+        HostedResumeReservations { callback_transfer, evidence, nested },
         &pump_completion,
         false,
     );
@@ -802,11 +897,11 @@ unsafe fn finish_hosted_resume(
         ComponentSuspensionCompletion,
     >,
     continuation: &HostedNativeContinuation,
-    mut callback_transfer: component_callback_transfer::CallbackTransfer,
-    evidence: component_terminal::EvidenceReservation,
+    reserved: HostedResumeReservations,
     pump_completion: &ComponentPumpCompletion,
     trace_nested_provider: bool,
 ) -> Option<ComponentSuspensionRuntimeOutcome> {
+    let HostedResumeReservations { mut callback_transfer, evidence, nested } = reserved;
     // An authenticated interim Call may replace the lane's Reply while the provider runs.
     // Its dispatch epoch and physical executor remain the same, but the pre-pump Reply is stale.
     let current_binding = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
@@ -869,30 +964,24 @@ unsafe fn finish_hosted_resume(
             Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
         ComponentPumpCompletion::GuiCopyoutPending(ticket, previous, pump, channel) => {
-            // A nested frame completes against its callback continuation, as its own resume
-            // would; a Receive frame's parent row is already gone.
-            let nested_user_callback = match previous {
-                PendingComponentDispatch::Provider(pending) => pending.nested_user_callback,
-                PendingComponentDispatch::Lpc(pending) => pending.nested_user_callback,
-                PendingComponentDispatch::ServiceWait(pending) =>
-                    pending.snapshot.callback_token.is_some(),
-                PendingComponentDispatch::Receive(_) => false,
-                // No resume of these returns a GUI copyout; retain_gui_copyout refuses them.
-                PendingComponentDispatch::RootMaintenance(_)
-                | PendingComponentDispatch::NestedRestore(_)
-                | PendingComponentDispatch::GuiCopyout(_) => false,
-            };
-            let origin = win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin {
-                lane, binding: original_binding, dispatch: admitted_dispatch, key: resume.key,
-                owner: frame.owner, admission_sequence: frame.admission_sequence,
-                service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),
-                nested_user_callback,
-            };
+            let origin = resumed_origin(lane, original_binding, admitted_dispatch, frame, previous);
             Some(retain_gui_copyout(row, origin, ticket, previous, pump, channel, evidence))
         }
         ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) => {
-            // #671: a Wall, or a pause whose owner is not implemented yet (#628). Its
-            // raw pump and Reply stay in the terminal quarantine; it is never a status.
+            use nt_user_host::pump_pause::ResumePumpPause;
+            // #1243: the parent's lane is parked until a newer one inside it unwinds. The
+            // frame stays Resuming and the nested restore owner finishes it.
+            if matches!(pause,
+                ResumePumpPause::NestedRestore | ResumePumpPause::NestedRestoreQuarantined)
+            {
+                let origin =
+                    resumed_origin(lane, original_binding, admitted_dispatch, frame, previous);
+                return Some(retain_nested_restore(
+                    row, origin, previous, pump, channel, *pause, nested, evidence,
+                ));
+            }
+            // #671: a Wall, or a pause that no win32k channel makes. Its raw pump and Reply
+            // stay in the terminal quarantine; it is never a status.
             retain_paused(row, previous, pump, channel, *pause, evidence);
             Some(ComponentSuspensionRuntimeOutcome::Terminal)
         }
@@ -944,36 +1033,118 @@ unsafe fn retain_incomplete(
     );
 }
 
+/// The exact frame a resumed pump's pause owner finishes later.
+fn resumed_origin(
+    lane: nt_component_suspension::LaneHandle,
+    binding: nt_component_suspension::LaneBinding,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    frame: &nt_component_suspension::SuspensionFrame<
+        ComponentNativeContinuation,
+        ComponentSuspensionCompletion,
+    >,
+    previous: &PendingComponentDispatch,
+) -> win32k_glue::ResumedOrigin {
+    // A nested frame completes against its callback continuation, as its own resume
+    // would; a Receive frame's parent row is already gone.
+    let nested_user_callback = match previous {
+        PendingComponentDispatch::Provider(pending) => pending.nested_user_callback,
+        PendingComponentDispatch::Lpc(pending) => pending.nested_user_callback,
+        PendingComponentDispatch::ServiceWait(pending) =>
+            pending.snapshot.callback_token.is_some(),
+        PendingComponentDispatch::Receive(_) => false,
+        // No resume of these returns such a pause; resumed_dispatch refuses them.
+        PendingComponentDispatch::RootMaintenance(_)
+        | PendingComponentDispatch::NestedRestore(_)
+        | PendingComponentDispatch::GuiCopyout(_) => false,
+    };
+    win32k_glue::ResumedOrigin {
+        lane, binding, dispatch, key: frame.key,
+        owner: frame.owner, admission_sequence: frame.admission_sequence,
+        service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),
+        nested_user_callback,
+    }
+}
+
+/// A resumed frame's dispatch, client, callback token and saved arguments. Only a service wait
+/// reparks with its parent callback token; provider, LPC and Receive reparks carry none, as
+/// their own resumes build them.
+#[inline(never)]
+fn resumed_dispatch(previous: &PendingComponentDispatch) -> (
+    nt_user_callback::DispatchContext, win32k_glue::Win32kClientContext, Option<u64>, u32,
+    [u8; win32k_glue::COMPLETED_ARG_SNAPSHOT_BYTES],
+) {
+    match previous {
+        PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
+            None, pending.arg_snapshot_len, pending.arg_snapshot),
+        PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
+            None, pending.arg_snapshot_len, pending.arg_snapshot),
+        PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
+            pending.snapshot.client, pending.snapshot.callback_token,
+            pending.snapshot.arg_snapshot_len, pending.snapshot.arg_snapshot),
+        PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,
+            pending.snapshot.client, None, pending.snapshot.arg_snapshot_len,
+            pending.snapshot.arg_snapshot),
+        PendingComponentDispatch::RootMaintenance(_)
+        | PendingComponentDispatch::NestedRestore(_)
+        | PendingComponentDispatch::GuiCopyout(_) =>
+            panic!("only provider, LPC, service-wait and receive resumes own a paused pump"),
+    }
+}
+
+/// #1243: the frame stays Resuming while the nested restore owner retries the parent's restore
+/// and runs its receive half; `resume_nested_restore` then finishes it through this same key.
+/// The pump's page is already parked, so its snapshot is what the receive half takes back.
+#[inline(never)]
+unsafe fn retain_nested_restore(
+    row: ResumedRow,
+    origin: win32k_glue::ResumedOrigin,
+    previous: &PendingComponentDispatch,
+    pump: &spawn_hosts::PumpResult,
+    channel: &spawn_hosts::PumpChannel,
+    pause: nt_user_host::pump_pause::ResumePumpPause,
+    nested: nested_restore_owner::CapacityHold,
+    evidence: component_terminal::EvidenceReservation,
+) -> ComponentSuspensionRuntimeOutcome {
+    let (dispatch, client, callback_token, arg_snapshot_len, arg_snapshot) =
+        resumed_dispatch(previous);
+    let shared_resume = win32k_glue::try_capture_exact_shared_resume_snapshot(dispatch, client);
+    let retained = shared_resume.is_some_and(|shared_resume| {
+        let pending = win32k_glue::PendingNestedRestoreDispatch {
+            snapshot: win32k_glue::SuspendedPumpSnapshot {
+                pump: *pump, channel: *channel, dispatch, client, shared_resume, callback_token,
+                arg_snapshot_len, arg_snapshot,
+            },
+            origin: win32k_glue::NestedRestoreOrigin {
+                nested_user_callback: origin.nested_user_callback,
+                service_wait: origin.service_wait,
+                outer_callback: None,
+                registered_client: false,
+                owner: Some(row.owner),
+            },
+        };
+        nested_restore_owner::retain_resumed(nested, &pending, origin)
+    });
+    if retained { return ComponentSuspensionRuntimeOutcome::Parked; }
+    component_terminal::retain_paused_pump(
+        row.lane, row.reply_object, row.key, row.owner, *previous, *pump, *channel, pause, evidence,
+    );
+    ComponentSuspensionRuntimeOutcome::Terminal
+}
+
 /// #671: the frame stays Resuming while the GUI copyout owner captures its page and drives the
 /// Reply; `resume_gui_copyout` then finishes it through this same key.
 #[inline(never)]
 unsafe fn retain_gui_copyout(
     row: ResumedRow,
-    origin: win32k_glue::ordinary_gui_copyout_owner::ResumedOrigin,
+    origin: win32k_glue::ResumedOrigin,
     ticket: &win32k_glue::ordinary_gui_copyout_owner::Ticket,
     previous: &PendingComponentDispatch,
     pump: &spawn_hosts::PumpResult,
     channel: &spawn_hosts::PumpChannel,
     evidence: component_terminal::EvidenceReservation,
 ) -> ComponentSuspensionRuntimeOutcome {
-        // Only a service wait reparks with its parent callback token; provider, LPC and
-        // Receive reparks carry none, as their own resumes build them.
-        let (dispatch, client, callback_token, arg_snapshot_len, arg_snapshot) = match *previous {
-            PendingComponentDispatch::Provider(pending) => (pending.dispatch, pending.client,
-                None, pending.arg_snapshot_len, pending.arg_snapshot),
-            PendingComponentDispatch::Lpc(pending) => (pending.dispatch, pending.client,
-                None, pending.arg_snapshot_len, pending.arg_snapshot),
-            PendingComponentDispatch::ServiceWait(pending) => (pending.snapshot.dispatch,
-                pending.snapshot.client, pending.snapshot.callback_token,
-                pending.snapshot.arg_snapshot_len, pending.snapshot.arg_snapshot),
-            PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,
-                pending.snapshot.client, None, pending.snapshot.arg_snapshot_len,
-                pending.snapshot.arg_snapshot),
-            PendingComponentDispatch::RootMaintenance(_)
-            | PendingComponentDispatch::NestedRestore(_)
-            | PendingComponentDispatch::GuiCopyout(_) =>
-                panic!("only provider, LPC, service-wait and receive resumes own a GUI copyout"),
-        };
+        let (dispatch, client, callback_token, arg_snapshot_len, arg_snapshot) =
+            resumed_dispatch(previous);
         if win32k_glue::retain_resumed_gui_copyout(
             *ticket, *pump, *channel, dispatch, client, callback_token, arg_snapshot_len,
             arg_snapshot, origin,

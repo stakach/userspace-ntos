@@ -589,3 +589,35 @@ fn uncertain_nested_to_maintenance_transfer_keeps_result_quarantined() {
     assert_eq!(frame.transfer_result_no_effects(nested, Ok::<_, u64>),
         Err(Error::InvalidPhase));
 }
+
+/// #1243: a resumed frame receives its own result, so its key names no root Reply. It never
+/// equals a root row's key, and its frame runs the same one-shot restore and receive.
+#[test]
+fn a_resumed_frame_key_names_no_root_reply() {
+    use crate::{NestedRestoreFrame, NestedRestoreFrameError as Error, NestedRestoreKey,
+        NestedRestorePhase as Phase};
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    let owner = receive_owner(dispatch);
+    assert_eq!(NestedRestoreKey::resumed(scope.identity(), 0, owner), None);
+    assert_eq!(NestedRestoreKey::new(scope.identity(), reply, 0, owner), None);
+    let key = NestedRestoreKey::resumed(scope.identity(), reply, owner).unwrap();
+    assert_eq!(key.root_reply(), 0);
+    let root = NestedRestoreKey::new(scope.identity(), reply, 501, owner).unwrap();
+    let mut frame = NestedRestoreFrame::prepare(key, 0xBEEF_u64);
+    frame.retain(key).unwrap();
+    assert_eq!(frame.begin_retry(root), Err(Error::InvalidIdentity));
+    frame.begin_retry(key).unwrap();
+    frame.refuse_retry_no_effects(key).unwrap();
+    frame.begin_retry(key).unwrap();
+    frame.acknowledge_restored(key).unwrap();
+    frame.begin_receive(key).unwrap();
+    assert_eq!(frame.begin_receive(key), Err(Error::InvalidPhase));
+    assert_eq!(frame.record_receive_result(key, 0xCAFE), Ok(0xBEEF));
+    assert_eq!(frame.transfer_result_no_effects(key, Ok::<_, u64>), Ok(0xCAFE));
+    assert_eq!(frame.phase(), Phase::Consumed);
+}

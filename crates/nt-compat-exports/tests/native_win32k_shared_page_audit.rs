@@ -89,6 +89,15 @@ fn every_win32k_pump_return_settles_the_page_once() {
                 "{pump} settles the shared page exactly once after it returns");
             continue;
         }
+        if pump == "component_pump_continue_nested_restore_receive(" {
+            // #1243: a resumed service wait's page keeps its handler contract through the row.
+            assert_eq!(after.matches("settle_nested_restore_page(").count(), 1,
+                "{pump} settles the shared page exactly once after it returns");
+            let settle = enclosing_fn(source, "settle_nested_restore_page(\n    pending:");
+            assert_eq!(settle.matches("settle_service_wait_pump_page(").count(), 1);
+            assert_eq!(settle.matches("settle_pump_page(").count(), 1);
+            continue;
+        }
         assert_eq!(after.matches("settle_pump_page(").count(), 1,
             "{pump} settles the shared page exactly once after it returns");
     }

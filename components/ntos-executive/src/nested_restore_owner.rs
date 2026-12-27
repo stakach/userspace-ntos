@@ -5,6 +5,7 @@
 //! copied ticket after an outer service turn.
 
 use super::*;
+use core::sync::atomic::AtomicUsize;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_component_suspension::{NestedRestoreFrame, NestedRestoreKey, NestedRestorePhase,
     NestedRestoreTransferRefusal};
@@ -20,12 +21,50 @@ impl NestedRestoreOwnerTicket {
     pub(crate) fn key(self) -> NestedRestoreKey { self.key }
 }
 
+/// Who receives this row's result once its receive half returns.
+#[derive(Clone, Copy)]
+enum Receiver {
+    /// An initial dispatch's root Reply and destination; `parked` once RootReplyPark rotated.
+    Root {
+        return_target: HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
+        destination: HostedContinuationDestination,
+        parked: bool,
+    },
+    /// A resumed component frame (#1243). It stays Resuming with its own return target; the
+    /// result finishes that exact frame through its own key.
+    Resumed(win32k_glue::ResumedOrigin),
+}
+
+impl Receiver {
+    /// The owner may drive the retained parent: its result has a receiver.
+    const fn attached(self) -> bool {
+        matches!(self, Self::Root { parked: true, .. } | Self::Resumed(_))
+    }
+
+    fn can_resume(self) -> bool {
+        match self {
+            Self::Root { return_target, parked, .. } => parked && return_target.can_resume(),
+            Self::Resumed(_) => true,
+        }
+    }
+
+    /// The parked root Reply's target and destination. A resumed frame has none.
+    const fn root(self) -> Option<(
+        HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
+        HostedContinuationDestination,
+    )> {
+        match self {
+            Self::Root { return_target, destination, parked: true } =>
+                Some((return_target, destination)),
+            _ => None,
+        }
+    }
+}
+
 struct Row {
     generation: u64,
     frame: NestedRestoreFrame<win32k_glue::PendingNestedRestoreDispatch>,
-    return_target: HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
-    destination: HostedContinuationDestination,
-    root_parked: bool,
+    receiver: Receiver,
     result_entered: bool,
     result: Option<win32k_glue::NestedRestorePumpCompletion>,
     callback_reservation: Option<component_callback_transfer::CallbackTransfer>,
@@ -228,17 +267,45 @@ unsafe fn retain_exact_callback_failure(
     }
 }
 
-/// Reserve storage before the root Reply can be parked. The returned index is only a free slot;
-/// no physical or Reply authority has transferred yet.
-pub(crate) unsafe fn reserve_capacity() -> Option<usize> {
+/// Rows promised to resumed pumps that have not returned yet.
+static HELD_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Make at least `count` rows vacant.
+unsafe fn ensure_vacant(count: usize) -> Option<()> {
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
-    if let Some(index) = rows.iter().position(Option::is_none) {
-        return Some(index);
+    let vacant = rows.iter().filter(|row| row.is_none()).count();
+    let missing = count.saturating_sub(vacant);
+    if missing != 0 {
+        let _durable = allocator::enter_durable();
+        rows.try_reserve(missing).ok()?;
+        for _ in 0..missing { rows.push(None); }
     }
-    let _durable = allocator::enter_durable();
-    rows.try_reserve(1).ok()?;
-    rows.push(None);
-    Some(rows.len() - 1)
+    Some(())
+}
+
+/// Reserve storage before the root Reply can be parked. The returned index is only a free slot;
+/// no physical or Reply authority has transferred yet. Rows held for running pumps stay vacant.
+pub(crate) unsafe fn reserve_capacity() -> Option<usize> {
+    ensure_vacant(HELD_ROWS.load(Ordering::Acquire).checked_add(1)?)?;
+    (&*core::ptr::addr_of!(ROWS)).iter().position(Option::is_none)
+}
+
+/// One vacant row promised to a resumed pump before it enters, so its nested restore pause can
+/// never fail on storage after the pump's effects. Dropping it releases the promise.
+pub(crate) struct CapacityHold(());
+
+impl CapacityHold {
+    pub(crate) unsafe fn new() -> Option<Self> {
+        ensure_vacant(HELD_ROWS.load(Ordering::Acquire).checked_add(1)?)?;
+        HELD_ROWS.fetch_add(1, Ordering::AcqRel);
+        Some(Self(()))
+    }
+}
+
+impl Drop for CapacityHold {
+    fn drop(&mut self) {
+        HELD_ROWS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn expected_owner(
@@ -271,25 +338,74 @@ pub(crate) unsafe fn retain(
 ) -> Result<NestedRestoreOwnerTicket, win32k_glue::PendingNestedRestoreDispatch> {
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
     if !rows.get(index).is_some_and(Option::is_none) { return Err(pending); }
-    let Some(admission) = admit_row(&pending, root_reply) else { return Err(pending); };
+    let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+        return Err(pending);
+    };
+    let Some(admission) = admit_row(&pending, Some(root_reply)) else { return Err(pending); };
     let ticket = NestedRestoreOwnerTicket {
         index, generation: admission.generation, key: admission.key,
     };
-    install_row(&mut rows[index], admission, &pending, destination, root_already_parked);
+    install_row(&mut rows[index], admission, &pending, Receiver::Root {
+        return_target, destination, parked: root_already_parked,
+    });
     Ok(ticket)
+}
+
+/// #1243: a resumed frame's pump paused on its parent's restore. The frame stays Resuming; this
+/// row drives the same restore and receive half, then hands the result back to that exact frame.
+/// A refusal wrote nothing.
+pub(crate) unsafe fn retain_resumed(
+    hold: CapacityHold,
+    pending: &win32k_glue::PendingNestedRestoreDispatch,
+    origin: win32k_glue::ResumedOrigin,
+) -> bool {
+    if pending.origin.owner != Some(origin.owner)
+        || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
+            .active_dispatch_identity(origin.lane).ok().flatten() != Some(origin.dispatch)
+    {
+        return false;
+    }
+    let Some(index) = (&*core::ptr::addr_of!(ROWS)).iter().position(Option::is_none) else {
+        return false;
+    };
+    let Some(admission) = admit_row(pending, None) else { return false; };
+    install_row(&mut (&mut *core::ptr::addr_of_mut!(ROWS))[index], admission, pending,
+        Receiver::Resumed(origin));
+    drop(hold);
+    trace_resumed_row(b"retained", &origin, pending);
+    true
+}
+
+static RESUMED_ROW_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// #1243: KVM receipt for a resumed frame entering or leaving this owner; bounded.
+fn trace_resumed_row(
+    stage: &[u8], origin: &win32k_glue::ResumedOrigin,
+    pending: &win32k_glue::PendingNestedRestoreDispatch,
+) {
+    let sample = RESUMED_ROW_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 64 && !sample.is_power_of_two() { return; }
+    print_str(b"[nested-restore-resumed] stage="); print_str(stage);
+    print_str(b" n="); print_u64(sample);
+    print_str(b" lane="); print_u64(u64::from(origin.lane.index));
+    print_str(b"/"); print_u64(origin.lane.generation);
+    print_str(b" dispatch="); print_u64(pending.snapshot.dispatch.dispatch_id);
+    print_str(b" service-wait="); print_u64(u64::from(origin.service_wait));
+    print_str(b" quarantined=");
+    print_u64(u64::from(pending.snapshot.pump.nested_restore_quarantined.is_some()));
+    print_str(b"\n");
 }
 
 /// A nested restore row's exact identity, validated before any slot is written.
 struct RowAdmission {
     key: NestedRestoreKey,
-    return_target: HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
     generation: u64,
 }
 
 #[inline(never)]
 unsafe fn admit_row(
     pending: &win32k_glue::PendingNestedRestoreDispatch,
-    root_reply: u64,
+    root_reply: Option<u64>,
 ) -> Option<RowAdmission> {
     let parent = pending.snapshot.pump.nested_restore_yield
         .or(pending.snapshot.pump.nested_restore_quarantined)?;
@@ -308,14 +424,16 @@ unsafe fn admit_row(
     {
         return None;
     }
-    let key = NestedRestoreKey::new(
-        parent.identity(), pending.snapshot.pump.reply_cap, root_reply, owner,
-    )?;
-    let return_target = HostedReturnTarget::new(root_reply, None).ok()?;
+    let parent_reply = pending.snapshot.pump.reply_cap;
+    let key = match root_reply {
+        Some(root_reply) =>
+            NestedRestoreKey::new(parent.identity(), parent_reply, root_reply, owner),
+        None => NestedRestoreKey::resumed(parent.identity(), parent_reply, owner),
+    }?;
     let generation = NEXT_GENERATION.try_update(
         Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1),
     ).ok()?;
-    Some(RowAdmission { key, return_target, generation })
+    Some(RowAdmission { key, generation })
 }
 
 /// Build an admitted row directly in its reserved slot; nothing here can refuse.
@@ -324,23 +442,21 @@ unsafe fn install_row(
     slot: &mut Option<Row>,
     admission: RowAdmission,
     pending: &win32k_glue::PendingNestedRestoreDispatch,
-    destination: HostedContinuationDestination,
-    root_already_parked: bool,
+    receiver: Receiver,
 ) {
-    let RowAdmission { key, return_target, generation } = admission;
+    let RowAdmission { key, generation } = admission;
     let mut frame = NestedRestoreFrame::prepare(key, *pending);
     frame.retain(key).expect("new frame has its exact key and prepared phase");
     if pending.snapshot.pump.nested_restore_quarantined.is_some() {
         frame.quarantine(key).expect("retained quarantine has its exact key");
     }
     *slot = Some(Row {
-        generation, frame, return_target, destination,
-        root_parked: root_already_parked,
+        generation, frame, receiver,
         result_entered: false, result: None,
         callback_reservation: None, callback_token: None,
         callback_terminal_payload: None, callback_failure: None,
         terminal: None,
-        due_at: if root_already_parked { monotonic_time_100ns() } else { 0 },
+        due_at: if receiver.attached() { monotonic_time_100ns() } else { 0 },
         shared_leases: nt_user_callback::SharedPageLeaseStack::new(),
         displaced_shared_resume: None,
         pending_gui_copyout: None,
@@ -361,9 +477,12 @@ pub(crate) unsafe fn park_root(
 ) -> Result<(), crate::root_reply_park::RootReplyPark> {
     let Some(row) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut) else { return Err(reply_park); };
-    if !exact(row, ticket) || row.root_parked { return Err(reply_park); }
+    if !exact(row, ticket) { return Err(reply_park); }
+    let Receiver::Root { parked: parked @ false, .. } = &mut row.receiver else {
+        return Err(reply_park);
+    };
     reply_park.try_commit()?;
-    row.root_parked = true;
+    *parked = true;
     row.due_at = monotonic_time_100ns();
     Ok(())
 }
@@ -373,7 +492,7 @@ pub(crate) unsafe fn park_root(
 pub(crate) unsafe fn next_unparked() -> Option<NestedRestoreOwnerTicket> {
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, row)| {
         let row = row.as_ref()?;
-        (!row.root_parked).then_some(NestedRestoreOwnerTicket {
+        (!row.receiver.attached()).then_some(NestedRestoreOwnerTicket {
             index, generation: row.generation, key: row.frame.key(),
         })
     })
@@ -386,7 +505,7 @@ pub(crate) unsafe fn retry_unparked_root(
 ) -> bool {
     let Some(row) = (&*core::ptr::addr_of!(ROWS))
         .get(ticket.index).and_then(Option::as_ref) else { return false; };
-    if !exact(row, ticket) || row.root_parked
+    if !exact(row, ticket) || row.receiver.attached()
         || REPLY_MAIN_SLOT.load(Ordering::Relaxed) != ticket.key.root_reply()
     { return false; }
     let Some(park) = crate::root_reply_park::RootReplyPark::prepare() else { return false; };
@@ -410,7 +529,7 @@ pub(crate) unsafe fn next_retry() -> Option<NestedRestoreOwnerTicket> {
     let now = monotonic_time_100ns();
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, row)| {
         let row = row.as_ref()?;
-        (row.root_parked && row.due_at <= now && !row.gui_copyout_in_flight
+        (row.receiver.attached() && row.due_at <= now && !row.gui_copyout_in_flight
             && !autonomous_restore_waiting(row)
             && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
@@ -471,7 +590,7 @@ pub(crate) unsafe fn trace_running_lane_owner(
         };
         print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-subtype/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
         for value in [sample, index as u64, row.generation, row.frame.phase() as u64,
-            u64::from(row.root_parked), u64::from(row.result_entered),
+            u64::from(row.receiver.attached()), u64::from(row.result_entered),
             result_kind, result_subtype, result_status, key.parent_reply(), key.root_reply(),
             pump.map_or(0, |pump| pump.reply_cap),
             pump.map_or(0, |pump| pump.status as u32 as u64),
@@ -504,7 +623,7 @@ pub(crate) unsafe fn trace_running_lane_owner(
 
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten()
-        .filter(|row| row.root_parked && !row.gui_copyout_in_flight
+        .filter(|row| row.receiver.attached() && !row.gui_copyout_in_flight
             && !autonomous_restore_waiting(row)
             && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
@@ -522,7 +641,7 @@ pub(crate) unsafe fn defer_retry(ticket: NestedRestoreOwnerTicket) {
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut)
     {
-        if exact(row, ticket) && row.root_parked {
+        if exact(row, ticket) && row.receiver.attached() {
             row.due_at = monotonic_time_100ns().saturating_add(1_600_000);
         }
     }
@@ -532,7 +651,7 @@ pub(crate) unsafe fn pending(
     ticket: NestedRestoreOwnerTicket,
 ) -> Option<win32k_glue::PendingNestedRestoreDispatch> {
     let row = (&*core::ptr::addr_of!(ROWS)).get(ticket.index)?.as_ref()?;
-    if !exact(row, ticket) || !row.root_parked { return None; }
+    if !exact(row, ticket) || !row.receiver.attached() { return None; }
     // The pending snapshot is Copy. The frame remains the sole authority to transfer it.
     row.frame.continuation_ref(ticket.key).ok().copied()
 }
@@ -836,7 +955,7 @@ pub(crate) unsafe fn run_one(
         let row = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut);
         let Some(row) = row else { return NestedRestorePassOutcome::Refused; };
-        if !exact(row, ticket) || !row.root_parked || !row.return_target.can_resume()
+        if !exact(row, ticket) || !row.receiver.can_resume()
             || row.gui_copyout_in_flight
         {
             return NestedRestorePassOutcome::Refused;
@@ -1263,6 +1382,8 @@ pub(crate) unsafe fn settle_result(
         return None;
     }
     row.result = Some(result);
+    // A resumed frame's own finish captures its callback, with this row's reservation.
+    if matches!(row.receiver, Receiver::Resumed(_)) { return Some(result); }
     if matches!(result, win32k_glue::NestedRestorePumpCompletion::Restored(
         win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended,
     )) {
@@ -1323,11 +1444,12 @@ pub(crate) unsafe fn transfer_callback_terminal(
 ) -> Option<nt_component_suspension::TerminalIdentity> {
     let (result, return_target, destination, new_token) = {
         let row = (&*core::ptr::addr_of!(ROWS)).get(ticket.index)?.as_ref()?;
-        if !exact(row, ticket) || !row.root_parked
+        if !exact(row, ticket)
             || row.frame.phase() != NestedRestorePhase::ResultRetained
             || row.callback_failure.is_some()
         { return None; }
-        (row.result?, row.return_target, row.destination, row.callback_token?)
+        let (return_target, destination) = row.receiver.root()?;
+        (row.result?, return_target, destination, row.callback_token?)
     };
     if !matches!(result, win32k_glue::NestedRestorePumpCompletion::Restored(
         win32k_glue::ProviderWaitPumpCompletion::UserCallbackSuspended,
@@ -1385,10 +1507,11 @@ pub(crate) unsafe fn transfer_completed_terminal(
 ) -> Option<nt_component_suspension::TerminalIdentity> {
     let (result, return_target, destination) = {
         let row = (&*core::ptr::addr_of!(ROWS)).get(ticket.index)?.as_ref()?;
-        if !exact(row, ticket) || !row.root_parked
+        if !exact(row, ticket)
             || row.frame.phase() != NestedRestorePhase::ResultRetained
         { return None; }
-        (row.result?, row.return_target, row.destination)
+        let (return_target, destination) = row.receiver.root()?;
+        (row.result?, return_target, destination)
     };
     let win32k_glue::NestedRestorePumpCompletion::Restored(
         win32k_glue::ProviderWaitPumpCompletion::Completed(dispatch),
@@ -1715,11 +1838,12 @@ pub(crate) unsafe fn transfer_genuine_wait(
     let (result, return_target, destination) = {
         let Some(row) = (&*core::ptr::addr_of!(ROWS))
             .get(ticket.index).and_then(Option::as_ref) else { return false; };
-        if !exact(row, ticket) || !row.root_parked
+        if !exact(row, ticket)
             || row.frame.phase() != NestedRestorePhase::ResultRetained
         { return false; }
+        let Some((return_target, destination)) = row.receiver.root() else { return false; };
         let Some(result) = row.result else { return false; };
-        (result, row.return_target, row.destination)
+        (result, return_target, destination)
     };
     let row = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut);
@@ -1802,21 +1926,21 @@ unsafe fn admit_genuine_wait(
 pub(crate) unsafe fn transfer_nested_repark(
     ticket: NestedRestoreOwnerTicket,
 ) -> bool {
-    let (next, destination) = {
+    let (next, receiver) = {
         let Some(row) = (&*core::ptr::addr_of!(ROWS))
             .get(ticket.index).and_then(Option::as_ref) else { return false; };
-        if !exact(row, ticket) || !row.root_parked
+        if !exact(row, ticket) || row.receiver.root().is_none()
             || row.frame.phase() != NestedRestorePhase::ResultRetained
         { return false; }
         let Some(win32k_glue::NestedRestorePumpCompletion::NestedReparked(next)) = row.result
         else { return false; };
-        (next, row.destination)
+        (next, row.receiver)
     };
     let Some(reservation) = reserve_capacity() else { return false; };
     if !(&*core::ptr::addr_of!(ROWS))
         .get(reservation).is_some_and(Option::is_none)
     { return false; }
-    let Some(admission) = admit_row(&next, ticket.key.root_reply()) else { return false; };
+    let Some(admission) = admit_row(&next, Some(ticket.key.root_reply())) else { return false; };
     let new_ticket = NestedRestoreOwnerTicket {
         index: reservation, generation: admission.generation, key: admission.key,
     };
@@ -1827,7 +1951,7 @@ pub(crate) unsafe fn transfer_nested_repark(
     let transferred = row.frame.transfer_result_no_effects(ticket.key, |_old| Ok(new_ticket));
     if transferred.is_err() { return false; }
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
-    install_row(&mut rows[reservation], admission, &next, destination, true);
+    install_row(&mut rows[reservation], admission, &next, receiver);
     rows[ticket.index] = None;
     true
 }
@@ -1838,7 +1962,7 @@ pub(crate) unsafe fn can_retire_terminal(
 ) -> bool {
     (&*core::ptr::addr_of!(ROWS)).get(ticket.index)
         .and_then(Option::as_ref)
-        .is_some_and(|row| exact(row, ticket) && row.root_parked
+        .is_some_and(|row| exact(row, ticket) && row.receiver.root().is_some()
             && row.frame.phase() == NestedRestorePhase::Consumed
             && row.terminal == Some(identity))
 }
@@ -1853,4 +1977,52 @@ pub(crate) unsafe fn retire_terminal(
     if !can_retire_terminal(ticket, identity) { return false; }
     (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
     true
+}
+
+/// The exact Resuming frame a resumed row belongs to; `None` for a root row.
+pub(crate) unsafe fn resumed_origin(
+    ticket: NestedRestoreOwnerTicket,
+) -> Option<win32k_glue::ResumedOrigin> {
+    let row = (&*core::ptr::addr_of!(ROWS)).get(ticket.index)?.as_ref()?;
+    let Receiver::Resumed(origin) = row.receiver else { return None; };
+    exact(row, ticket).then_some(origin)
+}
+
+/// The callback storage reserved before a resumed row's receive half entered. Only the finish
+/// of its settled result takes it.
+pub(crate) unsafe fn take_callback_reservation(
+    ticket: NestedRestoreOwnerTicket,
+) -> Option<component_callback_transfer::CallbackTransfer> {
+    let row = (&mut *core::ptr::addr_of_mut!(ROWS)).get_mut(ticket.index)?.as_mut()?;
+    if !exact(row, ticket) || !matches!(row.receiver, Receiver::Resumed(_))
+        || row.result.is_none()
+    { return None; }
+    row.callback_reservation.take()
+}
+
+/// A resumed row's result finished its frame, which now owns what the pump produced.
+pub(crate) unsafe fn retire_resumed(ticket: NestedRestoreOwnerTicket) -> bool {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return false; };
+    let Receiver::Resumed(origin) = row.receiver else { return false; };
+    if !exact(row, ticket) || row.result.is_none() { return false; }
+    let Ok(pending) = row.frame.transfer_result_no_effects(ticket.key, Ok::<_, _>) else {
+        return false;
+    };
+    (&mut *core::ptr::addr_of_mut!(ROWS))[ticket.index] = None;
+    trace_resumed_row(b"finished", &origin, &pending);
+    true
+}
+
+/// A resumed row whose frame no longer matches keeps its result, fenced for good.
+pub(crate) unsafe fn quarantine_resumed(ticket: NestedRestoreOwnerTicket) {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(ROWS))
+        .get_mut(ticket.index).and_then(Option::as_mut) else { return; };
+    if !exact(row, ticket) || !matches!(row.receiver, Receiver::Resumed(_)) { return; }
+    let _ = row.frame.transfer_result_with(ticket.key, |_|
+        Err::<(), _>(NestedRestoreTransferRefusal::Indeterminate));
+    print_str(b"[nested-restore-resumed] stage=quarantined row=");
+    print_u64(ticket.index as u64);
+    print_str(b"/"); print_u64(ticket.generation);
+    print_str(b"\n");
 }

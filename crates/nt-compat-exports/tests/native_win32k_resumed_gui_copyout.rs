@@ -4,6 +4,8 @@
 //! is never reduced to a status.
 
 const GLUE: &str = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
+const PENDING: &str =
+    include_str!("../../../components/ntos-executive/src/win32k_pending_dispatch.rs");
 const RECEIVE: &str = include_str!("../../../components/ntos-executive/src/win32k_receive.rs");
 const EXECUTE: &str =
     include_str!("../../../components/ntos-executive/src/component_resume_execute.rs");
@@ -121,7 +123,7 @@ fn no_resume_retains_a_gui_copyout_raw() {
 /// callback-token service wait reparks with its token, exactly as their own resumes do.
 #[test]
 fn a_nested_resume_keeps_its_callback_context_through_the_gui_owner() {
-    assert!(OWNER.contains("pub(crate) nested_user_callback: bool,"));
+    assert!(PENDING.contains("pub(crate) nested_user_callback: bool,"));
     let retain = body(OWNER, "pub(crate) unsafe fn retain_resumed(");
     assert!(retain.contains("callback_token: Option<u64>,"));
     let flat = retain.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -148,10 +150,13 @@ fn a_nested_resume_keeps_its_callback_context_through_the_gui_owner() {
         .unwrap()
         .1;
     let arm = &arm[..arm.find("\n        ComponentPumpCompletion::").unwrap()];
+    assert!(arm.contains("resumed_origin("));
+    let arm = body(EXECUTE, "\nfn resumed_origin(");
     assert!(arm.contains("PendingComponentDispatch::Provider(pending) => pending.nested_user_callback"));
     assert!(arm.contains("PendingComponentDispatch::Lpc(pending) => pending.nested_user_callback"));
     assert!(arm.contains("pending.snapshot.callback_token.is_some()"));
-    let handover = body(EXECUTE, "unsafe fn retain_gui_copyout(");
+    assert!(body(EXECUTE, "unsafe fn retain_gui_copyout(").contains("resumed_dispatch(previous)"));
+    let handover = body(EXECUTE, "\nfn resumed_dispatch(");
     assert!(handover.contains("pending.snapshot.client, pending.snapshot.callback_token,"));
     assert!(!arm.contains("_ => false"));
 }
@@ -168,7 +173,7 @@ fn the_receive_reserves_the_gui_owner_and_hands_the_frame_over() {
     let refused = &run[run.find("Reservation::new()").unwrap()..];
     let refused = &refused[..refused.find("};").unwrap()];
     assert!(refused.contains("return Ok(Some(boundary));"));
-    assert!(run.contains("finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket(), evidence)"));
+    assert!(run.contains("finish_receive(nt_handler, prepared, pumped, gui_reservation.ticket(), evidence, nested)"));
     let finish = body(EXECUTE, "unsafe fn finish_receive(");
     let at = finish
         .find("win32k_glue::ReceivePumpCompletion::GuiCopyoutPending(pump, channel, transfer)")
@@ -176,7 +181,7 @@ fn the_receive_reserves_the_gui_owner_and_hands_the_frame_over() {
     assert!(finish[at..at + 300].contains(
         "ComponentPumpCompletion::GuiCopyoutPending(gui_ticket, continuation.pending, pump,"
     ));
-    let retain = body(EXECUTE, "unsafe fn retain_gui_copyout(");
+    let retain = body(EXECUTE, "\nfn resumed_dispatch(");
     assert!(retain.contains("PendingComponentDispatch::Receive(pending) => (pending.snapshot.dispatch,"));
     assert!(!retain.contains("_ => panic!("));
 }
@@ -271,8 +276,8 @@ fn the_gui_owner_finishes_a_resumed_frame_through_its_own_key() {
 /// A resumed service wait keeps its HandlerReturn page contract through the GUI owner.
 #[test]
 fn a_resumed_service_wait_gui_copyout_keeps_its_page_contract() {
-    let finish = body(EXECUTE, "unsafe fn finish_hosted_resume(");
-    assert!(finish
+    let origin = body(EXECUTE, "\nfn resumed_origin(");
+    assert!(origin
         .contains("service_wait: matches!(previous, PendingComponentDispatch::ServiceWait(_)),"));
     let classify = body(
         GLUE,

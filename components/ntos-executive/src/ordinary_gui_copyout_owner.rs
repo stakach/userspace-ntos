@@ -60,23 +60,6 @@ enum Origin {
     Resumed(ResumedOrigin),
 }
 
-/// The exact Resuming frame a resumed GUI copyout row belongs to.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct ResumedOrigin {
-    pub(crate) lane: nt_component_suspension::LaneHandle,
-    pub(crate) binding: nt_component_suspension::LaneBinding,
-    pub(crate) dispatch: nt_component_suspension::LaneDispatchIdentity,
-    pub(crate) key: nt_component_suspension::SuspensionKey,
-    pub(crate) owner: nt_component_suspension::SuspensionOwner,
-    pub(crate) admission_sequence: u64,
-    /// A resumed SSDT service wait releases its page only on the handler's exact return
-    /// receipt, not on transport completion.
-    pub(crate) service_wait: bool,
-    /// The frame runs inside a user callback: its result completes against that callback's
-    /// continuation, and a provider or LPC repark stays nested.
-    pub(crate) nested_user_callback: bool,
-}
-
 impl Origin {
     /// The owner may drive the retained Reply: its result has a receiver.
     const fn attached(self) -> bool {

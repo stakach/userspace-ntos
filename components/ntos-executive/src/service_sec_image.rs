@@ -2300,8 +2300,8 @@ enum ComponentPumpCompletion {
     Completed(win32k_glue::CompletedWin32kDispatch),
     Reparked(PendingComponentDispatch),
     CaptureRefused(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel),
-    /// A legitimate pause with no owner yet (#628): its raw pump and Reply stay in
-    /// terminal quarantine, never reduced to a status.
+    /// A legitimate pause, never reduced to a status. A nested restore goes to its owner
+    /// (#1243); any other keeps its raw pump and Reply in terminal quarantine.
     PauseRetained(PendingComponentDispatch, spawn_hosts::PumpResult, spawn_hosts::PumpChannel,
         nt_user_host::pump_pause::ResumePumpPause),
     /// #671: an ordinary GUI copyout whose page is still active, for the reserved owner row.
@@ -3493,6 +3493,7 @@ unsafe fn transfer_gui_nested_restore(
         snapshot: nested_snapshot,
         origin: win32k_glue::NestedRestoreOrigin {
             nested_user_callback: snapshot.callback_token.is_some(),
+            service_wait: false,
             outer_callback: snapshot.callback_token.map(|token| (snapshot.dispatch.lane, token)),
             registered_client: true,
             owner: Some(owner),
