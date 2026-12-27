@@ -87,7 +87,7 @@ pub(super) unsafe fn take_back_unsent(
 }
 
 /// No lookup finds the record or its buffers from here on. If the driver's pool is busy, a record
-/// keeps what it still owes, and the next packet or buffer at its address releases the rest.
+/// keeps what it still owes, and the next MDL free releases the rest.
 unsafe fn take_back(index: usize) {
     let records = hosted_provider_ndis_packet_shadows_mut();
     let Some(record) = records.get_mut(index) else { return; };

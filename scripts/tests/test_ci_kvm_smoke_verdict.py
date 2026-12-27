@@ -60,6 +60,7 @@ class DesktopGateTests(unittest.TestCase):
             "primary publication refusal": b"[sec-init] primary publication refused stage=runtime status=0xc000009a\r\n",
             "executive panic": b"!@src/win32k_subsystem.rs:3938\r\n",
             "provider bugcheck": b"[provider-bugcheck] code=0x0x000000c4 parameter=0x785\r\n",
+            "driver bugcheck": b"[fsd-bugcheck] code=0x0x000000c4 p1=0x0x4d444c53\r\n",
             "service-loop exit": b"[service-loop-exit] reason=add-device-parent-retained site=483\r\n",
             "kernel panic": b"PANIC: src/arch/x86_64/exceptions.rs:412 boom\r\n",
             # KVM run 44981790454 boot 1: the kernel halted on a user #DE after the seal.
