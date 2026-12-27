@@ -35460,6 +35460,14 @@ unsafe fn service_hosted_provider_export_explicit(
     caller_rsp: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
 ) -> Option<u64> {
+    let refuse = |status: i32| {
+        if let Some((dependent_index, _)) = hosted_provider_call_instance(dependent_channel.shared_va) {
+            report_refused_provider_export(dependent_channel, provider_export_rva,
+                provider_publication_cookie, &args,
+                hosted_provider_call_source(dependent_channel, dependent_index), status);
+        }
+        hosted_provider_export_failure(status)
+    };
     let caller = match crate::provider_registry_caller::resolve(dependent_channel) {
         Ok(caller) => caller,
         Err(status) => {
@@ -35468,13 +35476,13 @@ unsafe fn service_hosted_provider_export_explicit(
             print_str(b" rva=0x");
             print_hex(provider_export_rva as u32);
             print_str(b"\n");
-            return Some(hosted_provider_export_failure(status as i32));
+            return Some(refuse(status as i32));
         }
     };
     // Hold the continuation row before the export can be entered (#420).
     let slot = match component_scheduler::service_continuation::reserve_slot() {
         Ok(slot) => slot,
-        Err(status) => return Some(hosted_provider_export_failure(status)),
+        Err(status) => return Some(refuse(status)),
     };
     // Capturing these identities reads only live registration. Dependency setup below can
     // allocate IRQ lanes and publish grants, so the physical caller must be parked first.
@@ -35483,15 +35491,14 @@ unsafe fn service_hosted_provider_export_explicit(
         caller_rsp, args,
     ) {
         Ok(admission) => admission,
-        Err(status) => return Some(hosted_provider_export_failure(status)),
+        Err(status) => return Some(refuse(status)),
     };
     use crate::spawn_hosts::shared_ingress::owner::runtime::nested::ServiceParkOutcome;
     let parked = match crate::spawn_hosts::shared_ingress::owner::runtime::nested::park_current_service() {
         ServiceParkOutcome::Parked(parent) => parent,
-        ServiceParkOutcome::NoRunningLane =>
-            return Some(hosted_provider_export_failure(STATUS_INVALID_HANDLE)),
+        ServiceParkOutcome::NoRunningLane => return Some(refuse(STATUS_INVALID_HANDLE)),
         ServiceParkOutcome::RefusedNoEffect(_) =>
-            return Some(hosted_provider_export_failure(STATUS_INSUFFICIENT_RESOURCES)),
+            return Some(refuse(STATUS_INSUFFICIENT_RESOURCES)),
         ServiceParkOutcome::Retained(_) => return None,
     };
     let step = ServiceStep::ProviderExport(ProviderExportStep::Admission(admission));
@@ -35602,6 +35609,12 @@ impl HostedProviderExportAdmission {
             ProviderExportService::Replied(result) => ProviderExportProgress::Reply(result),
             ProviderExportService::WaitingWorker => {
                 self.force_worker = true;
+                ProviderExportProgress::Retry(ProviderExportStep::Admission(self))
+            }
+            ProviderExportService::WaitingPool => {
+                // The holder runs while root waits, and sends nothing when it lets go.
+                crate::timer_deadline::expedite_queued_work_receive_poll(
+                    monotonic_time_100ns().saturating_add(PROVIDER_EXPORT_POOL_RETRY_100NS));
                 ProviderExportProgress::Retry(ProviderExportStep::Admission(self))
             }
             ProviderExportService::Fenced =>
@@ -35848,9 +35861,99 @@ where
     }
 }
 
+/// How long root lets a pool's holder run before it tries a waiting export again.
+const PROVIDER_EXPORT_POOL_RETRY_100NS: u64 = 10_000;
+
+/// [`prepare_hosted_provider_export_call`], whose refusals also reach the caller's `Status`
+/// argument.
+unsafe fn prepare_hosted_provider_export(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    caller_rsp: u64,
+    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    marshal_window_source: HostedProviderMarshalWindowSource,
+    worker_lane: bool,
+    force_worker: bool,
+) -> Result<PreparedProviderExport, ProviderExportService> {
+    let prepared = prepare_hosted_provider_export_call(dependent_channel, provider_export_rva,
+        provider_publication_cookie, caller_rsp, args, marshal_window_source, worker_lane,
+        force_worker);
+    if let Err(ProviderExportService::Replied(value)) = &prepared {
+        report_refused_provider_export(dependent_channel, provider_export_rva,
+            provider_publication_cookie, &args, marshal_window_source, *value as i32);
+    }
+    prepared
+}
+
+unsafe fn hosted_provider_export_policy(
+    singleton: HostedProviderSingleton,
+    provider_publication_cookie: u64,
+    provider_export_rva: u64,
+) -> Option<HostedProviderExportMarshalPolicy> {
+    let internal_policy = hosted_provider_internal_rva_marshal_policy(singleton,
+        provider_export_rva);
+    if hosted_dxg_registration::is_interface_callback_rva(
+        provider_publication_cookie, provider_export_rva)
+    {
+        internal_policy
+    } else {
+        loaded_pe_export_rva_marshal_policy(singleton.provider.as_str(),
+            singleton.exec_va, singleton.image_len, provider_export_rva)
+            .or(internal_policy)
+    }
+}
+
+/// An export that returns nothing reports through its `Status` argument, and its caller reads
+/// only that. A refused call has to say so there.
+#[inline(never)]
+unsafe fn report_refused_provider_export(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    args: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    marshal_window_source: HostedProviderMarshalWindowSource,
+    status: i32,
+) {
+    let Some((_, singleton)) =
+        find_hosted_provider_singleton_by_cookie(provider_publication_cookie)
+    else {
+        return;
+    };
+    let Some(policy) = hosted_provider_export_policy(
+        singleton, provider_publication_cookie, provider_export_rva)
+    else {
+        return;
+    };
+    let Some((dependent_index, dependent_inst)) = resolve_provider_export_dependent(
+        dependent_channel, marshal_window_source.irq_export_resources)
+    else {
+        return;
+    };
+    let mut state = ProviderMarshalState::empty();
+    state.source_windows = marshal_window_source.source_windows();
+    write_refused_provider_status(policy, &state, dependent_index, dependent_inst, args, status);
+}
+
+unsafe fn write_refused_provider_status(
+    policy: HostedProviderExportMarshalPolicy,
+    state: &ProviderMarshalState,
+    dependent_index: usize,
+    dependent_inst: DriverInstance,
+    original_args: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    status: i32,
+) {
+    let Some(index) = provider_policy_status_arg(policy) else { return };
+    if let Some(exec_va) = provider_marshal_source_to_exec(
+        state, dependent_index, dependent_inst, original_args[index], 4)
+    {
+        write_unaligned(exec_va as *mut i32, status);
+    }
+}
+
 /// Prepare the exact marshal, device contexts and dependency lease before any provider
 /// request is published. A refusal owns only the existing preparation rollback.
-unsafe fn prepare_hosted_provider_export(
+unsafe fn prepare_hosted_provider_export_call(
     dependent_channel: &crate::spawn_hosts::PumpChannel,
     provider_export_rva: u64,
     provider_publication_cookie: u64,
@@ -35867,18 +35970,9 @@ unsafe fn prepare_hosted_provider_export(
         return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let descriptor = hosted_provider_domain_descriptor(singleton);
-    let internal_policy = hosted_provider_internal_rva_marshal_policy(singleton,
-        provider_export_rva);
-    let policy = if hosted_dxg_registration::is_interface_callback_rva(
-        provider_publication_cookie, provider_export_rva)
-    {
-        internal_policy
-    } else {
-        loaded_pe_export_rva_marshal_policy(singleton.provider.as_str(),
-            singleton.exec_va, singleton.image_len, provider_export_rva)
-            .or(internal_policy)
-    };
-    let Some(policy) = policy else {
+    let Some(policy) = hosted_provider_export_policy(
+        singleton, provider_publication_cookie, provider_export_rva)
+    else {
         return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_NOT_SUPPORTED)));
     };
     let packet_array_export = provider_policy_uses_packet_array(policy);
@@ -35954,6 +36048,15 @@ unsafe fn prepare_hosted_provider_export(
         || provider_inst.driver_object == 0
     {
         return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
+    }
+    // The call's buffers come from both pools. An allocation in NT waits for the pool's lock and
+    // never fails because of it, so a kept caller waits too. An interrupt lane has no kept
+    // caller: its allocations are refused one by one.
+    if worker_lane
+        && !(hosted_instance_pool_quiescent(provider_inst.exec_pool_va)
+            && hosted_instance_pool_quiescent(dependent_inst.exec_pool_va))
+    {
+        return Err(ProviderExportService::WaitingPool);
     }
     match ensure_hosted_provider_domain_dependency(
         singleton.instance,
@@ -36333,6 +36436,9 @@ enum ProviderExportService {
     Replied(u64),
     /// The exact worker row has not become admissible. A retained caller retries this tail.
     WaitingWorker,
+    /// Another thread holds the provider's or the caller's pool, and nothing has been prepared.
+    /// A retained caller retries this tail.
+    WaitingPool,
     /// A worker startup or identity is uncertain; the retained caller and Reply stay fenced.
     Fenced,
     /// The export is still running; its service owes the reply once the pump finishes.
@@ -36420,6 +36526,8 @@ impl ProviderExportTail {
             self.provider_export_rva, status, b"dispatch",
         );
         abort_provider_export_marshal_before_dispatch(&self.marshal_state);
+        write_refused_provider_status(self.policy, &self.marshal_state, self.dependent_index,
+            self.dependent_inst, &self.original_args, status);
         hosted_provider_export_failure(status)
     }
 
@@ -36451,6 +36559,8 @@ impl ProviderExportTail {
                     b"dispatch",
                 );
                 abort_provider_export_marshal_after_possible_dispatch(&marshal_state);
+                write_refused_provider_status(policy, &marshal_state, dependent_index,
+                    dependent_inst, &original_args, status);
                 return hosted_provider_export_failure(status);
             }
         };
