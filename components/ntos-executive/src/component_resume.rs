@@ -1010,6 +1010,34 @@ pub(super) unsafe fn redrive_exact_running_gui_copyout(
     true
 }
 
+/// One attempt at a retained nested parent, and the delivery of what its receive half produced.
+#[inline(never)]
+unsafe fn drive_nested_restore(
+    handler: *mut ExecNtHandler,
+    ticket: nested_restore_owner::NestedRestoreOwnerTicket,
+) {
+    let _message = crate::ipc_message::SavedMessageBuffer::capture();
+    let _durable = allocator::enter_durable();
+    if nested_restore_owner::run_one(ticket)
+        == nested_restore_owner::NestedRestorePassOutcome::ResultRetained
+    {
+        // A resumed frame's row finishes that frame; an initial dispatch's row its root.
+        if nested_restore_owner::resumed_origin(ticket).is_some() {
+            let _ = execute::resume_nested_restore(handler, ticket);
+        } else {
+            let _ = nested_restore_owner::settle_result(ticket);
+            if !nested_restore_owner::transfer_nested_repark(ticket)
+                && !nested_restore_owner::transfer_genuine_wait(ticket, handler)
+                && nested_restore_owner::transfer_callback_terminal(ticket).is_none()
+            {
+                let _ = nested_restore_owner::transfer_completed_terminal(ticket);
+            }
+        }
+    }
+    nested_restore_owner::defer_retry(ticket);
+    let _ = drain_terminals(handler);
+}
+
 /// One attempt at a retained GUI copyout, and the delivery of what it produced.
 #[inline(never)]
 unsafe fn drive_gui_copyout(
@@ -1086,21 +1114,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         kernel_provider_activation::publish_runtime_waits(&mut *handler);
     }
     if let Some(ticket) = nested_restore_owner::next_retry() {
-        let _message = crate::ipc_message::SavedMessageBuffer::capture();
-        let _durable = allocator::enter_durable();
-        if nested_restore_owner::run_one(ticket)
-            == nested_restore_owner::NestedRestorePassOutcome::ResultRetained
-        {
-            let _ = nested_restore_owner::settle_result(ticket);
-            if !nested_restore_owner::transfer_nested_repark(ticket)
-                && !nested_restore_owner::transfer_genuine_wait(ticket, handler)
-                && nested_restore_owner::transfer_callback_terminal(ticket).is_none()
-            {
-                let _ = nested_restore_owner::transfer_completed_terminal(ticket);
-            }
-        }
-        nested_restore_owner::defer_retry(ticket);
-        let _ = drain_terminals(handler);
+        drive_nested_restore(handler, ticket);
     }
     if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry() {
         drive_gui_copyout(handler, ticket);
