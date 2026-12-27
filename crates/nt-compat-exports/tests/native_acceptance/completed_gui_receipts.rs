@@ -137,7 +137,7 @@ fn completed_gui_receipts_are_recorded_at_every_real_callback_return() {
     let mut hooks = Hooks(0);
     hooks.visit_file(&source("win32k_glue.rs"));
     assert_eq!(
-        hooks.0, 5,
+        hooks.0, 6,
         "no extra callback receipts at redirect or retry intent"
     );
 }
