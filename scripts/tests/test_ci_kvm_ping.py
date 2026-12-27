@@ -29,6 +29,16 @@ class PingTests(unittest.TestCase):
             self.assertTrue(contains_ping(output(address), address))
             self.assertTrue(contains_ping(output(address).replace("Lost 0", "Lost O"), address))
 
+    def test_a_reply_that_ocr_splits_after_from_passes(self):
+        # Run 52092958003: the pointer covers the first reply, and the others are cut in two.
+        text = ("Reply fron\n\n1.0.2.2: bytes=32 time=1ms\n\n255\n\n"
+                + "Reply from\n\n10.0.2.2: bytes=32 time=2ms\n\n255\n\n" * 3
+                + "Ping statistics for 10.0.2.2:\n\n"
+                "Packets: Sent = 4, Received = 4, Lost @ (0% loss),\n")
+        self.assertTrue(contains_ping(text, GATEWAY_ADDRESS))
+        self.assertFalse(contains_ping(text.replace("Received = 4", "Received = 3"), GATEWAY_ADDRESS))
+        self.assertFalse(contains_ping(text, LOOPBACK_ADDRESS))
+
     def test_anything_less_fails(self):
         for address in PROFILES.values():
             answered = output(address)

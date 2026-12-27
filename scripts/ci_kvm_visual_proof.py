@@ -133,9 +133,12 @@ def contains_ver_result(text):
 
 
 def contains_ping(text, address):
-    """Require a reply from `address` and statistics without a lost packet."""
+    """Require a reply from `address` and statistics without a lost packet.
+
+    OCR can move the address to a line of its own.
+    """
     pattern = "[.,]".join(address.split("."))
-    reply = re.search(rf"(?im)^[ \t]*Reply from {pattern}[:;.]? +bytes=32\b", text)
+    reply = re.search(rf"(?im)^[ \t]*Reply from\s+{pattern}[:;.]? +bytes=32\b", text)
     return reply is not None and PING_NONE_LOST.search(text, reply.end()) is not None
 
 
