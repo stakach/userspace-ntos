@@ -203,12 +203,24 @@ struct Row {
     ticket: SourceIrpTicket,
     pins: u32,
     retirement_started: bool,
+    /// The packet's memory is freed: its address belongs to whoever the pool gives it to next.
+    memory_released: bool,
     defer_free_armed: bool,
     free_requested: bool,
     driver_local_terminal: bool,
     current_scsi_epoch: NonZeroU64,
     scsi_epoch_used: bool,
     requestor_witness: Option<RequestorWitness>,
+}
+
+impl Row {
+    /// Whether this registration still owns the packet at an address. A lookup by ticket keeps
+    /// finding the row until its terminal finishes.
+    fn holds(&self, domain: HostedDomainIdentity, component_address: u64) -> bool {
+        self.allocation.domain == domain
+            && self.allocation.component_address == component_address
+            && !self.memory_released
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -251,8 +263,7 @@ impl SourceIrpLedger {
         }
         if let Some(row) = self.rows.iter().find(|row| {
             row.allocation.owner == allocation.owner
-                && row.allocation.domain == allocation.domain
-                && row.allocation.component_address == allocation.component_address
+                && row.holds(allocation.domain, allocation.component_address)
         }) {
             return if row.allocation == allocation && !row.free_requested && !row.retirement_started
             {
@@ -275,6 +286,7 @@ impl SourceIrpLedger {
             ticket,
             pins: 0,
             retirement_started: false,
+            memory_released: false,
             defer_free_armed: false,
             free_requested: false,
             driver_local_terminal: false,
@@ -534,8 +546,7 @@ impl SourceIrpLedger {
             .iter_mut()
             .find(|row| {
                 row.allocation.owner == owner
-                    && row.allocation.domain == domain
-                    && row.allocation.component_address == component_address
+                    && row.holds(domain, component_address)
             })
             .ok_or(SourceIrpLedgerError::NotFound)?;
         if row.retirement_started {
@@ -569,8 +580,7 @@ impl SourceIrpLedger {
             .iter()
             .find(|row| {
                 row.allocation.owner == owner
-                    && row.allocation.domain == domain
-                    && row.allocation.component_address == component_address
+                    && row.holds(domain, component_address)
             })
             .map(|row| row.allocation)
     }
@@ -590,8 +600,7 @@ impl SourceIrpLedger {
             return Err(SourceIrpLedgerError::InvalidAllocation);
         }
         let mut matches = self.rows.iter().filter(|row| {
-            row.allocation.domain == domain
-                && row.allocation.component_address == component_address
+            row.holds(domain, component_address)
         });
         let Some(row) = matches.next() else {
             return Ok(SourcePoolFreeAdmission::Unregistered);
@@ -616,8 +625,7 @@ impl SourceIrpLedger {
             .iter()
             .find(|row| {
                 row.allocation.owner == owner
-                    && row.allocation.domain == domain
-                    && row.allocation.component_address == component_address
+                    && row.holds(domain, component_address)
             })
             .map(|row| (row.ticket, row.allocation))
     }
@@ -888,8 +896,7 @@ impl SourceIrpLedger {
                     if owner == instance
             );
             if owned_by_instance
-                && row.allocation.domain == domain
-                && row.allocation.component_address == component_address
+                && row.holds(domain, component_address)
             {
                 if found.replace(index).is_some() {
                     return Err(SourceIrpLedgerError::WrongIdentity);
@@ -926,8 +933,7 @@ impl SourceIrpLedger {
             .iter()
             .position(|row| {
                 row.allocation.owner == owner
-                    && row.allocation.domain == domain
-                    && row.allocation.component_address == component_address
+                    && row.holds(domain, component_address)
             })
             .ok_or(SourceIrpLedgerError::NotFound)?;
         if self.rows[index].retirement_started {
@@ -1011,6 +1017,25 @@ impl SourceIrpLedger {
             return Err(SourceIrpLedgerError::Pinned);
         }
         row.retirement_started = true;
+        Ok(())
+    }
+
+    /// Give up the packet's address, under the same lock as its physical free. The pool may hand
+    /// the address to another lane before the terminal finishes; the row itself stays.
+    pub fn release_hosted_caller_memory(
+        &mut self,
+        ticket: SourceIrpTicket,
+        allocation: SourceIrpAllocation,
+    ) -> Result<(), SourceIrpLedgerError> {
+        let row = self.rows.iter_mut()
+            .find(|row| row.ticket == ticket && row.allocation == allocation)
+            .ok_or(SourceIrpLedgerError::WrongIdentity)?;
+        if !matches!(allocation.owner, SourceIrpOwner::HostedCaller(_))
+            || !row.retirement_started || row.pins != 0 || row.memory_released
+        {
+            return Err(SourceIrpLedgerError::WrongIdentity);
+        }
+        row.memory_released = true;
         Ok(())
     }
 

@@ -187,6 +187,27 @@ fn caller_graph_release_keeps_exact_pool_generation_checks() {
         "source retirement must wait for every initial member");
 }
 
+/// KVM 52073824965: a freed packet's row still held its address, so the next IRP the pool put
+/// there was refused and the disk stopped taking writes (#1261).
+#[test]
+fn a_freed_packet_gives_up_its_address_before_its_terminal_finishes() {
+    let ledger = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
+    let release = ledger.split("} else if op == 9 {").nth(1).unwrap()
+        .split("} else if op == 10 {").next().unwrap();
+    let freed = release.find("row.released_members |= bit").unwrap();
+    let given_up = release.find("release_hosted_caller_memory(ticket, row.allocation)").unwrap();
+    assert!(freed < given_up, "only a proved free gives up the address");
+    for owner in [
+        "fn register_projected_packet(",
+        "pub(super) fn caller_completion_publishable(",
+    ] {
+        let body = ledger.split(owner).nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(body.contains("row.holds_packet(raw_irp)"), "{owner}");
+    }
+    assert!(ledger.contains("row.allocation.domain == domain && row.holds_packet(irp)"),
+        "header initialisation");
+}
+
 #[test]
 fn lost_caller_release_replies_use_exact_root_receipts_without_replaying_frees() {
     let native = include_str!("../../../components/ntos-executive/src/driver_launch.rs");

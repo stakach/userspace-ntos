@@ -219,3 +219,35 @@ fn deferred_driver_free_state_is_not_changed_by_admission_observation() {
         Err(SourceIrpLedgerError::AlreadyDeferred)
     );
 }
+
+/// KVM 52073824965: storahci's other lane got a freed packet's address before the first terminal
+/// finished, and its block write was refused as a duplicate registration (#1261).
+#[test]
+fn a_freed_packets_address_can_be_registered_before_its_terminal_finishes() {
+    let mut ledger = SourceIrpLedger::new();
+    let old = SourceIrpAllocation { pool_generation: 540, ..allocation(SourceIrpOwner::HostedCaller(3)) };
+    let new = SourceIrpAllocation { pool_generation: 557, ..old };
+    let ticket = ledger.register(old).unwrap();
+    // A live packet never gives up its address.
+    assert_eq!(ledger.release_hosted_caller_memory(ticket, old), Err(SourceIrpLedgerError::WrongIdentity));
+    ledger.begin_hosted_caller_retirement(ticket, old).unwrap();
+    assert_eq!(ledger.register(new), Err(SourceIrpLedgerError::AlreadyLive));
+    assert_eq!(ledger.release_hosted_caller_memory(ticket, new), Err(SourceIrpLedgerError::WrongIdentity));
+    ledger.release_hosted_caller_memory(ticket, old).unwrap();
+    assert_eq!(ledger.release_hosted_caller_memory(ticket, old), Err(SourceIrpLedgerError::WrongIdentity));
+
+    assert_eq!(ledger.registered(old.owner, old.domain, old.component_address), None);
+    assert_eq!(ledger.pool_free_admission(3, old.domain, old.component_address),
+        Ok(SourcePoolFreeAdmission::Unregistered));
+    let next = ledger.register(new).unwrap();
+    assert_ne!(next, ticket);
+    // The address names the new packet only; the old row is still there for its own ticket.
+    assert_eq!(ledger.registered(new.owner, new.domain, new.component_address), Some((next, new)));
+    assert_eq!(ledger.pool_free_admission(3, new.domain, new.component_address),
+        Ok(SourcePoolFreeAdmission::Protected(new)));
+    assert_eq!(ledger.pin(new.owner, new.domain, new.component_address), Ok((next, new)));
+    assert!(ledger.matches(old.owner, old, ticket));
+    ledger.finish_hosted_caller_retirement(ticket, old).unwrap();
+    assert!(!ledger.matches(old.owner, old, ticket));
+    assert!(ledger.matches(new.owner, new, next));
+}

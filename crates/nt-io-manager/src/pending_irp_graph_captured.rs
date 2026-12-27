@@ -266,6 +266,13 @@ impl CapturedGraph {
             .any(|member| member.allocation == current)
     }
 
+    /// Whether the packet itself is among the members whose memory is already freed.
+    pub fn packet_released(&self, released_members: u16) -> bool {
+        self.initial_members().iter().enumerate().any(|(index, member)| {
+            member.roles.contains(GraphRoles::IRP) && released_members & (1 << index) != 0
+        })
+    }
+
     /// Validate all changes without modifying the immutable initial capture.
     ///
     /// A refusal returns this same graph and the proposed metadata. The native caller must
