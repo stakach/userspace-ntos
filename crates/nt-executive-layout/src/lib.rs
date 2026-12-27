@@ -38,6 +38,11 @@ pub const ROOT_HEAP_RESERVATION_FRAMES: u64 = 65536;
 /// above [`HEAP_BASE`] clear of its other regions.
 pub const COMPONENT_HEAP_MAX_FRAMES: u64 = 22528;
 
+/// Where the executive image runs, in every VSpace that holds it.
+pub const IMAGE_BASE: u64 = 0x0000_0100_0040_0000;
+/// The most the executive image may occupy. The root's own low mappings lie above it.
+pub const IMAGE_RESERVATION: u64 = 64 * MIB;
+
 /// Hosted processes whose executive-side runtime windows have fixed addresses. They are the
 /// process indices below the first dynamically admitted one.
 pub const STATIC_PROCESS_COUNT: usize = 7;
@@ -355,6 +360,11 @@ pub mod root {
 pub mod client {
     use super::*;
 
+    /// The process's ntdll. It shares the page directory of the other bands here, so a new
+    /// process needs only its leaf page tables.
+    pub const NTDLL: Region = Region::new("client ntdll", 0x0000_0100_0480_0000, 3 * TABLE_SPAN);
+    /// The ANSI, OEM and case tables that the PEB names, in one page table.
+    pub const NLS_TABLES: Region = Region::new("client NLS tables", NTDLL.end(), TABLE_SPAN);
     /// Target lane of one thread after the main one: stack, IPC buffer, TEB and trampoline.
     /// Every process has the same lanes, each in its own VSpace.
     pub const WORKER_LANE_STRIDE: u64 = 0x4_0000;
@@ -369,7 +379,7 @@ pub mod client {
         Region::new("client environment", 0x0000_0100_1600_0000, TABLE_SPAN);
 
     /// Every such band, in ascending order.
-    pub const REGIONS: &[Region] = &[WORKER_LANES, ENVIRONMENT];
+    pub const REGIONS: &[Region] = &[NTDLL, NLS_TABLES, WORKER_LANES, ENVIRONMENT];
     const _: () = assert!(is_ascending(REGIONS));
 }
 
@@ -377,6 +387,9 @@ pub mod client {
 pub mod component {
     use super::*;
 
+    /// The executive image, which holds the driver host's entry and export code.
+    pub const EXECUTIVE_IMAGE: Region =
+        Region::new("executive image", IMAGE_BASE, IMAGE_RESERVATION);
     /// A driver host's image, pool, stack, data and shared pages, and its exception snapshot.
     pub const DRIVER_FIXED: Region = Region::spanning(
         "driver fixed mappings",
@@ -407,6 +420,7 @@ pub mod component {
 
     /// A driver host's own bands, in ascending order.
     pub const REGIONS: &[Region] = &[
+        EXECUTIVE_IMAGE,
         DRIVER_FIXED,
         DRIVER_WORKERS,
         RESOURCE_WINDOWS,

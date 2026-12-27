@@ -365,7 +365,7 @@ pub static ENV: KernelEnv = KernelEnv;
 // used in BOTH the executive's own VSpace (front-end side) and each spawned service's VSpace (they
 // map their own copies of the same frames). Low 21 bits preserve the old intra-2 MiB offsets, so
 // every "same 2 MiB PT" relationship is unchanged — only the PT moved out from under the ELF.
-pub const IMAGE_BASE: u64 = 0x0000_0100_0040_0000;
+pub const IMAGE_BASE: u64 = nt_executive_layout::IMAGE_BASE;
 /// Base of the relocated shared working-VA cluster (rings, stack, IPC buffer, sysarg, device MMIO,
 /// driver code/arena). One 2 MiB page table covers [WORK_CLUSTER_BASE, +0x20_0000); every
 /// executive-image VSpace (and the executive's own) builds it via `map_cluster_pt`.
@@ -410,12 +410,19 @@ pub const SYSARG_VADDR: u64 = 0x0000_0100_105D_0000;
 /// A second shared frame, for the blocking-wait demo's two threads (mapped at SYSARG_VADDR in
 /// each of them) — read by the executive at this vaddr (its own view of the same frame).
 pub const SYSARG2_VADDR: u64 = 0x0000_0100_105D_1000;
-/// Where a loaded real PE's image is mapped in its user VSpace (inside the one 2 MiB PT with
-/// the stack/sysarg/ipcbuf), and the executive's scratch region to write the code first.
+/// Where the image of the isolated PE selftests is mapped in its user VSpace, in one 2 MiB PT
+/// with that test's TEB, PEB and import stubs.
 pub const PE_LOAD_BASE: u64 = 0x0000_0100_0056_0000;
+/// Where the boot programs load. The executive image and a driver's own memory are elsewhere, so
+/// a driver reaches its caller's image at the caller's address (#1180).
+///
+/// SMSS is built before the table that owns new page directories exists. Its image must lie in
+/// a gigabyte that every process gets a directory for: this one also holds KUSER_SHARED_DATA.
+pub const HOSTED_IMAGE_BASE: u64 = 0x0000_0000_4000_0000;
+const _: () = assert!(HOSTED_IMAGE_BASE >> 30 == KUSER_VA >> 30 && HOSTED_IMAGE_BASE < KUSER_VA);
 /// Where ntdll.dll is (to be) mapped in a loaded process's VSpace — smss's IAT is resolved to
 /// NTDLL_BASE + each import's export RVA.
-pub const NTDLL_BASE: u64 = 0x0000_0100_0080_0000;
+pub const NTDLL_BASE: u64 = nt_executive_layout::client::NTDLL.base;
 /// Hosted SEC_IMAGE process environment pages. They live in a dedicated 2 MiB VA band, not in the
 /// executive/rootserver image window: win32k must be able to attach client TEB/PEB/params frames at
 /// these exact VAs while continuing to execute host glue code. The older 0x51..0x55 image-band
@@ -2055,11 +2062,11 @@ pub const SWHIVEBUF_FRAMES: u64 = 480; // installed SOFTWARE hive is 1961984 B
 const _: () = assert!(SWHIVEBUF_FRAMES * 0x1000 >= 1_961_984);
 const _: () = assert!(SWHIVEBUF_VADDR & 0x1F_FFFF == 0); // 2 MiB aligned -> exactly one PT window
 const _: () = assert!(SWHIVEBUF_FRAMES * 0x1000 <= 0x20_0000);
-/// The same NLS frames shared into smss (own PT at the 0xE0_0000 2 MiB region). The PEB's
+/// The same NLS frames shared into every process, in one page table. The PEB's
 /// AnsiCodePageData(@0x58)/OemCodePageData(@0x60)/UnicodeCaseTableData(@0x68) point here.
-pub const NLS_SMSS_ANSI_VA: u64 = 0x0000_0100_00E0_0000;
-pub const NLS_SMSS_OEM_VA: u64 = 0x0000_0100_00E2_0000;
-pub const NLS_SMSS_CASE_VA: u64 = 0x0000_0100_00E4_0000;
+pub const NLS_SMSS_ANSI_VA: u64 = nt_executive_layout::client::NLS_TABLES.base;
+pub const NLS_SMSS_OEM_VA: u64 = NLS_SMSS_ANSI_VA + 0x2_0000;
+pub const NLS_SMSS_CASE_VA: u64 = NLS_SMSS_OEM_VA + 0x2_0000;
 /// The IOVA we grant the AHCI for its boot DMA page run. Once VT-d confinement is on, the HBA
 /// sees only those pages and separately admitted native DMA windows.
 pub const AHCI_IOVA: u64 = 0x1000;
@@ -30808,6 +30815,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         print_str(b"[boot] invalid ELF frame count\n");
         park();
     }
+    // The bands above the image are placed against this reservation.
+    assert!(
+        image_frame_count * 0x1000 <= nt_executive_layout::IMAGE_RESERVATION,
+        "executive image exceeds its address reservation",
+    );
     IMAGE_FRAMES_COUNT.store(image_frame_count, Ordering::Relaxed);
     print_str(b"[boot] root cspace size-bits=");
     print_u64(bi.init_thread_cnode_size_bits);
@@ -33913,12 +33925,12 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         let smss = core::slice::from_raw_parts(FILEBUF_VADDR as *const u8, smss_size as usize);
         match nt_pe_loader::PeFile::parse(smss) {
             Ok(pe) => {
-                // Fix up smss's absolute pointers for its load at PE_LOAD_BASE (before the IAT
-                // patch, which overwrites the import thunks anyway).
-                apply_relocations_to_buf(&pe, FILEBUF_VADDR, PE_LOAD_BASE);
-                // Now that the code is relocated to PE_LOAD_BASE, PATCH the header's
-                // OptionalHeader.ImageBase to PE_LOAD_BASE too. smss's preferred base is
-                // 0x140000000; without this, ntdll sees ImageBaseAddress(PE_LOAD_BASE) != the
+                // Fix up smss's absolute pointers for its load at HOSTED_IMAGE_BASE (before the
+                // IAT patch, which overwrites the import thunks anyway).
+                apply_relocations_to_buf(&pe, FILEBUF_VADDR, HOSTED_IMAGE_BASE);
+                // Now that the code is relocated, PATCH the header's OptionalHeader.ImageBase
+                // too, for an image with another preferred base:
+                // without this, ntdll sees ImageBaseAddress != the
                 // header's preferred base and tries to RELOCATE THE EXE — but ReactOS's EXE-reloc
                 // path (ldrinit.c:2409) is UNIMPLEMENTED and returns STATUS_INVALID_IMAGE_FORMAT.
                 // Setting the header field = load base makes ntdll treat it as already-at-preferred
@@ -33927,7 +33939,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     core::ptr::read_volatile((FILEBUF_VADDR + 0x3c) as *const u32) as u64;
                 core::ptr::write_volatile(
                     (FILEBUF_VADDR + e_lfanew + 0x30) as *mut u64,
-                    PE_LOAD_BASE,
+                    HOSTED_IMAGE_BASE,
                 );
                 let nsec = pe.sections().len();
                 let entry = pe.entry_point_rva();
@@ -34111,7 +34123,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                             },
                         ),
                         &pe,
-                        nt_exe_image::ProcessImageLayout::checked(PE_LOAD_BASE, u64::from(pe.size_of_image()), pe.entry_point_rva())
+                        nt_exe_image::ProcessImageLayout::checked(HOSTED_IMAGE_BASE, u64::from(pe.size_of_image()), pe.entry_point_rva())
                             .expect("bootstrap image layout"),
                         smss_fault_c,
                         Some((NTDLL_BASE, smss_ntdll_pe)),
