@@ -121,7 +121,17 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "scope.service_irq_yield(0)",
             "service_parked_provider_progress()",
             "crate::writable_fs::volume_owner::owns_volume()",
+            "service_threads_beside_callback()",
+        ],
+    );
+    ordered(
+        body_of(SPAWN, "unsafe fn service_threads_beside_callback("),
+        &[
+            "nested::park_current_service()",
+            "nested::leave_restore_order(",
+            "redrive_autonomous_roots()",
             "runtime::service_autonomous()",
+            "nested::restore(&mut callback)",
         ],
     );
     let progress = body_of(SPAWN, "pub(crate) unsafe fn service_parked_provider_progress(");

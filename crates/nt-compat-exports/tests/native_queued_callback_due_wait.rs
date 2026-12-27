@@ -36,6 +36,7 @@ fn parked_callback_services_its_due_member_wait_before_retry() {
         SPAWN,
         "pub(crate) unsafe fn service_parked_provider_progress(",
     );
+    let threads = function(SPAWN, "unsafe fn service_threads_beside_callback(");
     let fixture = format!(
         r#"
 use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
@@ -47,6 +48,40 @@ static COMPLETE: AtomicBool = AtomicBool::new(true);
 static OWNS_VOLUME: AtomicBool = AtomicBool::new(false);
 static AUTONOMOUS_CALLS: AtomicU64 = AtomicU64::new(0);
 static AUTONOMOUS_RETAINED: AtomicBool = AtomicBool::new(false);
+/// Lane 30, the callback's own: whether it runs, and whether its restore is refused.
+static CALLBACK_RUNS: AtomicBool = AtomicBool::new(false);
+static RESTORE_REFUSED: AtomicBool = AtomicBool::new(false);
+static ROOT_OWNS_CALLBACK: AtomicBool = AtomicBool::new(false);
+static CALLBACK_IN_ORDER: AtomicBool = AtomicBool::new(true);
+/// A driver thread's chain that waits at the root for its kept service.
+static CHAIN_WAITS: AtomicBool = AtomicBool::new(false);
+static THREAD_CALLS: AtomicU64 = AtomicU64::new(0);
+static PARKS: AtomicU64 = AtomicU64::new(0);
+static KEPT_DRIVEN: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn autonomous_root_chain_waits() -> bool {{ CHAIN_WAITS.load(Ordering::SeqCst) }}
+unsafe fn autonomous_root_chain_fenced() -> bool {{ false }}
+unsafe fn redrive_autonomous_roots() -> usize {{
+    // Its restore needs an idle processor and no newer parent in the order.
+    if CALLBACK_RUNS.load(Ordering::SeqCst) || CALLBACK_IN_ORDER.load(Ordering::SeqCst) {{ return 0; }}
+    usize::from(CHAIN_WAITS.swap(false, Ordering::SeqCst))
+}}
+fn reset() {{
+    COMPLETE.store(true, Ordering::SeqCst);
+    DUE.store(false, Ordering::SeqCst);
+    STORAGE.store(false, Ordering::SeqCst);
+    OWNS_VOLUME.store(false, Ordering::SeqCst);
+    AUTONOMOUS_RETAINED.store(false, Ordering::SeqCst);
+    CALLBACK_RUNS.store(true, Ordering::SeqCst);
+    RESTORE_REFUSED.store(false, Ordering::SeqCst);
+    ROOT_OWNS_CALLBACK.store(false, Ordering::SeqCst);
+    CALLBACK_IN_ORDER.store(true, Ordering::SeqCst);
+    CHAIN_WAITS.store(false, Ordering::SeqCst);
+    THREAD_CALLS.store(1, Ordering::SeqCst);
+    AUTONOMOUS_CALLS.store(0, Ordering::SeqCst);
+    PARKS.store(0, Ordering::SeqCst);
+    KEPT_DRIVEN.store(0, Ordering::SeqCst);
+}}
 
 pub(crate) struct ParkedCallbackRootService {{
     pub(crate) scheduler_completed: bool,
@@ -69,6 +104,9 @@ mod driver_launch {{
             if crate::COMPLETE.load(crate::Ordering::SeqCst) {{ Ok(crate::Sample) }}
             else {{ Err(SchedulerServiceRefusal::Park) }}
         }}
+    }}
+    pub unsafe fn drive_kept_pumps() -> usize {{
+        crate::KEPT_DRIVEN.fetch_add(1, crate::Ordering::SeqCst); 0
     }}
     pub unsafe fn service_queued_callback_owner_due_wait(
         selector: QueuedCallbackSelector, action: QueuedCallbackRootAction,
@@ -99,21 +137,60 @@ mod writable_fs {{ pub mod volume_owner {{
     pub fn owns_volume() -> bool {{ crate::OWNS_VOLUME.load(crate::Ordering::SeqCst) }}
 }} }}
 mod executive_ingress {{
-    pub enum AutonomousServiceProgress {{ Idle, Progressed, RootRetained, ParentRetained(u64) }}
+    pub enum AutonomousServiceProgress {{ Idle, Progressed, RootRetained, RootFenced, ParentRetained(u64) }}
 }}
 mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
     pub unsafe fn service_autonomous() -> Result<crate::executive_ingress::AutonomousServiceProgress, ()> {{
         use crate::executive_ingress::AutonomousServiceProgress as Progress;
         crate::AUTONOMOUS_CALLS.fetch_add(1, crate::Ordering::SeqCst);
-        Ok(if crate::AUTONOMOUS_RETAINED.load(crate::Ordering::SeqCst) {{ Progress::ParentRetained(17) }} else {{ Progress::Idle }})
+        if crate::THREAD_CALLS.load(crate::Ordering::SeqCst) == 0 {{ return Ok(Progress::Idle); }}
+        crate::THREAD_CALLS.fetch_sub(1, crate::Ordering::SeqCst);
+        if !crate::AUTONOMOUS_RETAINED.load(crate::Ordering::SeqCst) {{ return Ok(Progress::Progressed); }}
+        // A running lane becomes the thread's enclosing parent.
+        Ok(if crate::CALLBACK_RUNS.load(crate::Ordering::SeqCst) {{ Progress::ParentRetained(17) }}
+            else {{ crate::CHAIN_WAITS.store(true, crate::Ordering::SeqCst); Progress::RootRetained }})
+    }}
+    pub unsafe fn next_autonomous() -> Result<Option<u64>, ()> {{
+        Ok((crate::THREAD_CALLS.load(crate::Ordering::SeqCst) != 0).then_some(45))
+    }}
+    pub mod nested {{
+        use crate::Ordering::SeqCst;
+        pub struct ParkedParentHandle;
+        impl ParkedParentHandle {{ pub fn ticket(&self) -> u64 {{ 30 }} }}
+        impl Drop for ParkedParentHandle {{
+            fn drop(&mut self) {{ crate::ROOT_OWNS_CALLBACK.store(!crate::CALLBACK_RUNS.load(SeqCst), SeqCst); }}
+        }}
+        pub enum ServiceParkOutcome {{
+            NoRunningLane, Parked(ParkedParentHandle), RefusedNoEffect(()), Retained(()),
+        }}
+        pub unsafe fn park_current_service() -> ServiceParkOutcome {{
+            crate::PARKS.fetch_add(1, SeqCst);
+            if crate::CALLBACK_RUNS.swap(false, SeqCst) {{ ServiceParkOutcome::Parked(ParkedParentHandle) }}
+            else {{ ServiceParkOutcome::NoRunningLane }}
+        }}
+        pub unsafe fn leave_restore_order(ticket: u64) -> Result<(), ()> {{
+            assert_eq!(ticket, 30);
+            crate::CALLBACK_IN_ORDER.store(false, SeqCst);
+            Ok(())
+        }}
+        pub unsafe fn restore(handle: &mut Option<ParkedParentHandle>) -> Result<(), ()> {{
+            if handle.is_none() {{ return Ok(()); }}
+            if crate::RESTORE_REFUSED.load(SeqCst) {{ return Err(()); }}
+            crate::CALLBACK_RUNS.store(true, SeqCst);
+            crate::CALLBACK_IN_ORDER.store(true, SeqCst);
+            *handle = None;
+            Ok(())
+        }}
     }}
 }} }} }}
 
 {root}
+{threads}
 {progress}
 
 #[test]
 fn due_wait_completes_one_member_service_without_general_timer_work() {{
+    reset(); THREAD_CALLS.store(0, Ordering::SeqCst);
     WAKE_CALLS.store(0, Ordering::SeqCst);
     COMPLETE.store(true, Ordering::SeqCst);
     DUE.store(true, Ordering::SeqCst);
@@ -125,6 +202,7 @@ fn due_wait_completes_one_member_service_without_general_timer_work() {{
 
 #[test]
 fn refused_scheduler_service_cannot_wake_a_member_wait() {{
+    reset(); THREAD_CALLS.store(0, Ordering::SeqCst);
     WAKE_CALLS.store(0, Ordering::SeqCst);
     COMPLETE.store(false, Ordering::SeqCst);
     DUE.store(true, Ordering::SeqCst);
@@ -136,6 +214,7 @@ fn refused_scheduler_service_cannot_wake_a_member_wait() {{
 
 #[test]
 fn storage_progress_is_reported_without_a_due_wait_or_timer_work() {{
+    reset(); THREAD_CALLS.store(0, Ordering::SeqCst);
     COMPLETE.store(true, Ordering::SeqCst);
     DUE.store(false, Ordering::SeqCst);
     STORAGE.store(true, Ordering::SeqCst);
@@ -147,9 +226,7 @@ fn storage_progress_is_reported_without_a_due_wait_or_timer_work() {{
 
 #[test]
 fn root_autonomous_service_respects_volume_ownership() {{
-    COMPLETE.store(true, Ordering::SeqCst);
-    DUE.store(false, Ordering::SeqCst);
-    AUTONOMOUS_CALLS.store(0, Ordering::SeqCst);
+    reset();
     OWNS_VOLUME.store(true, Ordering::SeqCst);
     unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
     assert_eq!(AUTONOMOUS_CALLS.load(Ordering::SeqCst), 0);
@@ -159,13 +236,43 @@ fn root_autonomous_service_respects_volume_ownership() {{
 }}
 
 #[test]
-fn retained_autonomous_child_does_not_report_callback_progress() {{
-    COMPLETE.store(true, Ordering::SeqCst);
-    DUE.store(false, Ordering::SeqCst);
-    AUTONOMOUS_RETAINED.store(true, Ordering::SeqCst);
-    OWNS_VOLUME.store(false, Ordering::SeqCst);
-    assert!(unsafe {{ service_root_for_parked_callback(42, 7) }}.is_err());
-    AUTONOMOUS_RETAINED.store(false, Ordering::SeqCst);
+fn a_retained_thread_does_not_take_the_running_callback_for_its_parent() {{
+    reset(); AUTONOMOUS_RETAINED.store(true, Ordering::SeqCst);
+    let service = unsafe {{ service_root_for_parked_callback(42, 7) }}
+        .expect("a thread that waits for its service stopped the root");
+    assert!(service.worked);
+    assert!(CALLBACK_RUNS.load(Ordering::SeqCst), "the callback did not get its lane back");
+    assert!(!ROOT_OWNS_CALLBACK.load(Ordering::SeqCst));
+}}
+
+#[test]
+fn a_waiting_thread_goes_on_while_the_callback_keeps_yielding() {{
+    // The callback yields until the thread lets go of the driver's pool, so root never
+    // receives in between: the chain needs its turn here.
+    reset(); AUTONOMOUS_RETAINED.store(true, Ordering::SeqCst);
+    unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(CHAIN_WAITS.load(Ordering::SeqCst));
+    let service = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(!CHAIN_WAITS.load(Ordering::SeqCst), "the thread was starved");
+    assert!(service.worked);
+    assert!(KEPT_DRIVEN.load(Ordering::SeqCst) != 0);
+    assert!(CALLBACK_RUNS.load(Ordering::SeqCst));
+}}
+
+#[test]
+fn a_callback_that_cannot_run_again_yet_belongs_to_the_root() {{
+    reset(); RESTORE_REFUSED.store(true, Ordering::SeqCst);
+    unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(!CALLBACK_RUNS.load(Ordering::SeqCst));
+    assert!(ROOT_OWNS_CALLBACK.load(Ordering::SeqCst));
+}}
+
+#[test]
+fn the_callback_keeps_its_lane_when_no_thread_has_work() {{
+    reset(); THREAD_CALLS.store(0, Ordering::SeqCst);
+    let service = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(!service.worked);
+    assert_eq!(PARKS.load(Ordering::SeqCst), 0);
 }}
 "#
     );
