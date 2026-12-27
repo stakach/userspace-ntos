@@ -1,27 +1,70 @@
 //! Takes the system down once it has been asked to, from the outer service loop.
 //!
-//! The drivers that asked are told before and after the registry and the volumes are written, and
-//! then the machine is restarted or halted. A device gets its `IRP_MJ_SHUTDOWN` at the top of its
-//! stack, one device at a time, and the next one waits for the exact completion of the last.
+//! The drivers that asked are told before and after the registry and the volumes are written. Then
+//! every started device is told that the power goes, children first; the ACPI driver hears it last
+//! and switches the machine off. A device gets its request at the top of its stack, one device at a
+//! time, and the next one waits for the exact completion of the last.
 
 use super::*;
 use crate::exec_handler::registry_durability::DurableRegistryRequest;
 use nt_io_abi::DeviceId;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
+    power_irp_request::PowerParameters,
     shutdown_notification::ShutdownStage,
-    IoParameters, StackFlags,
+    DeviceType, IoParameters, StackFlags,
 };
-use nt_power_manager::shutdown::{AlreadyCommitted, ShutdownAction, ShutdownStep, SystemShutdown};
+use nt_power_manager::shutdown::{
+    set_power_order, AlreadyCommitted, ShutdownAction, ShutdownStep, SystemShutdown,
+};
 
 /// How soon a step that could not go on is tried again without another event.
 const RETRY_INTERVAL_100NS: u64 = 100_000;
 
+/// What a device is told.
+#[derive(Clone, Copy)]
+enum Told {
+    /// `IRP_MJ_SHUTDOWN`, which it asked for.
+    Shutdown,
+    /// `IRP_MN_SET_POWER` for the system state "shutdown".
+    SetPower(ShutdownAction),
+}
+
+impl Told {
+    const fn major(self) -> u8 {
+        match self {
+            Self::Shutdown => major::IRP_MJ_SHUTDOWN,
+            Self::SetPower(_) => major::IRP_MJ_POWER,
+        }
+    }
+
+    fn parameters(self) -> IoParameters {
+        match self {
+            Self::Shutdown => IoParameters::Shutdown,
+            Self::SetPower(action) => IoParameters::Power(
+                PowerParameters::system(
+                    nt_power_types::IRP_MN_SET_POWER,
+                    nt_power_types::SystemPowerState::Shutdown as u32,
+                )
+                .and_then(|power| power.with_forwarded_context(0, action.power_action()))
+                .expect("SET_POWER has these parameters"),
+            ),
+        }
+    }
+
+    const fn event(self) -> &'static [u8] {
+        match self {
+            Self::Shutdown => b"device-told",
+            Self::SetPower(_) => b"device-power",
+        }
+    }
+}
+
 /// The one notification that is out.
 enum Notification {
-    /// Taken from the registry, but no driver has seen it yet.
-    Ready(DeviceId),
-    Entered { irp: IrpId, device: DeviceId, requestor_tid: u64 },
+    /// Its turn has come, but no driver has seen it yet.
+    Ready(DeviceId, Told),
+    Entered { irp: IrpId, device: DeviceId, told: Told, requestor_tid: u64 },
     /// Its result is known, and only the acknowledgement is left to retry.
     Completed(IrpId),
 }
@@ -29,6 +72,8 @@ enum Notification {
 struct Owner {
     shutdown: SystemShutdown,
     notification: Option<Notification>,
+    /// The devices that have yet to hear that the power goes, the next one at the end.
+    powered: Option<Vec<DeviceId>>,
     flush: Option<DurableRegistryRequest>,
     /// When to look again, while a step waits.
     retry_at: Option<u64>,
@@ -39,6 +84,7 @@ struct Owner {
 static mut OWNER: Owner = Owner {
     shutdown: SystemShutdown::new(),
     notification: None,
+    powered: None,
     flush: None,
     retry_at: None,
     running: false,
@@ -83,8 +129,16 @@ pub(crate) unsafe fn drive(handler: &mut crate::ExecNtHandler) {
     owner.running = true;
     while let Some(step) = owner.shutdown.step() {
         let finished = match step {
-            ShutdownStep::FirstChance => notify(owner, ShutdownStage::FirstChance),
-            ShutdownStep::LastChance => notify(owner, ShutdownStage::LastChance),
+            ShutdownStep::FirstChance => notify(owner, |_| registered(ShutdownStage::FirstChance)),
+            ShutdownStep::LastChance => notify(owner, |_| registered(ShutdownStage::LastChance)),
+            ShutdownStep::SetPower(action) => {
+                if owner.powered.is_none() {
+                    owner.powered = Some(powered_devices(action));
+                }
+                notify(owner, |owner| {
+                    Some((owner.powered.as_mut()?.pop()?, Told::SetPower(action)))
+                })
+            }
             ShutdownStep::FlushRegistry =>
                 flush(owner, handler, b"registry-flushed", DurableRegistryRequest::flush_all),
             ShutdownStep::FlushVolumes =>
@@ -101,18 +155,41 @@ pub(crate) unsafe fn drive(handler: &mut crate::ExecNtHandler) {
     owner.running = false;
 }
 
-/// Tell every device registered for `stage`. True once all of them have answered.
-unsafe fn notify(owner: &mut Owner, stage: ShutdownStage) -> bool {
+unsafe fn registered(stage: ShutdownStage) -> Option<(DeviceId, Told)> {
+    io_manager_mut().take_shutdown_notification(stage).map(|device| (device, Told::Shutdown))
+}
+
+/// The started devices that hear that the power goes, the next one at the end.
+unsafe fn powered_devices(action: ShutdownAction) -> Vec<DeviceId> {
+    let manager = io_manager_mut();
+    let mut devices = set_power_order(
+        started_pdos_children_first().into_iter().map(DeviceId),
+        |pdo| {
+            manager.top_of_device_stack(pdo).ok().and_then(|top| manager.device(top))
+                .is_some_and(|top| top.device_type == DeviceType::ACPI)
+        },
+        action,
+    );
+    devices.reverse();
+    trace(b"power-devices", devices.len() as u64, 0);
+    devices
+}
+
+/// Tell every device that `next` names. True once all of them have answered.
+unsafe fn notify(
+    owner: &mut Owner,
+    next: impl Fn(&mut Owner) -> Option<(DeviceId, Told)>,
+) -> bool {
     loop {
         let notification = match owner.notification.take() {
             Some(notification) => notification,
-            None => match io_manager_mut().take_shutdown_notification(stage) {
-                Some(device) => Notification::Ready(device),
+            None => match next(owner) {
+                Some((device, told)) => Notification::Ready(device, told),
                 None => return true,
             },
         };
-        let (next, progressed) = advance(notification);
-        owner.notification = next;
+        let (pending, progressed) = advance(notification);
+        owner.notification = pending;
         if !progressed {
             return false;
         }
@@ -121,16 +198,16 @@ unsafe fn notify(owner: &mut Owner, stage: ShutdownStage) -> bool {
 
 unsafe fn advance(notification: Notification) -> (Option<Notification>, bool) {
     match notification {
-        Notification::Ready(device) => send(device),
-        Notification::Entered { irp, device, requestor_tid } => {
-            let Some(completion) = completed_device_irp_exact(irp.raw(), major::IRP_MJ_SHUTDOWN, None)
+        Notification::Ready(device, told) => send(device, told),
+        Notification::Entered { irp, device, told, requestor_tid } => {
+            let Some(completion) = completed_device_irp_exact(irp.raw(), told.major(), None)
                 .filter(|completion| completion.client_id == IO_MANAGER_COMPONENT_ID
                     && completion.device_id == device.raw()
                     && completion.requestor_tid == requestor_tid)
             else {
                 return (Some(notification), false);
             };
-            trace(b"device-told", device.raw(), completion.status);
+            trace(told.event(), device.raw(), completion.status);
             (Some(Notification::Completed(irp)), true)
         }
         Notification::Completed(irp) => {
@@ -144,7 +221,7 @@ unsafe fn advance(notification: Notification) -> (Option<Notification>, bool) {
     }
 }
 
-unsafe fn send(device: DeviceId) -> (Option<Notification>, bool) {
+unsafe fn send(device: DeviceId, told: Told) -> (Option<Notification>, bool) {
     let caller = crate::initial_system_driver_caller();
     let requestor_tid = u64::from(caller.original_thread().thread_id());
     let request = ExternalFileIrpRequest {
@@ -153,8 +230,8 @@ unsafe fn send(device: DeviceId) -> (Option<Notification>, bool) {
         file_id: None,
         user_data: 0,
         requestor_tid,
-        major: major::IRP_MJ_SHUTDOWN,
-        parameters: IoParameters::Shutdown,
+        major: told.major(),
+        parameters: told.parameters(),
         stack_flags: StackFlags::empty(),
         request_flags: nt_io_manager::irp_request_flags::IrpRequestFlags::NONE,
         initial_information: 0,
@@ -163,15 +240,15 @@ unsafe fn send(device: DeviceId) -> (Option<Notification>, bool) {
         caller, request, &[], &[], ExternalFileIrpDispatchPolicy::File,
     ) {
         Ok(hosted_file_owners::DispatchResult::Returned { status, .. }) => {
-            trace(b"device-told", device.raw(), status.raw() as u32);
+            trace(told.event(), device.raw(), status.raw() as u32);
             (None, true)
         }
         Ok(hosted_file_owners::DispatchResult::Outstanding { irp_id }) =>
-            (Some(Notification::Entered { irp: irp_id, device, requestor_tid }), true),
+            (Some(Notification::Entered { irp: irp_id, device, told, requestor_tid }), true),
         // No driver has seen it.
         Err(status) if status == nt_status::NtStatus::DEVICE_BUSY
             || status == nt_status::NtStatus::INSUFFICIENT_RESOURCES =>
-            (Some(Notification::Ready(device)), false),
+            (Some(Notification::Ready(device, told)), false),
         Err(status) => {
             trace(b"device-refused", device.raw(), status.raw() as u32);
             (None, true)
@@ -212,8 +289,8 @@ unsafe fn stop(action: ShutdownAction) -> ! {
         let status = crate::acpi_platform::reset_machine();
         trace(b"restart-failed", 0, status.raw() as u32);
     }
-    // Nothing here can switch the power off yet, so that ends as it does on a machine without
-    // ACPI: everything is written, and a person can.
+    // The ACPI driver has the machine's power off by now, if there is one and it could. Otherwise
+    // everything is written, and a person can.
     print_str(b"[shutdown] it is now safe to turn off the computer\n");
     loop {
         // Without the executive no thread gets another service.

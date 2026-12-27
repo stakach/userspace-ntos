@@ -400,6 +400,28 @@ pub(crate) fn driver_catalog_owner(
     Some((instance, domain))
 }
 
+/// A word of the stopped lane's own stack, under its physical dispatch lease.
+pub(super) fn read_word(
+    channel: &crate::spawn_hosts::PumpChannel, reply_cap: u64, badge: u64, address: u64,
+) -> Option<u64> {
+    let stack = StackLease::new(channel, reply_cap, badge)?;
+    let word = stack.read_u64(address)?;
+    stack.still_live().then_some(word)
+}
+
+/// Store one word on the stopped lane's own stack. `false` leaves the lane stopped: either
+/// nothing was written, or the lane is no longer the one the word was meant for.
+pub(super) fn write_word(
+    channel: &crate::spawn_hosts::PumpChannel, reply_cap: u64, badge: u64,
+    address: u64, value: u64,
+) -> bool {
+    let Some(stack) = StackLease::new(channel, reply_cap, badge) else { return false; };
+    if address & 7 != 0 || !stack.still_live() { return false; }
+    let Some(slot) = stack.translate(address, 8) else { return false; };
+    unsafe { core::ptr::write_volatile(slot as *mut u64, value) };
+    stack.still_live()
+}
+
 pub(crate) fn fault_source_identity(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,

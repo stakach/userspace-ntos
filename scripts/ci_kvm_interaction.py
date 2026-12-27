@@ -22,14 +22,14 @@ try:
                                 SEARCH_RADIUS, busy_cursor_near_target,
                                 cursor_is_at_target, prove_moved_hover_arrow,
                                 prove_stable_hover_arrow)
-    from .ci_kvm_guest_restart import GUEST_RESTART
+    from .ci_kvm_guest_end import GUEST_ENDS
 except ImportError:
     from ci_kvm_cursor import (CORRIDOR_ARROW_ACHROMATIC_PIXELS,
                                CORRIDOR_ARROW_FOOTPRINT, HOVER_ARROW_FOOTPRINT,
                                SEARCH_RADIUS, busy_cursor_near_target,
                                cursor_is_at_target, prove_moved_hover_arrow,
                                prove_stable_hover_arrow)
-    from ci_kvm_guest_restart import GUEST_RESTART
+    from ci_kvm_guest_end import GUEST_ENDS
 
 
 DEFAULT_SCRIPT = Path(__file__).with_name("kvm_interaction_steps.json")
@@ -184,8 +184,8 @@ def parse_script(document):
     if arm not in ARM_MODES:
         raise ValueError(f"arm must be one of {', '.join(ARM_MODES)}")
     end = document.get("end")
-    if end not in (None, GUEST_RESTART):
-        raise ValueError(f"end must be {GUEST_RESTART}")
+    if end is not None and end not in GUEST_ENDS:
+        raise ValueError(f"end must be one of {', '.join(GUEST_ENDS)}")
     screen = document.get("screen")
     if (not isinstance(screen, list) or len(screen) != 2
             or any(isinstance(axis, bool) or not isinstance(axis, int) or not 1 <= axis <= 8192
