@@ -71,9 +71,9 @@ pub(super) fn release_reference_for(index: usize, inst: DriverInstance, body: u6
 pub(super) unsafe fn callback_arguments(ticket: DynamicCallbackTicket) -> [u64; 4] {
     let DynamicCallback::Close(owner) = ticket.kind else { return [ticket.object, 0, 0, 0]; };
     let process = crate::service_sec_image::with_provider_process_manager(|pm| {
-        let process = pm.process_kernel_object(owner.process_id)?;
-        (pm.process_sequence_for_kernel_process_object(process) == Ok(owner.creation_sequence))
-            .then_some(process)
+        let process = pm.process_kernel_object(owner.process_id).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let sequence = pm.process_sequence_for_kernel_process_object(process)?;
+        Ok::<_, u32>(if sequence == owner.creation_sequence { process } else { 0 })
     });
     [process.unwrap_or(0), ticket.object, 1, 1]
 }
