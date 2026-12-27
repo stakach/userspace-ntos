@@ -802,6 +802,14 @@ unsafe fn retain_scheduler_yield(index: usize, retained: SourceSchedulerYield) -
     if retryable { SourceCompletionDispatch::Suspended } else { SourceCompletionDispatch::Uncertain }
 }
 
+/// The first slice captured the job's requestor, and its owner keeps it until the job completes.
+/// A later slice may run only while that exact row is valid; it never captures another.
+unsafe fn retained_requestor(row: &SourceCompletionLane) -> bool {
+    row.route.zip(row.dispatch).is_some_and(|(route, dispatch)| {
+        crate::provider_registry_caller::resolve_retained(route, dispatch, row.pml4).is_ok()
+    })
+}
+
 /// Continue the retained scheduler yield once. A refusal keeps it; the command is never
 /// entered again and an uncertain restore is never replayed.
 unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
@@ -815,11 +823,7 @@ unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
             settle_dispatch_pump(index, component_scheduler::resume_scheduler_yield(pending))
         }
         SourceSchedulerYield::Resume { step, pump, mut channel, parent } => {
-            let (Some(route), Some(worker)) = (row.route, worker(row.instance, row.ordinal)) else {
-                return retain_scheduler_yield(index,
-                    SourceSchedulerYield::Resume { step, pump, channel, parent });
-            };
-            let Ok(caller) = hosted_thread_resources::registry_caller(worker) else {
+            let Some(route) = row.route.filter(|_| retained_requestor(row)) else {
                 return retain_scheduler_yield(index,
                     SourceSchedulerYield::Resume { step, pump, channel, parent });
             };
@@ -839,12 +843,9 @@ unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
             }
             let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
             row.phase = Phase::Entered;
-            let resumed = (|| -> Result<Resumed, ()> {
-                let _caller = crate::provider_registry_caller::Scope::enter(&channel, caller)
-                    .map_err(|_| ())?;
-                let scope = component_scheduler::ComponentSchedulerScope::enter();
-                continue_yields(&scope, route, &mut channel, pump, step)
-            })();
+            let scope = component_scheduler::ComponentSchedulerScope::enter();
+            let resumed = continue_yields(&scope, route, &mut channel, pump, step);
+            drop(scope);
             settle_resumed(index, resumed, parent)
         }
     }
@@ -1094,9 +1095,9 @@ pub(super) unsafe fn poll(
     else {
         return SourceCompletionDispatch::Uncertain;
     };
-    let Ok(caller) = hosted_thread_resources::registry_caller(worker) else {
+    if !retained_requestor(&(&*core::ptr::addr_of!(LANES))[index]) {
         return SourceCompletionDispatch::Uncertain;
-    };
+    }
     let Ok(mut channel) = channel(index, worker, crate::spawn_hosts::InitialAction::RecvFirst)
     else {
         return SourceCompletionDispatch::Uncertain;
@@ -1110,8 +1111,6 @@ pub(super) unsafe fn poll(
         if !runtime::resume_service(route).map_err(|_| ())? {
             return Ok(Resumed::NotReady);
         }
-        let _caller =
-            crate::provider_registry_caller::Scope::enter(&channel, caller).map_err(|_| ())?;
         let scope = component_scheduler::ComponentSchedulerScope::enter();
         let pump = crate::spawn_hosts::component_pump_resume_hosted_wait(&channel, &previous)
             .map_err(|_| ())?;
