@@ -125,6 +125,12 @@ unsafe fn wake_hosted_driver_waiters_for_instance(instance:usize,reason:&[u8])->
 unsafe fn cancel_hosted_driver_waits_for_thread(instance:usize,handle:u64)->u64{
     assert_eq!((instance,handle),(EXACT.instance,EXACT.handle));0
 }
+mod driver_thread_projection{use super::*;
+    pub unsafe fn retire_stopped(route:Route,tcb:u64,pml4:u64)->Result<(),u32>{
+        assert_eq!((route,tcb,pml4),(CHILD,EXACT.tcb,EXACT.pml4));
+        Ok(())
+    }
+}
 mod hosted_ingress_sources{use super::*;
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum EnrollmentPhase{Published,Retired}

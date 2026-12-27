@@ -28,6 +28,32 @@ pub const fn irp_output_transfer_len(major: u8, information: u64, output_capacit
     }
 }
 
+/// How much of a completed request's output its caller receives.
+///
+/// A driver has the caller's buffer itself in a direct or neither device control, so the caller
+/// sees all of it, whatever the status and `Information`. Other output is copied back: nothing
+/// for an NT error or STATUS_VERIFY_REQUIRED, otherwise what [`irp_output_transfer_len`] says.
+pub const fn caller_output_transfer_len(
+    major: u8,
+    control_code: u32,
+    status: u32,
+    information: u64,
+    output_capacity: u64,
+) -> u64 {
+    const STATUS_VERIFY_REQUIRED: u32 = 0x8000_0016;
+    let device_control = major == nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
+        || major == nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL;
+    if device_control
+        && nt_io_abi::ioctl::method(control_code) != nt_io_abi::ioctl::METHOD_BUFFERED
+    {
+        output_capacity
+    } else if status >> 30 == 3 || status == STATUS_VERIFY_REQUIRED {
+        0
+    } else {
+        irp_output_transfer_len(major, information, output_capacity)
+    }
+}
+
 /// Native bytes retained before the caller's completion capture policy is applied.
 ///
 /// Direct and neither device controls expose their whole output buffer independently of
@@ -226,6 +252,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_caller_sees_every_write_of_a_driver_that_has_its_buffer() {
+        use nt_io_abi::{ioctl, major};
+
+        const SUCCESS: u32 = 0;
+        const BUFFER_OVERFLOW: u32 = 0x8000_0005;
+        const VERIFY_REQUIRED: u32 = 0x8000_0016;
+        const CANCELLED: u32 = 0xC000_0120;
+        // afd completes IOCTL_AFD_GET_SOCK_NAME, a METHOD_NEITHER request, with no count.
+        assert_eq!(
+            caller_output_transfer_len(major::IRP_MJ_DEVICE_CONTROL, 0x1_202f, SUCCESS, 0, 28),
+            28
+        );
+        for status in [SUCCESS, BUFFER_OVERFLOW, VERIFY_REQUIRED, CANCELLED] {
+            for method in
+                [ioctl::METHOD_IN_DIRECT, ioctl::METHOD_OUT_DIRECT, ioctl::METHOD_NEITHER]
+            {
+                assert_eq!(
+                    caller_output_transfer_len(
+                        major::IRP_MJ_DEVICE_CONTROL, 0x1_2000 | method, status, 4, 28,
+                    ),
+                    28
+                );
+            }
+        }
+        for (major, code) in [
+            (major::IRP_MJ_DEVICE_CONTROL, 0x1_2000 | ioctl::METHOD_BUFFERED),
+            // npfs uses its own buffer for a transceive and reports the count.
+            (major::IRP_MJ_FILE_SYSTEM_CONTROL, 0x11_c017),
+            (major::IRP_MJ_READ, 0),
+        ] {
+            for (status, information, expected) in [
+                (SUCCESS, 4, 4),
+                (SUCCESS, 99, 28),
+                (BUFFER_OVERFLOW, 28, 28),
+                (VERIFY_REQUIRED, 4, 0),
+                (CANCELLED, 4, 0),
+            ] {
+                assert_eq!(
+                    caller_output_transfer_len(major, code, status, information, 28),
+                    expected
+                );
+            }
+        }
+        assert_eq!(caller_output_transfer_len(major::IRP_MJ_QUERY_SECURITY, 0, SUCCESS, 0, 28), 28);
+        assert_eq!(caller_output_transfer_len(major::IRP_MJ_QUERY_SECURITY, 0, CANCELLED, 0, 28), 0);
     }
 
     #[test]

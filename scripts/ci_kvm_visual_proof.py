@@ -111,7 +111,12 @@ ATTRIB_HELP_TAIL = re.compile(
 LOOPBACK_ADDRESS = "127.0.0.1"
 # QEMU's user network answers echo requests to its gateway itself.
 GATEWAY_ADDRESS = "10.0.2.2"
+# A name that the public name servers keep for such uses.
+LOOKUP_NAME = "example.com"
 # OCR can read the zero of `Lost 0 (0% loss)` as a letter or a symbol, but not as another digit.
+DAYTIME = re.compile(
+    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r"\s+\d{1,2}\s+\d\d[:;.]\d\d[:;.]\d\d\s+20\d\d\b")
 PING_NONE_LOST = re.compile(r"(?i)Sent *= *4[.,]? +Received *= *4[.,]? +Lost *=? *[0O@©] +\(")
 
 
@@ -140,6 +145,21 @@ def contains_ping(text, address):
     pattern = "[.,]".join(address.split("."))
     reply = re.search(rf"(?im)^[ \t]*Reply from\s+{pattern}[:;.]? +bytes=32\b", text)
     return reply is not None and PING_NONE_LOST.search(text, reply.end()) is not None
+
+
+def contains_lookup(text, name):
+    """Require the answer of `nslookup name`: the name and its address."""
+    host = "[.,]".join(re.escape(part) for part in name.split("."))
+    answer = re.search(rf"(?i)answer[:;.]?\s+Name[:;.]?\s+{host}\s+Address[:;.]?\s+"
+                       r"\d{1,3}(?:[.,]\d{1,3}){3}\b", text)
+    return answer is not None
+
+
+def contains_daytime(text, address):
+    """Require the line that the daytime service of `address` sent to telnet."""
+    host = "[.,]".join(address.split("."))
+    command = re.search(rf"(?i)telnet\s+{host}\s+13\b", text)
+    return command is not None and DAYTIME.search(text, command.end()) is not None
 
 
 def contains_ver_input(text):
@@ -1641,6 +1661,18 @@ def prove_ping(image, address):
     """Require four answered echo requests to `address`."""
     return _prove_console_text(image, lambda text: contains_ping(text, address), "ping",
                                f"answered ping of {address} not visible")
+
+
+def prove_lookup(image, name):
+    """Require a name server's answer about `name`."""
+    return _prove_console_text(image, lambda text: contains_lookup(text, name), "lookup",
+                               f"address of {name} not visible")
+
+
+def prove_daytime(image, address):
+    """Require the time that telnet received from `address`."""
+    return _prove_console_text(image, lambda text: contains_daytime(text, address), "daytime",
+                               f"time from {address} not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

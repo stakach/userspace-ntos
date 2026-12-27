@@ -18,7 +18,7 @@ fn system_thread_kpcr(
             && runtime.tcb == channel.tcb
             && channel.shared_va == inst.exec_shared_va
     })?;
-    hosted_worker_exec_base_for_alias(runtime.exec_alias_slot)?.checked_add(FSD_WORKER_KPCR_OFFSET)
+    hosted_worker_kpcr(runtime).map(|(_, executive)| executive)
 }
 
 /// The IRQL byte of the exact physical lane: the primary, a provider-export worker, an ordinary

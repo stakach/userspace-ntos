@@ -31,6 +31,21 @@ pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: usize =
     nt_io_abi::MAX_MUTABLE_METHOD_NEITHER_INPUT as usize;
 
 impl ExternalFileIrpDispatchPolicy {
+    /// The policy of a request that a caller makes on an open File.
+    pub const fn for_file_request(major: u8) -> Self {
+        match major {
+            nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
+            | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL => Self::FileDeviceControl,
+            _ => Self::File,
+        }
+    }
+
+    /// Whether the request is a caller's own on an open File. Only such a request may wait for
+    /// a lane: its caller waits for the terminal, and no refusal of the lane is its status.
+    pub const fn targets_open_file(self) -> bool {
+        matches!(self, Self::File | Self::FileDeviceControl)
+    }
+
     pub const fn output_capture(self) -> ExternalFileIrpOutputCapture {
         match self {
             Self::File | Self::ReadAtDevice => ExternalFileIrpOutputCapture::Information,

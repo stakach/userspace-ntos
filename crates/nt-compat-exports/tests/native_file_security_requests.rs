@@ -20,7 +20,7 @@ fn the_driver_sees_the_wdk_stack_parameters_and_its_whole_output_returns() {
     assert!(LAUNCH.contains("security_descriptor: input_data,"));
     let output = &LAUNCH[LAUNCH.find("fn pending_irp_returns_read_bytes").unwrap()..];
     assert!(output[..900].contains("major::IRP_MJ_QUERY_SECURITY as u64"));
-    assert_eq!(LAUNCH.matches("nt_io_manager::irp_output_transfer_len(major").count(), 2);
+    assert_eq!(LAUNCH.matches("output_len_for_caller(status, information)").count(), 2);
 }
 
 #[test]

@@ -535,12 +535,16 @@ enum HostedSetFileNameTarget {
 
 /// How much of a completed request's output its caller receives. The driver's byte count may be
 /// larger than the buffer, as in the answer to a size query; it is reported unchanged.
-pub(crate) fn completed_output_len(status: u32, information: u64, capacity: usize) -> usize {
-    if nt_io_completion::file_io_status_copies_output(status) {
-        nt_io_manager::completion_output_transfer_len(information, capacity as u64) as usize
-    } else {
-        0
-    }
+pub(crate) fn completed_output_len(
+    major: u8,
+    control_code: u32,
+    status: u32,
+    information: u64,
+    capacity: usize,
+) -> usize {
+    nt_io_manager::caller_output_transfer_len(
+        major, control_code, status, information, capacity as u64,
+    ) as usize
 }
 
 fn try_zeroed_transfer_buffer(len: usize) -> Result<alloc::vec::Vec<u8>, u32> {
@@ -12842,14 +12846,19 @@ impl ExecNtHandler {
                 return status;
             }
         };
+        // A driver has the caller's buffer itself unless the control is buffered, so the bytes it
+        // leaves alone must stay the caller's.
+        let method = nt_io_abi::ioctl::method(ioctl);
         let output_captured = if raw_output_len == 0 {
             Ok(())
-        } else if nt_io_abi::ioctl::method(ioctl) == nt_io_abi::ioctl::METHOD_IN_DIRECT {
-            self.capture_user_into(args[8], &mut output)
-        } else if self.probe_user_output(args[8], raw_output_len) {
-            Ok(())
-        } else {
+        } else if method != nt_io_abi::ioctl::METHOD_IN_DIRECT
+            && !self.probe_user_output(args[8], raw_output_len)
+        {
             Err(STATUS_ACCESS_VIOLATION)
+        } else if method != nt_io_abi::ioctl::METHOD_BUFFERED {
+            self.capture_user_into(args[8], &mut output)
+        } else {
+            Ok(())
         };
         if let Err(status) = output_captured {
             self.write_current_iosb(iosb, status, 0);
@@ -12958,7 +12967,9 @@ impl ExecNtHandler {
                 self.pending_file_io_wait = synchronous_file;
             }
         } else {
-            let copy_len = completed_output_len(status, information, output.len());
+            let copy_len = completed_output_len(
+                major::IRP_MJ_DEVICE_CONTROL, ioctl, status, information, output.len(),
+            );
             if copy_len != 0 && !self.xas_try_write_buf(args[8], &output[..copy_len]) {
                 status = STATUS_ACCESS_VIOLATION;
                 information = 0;
@@ -13500,7 +13511,9 @@ impl ExecNtHandler {
             });
             self.pending_file_io_wait = synchronous;
         } else {
-            let copy_len = completed_output_len(status, information, output.len());
+            let copy_len = completed_output_len(
+                major::IRP_MJ_DIRECTORY_CONTROL, 0, status, information, output.len(),
+            );
             if copy_len != 0 && !self.xas_try_write_buf(buffer, &output[..copy_len]) {
                 status = STATUS_ACCESS_VIOLATION;
                 information = 0;
@@ -34236,6 +34249,7 @@ impl ExecNtHandler {
                                         }
                                         if st as u32 != STATUS_PENDING {
                                             let copy_len = completed_output_len(
+                                                major::IRP_MJ_FILE_SYSTEM_CONTROL, fsctl as u32,
                                                 st as u32, completed, output.len(),
                                             );
                                             if copy_len != 0
@@ -40816,6 +40830,7 @@ impl ExecNtHandler {
                                                     driver_status as u32;
                                                 if driver_status != STATUS_PENDING {
                                                     let copy_len = completed_output_len(
+                                                        major::IRP_MJ_READ, 0,
                                                         driver_status, completed, output.len(),
                                                     );
                                                     if copy_len != 0

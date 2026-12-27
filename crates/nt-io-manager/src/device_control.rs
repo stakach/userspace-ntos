@@ -29,25 +29,20 @@ fn ioctl_required_access(code: u32) -> AccessMask {
     req
 }
 
-/// Buffered completion follows NT_ERROR, not NT_SUCCESS: warnings can carry output. Direct and
-/// neither buffers model caller memory, whose writes are independent of IoStatus.Information.
+/// [`crate::caller_output_transfer_len`] for a device control of `method`.
 pub(crate) fn device_control_output_len(
     method: u32,
     status: NtStatus,
     information: u64,
     capacity: u64,
 ) -> u64 {
-    if method == ioctl::METHOD_BUFFERED {
-        const STATUS_VERIFY_REQUIRED: u32 = 0x8000_0016;
-        let raw = status.raw() as u32;
-        if raw >> 30 == 3 || raw == STATUS_VERIFY_REQUIRED {
-            0
-        } else {
-            information.min(capacity)
-        }
-    } else {
-        capacity
-    }
+    crate::caller_output_transfer_len(
+        nt_io_abi::major::IRP_MJ_DEVICE_CONTROL,
+        method,
+        status.raw() as u32,
+        information,
+        capacity,
+    )
 }
 
 impl<P: ObjectManagerPort> IoManager<P> {

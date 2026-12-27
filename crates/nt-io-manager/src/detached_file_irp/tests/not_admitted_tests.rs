@@ -61,6 +61,52 @@ fn a_queued_ordinary_irp_cancelled_before_admission_completes_without_entry() {
     assert!(f.trace.borrow().calls.is_empty(), "the provider was never entered");
 }
 
+/// A program's second `bind` met AFD busy with its first and got STATUS_DEVICE_BUSY (#1181).
+#[test]
+fn every_request_a_caller_makes_on_an_open_file_may_wait_for_a_lane() {
+    for major in 0..major::IO_MAJOR_FUNCTION_COUNT as u8 {
+        assert!(ExternalFileIrpDispatchPolicy::for_file_request(major).targets_open_file(),
+            "major {major:#x} is refused when its driver is busy");
+    }
+    for policy in [ExternalFileIrpDispatchPolicy::ReadAtDevice,
+        ExternalFileIrpDispatchPolicy::DeviceControlAtDevice,
+        ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
+        ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice,
+        ExternalFileIrpDispatchPolicy::ScsiAtDevice,
+        ExternalFileIrpDispatchPolicy::TdiAtDevice] {
+        assert!(!policy.targets_open_file(), "{policy:?} has its own retry owner");
+    }
+}
+
+/// No driver touched the caller's buffer, so what the request holds is already the output.
+#[test]
+fn a_nonbuffered_control_cancelled_before_admission_returns_the_callers_own_bytes() {
+    let mut f = fixture();
+    let policy = ExternalFileIrpDispatchPolicy::for_file_request(major::IRP_MJ_DEVICE_CONTROL);
+    let mut request = read(&f);
+    request.major = major::IRP_MJ_DEVICE_CONTROL;
+    request.parameters = IoParameters::DeviceControl(crate::DeviceControlParameters {
+        ioctl_code: 0x1_202f, input_len: 0, output_len: 4, output_address: 0,
+    });
+    let prepared = policy
+        .prepare(&mut f.io, request, ExternalFileIrpBuffers::new(vec![], vec![7, 8, 9, 10]))
+        .unwrap();
+    let id = prepared.irp_id();
+    let prepared = not_admitted(&mut f, prepared);
+    assert!(f.io.cancel_if_pending(f.client, id).unwrap());
+    let refusal = f.io.begin_prepared_external_file_irp(prepared).unwrap_err();
+    let retained = f.io.complete_prepared_external_file_irp_without_entry(
+        refusal.into_owner(), ExternalFileIrpPreEntryFailure::Cancelled,
+    ).unwrap();
+    let completion = f.io
+        .prepare_external_file_irp_completion_with_capture(retained, policy.output_capture())
+        .unwrap();
+    assert!(completion.capture_complete());
+    assert_eq!(completion.output(), &[7, 8, 9, 10]);
+    f.io.retire_external_file_irp_completion_without_backend(completion).unwrap();
+    assert!(f.trace.borrow().calls.is_empty(), "the provider was never entered");
+}
+
 #[test]
 fn an_abandoned_queued_create_completes_without_entry_and_closes_its_file() {
     let mut f = fixture();

@@ -232,3 +232,43 @@ fn retired_reservation_cannot_settle_a_later_same_route_hold() {
     owners.cancel_hold_no_effects(live).unwrap();
     assert_eq!(owners.completing(1, 10), Ok(Some(projection)));
 }
+
+/// AFD's `listen` ran on a worker whose KPCR still named the worker's own thread, so the I/O
+/// manager refused the request it built and the program got STATUS_INSUFFICIENT_RESOURCES.
+#[test]
+fn a_worker_presents_its_caller_and_keeps_its_own_thread_only_while_starting() {
+    let (mut parts, caller, projection) = fixture();
+    let mut owners = ProjectionOwners::new();
+    for primary in [true, false] {
+        assert_eq!(owners.entry(1u64, 10u64, primary, true), ProjectionEntry::Capture);
+    }
+    assert_eq!(owners.entry(1, 10, false, false), ProjectionEntry::KeepOwn);
+    assert_eq!(owners.entry(1, 10, true, false), ProjectionEntry::Refuse);
+
+    owners.capture(&mut parts.pm, 1, Some(10), caller, projection).unwrap();
+    for (primary, admitted_call) in [(true, true), (true, false), (false, true), (false, false)] {
+        assert_eq!(owners.entry(1, 10, primary, admitted_call), ProjectionEntry::Bind);
+    }
+    assert_eq!(owners.entry(2, 10, false, true), ProjectionEntry::Capture,
+        "another lane's row is not this lane's");
+}
+
+#[test]
+fn a_primary_and_its_worker_hold_different_callers_at_once() {
+    let (mut parts, caller, projection) = fixture();
+    let pid = parts.pm.create_process("second", None, None);
+    let tid = parts.pm.create_thread(pid, 0x2000, 0, false).unwrap();
+    assert!(parts.pm.publish_process_kernel_object(pid, 0x7000));
+    assert!(parts.pm.publish_thread_kernel_object(tid, 0x8000));
+    let second = parts.pm.capture_native_handle_caller(parts.pm.thread_lifetime(tid).unwrap(),
+        nt_types::AccessMode::KernelMode).unwrap();
+    let worker = ThreadProjection { executor: 9, component_kpcr: 0x9000,
+        executive_kpcr: 0xa000, thread_body: 0x8000, ..projection };
+    let mut owners = ProjectionOwners::new();
+    owners.capture(&mut parts.pm, 1u64, Some(10u64), caller, projection).unwrap();
+    owners.capture(&mut parts.pm, 2, Some(20), second, worker).unwrap();
+    assert_eq!(owners.completing(1, 10), Ok(Some(projection)));
+    assert_eq!(owners.completing(2, 20), Ok(Some(worker)));
+    owners.retire_stopped(&mut parts.pm, 2, 9, 2).unwrap();
+    assert!(!owners.contains(2) && owners.contains(1));
+}

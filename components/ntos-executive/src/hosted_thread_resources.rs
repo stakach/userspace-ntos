@@ -993,6 +993,10 @@ unsafe fn retire_thread_scoped(
         if retired.is_err() { return false; }
         owner(runtime.construction).shared_retired = true;
     }
+    // A worker stopped inside a dispatch still names its caller; release it before its pages go.
+    if driver_thread_projection::retire_stopped(route, runtime.tcb, runtime.pml4).is_err() {
+        return false;
+    }
     if !retire(runtime.construction, true) {
         return false;
     }
