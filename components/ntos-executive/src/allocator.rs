@@ -718,21 +718,6 @@ fn is_transient_pointer(ptr: usize) -> bool {
             || nt_executive_layout::root::in_driver_turn_transient_lane(ptr as u64))
 }
 
-unsafe fn free_node_size(node: usize) -> usize {
-    unsafe { read_word(node) }
-}
-
-unsafe fn free_node_next(node: usize) -> usize {
-    unsafe { read_word(node + WORD) }
-}
-
-unsafe fn set_free_node(node: usize, size: usize, next: usize) {
-    unsafe {
-        write_word(node, size);
-        write_word(node + WORD, next);
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn allocator_corruption(
@@ -769,64 +754,30 @@ fn allocator_corruption(
     panic!("allocator free-list corruption");
 }
 
-/// Validate the complete address-ordered free list before following any link. A damaged node must
-/// fail at the first allocator boundary instead of being copied into `FREE_HEAD` and surfacing later
-/// as an unrelated low-address rootserver page fault.
-unsafe fn validate_free_list(operation: &'static [u8], owner_start: usize, owner_size: usize) {
-    let top = DATA + unsafe { read_word(CTR) };
-    let mut previous_end = DATA;
-    let mut node = unsafe { read_word(FREE_HEAD) };
-    let mut guard = 0usize;
-    let max_nodes = durable_heap_capacity() / FREE_NODE_SIZE;
-    while node != 0 {
-        if node < DATA || node >= top || node % ALLOC_GRANULE != 0 || guard >= max_nodes {
-            allocator_corruption(operation, owner_start, owner_size, node, 0, 0);
-        }
-        let size = unsafe { free_node_size(node) };
-        let next = unsafe { free_node_next(node) };
-        let Some(end) = node.checked_add(size) else {
-            allocator_corruption(operation, owner_start, owner_size, node, size, next);
-        };
-        if (guard != 0 && node <= previous_end)
-            || size < FREE_NODE_SIZE
-            || size % ALLOC_GRANULE != 0
-            || end > top
-            || (next != 0
-                && (next <= end || next >= top || next % ALLOC_GRANULE != 0))
-        {
-            allocator_corruption(operation, owner_start, owner_size, node, size, next);
-        }
-        previous_end = end;
-        node = next;
-        guard += 1;
-    }
+const LIST: free_list::FreeList = free_list::FreeList {
+    data: DATA,
+    counter: CTR,
+    head: FREE_HEAD,
+};
+
+fn list_corruption(corruption: free_list::Corruption, start: usize, size: usize) -> ! {
+    allocator_corruption(corruption.operation, start, size, corruption.node, corruption.size,
+        corruption.next)
 }
 
 unsafe fn insert_free_block(start: usize, size: usize) {
-    let list = free_list::FreeList {
-        data: DATA,
-        counter: CTR,
-        head: FREE_HEAD,
-    };
     let started = crate::disk_census_ticks();
-    match unsafe { list.insert(start, size) } {
+    match unsafe { LIST.insert(start, size) } {
         Ok(visits) => INSERT_WALK.record(transient_heap_size() != 0, visits,
             crate::disk_census_ticks().wrapping_sub(started)),
-        Err(corruption) => allocator_corruption(
-            corruption.operation,
-            start,
-            size,
-            corruption.node,
-            corruption.size,
-            corruption.next,
-        ),
+        Err(corruption) => list_corruption(corruption, start, size),
     }
 }
 
 const QUICK: QuickLists = QuickLists { meta: QUICK_META, data: DATA };
 
 const POLICY: DurablePolicy = DurablePolicy {
-    list: free_list::FreeList { data: DATA, counter: CTR, head: FREE_HEAD },
+    list: LIST,
     quick: QUICK,
 };
 
@@ -836,14 +787,9 @@ fn policy_corruption(fault: PolicyFault) -> ! {
             b"quick-pop", corruption.node, corruption.size, corruption.node, corruption.size,
             corruption.next,
         ),
-        PolicyFault::TakeFit(error) => allocator_corruption(
-            error.corruption.operation, error.owner_start, error.owner_size,
-            error.corruption.node, error.corruption.size, error.corruption.next,
-        ),
-        PolicyFault::Insert { start, size, corruption } => allocator_corruption(
-            corruption.operation, start, size, corruption.node, corruption.size,
-            corruption.next,
-        ),
+        PolicyFault::TakeFit(error) =>
+            list_corruption(error.corruption, error.owner_start, error.owner_size),
+        PolicyFault::Insert { start, size, corruption } => list_corruption(corruption, start, size),
     }
 }
 
@@ -881,13 +827,11 @@ unsafe fn drain_quick_lists() -> bool {
 }
 
 unsafe fn grow_in_place_from_adjacent_free(start: usize, old_size: usize, new_size: usize) -> bool {
-    let list = free_list::FreeList {
-        data: DATA,
-        counter: CTR,
-        head: FREE_HEAD,
-    };
     let started = crate::disk_census_ticks();
-    let result = unsafe { list.grow_adjacent(start, old_size, new_size) };
+    let result = match unsafe { LIST.grow_adjacent(start, old_size, new_size) } {
+        Ok(result) => result,
+        Err(corruption) => list_corruption(corruption, start, old_size),
+    };
     GROW_WALK.record(transient_heap_size() != 0, result.inspected,
         crate::disk_census_ticks().wrapping_sub(started));
     result.grown
@@ -1164,20 +1108,18 @@ pub struct HeapUsage {
 /// later durable object remain reusable through the free list even when they cannot lower it.
 pub fn usage() -> HeapUsage {
     let _lock = HeapLockGuard::acquire();
-    unsafe { validate_free_list(b"usage", 0, 0) };
     let bump = unsafe { read_word(CTR) };
     let top_reusable = durable_heap_capacity().saturating_sub(bump);
     let mut free_bytes = 0usize;
     let mut largest_free = 0usize;
-    let mut node = unsafe { read_word(FREE_HEAD) };
-    let mut guard = 0usize;
-    let max_nodes = durable_heap_capacity() / FREE_NODE_SIZE;
-    while node != 0 && guard < max_nodes {
-        let size = unsafe { free_node_size(node) };
-        free_bytes = free_bytes.saturating_add(size);
-        largest_free = largest_free.max(size);
-        node = unsafe { free_node_next(node) };
-        guard += 1;
+    let walked = unsafe {
+        LIST.for_each(|_, size| {
+            free_bytes = free_bytes.saturating_add(size);
+            largest_free = largest_free.max(size);
+        })
+    };
+    if let Err(corruption) = walked {
+        list_corruption(corruption, 0, 0);
     }
     let (cached, largest_cached) = unsafe { QUICK.cached() };
     free_bytes = free_bytes.saturating_add(cached);
