@@ -11,12 +11,30 @@ const TDI_ASSOCIATE_ADDRESS: u8 = 0x01;
 const TDI_DISASSOCIATE_ADDRESS: u8 = 0x02;
 const TDI_CONNECT: u8 = 0x03;
 const TDI_LISTEN: u8 = 0x04;
+const TDI_ACCEPT: u8 = 0x05;
 const TDI_DISCONNECT: u8 = 0x06;
 const TDI_SEND: u8 = 0x07;
 const TDI_RECEIVE: u8 = 0x08;
 const TDI_SEND_DATAGRAM: u8 = 0x09;
 const TDI_RECEIVE_DATAGRAM: u8 = 0x0A;
 const TDI_QUERY_INFORMATION: u8 = 0x0C;
+
+/// Whether the call returns `STATUS_PENDING` even when the request has already completed. A
+/// transport marks these requests pending before it looks at them. A sender finishes its own
+/// request in the completion routine, and does so again if the call returns a final status.
+pub fn always_pends(minor: u8) -> bool {
+    matches!(
+        minor,
+        TDI_CONNECT
+            | TDI_LISTEN
+            | TDI_ACCEPT
+            | TDI_DISCONNECT
+            | TDI_SEND
+            | TDI_RECEIVE
+            | TDI_SEND_DATAGRAM
+            | TDI_RECEIVE_DATAGRAM
+    )
+}
 
 /// The size of the stack location's `Parameters`, and of a `TDI_CONNECTION_INFORMATION`.
 pub const PARAMETERS_BYTES: usize = 32;
@@ -35,8 +53,6 @@ pub enum TdiError {
     /// A length is negative, or larger than any protocol uses.
     Length,
     InsufficientResources,
-    /// The bytes are not an encoded request.
-    Malformed,
 }
 
 /// The sender's memory.
@@ -60,7 +76,8 @@ pub struct ConnectionInformation {
 }
 
 /// Where the provider's answer about the remote end goes, and how much of it fits. The address
-/// is the sender's structure, which stays valid until the request completes.
+/// is the sender's structure, which stays valid until the request completes. A part without a
+/// buffer has no room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReturnInformation {
     pub address: u64,
@@ -128,7 +145,12 @@ pub enum TdiRequest {
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
@@ -145,7 +167,9 @@ fn part_length(bytes: &[u8], offset: usize) -> Result<u32, TdiError> {
 
 fn buffer(length: u32) -> Result<Vec<u8>, TdiError> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length as usize).map_err(|_| TdiError::InsufficientResources)?;
+    bytes
+        .try_reserve_exact(length as usize)
+        .map_err(|_| TdiError::InsufficientResources)?;
     bytes.resize(length as usize, 0);
     Ok(bytes)
 }
@@ -199,11 +223,19 @@ impl<M: SenderMemory> Sender<'_, M> {
         let Some((address, structure)) = self.structure(offset)? else {
             return Ok(None);
         };
+        let room = |offset| {
+            let length = part_length(&structure, offset)?;
+            Ok(if u64_at(&structure, offset + 8) == 0 {
+                0
+            } else {
+                length
+            })
+        };
         Ok(Some(ReturnInformation {
             address,
-            user_data_length: part_length(&structure, 0)?,
-            options_length: part_length(&structure, 16)?,
-            remote_address_length: part_length(&structure, 32)?,
+            user_data_length: room(0)?,
+            options_length: room(16)?,
+            remote_address_length: room(32)?,
         }))
     }
 
@@ -231,7 +263,9 @@ pub fn capture(
     let first = u32_at(parameters, 0);
     let second = u32_at(parameters, 4);
     Ok(match minor {
-        TDI_ASSOCIATE_ADDRESS => TdiRequest::AssociateAddress { handle: u64_at(parameters, 0) },
+        TDI_ASSOCIATE_ADDRESS => TdiRequest::AssociateAddress {
+            handle: u64_at(parameters, 0),
+        },
         TDI_DISASSOCIATE_ADDRESS => TdiRequest::DisassociateAddress,
         TDI_CONNECT => TdiRequest::Connect {
             flags: first,
@@ -250,20 +284,28 @@ pub fn capture(
             returns: sender.returns(16)?,
             timeout: sender.timeout()?,
         },
-        TDI_SEND => TdiRequest::Send { length: first, flags: second },
-        TDI_RECEIVE => TdiRequest::Receive { length: first, flags: second },
-        TDI_SEND_DATAGRAM => {
-            TdiRequest::SendDatagram { length: first, target: sender.information(8)? }
-        }
+        TDI_SEND => TdiRequest::Send {
+            length: first,
+            flags: second,
+        },
+        TDI_RECEIVE => TdiRequest::Receive {
+            length: first,
+            flags: second,
+        },
+        TDI_SEND_DATAGRAM => TdiRequest::SendDatagram {
+            length: first,
+            target: sender.information(8)?,
+        },
         TDI_RECEIVE_DATAGRAM => TdiRequest::ReceiveDatagram {
             length: first,
             flags: u32_at(parameters, 24),
             from: sender.information(8)?,
             returns: sender.returns(16)?,
         },
-        TDI_QUERY_INFORMATION => {
-            TdiRequest::QueryInformation { query: first, connection: sender.information(8)? }
-        }
+        TDI_QUERY_INFORMATION => TdiRequest::QueryInformation {
+            query: first,
+            connection: sender.information(8)?,
+        },
         _ => return Err(TdiError::Unsupported),
     })
 }
@@ -284,18 +326,6 @@ impl TdiRequest {
         }
     }
 
-    /// Whether the call returns `STATUS_PENDING` even when the request has already completed. A
-    /// sender finishes its own request in the completion routine, and again if the call returns
-    /// anything else.
-    pub fn always_pends(&self) -> bool {
-        !matches!(
-            self,
-            Self::AssociateAddress { .. }
-                | Self::DisassociateAddress
-                | Self::QueryInformation { .. }
-        )
-    }
-
     pub fn data(&self) -> Data {
         match self {
             Self::Send { .. } | Self::SendDatagram { .. } => Data::ToProvider,
@@ -314,227 +344,6 @@ impl TdiRequest {
             | Self::ReceiveDatagram { returns, .. } => *returns,
             _ => None,
         }
-    }
-
-    /// The request as bytes, for another address space.
-    pub fn encode(&self) -> Result<Vec<u8>, TdiError> {
-        let mut out = Encoder(Vec::new());
-        out.bytes(&[self.minor()])?;
-        match self {
-            Self::AssociateAddress { handle } => out.u64(*handle)?,
-            Self::DisassociateAddress => {}
-            Self::Connect { flags, target, returns, timeout }
-            | Self::Disconnect { flags, target, returns, timeout } => {
-                out.u32(*flags)?;
-                out.information(target)?;
-                out.returns(returns)?;
-                out.present(timeout.is_some())?;
-                if let Some(timeout) = timeout {
-                    out.u64(*timeout as u64)?;
-                }
-            }
-            Self::Listen { flags, target, returns } => {
-                out.u32(*flags)?;
-                out.information(target)?;
-                out.returns(returns)?;
-            }
-            Self::Send { length, flags } | Self::Receive { length, flags } => {
-                out.u32(*length)?;
-                out.u32(*flags)?;
-            }
-            Self::SendDatagram { length, target } => {
-                out.u32(*length)?;
-                out.information(target)?;
-            }
-            Self::ReceiveDatagram { length, flags, from, returns } => {
-                out.u32(*length)?;
-                out.u32(*flags)?;
-                out.information(from)?;
-                out.returns(returns)?;
-            }
-            Self::QueryInformation { query, connection } => {
-                out.u32(*query)?;
-                out.information(connection)?;
-            }
-        }
-        Ok(out.0)
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, TdiError> {
-        let mut input = Decoder(bytes);
-        let request = match input.take(1)?[0] {
-            TDI_ASSOCIATE_ADDRESS => Self::AssociateAddress { handle: input.u64()? },
-            TDI_DISASSOCIATE_ADDRESS => Self::DisassociateAddress,
-            TDI_CONNECT => Self::Connect {
-                flags: input.u32()?,
-                target: input.information()?,
-                returns: input.returns()?,
-                timeout: input.timeout()?,
-            },
-            TDI_LISTEN => Self::Listen {
-                flags: input.u32()?,
-                target: input.information()?,
-                returns: input.returns()?,
-            },
-            TDI_DISCONNECT => Self::Disconnect {
-                flags: input.u32()?,
-                target: input.information()?,
-                returns: input.returns()?,
-                timeout: input.timeout()?,
-            },
-            TDI_SEND => Self::Send { length: input.u32()?, flags: input.u32()? },
-            TDI_RECEIVE => Self::Receive { length: input.u32()?, flags: input.u32()? },
-            TDI_SEND_DATAGRAM => {
-                Self::SendDatagram { length: input.u32()?, target: input.information()? }
-            }
-            TDI_RECEIVE_DATAGRAM => Self::ReceiveDatagram {
-                length: input.u32()?,
-                flags: input.u32()?,
-                from: input.information()?,
-                returns: input.returns()?,
-            },
-            TDI_QUERY_INFORMATION => {
-                Self::QueryInformation { query: input.u32()?, connection: input.information()? }
-            }
-            _ => return Err(TdiError::Malformed),
-        };
-        if !input.0.is_empty() {
-            return Err(TdiError::Malformed);
-        }
-        Ok(request)
-    }
-}
-
-struct Encoder(Vec<u8>);
-
-impl Encoder {
-    fn bytes(&mut self, bytes: &[u8]) -> Result<(), TdiError> {
-        self.0.try_reserve(bytes.len()).map_err(|_| TdiError::InsufficientResources)?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn u32(&mut self, value: u32) -> Result<(), TdiError> {
-        self.bytes(&value.to_le_bytes())
-    }
-
-    fn u64(&mut self, value: u64) -> Result<(), TdiError> {
-        self.bytes(&value.to_le_bytes())
-    }
-
-    fn present(&mut self, present: bool) -> Result<(), TdiError> {
-        self.bytes(&[u8::from(present)])
-    }
-
-    fn part(&mut self, part: &Part) -> Result<(), TdiError> {
-        match part {
-            Part::Absent { length } => {
-                self.present(false)?;
-                self.u32(*length)
-            }
-            Part::Bytes(bytes) => {
-                self.present(true)?;
-                self.u32(bytes.len() as u32)?;
-                self.bytes(bytes)
-            }
-        }
-    }
-
-    fn information(&mut self, value: &Option<ConnectionInformation>) -> Result<(), TdiError> {
-        self.present(value.is_some())?;
-        if let Some(value) = value {
-            self.part(&value.user_data)?;
-            self.part(&value.options)?;
-            self.part(&value.remote_address)?;
-        }
-        Ok(())
-    }
-
-    fn returns(&mut self, value: &Option<ReturnInformation>) -> Result<(), TdiError> {
-        self.present(value.is_some())?;
-        if let Some(value) = value {
-            self.u64(value.address)?;
-            self.u32(value.user_data_length)?;
-            self.u32(value.options_length)?;
-            self.u32(value.remote_address_length)?;
-        }
-        Ok(())
-    }
-}
-
-struct Decoder<'a>(&'a [u8]);
-
-impl<'a> Decoder<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], TdiError> {
-        if count > self.0.len() {
-            return Err(TdiError::Malformed);
-        }
-        let (taken, rest) = self.0.split_at(count);
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    fn u32(&mut self) -> Result<u32, TdiError> {
-        Ok(u32_at(self.take(4)?, 0))
-    }
-
-    fn u64(&mut self) -> Result<u64, TdiError> {
-        Ok(u64_at(self.take(8)?, 0))
-    }
-
-    fn present(&mut self) -> Result<bool, TdiError> {
-        match self.take(1)?[0] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(TdiError::Malformed),
-        }
-    }
-
-    fn length(&mut self) -> Result<u32, TdiError> {
-        self.u32().and_then(|length| {
-            if length as usize > MAX_PART_BYTES { Err(TdiError::Malformed) } else { Ok(length) }
-        })
-    }
-
-    fn part(&mut self) -> Result<Part, TdiError> {
-        if !self.present()? {
-            return Ok(Part::Absent { length: self.length()? });
-        }
-        let length = self.length()?;
-        let source = self.take(length as usize)?;
-        let mut bytes = buffer(length)?;
-        bytes.copy_from_slice(source);
-        Ok(Part::Bytes(bytes))
-    }
-
-    fn information(&mut self) -> Result<Option<ConnectionInformation>, TdiError> {
-        if !self.present()? {
-            return Ok(None);
-        }
-        Ok(Some(ConnectionInformation {
-            user_data: self.part()?,
-            options: self.part()?,
-            remote_address: self.part()?,
-        }))
-    }
-
-    fn returns(&mut self) -> Result<Option<ReturnInformation>, TdiError> {
-        if !self.present()? {
-            return Ok(None);
-        }
-        Ok(Some(ReturnInformation {
-            address: self.u64()?,
-            user_data_length: self.length()?,
-            options_length: self.length()?,
-            remote_address_length: self.length()?,
-        }))
-    }
-
-    fn timeout(&mut self) -> Result<Option<i64>, TdiError> {
-        if !self.present()? {
-            return Ok(None);
-        }
-        Ok(Some(self.u64()? as i64))
     }
 }
 

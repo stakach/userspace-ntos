@@ -123,6 +123,7 @@ pub mod retained_query_path_forward;
 pub mod retained_write_forward;
 pub mod retained_read_forward;
 pub mod internal_device_control_forward;
+pub mod tdi_image;
 pub mod tdi_request;
 pub mod retained_query_information_forward;
 pub mod retained_flush_forward;

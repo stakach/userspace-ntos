@@ -9729,6 +9729,14 @@ unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
     write_unaligned(control, read_unaligned(control) | WDM_X64_SL_PENDING_RETURNED);
 }
 
+/// Whether the stack location holds a TDI request whose sender expects `STATUS_PENDING`.
+unsafe fn transport_request_always_pends(next: u64) -> bool {
+    let stack = read_unaligned(next as *const nt_kernel_abi::IoStackLocation);
+    stack.major_function == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+        && stack.file_object.0 != 0
+        && nt_io_manager::tdi_request::always_pends(stack.minor_function)
+}
+
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
 
 /// `PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP)`.
@@ -10703,8 +10711,13 @@ unsafe fn complete_refused_forward(device: u64, irp: u64, status: i32) -> i32 {
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
     write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
     write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64, 0);
+    // The completion can free the request, so its contract is read first.
+    let pends = transport_request_always_pends(next);
+    if pends {
+        mark_forwarded_stack_pending_returned(next);
+    }
     s_io_complete_request(irp, 0);
-    status
+    if pends { nt_status::NtStatus::PENDING.raw() } else { status }
 }
 
 unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut ForwardEntry) -> i32 {
