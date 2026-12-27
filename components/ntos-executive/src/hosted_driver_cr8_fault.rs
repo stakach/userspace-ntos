@@ -1,4 +1,4 @@
-//! Authenticated inline CR8 access from a stopped hosted driver primary or provider-export lane.
+//! Authenticated inline CR8 access from a stopped hosted driver lane.
 
 use super::*;
 use nt_kernel_exec::x86_cr8::{
@@ -21,11 +21,10 @@ pub(super) fn irq_cr8_diag(stage: u64, detail: u64) {
 }
 
 /// The executive mirror of the component's IRQL byte is selected through the
-/// admitted physical instance. A component-supplied address is never authority.
-unsafe fn hosted_current_irql(shared: u64) -> Option<(u64, u8)> {
-    let address = shared.checked_add(SH_HOSTED_CURRENT_IRQL)?;
+/// admitted physical lane. A component-supplied address is never authority.
+unsafe fn hosted_current_irql(address: u64) -> Option<u8> {
     let value = read_volatile(address as *const u8);
-    (value <= 15).then_some((address, value))
+    (value <= 15).then_some(value)
 }
 
 /// An IRQ callback executes on its own physical lane. Its IRQL lives in that lane's arena,
@@ -120,23 +119,6 @@ unsafe fn service_irq_fault(
     Cr8FaultOutcome::Applied
 }
 
-/// The exact physical lane a CR8 fault came from: the primary, a provider-export worker, an
-/// ordinary dispatch worker or a source-completion worker (#427). Each has its own IRQL; none
-/// borrows another's.
-unsafe fn cr8_lane(
-    index: usize, inst: DriverInstance, caller: &HostedDriverCaller,
-    channel: &crate::spawn_hosts::PumpChannel,
-) -> Option<nt_hosted_runtime::HostedInstanceLane> {
-    let primary = caller.runtime.is_none() && channel.tcb == inst.tcb
-        && channel.shared_va == inst.exec_shared_va;
-    nt_hosted_runtime::hosted_instance_lane(
-        primary,
-        hosted_provider_export_lane::matches_channel(index, inst, channel),
-        hosted_class_irp_lane::matches_channel(index, inst, channel),
-        hosted_source_completion_lane::matches_channel(index, inst, channel),
-    )
-}
-
 pub(crate) unsafe fn service(
     channel: &crate::spawn_hosts::PumpChannel,
     active_reply_cap: u64,
@@ -164,15 +146,7 @@ pub(crate) unsafe fn service(
     let Some(caller) = hosted_driver_caller(index, inst, badge) else {
         return Cr8FaultOutcome::Rejected;
     };
-    // A provider-export worker has its own IRQL byte in its exact retained bank. Other worker
-    // and IRQ lanes cannot borrow either that byte or the primary's dispatch authority.
-    let Some(lane) = cr8_lane(index, inst, &caller, channel) else {
-        return Cr8FaultOutcome::Rejected;
-    };
-    let Some(shared) = nt_hosted_runtime::select_hosted_cr8_bank(
-        inst.exec_shared_va, channel.shared_va,
-        lane == nt_hosted_runtime::HostedInstanceLane::Primary,
-        lane == nt_hosted_runtime::HostedInstanceLane::Worker) else {
+    let Some(irql_address) = hosted_lane_irql::address(index, inst, &caller, channel) else {
         return Cr8FaultOutcome::Rejected;
     };
     if channel.ingress_route != Some(caller.route)
@@ -214,7 +188,7 @@ pub(crate) unsafe fn service(
     if read.is_none() && write.is_none() {
         return Cr8FaultOutcome::Unrelated;
     }
-    let Some((irql_address, current_irql)) = hosted_current_irql(shared) else {
+    let Some(current_irql) = hosted_current_irql(irql_address) else {
         return Cr8FaultOutcome::Rejected;
     };
     let Ok(snapshot) = crate::thread_context::LegacyThreadContext::read(channel.tcb) else {
@@ -238,8 +212,8 @@ pub(crate) unsafe fn service(
     };
     if crate::driver_launch::hosted_exception_stack::fault_source_identity(
         channel, active_reply_cap, badge,
-    ) != source || hosted_current_irql(shared) != Some((irql_address, current_irql))
-        || cr8_lane(index, inst, &caller, channel) != Some(lane)
+    ) != source || hosted_current_irql(irql_address) != Some(current_irql)
+        || hosted_lane_irql::address(index, inst, &caller, channel) != Some(irql_address)
         || hosted_driver_process_notify::published_image_for_callback(index, inst, words[0])
             != Some(image)
     { return Cr8FaultOutcome::Rejected; }

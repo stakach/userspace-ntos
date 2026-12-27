@@ -943,6 +943,8 @@ mod hosted_driver_contiguous_memory;
 pub(crate) mod hosted_contiguous_ram_broker;
 #[path = "hosted_driver_physical_ranges.rs"]
 mod hosted_driver_physical_ranges;
+#[path = "hosted_lane_irql.rs"]
+mod hosted_lane_irql;
 #[path = "hosted_driver_cr8_fault.rs"]
 pub(crate) mod hosted_driver_cr8_fault;
 #[path = "hosted_driver_crt_wide_sort.rs"]
@@ -16504,15 +16506,20 @@ unsafe fn hosted_current_irql() -> u8 {
     read_volatile(hosted_lane_irql_byte())
 }
 
-/// The current lane's IRQL byte: a dispatch or completion worker keeps its own, as inline CR8
-/// emulation does for it (#427); the primary's lives in the instance's shared bank.
+/// The current lane's IRQL byte, the one root's `hosted_lane_irql` names for the same lane: a
+/// dispatch or completion worker keeps its own bank's (#427), a thread the driver created its
+/// KPCR's (#1260), and the primary the instance's shared bank's.
 #[inline]
 unsafe fn hosted_lane_irql_byte() -> *mut u8 {
     let bank = hosted_provider_export_lane::current_component_bank()
         .or_else(hosted_class_irp_lane::current_component_bank)
-        .or_else(hosted_source_completion_lane::current_component_bank)
-        .unwrap_or(FSD_SHARED_VADDR);
-    (bank + SH_HOSTED_CURRENT_IRQL) as *mut u8
+        .or_else(hosted_source_completion_lane::current_component_bank);
+    let address = match (bank, current_hosted_kpcr()) {
+        (Some(bank), _) => bank + SH_HOSTED_CURRENT_IRQL,
+        (None, Some(kpcr)) if kpcr != FSD_KPCR_VA => kpcr + nt_hosted_runtime::KPCR_IRQL,
+        (None, _) => FSD_SHARED_VADDR + SH_HOSTED_CURRENT_IRQL,
+    };
+    address as *mut u8
 }
 
 /// The IRQ worker's authenticated GS context selects its private request bank. Other hosted
@@ -38876,7 +38883,7 @@ unsafe fn service_hosted_provider_callback_service(
     let saved_dependent_irql = if mirror_legacy_irql {
         let saved = read_volatile((dependent_shared + SH_HOSTED_CURRENT_IRQL) as *const u8);
         let callback_irql =
-            read_volatile((provider_channel.shared_va + SH_HOSTED_CURRENT_IRQL) as *const u8);
+            hosted_lane_irql::provider_callback_irql(provider_instance, provider_inst, provider_channel);
         write_volatile(
             (dependent_shared + SH_HOSTED_CURRENT_IRQL) as *mut u8,
             callback_irql,
@@ -73094,7 +73101,7 @@ unsafe fn hosted_interrupt_connection_for_thread_lock(
 unsafe fn hosted_interrupt_thread_irql_matches(
     inst: DriverInstance,
     connection: HostedIrqConnection,
-    irql_bank: u64,
+    irql_address: u64,
 ) -> bool {
     let Some(projection) = hosted_pool_allocation_exec_va(
         inst.exec_pool_va,
@@ -73105,10 +73112,10 @@ unsafe fn hosted_interrupt_thread_irql_matches(
     };
     let synchronize_irql =
         read_unaligned((projection + HOSTED_KINTERRUPT_SYNCHRONIZE_IRQL) as *const u8);
-    // The calling lane's own IRQL: a worker raises its own bank, never the primary's (#427).
+    // The calling lane's own IRQL, never the primary's (#427, #1260).
     nt_hosted_runtime::interrupt_lock_irql_matches(
         synchronize_irql,
-        read_volatile((irql_bank + SH_HOSTED_CURRENT_IRQL) as *const u8),
+        read_volatile(irql_address as *const u8),
     )
 }
 
@@ -73222,10 +73229,10 @@ unsafe fn acquire_hosted_interrupt_lock_for_thread(
     connection: HostedIrqConnection,
     old_irql: u8,
     active_reply_cap: u64,
-    irql_bank: u64,
+    irql_address: u64,
 ) -> HostedDriverInterruptServiceResult {
     if old_irql > connection.route.tokens.synchronize_irql
-        || !hosted_interrupt_thread_irql_matches(inst, connection, irql_bank)
+        || !hosted_interrupt_thread_irql_matches(inst, connection, irql_address)
     {
         return HostedDriverInterruptServiceResult::Reply {
             status: STATUS_INVALID_DEVICE_REQUEST,
@@ -73388,9 +73395,9 @@ unsafe fn release_hosted_interrupt_lock_for_thread(
     caller: HostedDriverCaller,
     connection: HostedIrqConnection,
     old_irql: u8,
-    irql_bank: u64,
+    irql_address: u64,
 ) -> i32 {
-    if !hosted_interrupt_thread_irql_matches(inst, connection, irql_bank) {
+    if !hosted_interrupt_thread_irql_matches(inst, connection, irql_address) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     let Some(holder_index) = (*core::ptr::addr_of!(HOSTED_INTERRUPT_LOCK_HOLDERS))
@@ -73472,11 +73479,13 @@ pub(crate) fn service_hosted_driver_interrupt(
     // Any authenticated lane of this instance may synchronise with its interrupt: the primary,
     // a provider-export worker, an ordinary dispatch worker or a source-completion worker
     // (#427). Another instance's lane matches none of them.
-    let Some(lane) = nt_hosted_runtime::hosted_instance_lane(
+    // A thread the driver created shares the primary's bank here.
+    let Some(_) = nt_hosted_runtime::hosted_instance_lane(
         ch.shared_va == inst.exec_shared_va,
         unsafe { hosted_provider_export_lane::matches_channel(instance_index, inst, ch) },
         unsafe { hosted_class_irp_lane::matches_channel(instance_index, inst, ch) },
         unsafe { hosted_source_completion_lane::matches_channel(instance_index, inst, ch) },
+        false,
     ) else {
         return HostedDriverInterruptServiceResult::Reply {
             status: STATUS_ACCESS_DENIED,
@@ -73484,7 +73493,6 @@ pub(crate) fn service_hosted_driver_interrupt(
             grant_generation: 0,
         };
     };
-    let irql_bank = nt_hosted_runtime::hosted_lane_irql_bank(lane, inst.exec_shared_va, ch.shared_va);
     if matches!(
         operation,
         HOSTED_INTERRUPT_OP_ACQUIRE_LOCK | HOSTED_INTERRUPT_OP_RELEASE_LOCK
@@ -73497,6 +73505,15 @@ pub(crate) fn service_hosted_driver_interrupt(
             };
         }
         let Some(caller) = hosted_driver_caller(instance_index, inst, caller_badge) else {
+            return HostedDriverInterruptServiceResult::Reply {
+                status: STATUS_ACCESS_DENIED,
+                interrupt_id: 0,
+                grant_generation: 0,
+            };
+        };
+        let Some(irql_address) =
+            (unsafe { hosted_lane_irql::address(instance_index, inst, &caller, ch) })
+        else {
             return HostedDriverInterruptServiceResult::Reply {
                 status: STATUS_ACCESS_DENIED,
                 interrupt_id: 0,
@@ -73525,7 +73542,7 @@ pub(crate) fn service_hosted_driver_interrupt(
                     connection,
                     old_irql as u8,
                     active_reply_cap,
-                    irql_bank,
+                    irql_address,
                 )
             }
         } else {
@@ -73538,7 +73555,7 @@ pub(crate) fn service_hosted_driver_interrupt(
                         caller,
                         connection,
                         old_irql as u8,
-                        irql_bank,
+                        irql_address,
                     )
                 },
                 interrupt_id: 0,
