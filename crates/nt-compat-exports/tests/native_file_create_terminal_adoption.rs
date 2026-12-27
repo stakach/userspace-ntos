@@ -67,6 +67,8 @@ impl Completion {
         &self.0
     }
 }
+// No row here has a control its driver still runs (#1266).
+fn settle_running_control(_: u64) -> Result<(), NtStatus> { Ok(()) }
 enum Payload {
     Retained(CompletedIrp),
     NoEntry(u64),
