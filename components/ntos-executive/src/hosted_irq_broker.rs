@@ -524,23 +524,6 @@ pub(super) fn lease_refused(status: nt_status::NtStatus) -> nt_status::NtStatus 
     status
 }
 
-/// Print the device state a DMA lease check refused.
-pub(super) fn trace_lease_device(state: &HostedDeviceResourceState) {
-    print_str(b"[dma-lease-device] device/interface/bus/address/frames/pages=");
-    for (index, value) in [
-        state.device_id,
-        u64::from(state.interface_type),
-        u64::from(state.bus_number),
-        u64::from(state.address),
-        state.dma_frame_base,
-        state.dma_pages,
-    ].into_iter().enumerate() {
-        if index != 0 { print_str(b"/"); }
-        print_hex_u64(value);
-    }
-    print_str(b"\n");
-}
-
 #[track_caller]
 fn fatal_service_result(status: i32) -> nt_hosted_runtime::HostedIrqArenaResult {
     note_refusal(0, core::panic::Location::caller());

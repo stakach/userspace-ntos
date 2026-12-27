@@ -58843,7 +58843,6 @@ unsafe fn authenticated_hosted_dma_free_lease(
         || state.dma_frame_base == 0
         || state.address & !0x001F_0007 != 0
     {
-        hosted_irq_broker::trace_lease_device(&state);
         return Err(hosted_irq_broker::lease_refused(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
     }
     let window = crate::request_hosted_pnp_pci_dma_window(
