@@ -106,6 +106,24 @@ class RecordedConsoleClickTests(unittest.TestCase):
                           receipt["conhost_tid"], receipt["hwnd"]), (700, 24, 704, 0xe0104))
         self.assertEqual((receipt["win32k_down_token"], receipt["win32k_up_token"]), (4358, 4443))
 
+    def test_a_release_the_console_took_from_a_closing_menu_is_a_receipt(self):
+        # KVM 52156056998 boot 1: the console was activated between the press and the release.
+        # The menu went away with the press still in its queue.
+        receipt = self.proof(after=(MSG_UP,))
+        self.assertIsNotNone(receipt)
+        self.assertEqual((receipt["down_message_sequence"], receipt["down_dispatch"],
+                          receipt["down_offset"], receipt["down_stage"]), (None,) * 4)
+        self.assertEqual((receipt["up_message_sequence"], receipt["up_dispatch"],
+                          receipt["conhost_pid"], receipt["hwnd"]), (6, 28214, 728, 0x3017a))
+        json.dumps(receipt)
+        # A press alone, a release elsewhere, or a program that did start prove nothing.
+        self.assertIsNone(self.proof(after=(MSG_DOWN,)))
+        self.assertIsNone(self.proof(after=(MSG_UP,), position=(101, 261)))
+        self.assertIsNone(self.proof(after=(MSG_UP.replace("=25/732/", "=23/656/"),)))
+        self.assertIsNone(self.proof(after=(MSG_UP, NEW_CMD)))
+        self.assertIsNone(self.proof(after=(
+            MSG_DOWN.replace("25/732/", "23/656/", 1), MSG_UP)))
+
     def test_proof_waits_for_both_complete_copyouts(self):
         pre = (CMD + CONHOST + THREAD).encode()
         click = (CLASS_DOWN + READ_DOWN + CLASS_UP + READ_UP).encode()
