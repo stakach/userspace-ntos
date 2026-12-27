@@ -339,21 +339,22 @@ pub(crate) unsafe fn retain(
     let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
         return Err(pending);
     };
-    retain_root(index, &pending, root_reply, Receiver::Root {
+    retain_root(index, &pending, Some(root_reply), Receiver::Root {
         return_target, destination, parked: root_already_parked,
     }).ok_or(pending)
 }
 
-/// Install one row whose result goes to a root Reply. A refusal wrote nothing.
+/// Install one row whose result goes to a root Reply, or to a client that died and has none.
+/// A refusal wrote nothing.
 unsafe fn retain_root(
     index: usize,
     pending: &win32k_glue::PendingNestedRestoreDispatch,
-    root_reply: u64,
+    root_reply: Option<u64>,
     receiver: Receiver,
 ) -> Option<NestedRestoreOwnerTicket> {
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
     if !rows.get(index).is_some_and(Option::is_none) { return None; }
-    let admission = admit_row(pending, Some(root_reply))?;
+    let admission = admit_row(pending, root_reply)?;
     let ticket = NestedRestoreOwnerTicket {
         index, generation: admission.generation, key: admission.key,
     };
@@ -364,15 +365,19 @@ unsafe fn retain_root(
 /// #1295: a user callback returned, and the call it belongs to paused on its parent's restore.
 /// The row keeps the callback's token on the lane, and the client's saved context with the
 /// NtCallbackReturn Reply, until the call's real result takes both. A refusal wrote nothing.
-pub(super) unsafe fn admit_callback_return(
+/// #1297: a callback that failed because its client died is kept the same way, without a Reply.
+pub(super) unsafe fn admit_finished_callback(
     pending: win32k_glue::PendingNestedRestoreDispatch,
     root_reply: u64,
     transfer: NestedWaitTransfer,
     destination: HostedContinuationDestination,
 ) -> crate::retained_admissions::RetainedWaitAdmission {
     use crate::retained_admissions::RetainedWaitAdmission::{Accepted, RefusedNoEffect};
-    let NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, .. }) = transfer
-    else { return RefusedNoEffect; };
+    let (token, parked_reply) = match transfer {
+        NestedWaitTransfer::CallbackReturn(returned) => (returned.token, Some(root_reply)),
+        NestedWaitTransfer::DeadClient { token } if root_reply == 0 => (token, None),
+        _ => return RefusedNoEffect,
+    };
     let lane = pending.snapshot.dispatch.lane;
     if token == 0 || pending.snapshot.callback_token != Some(token)
         || pending.origin.outer_callback.is_some()
@@ -382,25 +387,26 @@ pub(super) unsafe fn admit_callback_return(
     }
     let Ok(return_target) = transfer.return_target(root_reply) else { return RefusedNoEffect; };
     let Some(index) = reserve_capacity() else { return RefusedNoEffect; };
-    match retain_root(index, &pending, root_reply, Receiver::Root {
+    match retain_root(index, &pending, parked_reply, Receiver::Root {
         return_target, destination, parked: true,
     }) {
         Some(ticket) => {
-            trace_callback_return(ticket, token);
+            trace_finished_callback(ticket, token);
             Accepted
         }
         None => RefusedNoEffect,
     }
 }
 
-static CALLBACK_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+static FINISHED_CALLBACK_TRACES: AtomicU64 = AtomicU64::new(0);
 
-fn trace_callback_return(ticket: NestedRestoreOwnerTicket, token: u64) {
-    let sample = CALLBACK_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+fn trace_finished_callback(ticket: NestedRestoreOwnerTicket, token: u64) {
+    let sample = FINISHED_CALLBACK_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample > 32 && !sample.is_power_of_two() { return; }
-    print_str(b"[nested-restore-callback-return] n/row/generation/route/dispatch/token=");
+    print_str(b"[nested-restore-callback] n/row/generation/route/dispatch/token/root-reply=");
     for value in [sample, ticket.index as u64, ticket.generation,
-        ticket.key.scope().route().badge(), ticket.key.owner().dispatch_id, token] {
+        ticket.key.scope().route().badge(), ticket.key.owner().dispatch_id, token,
+        ticket.key.root_reply()] {
         print_u64(value);
         print_str(b"/");
     }
@@ -484,7 +490,7 @@ unsafe fn admit_row(
     let key = match root_reply {
         Some(root_reply) =>
             NestedRestoreKey::new(parent.identity(), parent_reply, root_reply, owner),
-        None => NestedRestoreKey::resumed(parent.identity(), parent_reply, owner),
+        None => NestedRestoreKey::without_root_reply(parent.identity(), parent_reply, owner),
     }?;
     let generation = NEXT_GENERATION.try_update(
         Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1),
@@ -522,6 +528,13 @@ unsafe fn install_row(
         quarantined_child_pump: None,
         quarantined_child_job_result: None,
     });
+}
+
+/// A row resumes its client's call later, and that call may still use the client's memory.
+pub(crate) unsafe fn has_row_for_pi(pi: u32) -> bool {
+    (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row| {
+        row.frame.key().owner().hosted_client().is_some_and(|client| client.client_pi == pi)
+    })
 }
 
 /// The prepared park has only pre-effect validation and infallible pool/slot stores. Keep the
@@ -1515,9 +1528,9 @@ pub(crate) unsafe fn transfer_callback_terminal(
         Some(NestedWaitTransfer::None) if new_token != 0 => CallbackBelow::None,
         Some(NestedWaitTransfer::InCallback { token, .. })
             if new_token != 0 && token != new_token => CallbackBelow::Running(token),
-        Some(NestedWaitTransfer::CallbackReturn(transfer))
-            if new_token != 0 && transfer.token != new_token =>
-                CallbackBelow::Returned(transfer.token),
+        Some(NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, .. })
+            | NestedWaitTransfer::DeadClient { token })
+            if new_token != 0 && token != new_token => CallbackBelow::Finished(token),
         _ => {
             retain_exact_callback_failure(ticket, b"origin",
                 nt_process::STATUS_INVALID_PARAMETER);
@@ -1600,8 +1613,9 @@ enum CallbackBelow {
     None,
     /// The call was made inside this callback, which goes on after it.
     Running(u64),
-    /// This callback returned to the call; its token is given up with the terminal (#1295).
-    Returned(u64),
+    /// This callback is over, and the call goes on. Its token is given up with the terminal
+    /// (#1295).
+    Finished(u64),
 }
 
 /// Offer the callback payload to the nested terminal owner. A refusal hands the payload back
@@ -1628,7 +1642,7 @@ unsafe fn retain_nested_callback_terminal(
     let offered = payload.take()?;
     let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
     let retained = match callback {
-        CallbackBelow::Returned(token) => lanes.retain_nested_restored_callback_return_owned(
+        CallbackBelow::Finished(token) => lanes.retain_nested_restored_callback_return_owned(
             ticket.key, current_reply, token, Some(new_token), sequence, continuation, offered,
         ),
         CallbackBelow::None => lanes.retain_nested_restored_callback_terminal_owned(
@@ -1668,9 +1682,9 @@ unsafe fn retain_nested_completed_terminal(
     let callback = match wait_transfer_origin(pending, return_target) {
         Some(NestedWaitTransfer::None) => CallbackBelow::None,
         Some(NestedWaitTransfer::InCallback { token, .. }) => CallbackBelow::Running(token),
-        Some(NestedWaitTransfer::CallbackReturn(transfer)) =>
-            CallbackBelow::Returned(transfer.token),
-        Some(NestedWaitTransfer::DeadClient { .. }) | None => {
+        Some(NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, .. })
+            | NestedWaitTransfer::DeadClient { token }) => CallbackBelow::Finished(token),
+        None => {
             trace_completed_terminal_refusal(ticket, b"origin", None,
                 pending.snapshot.pump.reply_cap);
             return None;
@@ -1693,7 +1707,7 @@ unsafe fn retain_nested_completed_terminal(
     let payload = component_terminal::NativeTerminal::completed(dispatch);
     let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
     let retained = match callback {
-        CallbackBelow::Returned(token) => lanes.retain_nested_restored_callback_return_owned(
+        CallbackBelow::Finished(token) => lanes.retain_nested_restored_callback_return_owned(
             ticket.key, current_reply, token, None, sequence, continuation, payload,
         ),
         CallbackBelow::None => lanes.retain_nested_restored_terminal_owned(
@@ -1715,7 +1729,8 @@ unsafe fn retain_nested_completed_terminal(
 
 /// A nested syscall entered while a user callback is running has an external token, but has not
 /// completed NtCallbackReturn. Keep that distinction when handing a genuine wait to its owner.
-/// Only a completed NtCallbackReturn has the client's saved context in its return target.
+/// Only a completed NtCallbackReturn has the client's saved context in its return target, and
+/// only the failed callback of a dead client has a target without a Reply.
 fn wait_transfer_origin(
     pending: &win32k_glue::PendingNestedRestoreDispatch,
     return_target: HostedReturnTarget<win32k_glue::StagedUserCallbackContext>,
@@ -1725,6 +1740,11 @@ fn wait_transfer_origin(
         let token = pending.snapshot.callback_token.filter(|token| *token != 0)?;
         return pending.origin.outer_callback.is_none().then_some(
             NestedWaitTransfer::CallbackReturn(ComponentCallbackTransfer { token, context }));
+    }
+    if return_target.is_abandoned() {
+        let token = pending.snapshot.callback_token.filter(|token| *token != 0)?;
+        return pending.origin.outer_callback.is_none()
+            .then_some(NestedWaitTransfer::DeadClient { token });
     }
     match (pending.origin.nested_user_callback, pending.origin.outer_callback,
         pending.snapshot.callback_token)
@@ -2028,7 +2048,7 @@ pub(crate) unsafe fn transfer_nested_repark(
     if !(&*core::ptr::addr_of!(ROWS))
         .get(reservation).is_some_and(Option::is_none)
     { return false; }
-    let Some(admission) = admit_row(&next, Some(ticket.key.root_reply())) else { return false; };
+    let Some(admission) = admit_row(&next, ticket.key.parked_root_reply()) else { return false; };
     let new_ticket = NestedRestoreOwnerTicket {
         index: reservation, generation: admission.generation, key: admission.key,
     };

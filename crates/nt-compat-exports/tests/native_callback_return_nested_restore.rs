@@ -40,20 +40,27 @@ fn a_callback_resume_classifies_its_pause_once_and_reports_a_refusal() {
 fn a_returned_callback_hands_its_nested_restore_to_the_nested_owner() {
     let complete = body(GLUE, "pub(crate) unsafe fn complete_controlled_user_callback(");
     in_order("complete", complete, &[
-        "component.nested_restore_yield.is_some() || component.nested_restore_quarantined.is_some()",
-        "callback_token: Some(callback_token)",
-        "outer_callback: None",
+        "capture_dispatcher_wait(",
+        "completed_frame.external_token()",
         "stage_returned_user_callback_context(",
         "CompletedUserCallback::NestedRestoreSuspended",
         "if !component.completed {",
     ]);
+    in_order("capture", body(GLUE, "unsafe fn capture_callback_nested_restore("), &[
+        "capture_callback_pump(",
+        "outer_callback: None",
+    ]);
+    in_order("pump", body(GLUE, "unsafe fn capture_callback_pump("), &[
+        "USER_CALLBACK_YIELDED_CHANNEL), None)",
+        "callback_token: Some(callback_token)",
+    ]);
     let admit = body(WAITS, "impl RetainedCallbackWait {");
-    assert!(admit.contains("nested_restore_owner::admit_callback_return("));
+    assert!(admit.contains("nested_restore_owner::admit_finished_callback("));
 }
 
 #[test]
-fn the_nested_owner_gives_up_the_returned_token_only_with_the_real_result() {
-    let admit = body(OWNER, "pub(super) unsafe fn admit_callback_return(");
+fn the_nested_owner_gives_up_the_finished_token_only_with_the_real_result() {
+    let admit = body(OWNER, "pub(super) unsafe fn admit_finished_callback(");
     in_order("admit", admit, &[
         "pending.snapshot.callback_token != Some(token)",
         "external_top(lane) != Ok(Some(token))",
@@ -65,12 +72,31 @@ fn the_nested_owner_gives_up_the_returned_token_only_with_the_real_result() {
     assert!(!admit.contains("retire_external"));
     let origin = body(OWNER, "fn wait_transfer_origin(");
     in_order("origin", origin, &["HostedReply::Callback { context, .. }",
-        "NestedWaitTransfer::CallbackReturn("]);
+        "NestedWaitTransfer::CallbackReturn(", "return_target.is_abandoned()",
+        "NestedWaitTransfer::DeadClient { token }"]);
     for terminal in ["unsafe fn retain_nested_callback_terminal(",
         "unsafe fn retain_nested_completed_terminal("]
     {
         assert!(body(OWNER, terminal).contains(
-            "CallbackBelow::Returned(token) => lanes.retain_nested_restored_callback_return_owned("),
+            "CallbackBelow::Finished(token) => lanes.retain_nested_restored_callback_return_owned("),
             "{terminal}");
     }
+}
+
+/// #1297: the client died in its callback. The same pause is kept without a Reply, a new pause
+/// of the same call keeps it that way, and the client's memory stays until the call is over.
+#[test]
+fn a_dead_clients_nested_restore_is_kept_without_a_reply() {
+    let admit = body(OWNER, "pub(super) unsafe fn admit_finished_callback(");
+    assert!(admit.contains(
+        "NestedWaitTransfer::DeadClient { token } if root_reply == 0 => (token, None)"));
+    assert!(body(OWNER, "pub(crate) unsafe fn transfer_nested_repark(")
+        .contains("admit_row(&next, ticket.key.parked_root_reply())"));
+    assert!(body(WAITS, "pub(crate) unsafe fn retain_dead_client_wait(")
+        .contains("CallbackWait::NestedRestore(pending)"));
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    assert!(body(service, "pub(crate) unsafe fn client_has_vm_continuations(")
+        .contains("nested_restore_owner::has_row_for_pi(pi)"));
+    let cancel = body(GLUE, "pub(crate) unsafe fn cancel_suspended_user_callback(");
+    assert!(cancel.contains("CallbackResumeOrigin::Cancel, claim"));
 }
