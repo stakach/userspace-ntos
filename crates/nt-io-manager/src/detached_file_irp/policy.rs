@@ -23,6 +23,8 @@ pub enum ExternalFileIrpDispatchPolicy {
     MutableMethodNeitherInputAtDevice,
     /// File-less `IRP_MJ_SCSI` at one authenticated PDO, with a pointer-free SRB packet.
     ScsiAtDevice,
+    /// A TDI request for a transport address or connection, at the device of the call.
+    TdiAtDevice,
 }
 
 pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: usize =
@@ -41,6 +43,7 @@ impl ExternalFileIrpDispatchPolicy {
                 ExternalFileIrpOutputCapture::MethodNeitherInput
             }
             Self::ScsiAtDevice => ExternalFileIrpOutputCapture::Scsi,
+            Self::TdiAtDevice => ExternalFileIrpOutputCapture::Tdi,
         }
     }
 
@@ -76,6 +79,9 @@ impl ExternalFileIrpDispatchPolicy {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
         }
+        if (self == Self::TdiAtDevice) != matches!(request.parameters, IoParameters::Tdi(_)) {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
         match self {
             Self::File | Self::FileDeviceControl => {
                 manager.prepare_external_file_irp_owned(request, buffers)
@@ -85,7 +91,8 @@ impl ExternalFileIrpDispatchPolicy {
             }
             Self::DeviceControlAtDevice
             | Self::BufferedDeviceControlAtDevice
-            | Self::MutableMethodNeitherInputAtDevice => {
+            | Self::MutableMethodNeitherInputAtDevice
+            | Self::TdiAtDevice => {
                 manager.prepare_external_device_control_irp_owned_at_device(request, buffers)
             }
             Self::ScsiAtDevice => {

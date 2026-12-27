@@ -57,6 +57,22 @@ pub const IRP_DISPATCH_MUTABLE_INPUT_RETURN: u16 = 4;
 /// The retained Type3InputBuffer return occupies one preallocated page in the provider.
 pub const MAX_MUTABLE_METHOD_NEITHER_INPUT: u32 = 4096;
 
+/// Root-authenticated TDI request on a File. Its input and output are one block, which the
+/// provider binds to its own addresses and uses in place.
+pub const IRP_DISPATCH_TDI: u16 = 5;
+
+pub const fn valid_tdi_dispatch(request: &IrpDispatchRequest) -> bool {
+    request._reserved0 == IRP_DISPATCH_TDI
+        && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+        && request.minor != 0
+        && request.file_id != 0
+        && request.ioctl_code == 0
+        && request.scsi_relation_generation == 0
+        && request.input_len != 0
+        && request.input_len == request.output_len
+        && request.input_len == request.buffer_len
+}
+
 pub const fn valid_mutable_input_dispatch(request: &IrpDispatchRequest) -> bool {
     request._reserved0 == IRP_DISPATCH_MUTABLE_INPUT_RETURN
         && matches!(

@@ -28,6 +28,8 @@ pub enum ExternalFileIrpOutputCapture {
     MethodNeitherInput,
     /// Full authenticated SCSI completion packet, including SRB/data/sense on error status.
     Scsi,
+    /// The whole block of a TDI request, whatever its status.
+    Tdi,
 }
 impl ExternalFileIrpOutputCapture {
     pub(super) fn required_len(
@@ -100,6 +102,10 @@ impl ExternalFileIrpOutputCapture {
                     _ => Err(NtStatus::INVALID_PARAMETER),
                 }
             }
+            Self::Tdi => match &owner.projection.parameters {
+                IoParameters::Tdi(p) if p.image_len as usize == capacity => Ok(capacity),
+                _ => Err(NtStatus::INVALID_PARAMETER),
+            },
             Self::Scsi => {
                 if owner.projection.major != major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                     || !matches!(owner.projection.parameters, IoParameters::Scsi(_))

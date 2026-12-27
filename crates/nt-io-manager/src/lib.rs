@@ -278,7 +278,7 @@ pub use irp::{
     DeviceControlParameters, InformationParameters, IoBufferRef, IoParameters, IoStackLocation,
     IrpCompletionOrigin, IrpRecord, IrpState, PnpParameters, PnpStartParameters,
     ReadWriteParameters, RequestInputFingerprint, SetInformationControl, SetInformationParameters,
-    StackControl, StackFlags,
+    StackControl, StackFlags, TdiParameters,
 };
 pub use lock_control::{
     lock_control_access_granted, LockControlParameters, IRP_MN_LOCK, IRP_MN_UNLOCK_SINGLE,
@@ -878,16 +878,7 @@ impl<P> IoManager<P> {
                     IoParameters::Create(parameters) => {
                         location.flags = parameters.case_sensitive_stack_flags(major)
                     }
-                    IoParameters::Pnp(parameters) => location.minor = parameters.minor,
-                    IoParameters::Power(parameters) => location.minor = parameters.minor(),
-                    IoParameters::LockControl(parameters) => location.minor = parameters.minor,
-                    IoParameters::NotifyDirectory(_) => {
-                        location.minor = crate::IRP_MN_NOTIFY_CHANGE_DIRECTORY
-                    }
-                    IoParameters::QueryDirectory(_) => {
-                        location.minor = crate::IRP_MN_QUERY_DIRECTORY
-                    }
-                    _ => {}
+                    parameters => location.minor = parameters.minor(),
                 }
             }
             stack.push(location);
@@ -922,16 +913,7 @@ impl<P> IoManager<P> {
                 IoParameters::Create(parameters) => {
                     location.flags = parameters.case_sensitive_stack_flags(major)
                 }
-                IoParameters::Pnp(parameters) => location.minor = parameters.minor,
-                IoParameters::Power(parameters) => location.minor = parameters.minor(),
-                IoParameters::LockControl(parameters) => location.minor = parameters.minor,
-                IoParameters::NotifyDirectory(_) => {
-                    location.minor = crate::IRP_MN_NOTIFY_CHANGE_DIRECTORY
-                }
-                IoParameters::QueryDirectory(_) => {
-                    location.minor = crate::IRP_MN_QUERY_DIRECTORY
-                }
-                _ => {}
+                parameters => location.minor = parameters.minor(),
             }
             location.parameters = parameters;
             let mut stack = Vec::new();

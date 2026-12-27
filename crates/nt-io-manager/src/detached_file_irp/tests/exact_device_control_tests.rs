@@ -282,6 +282,47 @@ fn scsi_srb_requires_pointer_free_exact_pdo_admission() {
         Some(NtStatus::INVALID_PARAMETER));
 }
 
+/// The whole block comes back, whatever the status: a query reports no length, and a failed
+/// receive may still name its sender.
+#[test]
+fn a_tdi_request_keeps_its_minor_code_file_and_whole_block() {
+    let policy = ExternalFileIrpDispatchPolicy::TdiAtDevice;
+    assert_eq!(policy.output_capture(), ExternalFileIrpOutputCapture::Tdi);
+    let mut f = fixture();
+    let tdi = |f: &Fixture, minor: u8, image_len: u32, with_file: bool| {
+        let mut request = request(f, 0, true);
+        request.file_id = with_file.then_some(f.file);
+        request.parameters = IoParameters::Tdi(crate::TdiParameters { minor, image_len });
+        request
+    };
+    let block = || ExternalFileIrpBuffers::new(vec![1; 88], vec![0; 88]);
+    for refused in [tdi(&f, 9, 87, true), tdi(&f, 0, 88, true), tdi(&f, 9, 88, false)] {
+        assert_eq!(policy.prepare(&mut f.io, refused, block()).err(),
+            Some(NtStatus::INVALID_PARAMETER));
+    }
+    let other = tdi(&f, 9, 88, true);
+    assert_eq!(
+        ExternalFileIrpDispatchPolicy::DeviceControlAtDevice.prepare(&mut f.io, other, block()).err(),
+        Some(NtStatus::INVALID_PARAMETER),
+    );
+    let accepted = tdi(&f, 9, 88, true);
+    let prepared = policy.prepare(&mut f.io, accepted, block()).unwrap();
+    assert_eq!(prepared.projection().minor, 9);
+    assert_eq!(prepared.projection().file_id, Some(f.file));
+    let invocation = f.io.begin_prepared_external_file_irp(prepared).unwrap();
+    let returned = invocation.returned(ExternalFileIrpOutcome::Pending);
+    let owner = match f.io.finish_external_file_irp(returned).unwrap() {
+        ExternalFileIrpResult::Pending(owner) => owner,
+        other => panic!("{other:?}"),
+    };
+    publish_policy_completion(&mut f, &owner, NtStatus::CANCELLED, 0);
+    let completion = f
+        .io
+        .prepare_external_file_irp_completion_with_capture(owner, policy.output_capture())
+        .unwrap();
+    assert_eq!(completion.capture_len(), 88);
+}
+
 #[test]
 fn method_neither_mutable_input_is_captured_before_ack_with_zero_output_length() {
     for len in [16usize, 40, 48] {
@@ -589,7 +630,8 @@ fn explicit_policy_prepares_same_request_with_distinct_route_and_completion_capt
                 (f.driver, f.device)
             }
             ExternalFileIrpDispatchPolicy::ReadAtDevice
-            | ExternalFileIrpDispatchPolicy::ScsiAtDevice => unreachable!("read and SCSI are not in this policy list"),
+            | ExternalFileIrpDispatchPolicy::ScsiAtDevice
+            | ExternalFileIrpDispatchPolicy::TdiAtDevice => unreachable!("not in this policy list"),
         };
         assert_eq!(
             (owner.route().driver_id(), owner.route().device_id()),
