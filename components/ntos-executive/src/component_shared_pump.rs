@@ -1989,6 +1989,12 @@ unsafe fn service_autonomous_scoped(
     if runtime::running_lane() == Some(route.identity().lane) {
         return Ok(Progress::Idle);
     }
+    // Stopped inside a short internal lock, the running lane would keep every newer lane of its
+    // component waiting, and it could go on only after they had finished (#1282). The call stays
+    // retained, unentered, until the lane's next event.
+    if runtime::running_lane_holds_short_lock() {
+        return Ok(Progress::Idle);
+    }
     let Ok(owner) = retained::reserve(route) else { return Ok(Progress::Idle); };
     runtime::note_autonomous_attempt(route);
     use runtime::nested::ServiceParkOutcome;

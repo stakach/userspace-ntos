@@ -10,7 +10,8 @@
 
 use super::*;
 use nt_hosted_runtime::{admit_root_pool_lock, release_hosted_pool_lock,
-    try_acquire_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal};
+    try_acquire_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
+    HOSTED_POOL_LOCK_FREE};
 
 static ROOT_BUSY: AtomicU64 = AtomicU64::new(0);
 
@@ -77,6 +78,15 @@ pub(super) unsafe fn hosted_instance_pool_lock(exec_pool_va: u64) -> Option<Exec
 #[track_caller]
 pub(super) unsafe fn hosted_instance_pool_quiescent(exec_pool_va: u64) -> bool {
     exec_pool_va == 0 || hosted_instance_pool_lock(exec_pool_va).is_some()
+}
+
+/// Whether any thread holds the pool lock of this driver domain.
+pub(crate) unsafe fn domain_pool_locked(domain: HostedDomainIdentity) -> bool {
+    driver_instances().is_some_and(|instances| instances.iter().any(|inst| {
+        inst.used && inst.exec_pool_va != 0 && instance_domain_identity(*inst) == Some(domain)
+            && unsafe { &*((inst.exec_pool_va + COMPONENT_POOL_LOCK_OFF) as *const AtomicU64) }
+                .load(Ordering::Acquire) != HOSTED_POOL_LOCK_FREE
+    }))
 }
 
 /// Name the holder from root's own thread registry and give that exact TCB one dispatch on root's

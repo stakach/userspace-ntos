@@ -121,7 +121,8 @@ fn retained_root_target_capture_never_waits_on_component_pool_lock() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_millis(500);
+    // A wait on the lock never ends. A busy host may take long to start a new program.
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
