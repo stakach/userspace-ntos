@@ -2,10 +2,11 @@
 
 use super::*;
 use super::settlement_fault::retain_orphan;
-use hosted_file_dispatch::FileDispatchContinuation;
+use hosted_file_dispatch::{FileDispatchContinuation, KeptControl};
 use nt_types::AccessMode;
 use nt_io_manager::detached_file_irp::{
-    ExternalFileIrpBuffers, ExternalFileIrpCancelPhase, ExternalFileIrpCancelReturn,
+    ExternalFileIrpAckInvocation, ExternalFileIrpBuffers, ExternalFileIrpCancelInvocation,
+    ExternalFileIrpCancelPhase, ExternalFileIrpCancelReturn, ExternalFileIrpCopyInvocation,
     ExternalFileIrpCompletionInvocation, ExternalFileIrpCompletionReturn,
     ExternalFileIrpCopyReturn, ExternalFileIrpDispatchPolicy, ExternalFileIrpOutputCapture,
     ExternalFileIrpNoEntryReceipt, ExternalFileIrpOutcome, ExternalFileIrpRequest,
@@ -42,6 +43,23 @@ enum Payload {
     Copy(ExternalFileIrpCopyReturn),
     Cancel(ExternalFileIrpCancelReturn),
     Terminal(ExternalFileIrpTerminal),
+    /// A copy, acknowledgement or cancel whose driver has not returned yet.
+    Running(RunningControl),
+}
+
+/// A completion control kept with its backend ticket until the driver returns (#1266). The
+/// row stays in the control's flight, so nothing else is sent for the IRP meanwhile.
+enum RunningControl {
+    Copy(ExternalFileIrpCopyInvocation, nt_hosted_runtime::BackendTicket),
+    Acknowledge(ExternalFileIrpAckInvocation, nt_hosted_runtime::BackendTicket),
+    Cancel(ExternalFileIrpCancelInvocation, nt_hosted_runtime::BackendTicket),
+}
+
+impl RunningControl {
+    fn collectable(&self) -> bool {
+        let (Self::Copy(_, ticket) | Self::Acknowledge(_, ticket) | Self::Cancel(_, ticket)) = self;
+        hosted_backend_pumps::collectable(ticket)
+    }
 }
 
 #[must_use = "retain both the manager invocation and native pump continuation"]
@@ -270,7 +288,8 @@ impl Row {
 }
 
 /// Counts dispatches (#427) and acknowledgements (#1254) refused with nothing entered, for
-/// callers that retry them: a nested child refused this way is waiting, not uncertain.
+/// callers that retry them: a nested child refused this way is waiting, not uncertain. A
+/// control kept until its driver returns (#1266) waits the same way.
 static ADMISSION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// A File caller can report a certain no-entry refusal only after the prepared IRP has
@@ -898,6 +917,7 @@ pub(super) fn trace_scsi_provider_owner(phase: u64, source: u64, use_epoch: u64,
                 Some(Payload::Copy(_)) => 9, Some(Payload::Cancel(_)) => 10,
                 Some(Payload::Terminal(_)) => 11,
                 Some(Payload::Unsuspended(_)) => 12,
+                Some(Payload::Running(_)) => 13,
             };
             let authority = row.authorities.iter().find(|authority| {
                 row.primary_driver.is_some_and(|driver| driver.raw() == authority.driver_id)
@@ -3402,6 +3422,7 @@ fn trace_nested_pnp_create_owner(stage: u64, id: u64, irp: IrpId) {
         Some(Payload::Completion(_)) => 7, Some(Payload::Acknowledgement(_)) => 8,
         Some(Payload::Copy(_)) => 9, Some(Payload::Cancel(_)) => 10,
         Some(Payload::Terminal(_)) => 11, Some(Payload::Unsuspended(_)) => 12,
+        Some(Payload::Running(_)) => 13,
     };
     let pump = match owner.plain_pump.as_ref() {
         None => 0, Some(nt_hosted_runtime::KeptFilePump::Suspended(_)) => 1,
@@ -4430,7 +4451,68 @@ pub(super) fn unique_executing_device_irp_row(
     found
 }
 
+/// Keep a control whose driver has not returned. It was entered once and is never sent again;
+/// it is counted like a refusal, so a nested pass that finds it is waiting, not uncertain.
+fn keep_running(id: u64, control: RunningControl) -> nt_status::NtStatus {
+    row(id).payload = Some(Payload::Running(control));
+    ADMISSION_REFUSALS.fetch_add(1, Ordering::AcqRel);
+    nt_status::NtStatus::PENDING
+}
+
+/// Collect the row's running control, exactly once: `STATUS_PENDING` while its driver has not
+/// returned, otherwise the row continues as if the driver had answered in place.
+fn settle_running_control(id: u64) -> Result<(), nt_status::NtStatus> {
+    use hosted_backend_pumps::{collect, BackendCollected};
+    let control = match row(id).payload.take() {
+        Some(Payload::Running(control)) => control,
+        other => {
+            row(id).payload = other;
+            return Ok(());
+        }
+    };
+    match control {
+        RunningControl::Copy(invocation, ticket) => match collect(ticket) {
+            BackendCollected::Pending(ticket) =>
+                Err(keep_running(id, RunningControl::Copy(invocation, ticket))),
+            BackendCollected::Collected(result, output) =>
+                finish_copy(id, hosted_file_dispatch::copy_collected(invocation, result, &output)),
+        },
+        RunningControl::Acknowledge(invocation, ticket) => match collect(ticket) {
+            BackendCollected::Pending(ticket) =>
+                Err(keep_running(id, RunningControl::Acknowledge(invocation, ticket))),
+            BackendCollected::Collected(result, output) => {
+                // The caller's acknowledgement retires the row and takes its buffers.
+                keep(id, Payload::Acknowledgement(
+                    hosted_file_dispatch::acknowledge_collected(invocation, result, &output)));
+                Ok(())
+            }
+        },
+        RunningControl::Cancel(invocation, ticket) => match collect(ticket) {
+            BackendCollected::Pending(ticket) =>
+                Err(keep_running(id, RunningControl::Cancel(invocation, ticket))),
+            BackendCollected::Collected(result, _) => {
+                finish_cancel(id, hosted_file_dispatch::cancel_returned(invocation, result));
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Collect every control whose driver has returned, so a row whose caller is gone goes on too.
+fn settle_returned_controls() -> usize {
+    let mut settled = 0;
+    while let Some(id) = rows().iter()
+        .find(|row| matches!(&row.payload, Some(Payload::Running(control)) if control.collectable()))
+        .map(|row| row.id)
+    {
+        let _ = settle_running_control(id);
+        settled += 1;
+    }
+    settled
+}
+
 fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
+    settle_running_control(id)?;
     if row(id).flight != Flight::Idle {
         return Err(row(id)
             .blocked_status
@@ -4506,6 +4588,10 @@ pub(super) fn completion(
     })) = row(id).payload.as_ref() {
         return Ok(*terminal.completion());
     }
+    // A running copy or acknowledgement does not change the completion it works on.
+    if let (Some(Payload::Running(_)), Some(completion)) = (&row(id).payload, row(id).completion) {
+        return Ok(completion);
+    }
     ensure_completion(id)?;
     row(id)
         .completion
@@ -4542,7 +4628,14 @@ fn copy_chunk(id: u64) -> Result<(), nt_status::NtStatus> {
         }
     };
     row(id).flight = Flight::Copy;
-    let returned = hosted_file_dispatch::copy(invocation);
+    match hosted_file_dispatch::copy(invocation) {
+        KeptControl::Returned(returned) => finish_copy(id, returned),
+        KeptControl::Pending { invocation, ticket } =>
+            Err(keep_running(id, RunningControl::Copy(invocation, ticket))),
+    }
+}
+
+fn finish_copy(id: u64, returned: ExternalFileIrpCopyReturn) -> Result<(), nt_status::NtStatus> {
     match io_manager_mut().finish_external_file_irp_copy(returned) {
         Ok(completion) => {
             keep(id, Payload::Completion(completion));
@@ -4762,7 +4855,14 @@ fn acknowledge_with_buffers(irp_id: IrpId) -> Result<ExternalFileIrpBuffers, nt_
         block(id, Payload::Acknowledgement(returned), status);
         return Err(status);
     }
-    let returned = hosted_file_dispatch::acknowledge(invocation);
+    let returned = match hosted_file_dispatch::acknowledge(invocation) {
+        KeptControl::Returned(returned) => returned,
+        KeptControl::Pending { invocation, ticket } => {
+            let status = keep_running(id, RunningControl::Acknowledge(invocation, ticket));
+            trace_file_terminal_ack(9, id, irp_id, Some(status));
+            return Err(status);
+        }
+    };
     match io_manager_mut().finish_external_file_irp_completion(returned) {
         Ok((receipt, buffers)) => {
             assert!(receipt.backend_acknowledged());
@@ -4808,7 +4908,16 @@ fn cancel_queued(id: u64) -> bool {
         }
     };
     row(id).flight = Flight::Cancel;
-    let returned = hosted_file_dispatch::cancel(invocation);
+    match hosted_file_dispatch::cancel(invocation) {
+        KeptControl::Returned(returned) => finish_cancel(id, returned),
+        KeptControl::Pending { invocation, ticket } => {
+            let _ = keep_running(id, RunningControl::Cancel(invocation, ticket));
+            true
+        }
+    }
+}
+
+fn finish_cancel(id: u64, returned: ExternalFileIrpCancelReturn) -> bool {
     match io_manager_mut().finish_external_file_irp_cancel(returned) {
         Ok(result) => {
             let (retained, outcome) = result.into_parts();
@@ -4834,6 +4943,7 @@ pub(super) fn drain() -> usize {
     let _durable = crate::allocator::enter_durable();
     let mut selected = [0u64; 32];
     let now = monotonic_time_100ns();
+    let mut progress = settle_returned_controls();
     RETRY_READY.store(0, Ordering::Relaxed);
     for entry in rows().iter_mut() {
         entry.work_ready = false;
@@ -4881,7 +4991,6 @@ pub(super) fn drain() -> usize {
     );
     let count = selection.count;
     unsafe { NEXT_DRAIN_ID = selection.next_cursor };
-    let mut progress = 0;
     for id in &selected[..count] {
         let Some(irp_id) = rows()
             .iter()

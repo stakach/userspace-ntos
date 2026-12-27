@@ -713,23 +713,36 @@ fn trace_port_connect_execute(stage: u64, irp: nt_io_manager::IrpId, device: nt_
     print_str(b"\n");
 }
 
+/// Pair a control's dispatch with its invocation: finish it now, or keep both together.
+fn kept_control<I, R>(
+    invocation: I,
+    dispatch: hosted_backend_pumps::BackendDispatch,
+    finish: impl FnOnce(I, HostedIrpTransportResult) -> R,
+) -> KeptControl<I, R> {
+    match dispatch {
+        hosted_backend_pumps::BackendDispatch::Returned(result) =>
+            KeptControl::Returned(finish(invocation, result)),
+        hosted_backend_pumps::BackendDispatch::Pending(ticket) =>
+            KeptControl::Pending { invocation, ticket },
+    }
+}
+
+fn not_connected() -> hosted_backend_pumps::BackendDispatch {
+    hosted_backend_pumps::BackendDispatch::Returned(HostedIrpTransportResult::NotDispatched {
+        status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
+    })
+}
+
 pub(super) fn acknowledge(
     invocation: ExternalFileIrpAckInvocation,
-) -> ExternalFileIrpCompletionReturn {
-    let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
-    else {
-        return invocation.acknowledged(ExternalFileIrpAcknowledgement::NotEntered {
-            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-        });
+) -> KeptControl<ExternalFileIrpAckInvocation, ExternalFileIrpCompletionReturn> {
+    let dispatch = match instance_by_driver_id(invocation.route().driver_id().raw()) {
+        Some((instance_index, _)) => control_kept(
+            instance_index, invocation.irp_id(), FSD_DISPATCH_ACK_COMPLETION, 0, &mut []),
+        None => not_connected(),
     };
-    let outcome = acknowledgement_result(control(
-        instance_index,
-        invocation.irp_id(),
-        FSD_DISPATCH_ACK_COMPLETION,
-        0,
-        &mut [],
-    ));
-    invocation.acknowledged(outcome)
+    kept_control(invocation, dispatch, |invocation, result|
+        invocation.acknowledged(acknowledgement_result(result)))
 }
 
 pub(super) fn acknowledge_kept_exact(
@@ -760,20 +773,20 @@ pub(super) fn acknowledge_collected(invocation: ExternalFileIrpAckInvocation,
     invocation.acknowledged(outcome)
 }
 
-pub(super) fn cancel(invocation: ExternalFileIrpCancelInvocation) -> ExternalFileIrpCancelReturn {
-    let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
-    else {
-        return invocation.returned(ExternalFileIrpCancelOutcome::NotEntered {
-            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-        });
+pub(super) fn cancel(
+    invocation: ExternalFileIrpCancelInvocation,
+) -> KeptControl<ExternalFileIrpCancelInvocation, ExternalFileIrpCancelReturn> {
+    let dispatch = match instance_by_driver_id(invocation.route().driver_id().raw()) {
+        Some((instance_index, _)) => control_kept(
+            instance_index, invocation.irp_id(), FSD_DISPATCH_CANCEL_IRP, 0, &mut []),
+        None => not_connected(),
     };
-    let result = control(
-        instance_index,
-        invocation.irp_id(),
-        FSD_DISPATCH_CANCEL_IRP,
-        0,
-        &mut [],
-    );
+    kept_control(invocation, dispatch, cancel_returned)
+}
+
+pub(super) fn cancel_returned(
+    invocation: ExternalFileIrpCancelInvocation, result: HostedIrpTransportResult,
+) -> ExternalFileIrpCancelReturn {
     let outcome = match result {
         HostedIrpTransportResult::NotDispatched { status } => {
             ExternalFileIrpCancelOutcome::NotEntered { status }
@@ -834,19 +847,21 @@ fn copy_operation(invocation: &ExternalFileIrpCopyInvocation) -> u64 {
     }
 }
 
-pub(super) fn copy(mut invocation: ExternalFileIrpCopyInvocation) -> ExternalFileIrpCopyReturn {
-    let Some((instance_index, _)) = instance_by_driver_id(invocation.route().driver_id().raw())
-    else {
-        return invocation.returned(ExternalFileIrpCopyOutcome::NotEntered {
-            status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-        });
-    };
+pub(super) fn copy(
+    mut invocation: ExternalFileIrpCopyInvocation,
+) -> KeptControl<ExternalFileIrpCopyInvocation, ExternalFileIrpCopyReturn> {
     let irp_id = invocation.irp_id();
     let offset = invocation.offset() as u64;
     let operation = copy_operation(&invocation);
-    let result = control(instance_index, irp_id, operation, offset, invocation.staging_mut());
-    let requested_len = invocation.requested_len();
-    invocation.returned(copy_outcome(result, requested_len))
+    let dispatch = match instance_by_driver_id(invocation.route().driver_id().raw()) {
+        Some((instance_index, _)) =>
+            control_kept(instance_index, irp_id, operation, offset, invocation.staging_mut()),
+        None => not_connected(),
+    };
+    kept_control(invocation, dispatch, |invocation, result| {
+        let requested_len = invocation.requested_len();
+        invocation.returned(copy_outcome(result, requested_len))
+    })
 }
 
 /// The canonical invocation and its move-only native continuation must stay
@@ -968,56 +983,9 @@ fn finish_source_create_ack(instance_index: usize, irp_id: IrpId, result: &Hoste
     }
 }
 
-pub(super) fn control(
-    instance_index: usize,
-    irp_id: IrpId,
-    operation: u64,
-    offset: u64,
-    output: &mut [u8],
-) -> HostedIrpTransportResult {
-    let storage_instance = match control_storage(instance_index, irp_id, operation) {
-        Ok(storage_instance) => storage_instance,
-        Err(refused) => return refused,
-    };
-    let mutable_probe = matches!(operation,
-        FSD_DISPATCH_COPY_MUTABLE_INPUT | FSD_DISPATCH_ACK_COMPLETION);
-    let probe_stage = if operation == FSD_DISPATCH_COPY_MUTABLE_INPUT { 20 } else { 22 };
-    if mutable_probe {
-        trace_mutable_control_probe(
-            probe_stage, irp_id, instance_index, storage_instance as u64, None,
-        );
-    }
-    let result = unsafe {
-        let caller = crate::initial_system_driver_caller();
-        dispatch_irp_for_instance_exact(
-            storage_instance,
-            operation,
-            0,
-            0,
-            irp_id.raw(),
-            0,
-            offset,
-            0,
-            0,
-            None,
-            &[],
-            output,
-            caller,
-        )
-    }
-    .unwrap_or(HostedIrpTransportResult::NotDispatched {
-        status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-    });
-    if mutable_probe {
-        trace_mutable_control_probe(
-            probe_stage + 1, irp_id, instance_index, storage_instance as u64, Some(&result),
-        );
-    }
-    control_tail(instance_index, irp_id, operation).finish_returned(result)
-}
-
-/// [`control`] for a caller whose row keeps a ticket (#420): an unfinished pump with no lane
-/// to keep it stays kept with its ACK tail, and the row's next turn collects the true result.
+/// A completion-storage control for a caller whose row keeps a ticket (#420): an unfinished
+/// pump with no lane to keep it stays kept with its ACK tail, and the row's next turn collects
+/// the true result.
 pub(super) fn control_kept(
     instance_index: usize,
     irp_id: IrpId,
