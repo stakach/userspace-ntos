@@ -770,7 +770,7 @@ pub(super) unsafe fn vm_fault(
                         print_str(b" [unavailable]");
                         break;
                     };
-                    let is_ntdll = v >= 0x0000_0100_0000_0000 && v < 0x0000_0100_0100_0000;
+                    let is_ntdll = v >= NTDLL_BASE && v < nt_executive_layout::client::NTDLL.end();
                     // Widen to ALL mapped DLLs (0x8000_0000..0x8300_0000 covers rpcrt4/lsasrv/…)
                     // + hosted image/env pointers so the immediate rpcrt4/lsasrv caller +
                     // the heap/env dispatch object are captured.

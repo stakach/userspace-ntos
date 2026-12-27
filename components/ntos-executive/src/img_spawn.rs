@@ -930,12 +930,10 @@ pub(crate) fn validate_hosted_main_image_layout(
         base.checked_add(size).is_none_or(|end| base < layout.end() && layout.base() < end)
     };
     if overlaps(WORK_CLUSTER_BASE, 0x20_0000)
+        || (setup_env && nt_executive_layout::client::SYSTEM_RESERVED.iter()
+            .any(|region| overlaps(region.base, region.len)))
         || ntdll.is_some_and(|(base, size)| overlaps(base, size))
-        || (setup_env && (overlaps(KUSER_VA, 0x1000)
-            || overlaps(HOSTED_CLIENT_ENV_BASE, 0x20_0000)
-            || overlaps(HOSTED_MAIN_STACK_ALLOCATION_BASE,
-                STACK_BASE + STACK_FRAMES * 0x1000 - HOSTED_MAIN_STACK_ALLOCATION_BASE)
-            || overlaps(TP_WORKER_SLOT0_REGION_BASE, TP_WORKER_SLOT_COUNT as u64 * TP_WORKER_EXEC_STRIDE)))
+        || (setup_env && overlaps(KUSER_VA, 0x1000))
     {
         return Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES);
     }
