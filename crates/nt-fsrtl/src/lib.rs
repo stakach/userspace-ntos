@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod byte_range;
 pub mod ecp;
+pub mod file_lock;
 pub mod filter_context;
 mod list;
 mod locked_slot;
