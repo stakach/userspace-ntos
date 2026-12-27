@@ -13,6 +13,8 @@ use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use nt_fsrtl::notify::ChangeRecords;
+
 use crate::{
     STATUS_CANCELLED, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER, STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR, STATUS_SUCCESS,
@@ -37,8 +39,6 @@ pub const FILE_ACTION_REMOVED: u32 = 0x0000_0002;
 pub const FILE_ACTION_MODIFIED: u32 = 0x0000_0003;
 pub const FILE_ACTION_RENAMED_OLD_NAME: u32 = 0x0000_0004;
 pub const FILE_ACTION_RENAMED_NEW_NAME: u32 = 0x0000_0005;
-
-const FILE_NOTIFY_INFORMATION_NAME_OFFSET: usize = 12;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DirectoryNotifyId(u64);
@@ -96,7 +96,7 @@ struct DirectoryWatcher<C> {
 struct ChangeBuffer {
     capacity: usize,
     bytes: Vec<u8>,
-    last_record: usize,
+    records: ChangeRecords,
     /// A change did not fit. The caller has to list the directory again.
     overflowed: bool,
 }
@@ -114,29 +114,19 @@ impl ChangeBuffer {
     }
 
     fn try_append(&mut self, action: u32, name: &str) -> Option<()> {
-        let name_length = name.encode_utf16().count().checked_mul(2)?;
-        let start = self.bytes.len().checked_next_multiple_of(4)?;
-        let end = start.checked_add(FILE_NOTIFY_INFORMATION_NAME_OFFSET)?.checked_add(name_length)?;
+        let end = self.records.end_with(name.encode_utf16().count())?;
         if end > self.capacity {
             return None;
         }
         self.bytes.try_reserve(end - self.bytes.len()).ok()?;
-        if start != 0 {
-            let link = ((start - self.last_record) as u32).to_le_bytes();
-            self.bytes[self.last_record..self.last_record + 4].copy_from_slice(&link);
-        }
-        self.bytes.resize(start + 4, 0);
-        self.bytes.extend_from_slice(&action.to_le_bytes());
-        self.bytes.extend_from_slice(&(name_length as u32).to_le_bytes());
-        self.bytes.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
-        self.last_record = start;
-        Some(())
+        self.bytes.resize(end, 0);
+        self.records.append(&mut self.bytes, action, name.encode_utf16()).then_some(())
     }
 
     /// Everything kept so far, as the result of a request with room for `length` bytes.
     fn take(&mut self, length: u32) -> (u32, Vec<u8>) {
         let bytes = core::mem::take(&mut self.bytes);
-        self.last_record = 0;
+        self.records = ChangeRecords::default();
         if core::mem::take(&mut self.overflowed) || bytes.len() > length as usize {
             (STATUS_NOTIFY_ENUM_DIR, Vec::new())
         } else {
@@ -264,7 +254,7 @@ impl<C> DirectoryNotifyTable<C> {
             changes: ChangeBuffer {
                 capacity: buffer_length as usize,
                 bytes: Vec::new(),
-                last_record: 0,
+                records: ChangeRecords::default(),
                 overflowed: false,
             },
             waiting: VecDeque::new(),

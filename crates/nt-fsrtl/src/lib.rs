@@ -17,6 +17,7 @@ pub mod filter_context;
 mod list;
 mod locked_slot;
 pub mod name_expression;
+pub mod notify;
 pub mod tunnel;
 pub use locked_slot::with_locked_slot;
 

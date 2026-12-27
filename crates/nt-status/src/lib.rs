@@ -79,6 +79,7 @@ statuses! {
     TIMEOUT = 0x0000_0102u32;
     /// The operation is pending / asynchronous.
     PENDING = 0x0000_0103u32;
+    NOTIFY_CLEANUP = 0x0000_010Bu32;
     /// The I/O manager must restart name resolution using the driver's reparse target.
     REPARSE = 0x0000_0104u32;
     /// A completion routine retained ownership of the IRP and stopped unwinding.
