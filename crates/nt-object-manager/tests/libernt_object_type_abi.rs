@@ -53,7 +53,7 @@ fn dxg_initializer_flags_and_delete_callback_are_decoded_without_old_byte_fields
     assert!(initializer.use_default_object());
     assert!(initializer.security_required());
     assert_eq!(initializer.methods[3], 0x1122_3344_5566_7788);
-    assert!(initializer.supports_hosted_delete());
+    assert!(initializer.supports_hosted_callbacks());
 }
 
 #[test]
@@ -63,8 +63,24 @@ fn initializer_with_unimplemented_callbacks_or_wait_policy_is_not_admitted() {
     raw[0x48..0x50].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
     let mut initializer = unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<ObjectTypeInitializer>()) };
     initializer.object_type_flags = 1 << 6; // SupportsObjectCallbacks
-    assert!(!initializer.supports_hosted_delete());
+    assert!(!initializer.supports_hosted_callbacks());
     initializer.object_type_flags = 0;
     initializer.wait_object_flag_mask = 1;
-    assert!(!initializer.supports_hosted_delete());
+    assert!(!initializer.supports_hosted_callbacks());
+}
+
+/// fltmgr's port types: both callbacks, a default object and security.
+#[test]
+fn an_initializer_with_a_close_routine_is_admitted() {
+    let mut raw = [0u8; 0x78];
+    raw[0..2].copy_from_slice(&0x78u16.to_le_bytes());
+    raw[2..4].copy_from_slice(&((1u16 << 2) | (1u16 << 3)).to_le_bytes());
+    raw[0x40..0x48].copy_from_slice(&0x1122_3344_0000_1000u64.to_le_bytes());
+    let read = |raw: &[u8; 0x78]| unsafe {
+        core::ptr::read_unaligned(raw.as_ptr().cast::<ObjectTypeInitializer>()) };
+    assert!(!read(&raw).supports_hosted_callbacks(), "nothing would release the object");
+    raw[0x48..0x50].copy_from_slice(&0x1122_3344_0000_2000u64.to_le_bytes());
+    assert!(read(&raw).supports_hosted_callbacks());
+    raw[0x38..0x40].copy_from_slice(&0x1122_3344_0000_3000u64.to_le_bytes());
+    assert!(!read(&raw).supports_hosted_callbacks(), "no one calls an open routine");
 }

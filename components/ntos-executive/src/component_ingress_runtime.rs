@@ -1219,6 +1219,27 @@ pub(crate) unsafe fn running_lane_holds_short_lock() -> bool {
     }
 }
 
+static mut UNPAUSED_LANE: Option<nt_component_suspension::LaneHandle> = None;
+
+/// Names the lane of a pump that nothing could resume after a pause (#1306). The pump is short
+/// and waits for no other driver, so the calls of other threads can wait for its end.
+#[must_use = "the lane is named while this lives"]
+pub(crate) struct UnpausedLane(Option<nt_component_suspension::LaneHandle>);
+
+impl UnpausedLane {
+    pub(crate) unsafe fn enter(lane: nt_component_suspension::LaneHandle) -> Self {
+        Self(core::ptr::replace(core::ptr::addr_of_mut!(UNPAUSED_LANE), Some(lane)))
+    }
+}
+
+impl Drop for UnpausedLane {
+    fn drop(&mut self) { unsafe { UNPAUSED_LANE = self.0; } }
+}
+
+pub(crate) unsafe fn running_lane_may_not_pause() -> bool {
+    lanes().running().is_some_and(|lane| UNPAUSED_LANE == Some(lane))
+}
+
 /// Read-only wake hint for a stopped bootstrap worker. A cleared running lane alone is not
 /// enough: an entered terminal owner can still hold execution. Admission remains authoritative.
 pub(crate) unsafe fn bootstrap_retry_ready_edge() -> Option<u64> {

@@ -34,6 +34,8 @@ impl DynamicTypeOwner {
 pub struct DynamicTypeDefinition {
     pub name: Vec<u16>,
     pub delete_procedure: u64,
+    /// Called after a handle is gone; zero when the type has no such routine.
+    pub close_procedure: u64,
     pub invalid_attributes: u32,
     pub generic_mapping: [u32; 4],
     pub valid_access_mask: u32,
@@ -72,8 +74,17 @@ pub struct DynamicHandleOwner {
     pub creation_sequence: u64,
 }
 
+/// The routine of its type that an object is due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DynamicDeleteTicket {
+pub enum DynamicCallback {
+    /// This process closed its handle. An object gets only one handle, so this is also the last.
+    Close(DynamicHandleOwner),
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicCallbackTicket {
+    pub kind: DynamicCallback,
     pub owner: DynamicTypeOwner,
     pub callback: u64,
     pub object: u64,
@@ -81,7 +92,7 @@ pub struct DynamicDeleteTicket {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DynamicDeleteClaimError {
+pub enum DynamicCallbackClaimError {
     DestinationOccupied,
     NotReady,
 }
@@ -97,7 +108,30 @@ struct ObjectRow {
     creator_reference: bool,
     handle: Option<(DynamicHandleOwner, u64)>,
     borrowed_references: u64,
-    in_flight: bool,
+    /// The process whose closed handle the type's CloseProcedure has not been told about.
+    closed_by: Option<DynamicHandleOwner>,
+    in_flight: Option<DynamicCallback>,
+}
+
+impl ObjectRow {
+    /// Once DeleteProcedure has started, nobody may find or use the object.
+    fn deleting(&self) -> bool { self.in_flight == Some(DynamicCallback::Delete) }
+
+    fn due(&self) -> Option<DynamicCallback> {
+        if self.in_flight.is_some() { return None; }
+        if let Some(process) = self.closed_by { return Some(DynamicCallback::Close(process)); }
+        (!self.creator_reference && self.handle.is_none() && self.borrowed_references == 0)
+            .then_some(DynamicCallback::Delete)
+    }
+}
+
+impl RegisteredType {
+    fn routine(&self, kind: DynamicCallback) -> u64 {
+        match kind {
+            DynamicCallback::Close(_) => self.definition.close_procedure,
+            DynamicCallback::Delete => self.definition.delete_procedure,
+        }
+    }
 }
 
 /// A memory-only type and delete-callback ledger. Actual `OBJECT_TYPE` memory, object bodies,
@@ -121,6 +155,8 @@ impl HostedDynamicTypeRegistry {
         definition: DynamicTypeDefinition,
     ) -> Result<DynamicTypeId, NtStatus> {
         if !owner.contains_callback(definition.delete_procedure)
+            || (definition.close_procedure != 0
+                && !owner.contains_callback(definition.close_procedure))
             || definition.name.is_empty()
             || definition.name.len() > (u16::MAX as usize / 2)
             || definition.name.contains(&0)
@@ -171,7 +207,8 @@ impl HostedDynamicTypeRegistry {
             creator_reference: true,
             handle: None,
             borrowed_references: 0,
-            in_flight: false,
+            closed_by: None,
+            in_flight: None,
         });
         self.next_object = next;
         Ok(lease)
@@ -181,20 +218,20 @@ impl HostedDynamicTypeRegistry {
     /// previous lease because generations are never reused.
     pub fn object_for_body(&self, body: u64, generation: u64) -> Option<DynamicObjectLease> {
         self.objects.iter().find(|row| {
-            row.lease.body == body && row.lease.generation == generation && !row.in_flight
+            row.lease.body == body && row.lease.generation == generation && !row.deleting()
         }).map(|row| row.lease)
     }
 
     pub fn object_for_handle(
         &self, owner: DynamicHandleOwner, handle: u64,
     ) -> Option<DynamicObjectLease> {
-        self.objects.iter().find(|row| row.handle == Some((owner, handle)) && !row.in_flight)
+        self.objects.iter().find(|row| row.handle == Some((owner, handle)) && !row.deleting())
             .map(|row| row.lease)
     }
 
     pub fn pending_object_for_body(&self, body: u64) -> Option<DynamicObjectLease> {
         self.objects.iter().find(|row| {
-            row.lease.body == body && row.creator_reference && !row.in_flight
+            row.lease.body == body && row.creator_reference && !row.deleting()
         }).map(|row| row.lease)
     }
 
@@ -213,7 +250,7 @@ impl HostedDynamicTypeRegistry {
         }
         let row = self.objects.iter_mut().find(|row| row.lease == lease)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if !row.creator_reference || row.in_flight {
+        if !row.creator_reference || row.deleting() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         row.handle = Some((owner, handle));
@@ -226,7 +263,7 @@ impl HostedDynamicTypeRegistry {
     pub fn fail_insert(&mut self, lease: DynamicObjectLease) -> Result<(), NtStatus> {
         let row = self.objects.iter_mut().find(|row| row.lease == lease)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if !row.creator_reference || row.in_flight {
+        if !row.creator_reference || row.deleting() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         row.creator_reference = false;
@@ -252,10 +289,9 @@ impl HostedDynamicTypeRegistry {
     }
 
     pub fn close_handle(&mut self, owner: DynamicHandleOwner, handle: u64) -> Result<(), NtStatus> {
-        let row = self.objects.iter_mut().find(|row| row.handle == Some((owner, handle)))
-            .ok_or(NtStatus::INVALID_HANDLE)?;
-        row.handle = None;
-        Ok(())
+        let lease = self.objects.iter().find(|row| row.handle == Some((owner, handle)))
+            .ok_or(NtStatus::INVALID_HANDLE)?.lease;
+        self.close_removed_object(lease)
     }
 
     /// Process rundown has already removed this exact generation from its canonical table.
@@ -263,17 +299,17 @@ impl HostedDynamicTypeRegistry {
     pub fn close_removed_object(&mut self, lease: DynamicObjectLease) -> Result<(), NtStatus> {
         let row = self.objects.iter_mut().find(|row| row.lease == lease)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if row.handle.is_none() || row.in_flight {
-            return Err(NtStatus::INVALID_HANDLE);
-        }
-        row.handle = None;
+        let ty = self.types.iter().find(|ty| ty.id == lease.type_id)
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        let (process, _) = row.handle.take().ok_or(NtStatus::INVALID_HANDLE)?;
+        if ty.definition.close_procedure != 0 { row.closed_by = Some(process); }
         Ok(())
     }
 
     pub fn dereference_object(&mut self, lease: DynamicObjectLease) -> Result<(), NtStatus> {
         let row = self.objects.iter_mut().find(|row| row.lease == lease)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if row.borrowed_references == 0 || row.in_flight {
+        if row.borrowed_references == 0 || row.deleting() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         row.borrowed_references -= 1;
@@ -281,22 +317,22 @@ impl HostedDynamicTypeRegistry {
     }
 
     pub fn borrowed_references(&self, lease: DynamicObjectLease) -> Option<u64> {
-        self.objects.iter().find(|row| row.lease == lease && !row.in_flight)
+        self.objects.iter().find(|row| row.lease == lease && !row.deleting())
             .map(|row| row.borrowed_references)
     }
 
-    /// Claim the delete callback once the creator, handle, and borrowed references are all gone.
+    /// Claim the routine the object is due: CloseProcedure for a closed handle, and
+    /// DeleteProcedure once the creator, handle, and borrowed references are all gone.
     /// An uncertain call remains in flight and cannot be retried.
-    pub fn take_delete(&mut self, lease: DynamicObjectLease) -> Option<DynamicDeleteTicket> {
-        let row = self.objects.iter_mut().find(|row| {
-            row.lease == lease && !row.creator_reference && row.handle.is_none()
-                && row.borrowed_references == 0 && !row.in_flight
-        })?;
+    pub fn take_callback(&mut self, lease: DynamicObjectLease) -> Option<DynamicCallbackTicket> {
+        let row = self.objects.iter_mut().find(|row| row.lease == lease)?;
+        let kind = row.due()?;
         let ty = self.types.iter().find(|ty| ty.id == lease.type_id)?;
-        row.in_flight = true;
-        Some(DynamicDeleteTicket {
+        row.in_flight = Some(kind);
+        Some(DynamicCallbackTicket {
+            kind,
             owner: ty.owner,
-            callback: ty.definition.delete_procedure,
+            callback: ty.routine(kind),
             object: lease.body,
             lease,
         })
@@ -304,29 +340,26 @@ impl HostedDynamicTypeRegistry {
 
     /// Claim only into a caller-owned durable destination. An occupied destination must
     /// refuse before changing the registry, so a previous callback ticket cannot be lost.
-    pub fn take_delete_into(
+    pub fn take_callback_into(
         &mut self,
         lease: DynamicObjectLease,
-        destination: &mut Option<DynamicDeleteTicket>,
-    ) -> Result<(), DynamicDeleteClaimError> {
+        destination: &mut Option<DynamicCallbackTicket>,
+    ) -> Result<(), DynamicCallbackClaimError> {
         if destination.is_some() {
-            return Err(DynamicDeleteClaimError::DestinationOccupied);
+            return Err(DynamicCallbackClaimError::DestinationOccupied);
         }
-        let ticket = self.take_delete(lease).ok_or(DynamicDeleteClaimError::NotReady)?;
+        let ticket = self.take_callback(lease).ok_or(DynamicCallbackClaimError::NotReady)?;
         *destination = Some(ticket);
         Ok(())
     }
 
     /// The object rows are the durable pending queue. Claim only after a delivery lane is ready.
-    pub fn next_ready_delete(&self) -> Option<DynamicObjectLease> {
-        self.objects.iter().find(|row| {
-            !row.creator_reference && row.handle.is_none()
-                && row.borrowed_references == 0 && !row.in_flight
-        }).map(|row| row.lease)
+    pub fn next_ready_callback(&self) -> Option<DynamicObjectLease> {
+        self.objects.iter().find(|row| row.due().is_some()).map(|row| row.lease)
     }
 
     pub fn lease_for_live_body(&self, body: u64) -> Option<DynamicObjectLease> {
-        self.objects.iter().find(|row| row.lease.body == body && !row.in_flight)
+        self.objects.iter().find(|row| row.lease.body == body && !row.deleting())
             .map(|row| row.lease)
     }
 
@@ -340,19 +373,27 @@ impl HostedDynamicTypeRegistry {
 
 
     /// Called only after the native provider callback has definitely returned. The type itself
-    /// remains registered and continues to retain the provider image.
-    pub fn complete_delete(&mut self, ticket: DynamicDeleteTicket) -> Result<(), NtStatus> {
-        let position = self.objects.iter().position(|row| row.lease == ticket.lease && row.in_flight)
+    /// remains registered and continues to retain the provider image. True says that the object
+    /// is gone and its body may be freed.
+    pub fn complete_callback(&mut self, ticket: DynamicCallbackTicket) -> Result<bool, NtStatus> {
+        let position = self.objects.iter()
+            .position(|row| row.lease == ticket.lease && row.in_flight == Some(ticket.kind))
             .ok_or(NtStatus::INVALID_PARAMETER)?;
         let ty = self.types.iter().find(|ty| ty.id == ticket.lease.type_id)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
         if ticket.owner != ty.owner
-            || ticket.callback != ty.definition.delete_procedure
+            || ticket.callback != ty.routine(ticket.kind)
             || ticket.object != ticket.lease.body
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        self.objects.remove(position);
-        Ok(())
+        if ticket.kind == DynamicCallback::Delete {
+            self.objects.remove(position);
+            return Ok(true);
+        }
+        let row = &mut self.objects[position];
+        row.closed_by = None;
+        row.in_flight = None;
+        Ok(false)
     }
 }

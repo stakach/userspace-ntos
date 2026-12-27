@@ -31,6 +31,7 @@ fn register_type(registry: &mut HostedDynamicTypeRegistry) -> nt_object_manager:
         DynamicTypeDefinition {
             name: "DxgkSharedResource".encode_utf16().collect(),
             delete_procedure: owner.image_base + 0x1234,
+            close_procedure: 0,
             invalid_attributes: 0x100,
             generic_mapping: [0x20000, 0x20001, 0x20000, 0x1f0001],
             valid_access_mask: 0x1f0001,
@@ -51,16 +52,16 @@ fn insert_transfers_the_creator_reference_to_a_real_handle() {
     let process = handle_owner(4, 7);
     let object = registry.publish_object(ty, body).unwrap();
 
-    assert!(registry.take_delete(object).is_none(), "creator still owns the body");
+    assert!(registry.take_callback(object).is_none(), "creator still owns the body");
     registry.insert_object(object, process, handle).unwrap();
-    assert!(registry.take_delete(object).is_none(), "handle now owns the body");
+    assert!(registry.take_callback(object).is_none(), "handle now owns the body");
     registry.close_handle(process, handle).unwrap();
 
-    let ticket = registry.take_delete(object).expect("last handle schedules deletion");
+    let ticket = registry.take_callback(object).expect("last handle schedules deletion");
     assert_eq!(ticket.object, body);
     assert_eq!(ticket.owner, owner());
-    assert!(registry.take_delete(object).is_none(), "callback may start only once");
-    registry.complete_delete(ticket).unwrap();
+    assert!(registry.take_callback(object).is_none(), "callback may start only once");
+    registry.complete_callback(ticket).unwrap();
 }
 
 #[test]
@@ -70,11 +71,11 @@ fn failed_insertion_consumes_the_creator_and_schedules_the_type_delete() {
     let object = registry.publish_object(ty, 0xFFFF_9000_0000_2000).unwrap();
 
     registry.fail_insert(object).unwrap();
-    let ticket = registry.take_delete(object).expect("failure still releases dxgkrnl Resource");
+    let ticket = registry.take_callback(object).expect("failure still releases dxgkrnl Resource");
     assert_eq!(ticket.callback, owner().image_base + 0x1234);
     assert!(registry.fail_insert(object).is_err(), "creator reference is already consumed");
-    assert!(registry.take_delete(object).is_none(), "delete callback is already in flight");
-    registry.complete_delete(ticket).unwrap();
+    assert!(registry.take_callback(object).is_none(), "delete callback is already in flight");
+    registry.complete_callback(ticket).unwrap();
 }
 
 #[test]
@@ -84,6 +85,7 @@ fn typed_reference_outlives_handle_close_and_rejects_wrong_type() {
     let other = registry.register(owner(), DynamicTypeDefinition {
         name: "OtherType".encode_utf16().collect(),
         delete_procedure: owner().image_base + 0x5678,
+        close_procedure: 0,
         invalid_attributes: 0,
         generic_mapping: [0; 4],
         valid_access_mask: 0,
@@ -101,11 +103,11 @@ fn typed_reference_outlives_handle_close_and_rejects_wrong_type() {
     assert!(registry.reference_handle(process, handle, other).is_err());
     assert_eq!(registry.reference_handle(process, handle, ty).unwrap(), object);
     registry.close_handle(process, handle).unwrap();
-    assert!(registry.take_delete(object).is_none(), "typed reference retains the body");
+    assert!(registry.take_callback(object).is_none(), "typed reference retains the body");
     registry.dereference_object(object).unwrap();
-    let ticket = registry.take_delete(object).expect("last reference schedules deletion");
+    let ticket = registry.take_callback(object).expect("last reference schedules deletion");
     assert_eq!(ticket.object, body);
-    registry.complete_delete(ticket).unwrap();
+    registry.complete_callback(ticket).unwrap();
 }
 
 #[test]

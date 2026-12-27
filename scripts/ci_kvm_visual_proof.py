@@ -1021,7 +1021,11 @@ def _desktop_wallpaper_pixel(rgb):
 
 
 def prove_start_menu_dismissed(image):
-    """Prove the pinned desktop is visible across both former Start panels."""
+    """Prove the pinned desktop is visible across both former Start panels.
+
+    The startup console can open while the menu closes and then stays over the upper
+    rows. Its own client area there also shows that the menu is gone.
+    """
     image = Path(image)
     try:
         digest = hashlib.sha256(image.read_bytes()).hexdigest()
@@ -1034,9 +1038,22 @@ def prove_start_menu_dismissed(image):
                            image_name=image.name, image_sha256=digest, fatal=True)
     # Interior desktop points avoid icon rows and cover both halves of every
     # observed menu position, including the clipped upper-menu failure.
-    samples = [(y * width + x) * 3 for x in (150, 200, 300, 380)
-               for y in (300, 400, 500, 600, 650, 706)]
-    passed = all(_desktop_wallpaper_pixel(pixels[offset:offset + 3]) for offset in samples)
+    left, right = (150, 200), (300, 380)
+    surface = _foreground_console_samples(width, pixels)
+    console = surface is not None and _black_console_client(pixels, surface[1])
+
+    def desktop_visible(y, columns):
+        return all(_desktop_wallpaper_pixel(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                   for x in columns)
+
+    def console_visible(y):
+        # One of the two points in each panel may lie on a printed character.
+        return console and all(any(_black_console_client(pixels, ((y * width + x) * 3,))
+                                   for x in columns) for columns in (left, right))
+
+    passed = (all(desktop_visible(y, left + right) for y in (500, 600, 650, 706))
+              and all(desktop_visible(y, left + right) or console_visible(y)
+                      for y in (300, 400)))
     return VisualProof(passed, error="" if passed else "Start menu dismissal unproved",
                        image_name=image.name, image_sha256=digest)
 

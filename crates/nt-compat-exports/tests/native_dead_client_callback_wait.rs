@@ -100,6 +100,10 @@ static mut USER_CALLBACK_CURRENT_DISPATCH: DispatchContext = DispatchContext { d
 /// Dispatches whose lane still runs or waits.
 static mut BUSY: Vec<u64> = Vec::new();
 static mut WAITS: Vec<u64> = Vec::new();
+/// Dispatches whose lane is lent to a nested provider when the callback fails.
+static mut LENT: Vec<u64> = Vec::new();
+/// Dispatches that wait for one of their own services when the callback fails.
+static mut SERVED: Vec<u64> = Vec::new();
 static mut EVENTS: Vec<String> = Vec::new();
 fn event(text: String) { unsafe { EVENTS.push(text) } }
 
@@ -130,7 +134,8 @@ unsafe fn release_dispatch_output_stage(dispatch: DispatchContext) {
     event(format!("release {}", dispatch.dispatch_id)) }
 mod spawn_hosts {
     pub struct PumpResult { pub completed: bool, pub callback_suspended: bool, pub status: i32,
-        pub lpc_wait_suspended: bool, pub provider_wait_capture_refusal: Option<()>, pub wait: Option<u64> }
+        pub lpc_wait_suspended: bool, pub provider_wait_capture_refusal: Option<()>, pub wait: Option<u64>,
+        pub service_wait_yield: Option<u64>, pub nested_restore_yield: Option<()>, pub nested_restore_quarantined: Option<()> }
     impl PumpResult { pub fn provider_wait_request(&self) -> Option<u64> { self.wait } }
 }
 unsafe fn resume_suspended_user_callback_component(request: nt_user_callback::CallbackHeader,
@@ -138,15 +143,32 @@ unsafe fn resume_suspended_user_callback_component(request: nt_user_callback::Ca
     -> spawn_hosts::PumpResult
 {
     let waits = WAITS.contains(&request.dispatch_id);
-    if waits { BUSY.push(request.dispatch_id); }
-    spawn_hosts::PumpResult { completed: !waits, callback_suspended: false,
-        status: if waits { 0x103 } else { 0 }, lpc_wait_suspended: false,
+    let lent = LENT.contains(&request.dispatch_id);
+    let serves = SERVED.contains(&request.dispatch_id);
+    if waits || lent || serves { BUSY.push(request.dispatch_id); }
+    spawn_hosts::PumpResult { completed: !waits && !lent && !serves, callback_suspended: false,
+        service_wait_yield: serves.then_some(request.dispatch_id),
+        nested_restore_yield: lent.then_some(()), nested_restore_quarantined: None,
+        status: if waits || lent { 0x103 } else { 0 }, lpc_wait_suspended: false,
         provider_wait_capture_refusal: None, wait: waits.then_some(request.dispatch_id) }
 }
 #[derive(Clone, Copy)] struct PendingProviderWaitDispatch { request: u64, dispatch: DispatchContext,
     client: Win32kClientContext, shared_resume: Option<()>, nested_user_callback: bool,
     arg_snapshot_len: u32, arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES] }
 #[derive(Clone, Copy)] struct PendingLpcWaitDispatch;
+#[derive(Clone, Copy)] enum DirectSourcePageRestore { None }
+#[derive(Clone, Copy)] struct Snapshot { dispatch: DispatchContext, token: u64 }
+#[derive(Clone, Copy)] struct PendingServiceWaitDispatch { direct_page_restore: DirectSourcePageRestore,
+    yielded: u64, snapshot: Snapshot }
+unsafe fn capture_callback_pump(_: &spawn_hosts::PumpResult, dispatch: DispatchContext,
+    _: Win32kClientContext, token: u64, _: u32, _: [u8; COMPLETED_ARG_SNAPSHOT_BYTES]) -> Snapshot {
+    Snapshot { dispatch, token } }
+#[derive(Clone, Copy)] struct PendingNestedRestoreDispatch { dispatch: DispatchContext, token: u64,
+    nested: bool }
+unsafe fn capture_callback_nested_restore(_: &spawn_hosts::PumpResult, dispatch: DispatchContext,
+    _: Win32kClientContext, token: u64, nested: bool, _: u32,
+    _: [u8; COMPLETED_ARG_SNAPSHOT_BYTES]) -> PendingNestedRestoreDispatch {
+    PendingNestedRestoreDispatch { dispatch, token, nested } }
 unsafe fn try_capture_exact_shared_resume_snapshot(_: DispatchContext, _: Win32kClientContext) -> Option<()> { Some(()) }
 unsafe fn capture_lpc_wait_repark(_: DispatchContext, _: Win32kClientContext, _: bool, _: u32,
     _: [u8; COMPLETED_ARG_SNAPSHOT_BYTES]) -> Option<PendingLpcWaitDispatch> { None }
@@ -155,7 +177,19 @@ mod service_sec_image {
     pub static mut ROOM: bool = true;
     pub unsafe fn reserve_wait_record() -> Option<Record> { ROOM.then_some(Record) }
     pub unsafe fn retain_dead_client_wait(wait: crate::DispatcherWait, token: u64, _: Record) {
-        let crate::DispatcherWait::Provider(wait) = wait else { panic!("another wait") };
+        let wait = match wait {
+            crate::DispatcherWait::Provider(wait) => wait,
+            crate::DispatcherWait::NestedRestore(wait) => {
+                assert_eq!(wait.token, token);
+                return crate::event(format!("lent {} token {token} nested {}",
+                    wait.dispatch.dispatch_id, wait.nested));
+            }
+            crate::DispatcherWait::Service(wait) => {
+                assert_eq!((wait.snapshot.token, wait.yielded), (token, wait.snapshot.dispatch.dispatch_id));
+                return crate::event(format!("serve {} token {token}", wait.yielded));
+            }
+            _ => panic!("another wait"),
+        };
         crate::event(format!("keep {} token {token} nested {} args {:?}", wait.dispatch.dispatch_id,
             wait.nested_user_callback, &wait.arg_snapshot[..wait.arg_snapshot_len as usize]));
     }
@@ -168,7 +202,7 @@ unsafe fn world(frames: &[(u32, u64)], waits: &[u64]) {
         request: nt_user_callback::CallbackHeader { api_index: 0, client_pi, dispatch_id },
         dispatch: DispatchContext { dispatch_id }, token: dispatch_id * 100 }).collect());
     USER_CALLBACK_CONTINUATIONS = frames.iter().map(|frame| frame.1).collect();
-    WAITS = waits.to_vec(); BUSY.clear(); EVENTS.clear();
+    WAITS = waits.to_vec(); LENT.clear(); SERVED.clear(); BUSY.clear(); EVENTS.clear();
     service_sec_image::ROOM = true;
 }
 unsafe fn events() -> Vec<String> { core::mem::take(&mut EVENTS) }
@@ -188,6 +222,27 @@ fn the_wait_is_kept_and_the_outer_frame_follows_it() { unsafe {
     assert_eq!(events(), ["fail 1 c000004b", "release 1", "done 1"]);
     assert_eq!(USER_CALLBACK_CONTINUATIONS, [5], "the live process keeps its callback");
     assert_eq!(unwind_dead_client_user_callbacks(23), 0);
+} }
+
+#[test]
+fn a_lent_lane_is_kept_like_a_wait() { unsafe {
+    world(&[(23, 1), (23, 2)], &[]);
+    LENT = vec![2];
+    assert_eq!(unwind_dead_client_user_callbacks(23), 1);
+    assert_eq!(events(), ["fail 2 c000004b", "lent 2 token 200 nested true"]);
+    assert_eq!(USER_CALLBACK_CONTINUATIONS, [1, 2]);
+    BUSY.clear(); LENT.clear();
+    USER_CALLBACK_CONTINUATIONS.retain(|id| *id != 2);
+    assert_eq!(unwind_dead_client_user_callbacks(23), 1);
+    assert_eq!(events(), ["fail 1 c000004b", "release 1", "done 1"]);
+} }
+
+#[test]
+fn a_service_of_the_unwound_call_keeps_it() { unsafe {
+    world(&[(23, 1)], &[]);
+    SERVED = vec![1];
+    assert_eq!(unwind_dead_client_user_callbacks(23), 1);
+    assert_eq!(events(), ["fail 1 c000004b", "serve 1 token 100"]);
 } }
 
 #[test]
