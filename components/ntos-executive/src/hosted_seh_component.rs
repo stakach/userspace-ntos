@@ -126,12 +126,44 @@ fn command_loop(mut command: SehCommand, packet_va: u64) -> ! {
 
 /// Bound per instance into the support PE's initially zero `SehRaiseDispatch` slot. The component
 /// never returns to `SehRaiseStatus`: it is either restored through the support PE or contained.
+/// `record` is the caller's exception record, null when it raised a bare status.
 #[inline(never)]
-pub(crate) extern "win64" fn raise_dispatch(context_va: u64, status: u32) -> ! {
+pub(crate) extern "win64" fn raise_dispatch(
+    context_va: u64,
+    status: u32,
+    record: *const RawExceptionRecord,
+) -> ! {
     let mut packet = MaybeUninit::<SehHandlerPacket>::uninit();
     let packet_va = packet.as_mut_ptr() as u64;
-    let command = exchange(SehCall::Raise { context_va, status });
+    let record_va = if record.is_null() {
+        0
+    } else {
+        snapshot_record(&mut packet, record)
+    };
+    let command = exchange(SehCall::Raise {
+        context_va,
+        status,
+        record_va,
+    });
     command_loop(command, packet_va)
+}
+
+/// Copy a native record, which may lie anywhere in the driver, into the packet on this stack,
+/// where root can read it under the stack lease.
+#[inline(always)]
+fn snapshot_record(
+    packet: &mut MaybeUninit<SehHandlerPacket>,
+    record: *const RawExceptionRecord,
+) -> u64 {
+    unsafe {
+        let copy = ptr::addr_of_mut!((*packet.as_mut_ptr()).exception).cast::<RawExceptionRecord>();
+        ptr::copy_nonoverlapping(
+            record.cast::<u8>(),
+            copy.cast::<u8>(),
+            core::mem::size_of::<RawExceptionRecord>(),
+        );
+        copy as u64
+    }
 }
 
 /// Bound into the instance's admitted `SehUnwindDispatch` slot. A target unwind restores from
@@ -140,15 +172,10 @@ pub(crate) extern "win64" fn raise_dispatch(context_va: u64, status: u32) -> ! {
 pub(crate) extern "win64" fn unwind_dispatch(request_va: u64) -> ! {
     let mut packet = MaybeUninit::<SehHandlerPacket>::uninit();
     let packet_va = packet.as_mut_ptr() as u64;
-    let record_va = unsafe { ptr::read_volatile((request_va + 0x10) as *const u64) };
-    if record_va != 0 {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                record_va as *const u8,
-                ptr::addr_of_mut!((*packet.as_mut_ptr()).exception).cast::<u8>(),
-                core::mem::size_of::<RawExceptionRecord>(),
-            );
-        }
+    let record = unsafe { ptr::read_volatile((request_va + 0x10) as *const u64) }
+        as *const RawExceptionRecord;
+    if !record.is_null() {
+        snapshot_record(&mut packet, record);
     }
     let command = exchange(SehCall::BeginUnwind {
         request_va,

@@ -25,6 +25,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_object_handle.rs"),
     ),
     (
+        "hosted_driver_fsrtl_filter",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_fsrtl_filter.rs"),
+    ),
+    (
         "hosted_driver_requestor_session",
         include_str!("../../../components/ntos-executive/src/hosted_driver_requestor_session.rs"),
     ),
@@ -40,6 +44,8 @@ const IMPORTED: &[&str] = &[
     "FsRtlAllocateExtraCreateParameter",
     "FsRtlAllocateExtraCreateParameterFromLookasideList",
     "FsRtlAllocateExtraCreateParameterList",
+    "FsRtlCancellableWaitForMultipleObjects",
+    "FsRtlCreateSectionForDataScan",
     "FsRtlDeleteExtraCreateParameterLookasideList",
     "FsRtlFindExtraCreateParameter",
     "FsRtlFreeExtraCreateParameter",
@@ -57,9 +63,11 @@ const IMPORTED: &[&str] = &[
     "FsRtlLookupPerFileObjectContext",
     "FsRtlLookupPerStreamContextInternal",
     "FsRtlPrepareToReuseEcp",
+    "FsRtlRegisterFileSystemFilterCallbacks",
     "FsRtlRemoveExtraCreateParameter",
     "FsRtlRemovePerFileObjectContext",
     "FsRtlSetEcpListIntoIrp",
+    "IoCreateFileEx",
     "IoGetBaseFileSystemDeviceObject",
     "IoGetDeviceAttachmentBaseRef",
     "IoGetDiskDeviceObject",
@@ -69,6 +77,9 @@ const IMPORTED: &[&str] = &[
     "MmGetSystemRoutineAddress",
     "MmHighestUserAddress",
     "ObCloseHandle",
+    "ObGetObjectSecurity",
+    "ObReferenceObjectByName",
+    "ObReleaseObjectSecurity",
     "SeSinglePrivilegeCheck",
     "TmCommitComplete",
     "TmCreateEnlistment",
@@ -100,6 +111,23 @@ fn each_import_is_bound_once() {
             + MODULES.iter().map(|(_, source)| source.matches(&quoted).count()).sum::<usize>();
         assert_eq!(bound, 1, "{name}");
     }
+}
+
+/// A raise is an entry of the support image, where a walk can begin.
+#[test]
+fn a_driver_raises_its_own_record_through_the_support_image() {
+    assert!(nt_unwind::seh_linkage_image::KERNEL_EXPORTS.contains(&"RtlRaiseException"));
+    assert!(!LAUNCH.contains("\"RtlRaiseException\""));
+}
+
+/// A create that cannot honour the driver's context must not open anything.
+#[test]
+fn a_create_context_is_refused_before_the_open() {
+    let source =
+        include_str!("../../../components/ntos-executive/src/hosted_io_create_file_adapter.rs");
+    let create = body(source, "unsafe extern \"win64\" fn s_io_create_file_ex(");
+    assert!(create.find("return STATUS_NOT_SUPPORTED").unwrap()
+        < create.find("s_io_create_file(\n").unwrap());
 }
 
 /// The free callbacks belong to the driver and may take the same lock again.

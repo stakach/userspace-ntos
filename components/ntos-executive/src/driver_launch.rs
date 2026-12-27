@@ -827,6 +827,8 @@ mod hosted_driver_top_level_irp;
 mod hosted_driver_transactions;
 #[path = "hosted_driver_object_handle.rs"]
 mod hosted_driver_object_handle;
+#[path = "hosted_driver_fsrtl_filter.rs"]
+mod hosted_driver_fsrtl_filter;
 #[path = "hosted_driver_requestor_session.rs"]
 mod hosted_driver_requestor_session;
 #[path = "hosted_driver_fsrtl_ecp.rs"]
@@ -40103,10 +40105,15 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_top_level_irp::bind(reg);
     hosted_driver_transactions::bind(reg);
     hosted_driver_object_handle::bind(reg);
+    hosted_driver_fsrtl_filter::bind(reg);
     hosted_driver_requestor_session::bind(reg);
     reg.bind(
         "IoCreateFile",
         hosted_io_create_file_adapter::s_io_create_file as *const () as usize as u64,
+    );
+    reg.bind(
+        "IoCreateFileEx",
+        hosted_io_create_file_adapter::s_io_create_file_ex as *const () as usize as u64,
     );
     reg.bind(
         "IofCallDriver",

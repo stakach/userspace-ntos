@@ -592,13 +592,14 @@ impl SehPump {
             }
             return Some(command);
         }
-        if let SehCall::Raise { context_va, status } = call {
+        if let SehCall::Raise { context_va, status, record_va } = call {
             let first = stack::capture_raise_first_step(
                 channel,
                 reply,
                 badge,
                 context_va,
-                u64::from(status),
+                status,
+                record_va,
                 self.suspended()?,
             )?
             .ok()?;

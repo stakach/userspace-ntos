@@ -188,6 +188,55 @@ pub(super) extern "win64" fn s_io_create_file(
     )
 }
 
+/// `IoCreateFileEx`: `IoCreateFile` with an optional `IO_DRIVER_CREATE_CONTEXT`. A create here
+/// cannot carry extra parameters, start below a hinted device or join a transaction, so a context
+/// that asks for one of these is refused before the name is opened.
+pub(super) unsafe extern "win64" fn s_io_create_file_ex(
+    file_handle_out: u64,
+    desired_access: u32,
+    object_attributes: u64,
+    io_status_block_out: u64,
+    allocation_size: u64,
+    file_attributes: u32,
+    share_access: u32,
+    disposition: u32,
+    create_options: u32,
+    ea_buffer: u64,
+    ea_length: u32,
+    create_file_type: u32,
+    extra_create_parameters: u64,
+    io_options: u32,
+    driver_context: *const DriverCreateContext,
+) -> i32 {
+    if !driver_context.is_null() {
+        if core::ptr::addr_of!((*driver_context).size).read_unaligned()
+            < core::mem::size_of::<DriverCreateContext>() as i16
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let context = driver_context.read_unaligned();
+        if context.extra_parameters != 0 || context.device_hint != 0 || context.transaction != 0 {
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+    s_io_create_file(
+        file_handle_out, desired_access, object_attributes, io_status_block_out, allocation_size,
+        file_attributes, share_access, disposition, create_options, ea_buffer, ea_length,
+        create_file_type, extra_create_parameters, io_options,
+    )
+}
+
+/// The part of `IO_DRIVER_CREATE_CONTEXT` that every version has.
+#[repr(C)]
+pub(super) struct DriverCreateContext {
+    size: i16,
+    extra_parameters: u64,
+    device_hint: u64,
+    transaction: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<DriverCreateContext>() == 0x20);
+
 /// The six-argument NtOpenFile ABI has no create-only fields.
 pub(super) extern "win64" fn s_nt_open_file(
     file_handle_out: u64,

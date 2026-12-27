@@ -19,7 +19,7 @@ mkdir -p "$OUT"
     /export:SehCallFilter /export:SehCallFinally /export:SehForeignCall2 \
     /export:SehForeignCall16 \
     /export:SehExecuteHandlerForException /export:SehExecuteHandlerForUnwind \
-    /export:SehRaiseStatus /export:SehRaiseAccessViolation \
+    /export:SehRaiseStatus /export:SehRaiseAccessViolation /export:SehRaiseException \
     /export:SehProbeForWrite /export:SehProbeForRead \
     /export:SehProbePaintMarker,DATA \
     /export:SehProbeAndLockPages /export:SehLockPagesStep,DATA \

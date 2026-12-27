@@ -581,6 +581,7 @@ pub(super) fn capture_raw_context(
 }
 
 pub(crate) enum RaiseCaptureError {
+    Record,
     Context(RawContextCaptureError),
     Admission(SehRaiseIngressError),
 }
@@ -757,7 +758,8 @@ pub(crate) fn capture_raise_first_step(
     reply_cap: u64,
     badge: u64,
     context_address: u64,
-    status_word: u64,
+    status: u32,
+    record_va: u64,
     suspended: Vec<SuspendedDispatch>,
 ) -> Option<Result<SehRaiseFirstPass, RaiseCaptureError>> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
@@ -765,8 +767,15 @@ pub(crate) fn capture_raise_first_step(
         with_catalog(channel, reply_cap, |catalog| {
             let raw = RawContext::capture_bounded(reader, context_address, low, high)
                 .map_err(RaiseCaptureError::Context)?;
+            let exception = if record_va == 0 {
+                ExceptionRecord::raised_status(status)
+            } else {
+                RawExceptionRecord::read(reader, record_va)
+                    .filter(|record| record.code == status)
+                    .ok_or(RaiseCaptureError::Record)?
+            };
             linkage
-                .admit_first_pass(raw, status_word, low, high, catalog, reader, 64, suspended)
+                .admit_first_pass(raw, exception, low, high, catalog, reader, 64, suspended)
                 .map_err(RaiseCaptureError::Admission)
         })
     })?
@@ -841,38 +850,7 @@ pub(crate) fn capture_unwind_first_step(
                 if record_va & 7 != 0 {
                     return Err(UnwindCaptureError::Record);
                 }
-                let copy_va = packet_va;
-                let header = reader.read_u64(copy_va).ok_or(UnwindCaptureError::Record)?;
-                let chained = reader
-                    .read_u64(copy_va + 8)
-                    .ok_or(UnwindCaptureError::Record)?;
-                let address = reader
-                    .read_u64(copy_va + 0x10)
-                    .ok_or(UnwindCaptureError::Record)?;
-                let count_word = reader
-                    .read_u64(copy_va + 0x18)
-                    .ok_or(UnwindCaptureError::Record)?;
-                let count = count_word as u32;
-                if chained != 0 || count_word >> 32 != 0 || count > 15 {
-                    return Err(UnwindCaptureError::Record);
-                }
-                let mut information = Vec::new();
-                information
-                    .try_reserve(count as usize)
-                    .map_err(|_| UnwindCaptureError::Record)?;
-                for index in 0..count {
-                    information.push(
-                        reader
-                            .read_u64(copy_va + 0x20 + u64::from(index) * 8)
-                            .ok_or(UnwindCaptureError::Record)?,
-                    );
-                }
-                ExceptionRecord {
-                    code: header as u32,
-                    flags: (header >> 32) as u32,
-                    address,
-                    information,
-                }
+                RawExceptionRecord::read(reader, packet_va).ok_or(UnwindCaptureError::Record)?
             };
             let catalog_images = catalog.image_count();
             let initial_control_pc = raw.rip();

@@ -279,9 +279,10 @@ impl SoftwareRaiseSite {
 
     /// Construct the first-pass search. The caller's return slot is consumed exactly as a `ret`
     /// would consume it; the original exception context is never a synthetic handler result.
+    /// The exception's address is always the raising caller, whatever its record says.
     pub fn into_search(
         mut self,
-        status: u32,
+        exception: ExceptionRecord,
         frame_limit: usize,
     ) -> Result<ExceptionWalk, WalkError> {
         self.captured.rip = self.caller_rip;
@@ -289,10 +290,8 @@ impl SoftwareRaiseSite {
         ExceptionWalk::new(
             WalkMode::Search,
             ExceptionRecord {
-                code: status,
-                flags: EXCEPTION_NONCONTINUABLE,
                 address: self.caller_rip,
-                information: Default::default(),
+                ..exception
             },
             self.captured,
             self.stack_low,
@@ -305,12 +304,12 @@ impl SoftwareRaiseSite {
     /// A Reply that merely starts a handler is not a disposition or exception completion.
     pub fn search_to_first_handler(
         self,
-        status: u32,
+        exception: ExceptionRecord,
         frame_limit: usize,
         image: &dyn ExceptionImageReader,
         stack: &dyn StackReader,
     ) -> Result<FirstRaiseStep, WalkError> {
-        let mut walk = self.into_search(status, frame_limit)?;
+        let mut walk = self.into_search(exception, frame_limit)?;
         loop {
             match walk.step(image, stack)? {
                 WalkStep::Continue(next) => walk = next,
