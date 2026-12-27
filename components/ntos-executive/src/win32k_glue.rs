@@ -65,7 +65,7 @@ pub(crate) use pending_dispatch::{
     PendingRootMaintenanceDispatch, RootMaintenanceYield, take_pending_root_maintenance_dispatch,
     pending_root_maintenance_dispatch_is_some,
     restore_pending_root_maintenance_dispatch,
-    PendingNestedRestoreDispatch, NestedRestoreOrigin, take_pending_nested_restore_dispatch,
+    PendingNestedRestoreDispatch, NestedRestoreOrigin, ResumedOrigin, take_pending_nested_restore_dispatch,
     restore_pending_nested_restore_dispatch, pending_nested_restore_dispatch_is_some,
 };
 use pending_dispatch::{
@@ -5340,7 +5340,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         ResumePumpPause::Callback => ProviderWaitPumpCompletion::UserCallbackSuspended,
         ResumePumpPause::Completed => complete_resumed_dispatch(pending.dispatch, client,
             pending.nested_user_callback, pending.arg_snapshot_len, pending.arg_snapshot, pump),
-        // #628 owns these; until then the raw pump and its Reply stay retained.
+        // The raw pump and its Reply go to the nested restore owner (#1243).
         retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {
@@ -5538,7 +5538,7 @@ pub(crate) unsafe fn retain_resumed_gui_copyout(
     callback_token: Option<u64>,
     arg_snapshot_len: u32,
     arg_snapshot: [u8; COMPLETED_ARG_SNAPSHOT_BYTES],
-    origin: ordinary_gui_copyout_owner::ResumedOrigin,
+    origin: ResumedOrigin,
 ) -> bool {
     let retained = ordinary_gui_copyout_owner::retain_resumed(
         ticket, pump, channel, dispatch, client, callback_token, arg_snapshot_len, arg_snapshot,
@@ -5736,7 +5736,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
         }
         ResumePumpPause::Callback => return LpcWaitPumpCompletion::UserCallbackSuspended,
         ResumePumpPause::Completed => {}
-        // #628 owns these; until then the raw pump and its Reply stay retained.
+        // The raw pump and its Reply go to the nested restore owner (#1243).
         retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {
@@ -9148,7 +9148,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
         PumpPause::NestedRestore | PumpPause::NestedRestoreQuarantined => {
             let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
             publish_initial_nested_restore(&pr, &ch, dispatch, client, NestedRestoreOrigin {
-                nested_user_callback, outer_callback, registered_client,
+                nested_user_callback, service_wait: false, outer_callback, registered_client,
                 owner: nested_restore_owner,
             }, arg_snapshot_len, arg_snapshot);
         }

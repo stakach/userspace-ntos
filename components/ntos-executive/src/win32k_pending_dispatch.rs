@@ -106,9 +106,29 @@ pub(crate) struct PendingNestedRestoreDispatch {
     pub origin: NestedRestoreOrigin,
 }
 
+/// The exact Resuming frame that an owner of its paused pump finishes: a GUI copyout row
+/// (#671) or a nested restore row (#1243).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ResumedOrigin {
+    pub(crate) lane: nt_component_suspension::LaneHandle,
+    pub(crate) binding: nt_component_suspension::LaneBinding,
+    pub(crate) dispatch: nt_component_suspension::LaneDispatchIdentity,
+    pub(crate) key: nt_component_suspension::SuspensionKey,
+    pub(crate) owner: nt_component_suspension::SuspensionOwner,
+    pub(crate) admission_sequence: u64,
+    /// A resumed SSDT service wait releases its page only on the handler's exact return
+    /// receipt, not on transport completion.
+    pub(crate) service_wait: bool,
+    /// The frame runs inside a user callback: its result completes against that callback's
+    /// continuation, and a provider or LPC repark stays nested.
+    pub(crate) nested_user_callback: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct NestedRestoreOrigin {
     pub nested_user_callback: bool,
+    /// A resumed SSDT service wait releases its page only on the handler's return receipt.
+    pub service_wait: bool,
     pub outer_callback: Option<(nt_component_suspension::LaneHandle, u64)>,
     pub registered_client: bool,
     pub owner: Option<nt_component_suspension::SuspensionOwner>,
@@ -1127,8 +1147,8 @@ pub(crate) enum ProviderWaitPumpCompletion {
     Failed(i32),
 }
 
-/// What a provider-wait resume returns. A pause whose owner is not implemented yet (#628)
-/// is not a provider completion: the caller retains it raw with its prior owner.
+/// What a provider-wait resume returns. A pause that keeps its raw
+/// pump is not a provider completion: the caller hands it to the frame's next owner.
 pub(crate) enum ProviderWaitResume {
     Pump(ProviderWaitPumpCompletion),
     /// An ordinary GUI copyout with its page still active, for the GUI copyout owner.

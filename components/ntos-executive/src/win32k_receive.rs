@@ -119,7 +119,7 @@ pub(crate) enum ReceivePumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
         crate::service_sec_image::GuiCallbackTransfer),
-    /// A pause whose owner is not implemented yet (#628), retained raw.
+    /// A pause that keeps its raw pump for the frame's next owner.
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel, crate::service_sec_image::GuiCallbackTransfer),
     /// #671: an ordinary GUI copyout whose page is still unsettled; the GUI owner captures it.
@@ -137,7 +137,7 @@ pub(crate) enum ServiceWaitPumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     CaptureRefused(PendingServiceWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
-    /// A pause whose owner is not implemented yet (#628), retained raw.
+    /// A pause that keeps its raw pump for the frame's next owner.
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
     /// The continuation's authority was refused before anything reached the provider.
@@ -323,6 +323,20 @@ pub(crate) fn nested_receive_page_busy(pending: &PendingNestedRestoreDispatch) -
         Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)))
 }
 
+/// Settle the page of a restored parent's returned pump under its dispatch's own contract.
+unsafe fn settle_nested_restore_page(
+    pending: &PendingNestedRestoreDispatch,
+    pump: &crate::spawn_hosts::PumpResult,
+    site: &[u8],
+) {
+    let (dispatch, client) = (pending.snapshot.dispatch, pending.snapshot.client);
+    if pending.origin.service_wait {
+        settle_service_wait_pump_page(dispatch, client, pump, site);
+    } else {
+        settle_pump_page(dispatch, client, pump, site);
+    }
+}
+
 /// Resume the already-entered receive half after the independent nested parent owner has
 /// acknowledged its physical restore. A refusal occurs before receiving another native message;
 /// the outer frame keeps the same snapshot and must retry only this function.
@@ -354,8 +368,7 @@ pub(crate) unsafe fn resume_suspended_nested_restore_receive(
         if pump.gui_copyout_reply.is_some() || pump.gui_copyout_pending.is_some() {
             return result;
         }
-        settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, pump,
-            b"nested-restore-resume");
+        settle_nested_restore_page(&pending, pump, b"nested-restore-resume");
     }
     result
 }
@@ -420,7 +433,7 @@ pub(crate) unsafe fn resume_nested_gui_copyout_reply(
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
     if let Ok(next) = &result {
         if next.gui_copyout_reply.is_none() && next.gui_copyout_pending.is_none() {
-            settle_pump_page(dispatch, client, next, b"nested-gui-copyout-reply");
+            settle_nested_restore_page(&pending, next, b"nested-gui-copyout-reply");
         }
     }
     result
@@ -1644,7 +1657,7 @@ unsafe fn classify_resumed_receive(
             pending.snapshot.arg_snapshot,
             pump,
         ),
-        // #628 owns these; until then the raw pump and its Reply stay retained.
+        // The raw pump and its Reply go to the nested restore owner (#1243).
         retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {
@@ -1903,7 +1916,7 @@ unsafe fn classify_resumed_service_wait(
             pending.snapshot.arg_snapshot,
             pump,
         ),
-        // #628 owns these; until then the raw pump and its Reply stay retained.
+        // The raw pump and its Reply go to the nested restore owner (#1243).
         retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
             | ResumePumpPause::NestedRestoreQuarantined) => {

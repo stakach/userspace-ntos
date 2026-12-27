@@ -416,7 +416,10 @@ fn retention_pauses_keep_their_raw_pump_on_every_resume_path() {
         .split_once("ComponentPumpCompletion::PauseRetained(previous, pump, channel, pause) =>")
         .expect("finish retains a paused pump")
         .1;
-    assert!(arm[..arm.find("Some(").unwrap()]
+    // #1243: a nested restore goes to its owner; every other pause stays in the quarantine.
+    let nested = arm.find("retain_nested_restore(").expect("a nested restore has an owner");
+    let arm = &arm[nested..];
+    assert!(arm[..arm.find("ComponentSuspensionRuntimeOutcome::Terminal").unwrap()]
         .contains("retain_paused(row, previous, pump, channel, *pause, evidence)"));
     assert!(body(RESUME_EXECUTE, "unsafe fn retain_paused(")
         .contains("component_terminal::retain_paused_pump("));
