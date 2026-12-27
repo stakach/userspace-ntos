@@ -286,6 +286,7 @@ impl<S: FileForwardSource> Work<S> {
         HostedForwardWorkProgress {
             initial_status: self.initial_status,
             canonical_irp: self.canonical_irp.map(|irp| irp.raw()),
+            kept_pump: self.kept_pump.is_some(),
             retained: self.outstanding(),
             terminal: self.terminal.is_some(),
             completion: self.terminal_retired,
@@ -344,6 +345,9 @@ impl<S: FileForwardSource> Work<S> {
         }
         if self.origin.reply_entered {
             return false;
+        }
+        if let Some(kept) = self.kept_pump {
+            return hosted_file_owners::kept_pump_ready(kept);
         }
         match self.initial_status {
             None => {
