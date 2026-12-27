@@ -65,11 +65,21 @@ struct SourceCompletionLane {
     pump: Option<crate::spawn_hosts::PumpResult>,
     wall: Option<component_scheduler::HostedPumpRestore>,
     dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
+    /// How often this lane ran a slice of a completion routine.
+    slices: u64,
     startup_dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     nested_restore: Option<SourcePendingRestore>,
     scheduler_yield: Option<SourceSchedulerYield>,
     /// The startup pump, retained mid scheduler-yield while the lane is still `Preparing`.
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
+}
+
+impl SourceCompletionLane {
+    /// Record that the lane is about to run, before it does.
+    fn enter_slice(&mut self) {
+        self.phase = Phase::Entered;
+        self.slices = self.slices.wrapping_add(1);
+    }
 }
 
 /// A scheduler service could not hand the unwinder's lane back. Each variant keeps the whole
@@ -92,6 +102,26 @@ impl SourceSchedulerYield {
             Self::Dispatch(pending) => pending.retryable(),
             Self::Resume { step, .. } => step.retryable(),
         }
+    }
+
+    /// The parent whose restore this lane still owes.
+    fn owed_parent(&self) -> Option<runtime::nested::NestedRestoreTicket> {
+        match self {
+            Self::Dispatch(pending) => match pending.retry_progress()? {
+                component_scheduler::PendingSchedulerProgress::Restore(ticket) => Some(ticket),
+                component_scheduler::PendingSchedulerProgress::Service => None,
+            },
+            Self::Resume { step, .. } if step.retryable() => step.parent(),
+            Self::Resume { .. } => None,
+        }
+    }
+}
+
+/// Whether a retry of this kept continuation could move it now.
+unsafe fn scheduler_yield_ready(retained: &SourceSchedulerYield) -> bool {
+    match retained {
+        SourceSchedulerYield::Dispatch(pending) => pending.turn(),
+        SourceSchedulerYield::Resume { step, .. } => component_scheduler::scheduler_yield_turn(*step),
     }
 }
 
@@ -326,6 +356,7 @@ pub(super) unsafe fn prepare(
             startup_dispatch: None,
             nested_restore: None,
             scheduler_yield: None,
+            slices: 0,
             startup_yield: None,
         });
         index
@@ -746,7 +777,7 @@ pub(super) unsafe fn dispatch(
     {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
         row.command = Some(command);
-        row.phase = Phase::Entered;
+        row.enter_slice();
     }
     settle_dispatch_pump(index,
         component_scheduler::hosted_component_pump_with_caller_retained(&channel, caller))
@@ -796,6 +827,11 @@ unsafe fn settle_dispatch_pump(
 
 unsafe fn retain_scheduler_yield(index: usize, retained: SourceSchedulerYield) -> SourceCompletionDispatch {
     let retryable = retained.retryable();
+    // This row holds the whole continuation, so its frames have left the root stack and no
+    // older parent need wait for it (#1196). A refusal keeps the order as it was.
+    if let Some(ticket) = retained.owed_parent() {
+        let _ = runtime::nested::leave_restore_order(ticket);
+    }
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     row.scheduler_yield = Some(retained);
     row.phase = Phase::SchedulerYield;
@@ -819,7 +855,7 @@ unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
     };
     match retained {
         SourceSchedulerYield::Dispatch(pending) => {
-            row.phase = Phase::Entered;
+            row.enter_slice();
             settle_dispatch_pump(index, component_scheduler::resume_scheduler_yield(pending))
         }
         SourceSchedulerYield::Resume { step, pump, mut channel, parent } => {
@@ -842,7 +878,7 @@ unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
                     SourceSchedulerYield::Resume { step, pump, channel, parent });
             }
             let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
-            row.phase = Phase::Entered;
+            row.enter_slice();
             let scope = component_scheduler::ComponentSchedulerScope::enter();
             let resumed = continue_yields(&scope, route, &mut channel, pump, step);
             drop(scope);
@@ -851,9 +887,10 @@ unsafe fn resume_scheduler_yield(index: usize) -> SourceCompletionDispatch {
     }
 }
 
-/// Drive a resumed hosted wait's scheduler yields to its next stop. Only this lane's own
-/// receive follows a service, and only once the service has handed the lane back. The caller
-/// holds the registry caller and scheduler scopes for the whole slice.
+/// Drive a resumed hosted wait to its next stop, through its scheduler yields and the restores
+/// its receive owes. Only this lane's own receive follows, and only once the service or the
+/// restore has handed the lane back. The caller holds the registry caller and scheduler scopes
+/// for the whole slice.
 unsafe fn continue_yields(
     scope: &component_scheduler::ComponentSchedulerScope,
     route: PeerRoute,
@@ -861,18 +898,24 @@ unsafe fn continue_yields(
     mut pump: crate::spawn_hosts::PumpResult,
     mut step: component_scheduler::SchedulerYieldStep,
 ) -> Result<Resumed, ()> {
-    while pump.scheduler_yielded {
+    loop {
+        let owed = component_scheduler::owed_nested_restore(&pump);
+        if owed.is_none() && !pump.scheduler_yielded { break; }
         if !step.may_receive() {
-            step = component_scheduler::scheduler_yield_step(scope.service_irq_yield(channel.shared_va));
+            step = owed.unwrap_or_else(|| component_scheduler::scheduler_yield_step(
+                scope.service_irq_yield(channel.shared_va)));
             if !step.may_receive() {
                 return Ok(Resumed::Yield(step, pump, *channel));
             }
         }
         step = component_scheduler::SchedulerYieldStep::Service;
         channel.reply_cap = runtime::current_reply(route).map_err(|_| ())?;
-        pump = crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
-            channel, &pump)
-            .map_err(|_| ())?;
+        pump = if owed.is_some() {
+            crate::spawn_hosts::component_pump_continue_nested_restore_receive(channel, &pump)
+        } else {
+            crate::spawn_hosts::component_pump_continue_receive_after_scheduler_service(
+                channel, &pump)
+        }.map_err(|_| ())?;
     }
     if pump.completed {
         let dispatch = runtime::dispatch(route).map_err(|_| ())?;
@@ -1035,6 +1078,35 @@ pub(super) unsafe fn cancel_prepared(
     true
 }
 
+/// How many slices of this command's lane have run; a retry that ran one did something.
+pub(super) unsafe fn slices(instance_index: usize, command: SourceCompletionCommand) -> u64 {
+    row_for(instance_index, command)
+        .map_or(0, |index| (&*core::ptr::addr_of!(LANES))[index].slices)
+}
+
+/// Name a completion whose outcome is uncertain. Nothing drives its lane again, so whatever
+/// waits for it waits for good.
+pub(super) unsafe fn trace_uncertain(instance_index: usize, command: SourceCompletionCommand) {
+    print_str(b"[source-completion-uncertain] instance/ordinal/phase/slices/pump=");
+    print_u64(instance_index as u64);
+    let row = row_for(instance_index, command).map(|index| &(&*core::ptr::addr_of!(LANES))[index]);
+    let flags = row.and_then(|row| row.pump.as_ref()).map_or(0, |pump| 1
+        | (u64::from(pump.completed) << 1)
+        | (u64::from(pump.scheduler_yielded) << 2)
+        | (u64::from(pump.callback_suspended) << 3)
+        | (u64::from(pump.provider_wait_suspended()) << 4)
+        | (u64::from(pump.lpc_wait_suspended) << 5)
+        | (u64::from(pump.nested_restore_yield.is_some()) << 6)
+        | (u64::from(pump.nested_restore_quarantined.is_some()) << 7));
+    for value in [row.map_or(0, |row| row.ordinal), row.map_or(0, |row| row.phase as u64),
+        row.map_or(0, |row| row.slices), flags]
+    {
+        print_str(b"/");
+        print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 pub(super) unsafe fn continuation_ready(
     instance_index: usize,
     command: SourceCompletionCommand,
@@ -1045,11 +1117,11 @@ pub(super) unsafe fn continuation_ready(
     let row = &(&*core::ptr::addr_of!(LANES))[index];
     if row.phase == Phase::NestedRestore {
         return row.nested_restore.as_ref().is_some_and(|pending| {
-            pending.retryable && runtime::nested::pending_ticket(pending.ticket)
+            pending.retryable && runtime::nested::restore_turn(pending.ticket)
         });
     }
     if row.phase == Phase::SchedulerYield {
-        return row.scheduler_yield.as_ref().is_some_and(SourceSchedulerYield::retryable);
+        return row.scheduler_yield.as_ref().is_some_and(|retained| scheduler_yield_ready(retained));
     }
     if row.phase != Phase::Suspended {
         return false;
@@ -1106,7 +1178,7 @@ pub(super) unsafe fn poll(
     let Ok(parent) = runtime::nested::park_current() else {
         return SourceCompletionDispatch::Suspended;
     };
-    (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::Entered;
+    (&mut *core::ptr::addr_of_mut!(LANES))[index].enter_slice();
     let resumed = (|| -> Result<Resumed, ()> {
         if !runtime::resume_service(route).map_err(|_| ())? {
             return Ok(Resumed::NotReady);

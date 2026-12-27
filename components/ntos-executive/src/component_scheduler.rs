@@ -221,6 +221,26 @@ unsafe fn redrive_autonomous_restore_dependency(
         && nested::restore_ready_ticket(ticket)
 }
 
+/// The restore a stopped receive still owes, if its lane is held for a nested turn (#333).
+pub(crate) fn owed_nested_restore(
+    result: &crate::spawn_hosts::PumpResult,
+) -> Option<SchedulerYieldStep> {
+    SchedulerYieldStep::owed_restore(result.nested_restore_yield, result.nested_restore_quarantined)
+}
+
+/// Whether an owner may offer this step to a scheduling pass. An owed restore has its turn only
+/// when it could be admitted: a pass that a refusal leaves unchanged counts as uncertain. A
+/// parent that is fenced or gone gets its turn too, so that its owner learns of it.
+pub(crate) unsafe fn scheduler_yield_turn(step: SchedulerYieldStep) -> bool {
+    use crate::spawn_hosts::{self, shared_ingress::owner::runtime::nested};
+    let SchedulerYieldStep::Restore(ticket) = step else { return step.retryable(); };
+    if spawn_hosts::autonomous_continuation_parent_fenced(ticket) { return true; }
+    if spawn_hosts::autonomous_continuation_parent_current(ticket) {
+        return spawn_hosts::autonomous_continuation_parent_turn(ticket);
+    }
+    nested::restore_turn(ticket) || !nested::pending_ticket(ticket)
+}
+
 /// Retry the owed restore of a scheduler-yield continuation once. Only a proven no-effect
 /// refusal stays retryable; an uncertain one is fenced and never replayed.
 pub(crate) unsafe fn retry_scheduler_yield_restore(step: SchedulerYieldStep) -> SchedulerYieldStep {
@@ -1339,6 +1359,11 @@ impl PendingSchedulerYield {
         !matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)
             && (self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page)
     }
+    /// Whether a retry could move this yield now; see [`scheduler_yield_turn`].
+    pub(super) unsafe fn turn(&self) -> bool {
+        self.retryable() && (!self.entered.step.retryable()
+            || scheduler_yield_turn(self.entered.step))
+    }
     pub(super) fn retry_progress(&self) -> Option<PendingSchedulerProgress> {
         if self.origin == SchedulerYieldOrigin::PhysicalParkRetained { return None; }
         if self.waiting_for_projection || self.waiting_for_page { return None; }
@@ -1760,14 +1785,9 @@ unsafe fn drive_entered_pump(
         if !pending.retryable { trace_connect_child_restore(17, &pending); }
         return HostedPumpRestore::ChildWorkPending(pending);
     }
-    if let Some(ticket) = result.nested_restore_yield.or(result.nested_restore_quarantined) {
+    if let Some(step) = owed_nested_restore(&result) {
         // The shared receive left its parent's restore owed (#333). The pump is unfinished:
         // its owner restores that exact parent, then continues the receive.
-        let step = if result.nested_restore_yield.is_some() {
-            SchedulerYieldStep::Restore(ticket)
-        } else {
-            SchedulerYieldStep::Quarantined(ticket)
-        };
         // The receive may have adopted a later Call than the entry channel names. Only the
         // lane's current Reply may refresh it; the resume check fences a pump that disagrees.
         if result.reply_cap != 0

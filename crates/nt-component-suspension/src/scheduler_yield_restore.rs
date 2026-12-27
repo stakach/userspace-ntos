@@ -48,6 +48,13 @@ impl<T: Copy> SchedulerYieldStep<T> {
         }
     }
 
+    /// The step of a receive that stopped while its lane was still held: `yielded` names a
+    /// parent that may be restored again, `fenced` one whose restore is uncertain. A receive
+    /// that names neither owes no restore.
+    pub fn owed_restore(yielded: Option<T>, fenced: Option<T>) -> Option<Self> {
+        yielded.map(Self::Restore).or(fenced.map(Self::Quarantined))
+    }
+
     /// Retry the owed restore once. Any other step is returned unchanged and `restore` is not
     /// entered: a fenced parent is never replayed, and a service still owed restores nothing.
     pub fn retry_restore(self, restore: impl FnOnce(T) -> RestoreRetry) -> Self {
@@ -84,6 +91,14 @@ mod tests {
         assert!(!step.may_receive(), "a held lane must not be received from");
         assert!(step.retryable());
         assert_eq!(step.parent(), Some(7));
+    }
+
+    #[test]
+    fn a_receive_that_stopped_under_a_held_lane_owes_that_exact_parent() {
+        let owed = SchedulerYieldStep::owed_restore;
+        assert_eq!(owed(Some(4u32), None), Some(SchedulerYieldStep::Restore(4)));
+        assert_eq!(owed(None, Some(4)), Some(SchedulerYieldStep::Quarantined(4)));
+        assert_eq!(owed(None, None), None);
     }
 
     #[test]

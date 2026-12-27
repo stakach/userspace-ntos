@@ -618,6 +618,7 @@ const RUNTIME_SUPPORT: &str = r#"
         pub unsafe fn quarantine_held_autonomous_parent(handle:&Parent)->Result<(),Error>{set_phase(handle.ticket(),3);Ok(())}
         pub unsafe fn finish_autonomous_service_await(handle:Parent)->Result<NestedRestoreTicket,Parent>{let ticket=handle.ticket(); if phase(ticket)!=Some(1){return Err(handle)} set_phase(ticket,2);READY.push(handle);Ok(ticket)}
         pub unsafe fn retained_autonomous_park_failure(_:PeerRoute,_:LaneDispatchIdentity,_:u64)->Option<NestedRestoreTicket>{None}
+        pub unsafe fn restore_turn(ticket: NestedRestoreTicket) -> bool { restore_ready_ticket(ticket) }
         pub unsafe fn restore_ready_ticket(ticket:NestedRestoreTicket)->bool{!SERVICE_PENDING&&phase(ticket)==Some(2)}
         pub unsafe fn leave_restore_order(ticket:NestedRestoreTicket)->Result<(),Error>{if !pending_ticket(ticket){return Err(Error::Admission)}LEFT_ORDER+=1;Ok(())}
         pub unsafe fn pending_ticket(ticket:NestedRestoreTicket)->bool{matches!(phase(ticket),Some(1|2))}

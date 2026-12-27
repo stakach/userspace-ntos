@@ -1380,6 +1380,14 @@ pub(crate) unsafe fn retain_child_work_parent(
     Ok(claim_refused(handle))
 }
 
+/// Whether a retry of this kept restore could be admitted now. It cannot while a lane runs or
+/// a newer parent is on the root stack, so a nested turn never has one to offer.
+pub(crate) unsafe fn restore_turn(ticket: NestedRestoreTicket) -> bool {
+    restore_ready_ticket(ticket) && (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref).and_then(|parent| parent.scope.as_ref())
+        .is_some_and(|scope| lanes().nested_restore_turn(scope))
+}
+
 /// Take a kept parent whose frames have left the root stack out of the newest-first restore
 /// order, so that older parents need not wait for it (#1196).
 pub(crate) unsafe fn leave_restore_order(ticket: NestedRestoreTicket) -> Result<(), Error> {

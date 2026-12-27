@@ -35,6 +35,8 @@ pub(super) struct HostedForwardOrigin {
     disposition: Option<HostedForwardDispatchReply>,
     phase: OriginCallPhase,
     terminal_entered: bool,
+    /// The completion lane's slice count after this origin last drove it.
+    terminal_slices: u64,
     terminal_completed: bool,
     terminal_held: bool,
     terminal_command: Option<hosted_source_completion_lane::SourceCompletionCommand>,
@@ -49,6 +51,7 @@ impl HostedForwardOrigin {
             disposition: self.disposition,
             phase: self.phase,
             terminal_entered: self.terminal_entered,
+            terminal_slices: self.terminal_slices,
             terminal_completed: self.terminal_completed,
             terminal_held: self.terminal_held,
             lane_acknowledged: self.lane_acknowledged,
@@ -72,6 +75,7 @@ impl HostedForwardOrigin {
             disposition: None,
             phase: OriginCallPhase::Calling,
             terminal_entered: false,
+            terminal_slices: 0,
             terminal_completed: false,
             terminal_held: false,
             terminal_command: None,
@@ -344,6 +348,7 @@ impl HostedForwardOrigin {
             self.terminal_command = Some(command);
             hosted_source_completion_lane::dispatch(instance, command)
         };
+        self.terminal_slices = hosted_source_completion_lane::slices(instance, command);
         match result {
             hosted_source_completion_lane::SourceCompletionDispatch::NotEntered => {
                 if !previously_entered {
@@ -369,6 +374,7 @@ impl HostedForwardOrigin {
                 false
             }
             hosted_source_completion_lane::SourceCompletionDispatch::Uncertain => {
+                hosted_source_completion_lane::trace_uncertain(instance, command);
                 self.phase = OriginCallPhase::Indeterminate;
                 false
             }

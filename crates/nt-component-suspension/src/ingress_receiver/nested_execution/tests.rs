@@ -1372,6 +1372,40 @@ fn an_older_parent_does_not_wait_for_a_parent_that_left_the_root_stack() {
     assert_eq!(f.lanes.leave_nested_order(&kept), Err(NestedExecutionError::WrongOwner));
 }
 
+/// An owner that keeps a parent asks before it retries: in a nested turn the turn's own parent
+/// is newer, so the retry could only be refused (#1165).
+#[test]
+fn a_kept_parent_has_no_turn_while_a_lane_runs_or_a_newer_parent_is_on_the_stack() {
+    let mut f = Fixture::new();
+    let (first, first_dispatch) = f.parent(1);
+    let mut kept = f
+        .receiver
+        .suspend_for_nested_execution(first, first_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    f.lanes.leave_nested_order(&kept).unwrap();
+    assert!(f.lanes.nested_restore_turn(&kept));
+    let (second, second_dispatch) = f.parent(2);
+    assert!(!f.lanes.nested_restore_turn(&kept), "the second lane runs");
+    let mut newer = f
+        .receiver
+        .suspend_for_nested_execution(second, second_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert!(!f.lanes.nested_restore_turn(&kept), "the second parent is on the root stack");
+    assert!(f.lanes.nested_restore_turn(&newer), "and does not wait for the kept one");
+    f.receiver
+        .resume_nested_execution(&mut newer, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    f.ack(second, second_dispatch);
+    f.receiver
+        .complete_stored(second, second_dispatch, &mut f.lanes, &mut f.peers, free)
+        .unwrap();
+    assert!(f.lanes.nested_restore_turn(&kept));
+    f.receiver
+        .resume_nested_execution(&mut kept, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert!(!f.lanes.nested_restore_turn(&kept), "a restored parent has no turn left");
+}
+
 /// The mark belongs to one stay. A parent that is parked again is on the root stack again.
 #[test]
 fn a_parent_that_is_parked_again_takes_its_place_in_the_order() {

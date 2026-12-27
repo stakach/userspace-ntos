@@ -20,6 +20,10 @@ static CURRENT_REPLY: AtomicU64 = AtomicU64::new(0);
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedulerYieldStep { Service, Receive, Restore(Ticket), Quarantined(Ticket) }
+fn owed_nested_restore(result: &PumpResult) -> Option<SchedulerYieldStep> {
+    result.nested_restore_yield.map(SchedulerYieldStep::Restore)
+        .or(result.nested_restore_quarantined.map(SchedulerYieldStep::Quarantined))
+}
 pub enum ReceiveResume { NestedRestore }
 #[derive(Debug, Eq, PartialEq)] pub enum SchedulerYieldOrigin { NestedRestore }
 pub struct EnteredPump {
@@ -99,7 +103,7 @@ fn a_kept_pump_takes_the_reply_its_receive_adopted() {
         .find("unsafe fn drive_entered_pump(")
         .expect("native entered pump");
     let start = SCHEDULER[drive..]
-        .find("    if let Some(ticket) = result.nested_restore_yield.or(")
+        .find("    if let Some(step) = owed_nested_restore(&result) {")
         .expect("native owed-restore branch")
         + drive;
     let end = SCHEDULER[start..]
