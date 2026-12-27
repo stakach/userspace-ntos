@@ -106,3 +106,70 @@ fn resource_snapshot_cannot_replace_canonical_pdo_identity_from_shared_bank() {
         "PDO identity comes from the exact binding, not mutable shared projection bytes"
     );
 }
+
+const BUS_IDENTITY: [&str; 6] = [
+    "interface_type",
+    "bus_number",
+    "address",
+    "pci_vendor_device",
+    "pci_class_rev",
+    "pci_irq",
+];
+
+#[derive(Default)]
+struct BusIdentity {
+    from_row: Vec<String>,
+}
+
+#[derive(Default)]
+struct RowSource {
+    row: bool,
+}
+
+impl<'ast> Visit<'ast> for RowSource {
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        self.row |= path.path.is_ident("previous_state");
+        syn::visit::visit_expr_path(self, path);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        assert_ne!(call.method, "filter", "an existing row's bus identity is authoritative");
+        syn::visit::visit_expr_method_call(self, call);
+    }
+}
+
+impl<'ast> Visit<'ast> for BusIdentity {
+    fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
+        if expression
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "HostedDeviceResourceState")
+        {
+            for field in &expression.fields {
+                let Member::Named(name) = &field.member else {
+                    continue;
+                };
+                if BUS_IDENTITY.iter().any(|wanted| name == wanted) {
+                    let mut source = RowSource::default();
+                    source.visit_expr(&field.expr);
+                    if source.row {
+                        self.from_row.push(name.to_string());
+                    }
+                }
+            }
+        }
+        syn::visit::visit_expr_struct(self, expression);
+    }
+}
+
+/// #1256: a DPC clears its lane's bank, so a refresh from it turned e1000 into a device on no bus.
+#[test]
+fn existing_canonical_row_keeps_its_bus_identity_over_a_blank_bank() {
+    let mut identity = BusIdentity::default();
+    identity.visit_item_fn(&snapshot_function());
+    assert_eq!(
+        identity.from_row, BUS_IDENTITY,
+        "the bus identity comes from the existing row, not from the calling lane's bank"
+    );
+}
