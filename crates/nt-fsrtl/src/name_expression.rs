@@ -7,7 +7,7 @@ const STAR: u16 = b'*' as u16;
 const QUESTION: u16 = b'?' as u16;
 /// Any characters up to the name's last period, and that period.
 const DOS_STAR: u16 = b'<' as u16;
-/// One character, or nothing at a period and at the end of the name.
+/// One character that is no period, or nothing at a period and at the end of the name.
 const DOS_QUESTION: u16 = b'>' as u16;
 /// A period, or nothing at the end of the name.
 const DOS_DOT: u16 = b'"' as u16;
@@ -71,9 +71,10 @@ pub fn is_name_in_expression(
             let next = match expected {
                 STAR => position,
                 DOS_STAR if last_dot != Some(index) => position,
-                DOS_STAR | QUESTION | DOS_QUESTION => position + 1,
+                DOS_STAR | QUESTION => position + 1,
+                DOS_QUESTION if unit != DOT => position + 1,
                 DOS_DOT if unit == DOT => position + 1,
-                DOS_DOT => continue,
+                DOS_QUESTION | DOS_DOT => continue,
                 expected if equal(expected, unit) => position + 1,
                 _ => continue,
             };
