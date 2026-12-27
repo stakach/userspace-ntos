@@ -23,6 +23,8 @@ enum Flight {
     Idle,
     Blocked,
 }
+// No row here has a control its driver still runs (#1266).
+fn settle_returned_controls() -> usize { 0 }
 #[derive(Clone, Copy)]
 enum Payload {
     Terminal(u64),
