@@ -88,14 +88,19 @@ fn a_datagram_carries_a_copy_of_its_target() {
 
 #[test]
 fn a_datagram_receive_keeps_where_the_address_goes() {
-    let memory = Memory(vec![(0x1000, information(NOTHING, NOTHING, (22, 0x2000)))]);
+    let memory = Memory(vec![
+        (0x1000, information(NOTHING, NOTHING, (22, 0x2000))),
+        (0x2000, vec![5; 22]),
+    ]);
     let fields = [(0, 1500, 4), (8, 0, 8), (16, 0x1000, 8), (24, 0x20, 4)];
     let request = capture(10, &parameters(&fields), &memory).unwrap();
     let returns = ReturnInformation {
         address: 0x1000,
-        user_data_length: 0,
-        options_length: 0,
-        remote_address_length: 22,
+        present: ConnectionInformation {
+            user_data: Part::Absent { length: 0 },
+            options: Part::Absent { length: 0 },
+            remote_address: Part::Bytes(vec![5; 22]),
+        },
     };
     assert_eq!(
         request,
@@ -103,10 +108,10 @@ fn a_datagram_receive_keeps_where_the_address_goes() {
             length: 1500,
             flags: 0x20,
             from: None,
-            returns: Some(returns),
+            returns: Some(returns.clone()),
         }
     );
-    assert_eq!(request.returns(), Some(returns));
+    assert_eq!(request.returns(), Some(&returns));
 }
 
 #[test]
@@ -137,7 +142,7 @@ fn a_connect_carries_both_ends_and_the_timeout() {
         };
         assert_eq!((*flags, *timeout), (3, Some(-5_000_000)));
         assert_eq!(target.as_ref().unwrap().options, Part::Absent { length: 4 });
-        assert_eq!(returns.unwrap().options_length, 0, "no buffer, no room");
+        assert_eq!(returns.as_ref().unwrap().address, 0x1000);
     }
 }
 

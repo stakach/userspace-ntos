@@ -27,6 +27,7 @@ pub(super) enum CaptureError {
     InvalidFile,
     InvalidTarget,
     UnsupportedBuffer,
+    InsufficientResources,
 }
 
 impl CaptureError {
@@ -38,8 +39,18 @@ impl CaptureError {
             }
             Self::InvalidSourceBuffer | Self::UnsupportedBuffer => STATUS_INVALID_PARAMETER,
             Self::InvalidTarget => STATUS_INVALID_DEVICE_REQUEST,
+            Self::InsufficientResources => nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw(),
         }
     }
+}
+
+/// How a request names its File.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceFile {
+    /// The File the request was made on, sent to that File's own device.
+    Original,
+    /// A File that only the stack location names, sent to any device.
+    InStackLocation,
 }
 
 /// A captured request that `hosted_file_forward_work` keeps until its source has completed it.
@@ -69,6 +80,11 @@ pub(super) trait FileForwardSource:
     fn returned_bytes(&self, information: u64) -> Option<usize> {
         (information <= u64::from(self.output_length())).then_some(information as usize)
     }
+    /// The call returns `STATUS_PENDING` even if the provider has already finished. Such a
+    /// request can wait for a peer without limit, so it keeps no completion lane meanwhile.
+    fn always_pends(&self) -> bool {
+        false
+    }
 }
 
 /// A request whose owner is a [`SourceFileIrp`] and its parameters.
@@ -79,6 +95,12 @@ pub(super) trait FileIrpSource:
     fn irp(&self) -> &SourceFileIrp;
     fn irp_mut(&mut self) -> &mut SourceFileIrp;
     fn output_length(&self) -> u32;
+    fn returned_bytes(&self, information: u64) -> Option<usize> {
+        (information <= u64::from(self.output_length())).then_some(information as usize)
+    }
+    fn always_pends(&self) -> bool {
+        false
+    }
 }
 
 impl<T: FileIrpSource> FileForwardSource for T {
@@ -120,6 +142,12 @@ impl<T: FileIrpSource> FileForwardSource for T {
     fn output_length(&self) -> u32 {
         T::output_length(self)
     }
+    fn returned_bytes(&self, information: u64) -> Option<usize> {
+        T::returned_bytes(self, information)
+    }
+    fn always_pends(&self) -> bool {
+        T::always_pends(self)
+    }
 }
 
 pub(super) fn completion_finished(
@@ -145,6 +173,7 @@ pub(super) struct SourceFileIrp {
     source: SourceIrpTicket,
     stack_address: u64,
     system_buffer: u64,
+    original_file: [u8; 8],
     /// The next stack location as it was captured. Nothing in it may change before completion.
     stack: IoStackLocation,
     file: Option<hosted_consumer_file_objects::ForwardFileOwner>,
@@ -160,6 +189,7 @@ impl SourceFileIrp {
         address: u64,
         target_device: u64,
         major: u8,
+        named: SourceFile,
         parameters: impl FnOnce(
             &SourcePoolMemory,
             &Irp,
@@ -175,12 +205,13 @@ impl SourceFileIrp {
             source: ticket,
             stack_address: 0,
             system_buffer: 0,
+            original_file: [0; 8],
             stack: core::mem::zeroed(),
             file: None,
             target: None,
             pinned: true,
         };
-        let result = captured.fill(source, target_device, major, parameters);
+        let result = captured.fill(source, target_device, major, named, parameters);
         match result {
             Ok(value) => Ok((captured, value)),
             Err(error) => {
@@ -195,6 +226,7 @@ impl SourceFileIrp {
         source: ForwardSource,
         target_device: u64,
         major: u8,
+        named: SourceFile,
         parameters: impl FnOnce(
             &SourcePoolMemory,
             &Irp,
@@ -214,24 +246,31 @@ impl SourceFileIrp {
             let stack = memory
                 .read_value::<IoStackLocation>(stack_address)
                 .ok_or(CaptureError::InvalidSourceIrp)?;
-            Ok((memory, irp, stack_address, stack))
+            Ok::<_, CaptureError>((memory, irp, stack_address, stack))
         };
         let (irp, stack_address, stack) = {
             let (_, irp, stack_address, stack) = read(None)?;
             (irp, stack_address, stack)
         };
+        let mut original_file = [0; 8];
+        original_file.copy_from_slice(&irp._tail_post[..8]);
         if stack.major_function != major
             || stack.device_object.0 != target_device
             || stack.file_object.0 == 0
-            || irp._tail_post[..8] != stack.file_object.0.to_le_bytes()
+            || named == SourceFile::Original
+                && original_file != stack.file_object.0.to_le_bytes()
         {
             return Err(CaptureError::InvalidSourceIrp);
         }
-        let file = hosted_consumer_file_objects::capture_forward_file(
-            source.domain(),
-            stack.file_object.0,
-            target_device,
-        )
+        let (domain, address) = (source.domain(), stack.file_object.0);
+        let file = match named {
+            SourceFile::Original => hosted_consumer_file_objects::capture_forward_file(
+                domain, address, target_device,
+            ),
+            SourceFile::InStackLocation => {
+                hosted_consumer_file_objects::capture_source_file(domain, address)
+            }
+        }
         .map_err(|_| CaptureError::InvalidFile)?;
         let file_device = file.device_id();
         self.file = Some(file);
@@ -240,7 +279,7 @@ impl SourceFileIrp {
                 .map_err(|_| CaptureError::InvalidTarget)?;
         let target_id = target.device_id();
         self.target = Some(target);
-        if target_id != file_device {
+        if named == SourceFile::Original && target_id != file_device {
             return Err(CaptureError::InvalidTarget);
         }
         // The lookups above ran without the pool's lock.
@@ -252,6 +291,7 @@ impl SourceFileIrp {
         drop(memory);
         self.stack_address = stack_address;
         self.system_buffer = irp.associated_irp_system_buffer.0;
+        self.original_file = original_file;
         self.stack = stack;
         Ok(value)
     }
@@ -266,7 +306,7 @@ impl SourceFileIrp {
     }
 
     pub(super) fn device_id(&self) -> DeviceId {
-        self.file.as_ref().expect("source File released").device_id()
+        self.target.as_ref().expect("source target released").device_id()
     }
 
     pub(super) fn stack(&self) -> &IoStackLocation {
@@ -316,7 +356,7 @@ impl SourceFileIrp {
             if irp.type_ != WDM_X64_IO_TYPE_IRP as i16
                 || irp.size as u64 != self.allocation.bytes
                 || irp.associated_irp_system_buffer.0 != self.system_buffer
-                || irp._tail_post[..8] != self.stack.file_object.0.to_le_bytes()
+                || irp._tail_post[..8] != self.original_file
                 || stack.major_function != self.stack.major_function
                 || stack.minor_function != self.stack.minor_function
                 || stack.file_object != self.stack.file_object

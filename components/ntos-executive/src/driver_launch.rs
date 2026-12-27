@@ -772,6 +772,9 @@ mod hosted_file_forward_source;
 #[path = "hosted_file_forward_work.rs"]
 mod hosted_file_forward_work;
 use hosted_flush_capture::CapturedSourceFlush;
+#[path = "hosted_tdi_capture.rs"]
+mod hosted_tdi_capture;
+use hosted_tdi_capture::CapturedSourceTdi;
 use hosted_query_information_capture::CapturedSourceQueryInformation;
 use hosted_read_capture::CapturedSourceRead;
 #[path = "driver_hosted_token_projection.rs"]
@@ -1930,6 +1933,7 @@ pub const FSD_SERVICE_LOWER_PNP_FORWARD_LABEL: u64 = 0x7A6;
 pub const FSD_SERVICE_CONNECT_FORWARD_LABEL: u64 = 0x7A7;
 pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
+pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -1990,6 +1994,7 @@ const _: () = {
         FSD_SERVICE_READ_FORWARD_LABEL,
         FSD_SERVICE_FLUSH_FORWARD_LABEL,
         FSD_SERVICE_QUERY_INFORMATION_FORWARD_LABEL,
+        FSD_SERVICE_TDI_FORWARD_LABEL,
         FSD_SERVICE_ZW_READ_QUERY_FILE_LABEL,
         FSD_SERVICE_ZW_LOAD_DRIVER_LABEL,
         FSD_SERVICE_LOWER_PNP_FORWARD_LABEL,
@@ -9732,10 +9737,16 @@ unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
 
 /// Whether the stack location holds a TDI request whose sender expects `STATUS_PENDING`.
 unsafe fn transport_request_always_pends(next: u64) -> bool {
+    transport_request_minor(next).is_some_and(nt_io_manager::tdi_request::always_pends)
+}
+
+/// The minor function of a TDI request. A device control has none, and a SCSI request no File.
+unsafe fn transport_request_minor(next: u64) -> Option<u8> {
     let stack = read_unaligned(next as *const nt_kernel_abi::IoStackLocation);
-    stack.major_function == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+    (stack.major_function == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
         && stack.file_object.0 != 0
-        && nt_io_manager::tdi_request::always_pends(stack.minor_function)
+        && stack.minor_function != 0)
+        .then_some(stack.minor_function)
 }
 
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
@@ -10090,6 +10101,10 @@ extern "win64" fn s_io_cancel_irp(irp: u64) -> u8 {
         }
         release_cancel_spin_lock_word();
         hosted_lower_irql(old);
+        // A driver in another address space has its cancel routine on its own copy of the IRP.
+        if hosted_irq_lane_context().is_none() && ForwardProjectionCaller::cancel(irp) {
+            return 1;
+        }
     }
     0
 }
@@ -10564,6 +10579,29 @@ struct ForwardProjectionCaller {
 }
 
 impl ForwardProjectionCaller {
+    const TRANSPORT: Self = Self { label: FSD_SERVICE_TDI_FORWARD_LABEL, typed: true };
+
+    /// Tell the driver that has `irp` now that it is no longer wanted. Whether it still had it.
+    unsafe fn cancel(irp: u64) -> bool {
+        let location = |offset: u64| read_unaligned((irp + offset) as *const u8);
+        let stack = irp_current_stack_location(irp);
+        // An IRP that no driver was called with has no current stack location.
+        if stack == 0
+            || location(WDM_X64_IRP_CURRENT_LOCATION_OFFSET)
+                > location(WDM_X64_IRP_STACK_COUNT_OFFSET)
+        {
+            return false;
+        }
+        let caller = if transport_request_minor(stack).is_some() {
+            Some(Self::TRANSPORT)
+        } else {
+            Self::for_major(read_unaligned(stack as *const u8)).filter(|caller| caller.typed)
+        };
+        let Some(Self { label, .. }) = caller else { return false };
+        let (reply_label, status, cancelled, _, _) = call_on4((label << 12) | 4, 5, irp, 0, 0);
+        reply_label == 0 && status as u32 as i32 == STATUS_SUCCESS && cancelled != 0
+    }
+
     fn for_major(major: u8) -> Option<Self> {
         let (label, typed) = match major {
             major::IRP_MJ_DEVICE_CONTROL => (FSD_SERVICE_QUERY_PATH_FORWARD_LABEL, false),
@@ -10783,6 +10821,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     }
                 }
                 if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
+                    if transport_request_minor(next).is_some() {
+                        return ForwardProjectionCaller::TRANSPORT.forward(
+                            device, irp, next, current_location_after_forward, entry,
+                        );
+                    }
                     if is_hosted_foreign_scsi_pdo(device) {
                         return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
                     }
@@ -10843,6 +10886,11 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
         }
 
         if major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL as u64 {
+            if transport_request_minor(next).is_some() {
+                return ForwardProjectionCaller::TRANSPORT.forward(
+                    device, irp, next, current_location_after_forward, entry,
+                );
+            }
             if is_hosted_foreign_scsi_pdo(device) {
                 return forward_hosted_scsi(device, irp, next, current_location_after_forward, entry);
             }
@@ -42324,6 +42372,27 @@ fn trace_port_connect_handler(stage: u64, irp: u64, device: u64, code: u64, hand
     print_str(b"\n");
 }
 
+/// Give a TDI request this driver's addresses, and describe its data with an MDL. `block` is the
+/// request's own pool allocation, which the driver then uses in place.
+unsafe fn bind_tdi_request(
+    block: u64,
+    length: u64,
+    minor: u64,
+) -> Result<(nt_io_manager::tdi_image::Bound, u64), i32> {
+    let image = core::slice::from_raw_parts_mut(block as *mut u8, length as usize);
+    let bound = nt_io_manager::tdi_image::bind(image, block)
+        .filter(|bound| u64::from(bound.minor) == minor)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let mdl = match bound.data {
+        None => 0,
+        Some((address, bytes)) => match allocate_nonpaged_mdl(address, u64::from(bytes)) {
+            0 => return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw()),
+            mdl => mdl,
+        },
+    };
+    Ok((bound, mdl))
+}
+
 unsafe fn run_irp(major: u64, handler: u64) -> (i32, u64) {
     let mut disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::NoEntry;
     run_irp_with_bank(&PrimaryPumpIrpTransport, major, handler, FSD_SHARED_VADDR,
@@ -42376,7 +42445,8 @@ unsafe fn run_irp_with_bank(
                     && request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                     && request.file_id == 0)
                 || nt_io_abi::valid_buffered_output_capacity_dispatch(&request)
-                || nt_io_abi::valid_mutable_input_dispatch(&request)))
+                || nt_io_abi::valid_mutable_input_dispatch(&request)
+                || nt_io_abi::valid_tdi_dispatch(&request)))
         || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
             != (request.scsi_relation_generation != 0))
         || !nt_io_abi::valid_create_case_sensitive(request.major, request.create_case_sensitive)
@@ -42406,8 +42476,10 @@ unsafe fn run_irp_with_bank(
     let subsidiary_file_lifecycle =
         request._reserved0 == nt_io_abi::IRP_DISPATCH_SUBSIDIARY_FILE_LIFECYCLE;
     let is_scsi = request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB;
-    let buffered_output_capacity =
-        request._reserved0 == nt_io_abi::IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY;
+    let is_tdi = request._reserved0 == nt_io_abi::IRP_DISPATCH_TDI;
+    // The answer to a TDI request can be anywhere in its block, whatever Information says.
+    let buffered_output_capacity = is_tdi
+        || request._reserved0 == nt_io_abi::IRP_DISPATCH_BUFFERED_OUTPUT_CAPACITY;
     let owner_domain = HostedDomainIdentity {
         domain_id: nt_io_manager::HostedDomainId(request.target_domain_id),
         cookie: request.target_domain_cookie,
@@ -42629,7 +42701,8 @@ unsafe fn run_irp_with_bank(
     // - METHOD_BUFFERED: AssociatedIrp.SystemBuffer owns input and receives output.
     // - METHOD_{IN,OUT}_DIRECT: SystemBuffer owns input; MdlAddress maps the output buffer.
     // - METHOD_NEITHER: Type3InputBuffer carries input; Irp->UserBuffer carries output.
-    let control_method = if is_scsi { None } else { control_transfer_method(major, fsctl) };
+    let control_method =
+        if is_scsi || is_tdi { None } else { control_transfer_method(major, fsctl) };
     let output_is_separate = (matches!(
         major as u8,
         major::IRP_MJ_QUERY_EA | major::IRP_MJ_QUERY_QUOTA
@@ -42869,7 +42942,7 @@ unsafe fn run_irp_with_bank(
             (0, if outlen != 0 { data } else { 0 }, 0, 0)
         }
         _ if major as u8 == major::IRP_MJ_SET_SECURITY => (0, 0, 0, 0),
-        _ if is_scsi => (0, 0, 0, 0),
+        _ if is_scsi || is_tdi => (0, 0, 0, 0),
         _ if read_write_buffers.is_some() => {
             let plan = read_write_buffers.unwrap();
             (plan.system_buffer, plan.user_buffer, 0, plan.irp_flags)
@@ -42919,6 +42992,19 @@ unsafe fn run_irp_with_bank(
                 aux_data = projection.srb;
                 mdl = projection.mdl;
                 Some(projection)
+            }
+            Err(status) => {
+                pool_free(irp);
+                pool_free_request_buffers(data, aux_data, mdl);
+                return (status, 0);
+            }
+        }
+    } else { None };
+    let tdi_request = if is_tdi {
+        match bind_tdi_request(data, inlen, minor) {
+            Ok((bound, data_mdl)) => {
+                mdl = data_mdl;
+                Some(bound)
             }
             Err(status) => {
                 pool_free(irp);
@@ -43162,6 +43248,9 @@ unsafe fn run_irp_with_bank(
                 srb: scsi_projection.expect("SCSI projection prepared").srb,
             }
         }
+        IRP_MJ_INTERNAL_DEVICE_CONTROL if is_tdi => WdmIoStackParameters::Tdi {
+            parameters: tdi_request.expect("bound TDI request").parameters,
+        },
         IRP_MJ_FILE_SYSTEM_CONTROL | IRP_MJ_DEVICE_CONTROL | IRP_MJ_INTERNAL_DEVICE_CONTROL => {
             WdmIoStackParameters::DeviceControl {
                 output_buffer_length: outlen as u32,
@@ -43482,8 +43571,11 @@ unsafe fn run_irp_with_bank(
             );
         }
     }
-    let read_completion = is_scsi || pending_irp_returns_read_bytes(major, minor, fsctl, outlen);
-    let completion_source_kind = if !(major == IRP_MJ_FILE_SYSTEM_CONTROL
+    let read_completion =
+        is_scsi || is_tdi || pending_irp_returns_read_bytes(major, minor, fsctl, outlen);
+    let completion_source_kind = if is_tdi {
+        COMPLETION_SOURCE_REQUEST_DATA
+    } else if !(major == IRP_MJ_FILE_SYSTEM_CONTROL
         && fsctl == FSCTL_PIPE_TRANSCEIVE)
         && output_is_separate
     {
@@ -54279,6 +54371,8 @@ fn hosted_irp_dispatch_request(
         minor: irp.minor,
         _reserved0: if scsi.is_some() {
             nt_io_abi::IRP_DISPATCH_SCSI_SRB
+        } else if matches!(irp.parameters, IoParameters::Tdi(_)) {
+            nt_io_abi::IRP_DISPATCH_TDI
         } else if subsidiary_file_lifecycle.is_some() {
             nt_io_abi::IRP_DISPATCH_SUBSIDIARY_FILE_LIFECYCLE
         } else { 0 },
@@ -74716,6 +74810,31 @@ pub(crate) unsafe fn redrive_hosted_flush_forward(handler: *mut ExecNtHandler) {
     hosted_file_forward_work::redrive::<CapturedSourceFlush>(handler);
 }
 
+pub(crate) unsafe fn service_hosted_tdi_forward(
+    ch: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    badge: u64,
+    operation: u64,
+    address: u64,
+    irp: u64,
+) -> Option<(i32, bool)> {
+    hosted_file_forward_work::service::<CapturedSourceTdi>(
+        ch, reply_cap, badge, operation, address, irp,
+    )
+}
+
+pub(crate) unsafe fn redrive_hosted_tdi_forward(handler: *mut ExecNtHandler) {
+    hosted_file_forward_work::redrive::<CapturedSourceTdi>(handler);
+}
+
+pub(crate) unsafe fn nested_hosted_tdi_ready() -> bool {
+    hosted_file_forward_work::nested_work_ready::<CapturedSourceTdi>()
+}
+
+pub(crate) unsafe fn redrive_nested_hosted_tdi(handler: *mut ExecNtHandler) -> bool {
+    hosted_file_forward_work::redrive_nested_ready::<CapturedSourceTdi>(handler)
+}
+
 pub(crate) unsafe fn nested_hosted_flush_ready() -> bool {
     hosted_file_forward_work::nested_work_ready::<CapturedSourceFlush>()
 }
@@ -82745,7 +82864,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                         && request.file_id == 0
                         && request.scsi_relation_generation != 0)
                     || nt_io_abi::valid_buffered_output_capacity_dispatch(request)
-                    || nt_io_abi::valid_mutable_input_dispatch(request)))
+                    || nt_io_abi::valid_mutable_input_dispatch(request)
+                    || nt_io_abi::valid_tdi_dispatch(request)))
             || ((request._reserved0 == nt_io_abi::IRP_DISPATCH_SCSI_SRB)
                 != (request.scsi_relation_generation != 0))
             || request.stack_count == 0

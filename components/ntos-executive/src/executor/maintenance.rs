@@ -1367,6 +1367,7 @@ pub(super) unsafe fn maintain(
         crate::driver_launch::redrive_hosted_write_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_read_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_flush_forward(nt_handler as *mut _);
+        crate::driver_launch::redrive_hosted_tdi_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_query_information_forward(nt_handler as *mut _);
         crate::completion_retry::end_pass();
         trace_connect_root_checkpoint(0, None);

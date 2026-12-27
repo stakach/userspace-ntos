@@ -60,6 +60,11 @@ pub trait SenderMemory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> bool;
 }
 
+/// The sender's memory, when its request completes.
+pub trait SenderMemoryMut: SenderMemory {
+    fn write(&self, address: u64, bytes: &[u8]) -> bool;
+}
+
 /// One buffer of a connection information. A sender may state a length and pass no buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -75,15 +80,13 @@ pub struct ConnectionInformation {
     pub remote_address: Part,
 }
 
-/// Where the provider's answer about the remote end goes, and how much of it fits. The address
-/// is the sender's structure, which stays valid until the request completes. A part without a
-/// buffer has no room.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where the provider's answer about the remote end goes. The address is the sender's structure,
+/// which stays valid until the request completes. Its buffers say how much fits, and their
+/// contents stay as they are if the provider does not write them.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReturnInformation {
     pub address: u64,
-    pub user_data_length: u32,
-    pub options_length: u32,
-    pub remote_address_length: u32,
+    pub present: ConnectionInformation,
 }
 
 /// What the request's MDL is for.
@@ -208,35 +211,22 @@ impl<M: SenderMemory> Sender<'_, M> {
         Ok(Part::Bytes(bytes))
     }
 
-    fn information(&self, offset: usize) -> Result<Option<ConnectionInformation>, TdiError> {
-        let Some((_, structure)) = self.structure(offset)? else {
-            return Ok(None);
-        };
-        Ok(Some(ConnectionInformation {
-            user_data: self.part(&structure, 0)?,
-            options: self.part(&structure, 16)?,
-            remote_address: self.part(&structure, 32)?,
-        }))
-    }
-
     fn returns(&self, offset: usize) -> Result<Option<ReturnInformation>, TdiError> {
         let Some((address, structure)) = self.structure(offset)? else {
             return Ok(None);
         };
-        let room = |offset| {
-            let length = part_length(&structure, offset)?;
-            Ok(if u64_at(&structure, offset + 8) == 0 {
-                0
-            } else {
-                length
-            })
-        };
         Ok(Some(ReturnInformation {
             address,
-            user_data_length: room(0)?,
-            options_length: room(16)?,
-            remote_address_length: room(32)?,
+            present: ConnectionInformation {
+                user_data: self.part(&structure, 0)?,
+                options: self.part(&structure, 16)?,
+                remote_address: self.part(&structure, 32)?,
+            },
         }))
+    }
+
+    fn information(&self, offset: usize) -> Result<Option<ConnectionInformation>, TdiError> {
+        Ok(self.returns(offset)?.map(|returns| returns.present))
     }
 
     /// `RequestSpecific` of a connect or disconnect: a pointer to a relative or absolute time.
@@ -336,12 +326,12 @@ impl TdiRequest {
     }
 
     /// Where the provider's answer about the remote end goes.
-    pub fn returns(&self) -> Option<ReturnInformation> {
+    pub fn returns(&self) -> Option<&ReturnInformation> {
         match self {
             Self::Connect { returns, .. }
             | Self::Listen { returns, .. }
             | Self::Disconnect { returns, .. }
-            | Self::ReceiveDatagram { returns, .. } => *returns,
+            | Self::ReceiveDatagram { returns, .. } => returns.as_ref(),
             _ => None,
         }
     }

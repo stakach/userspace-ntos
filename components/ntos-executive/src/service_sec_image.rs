@@ -9406,6 +9406,7 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
         || crate::driver_launch::nested_hosted_write_ready()
         || crate::driver_launch::nested_hosted_read_ready()
         || crate::driver_launch::nested_hosted_flush_ready()
+        || crate::driver_launch::nested_hosted_tdi_ready()
         || crate::driver_launch::nested_hosted_query_information_ready()
         || crate::driver_launch::nested_hosted_lower_pnp_ready()
         || crate::driver_launch::nested_hosted_lower_file_ready()
@@ -9439,6 +9440,7 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(7, crate::driver_launch::nested_hosted_write_ready())
         | bit!(8, crate::driver_launch::nested_hosted_read_ready())
         | bit!(9, crate::driver_launch::nested_hosted_flush_ready())
+        | bit!(24, crate::driver_launch::nested_hosted_tdi_ready())
         | bit!(10, crate::driver_launch::nested_hosted_query_information_ready())
         | bit!(11, crate::driver_launch::nested_hosted_lower_pnp_ready())
         | bit!(12, crate::driver_launch::nested_hosted_lower_file_ready())
@@ -9650,6 +9652,8 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         || unsafe { crate::driver_launch::redrive_nested_hosted_read(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_flush_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_flush(handler) }) { return (pass, true); }
+    if nested_runner(&mut pass, crate::driver_launch::nested_hosted_tdi_ready(),
+        || unsafe { crate::driver_launch::redrive_nested_hosted_tdi(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_query_information_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_query_information(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_lower_pnp_ready(),

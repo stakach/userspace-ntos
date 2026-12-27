@@ -1,5 +1,7 @@
 use super::*;
+use crate::tdi_request::{ReturnInformation, SenderMemory};
 use alloc::{vec, vec::Vec};
+use core::cell::RefCell;
 
 const BASE: u64 = 0x1_0000_4000;
 
@@ -20,13 +22,70 @@ fn address(bytes: Vec<u8>) -> ConnectionInformation {
     }
 }
 
-fn returns(remote_address_length: u32) -> ReturnInformation {
+fn returns(present: Vec<u8>) -> ReturnInformation {
     ReturnInformation {
         address: 0x5000,
-        user_data_length: 0,
-        options_length: 0,
-        remote_address_length,
+        present: address(present),
     }
+}
+
+/// The sender's memory from address 0x5000.
+struct Memory(RefCell<Vec<u8>>);
+
+impl SenderMemory for Memory {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
+        let at = (address - 0x5000) as usize;
+        bytes.copy_from_slice(&self.0.borrow()[at..at + bytes.len()]);
+        true
+    }
+}
+
+impl SenderMemoryMut for Memory {
+    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        let at = (address - 0x5000) as usize;
+        self.0.borrow_mut()[at..at + bytes.len()].copy_from_slice(bytes);
+        true
+    }
+}
+
+/// The remote address goes where the sender's structure points now, and nothing else changes.
+#[test]
+fn an_answer_is_delivered_to_the_sender() {
+    let request = TdiRequest::ReceiveDatagram {
+        length: 8,
+        flags: 0,
+        from: None,
+        returns: Some(returns(vec![1; 22])),
+    };
+    let mut before = vec![0xee; 0x100];
+    before[40..48].copy_from_slice(&0x5080u64.to_le_bytes());
+    let memory = Memory(RefCell::new(before.clone()));
+    let answered = Answer {
+        data: b"abc",
+        returns: Some([&[], &[], &[9; 14]]),
+    };
+    assert!(answered.deliver(&request, 0x50c0, &memory));
+    let mut expected = before;
+    expected[0xc0..0xc3].copy_from_slice(b"abc");
+    expected[0x80..0x8e].fill(9);
+    expected[32..36].copy_from_slice(&14u32.to_le_bytes());
+    assert_eq!(memory.0.into_inner(), expected);
+}
+
+/// NT leaves the sender's structure alone if the provider does.
+#[test]
+fn what_the_provider_does_not_write_stays_as_it_was() {
+    let request = TdiRequest::Connect {
+        flags: 0,
+        target: None,
+        returns: Some(returns((1..=22).collect())),
+        timeout: None,
+    };
+    let mut image = build(&request, 0, &[]).unwrap();
+    bind(&mut image, BASE).unwrap();
+    let answered = answer(&request, 0, 0, &image).unwrap();
+    let present: Vec<u8> = (1..=22).collect();
+    assert_eq!(answered.returns, Some([&[][..], &[][..], &present[..]]));
 }
 
 #[test]
@@ -65,7 +124,7 @@ fn a_received_datagram_returns_its_bytes_and_sender() {
         length: 100,
         flags: 0x20,
         from: None,
-        returns: Some(returns(22)),
+        returns: Some(returns(vec![0; 22])),
     };
     let mut image = build(&request, 100, &[]).unwrap();
     let bound = bind(&mut image, BASE).unwrap();
@@ -95,7 +154,7 @@ fn an_answer_does_not_follow_the_blocks_pointers() {
         length: 8,
         flags: 0,
         from: None,
-        returns: Some(returns(4)),
+        returns: Some(returns(vec![0; 4])),
     };
     let mut image = build(&request, 8, &[]).unwrap();
     bind(&mut image, BASE).unwrap();
@@ -116,7 +175,7 @@ fn a_connect_carries_both_ends_and_the_timeout() {
     let request = TdiRequest::Connect {
         flags: 1,
         target: Some(address(vec![7; 22])),
-        returns: Some(returns(22)),
+        returns: Some(returns(vec![0; 22])),
         timeout: Some(-5),
     };
     let mut image = build(&request, 0, &[]).unwrap();

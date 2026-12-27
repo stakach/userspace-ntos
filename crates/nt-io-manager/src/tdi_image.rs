@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use crate::tdi_request::{
-    ConnectionInformation, Data, Part, ReturnInformation, TdiError, TdiRequest,
+    ConnectionInformation, Data, Part, SenderMemoryMut, TdiError, TdiRequest,
     CONNECTION_INFORMATION_BYTES, PARAMETERS_BYTES,
 };
 
@@ -51,12 +51,15 @@ impl Cursor {
         Ok(at)
     }
 
-    fn information(&mut self, parts: [usize; 3]) -> Result<InformationLayout, TdiError> {
+    fn information(
+        &mut self,
+        information: &ConnectionInformation,
+    ) -> Result<InformationLayout, TdiError> {
         let at = self.take(CONNECTION_INFORMATION_BYTES)?;
         let mut placed = [(0, 0); 3];
-        for (place, bytes) in placed.iter_mut().zip(parts) {
-            if bytes != 0 {
-                *place = (self.take(bytes)?, bytes);
+        for (place, part) in placed.iter_mut().zip(parts(information)) {
+            if let Part::Bytes(bytes) = part {
+                *place = (self.take(bytes.len())?, bytes.len());
             }
         }
         Ok(InformationLayout { at, parts: placed })
@@ -69,15 +72,6 @@ fn parts(information: &ConnectionInformation) -> [&Part; 3] {
         &information.options,
         &information.remote_address,
     ]
-}
-
-fn room(returns: &ReturnInformation) -> [usize; 3] {
-    [
-        returns.user_data_length,
-        returns.options_length,
-        returns.remote_address_length,
-    ]
-    .map(|length| length as usize)
 }
 
 fn target(request: &TdiRequest) -> Option<&ConnectionInformation> {
@@ -104,16 +98,11 @@ fn timeout(request: &TdiRequest) -> Option<i64> {
 fn layout(request: &TdiRequest, data_length: usize) -> Result<Layout, TdiError> {
     let mut cursor = Cursor(BODY);
     let target = target(request)
-        .map(|information| {
-            cursor.information(parts(information).map(|part| match part {
-                Part::Absent { .. } => 0,
-                Part::Bytes(bytes) => bytes.len(),
-            }))
-        })
+        .map(|information| cursor.information(information))
         .transpose()?;
     let returns = request
         .returns()
-        .map(|returns| cursor.information(room(&returns)))
+        .map(|returns| cursor.information(&returns.present))
         .transpose()?;
     let timeout = timeout(request).map(|_| cursor.take(8)).transpose()?;
     let data = cursor.take(data_length)?;
@@ -151,13 +140,18 @@ impl Builder {
         self.u64(at, to as u64);
     }
 
-    /// The structure's lengths, and pointers to the parts that have a buffer.
-    fn information(&mut self, layout: InformationLayout, lengths: [u32; 3]) {
-        for (index, ((at, bytes), length)) in layout.parts.into_iter().zip(lengths).enumerate() {
+    /// The structure's lengths, and its parts with pointers to them.
+    fn information(&mut self, layout: InformationLayout, information: &ConnectionInformation) {
+        let placed = layout.parts.into_iter().zip(parts(information));
+        for (index, ((at, _), part)) in placed.enumerate() {
             let field = layout.at + index * 16;
-            self.u32(field, length);
-            if bytes != 0 {
-                self.pointer(field + 8, at);
+            match part {
+                Part::Absent { length } => self.u32(field, *length),
+                Part::Bytes(bytes) => {
+                    self.u32(field, bytes.len() as u32);
+                    self.pointer(field + 8, at);
+                    self.0[at..at + bytes.len()].copy_from_slice(bytes);
+                }
             }
         }
     }
@@ -205,20 +199,11 @@ pub fn build(request: &TdiRequest, data_length: usize, data: &[u8]) -> Result<Ve
     }
     if let (Some(place), Some(information)) = (layout.target, target(request)) {
         image.pointer(PARAMETERS + 8, place.at);
-        let lengths = parts(information).map(|part| match part {
-            Part::Absent { length } => *length,
-            Part::Bytes(bytes) => bytes.len() as u32,
-        });
-        image.information(place, lengths);
-        for ((at, _), part) in place.parts.into_iter().zip(parts(information)) {
-            if let Part::Bytes(bytes) = part {
-                image.0[at..at + bytes.len()].copy_from_slice(bytes);
-            }
-        }
+        image.information(place, information);
     }
     if let (Some(place), Some(returns)) = (layout.returns, request.returns()) {
         image.pointer(PARAMETERS + 16, place.at);
-        image.information(place, room(&returns).map(|length| length as u32));
+        image.information(place, &returns.present);
     }
     if let (Some(at), Some(timeout)) = (layout.timeout, timeout(request)) {
         image.pointer(PARAMETERS + 24, at);
@@ -277,6 +262,33 @@ pub struct Answer<'a> {
     pub data: &'a [u8],
     /// User data, options and remote address, for the sender's `ReturnConnectionInformation`.
     pub returns: Option<[&'a [u8]; 3]>,
+}
+
+impl Answer<'_> {
+    /// Give the answer to the sender. `data` is the address that the sender's MDL describes. The
+    /// buffers for the remote end are the ones the sender's structure names now.
+    pub fn deliver(&self, request: &TdiRequest, data: u64, memory: &impl SenderMemoryMut) -> bool {
+        if !self.data.is_empty() && !memory.write(data, self.data) {
+            return false;
+        }
+        let (Some(returns), Some(answered)) = (request.returns(), self.returns) else {
+            return true;
+        };
+        parts(&returns.present)
+            .into_iter()
+            .zip(answered)
+            .enumerate()
+            .all(|(index, (part, bytes))| {
+                if matches!(part, Part::Absent { .. }) {
+                    return true;
+                }
+                let field = returns.address + index as u64 * 16;
+                let mut buffer = [0; 8];
+                memory.read(field + 8, &mut buffer)
+                    && (bytes.is_empty() || memory.write(u64::from_le_bytes(buffer), bytes))
+                    && memory.write(field, &(bytes.len() as u32).to_le_bytes())
+            })
+    }
 }
 
 /// Read a provider's answer. A length that does not fit the sender's buffer is refused.

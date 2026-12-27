@@ -1,7 +1,9 @@
 //! A QUERY_INFORMATION request that one hosted driver passes to another's device. Its answer
 //! goes into the source IRP's system buffer.
 
-use super::hosted_file_forward_source::{CaptureError, FileIrpSource, SourceFileIrp};
+use super::hosted_file_forward_source::{
+    CaptureError, FileIrpSource, SourceFile, SourceFileIrp,
+};
 use super::hosted_file_forward_work::Forwards;
 use super::hosted_forward_projection::{ForwardProjection, ForwardRequest, ForwardSource};
 use super::*;
@@ -48,6 +50,7 @@ impl ForwardProjection for CapturedSourceQueryInformation {
             source_irp,
             target_device,
             Self::MAJOR,
+            SourceFile::Original,
             |memory, irp, stack| {
                 let parameters = InformationParameters {
                     length: stack.parameters[0] as u32,
