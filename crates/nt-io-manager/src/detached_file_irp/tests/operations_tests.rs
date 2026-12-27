@@ -682,7 +682,18 @@ fn declared_buffered_control_capture_is_explicit_and_not_information_bounded() {
 fn read_cannot_claim_buffered_control_capacity_and_write_information_is_not_output() {
     let mut f = fixture();
     let owner = pending(&mut f, false);
+    let information = ExternalFileIrpOutputCapture::Information;
+    assert_eq!(f.io.external_file_irp_completion_ready(&owner, information), Err(NtStatus::PENDING));
     complete(&mut f, owner.irp_id());
+    // The question gives the answer the preparation gives, and leaves the owner in place.
+    assert_eq!(f.io.external_file_irp_completion_ready(&owner, information), Ok(()));
+    assert_eq!(
+        f.io.external_file_irp_completion_ready(
+            &owner,
+            ExternalFileIrpOutputCapture::BufferedDeviceControlCapacity,
+        ),
+        Err(NtStatus::INVALID_PARAMETER)
+    );
     let owner =
         f.io.prepare_external_file_irp_completion_with_capture(
             owner,

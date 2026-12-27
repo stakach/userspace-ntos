@@ -10,9 +10,18 @@ const NODE: usize = WORD * 2;
 fn native_deallocation_and_shrink_use_the_host_tested_insertion_core() {
     let source = include_str!("../../../components/ntos-executive/src/allocator.rs");
     assert!(source.contains("#[path = \"allocator_free_list.rs\"]"));
-    assert!(source.contains("list.insert(start, size)"));
+    assert!(source.contains("LIST.insert(start, size)"));
     assert!(source.contains("insert_free_block(start + new_block_size, tail)"));
     assert!(!source.contains("release_top_free_blocks"));
+}
+
+/// Byte offsets of a free block's fields, for seeding damage.
+const SIZE: usize = 0;
+const LARGEST: usize = 4;
+const RIGHT: usize = 12;
+
+fn set_field(node: usize, field: usize, value: u32) {
+    unsafe { ((node + field) as *mut u32).write(value) };
 }
 
 struct Heap {
@@ -48,19 +57,13 @@ impl Heap {
 
     fn blocks(&self) -> Vec<(usize, usize)> {
         let mut result = Vec::new();
-        let mut node = self.words[1];
-        while node != 0 {
-            assert!(result.len() <= self.words.len(), "free-list cycle");
-            let size = unsafe { (node as *const usize).read() };
-            result.push((node - self.data, size));
-            node = unsafe { ((node + WORD) as *const usize).read() };
-        }
+        unsafe { self.list.for_each(|start, size| result.push((start - self.data, size))) }.unwrap();
         result
     }
 }
 
 #[test]
-fn top_dealloc_uses_existing_insertion_walk_even_after_many_interior_blocks() {
+fn top_dealloc_trims_without_crossing_the_interior_blocks() {
     const INTERIOR: usize = 256;
     let top = INTERIOR * 64 + 64;
     let mut heap = Heap::new(top);
@@ -69,10 +72,8 @@ fn top_dealloc_uses_existing_insertion_walk_even_after_many_interior_blocks() {
     }
     assert_eq!(heap.blocks().len(), INTERIOR);
 
-    // The existing address-order search visits each interior node once. Tail release should use
-    // the predecessor link found by that search rather than scan those nodes a second time.
     let visits = heap.insert(top - NODE, NODE);
-    assert_eq!(visits, INTERIOR, "telemetry must count each inspected free node once");
+    assert!(visits > 0 && visits < 64, "{visits} of {INTERIOR} blocks read");
     assert_eq!(heap.bump(), top - NODE);
     assert_eq!(heap.blocks().len(), INTERIOR);
 }
@@ -98,33 +99,30 @@ fn realloc_shrink_and_adjacent_coalescing_trim_exactly_the_final_top_block() {
 }
 
 #[test]
-fn insertion_refuses_a_corrupt_successor_before_following_it() {
+fn insertion_refuses_a_corrupt_child_before_following_it() {
     let mut heap = Heap::new(256);
-    heap.words[1] = heap.data + 16;
-    unsafe {
-        ((heap.data + 16) as *mut usize).write(NODE);
-        ((heap.data + 16 + WORD) as *mut usize).write(heap.data + 256);
-    }
+    heap.insert(16, NODE);
+    // The child above it starts at the bump top.
+    set_field(heap.data + 16, RIGHT, 256 / 8 + 1);
     let error = unsafe { heap.list.insert(heap.data + 64, NODE) }.unwrap_err();
     assert_eq!(error.operation, b"insert-walk");
     assert_eq!(heap.bump(), 256);
 }
 
 #[test]
-fn adjacent_growth_stops_at_first_free_block_past_target() {
+fn adjacent_growth_takes_only_the_block_at_the_end_of_the_allocation() {
     let mut heap = Heap::new(8192);
     for index in 0..128 {
         heap.insert(1024 + index * 32, NODE);
     }
     let before = heap.blocks();
-    let miss = unsafe { heap.list.grow_adjacent(heap.data, 512, 512 + NODE) };
+    let miss = unsafe { heap.list.grow_adjacent(heap.data, 512, 512 + NODE) }.unwrap();
     assert!(!miss.grown);
-    assert_eq!(miss.inspected, 1, "miss must inspect only the first free node past target");
+    assert!(miss.inspected < 32, "{}", miss.inspected);
     assert_eq!(heap.blocks(), before);
 
-    let hit = unsafe { heap.list.grow_adjacent(heap.data + 1008, NODE, NODE * 2) };
+    let hit = unsafe { heap.list.grow_adjacent(heap.data + 1008, NODE, NODE * 2) }.unwrap();
     assert!(hit.grown);
-    assert_eq!(hit.inspected, 1);
     assert_eq!(heap.blocks().len(), 127);
 }
 
@@ -137,9 +135,6 @@ fn first_fit_preserves_aligned_prefix_suffix_and_earlier_free_nodes() {
 
     let taken = unsafe { heap.list.take_fit(64, 32).unwrap() };
     assert_eq!(taken.address, Some(heap.data + high + 48));
-    assert_eq!(taken.inspected, 2);
-    assert_eq!(taken.prefix_reinsert_visits, Some(0));
-    assert_eq!(taken.suffix_reinsert_visits, Some(0));
     assert_eq!(heap.blocks(), [(16, NODE), (high, 48), (high + 80, 112)]);
     assert_eq!(heap.bump(), 1024);
 }
@@ -152,10 +147,8 @@ fn first_fit_preserves_top_trim_when_a_top_ending_node_is_present() {
     // Ordinarily insert() trims a top-ending node immediately. Seed this boundary directly to
     // prove that take_fit retains the old split path's top-trim behavior as well.
     heap.words[1] = node;
-    unsafe {
-        (node as *mut usize).write(512 - high);
-        ((node + WORD) as *mut usize).write(0);
-    }
+    set_field(node, SIZE, (512 - high) as u32 / 8);
+    set_field(node, LARGEST, (512 - high) as u32 / 8);
 
     let taken = unsafe { heap.list.take_fit(64, 32).unwrap() };
     assert_eq!(taken.address, Some(node + 48));
@@ -164,7 +157,7 @@ fn first_fit_preserves_top_trim_when_a_top_ending_node_is_present() {
 }
 
 #[test]
-fn first_fit_reuses_its_known_links_when_splitting_a_high_free_node() {
+fn splitting_a_high_free_block_does_not_cross_the_lower_ones() {
     const EARLIER: usize = 256;
     let mut heap = Heap::new(EARLIER * 64 + 512);
     for index in 0..EARLIER {
@@ -175,27 +168,21 @@ fn first_fit_reuses_its_known_links_when_splitting_a_high_free_node() {
 
     let taken = unsafe { heap.list.take_fit(64, 32).unwrap() };
     assert_eq!(taken.address, Some(heap.data + high + 48));
-    assert_eq!(taken.inspected, EARLIER + 1);
-    assert_eq!(taken.prefix_reinsert_visits.unwrap_or(0)
-        + taken.suffix_reinsert_visits.unwrap_or(0), 0,
-        "a split already knows its predecessor and successor; reinsertion must not rewalk the list");
+    assert!(taken.inspected < 64, "{} of {EARLIER} blocks read", taken.inspected);
     assert_eq!(heap.blocks().len(), EARLIER + 2);
 }
 
 #[test]
-fn first_fit_rejects_a_corrupt_successor_before_relinking_the_selected_node() {
+fn first_fit_rejects_a_corrupt_block_before_changing_anything() {
     let mut heap = Heap::new(256);
     heap.insert(16, 64);
-    heap.insert(128, NODE);
     let first = heap.data + 16;
-    let successor = heap.data + 128;
-    unsafe { (successor as *mut usize).write(WORD) };
+    // Larger than the largest block it records.
+    set_field(first, SIZE, 72 / 8);
 
     let error = unsafe { heap.list.take_fit(WORD, NODE) }.unwrap_err();
     assert_eq!(error.corruption.operation, b"take-fit-walk");
     assert_eq!(heap.words[1], first);
-    assert_eq!(unsafe { (first as *const usize).read() }, 64);
-    assert_eq!(unsafe { ((first + WORD) as *const usize).read() }, successor);
     assert_eq!(heap.bump(), 256);
 }
 
@@ -211,7 +198,6 @@ fn first_fit_removes_exact_block_and_discards_unusable_suffix() {
 
     let tiny_suffix = unsafe { heap.list.take_fit(WORD, 24).unwrap() };
     assert_eq!(tiny_suffix.address, Some(heap.data + 160));
-    assert_eq!(tiny_suffix.suffix_reinsert_visits, None);
     assert!(heap.blocks().is_empty());
     assert_eq!(heap.bump(), 512);
 }
@@ -235,4 +221,17 @@ fn first_fit_can_leave_a_small_split_suffix_unlinked_for_its_cache() {
     let taken = unsafe { heap.list.take_fit(WORD, 448) }.unwrap();
     assert_eq!(taken.spilled_suffix, None);
     assert_eq!(heap.blocks(), [(448, 64), (1536, 512)]);
+}
+
+/// The audit reads every record, also those no operation has needed yet.
+#[test]
+fn the_audit_finds_a_block_that_records_too_large_a_descendant() {
+    let mut heap = Heap::new(4096);
+    for index in 0..32 {
+        heap.insert(index * 64, NODE);
+    }
+    assert_eq!(heap.blocks().len(), 32);
+    set_field(heap.data + 5 * 64, LARGEST, 1024 / 8);
+    let error = unsafe { heap.list.for_each(|_, _| {}) }.unwrap_err();
+    assert_eq!(error.operation, b"audit");
 }
