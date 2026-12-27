@@ -82,6 +82,68 @@ class StartDismissalProofTests(unittest.TestCase):
             pointer.write_bytes(b"P6\n1024 768\n255\n" + bytes(pixels))
             self.assertTrue(prove_start_menu_dismissed(pointer).passed)
 
+    def test_startup_console_over_the_upper_rows_does_not_hide_a_dismissed_menu(self):
+        # KVM 52177299854 boot 1: the startup console opened while Escape was closing the
+        # menu. The menu was gone, but the console covered the upper sampled rows.
+        fixtures = Path(__file__).parent / "fixtures"
+        desktop = gzip.decompress((fixtures / "foreground_console_48726361502" /
+                                   "desktop.ppm.gz").read_bytes()).split(b"\n", 3)[3]
+
+        def frame(label, digest):
+            crop = gzip.decompress((fixtures / "start_dismissal_52177299854" /
+                                    f"{label}.ppm.gz").read_bytes())
+            self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+            header = crop.split(b"\n", 3)
+            self.assertEqual(header[:3], [b"P6", b"680 440", b"255"])
+            pixels = bytearray(desktop)
+            for row in range(440):
+                pixels[row * 1024 * 3:(row * 1024 + 680) * 3] = \
+                    header[3][row * 680 * 3:(row + 1) * 680 * 3]
+            return pixels
+
+        def fill(pixels, left, right, top, bottom, rgb):
+            for y in range(top, bottom):
+                pixels[(y * 1024 + left) * 3:(y * 1024 + right) * 3] = bytes(rgb) * (right - left)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def proof(name, pixels):
+                path = root / name
+                path.write_bytes(b"P6\n1024 768\n255\n" + bytes(pixels))
+                return prove_start_menu_dismissed(path)
+
+            console = frame("console",
+                            "c34de4d3775bae1f22a21d0226d024740a617727a8ede82896d2c333672e659d")
+            self.assertTrue(proof("console.ppm", console).passed)
+
+            # One printed character may lie on a sampled point.
+            text = bytearray(console)
+            fill(text, 148, 156, 294, 306, (192, 192, 192))
+            self.assertTrue(proof("text.ppm", text).passed)
+
+            # Neither half of the menu may remain in front of the console.
+            for name, left, right, rgb in (("left.ppm", 0, 250, (43, 43, 43)),
+                                           ("right.ppm", 250, 430, (44, 60, 76))):
+                menu = bytearray(console)
+                fill(menu, left, right, 232, 432, rgb)
+                self.assertFalse(proof(name, menu).passed, name)
+
+            # The console never excuses the rows below it.
+            lower = bytearray(console)
+            fill(lower, 0, 430, 640, 720, (0, 0, 0))
+            self.assertFalse(proof("lower.ppm", lower).passed)
+
+            # The half-closed menu with only the console's border painted.
+            closing = frame("closing-menu",
+                            "260cdee6e0a6600898654a8f7953aa086eb2ac8f05d4cdc5ce6a5e90ac712aba")
+            self.assertFalse(proof("closing.ppm", closing).passed)
+
+            # Black without a console title is not a console.
+            untitled = bytearray(console)
+            fill(untitled, 0, 680, 0, 26, (0, 79, 182))
+            self.assertFalse(proof("untitled.ppm", untitled).passed)
+
 
 class ResultPanelPointerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
