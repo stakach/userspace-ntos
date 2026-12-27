@@ -380,6 +380,19 @@ pub mod client {
 
     /// Every such band, in ascending order.
     pub const REGIONS: &[Region] = &[NTDLL, NLS_TABLES, WORKER_LANES, ENVIRONMENT];
+
+    /// Addresses at which a driver host or win32k has mappings of its own, or may get them. The
+    /// executive places the bands above here; a process may place nothing else here, because no
+    /// driver could reach it.
+    pub const SYSTEM_RESERVED: &[Region] = &[
+        Region::spanning(
+            "system placements",
+            root::FIXED_LOW.base,
+            component::SECTION_VIEWS.end(),
+        ),
+        root::DMA_GRAPH_SLOTS,
+    ];
+    const _: () = assert!(is_ascending(SYSTEM_RESERVED));
     const _: () = assert!(is_ascending(REGIONS));
 }
 
