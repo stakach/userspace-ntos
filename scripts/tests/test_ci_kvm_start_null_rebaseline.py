@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from scripts.ci_kvm_cursor import CursorProof, prove_cursor_position, read_ppm
-from scripts.ci_kvm_interaction import InteractionRunner, neutral_cursor_point, parse_script
+from scripts.ci_kvm_interaction import BUSY_CURSOR_SETTLE_SECONDS, InteractionRunner, neutral_cursor_point, parse_script
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "start_null_rebaseline_47517655014"
@@ -323,7 +323,7 @@ class StartNullRebaselineTests(unittest.TestCase):
                 runner._verified_click(step, target)
             self.assertFalse(any("-rebaseline-" in name for name in captures))
             self.assertFalse(any(event["type"] == "btn" for event in inputs))
-            self.assertLess(clock[0], 93)
+            self.assertLess(clock[0], BUSY_CURSOR_SETTLE_SECONDS + 3)
 
 
 if __name__ == "__main__":
