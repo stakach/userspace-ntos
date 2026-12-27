@@ -1,10 +1,12 @@
 import json
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
 from scripts.ci_kvm_guest_end import (GUEST_ENDS, GUEST_POWER_OFF, GUEST_RESTART,
-                                      await_orderly_end, orderly_end)
+                                      HOST_LOG_TAIL_BYTES, await_orderly_end, host_log,
+                                      orderly_end)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, parse_script
 
 PROFILES = {end: DEFAULT_SCRIPT.with_name(f"kvm_{name}_interaction_steps.json")
@@ -47,10 +49,24 @@ class GuestEndTests(unittest.TestCase):
 
     def test_a_power_off_needs_the_request_that_qemu_saw(self):
         whole = b"".join(POWER_OFF)
-        for host_log in (b"", TRACE.replace(b"6", b"7"), TRACE.replace(b"6", b"65")):
-            with self.subTest(host_log=host_log):
-                self.assertFalse(orderly_end(GUEST_POWER_OFF, whole, host_log))
+        for seen in (b"", TRACE.replace(b"6", b"7"), TRACE.replace(b"6", b"65")):
+            with self.subTest(seen=seen):
+                self.assertFalse(orderly_end(GUEST_POWER_OFF, whole, seen))
         self.assertFalse(orderly_end(GUEST_POWER_OFF, b"".join(RESTART), TRACE))
+
+    def test_the_request_is_found_in_either_file_qemu_logs_to(self):
+        """KVM 52169569095: with `-D`, QEMU wrote the request to the interrupt trace."""
+        with tempfile.TemporaryDirectory() as directory:
+            stderr, trace = Path(directory, "stderr"), Path(directory, "trace")
+            self.assertEqual(host_log(stderr, trace), b"")
+            stderr.write_bytes(b"error: no newline")
+            trace.write_bytes(b"CPU Reset\n" * (HOST_LOG_TAIL_BYTES // 8) + TRACE)
+            seen = host_log(stderr, trace)
+            self.assertTrue(orderly_end(GUEST_POWER_OFF, b"".join(POWER_OFF), seen))
+            self.assertLess(len(seen), HOST_LOG_TAIL_BYTES + 64)
+            trace.write_bytes(b"CPU Reset\n")
+            self.assertFalse(orderly_end(GUEST_POWER_OFF, b"".join(POWER_OFF),
+                                         host_log(stderr, trace)))
 
     def test_late_log_lines_are_awaited_for_a_bounded_time(self):
         now = [0.0]

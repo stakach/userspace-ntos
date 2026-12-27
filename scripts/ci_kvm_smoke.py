@@ -26,7 +26,7 @@ if __package__:
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
-    from .ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end
+    from .ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
     from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
@@ -58,7 +58,7 @@ else:
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
-    from ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end
+    from ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
     from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
@@ -1533,7 +1533,8 @@ def main():
                 if QMP_SOCKET.exists() and guest_shutdown_paused(read_run_state(QMP_SOCKET)):
                     if (awaited_end and interaction.finished and not interaction.halted
                             and await_orderly_end(
-                                awaited_end, LOG.read_bytes, QEMU_STDERR_LOG.read_bytes)):
+                                awaited_end, LOG.read_bytes,
+                                lambda: host_log(QEMU_STDERR_LOG, INTERRUPT_TRACE))):
                         ended = True
                         print(f"{awaited_end} {time.monotonic() - started:.0f}s: requested and "
                               "orderly; ending this boot", flush=True)
