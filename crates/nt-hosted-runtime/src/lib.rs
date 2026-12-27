@@ -25,6 +25,8 @@ mod badge_census;
 pub mod badge_ssn_census;
 mod shared_receive_census;
 mod timer_deadline_census;
+mod untyped_handle;
+pub use untyped_handle::reference_by_first_owner;
 mod work_deadline;
 mod dll_initialize;
 pub use dll_initialize::dll_initialize_registry_path;
@@ -182,9 +184,9 @@ pub use provider_export_worker::{HostedProviderExportCompletion, HostedProviderW
     HostedWorkerBankLayout, classify_hosted_provider_export_completion,
     hosted_provider_export_worker_phase, HostedProviderExportPumpEnd,
     HostedProviderExportWorkerPhase,
-    hosted_instance_lane, hosted_lane_irql_bank, hosted_resource_projection_bank,
+    hosted_instance_lane, hosted_lane_irql_address, hosted_resource_projection_bank, KPCR_IRQL,
     interrupt_lock_irql_matches,
-    select_hosted_cr8_bank, select_hosted_provider_export_worker, HostedInstanceLane, hosted_provider_export_needs_worker,
+    select_hosted_provider_export_worker, HostedInstanceLane, hosted_provider_export_needs_worker,
     hosted_provider_worker_admissible};
 pub use gop_bar_projection::{GopBarProjection, GopLegacyVgaPortAuthority,
     GopPciBarAuthority};

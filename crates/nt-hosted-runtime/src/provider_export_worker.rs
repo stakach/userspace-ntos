@@ -91,6 +91,9 @@ pub enum HostedInstanceLane {
     Primary,
     /// A dispatch worker (provider-export or ordinary/class) and its own bank.
     Worker,
+    /// A thread the driver itself created. It runs beside the primary and shares its bank for
+    /// requests, but owns its KPCR.
+    SystemThread,
 }
 
 /// Identify exactly one authenticated physical lane of the instance, or none: a lane of another
@@ -100,21 +103,39 @@ pub const fn hosted_instance_lane(
     provider_worker: bool,
     ordinary_worker: bool,
     completion_worker: bool,
+    system_thread: bool,
 ) -> Option<HostedInstanceLane> {
-    match (primary, provider_worker, ordinary_worker, completion_worker) {
-        (true, false, false, false) => Some(HostedInstanceLane::Primary),
-        (false, true, false, false) | (false, false, true, false) | (false, false, false, true) =>
-            Some(HostedInstanceLane::Worker),
+    match (primary, provider_worker, ordinary_worker, completion_worker, system_thread) {
+        (true, false, false, false, false) => Some(HostedInstanceLane::Primary),
+        (false, true, false, false, false)
+        | (false, false, true, false, false)
+        | (false, false, false, true, false) => Some(HostedInstanceLane::Worker),
+        (false, false, false, false, true) => Some(HostedInstanceLane::SystemThread),
         _ => None,
     }
 }
 
-/// The bank holding the authenticated lane's own IRQL byte: the primary's shared bank, or a
-/// worker's own bank.
-pub const fn hosted_lane_irql_bank(lane: HostedInstanceLane, primary_shared: u64, channel_shared: u64) -> u64 {
-    match lane {
-        HostedInstanceLane::Primary => primary_shared,
-        HostedInstanceLane::Worker => channel_shared,
+/// `KPCR.Irql`: a driver's own system thread keeps its IRQL in the KPCR page it owns.
+pub const KPCR_IRQL: u64 = 0x50;
+
+/// Where the authenticated lane keeps its IRQL. The primary and each worker use the byte at
+/// `bank_irql` in their own bank. A system thread has no bank of its own: its channel names the
+/// primary's, so its IRQL lives in `thread_kpcr`, and it can never read or raise the primary's.
+pub const fn hosted_lane_irql_address(
+    lane: HostedInstanceLane,
+    primary_shared: u64,
+    channel_shared: u64,
+    bank_irql: u64,
+    thread_kpcr: Option<u64>,
+) -> Option<u64> {
+    if primary_shared == 0 || channel_shared == 0 { return None; }
+    let own_bank = channel_shared != primary_shared;
+    match (lane, own_bank, thread_kpcr) {
+        (HostedInstanceLane::Primary, false, None) | (HostedInstanceLane::Worker, true, None) =>
+            channel_shared.checked_add(bank_irql),
+        (HostedInstanceLane::SystemThread, false, Some(kpcr)) if kpcr != 0 =>
+            kpcr.checked_add(KPCR_IRQL),
+        _ => None,
     }
 }
 
@@ -137,22 +158,6 @@ pub const fn hosted_resource_projection_bank(
 /// SynchronizeIrql, which is at least DISPATCH_LEVEL.
 pub const fn interrupt_lock_irql_matches(synchronize_irql: u8, lane_irql: u8) -> bool {
     synchronize_irql >= 2 && lane_irql == synchronize_irql
-}
-
-/// Pick the IRQL byte's containing bank only after native code has authenticated one exact
-/// physical lane. Provider workers cannot borrow the parked primary's IRQL state.
-pub const fn select_hosted_cr8_bank(primary_shared: u64, channel_shared: u64,
-    primary_authority: bool, provider_worker_authority: bool) -> Option<u64> {
-    if primary_shared == 0 || channel_shared == 0 || primary_authority == provider_worker_authority {
-        return None;
-    }
-    if primary_authority && channel_shared == primary_shared {
-        Some(primary_shared)
-    } else if provider_worker_authority && channel_shared != primary_shared {
-        Some(channel_shared)
-    } else {
-        None
-    }
 }
 
 /// Checked page extent of an isolated worker request arena and its optional argument bank.
