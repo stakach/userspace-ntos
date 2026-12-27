@@ -11731,7 +11731,15 @@ extern "win64" fn s_po_set_power_state(device: u64, power_type: u32, state: u32)
 
 /// `PMDL IoAllocateMdl(PVOID, ULONG, BOOLEAN, BOOLEAN, PIRP)` — allocate and initialize a
 /// single-buffer MDL. `Next` remains the public chain link defined by the NT ABI.
+/// Another thread of this driver may hold the pool meanwhile.
 unsafe fn hosted_mdl_service(op: u64, mdl: u64, virtual_address: u64, length: u64) -> i32 {
+    nt_hosted_runtime::request_past_pool_holder(
+        || hosted_mdl_request(op, mdl, virtual_address, length),
+        crate::yield_now,
+    )
+}
+
+unsafe fn hosted_mdl_request(op: u64, mdl: u64, virtual_address: u64, length: u64) -> i32 {
     if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
         let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
         arguments[..4].copy_from_slice(&[op, mdl, virtual_address, length]);
@@ -26600,6 +26608,7 @@ unsafe fn update_hosted_provider_ndis_packet_sg_shadow(
     false
 }
 
+/// As for a buffer: a half that is gone leaves no address behind.
 unsafe fn release_hosted_provider_ndis_packet_shadow_record(
     record: &mut HostedProviderNdisPacketShadow,
 ) -> bool {
@@ -26612,6 +26621,7 @@ unsafe fn release_hosted_provider_ndis_packet_shadow_record(
     {
         return false;
     }
+    record.construction_state = HostedProviderConstructionState::RollingBack;
     let mut complete = true;
     let child_count = record.construction_buffer_count as usize;
     for index in 0..child_count {
@@ -26662,6 +26672,12 @@ unsafe fn release_hosted_provider_ndis_packet_shadow_record(
         } else {
             complete = false;
         }
+    }
+    if !record.provider_component_owned_by_bridge {
+        record.provider_component_va = 0;
+    }
+    if !record.dependent_component_owned_by_bridge {
+        record.dependent_component_va = 0;
     }
     complete
 }
@@ -26721,10 +26737,10 @@ unsafe fn release_hosted_provider_ndis_packet_shadow_by_dependent(
             )
             && record.dependent_component_va == dependent_component_va
         {
-            if !release_hosted_provider_ndis_packet_shadow_record(record) {
-                return false;
+            if release_hosted_provider_ndis_packet_shadow_record(record) {
+                *record = HostedProviderNdisPacketShadow::empty();
             }
-            *record = HostedProviderNdisPacketShadow::empty();
+            // Otherwise the record waits for its release; the packet itself is gone.
             return true;
         }
     }
@@ -26896,6 +26912,8 @@ unsafe fn register_hosted_projected_mdl(
         .map_err(hosted_mdl_status)
 }
 
+/// A half that is gone leaves no address here: its driver may get that address for its next
+/// buffer. What a held pool keeps back stays as a record that only waits for its release.
 unsafe fn release_hosted_provider_ndis_buffer_shadow_record(
     record: &mut HostedProviderNdisBufferShadow,
 ) -> bool {
@@ -26929,6 +26947,7 @@ unsafe fn release_hosted_provider_ndis_buffer_shadow_record(
             Err(_) => return false,
         }
     }
+    record.construction_state = HostedProviderConstructionState::RollingBack;
     let mut complete = true;
     macro_rules! release_owned {
         ($owned:ident, $instance:ident, $component_va:ident, $key:expr) => {
@@ -26974,7 +26993,33 @@ unsafe fn release_hosted_provider_ndis_buffer_shadow_record(
         dependent_data_component_va,
         None
     );
+    if !record.provider_component_owned_by_bridge {
+        record.provider_component_va = 0;
+    }
+    if !record.dependent_component_owned_by_bridge {
+        record.dependent_component_va = 0;
+    }
     complete
+}
+
+/// The halves an earlier release had to leave because their driver's pool was held.
+unsafe fn release_waiting_hosted_provider_ndis_shadows() {
+    for record in hosted_provider_ndis_packet_shadows_mut().iter_mut() {
+        if record.present
+            && record.construction_state == HostedProviderConstructionState::RollingBack
+            && release_hosted_provider_ndis_packet_shadow_record(record)
+        {
+            *record = HostedProviderNdisPacketShadow::empty();
+        }
+    }
+    for record in hosted_provider_ndis_buffer_shadows_mut().iter_mut() {
+        if record.present
+            && record.construction_state == HostedProviderConstructionState::RollingBack
+            && release_hosted_provider_ndis_buffer_shadow_record(record)
+        {
+            *record = HostedProviderNdisBufferShadow::empty();
+        }
+    }
 }
 
 unsafe fn release_hosted_provider_ndis_buffer_shadow_by_dependent_exact(
@@ -26994,11 +27039,12 @@ unsafe fn release_hosted_provider_ndis_buffer_shadow_by_dependent_exact(
             && record.dependent_instance == dependent_instance
             && record.dependent_component_va == dependent_component_va
         {
-            if !release_hosted_provider_ndis_buffer_shadow_record(record) {
-                return false;
+            if release_hosted_provider_ndis_buffer_shadow_record(record) {
+                *record = HostedProviderNdisBufferShadow::empty();
+                return true;
             }
-            *record = HostedProviderNdisBufferShadow::empty();
-            return true;
+            // The packet waits only for the dependent's half.
+            return record.dependent_component_va == 0;
         }
     }
     false
@@ -27046,26 +27092,36 @@ unsafe fn release_hosted_provider_ndis_buffer_shadow_by_component_mdl(
         return Ok(None);
     };
     let record = &mut records[index];
-    if record.construction_state != HostedProviderConstructionState::Published
-        || !hosted_provider_object_owner_is_current(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-        )
-    {
+    if !matches!(
+        record.construction_state,
+        HostedProviderConstructionState::Published | HostedProviderConstructionState::RollingBack
+    ) || !hosted_provider_object_owner_is_current(
+        record.owner,
+        record.provider_instance,
+        record.dependent_instance,
+    ) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    let caller_allocation_released = if record.dependent_instance == caller_instance
-        && record.dependent_component_va == mdl
-    {
+    let caller_is_dependent =
+        record.dependent_instance == caller_instance && record.dependent_component_va == mdl;
+    let caller_allocation_released = if caller_is_dependent {
         record.dependent_component_owned_by_bridge
     } else {
         record.provider_component_owned_by_bridge
     };
-    if !release_hosted_provider_ndis_buffer_shadow_record(record) {
+    if release_hosted_provider_ndis_buffer_shadow_record(record) {
+        *record = HostedProviderNdisBufferShadow::empty();
+        return Ok(Some(caller_allocation_released));
+    }
+    // The caller's free ends with its own half; the other driver's pool may still be held.
+    let caller_half = if caller_is_dependent {
+        record.dependent_component_va
+    } else {
+        record.provider_component_va
+    };
+    if caller_half != 0 {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    *record = HostedProviderNdisBufferShadow::empty();
     Ok(Some(caller_allocation_released))
 }
 
@@ -72907,6 +72963,10 @@ unsafe fn service_hosted_driver_mdl_for_instance(
     let Some(key) = hosted_mdl_key(caller_domain, mdl) else {
         return STATUS_INVALID_PARAMETER;
     };
+    // Each service below needs this pool. Nothing has changed yet, so the driver asks again.
+    if !hosted_instance_pool_quiescent(inst.exec_pool_va) {
+        return nt_hosted_runtime::HOSTED_POOL_BUSY;
+    }
     match operation {
         HOSTED_MDL_OP_REGISTER => {
             let Ok(length) = u32::try_from(length) else {
@@ -73139,6 +73199,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             if hosted_device_allocations::protects_allocation(inst, mdl) {
                 return nt_status::NtStatus::DEVICE_BUSY.raw();
             }
+            release_waiting_hosted_provider_ndis_shadows();
             match release_hosted_provider_ndis_buffer_shadow_by_component_mdl(
                 instance_index,
                 caller_domain,

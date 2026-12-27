@@ -70,7 +70,7 @@ const CONSTANTS: [&str; 10] = [
     "const HOSTED_SG_LIST_SIZE_ONE",
 ];
 
-const FUNCTIONS: [&str; 41] = [
+const FUNCTIONS: [&str; 44] = [
     "hosted_provider_ndis_packet_shadows_mut", "hosted_provider_ndis_packet_shadows",
     "hosted_provider_ndis_buffer_shadows_mut", "hosted_provider_ndis_buffer_shadows",
     "ndis_packet_shadow_len", "ndis_packet_sg_info_cell_exec",
@@ -78,11 +78,14 @@ const FUNCTIONS: [&str; 41] = [
     "find_hosted_provider_ndis_packet_shadow_by_provider_for_dependent",
     "update_hosted_provider_ndis_packet_sg_shadow",
     "release_hosted_provider_ndis_packet_shadow_record",
+    "register_hosted_provider_ndis_packet_shadow",
+    "release_hosted_provider_ndis_packet_shadow_by_dependent",
     "find_hosted_provider_ndis_buffer_shadow_by_dependent",
     "find_hosted_provider_ndis_buffer_shadow_by_provider_for_dependent",
     "release_hosted_provider_ndis_buffer_shadow_record",
     "release_hosted_provider_ndis_buffer_shadow_by_dependent_exact",
     "release_hosted_provider_ndis_buffer_shadow_by_component_mdl",
+    "release_waiting_hosted_provider_ndis_shadows",
     "reserve_hosted_provider_ndis_packet_construction",
     "hosted_provider_ndis_packet_construction_mut",
     "attach_hosted_provider_ndis_packet_construction_buffer",
@@ -211,7 +214,8 @@ fn hosted_provider_object_owner_is_current(o: HostedProviderObjectOwner, p: usiz
 #[derive(Default)]
 struct World {
     live: BTreeMap<(usize, u64), Vec<u64>>,
-    busy: bool,
+    /// Drivers whose pool a stopped thread of theirs holds.
+    busy: BTreeSet<usize>,
     mdls: BTreeSet<(u64, u64, u64)>,
 }
 static mut WORLD: Option<World> = None;
@@ -225,7 +229,7 @@ unsafe fn hosted_instance_pool_alloc(inst: DriverInstance, bytes: u64) -> Option
     Some(va)
 }
 unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, va: u64) -> bool {
-    if world().busy { return false; }
+    if world().busy.contains(&inst.index) { return false; }
     world().live.remove(&(inst.index, va));
     true
 }
@@ -443,14 +447,103 @@ fn ndis_can_free_a_buffer_that_was_sent() {
     let mut sent_packet = 0;
     send(packet, &mut |sent| { sent_packet = sent; Ok(PENDING) }).unwrap();
     // A pool that is busy at the completion only delays the release.
-    world().busy = true;
+    world().busy.insert(NIC);
     complete(sent_packet);
-    world().busy = false;
+    world().busy.clear();
+    unsafe { release_waiting_hosted_provider_ndis_shadows() };
     let freed = unsafe { release_hosted_provider_ndis_buffer_shadow_by_component_mdl(NDIS, domain(NDIS), mdl) };
     assert_eq!(freed, Ok(Some(false)));
     let again = memory.fill(&[b"other data"]);
     assert_eq!(send(again, &mut |sent| { assert_eq!(unsafe { wire(sent) }, b"other data"); Ok(0) }), Ok(0));
     unsafe { hosted_instance_pool_free(instance(TCPIP).unwrap(), theirs) };
+    nothing_left();
+}
+
+/// The two halves of a buffer that tcpip allocates from ndis; both are root's to free.
+fn allocated_buffer(ndis_mdl: u64, tcpip_mdl: u64, data: u64) -> HostedProviderNdisBufferShadow {
+    let owner = hosted_provider_object_owner_for_pair(NDIS, TCPIP).unwrap();
+    for key in [hosted_provider_mdl_key(owner, ndis_mdl), hosted_dependent_mdl_key(owner, tcpip_mdl)] {
+        unsafe { register_hosted_projected_mdl(instance(NDIS).unwrap(), key.unwrap(), data, 4) }.unwrap();
+    }
+    HostedProviderNdisBufferShadow {
+        present: true,
+        construction_state: HostedProviderConstructionState::Published,
+        owner,
+        provider_instance: NDIS, dependent_instance: TCPIP,
+        dependent_component_va: tcpip_mdl, provider_component_va: ndis_mdl,
+        dependent_data_component_va: data, provider_data_component_va: data, bytes: 4,
+        provider_component_owned_by_bridge: true, dependent_component_owned_by_bridge: true,
+        ..HostedProviderNdisBufferShadow::empty()
+    }
+}
+fn block(index: usize) -> u64 {
+    unsafe { hosted_instance_pool_alloc(instance(index).unwrap(), 0x40).unwrap() }
+}
+fn free_mdl(index: usize, mdl: u64) -> Result<Option<bool>, nt_status::NtStatus> {
+    unsafe {
+        release_hosted_provider_ndis_buffer_shadow_by_component_mdl(index, domain(index), mdl)
+    }
+}
+
+#[test]
+fn a_free_does_not_wait_for_the_pool_of_the_other_driver() {
+    reset();
+    let (theirs, ours) = (block(NDIS), block(TCPIP));
+    assert!(unsafe { register_hosted_provider_ndis_buffer_shadow(allocated_buffer(theirs, ours, 0x5000)) });
+    world().busy.insert(NDIS);
+    assert_eq!(free_mdl(TCPIP, ours), Ok(Some(true)), "tcpip's half is gone, so its free is over");
+    assert!(world().live.contains_key(&(NDIS, theirs)));
+    // tcpip may get the same address again before the other half is gone.
+    let next = block(NDIS);
+    assert!(unsafe { register_hosted_provider_ndis_buffer_shadow(allocated_buffer(next, ours, 0x6000)) });
+    world().busy.clear();
+    unsafe { release_waiting_hosted_provider_ndis_shadows() };
+    assert!(!world().live.contains_key(&(NDIS, theirs)));
+    assert_eq!(free_mdl(TCPIP, ours), Ok(Some(true)));
+    nothing_left();
+}
+
+#[test]
+fn a_freed_half_leaves_its_address_to_the_next_buffer() {
+    reset();
+    let (theirs, ours, next) = (block(NDIS), block(TCPIP), block(TCPIP));
+    assert!(unsafe { register_hosted_provider_ndis_buffer_shadow(allocated_buffer(theirs, ours, 0x5000)) });
+    // Root's half-done free of KVM 52129400883: ndis's half went, tcpip's own pool was held.
+    world().busy.insert(TCPIP);
+    assert_eq!(free_mdl(TCPIP, ours), Err(nt_status::NtStatus::DEVICE_BUSY));
+    assert!(unsafe { register_hosted_provider_ndis_buffer_shadow(allocated_buffer(theirs, next, 0x6000)) },
+        "ndis's address is free for its next buffer");
+    world().busy.clear();
+    assert_eq!(free_mdl(TCPIP, ours), Ok(Some(true)));
+    assert_eq!(free_mdl(TCPIP, next), Ok(Some(true)));
+    nothing_left();
+}
+
+#[test]
+fn a_freed_packet_leaves_its_address_to_the_next_packet() {
+    reset();
+    let ndis_packet = 0x7000;
+    let allocated = |ours: u64| HostedProviderNdisPacketShadow {
+        present: true,
+        construction_state: HostedProviderConstructionState::Published,
+        owner: hosted_provider_object_owner_for_pair(NDIS, TCPIP).unwrap(),
+        provider_instance: NDIS, dependent_instance: TCPIP,
+        dependent_component_va: ours, provider_component_va: ndis_packet,
+        bytes: NDIS_PACKET_MIN_LEN_X64, dependent_component_owned_by_bridge: true,
+        ..HostedProviderNdisPacketShadow::empty()
+    };
+    let (first, second) = (block(TCPIP), block(TCPIP));
+    unsafe {
+        assert!(register_hosted_provider_ndis_packet_shadow(allocated(first)));
+        // ndis has taken its packet back and hands it out again at once.
+        world().busy.insert(TCPIP);
+        assert!(release_hosted_provider_ndis_packet_shadow_by_dependent(NDIS, TCPIP, first));
+        assert!(register_hosted_provider_ndis_packet_shadow(allocated(second)));
+        world().busy.clear();
+        release_waiting_hosted_provider_ndis_shadows();
+        assert!(!world().live.contains_key(&(TCPIP, first)));
+        assert!(release_hosted_provider_ndis_packet_shadow_by_dependent(NDIS, TCPIP, second));
+    }
     nothing_left();
 }
 
