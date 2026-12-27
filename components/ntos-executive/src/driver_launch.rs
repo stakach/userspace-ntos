@@ -229,13 +229,14 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 }
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
-/// dispatch and an unfinished reinitialization callback once, deliver PnP notifications, and
-/// identify volumes that arrived.
+/// dispatch and an unfinished reinitialization callback once, deliver PnP notifications,
+/// identify volumes that arrived, and tell the mount manager the boot volume's letter.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
         .saturating_add(hosted_volume_mount::redrive())
+        .saturating_add(hosted_drive_letter::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
@@ -746,6 +747,8 @@ mod hosted_lane_window;
 mod root_device_control;
 #[path = "hosted_volume_mount.rs"]
 mod hosted_volume_mount;
+#[path = "hosted_drive_letter.rs"]
+mod hosted_drive_letter;
 #[path = "native_storage_transfer_limit.rs"]
 mod native_storage_transfer_limit;
 pub(crate) use native_storage_transfer_limit::published_transfer_sectors as native_storage_transfer_sectors;
@@ -47177,10 +47180,13 @@ impl ObjectManagerPort for ExecutiveObjectManagerPort {
         &mut self,
         link: &NtPath,
         target: &NtPath,
-    ) -> Result<(), nt_status::NtStatus> {
+    ) -> Result<ObjectId, nt_status::NtStatus> {
         let link = Self::ascii_path(link)?;
         let target = Self::ascii_path(target)?;
-        unsafe { crate::object_manager_create_symbolic_link_path(&link, &target) }
+        unsafe {
+            crate::object_manager_create_symbolic_link_path_with_permanence(&link, &target, true)
+        }
+        .map(ObjectId)
     }
 
     fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), nt_status::NtStatus> {

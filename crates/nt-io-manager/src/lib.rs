@@ -38,6 +38,7 @@ pub mod start_io_selection;
 pub mod start_io_native_transaction;
 pub mod device_power;
 pub mod power_irp_request;
+pub mod link_changes;
 pub mod lower_control_cancel;
 pub mod lower_control_turn;
 pub mod lower_control_request;
@@ -86,6 +87,7 @@ mod hosted_safe_attach;
 mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
 mod hosted_file_system_registry;
+pub mod mount_points;
 pub mod volume_mount;
 pub mod shutdown_notification;
 pub mod hosted_pool_arena;
@@ -431,6 +433,8 @@ pub struct IoManager<P> {
     peer_file_lifecycle_scans: u64,
     owned_peer_file_lifecycle: bool,
     disconnected_client_retries: Vec<ClientId>,
+    /// Driver-made link changes that the user-mode name table has not applied yet.
+    link_changes: Vec<link_changes::LinkChange>,
     port: P,
     backends: Vec<Box<dyn DriverDispatchBackend>>,
     #[cfg(test)]
@@ -462,6 +466,7 @@ impl<P> IoManager<P> {
             peer_file_lifecycle_scans: 0,
             owned_peer_file_lifecycle: false,
             disconnected_client_retries: Vec::new(),
+            link_changes: Vec::new(),
             port,
             backends: Vec::new(),
             #[cfg(test)]

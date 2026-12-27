@@ -15381,13 +15381,6 @@ pub(crate) unsafe fn object_manager_retire_session_namespace_exact(
     client.retire_session_namespace_exact(session_id, owned)
 }
 
-pub(crate) unsafe fn object_manager_create_symbolic_link_path(
-    link: &str,
-    target: &str,
-) -> Result<(), nt_status::NtStatus> {
-    object_manager_create_symbolic_link_path_with_permanence(link, target, true).map(|_| ())
-}
-
 pub(crate) unsafe fn object_manager_create_symbolic_link_path_with_permanence(
     link: &str,
     target: &str,
@@ -15401,19 +15394,18 @@ pub(crate) unsafe fn object_manager_create_symbolic_link_path_with_permanence(
         .map(|id| id.0)
 }
 
-pub(crate) unsafe fn object_manager_create_or_open_symbolic_link_path(
+/// Create a link whose name may not differ from an existing one by case alone.
+pub(crate) unsafe fn object_manager_create_symbolic_link_any_case(
     link: &str,
     target: &str,
     permanent: bool,
-    open_if: bool,
-    case_insensitive: bool,
-) -> Result<(u64, bool), nt_status::NtStatus> {
+) -> Result<u64, nt_status::NtStatus> {
     let client = OBJECT_CLIENT_PTR
         .as_mut()
         .ok_or(nt_status::NtStatus::DEVICE_NOT_READY)?;
     client
-        .create_or_open_symbolic_link(link, target, permanent, open_if, case_insensitive)
-        .map(|(id, existing)| (id.0, existing))
+        .create_or_open_symbolic_link(link, target, permanent, false, true)
+        .map(|(id, _)| id.0)
 }
 
 pub(crate) unsafe fn object_manager_delete_symbolic_link_path(
@@ -16606,9 +16598,13 @@ unsafe fn reply_parked_syscall_retry(
     client_reply_on(reply_cptr, retry.length() as u64, words[0], words[1], words[2], words[3])
 }
 
+/// Time before the HPET is ready: the TSC at the frequency that the platform published. `_start`
+/// stores that frequency before it reads any clock.
 #[inline]
 fn fallback_monotonic_time_100ns() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() / 10 }
+    let ticks = unsafe { core::arch::x86_64::_rdtsc() };
+    nt_delay_execution::counter_ticks_to_100ns(ticks, platform_tsc_frequency_hz())
+        .expect("clock used before the platform published its TSC frequency")
 }
 
 #[inline]

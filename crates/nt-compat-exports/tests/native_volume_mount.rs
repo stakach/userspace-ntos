@@ -8,7 +8,7 @@ extern crate alloc;
 use nt_io_manager::{DeviceId, IrpId};
 mod major { pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0e; }
 use nt_status::NtStatus;
-use nt_types::ClientId;
+use nt_types::{ClientId, NtPath};
 use std::sync::Mutex;
 
 #[path = "../../../components/ntos-executive/src/root_device_control.rs"]
@@ -16,7 +16,10 @@ use std::sync::Mutex;
 mod root_device_control;
 #[path = "../../../components/ntos-executive/src/hosted_volume_mount.rs"]
 mod hosted_volume_mount;
+#[path = "../../../components/ntos-executive/src/hosted_drive_letter.rs"]
+mod hosted_drive_letter;
 
+const MOUNT_MANAGER: DeviceId = DeviceId(4);
 const IO_MANAGER_COMPONENT_ID: u64 = 3;
 const FILE_SYSTEM: DeviceId = DeviceId(90);
 const BOOT_PARTITION: [u8; 16] = [7; 16];
@@ -34,6 +37,9 @@ enum Send {
 struct World {
     sends: Vec<Send>,
     sent_to: Vec<DeviceId>,
+    inputs: Vec<Vec<u8>>,
+    no_mount_manager: bool,
+    arrival_undelivered: bool,
     completed: Option<(DeviceId, Vec<u8>)>,
     refused_acks: usize,
     acks: usize,
@@ -55,6 +61,7 @@ fn start(sends: Vec<Send>) -> std::sync::MutexGuard<'static, ()> {
     let serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *WORLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
         Some(World { sends, at_root: true, ..World::default() });
+    unsafe { hosted_drive_letter::forget() };
     serial
 }
 
@@ -81,11 +88,30 @@ mod component_scheduler {
         }
     }
 }
+struct Device { name: Option<NtPath> }
+fn parse_nt_path(name: &str) -> Option<NtPath> { NtPath::parse_str(name).ok() }
+mod img_spawn {
+    pub struct Paths;
+    impl Paths { pub fn drive(&self) -> &[u8] { b"C:" } }
+    pub fn boot_paths() -> Paths { Paths }
+}
+mod hosted_driver_pnp_notification {
+    pub unsafe fn arrival_undelivered(class: [u64; 2]) -> bool {
+        assert_eq!(class, crate::VOLUME);
+        crate::world(|world| world.arrival_undelivered)
+    }
+}
 struct Manager;
 fn io_manager_mut() -> Manager { Manager }
 impl Manager {
-    fn device(&self, device: DeviceId) -> Option<()> {
-        world(|world| !world.gone.contains(&device)).then_some(())
+    fn device(&self, device: DeviceId) -> Option<Device> {
+        world(|world| !world.gone.contains(&device)).then(|| Device {
+            name: NtPath::parse_str(&format!(r"\Device\HarddiskVolume{}", device.0)).ok(),
+        })
+    }
+    fn device_id_by_name(&self, name: &NtPath) -> Option<DeviceId> {
+        assert_eq!(name, &NtPath::parse_str(r"\Device\MountPointManager").unwrap());
+        world(|world| !world.no_mount_manager).then_some(MOUNT_MANAGER)
     }
     fn mounted_file_system(&self, volume: DeviceId) -> Option<DeviceId> {
         world(|world| world.mounted).filter(|pair| pair.0 == volume).map(|pair| pair.1)
@@ -129,10 +155,18 @@ mod hosted_file_owners {
         Returned { status: nt_status::NtStatus, information: u64, buffers: Buffers, more: () },
         Outstanding { irp_id: nt_io_manager::IrpId },
     }
-    pub fn dispatch_deferring(_: crate::Caller, request: ExternalFileIrpRequest, _: &[u8],
-        _: &[u8], _: ExternalFileIrpDispatchPolicy) -> Result<DispatchResult, nt_status::NtStatus>
+    pub fn dispatch_deferring(_: crate::Caller, request: ExternalFileIrpRequest, input: &[u8],
+        output: &[u8], policy: ExternalFileIrpDispatchPolicy)
+        -> Result<DispatchResult, nt_status::NtStatus>
     {
-        match crate::world(|world| { world.sent_to.push(request.device_id); world.sends.remove(0) }) {
+        // The policy that returns a whole buffer needs one.
+        assert_eq!(policy == ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
+            !output.is_empty());
+        match crate::world(|world| {
+            world.sent_to.push(request.device_id);
+            world.inputs.push(input.to_vec());
+            world.sends.remove(0)
+        }) {
             crate::Send::Refuse(status) => Err(status),
             crate::Send::Return(answer) => Ok(DispatchResult::Returned {
                 status: nt_status::NtStatus::SUCCESS, information: answer.len() as u64,
@@ -246,4 +280,61 @@ fn a_refused_or_unknown_volume_is_left_alone() {
         assert_eq!(hosted_volume_mount::redrive(), 0);
     }
     world(|world| assert_eq!((world.mounted, world.sent_to.len()), (None, 2)));
+}
+
+/// Bind volume 12 and leave its letter to the scripted mount manager.
+unsafe fn bind_boot_volume() {
+    arrive(12);
+    assert_eq!(hosted_volume_mount::redrive(), 1);
+    assert_eq!(world(|world| world.followed), 1);
+}
+
+#[test]
+fn the_mount_manager_is_told_the_boot_volumes_letter_once_it_knows_the_volume() {
+    let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION)),
+        Send::Refuse(NtStatus::DEVICE_BUSY), Send::Return(Vec::new())]);
+    unsafe {
+        assert_eq!(hosted_drive_letter::redrive(), 0, "no volume, no letter");
+        world(|world| world.arrival_undelivered = true);
+        bind_boot_volume();
+        assert_eq!(hosted_drive_letter::redrive(), 0, "it has not met the volume yet");
+        world(|world| { world.arrival_undelivered = false; world.at_root = false; });
+        assert_eq!(hosted_drive_letter::redrive(), 0, "nothing is sent below the root");
+        world(|world| world.at_root = true);
+        assert_eq!(hosted_drive_letter::redrive(), 0, "a busy driver is asked again");
+        assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 0, "told once");
+    }
+    world(|world| {
+        assert_eq!(world.sent_to, [DeviceId(12), MOUNT_MANAGER, MOUNT_MANAGER]);
+        let volume = NtPath::parse_str(r"\Device\HarddiskVolume12").unwrap();
+        let request = nt_io_manager::mount_points::drive_letter_request(b'C', &volume).unwrap();
+        assert_eq!(world.inputs[1..], [request.clone(), request]);
+    });
+}
+
+#[test]
+fn a_letter_request_that_the_driver_keeps_is_followed_to_its_end() {
+    let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION)), Send::Keep]);
+    unsafe {
+        bind_boot_volume();
+        assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 0, "the driver still has it");
+        world(|world| world.completed = Some((MOUNT_MANAGER, Vec::new())));
+        assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 0);
+    }
+    world(|world| assert_eq!((world.sent_to.len(), world.acks), (2, 1)));
+}
+
+#[test]
+fn a_system_without_a_mount_manager_keeps_the_letter_it_made() {
+    let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION))]);
+    unsafe {
+        bind_boot_volume();
+        world(|world| world.no_mount_manager = true);
+        assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 0);
+    }
+    world(|world| assert_eq!(world.sent_to, [DeviceId(12)]));
 }

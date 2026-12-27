@@ -14,7 +14,7 @@ use nt_io_manager::volume_mount::{
 use nt_io_manager::DeviceId;
 
 /// `GUID_DEVINTERFACE_VOLUME`, {53f5630d-b6bf-11d0-94f2-00a0c91efb8b}, as its two words.
-const VOLUME_INTERFACE: [u64; 2] = [0x11d0_b6bf_53f5_630d, 0x8bfb_1ec9_a000_f294];
+pub(super) const VOLUME_INTERFACE: [u64; 2] = [0x11d0_b6bf_53f5_630d, 0x8bfb_1ec9_a000_f294];
 
 type IdentityQuery = RootDeviceControl<MOUNTDEV_UNIQUE_ID_QUERY_LEN>;
 
@@ -81,7 +81,8 @@ unsafe fn boot_partition() -> Option<PartitionIdentity> {
 unsafe fn settle(volume: DeviceId, is_boot: bool, answered: nt_status::NtStatus) {
     let boot = crate::mounted_volume::exec_volume_device().map(DeviceId);
     let outcome = match boot {
-        Some(file_system) if is_boot => mount(volume, file_system),
+        Some(file_system) if is_boot => mount(volume, file_system)
+            .inspect(|()| hosted_drive_letter::assign(volume)),
         _ => Ok(()),
     };
     print_str(b"[volume-mount] volume=");

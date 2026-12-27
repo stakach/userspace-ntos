@@ -876,6 +876,22 @@ pub(super) unsafe fn wait_retained_settlement(
                 return QueuedCallbackPark::Turn(Turn::Exit);
             }
         }
+        // The pass never reaches its own notification and storage steps while this owner is
+        // held, and the owner may wait for exactly those (#1229).
+        if !*root_event_consumed
+            && (badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0)
+        {
+            if service_parked_queued_callback_notification(msg.badge).is_err() {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(b"retained-settlement-notification");
+                return QueuedCallbackPark::Turn(Turn::Exit);
+            }
+            *root_event_consumed = true;
+        }
+        if service_held_owner_storage(nt_handler) != 0 {
+            note_settlement_work_left();
+        }
     }
     // A nested callback may owe scheduler service while AddDevice still owns ingress.
     // Keep AddDevice's Call policy above and service only the exact innermost callback.
