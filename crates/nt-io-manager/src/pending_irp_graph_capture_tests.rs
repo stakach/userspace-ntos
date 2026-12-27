@@ -98,6 +98,15 @@ fn captured_graph_protects_only_the_original_pool_generation() {
 }
 
 #[test]
+fn only_the_packets_own_free_releases_its_address() {
+    let graph = graph();
+    assert!(!graph.packet_released(0));
+    assert!(!graph.packet_released(0b0111), "MDL, auxiliary and data blocks");
+    assert!(graph.packet_released(0b1000));
+    assert!(graph.packet_released(0b1111));
+}
+
+#[test]
 fn exact_aliases_merge_roles_but_conflicting_alias_identities_are_rejected() {
     let mut pointers = pointers();
     pointers.aux_data = pointers.data;

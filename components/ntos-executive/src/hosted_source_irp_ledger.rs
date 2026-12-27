@@ -212,6 +212,15 @@ struct CallerProjection {
     replacement_released: bool,
 }
 
+impl CallerProjection {
+    /// Whether this projection still owns the packet at `raw_irp`. Once the packet's memory is
+    /// freed the pool may give its address to another lane before the terminal finishes (#1261).
+    fn holds_packet(&self, raw_irp: u64) -> bool {
+        self.allocation.component_address == raw_irp
+            && !self.graph.packet_released(self.released_members)
+    }
+}
+
 fn caller_projections() -> &'static mut Vec<CallerProjection> {
     let slot = unsafe { &mut *core::ptr::addr_of_mut!(CALLER_PROJECTIONS) };
     slot.get_or_insert_with(Vec::new)
@@ -2111,8 +2120,7 @@ fn mutate_local_irp_packet_inner(
         || (packet_size as usize) < WDM_X64_IRP_SIZE
         || !(1..=32).contains(&stack_count)
         || caller_projections().iter().any(|row| {
-            row.allocation.domain == domain
-                && row.allocation.component_address == irp
+            row.allocation.domain == domain && row.holds_packet(irp)
         })
     {
         return (STATUS_INVALID_PARAMETER, 0, 0);
@@ -2950,7 +2958,7 @@ fn register_projected_packet(
         }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
         let projection = caller_projections().iter().find(|row| {
             row.allocation.domain == allocation.domain
-                && (row.allocation.component_address == raw_irp
+                && (row.holds_packet(raw_irp)
                     || row.node == node && row.node_generation == node_generation)
         });
         let prior = [SourceIrpOwner::HostedDriver(instance_index),
@@ -3612,6 +3620,10 @@ fn projected_graph_control_for_instance(
                 }
                 // A definite refusal leaves the captured member pending for exact retry.
                 row.released_members |= bit;
+                if member.roles.contains(GraphRoles::IRP) {
+                    ledger().release_hosted_caller_memory(ticket, row.allocation)
+                        .expect("a retiring caller row owns the packet it just freed");
+                }
                 (STATUS_SUCCESS, 0, 0)
             } else if op == 10 {
                 let Some(row) = caller_projections().iter_mut().find(|candidate| {
@@ -4421,7 +4433,7 @@ pub(super) fn caller_completion_publishable(
         return !caller_projections().iter().any(|row|
             row.allocation.owner == SourceIrpOwner::HostedCaller(instance_index)
                 && row.allocation.domain == domain
-                && (row.node == node || row.allocation.component_address == raw_irp));
+                && (row.node == node || row.holds_packet(raw_irp)));
     }
     let Some(ticket) = SourceIrpTicket::new(domain, ticket_id, ticket_generation) else { return false; };
     let Some(row_allocation) = caller_projections().iter().find(|row|
