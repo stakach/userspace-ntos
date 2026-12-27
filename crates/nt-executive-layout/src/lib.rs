@@ -38,6 +38,11 @@ pub const ROOT_HEAP_RESERVATION_FRAMES: u64 = 65536;
 /// above [`HEAP_BASE`] clear of its other regions.
 pub const COMPONENT_HEAP_MAX_FRAMES: u64 = 22528;
 
+/// Where the executive image runs, in every VSpace that holds it.
+pub const IMAGE_BASE: u64 = 0x0000_0100_0040_0000;
+/// The most the executive image may occupy. The root's own low mappings lie above it.
+pub const IMAGE_RESERVATION: u64 = 64 * MIB;
+
 /// Hosted processes whose executive-side runtime windows have fixed addresses. They are the
 /// process indices below the first dynamically admitted one.
 pub const STATIC_PROCESS_COUNT: usize = 7;
@@ -349,10 +354,55 @@ pub mod root {
     );
 }
 
+/// Bands of a hosted user process that lie among the addresses a driver host uses. A driver
+/// reaches its caller's memory at the caller's own addresses (#1180), so none of these may meet
+/// a [`component`] band.
+pub mod client {
+    use super::*;
+
+    /// The process's ntdll. It shares the page directory of the other bands here, so a new
+    /// process needs only its leaf page tables.
+    pub const NTDLL: Region = Region::new("client ntdll", 0x0000_0100_0480_0000, 3 * TABLE_SPAN);
+    /// The ANSI, OEM and case tables that the PEB names, in one page table.
+    pub const NLS_TABLES: Region = Region::new("client NLS tables", NTDLL.end(), TABLE_SPAN);
+    /// Target lane of one thread after the main one: stack, IPC buffer, TEB and trampoline.
+    /// Every process has the same lanes, each in its own VSpace.
+    pub const WORKER_LANE_STRIDE: u64 = 0x4_0000;
+    pub const WORKER_LANES: Region = Region::new(
+        "client worker lanes",
+        0x0000_0100_157c_0000,
+        WORKER_LANES_PER_PROCESS as u64 * WORKER_LANE_STRIDE,
+    );
+    /// The main thread's TEB, the PEB, the process parameters and the trampoline, in one page
+    /// table. ntdll's system call stubs name the main TEB's address, so it does not move.
+    pub const ENVIRONMENT: Region =
+        Region::new("client environment", 0x0000_0100_1600_0000, TABLE_SPAN);
+
+    /// Every such band, in ascending order.
+    pub const REGIONS: &[Region] = &[NTDLL, NLS_TABLES, WORKER_LANES, ENVIRONMENT];
+
+    /// Addresses at which a driver host or win32k has mappings of its own, or may get them. The
+    /// executive places the bands above here; a process may place nothing else here, because no
+    /// driver could reach it.
+    pub const SYSTEM_RESERVED: &[Region] = &[
+        Region::spanning(
+            "system placements",
+            root::FIXED_LOW.base,
+            component::SECTION_VIEWS.end(),
+        ),
+        root::DMA_GRAPH_SLOTS,
+    ];
+    const _: () = assert!(is_ascending(SYSTEM_RESERVED));
+    const _: () = assert!(is_ascending(REGIONS));
+}
+
 /// Bands of a spawned executive-image component's VSpace that are placed against its heap.
 pub mod component {
     use super::*;
 
+    /// The executive image, which holds the driver host's entry and export code.
+    pub const EXECUTIVE_IMAGE: Region =
+        Region::new("executive image", IMAGE_BASE, IMAGE_RESERVATION);
     /// A driver host's image, pool, stack, data and shared pages, and its exception snapshot.
     pub const DRIVER_FIXED: Region = Region::spanning(
         "driver fixed mappings",
@@ -363,11 +413,14 @@ pub mod component {
     pub const DRIVER_WORKERS: Region = Region::spanning(
         "driver worker lanes",
         0x0000_0100_1100_0000,
-        RESOURCE_WINDOWS.base,
+        client::WORKER_LANES.base / TABLE_SPAN * TABLE_SPAN,
     );
     /// Windows a driver host maps device resources into, one page table each.
-    pub const RESOURCE_WINDOWS: Region =
-        Region::spanning("device resource windows", 0x0000_0100_1600_0000, HEAP_BASE);
+    pub const RESOURCE_WINDOWS: Region = Region::spanning(
+        "device resource windows",
+        client::ENVIRONMENT.end(),
+        HEAP_BASE,
+    );
     /// The most a component heap may occupy.
     pub const HEAP: Region = Region::new(
         "component heap",
@@ -383,6 +436,7 @@ pub mod component {
 
     /// A driver host's own bands, in ascending order.
     pub const REGIONS: &[Region] = &[
+        EXECUTIVE_IMAGE,
         DRIVER_FIXED,
         DRIVER_WORKERS,
         RESOURCE_WINDOWS,
@@ -409,6 +463,7 @@ pub mod component {
     }
 
     const _: () = assert!(is_ascending(REGIONS));
+    const _: () = assert!(client::WORKER_LANES.end() <= client::ENVIRONMENT.base);
     const _: () = assert!(RESOURCE_WINDOWS.base.is_multiple_of(TABLE_SPAN));
     const _: () = assert!(SECTION_VIEWS.base.is_multiple_of(TABLE_SPAN));
 }

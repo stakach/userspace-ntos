@@ -2790,9 +2790,9 @@ unsafe fn load_hosted_executable_from_volume_path(
             return None;
         }
     };
-    apply_relocations_to_buf(&pe, va, PE_LOAD_BASE);
+    apply_relocations_to_buf(&pe, va, HOSTED_IMAGE_BASE);
     let e_lfanew = core::ptr::read_volatile((va + 0x3c) as *const u32) as u64;
-    core::ptr::write_volatile((va + e_lfanew + 0x30) as *mut u64, PE_LOAD_BASE);
+    core::ptr::write_volatile((va + e_lfanew + 0x30) as *mut u64, HOSTED_IMAGE_BASE);
     print_str(b"[hosted-exe] loaded ");
     print_str(leaf);
     print_str(b": ");

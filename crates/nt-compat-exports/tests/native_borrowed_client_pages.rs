@@ -135,9 +135,32 @@ fn nothing_is_placed_over_a_borrowed_page() {
         for pi in [GUI, CONSOLE] {
             assert_eq!(first_overlap(pi, VIEW + 0x2_0000, VIEW + 0x2_1000), window);
             assert_eq!(first_overlap(pi, VIEW - 0x1000, VIEW), None);
-            assert_eq!(first_overlap(pi, VIEW + win32k_session_views::BYTES, u64::MAX), None);
+            assert_eq!(first_overlap(pi, VIEW + win32k_session_views::BYTES, SYSTEM.0), None);
         }
         assert_eq!(first_overlap(CONSOLE, KUSER_VA, KUSER_VA + 0x1000), None);
+    }
+}
+
+const SYSTEM: (u64, u64) = (0x100_0000_0000, 0x100_3000_0000);
+
+/// #1180: a driver reaches its caller's memory at the caller's addresses, and has mappings of
+/// its own here. Memory that a process placed here, also by naming the address, would be hidden
+/// from every driver and from win32k.
+#[test]
+fn nothing_is_placed_where_a_driver_has_its_own_memory() {
+    world();
+    unsafe {
+        for pi in [GUI, CONSOLE] {
+            for page in [SYSTEM.0, 0x100_0e00_0000, 0x100_1234_0000, SYSTEM.1 - 0x1000] {
+                assert_eq!(first_overlap(pi, page, page + 0x1000), Some(SYSTEM), "{page:#x}");
+            }
+            assert_eq!(first_overlap(pi, SYSTEM.0 - 0x1000, SYSTEM.0 + 1), Some(SYSTEM));
+            assert_eq!(first_overlap(pi, 0xf0_0000_0000, SYSTEM.0), None);
+            assert_eq!(first_overlap(pi, SYSTEM.1, 0x100_4000_0000), None, "the private arena");
+            assert_eq!(first_overlap(pi, 0x106_0fff_f000, 0x106_1000_0000),
+                Some((0x106_0000_0000, 0x106_1000_0000)), "a driver's scatter-gather lists");
+            assert_eq!(first_overlap(pi, 0x106_1000_0000, 0x7ff_ffff_0000), None);
+        }
     }
 }
 
