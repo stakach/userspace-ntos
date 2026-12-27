@@ -42,13 +42,11 @@ fn calls(file: &syn::File, name: &str) -> Vec<String> {
 
 #[test]
 fn inline_ack_accepts_exact_caller_completion_without_driver_free_intent() {
-    for name in ["hosted_read_work.rs", "hosted_flush_work.rs", "hosted_query_information_work.rs"] {
-        let functions = calls(&source(name), "acknowledge");
-        assert!(functions.iter().any(|name| name == "completion_finished"),
-            "inline ACK must use exact owner-specific terminal proof in {name}");
-        assert!(!functions.iter().any(|name| name == "callback_requested_free"),
-            "Caller completion cannot be gated by Driver IoFree intent in {name}");
-    }
+    let functions = calls(&source("hosted_file_forward_work.rs"), "acknowledge");
+    assert!(functions.iter().any(|name| name == "completion_finished"),
+        "inline ACK must use exact owner-specific terminal proof");
+    assert!(!functions.iter().any(|name| name == "deferred_free_requested"),
+        "Caller completion cannot be gated by Driver IoFree intent");
 }
 
 #[test]

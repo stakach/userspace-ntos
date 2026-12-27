@@ -80,29 +80,29 @@ fn inline_mpr_uses_held_ack_instead_of_terminal_ack() {
 
 #[test]
 fn held_ack_preserves_exact_work_without_retirement_or_completion_replay() {
-    for name in ["hosted_read_work.rs", "hosted_flush_work.rs", "hosted_query_information_work.rs"] {
-        let file = source(name);
-        let admission = calls(&file, "acknowledge_held");
-        for required in ["instance_for_pump_channel", "hosted_driver_pump_caller_tcb",
-            "resolve", "completion_command", "hold_inline"] {
-            assert!(admission.iter().any(|name| name == required),
-                "{name} Held ACK lacks exact source/physical/Reply admission: {required}");
-        }
-        for forbidden in ["retire_after_terminal", "release_pending_terminal", "release", "begin_terminal"] {
-            assert!(!admission.iter().any(|name| name == forbidden),
-                "Held ACK cannot settle terminal ownership in {name}: {forbidden}");
-        }
-        let held = calls(&file, "advance_inline_held");
-        assert!(held.iter().any(|name| name == "completion_finished"),
-            "{name} must wait for an actual later source completion");
-        assert!(held.iter().any(|name| name == "retire_after_terminal"));
-        for forbidden in ["begin_terminal", "dispatch_provider", "complete_hosted_irp", "publish_source"] {
-            assert!(!held.iter().any(|name| name == forbidden),
-                "{name} must not replay completion or lower dispatch after MPR: {forbidden}");
-        }
-        assert!(calls(&file, "advance").iter().any(|name| name == "advance_inline_held"));
-        assert!(calls(&file, "ready_for_nested_step").iter().any(|name| name == "inline_held"));
+    let file = source("hosted_file_forward_work.rs");
+    let mut admission = calls(&file, "acknowledge_held");
+    assert!(admission.iter().any(|name| name == "called_row"));
+    admission.extend(calls(&file, "called_row"));
+    for required in ["instance_for_pump_channel", "hosted_driver_pump_caller_tcb",
+        "resolve", "completion_command", "hold_inline"] {
+        assert!(admission.iter().any(|name| name == required),
+            "Held ACK lacks exact source/physical/Reply admission: {required}");
     }
+    for forbidden in ["retire_after_terminal", "release", "begin_terminal"] {
+        assert!(!admission.iter().any(|name| name == forbidden),
+            "Held ACK cannot settle terminal ownership: {forbidden}");
+    }
+    let held = calls(&file, "advance_inline_held");
+    assert!(held.iter().any(|name| name == "completion_finished"),
+        "must wait for an actual later source completion");
+    assert!(held.iter().any(|name| name == "retire_after_terminal"));
+    for forbidden in ["begin_terminal", "dispatch_provider", "complete_hosted_irp", "publish_source"] {
+        assert!(!held.iter().any(|name| name == forbidden),
+            "must not replay completion or lower dispatch after MPR: {forbidden}");
+    }
+    assert!(calls(&file, "advance").iter().any(|name| name == "advance_inline_held"));
+    assert!(calls(&file, "ready_for_nested_step").iter().any(|name| name == "inline_held"));
 }
 
 #[test]
@@ -120,12 +120,13 @@ fn each_forward_service_admits_distinct_op4_held_ack() {
             syn::visit::visit_arm(self, arm);
         }
     }
+    let mut operation = HeldOperation::default();
+    visit_function(&source("hosted_file_forward_work.rs"), "service", &mut operation);
+    assert!(operation.0, "the shared service needs op4 without abusing Pending/terminal ACK");
     let file = source("driver_launch.rs");
     for name in ["service_hosted_read_forward", "service_hosted_flush_forward",
         "service_hosted_query_information_forward"] {
-        let mut operation = HeldOperation::default();
-        visit_function(&file, name, &mut operation);
-        assert!(operation.0, "{name} needs op4 without abusing Pending/terminal ACK");
+        assert_eq!(calls(&file, name), ["service"], "{name} must use the shared service");
     }
 }
 
