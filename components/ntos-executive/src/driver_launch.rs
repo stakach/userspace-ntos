@@ -3227,6 +3227,20 @@ unsafe fn park_pending_irp_completion_claim(claim: PendingIrpCompletionClaim) {
     release_pending_irp_completion_claim(claim, nt_io_manager::CompletionClaimRelease::Stop);
 }
 
+/// Take back the claim lent to a completion routine that let completion continue. The routine must
+/// have left the IRP alone: completing it and continuing is a double completion.
+unsafe fn reclaim_pending_irp_completion(
+    irp: u64,
+    lent: &PendingIrpCompletionClaim,
+) -> PendingIrpCompletionClaim {
+    match claim_pending_irp_completion(irp) {
+        Some(claim) if claim.node == lent.node
+            && claim.completing_state & !HOSTED_IRP_STATE_MASK
+                == lent.completing_state & !HOSTED_IRP_STATE_MASK => claim,
+        _ => panic!("completion routine completed its IRP and let completion continue"),
+    }
+}
+
 unsafe fn tombstone_pending_irp_owner(node: u64, consuming_state: u64) {
     // `consuming_state` is exclusive. Clear the old identity before publishing TOMBSTONE; after
     // that release a dispatcher may immediately reuse the node for a new generation.
@@ -11581,7 +11595,13 @@ unsafe fn clear_completed_stack_location(stack: u64) {
 
 /// Run the native bottom-to-top completion walk. The raw cursor is advanced before every callback,
 /// and no IRP field is touched after a routine returns `STATUS_MORE_PROCESSING_REQUIRED`.
-unsafe fn unwind_hosted_irp(irp: u64) -> Result<HostedIrpUnwindOutcome, ()> {
+///
+/// While a routine runs the IRP is its own: it may complete it again, or have another thread do
+/// so. The claim is therefore lent for the call, and a stopped unwind has none left.
+unsafe fn unwind_hosted_irp(
+    irp: u64,
+    claim: &mut Option<PendingIrpCompletionClaim>,
+) -> Result<HostedIrpUnwindOutcome, ()> {
     let (stack_count, current_location, mut stack) = validate_hosted_irp_packet(irp).ok_or(())?;
     let mut cursor = nt_io_manager::CompletionUnwindCursor::new(stack_count, current_location)
         .map_err(|_| ())?;
@@ -11667,6 +11687,10 @@ unsafe fn unwind_hosted_irp(irp: u64) -> Result<HostedIrpUnwindOutcome, ()> {
             context,
         );
         if frame.invoke_routine {
+            let lent = claim.take();
+            if let Some(claim) = lent {
+                park_pending_irp_completion_claim(claim);
+            }
             let disposition = nt_io_manager::CompletionRoutineDisposition::from_status(
                 nt_status::NtStatus(
                     call_hosted_pe(completion, &[device_object, irp, context]) as u32 as i32,
@@ -11674,6 +11698,7 @@ unsafe fn unwind_hosted_irp(irp: u64) -> Result<HostedIrpUnwindOutcome, ()> {
             if disposition == nt_io_manager::CompletionRoutineDisposition::Stop {
                 return Ok(HostedIrpUnwindOutcome::MoreProcessingRequired);
             }
+            *claim = lent.map(|lent| reclaim_pending_irp_completion(irp, &lent));
         }
         stack = next_stack;
     }
@@ -15859,7 +15884,7 @@ struct HostedIrpCompletionReceipt {
 
 unsafe fn complete_hosted_irp_with_owner(irp: u64) -> HostedIrpCompletionReceipt {
     unsafe {
-        let claim = claim_pending_irp_completion(irp);
+        let mut claim = claim_pending_irp_completion(irp);
         let scsi_trace = claim.as_ref().and_then(|claim| {
             claim.target.scsi_route.map(|_| {
                 let ordinal = SCSI_CANONICAL_COMPLETION_TRACE_COUNT
@@ -15934,11 +15959,8 @@ unsafe fn complete_hosted_irp_with_owner(irp: u64) -> HostedIrpCompletionReceipt
             }
             panic!("IoCompleteRequest received an IRP with a live cancel routine");
         }
-        match unwind_hosted_irp(irp) {
+        match unwind_hosted_irp(irp, &mut claim) {
             Ok(HostedIrpUnwindOutcome::MoreProcessingRequired) => {
-                if let Some(claim) = claim {
-                    park_pending_irp_completion_claim(claim);
-                }
                 return HostedIrpCompletionReceipt {
                     outcome: HostedIrpUnwindOutcome::MoreProcessingRequired,
                     storage_owner,
