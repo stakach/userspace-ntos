@@ -1,5 +1,6 @@
 //! Taking the system down: which requests ask for it, and in what order its parts stop.
 
+use alloc::vec::Vec;
 use nt_power_types::SystemPowerState;
 
 /// How the machine is left once everything has stopped.
@@ -72,12 +73,52 @@ pub enum ShutdownStep {
     FlushRegistry,
     FlushVolumes,
     LastChance,
+    /// Every driver learns that the system goes down. The one that owns the platform's power
+    /// hears it last, and switches it off.
+    SetPower(ShutdownAction),
     Stop(ShutdownAction),
 }
 
 /// The one shutdown of the system. It cannot be withdrawn or replaced.
 #[derive(Default)]
 pub struct SystemShutdown(Option<(ShutdownAction, ShutdownStep)>);
+
+/// `Parameters.Power.ShutdownType`: the `POWER_ACTION` that the system goes down with.
+impl ShutdownAction {
+    pub const fn power_action(self) -> u32 {
+        match self {
+            Self::Halt => POWER_ACTION_SHUTDOWN,
+            Self::Restart => POWER_ACTION_SHUTDOWN_RESET,
+            Self::PowerOff => POWER_ACTION_SHUTDOWN_OFF,
+        }
+    }
+
+    /// Whether the platform's own power goes too. A restart needs it on.
+    pub const fn ends_platform_power(self) -> bool {
+        !matches!(self, Self::Restart)
+    }
+}
+
+/// The order in which the started devices, given children first, hear that the power goes. The
+/// first one that owns the platform's power is told after all others, or not at all when the
+/// machine only restarts.
+pub fn set_power_order<D: Copy>(
+    children_first: impl IntoIterator<Item = D>,
+    mut owns_platform_power: impl FnMut(D) -> bool,
+    action: ShutdownAction,
+) -> Vec<D> {
+    let mut platform = None;
+    let mut order = Vec::new();
+    for device in children_first {
+        if platform.is_none() && owns_platform_power(device) {
+            platform = Some(device);
+        } else {
+            order.push(device);
+        }
+    }
+    order.extend(platform.filter(|_| action.ends_platform_power()));
+    order
+}
 
 /// Another request already takes the system down.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -109,7 +150,8 @@ impl SystemShutdown {
                 ShutdownStep::FirstChance => ShutdownStep::FlushRegistry,
                 ShutdownStep::FlushRegistry => ShutdownStep::FlushVolumes,
                 ShutdownStep::FlushVolumes => ShutdownStep::LastChance,
-                ShutdownStep::LastChance | ShutdownStep::Stop(_) => ShutdownStep::Stop(*action),
+                ShutdownStep::LastChance => ShutdownStep::SetPower(*action),
+                ShutdownStep::SetPower(_) | ShutdownStep::Stop(_) => ShutdownStep::Stop(*action),
             };
         }
     }
@@ -175,11 +217,13 @@ mod tests {
         assert_eq!(shutdown.step(), None);
         shutdown.request(ShutdownAction::Restart).unwrap();
         let end = Stop(ShutdownAction::Restart);
+        let power = SetPower(ShutdownAction::Restart);
         for expected in [
             FirstChance,
             FlushRegistry,
             FlushVolumes,
             LastChance,
+            power,
             end,
             end,
         ] {
@@ -189,10 +233,34 @@ mod tests {
     }
 
     #[test]
+    fn drivers_hear_the_power_action_and_only_a_restart_keeps_the_platform_on() {
+        for (action, value, ends) in [
+            (ShutdownAction::Halt, 4, true),
+            (ShutdownAction::Restart, 5, false),
+            (ShutdownAction::PowerOff, 6, true),
+        ] {
+            assert_eq!(action.power_action(), value);
+            assert_eq!(action.ends_platform_power(), ends);
+        }
+    }
+
+    #[test]
+    fn the_platform_goes_last_and_stays_on_for_a_restart() {
+        let order =
+            |action| set_power_order([1, 2, 3, 4], |device| device == 2 || device == 4, action);
+        assert_eq!(order(ShutdownAction::PowerOff), [1, 3, 4, 2]);
+        assert_eq!(order(ShutdownAction::Restart), [1, 3, 4]);
+        assert_eq!(
+            set_power_order([1, 2], |_| false, ShutdownAction::Halt),
+            [1, 2]
+        );
+    }
+
+    #[test]
     fn a_second_request_changes_nothing() {
         let mut shutdown = SystemShutdown::new();
         shutdown.request(ShutdownAction::PowerOff).unwrap();
-        for _ in 0..4 {
+        for _ in 0..5 {
             shutdown.finish_step();
             assert_eq!(
                 shutdown.request(ShutdownAction::Halt),

@@ -26,7 +26,7 @@ if __package__:
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
-    from .ci_kvm_guest_restart import GUEST_RESTART, await_orderly_restart
+    from .ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
     from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
@@ -58,7 +58,7 @@ else:
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
-    from ci_kvm_guest_restart import GUEST_RESTART, await_orderly_restart
+    from ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
     from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
@@ -1343,6 +1343,7 @@ def main():
         f"unix:{QMP_SOCKET},server=on,wait=off",
         # run_specs.sh passes -no-reboot; a triple fault now pauses with its registers intact.
         *QEMU_SHUTDOWN_ACTION,
+        *POWER_OFF_TRACE_ARGUMENTS,
         *network_capture_arguments(NETWORK_CAPTURE),
     ]
     # The workflow names the CPU model. `-cpu host` alone never exposes invariant TSC:
@@ -1383,9 +1384,8 @@ def main():
         previous_sample = None
         interaction = seal_detector = busy_pointer_probe = None
         focus_observer = FocusObserverTracker() if args.require_focus_observer else None
-        desktop_sealed = restarted = False
-        awaits_restart = (interaction_script is not None
-                          and interaction_script.end == GUEST_RESTART)
+        desktop_sealed = ended = False
+        awaited_end = interaction_script.end if interaction_script is not None else None
         if interaction_script is not None:
             checks = {
                 "start-menu": lambda name: prove_start_menu_search_box(ROOT / name),
@@ -1531,11 +1531,11 @@ def main():
                 if process.poll() is not None:
                     break
                 if QMP_SOCKET.exists() and guest_shutdown_paused(read_run_state(QMP_SOCKET)):
-                    if (awaits_restart and interaction.finished and not interaction.halted
-                            and await_orderly_restart(
-                                LOG.read_bytes)):
-                        restarted = True
-                        print(f"Guest restart {time.monotonic() - started:.0f}s: requested and "
+                    if (awaited_end and interaction.finished and not interaction.halted
+                            and await_orderly_end(
+                                awaited_end, LOG.read_bytes, QEMU_STDERR_LOG.read_bytes)):
+                        ended = True
+                        print(f"{awaited_end} {time.monotonic() - started:.0f}s: requested and "
                               "orderly; ending this boot", flush=True)
                         break
                     terminal_reason = "reset (triple fault or reset request)"
@@ -1762,8 +1762,8 @@ def main():
         runner_failures.append(ring_failure)
     if terminal_reason:
         runner_failures.append(f"guest terminal {terminal_reason}")
-    if awaits_restart and not restarted:
-        runner_failures.append("the guest did not restart in an orderly way")
+    if awaited_end and not ended:
+        runner_failures.append(f"no orderly {awaited_end}")
     if b"boot: reading Simpleboot memory map" not in serial:
         runner_failures.append("guest startup marker absent")
     if not captured:

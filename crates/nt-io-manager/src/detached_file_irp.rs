@@ -526,6 +526,14 @@ fn validate_buffers(
                 && input == 0
                 && output == 0
         }
+        // The power manager's own request to a whole device stack.
+        IoParameters::Power(p) => {
+            request.major == major::IRP_MJ_POWER
+                && p.state_type() == nt_power_types::POWER_STATE_TYPE_SYSTEM
+                && request.file_id.is_none()
+                && input == 0
+                && output == 0
+        }
         IoParameters::QueryEa(_)
         | IoParameters::SetEa(_)
         | IoParameters::QueryQuota(_)
@@ -549,6 +557,7 @@ fn validate_buffers(
                     | IoParameters::Scsi(_)
                     | IoParameters::FlushBuffers
                     | IoParameters::Shutdown
+                    | IoParameters::Power(_)
             )
     {
         return Err(NtStatus::INVALID_PARAMETER);
