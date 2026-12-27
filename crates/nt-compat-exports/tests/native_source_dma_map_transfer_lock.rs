@@ -13,12 +13,12 @@ fn map_transfer_record_gate_has_no_guest_or_provider_effects() {
     assert!(guarded.contains("begin_dma_allocation_record(record)"));
     assert!(guarded.contains("reserve_dma_allocation_pending_extent(record, mapped_len)"));
     for effect in ["write_unaligned(", "trace_hosted_dma_sg(",
-        "trace_dma_record_exhaustion(", "print_str(", "call_on5_raw(", "return 0"] {
+        "trace_dma_record_exhaustion(", "print_str(", "dma_lease_call(", "return 0"] {
         assert!(!guarded.contains(effect), "{effect} entered the DMA record gate");
     }
     let snapshot = source.split_once("unsafe fn capture_dma_record_exhaustion(").unwrap().1
         .split_once("\nfn trace_dma_record_exhaustion(").unwrap().0;
-    for effect in ["write_unaligned(", "print_str(", "print_u64(", "call_on5_raw("] {
+    for effect in ["write_unaligned(", "print_str(", "print_u64(", "dma_lease_call("] {
         assert!(!snapshot.contains(effect), "{effect} entered the gated diagnostic snapshot");
     }
 }
@@ -164,6 +164,13 @@ unsafe fn capture_dma_record_exhaustion(_: u64, _: u64) -> Option<DmaRecordExhau
 }
 fn trace_dma_record_exhaustion(_: DmaRecordExhaustionSnapshot) {
     panic!("this fixture has a free DMA record; exhaustion is unexpected");
+}
+unsafe fn dma_lease_call(
+    adapter: u64, operation: u64, token: u64, operands: [u64; 3],
+) -> (u64, u64, u64, u64, u64) {
+    call_on5_raw((FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5, adapter,
+        (operation << HOSTED_DMA_SERVICE_OPERATION_SHIFT) | token,
+        operands[0], operands[1], operands[2])
 }
 unsafe fn call_on5_raw(
     _: u64, adapter: u64, operation: u64, address: u64, backing: u64, length: u64,

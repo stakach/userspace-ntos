@@ -11,7 +11,7 @@ fn section<'a>(start: &str, end: &str) -> &'a str {
 #[test]
 fn provision_checks_quarantine_after_lease_authentication_before_native_effect() {
     let provision = section("if operation == HOSTED_DMA_SERVICE_PROVISION_ADAPTER\n",
-        "if matches!(operation,\n        HOSTED_DMA_SERVICE_ALLOC_MAP");
+        "if operation != HOSTED_DMA_SERVICE_REQUEST_ADAPTER {");
     let authenticated = provision.find("hosted_dma_pdo_generation_is_live(")
         .expect("exact lease generation validation");
     let quarantine = provision.find("hosted_dma_owner_is_quarantined(lease.owner)")
@@ -23,8 +23,8 @@ fn provision_checks_quarantine_after_lease_authentication_before_native_effect()
 
 #[test]
 fn creation_arms_check_quarantine_before_any_manager_or_private_graph_effect() {
-    let operations = section("if matches!(operation,\n        HOSTED_DMA_SERVICE_ALLOC_MAP",
-        "if operation != HOSTED_DMA_SERVICE_REQUEST_ADAPTER {");
+    let operations = section(
+        "if operation == HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE {", "\n}\n");
     for arm in ["HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER =>",
         "HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET",
         "HOSTED_DMA_SERVICE_MAP_TRANSFER =>"] {

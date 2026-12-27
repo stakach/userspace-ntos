@@ -2774,6 +2774,37 @@ impl HostedIrqRootSession {
         }
     }
 
+    unsafe fn dma_mapping_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let Ok(lane) = self.lane(lane_index) else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        if command.service_id != FSD_SERVICE_DMA_ADAPTER_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || (!self.has_dpc_dispatch_grant(lane, command.grant)
+                && !lane_has_service_grant(lane, command.grant))
+        {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let [adapter, operation, token, first, second, third] =
+            command.arguments[..6].try_into().expect("six mapping words");
+        match service_hosted_irq_lane_dma_mapping(
+            lane.projection_instance,
+            lane.identity.domain_id,
+            lane.identity.domain_cookie,
+            adapter,
+            operation,
+            [token, first, second, third],
+        ) {
+            Ok((status, values)) => values_result(status, &values),
+            Err(status) => fatal_service_result(status.raw()),
+        }
+    }
+
     unsafe fn dma_put_sg_service(
         &mut self,
         lane_index: usize,
@@ -3933,6 +3964,9 @@ impl HostedIrqRootSession {
             }
             nt_hosted_runtime::HostedIrqServiceKind::DmaPutSg => {
                 self.dma_put_sg_service(lane_index, command)
+            }
+            nt_hosted_runtime::HostedIrqServiceKind::DmaMapping => {
+                self.dma_mapping_service(lane_index, command)
             }
             // A gate wait is handled before the common terminal service path.
             nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait => {
