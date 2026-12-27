@@ -304,9 +304,12 @@ impl<S: FileForwardSource> Work<S> {
         self.entered && self.terminal.is_none()
     }
 
+    /// Only looks. Root asks this at every pump, for as long as the request waits.
     unsafe fn terminal_known(&self) -> bool {
         self.terminal.is_some()
-            || self.canonical_irp.is_some_and(|irp| completed_irp_exact(irp.raw()).is_some())
+            || self
+                .canonical_irp
+                .is_some_and(|irp| nested_file_irp_completion_ready_exact(irp.raw()))
     }
 
     unsafe fn completion_lane_ready(&self) -> bool {
@@ -337,7 +340,7 @@ impl<S: FileForwardSource> Work<S> {
             if self.cancel_due && !self.cancel_requested && self.outstanding() {
                 return true;
             }
-            return self.completion_lane_ready() && self.terminal_known();
+            return self.terminal_known() && self.completion_lane_ready();
         }
         if self.origin.reply_entered {
             return false;
