@@ -1,11 +1,12 @@
 use syn::{visit::Visit, Expr, Item};
 
-const KINDS: [&str; 3] = ["read", "flush", "query_information"];
+/// The one owner of READ, FLUSH_BUFFERS and QUERY_INFORMATION requests that a driver forwards.
+const WORK: &str = "hosted_file_forward_work.rs";
 
-fn source(kind: &str, suffix: &str) -> syn::File {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../components/ntos-executive/src/hosted_{kind}_{suffix}.rs"
-    ));
+fn source(name: &str) -> syn::File {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../components/ntos-executive/src")
+        .join(name);
     syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -55,114 +56,99 @@ impl<'ast> Visit<'ast> for Names {
     }
 }
 
-#[test]
-fn siblings_deduplicate_captured_generation_after_settling_exact_old_ack() {
-    for kind in KINDS {
-        let file = source(kind, "work");
-        let calls = calls(&function(&file, "submit").block);
-        let position = |name: &str| {
-            calls
-                .0
-                .iter()
-                .position(|(call, _)| call == name)
-                .unwrap_or_else(|| panic!("{kind} submission must call {name}"))
-        };
-        assert!(
-            position("reconcile_source_acks") < position("capture"),
-            "{kind}"
-        );
-        assert!(position("capture") < position("source_identity"), "{kind}");
-        assert!(
-            position("source_identity") < position("source_work_index"),
-            "{kind}"
-        );
-        let mut names = Names::default();
-        for argument in &calls.0[position("source_work_index")].1 {
-            names.visit_expr(argument);
-        }
-        assert!(
-            !names.0.iter().any(|name| name == "source_irp_address"),
-            "{kind}: reusable raw address cannot be duplicate-admission identity"
-        );
+fn position(calls: &Calls, name: &str) -> usize {
+    calls
+        .0
+        .iter()
+        .position(|(call, _)| call == name)
+        .unwrap_or_else(|| panic!("missing call of {name}"))
+}
+
+fn names_in(arguments: &[Expr]) -> Vec<String> {
+    let mut names = Names::default();
+    for argument in arguments {
+        names.visit_expr(argument);
     }
+    names.0
 }
 
 #[test]
-fn siblings_executing_and_retained_owners_use_full_identity_and_owned_pin() {
-    for kind in KINDS {
-        let file = source(kind, "work");
-        let executing = file
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Item::Static(item) if item.ident == "EXECUTING" => Some(item),
-                _ => None,
-            })
-            .unwrap();
-        let mut names = Names::default();
-        names.visit_type(&executing.ty);
-        assert!(
-            names
-                .0
-                .iter()
-                .any(|name| name == "SourceIrpForwardIdentity"),
-            "{kind}"
-        );
-        let helper = function(&file, "source_work_index");
-        let calls = calls(&helper.block);
-        assert!(
-            calls.0.iter().any(|(name, _)| name == "duplicates_owned"),
-            "{kind}"
-        );
-        assert!(
-            calls.0.iter().any(|(name, _)| name == "source_pin_owned"),
-            "{kind}: retained transport receipt is not source pin ownership"
-        );
-    }
+fn a_captured_generation_is_deduplicated_after_its_old_ack_is_settled() {
+    let file = source(WORK);
+    let submit = calls(&function(&file, "submit").block);
+    assert!(position(&submit, "reconcile_source_acks") < position(&submit, "capture"));
+    assert!(position(&submit, "capture") < position(&submit, "accept"));
+
+    let accept = calls(&function(&file, "accept").block);
+    let duplicate = names_in(&accept.0[position(&accept, "is_duplicate")].1);
+    assert!(duplicate.iter().any(|name| name == "source_identity"));
+    assert!(
+        !duplicate.iter().any(|name| name == "source_irp_address"),
+        "a reusable raw address cannot be the duplicate-admission identity"
+    );
 }
 
 #[test]
-fn siblings_retire_only_acknowledged_physical_receipts_without_source_replay() {
-    for kind in KINDS {
-        let file = source(kind, "work");
-        let calls = calls(&function(&file, "reconcile_source_acks").block);
-        let reconcile = calls
+fn executing_and_retained_owners_use_full_identity_and_owned_pin() {
+    let file = source(WORK);
+    let executing = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Struct(item) if item.ident == "Executing" => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    let mut names = Names::default();
+    names.visit_item_struct(executing);
+    for expected in ["SourceIrpForwardIdentity", "source_pin_owned"] {
+        assert!(names.0.iter().any(|name| name == expected), "{expected}");
+    }
+    let helper = calls(&function(&file, "is_duplicate").block);
+    assert_eq!(
+        helper
             .0
             .iter()
-            .position(|(name, _)| name == "reconcile_retained_service_reply")
-            .unwrap_or_else(|| panic!("{kind}: old exact Reply must be acknowledged"));
-        let retire = calls
-            .0
-            .iter()
-            .position(|(name, _)| name == "retire_stopped_acknowledged_retained_service")
-            .unwrap_or_else(|| panic!("{kind}: retain old receipt until physical acknowledgement"));
-        assert!(reconcile < retire, "{kind}");
-        for index in [reconcile, retire] {
-            let mut names = Names::default();
-            for argument in &calls.0[index].1 {
-                names.visit_expr(argument);
-            }
-            for expected in ["ack", "route", "dispatch", "reply", "token"] {
-                assert!(
-                    names.0.iter().any(|name| name == expected),
-                    "{kind}: retained {expected}"
-                );
-            }
-        }
-        assert!(
-            !calls.0.iter().any(|(name, _)| matches!(
-                name.as_str(),
-                "release" | "unpin" | "s_io_free_irp" | "complete_hosted_irp"
-            )),
-            "{kind}"
-        );
-    }
+            .filter(|(name, _)| name == "duplicates_owned")
+            .count(),
+        2,
+        "both the executing and the retained rows count"
+    );
+    assert!(
+        helper.0.iter().any(|(name, _)| name == "source_pin_owned"),
+        "a retained transport receipt is not source pin ownership"
+    );
 }
 
 #[test]
-fn sibling_captures_report_full_observational_identity_and_actual_pin_state() {
-    for kind in KINDS {
-        let file = source(kind, "capture");
+fn only_acknowledged_physical_receipts_are_retired_without_source_replay() {
+    let calls = calls(&function(&source(WORK), "reconcile_source_acks").block);
+    let reconcile = position(&calls, "reconcile_retained_service_reply");
+    let retire = position(&calls, "retire_stopped_acknowledged_retained_service");
+    assert!(reconcile < retire);
+    for index in [reconcile, retire] {
+        let names = names_in(&calls.0[index].1);
+        for expected in ["route", "dispatch", "reply", "token"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "retained {expected}"
+            );
+        }
+    }
+    assert!(!calls.0.iter().any(|(name, _)| matches!(
+        name.as_str(),
+        "release" | "unpin" | "s_io_free_irp" | "complete_hosted_irp"
+    )));
+}
+
+#[test]
+fn captures_report_full_observational_identity_and_actual_pin_state() {
+    // READ keeps its own pin for the IRQ path; the other kinds share one.
+    for (name, identity) in [
+        ("hosted_read_capture.rs", "source_identity"),
+        ("hosted_file_forward_source.rs", "identity"),
+    ] {
+        let file = source(name);
         let methods: Vec<_> = file
             .items
             .iter()
@@ -176,86 +162,63 @@ fn sibling_captures_report_full_observational_identity_and_actual_pin_state() {
                 _ => None,
             })
             .collect();
-        let identity = methods
-            .iter()
-            .find(|method| method.sig.ident == "source_identity")
-            .unwrap_or_else(|| panic!("{kind}: capture must expose exact source identity"));
-        let mut names = Names::default();
-        names.visit_block(&identity.block);
-        for expected in ["SourceIrpForwardIdentity", "source", "allocation"] {
-            assert!(
-                names.0.iter().any(|name| name == expected),
-                "{kind}: {expected}"
-            );
-        }
-        let pinned = methods
-            .iter()
-            .find(|method| method.sig.ident == "source_pin_owned")
-            .unwrap_or_else(|| panic!("{kind}: capture must expose owned pin, not row existence"));
-        let mut names = Names::default();
-        names.visit_block(&pinned.block);
-        assert!(names.0.iter().any(|name| name == "pinned"), "{kind}");
-    }
-}
-
-#[test]
-fn siblings_select_pending_arm_and_inline_hold_by_token_before_mutation() {
-    for kind in KINDS {
-        let file = source(kind, "work");
-        for entry in ["arm_pending", "acknowledge_held"] {
-            let calls = calls(&function(&file, entry).block);
-            let selected = calls
-                .0
+        for (method, expected) in [
+            (
+                identity,
+                &["SourceIrpForwardIdentity", "source", "allocation"][..],
+            ),
+            ("source_pin_owned", &["pinned"][..]),
+        ] {
+            let found = methods
                 .iter()
-                .find(|(name, arguments)| {
-                    if name != "source_token_work_index" {
-                        return false;
-                    }
+                .filter(|item| item.sig.ident == method)
+                .any(|item| {
                     let mut names = Names::default();
-                    for argument in arguments {
-                        names.visit_expr(argument);
-                    }
-                    names.0.iter().any(|name| name == "token")
-                        && names.0.iter().any(|name| name == "source_irp_address")
-                })
-                .unwrap_or_else(|| {
-                    panic!("{kind}/{entry}: exact token must participate in candidate selection")
+                    names.visit_block(&item.block);
+                    expected
+                        .iter()
+                        .all(|expected| names.0.iter().any(|name| name == expected))
                 });
-            let mut names = Names::default();
-            names.visit_block(&function(&file, &selected.0).block);
-            for expected in ["origin", "token", "source_pin_owned"] {
-                assert!(
-                    names.0.iter().any(|name| name == expected),
-                    "{kind}/{entry}: {expected}"
-                );
-            }
+            assert!(found, "{name}: {method} must report {expected:?}");
         }
     }
 }
 
 #[test]
-fn siblings_ack_selection_excludes_released_sources_and_validates_retained_capture() {
-    for kind in KINDS {
-        let file = source(kind, "work");
-        let ingress_calls = calls(&function(&file, "acknowledge").block);
-        let selected = ingress_calls
-            .0
-            .iter()
-            .find(|(name, _)| name == "source_ack_work_index")
-            .unwrap_or_else(|| panic!("{kind}: ACK requires an exact eligible owner lookup"));
-        let helper = function(&file, &selected.0);
-        let calls = calls(&helper.block);
-        assert!(
-            calls.0.iter().any(|(name, _)| name == "source_pin_owned"),
-            "{kind}: released transport-only row cannot capture another allocation's ACK"
-        );
-        assert!(
-            calls.0.iter().any(|(name, _)| name == "validate_source"),
-            "{kind}: validate existing retained allocation/ticket before choosing ACK owner"
-        );
-        assert!(
-            !calls.0.iter().any(|(name, _)| name == "capture"),
-            "{kind}: completed stack locations need not support fresh dispatch capture"
+fn further_calls_select_their_row_by_live_source_and_token_before_mutation() {
+    let file = source(WORK);
+    for (entry, token) in [
+        ("arm_pending", Some("token")),
+        ("acknowledge_held", Some("token")),
+        ("acknowledge", None),
+    ] {
+        let calls = calls(&function(&file, entry).block);
+        let names = names_in(&calls.0[position(&calls, "called_row")].1);
+        assert!(names.iter().any(|name| name == "source_irp"), "{entry}");
+        assert_eq!(
+            names.iter().any(|name| name == "token"),
+            token.is_some(),
+            "{entry}: only the inline ACK, which has no token, may select without one"
         );
     }
+    let called = calls(&function(&file, "called_row").block);
+    let selected = names_in(&called.0[position(&called, "source_row")].1);
+    assert!(selected.iter().any(|name| name == "token"));
+
+    let row = function(&file, "source_row");
+    let mut names = Names::default();
+    names.visit_block(&row.block);
+    for expected in [
+        "origin",
+        "token",
+        "source_pin_owned",
+        "source_released",
+        "validate_source",
+    ] {
+        assert!(names.0.iter().any(|name| name == expected), "{expected}");
+    }
+    assert!(
+        !names.0.iter().any(|name| name == "capture"),
+        "completed stack locations need not support a fresh capture"
+    );
 }

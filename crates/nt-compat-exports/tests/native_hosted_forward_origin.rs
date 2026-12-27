@@ -49,17 +49,14 @@ fn read_source(name: &str) -> syn::File {
 
 #[test]
 fn forwarding_work_uses_common_origin_instead_of_waiting_for_terminal_to_return_pending() {
-    for name in [
-        "hosted_read_work.rs",
-        "hosted_flush_work.rs",
-        "hosted_query_information_work.rs",
-    ] {
-        let source = read_source(name);
-        let mut calls = Calls::default();
-        calls.visit_block(function(&source, "advance"));
-        assert!(calls.names.iter().any(|name| name == "reply_dispatch"),
-            "{name}: original dispatch Reply must use common origin disposition, including genuine Pending before completion");
-    }
+    let source = read_source("hosted_file_forward_work.rs");
+    let mut advance = Calls::default();
+    advance.visit_block(function(&source, "advance"));
+    assert!(advance.names.iter().any(|name| name == "reply_to_source"));
+    let mut reply = Calls::default();
+    reply.visit_block(function(&source, "reply_to_source"));
+    assert!(reply.names.iter().any(|name| name == "reply_dispatch"),
+        "original dispatch Reply must use common origin disposition, including genuine Pending before completion");
 }
 
 #[test]

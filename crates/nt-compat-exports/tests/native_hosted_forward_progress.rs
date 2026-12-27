@@ -72,21 +72,11 @@ fn check_progress_boundary(name: &str) {
 }
 
 #[test]
-fn read_retirement_retry_does_not_starve_physical_receive() {
-    check_progress_boundary("read");
+fn file_retirement_retry_does_not_starve_physical_receive() {
+    check_progress_boundary("file_forward");
 }
 
 #[test]
 fn write_retirement_retry_does_not_starve_physical_receive() {
     check_progress_boundary("write");
-}
-
-#[test]
-fn flush_retirement_retry_does_not_starve_physical_receive() {
-    check_progress_boundary("flush");
-}
-
-#[test]
-fn query_retirement_retry_does_not_starve_physical_receive() {
-    check_progress_boundary("query_information");
 }

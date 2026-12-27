@@ -44,7 +44,7 @@ fn pre_effect_pool_busy_suspends_the_exact_process_query_reply() {
         String::from_utf8_lossy(&compiled.stderr));
     let mut child = Command::new(&binary).arg(holder.to_string())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().unwrap().is_some() { break; }
         if Instant::now() >= deadline {

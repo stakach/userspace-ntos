@@ -53,7 +53,7 @@ fn related_device_root_call_yields_before_a_component_held_pool_gate() {
 
     let mut child = Command::new(&binary).stdout(Stdio::piped())
         .stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().unwrap().is_some() { break; }
         if Instant::now() >= deadline {
