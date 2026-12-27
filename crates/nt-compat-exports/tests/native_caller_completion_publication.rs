@@ -189,7 +189,7 @@ fn cleared_ticket_fields_cannot_bypass_retained_canonical_projection() {
                 let mut body = Names::default();
                 body.visit_block(&expression.then_branch);
                 for required in ["caller_projections", "HostedCaller", "instance_index", "domain",
-                    "node", "component_address", "raw_irp", "any"] {
+                    "node", "holds_packet", "raw_irp", "any"] {
                     assert!(body.0.iter().any(|name| name == required),
                         "zero-ticket acceptance must exclude canonical projection {required}");
                 }
