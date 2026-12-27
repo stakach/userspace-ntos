@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 18] = [
+const EXPORTS: [&str; 20] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -29,6 +29,8 @@ const EXPORTS: [&str; 18] = [
     "SehProbeForWrite",
     "SehProbePaintMarker",
     "SehProbeForRead",
+    "SehProbeAndLockPages",
+    "SehLockPagesStep",
 ];
 const RAISE_PROLOGUE: [u8; 8] = [0x9c, 0x48, 0x81, 0xec, 0xf0, 0x04, 0x00, 0x00];
 const RAISE_UNWIND_CODES: [u8; 6] = [8, 1, 0x9e, 0, 1, 2];
@@ -61,6 +63,29 @@ const PROBE_FOR_WRITE_CODE_SHA256: [u8; 32] = [
     0x2c, 0xe3, 0x47, 0x03, 0xf8, 0x45, 0x8f, 0x06, 0xf9, 0x32, 0xce, 0x89, 0xf4, 0x0e, 0xf1, 0xae,
     0x84, 0xd3, 0xa9, 0xc7, 0x4b, 0x2f, 0x5e, 0xc1, 0x45, 0x9e, 0x68, 0x38, 0x47, 0x8b, 0x7d, 0xfe,
 ];
+struct ReviewedEntry {
+    prologue: &'static [u8],
+    unwind_codes: &'static [u8],
+    length: usize,
+    sha256: [u8; 32],
+}
+const PROBE_FOR_WRITE: ReviewedEntry = ReviewedEntry {
+    prologue: &PROBE_FOR_WRITE_PROLOGUE,
+    unwind_codes: &PROBE_FOR_WRITE_UNWIND_CODES,
+    length: 175,
+    sha256: PROBE_FOR_WRITE_CODE_SHA256,
+};
+// Reviewed step callback, page touches and raise of a refusal.
+const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
+    prologue: &[0x53, 0x48, 0x83, 0xec, 0x40],
+    unwind_codes: &[5, 0x72, 1, 0x30],
+    length: 147,
+    sha256: [
+        0xd4, 0x61, 0x3c, 0xd2, 0xac, 0xb9, 0x74, 0x9b, 0xa7, 0x31, 0xfd, 0x83, 0x11, 0x5e, 0xbf,
+        0x33, 0x42, 0x76, 0x77, 0x01, 0x94, 0x06, 0xb1, 0x3d, 0x42, 0xbf, 0x49, 0xf7, 0xc9, 0x87,
+        0x24, 0x8e,
+    ],
+};
 const RESUME_CODE_SHA256: [u8; 32] = [
     0x38, 0xe2, 0x78, 0xe1, 0xc3, 0x86, 0xb3, 0x2a, 0xa0, 0x9f, 0x0f, 0x1b, 0xcd, 0x1e, 0x70, 0x0b,
     0x7e, 0x34, 0x5c, 0xeb, 0x0b, 0x6e, 0x83, 0x21, 0xee, 0x67, 0x67, 0x1d, 0xd1, 0xb6, 0x65, 0xd6,
@@ -598,16 +623,18 @@ fn verify_dispatch_slot(
     Ok(())
 }
 
-fn verify_probe_for_write_entry(
+/// A leaf-like entry whose code was reviewed: its exact bytes, prologue and unwind record.
+fn verify_reviewed_entry(
     pe: &PeFile<'_>,
     mapped: &nt_pe_loader::MappedImage,
     image: &BorrowedExceptionImage<'_>,
     export: &ExportedSymbol,
+    reviewed: &ReviewedEntry,
 ) -> Result<(), String> {
     let pc = mapped
         .load_base
         .checked_add(u64::from(export.rva))
-        .ok_or("probe-for-write entry VA overflow")?;
+        .ok_or("reviewed entry VA overflow")?;
     let function = match image.lookup_exception_function(pc) {
         Ok(ExceptionFunction::Function {
             image_base,
@@ -615,43 +642,44 @@ fn verify_probe_for_write_entry(
         }) if image_base == mapped.load_base && function.begin == export.rva => function,
         other => {
             return Err(format!(
-                "SehProbeForWrite lacks exact runtime function: {other:?}"
+                "{} lacks exact runtime function: {other:?}",
+                export.name
             ))
         }
     };
     let header_bytes: [u8; 4] = mapped
         .bytes
         .get(function.unwind_info as usize..function.unwind_info as usize + 4)
-        .ok_or("SehProbeForWrite unwind header outside image")?
+        .ok_or("reviewed entry: unwind header outside image")?
         .try_into()
-        .map_err(|_| "SehProbeForWrite unwind header malformed")?;
+        .map_err(|_| "reviewed entry: unwind header malformed")?;
     let header = UnwindInfoHeader::parse(&header_bytes);
     let function_len = function
         .end
         .checked_sub(function.begin)
-        .ok_or("SehProbeForWrite runtime function reversed")? as usize;
+        .ok_or("reviewed entry: runtime function reversed")? as usize;
     let code = mapped
         .bytes
         .get(function.begin as usize..function.end as usize)
-        .ok_or("SehProbeForWrite body outside image")?;
+        .ok_or("reviewed entry: body outside image")?;
     let digest = Sha256::digest(code);
     if header.version != 1
         || header.flags != 0
         || header.is_chained()
-        || header.size_of_prolog != PROBE_FOR_WRITE_PROLOGUE.len() as u8
-        || header.count_of_codes != 1
+        || header.size_of_prolog != reviewed.prologue.len() as u8
+        || usize::from(header.count_of_codes) * 2 != reviewed.unwind_codes.len()
         || header.frame_register != 0
         || header.frame_offset != 0
-        || function_len != 175
-        || digest.as_slice() != PROBE_FOR_WRITE_CODE_SHA256
+        || function_len != reviewed.length
+        || digest.as_slice() != reviewed.sha256
         || mapped
             .bytes
-            .get(export.rva as usize..export.rva as usize + 4)
-            != Some(PROBE_FOR_WRITE_PROLOGUE.as_slice())
-        || mapped
-            .bytes
-            .get(function.unwind_info as usize + 4..function.unwind_info as usize + 6)
-            != Some(PROBE_FOR_WRITE_UNWIND_CODES.as_slice())
+            .get(export.rva as usize..export.rva as usize + reviewed.prologue.len())
+            != Some(reviewed.prologue)
+        || mapped.bytes.get(
+            function.unwind_info as usize + 4
+                ..function.unwind_info as usize + 4 + reviewed.unwind_codes.len(),
+        ) != Some(reviewed.unwind_codes)
         || mapped
             .bytes
             .get(function.end as usize - 2..function.end as usize)
@@ -671,7 +699,8 @@ fn verify_probe_for_write_entry(
         })
     {
         return Err(format!(
-            "SehProbeForWrite code or unwind metadata invalid: len={} sha256={digest:x}",
+            "{} code or unwind metadata invalid: len={} sha256={digest:x}",
+            export.name,
             code.len()
         ));
     }
@@ -1137,6 +1166,7 @@ fn verify(path: &str) -> Result<(), String> {
             || export.name == "SehUnwindDispatch"
             || export.name == "SehFaultDispatch"
             || export.name == "SehProbePaintMarker"
+            || export.name == "SehLockPagesStep"
         {
             verify_dispatch_slot(&pe, &mapped, &export)?;
             continue;
@@ -1146,7 +1176,11 @@ fn verify(path: &str) -> Result<(), String> {
             continue;
         }
         if export.name == "SehProbeForWrite" {
-            verify_probe_for_write_entry(&pe, &mapped, &image, &export)?;
+            verify_reviewed_entry(&pe, &mapped, &image, &export, &PROBE_FOR_WRITE)?;
+            continue;
+        }
+        if export.name == "SehProbeAndLockPages" {
+            verify_reviewed_entry(&pe, &mapped, &image, &export, &PROBE_AND_LOCK_PAGES)?;
             continue;
         }
         if export.name == "SehProbeForRead" {

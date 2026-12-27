@@ -136,6 +136,19 @@ pub(crate) unsafe fn is_mapped(owner: WindowOwner, page: u64) -> bool {
     find(owner, page).is_some_and(|mapping| mapping.live().is_some())
 }
 
+/// The frame of the client's page, brought in for this access by the client's own rules. `None`
+/// when the client has no such page, or may only read it and the access is a write.
+pub(crate) unsafe fn frame(owner: WindowOwner, page: u64, write: bool) -> Result<Option<u64>, u32> {
+    if !owner.is_valid() || page & 0xfff != 0 {
+        return Err(nt_fs::STATUS_INVALID_HANDLE);
+    }
+    hosted_thread_memory_access(owner.pi as u64, page, 4096)?;
+    Ok(match client_page_source::select(owner, page, write, false)? {
+        ClientPage::Frame { cap, rights } if !write || rights == RW_NX => Some(cap),
+        _ => None,
+    })
+}
+
 /// Map `page` of `owner` for an access its driver made, by the client's own rules. `Ok(false)`
 /// when the client has no such page.
 pub(crate) unsafe fn map(owner: WindowOwner, page: u64, write: bool) -> Result<bool, u32> {

@@ -49,9 +49,9 @@ impl UnpublishedRequest {
             MdlAccess::Read => 0,  // IoReadAccess
             MdlAccess::Write => 1, // IoWriteAccess
         };
-        s_mm_probe_and_lock_pages(self.mdl, 0, operation);
-        self.mdl_locked = true;
-        true
+        // An exception cannot pass this frame, so a buffer that cannot be locked ends the build.
+        self.mdl_locked = s_mm_lock_pages_step(self.mdl, 0, operation, 0) == STATUS_SUCCESS;
+        self.mdl_locked
     }
 
     unsafe fn publish(mut self, plan: KernelBuiltIrpPlan, event: u64, iosb: u64) -> u64 {

@@ -201,6 +201,7 @@ fn every_component_band_is_where_the_plan_says() {
             0x0100_2380_0000,
             0x0100_3000_0000,
         ),
+        (&component::LOCKED_PAGES, 0x4100_0000_0000, 0x4100_4000_0000),
     ];
     assert_eq!(plan.len(), component::REGIONS.len());
     for ((region, base, end), listed) in plan.iter().zip(component::REGIONS) {
@@ -430,7 +431,13 @@ fn a_driver_owns_its_bands_and_nothing_of_its_callers() {
     for region in component::REGIONS {
         assert!(component::driver_owns(region.base));
         assert!(component::driver_owns(region.end() - 1));
-        assert!(component::in_shared_band(region.base));
+        // Locked pages lie above every address that a caller can have.
+        assert_eq!(
+            component::in_shared_band(region.base),
+            *region != component::LOCKED_PAGES,
+            "{}",
+            region.name
+        );
     }
     for client in [
         0x4000_0000,

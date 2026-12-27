@@ -12016,6 +12016,9 @@ unsafe fn vm_frame_return_to_free_list(frame: u64) {
     assert!(!ps_object_backing::owns_root_cap(frame), "canonical Ps backing retains this owner");
     temporary_frame_alias::drain()
         .expect("legacy frame publication requires completed temporary-frame alias retirement");
+    if driver_launch::locked_pages::adopt(frame).expect("a frame has one owner") {
+        return;
+    }
     if let Err(frame) = (&mut *core::ptr::addr_of_mut!(VM_FREE_FRAMES)).try_recycle(frame) {
         let _ = cnode_delete_recycle_r(frame);
     }

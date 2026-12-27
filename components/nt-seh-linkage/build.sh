@@ -22,6 +22,7 @@ mkdir -p "$OUT"
     /export:SehRaiseStatus /export:SehRaiseAccessViolation \
     /export:SehProbeForWrite /export:SehProbeForRead \
     /export:SehProbePaintMarker,DATA \
+    /export:SehProbeAndLockPages /export:SehLockPagesStep,DATA \
     /export:SehUnwindEx /export:SehUnwind /export:SehResumeContext \
     /export:SehFaultEntry /export:SehRaiseDispatch,DATA \
     /export:SehUnwindDispatch,DATA /export:SehFaultDispatch,DATA \
