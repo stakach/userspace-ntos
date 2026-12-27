@@ -63,6 +63,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let pump = ["pub(super) unsafe fn service_autonomous(", "pub(super) unsafe fn service_autonomous_at_root(",
         "unsafe fn service_autonomous_scoped(", "unsafe fn autonomous_result_finished(", "fn autonomous_result_retained("].map(|marker| body(PUMP, marker)).join("\n");
     let scope = body(ROOT_RECEIVE, "pub(crate) unsafe fn ordinary_autonomous_retirement_scope(");
+    let receive_scope = body(ROOT_RECEIVE, "impl ReceiveScope {");
     let settle = body(EXECUTOR_RECEIVE, "fn settle(");
     let rescan = body(MAINTENANCE, "if root_event_consumed {");
     let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
@@ -73,7 +74,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         .collect::<Vec<_>>().join("\n");
     let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n#[derive(Debug)]\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
     pub(crate) unsafe fn reset_fixture() {{ ROWS.clear(); PUBLISHED=None; PENDING.store(false, Ordering::Release); }} }}
-    pub(crate) use autonomous_continuation::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let (fault_ep, rescan) = (20, true); {rescan} ControlFlow::Continue(()) }}\n{CASES}");
+    pub(crate) use autonomous_continuation::*; {pump} }}\n{receive_scope}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let (fault_ep, rescan) = (20, true); {rescan} ControlFlow::Continue(()) }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -127,6 +128,13 @@ static mut TERMINATED_ROUTES: Vec<PeerRoute> = Vec::new();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NestedPumpMode { RestorePending, Quarantined }
 static mut NESTED_PUMP_MODE: Option<NestedPumpMode> = None;
+// Another chain's parent is parked, with no owner that holds the root's receive.
+static mut OTHER_PARENT: bool = false;
+// The service of the inner parent has not settled: a restore is a no-effect refusal.
+static mut SERVICE_PENDING: bool = false;
+static mut LEFT_ORDER: usize = 0;
+static mut SEH_BUSY: bool = false;
+static mut TIMER_REARMS: usize = 0;
 static mut INNER_PARENT: Option<runtime::nested::Parent> = None;
 static mut INNER_TICKET: Option<runtime::nested::NestedRestoreTicket> = None;
 static mut SEH_RETAINED: Option<(PeerRoute, LaneDispatchIdentity, u64)> = None;
@@ -206,16 +214,18 @@ struct PumpChannel { route: PeerRoute, reply_cap: u64 }
 // Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
 // The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained(pump::AutonomousContinuationTicket) }
+pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained, RootFenced }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveOutcome {
-    Empty, RetainedFailure(ReceiveRetention), AutonomousContained, AutonomousRootRetained(pump::AutonomousContinuationTicket),
+    Empty, RetainedFailure(ReceiveRetention), AutonomousContained,
     Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope), HeldRootCall,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveRetention { AutonomousRetirement }
+impl ReceiveRetention { fn name(self)->&'static [u8] { b"autonomous-retirement" } }
+fn print_str(_: &[u8]) {}
 mod executive_ingress {
     pub(crate) use super::{AutonomousServiceProgress, ordinary_autonomous_retirement_scope, ReceiveOutcome};
 }
@@ -232,7 +242,6 @@ mod root_reply_park {
 type Received = (u64,u64,u64,u64,u64,u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn { Rescan, Next, Exit }
-struct RootAutonomousContinuation { ticket: pump::AutonomousContinuationTicket, selector: u64 }
 #[derive(Default)] struct Gate;
 impl Gate { fn clear(&mut self) {} }
 #[derive(Default)] struct ParkedTurns;
@@ -243,7 +252,6 @@ impl ParkedTurns {
     parked_turns: ParkedTurns,
     receive_page_progress: Gate, receive_page_holder_ingress: Gate,
     pending_page_busy: Option<()>, receive_boundary: Option<()>,
-    autonomous_root_continuation: Option<RootAutonomousContinuation>,
 }
 struct ExecNtHandler;
 #[derive(Default)] struct LoopExit { stop: u64, stop_ssn: u64, receipt: Option<&'static [u8]> }
@@ -311,6 +319,7 @@ mod nt_time {
 unsafe fn component_pump_restore_nested_parent(ch:&PumpChannel,result:&PumpResult)->Result<NestedParentRestoreOutcome,u32> {
     let ticket=result.nested_restore_yield.ok_or(1u32)?;
     assert!(runtime::nested::ticket_matches_channel(ticket,ch.route,result.reply_cap));
+    if SERVICE_PENDING { return Ok(NestedParentRestoreOutcome::Retryable); }
     let mut parent=INNER_PARENT.take();
     assert_eq!(parent.as_ref().map(runtime::nested::Parent::ticket),Some(ticket));
     runtime::nested::restore(&mut parent).map_err(|_|1u32)?;
@@ -353,6 +362,7 @@ mod hosted_seh_pump {
                 Some(Self { pump: SehPump { retained: false }, route: ch.route, dispatch })
             }
         }
+        pub fn busy(_: PeerRoute, _: LaneDispatchIdentity, _: u64) -> bool { unsafe { SEH_BUSY } }
         pub fn finish(&mut self, ch: &PumpChannel, reply: u64, _: bool) -> bool {
             unsafe {
                 if self.pump.retained() {
@@ -432,13 +442,14 @@ unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, reply: &mut u64,
         lpc_wait_suspended: false, completed: successful, nested_restore_yield: None,
         nested_restore_quarantined: None, nested_restore_seh_retained: false, ..Default::default() }
 }
-mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
+mod ipc_message { pub fn preserving_received<R>(run: impl FnOnce() -> R) -> R { run() } pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod service_sec_image {
     use super::*;
     pub unsafe fn component_execution_lane_is_idle(lane: LaneHandle) -> bool { lanes().phase(lane) == Ok(LanePhase::Idle) }
     pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
     pub fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: false, queued_callback_exclusive: false } }
     pub unsafe fn component_execution_is_busy() -> bool { lanes().execution_busy() }
+    pub unsafe fn rearm_registered_active_delay_timer() { TIMER_REARMS += 1; }
     pub fn held_settlement_owner() -> Option<()> { unsafe { HELD_PARENT.then_some(()) } }
 }
 mod driver_launch {
@@ -527,7 +538,7 @@ mod driver_launch {
 }
 mod spawn_hosts {
     use super::*;
-    pub(crate) use crate::pump::{AutonomousContinuationTicket, AutonomousRootContinuationProgress, autonomous_continuation_parent_current, autonomous_continuation_parent_due, redrive_autonomous_continuation, redrive_autonomous_root, autonomous_continuation_next_deadline_for_root, autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_root_continuation_pending, autonomous_continuation_due, autonomous_continuation_wake_due};
+    pub(crate) use crate::pump::{autonomous_continuation_parent_current, autonomous_continuation_parent_due, redrive_autonomous_continuation, redrive_autonomous_roots, autonomous_root_chain_fenced, autonomous_continuation_due, autonomous_continuation_wake_due};
     pub fn query_component_reply_binding(tcb: u64, reply: u64) -> Result<ReplyBindingObservation, u8> {
         unsafe { START_QUERIES.push((tcb,reply)); START_QUERY }
     }
@@ -573,7 +584,7 @@ const RUNTIME_SUPPORT: &str = r#"
         pub unsafe fn lose_parent_proof(ticket:NestedRestoreTicket){LOST_PARENT_PROOF=Some(ticket);}
         static mut READY: Vec<Parent> = Vec::new();
         pub unsafe fn reset_fixture(){READY.clear(); PHASES.clear(); LOST_PARENT_PROOF=None;}
-        pub unsafe fn any_retained_parent() -> bool { HELD_PARENT || !PHASES.is_empty() }
+        pub unsafe fn any_retained_parent() -> bool { HELD_PARENT || OTHER_PARENT || !PHASES.is_empty() }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct NestedRestoreTicket { pub lane: LaneHandle, pub reply: u64,
             pub dispatch: LaneDispatchIdentity, route:Option<PeerRoute> }
@@ -607,6 +618,8 @@ const RUNTIME_SUPPORT: &str = r#"
         pub unsafe fn quarantine_held_autonomous_parent(handle:&Parent)->Result<(),Error>{set_phase(handle.ticket(),3);Ok(())}
         pub unsafe fn finish_autonomous_service_await(handle:Parent)->Result<NestedRestoreTicket,Parent>{let ticket=handle.ticket(); if phase(ticket)!=Some(1){return Err(handle)} set_phase(ticket,2);READY.push(handle);Ok(ticket)}
         pub unsafe fn retained_autonomous_park_failure(_:PeerRoute,_:LaneDispatchIdentity,_:u64)->Option<NestedRestoreTicket>{None}
+        pub unsafe fn restore_ready_ticket(ticket:NestedRestoreTicket)->bool{!SERVICE_PENDING&&phase(ticket)==Some(2)}
+        pub unsafe fn leave_restore_order(ticket:NestedRestoreTicket)->Result<(),Error>{if !pending_ticket(ticket){return Err(Error::Admission)}LEFT_ORDER+=1;Ok(())}
         pub unsafe fn pending_ticket(ticket:NestedRestoreTicket)->bool{matches!(phase(ticket),Some(1|2))}
         pub unsafe fn ticket_matches_channel(ticket:NestedRestoreTicket,route:PeerRoute,reply:u64)->bool{pending_ticket(ticket)&&ticket.route==Some(route)&&ticket.reply==reply&&runtime::dispatch(route)==Ok(ticket.dispatch)}
         pub fn claim_refused(parent:&mut Option<Parent>)->Option<NestedRestoreTicket>{unsafe{let parent=parent.take()?;let ticket=parent.ticket();READY.push(parent);Some(ticket)}}
@@ -683,6 +696,7 @@ unsafe fn reset_routes() {
     TERMINATION_RETAINED=false; DROPPED_UNRESTORED_PARENTS=0;
     TERMINATED_ROUTES=Vec::new(); NESTED_PUMP_MODE=None; INNER_TICKET=None; SEH_RETAINED=None;
     STOP_MODE=None; STOP_EFFECTS=Vec::new(); STOPPED_TRANSPORT=None;
+    OTHER_PARENT=false; SERVICE_PENDING=false; LEFT_ORDER=0; SEH_BUSY=false; TIMER_REARMS=0;
     ROOT_MEMBER=false; HELD_PARENT=false; POST_HELD=false; POST_SELECTOR_CHANGE=false;
     ROOT_SELECTOR=1; ROOT_CONTAINMENT_ATTEMPTS=0; RECEIVES=0;
     LAST_AUTONOMOUS_ATTEMPT = None;
@@ -1191,6 +1205,61 @@ fn isolated_and_nonroot_paths_do_not_authorize_root_containment() { unsafe {
         assert!(STOPPED_TRANSPORT.is_none());
         assert_eq!(RECEIVES, 0);
     }
+} }
+#[test]
+fn root_chain_waits_for_its_service_while_another_parent_is_parked() { unsafe {
+    let s = scenario(false, true);
+    lanes().finish_dispatch(s.parent,32).unwrap();
+    NESTED_PUMP_MODE = Some(NestedPumpMode::RestorePending);
+    OTHER_PARENT = true;
+    SERVICE_PENDING = true;
+    assert_eq!(root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor),
+        ReceiveOutcome::AutonomousContained,
+        "the root goes on with an ordinary turn while the thread waits for its service");
+    assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(0,1,1,0));
+    assert_eq!(LEFT_ORDER, 1, "older parents need not wait for this chain");
+    assert!(!pump::autonomous_root_chain_fenced());
+    // Refused without effect: one try, then not before the next deadline.
+    assert_eq!(pump::redrive_autonomous_roots(), 0);
+    assert_eq!(pump::redrive_autonomous_roots(), 0);
+    assert!(!pump::autonomous_root_chain_fenced());
+    assert_eq!((RESTORES,RESUMED_RECEIVES), (0,0));
+    // The thread's lane is held, so the root may enter other providers meanwhile.
+    assert_eq!(runtime::running_lane(), None);
+    // The service settled: the next root turn restores and receives, before any deadline.
+    SERVICE_PENDING = false;
+    SEH_BUSY = true;
+    assert_eq!(pump::redrive_autonomous_roots(), 0);
+    assert_eq!(runtime::running_lane(), None, "refused before the lane could run");
+    SEH_BUSY = false;
+    assert_eq!(pump::redrive_autonomous_roots(), 1);
+    assert_eq!((RESTORES,RESUMED_RECEIVES,TERMINATIONS), (1,1,0));
+    assert_eq!(runtime::running_lane(), None);
+    assert_eq!(pump::redrive_autonomous_roots(), 0);
+    assert_eq!((RESTORES,RESUMED_RECEIVES), (1,1), "one entered chain, one completion");
+} }
+#[test]
+fn root_chain_from_a_receive_without_a_turn_arms_its_deadline() { unsafe {
+    for (scope, outcome, rearms) in [(ReceiveScope::Isolated, ReceiveOutcome::Empty, 1),
+        (ReceiveScope::HeldExecutor, ReceiveOutcome::AutonomousContained, 0)] {
+        let s = scenario(false, true);
+        lanes().finish_dispatch(s.parent,32).unwrap();
+        NESTED_PUMP_MODE = Some(NestedPumpMode::RestorePending);
+        SERVICE_PENDING = true;
+        assert_eq!(root_autonomous_receive_boundary(scope), outcome);
+        assert_eq!((TIMER_REARMS,TERMINATIONS,PUMP_ENTRIES), (rearms,0,1));
+    }
+} }
+#[test]
+fn uncertain_root_chain_stops_the_root() { unsafe {
+    let s = scenario(false, true);
+    lanes().finish_dispatch(s.parent,32).unwrap();
+    NESTED_PUMP_MODE = Some(NestedPumpMode::Quarantined);
+    assert_eq!(root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor),
+        ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+    assert!(pump::autonomous_root_chain_fenced());
+    assert_eq!(pump::redrive_autonomous_roots(), 0);
+    assert_eq!((RESTORES,RESUMED_RECEIVES,LEFT_ORDER), (0,0,0));
 } }
 #[test]
 fn retained_autonomous_wall_at_the_root_is_not_a_panic_or_receive() { unsafe {

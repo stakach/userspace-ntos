@@ -49,6 +49,22 @@ pub enum ReceiveRetention {
 }
 
 impl ReceiveRetention {
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::HandoffExcluded => b"handoff-excluded",
+            Self::Boundary(_) => b"boundary",
+            Self::ReleaseQuarantineRefused => b"release-quarantine-refused",
+            Self::ReplyNotFree => b"reply-not-free",
+            Self::HandoffRefused => b"handoff-refused",
+            Self::ImportRetained => b"import-retained",
+            Self::UnsettledChild => b"unsettled-child",
+            Self::ReceiveError => b"receive-error",
+            Self::AutonomousRetirement => b"autonomous-retirement",
+            Self::RetainedZwWait => b"retained-zw-wait",
+            Self::UndeliveredReply => b"undelivered-reply",
+        }
+    }
+
     pub fn class(self) -> StopClass {
         match self {
             Self::Boundary(refusal) => boundary_class(refusal),

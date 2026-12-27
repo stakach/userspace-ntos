@@ -16,12 +16,10 @@ use nt_component_suspension::peer_registry::PeerRoute;
 #[path = "autonomous_continuation.rs"]
 mod autonomous_continuation;
 pub(crate) use autonomous_continuation::{
-    AutonomousContinuationTicket, AutonomousRootContinuationProgress,
     autonomous_continuation_next_deadline, autonomous_continuation_wake_due,
     autonomous_continuation_due, autonomous_continuation_parent_current,
-    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_continuation_pending,
-    autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_continuation_next_deadline_for_root,
-    redrive_autonomous_continuation, redrive_autonomous_root,
+    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
+    redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 
 // Counts only entered receive scopes and observed IRQ notifications. Periodic census reads these
@@ -1602,7 +1600,7 @@ pub(super) unsafe fn receive(
                         let parent_hint = runtime::dispatch(route).ok().and_then(|dispatch|
                             runtime::current_reply(route).ok().map(|reply| (route, dispatch, reply)));
                         match service_autonomous_scoped(sender, false, parent_hint) {
-                            Ok(Progress::Progressed) => true,
+                            Ok(Progress::Progressed | Progress::RootRetained) => true,
                             Ok(Progress::Idle) => false,
                             Ok(Progress::ParentRetained(ticket)) =>
                                 return PumpMessage::nested_restore_yield(ticket),
@@ -1951,16 +1949,12 @@ pub(super) unsafe fn service_autonomous_at_root(
 ) -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
     use crate::executive_ingress::{ordinary_autonomous_retirement_scope, AutonomousServiceProgress as Progress};
     if !ordinary_autonomous_retirement_scope() {
-        let result = service_autonomous_scoped(route, false, None)?;
-        return if matches!(result, Progress::RootRetained(_)) {
-            Err(runtime::Error::Retirement)
-        } else { Ok(result) };
+        return service_autonomous_scoped(route, false, None);
     }
     let selector = crate::root_reply_park::observe_root_selector();
     let result = service_autonomous_scoped(route, true, None)?;
-    if (result == Progress::RootContained && !ordinary_autonomous_retirement_scope())
-        || (matches!(result, Progress::RootContained | Progress::RootRetained(_))
-            && crate::root_reply_park::observe_root_selector() != selector)
+    if result == Progress::RootContained && (!ordinary_autonomous_retirement_scope()
+        || crate::root_reply_park::observe_root_selector() != selector)
     {
         return Err(runtime::Error::Retirement);
     }
@@ -1993,7 +1987,7 @@ unsafe fn service_autonomous_scoped(
     if runtime::running_lane() == Some(route.identity().lane) {
         return Ok(Progress::Idle);
     }
-    let Ok(owner) = retained::reserve(route, root_origin) else { return Ok(Progress::Idle); };
+    let Ok(owner) = retained::reserve(route) else { return Ok(Progress::Idle); };
     runtime::note_autonomous_attempt(route);
     use runtime::nested::ServiceParkOutcome;
     match runtime::nested::park_current_service() {

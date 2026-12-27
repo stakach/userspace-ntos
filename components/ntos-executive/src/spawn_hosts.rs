@@ -25,12 +25,10 @@ pub(crate) mod driver_client_fault;
 #[path = "component_shared_pump.rs"]
 mod shared_pump;
 pub(crate) use shared_pump::{
-    AutonomousContinuationTicket, AutonomousRootContinuationProgress,
     autonomous_continuation_next_deadline, autonomous_continuation_wake_due,
     autonomous_continuation_due, autonomous_continuation_parent_current,
-    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_continuation_pending,
-    autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_continuation_next_deadline_for_root,
-    redrive_autonomous_continuation, redrive_autonomous_root,
+    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
+    redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 #[path = "hosted_file_pump_diagnostic.rs"]
 mod file_pump_diagnostic;
@@ -3229,7 +3227,7 @@ pub(crate) unsafe fn service_root_for_parked_callback(
     } else {
         use crate::executive_ingress::AutonomousServiceProgress as Progress;
         match runtime::service_autonomous() {
-            Ok(Progress::Progressed) => Ok(true),
+            Ok(Progress::Progressed | Progress::RootRetained) => Ok(true),
             Ok(Progress::Idle) => Ok(false),
             _ => Err(()),
         }
