@@ -6,6 +6,7 @@
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const RUNTIME: &str =
     include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
+const GLUE: &str = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
 const POOL: &str = include_str!("../../../components/ntos-executive/src/hosted_pool_lock.rs");
 
@@ -23,6 +24,29 @@ fn another_threads_call_waits_until_the_running_lane_has_left_its_lock() {
     assert!(held < service.find("park_current_service()").unwrap());
     let answer = &service[held..held + 120];
     assert!(answer.contains("return Ok(Progress::Idle);"), "{answer}");
+}
+
+/// #1306: win32k takes in the result of its own driver request in one pass, and root has no
+/// owner for a pause of it. A call served in between could be kept, and then the lane stopped
+/// for it was never taken back.
+#[test]
+fn a_lane_that_takes_in_its_own_drivers_result_is_not_stopped_for_another_thread() {
+    let service = function(PUMP, "service_autonomous_scoped");
+    let held = service.find("if runtime::running_lane_may_not_pause() {").expect("the lane is asked");
+    assert!(held < service.find("retained::reserve(route)").unwrap());
+    assert!(service[held..held + 120].contains("return Ok(Progress::Idle);"));
+    let query = function(RUNTIME, "running_lane_may_not_pause");
+    assert!(query.contains("lanes().running()") && query.contains("UNPAUSED_LANE"));
+
+    let dispatch = function(GLUE, "win32k_dispatch_wide_observed_inner");
+    let enter = dispatch.find("source_claim.is_some().then(||").expect("a source result is named");
+    let pump = enter + dispatch[enter..].find("component_pump(&ch)").unwrap();
+    assert!(dispatch[enter..pump].contains("UnpausedLane::enter(lane)"));
+    let end = pump + dispatch[pump..].find("drop(unpaused);").expect("and only while it runs");
+    assert!(!dispatch[pump..end].contains("return"));
+    // The name ends with the pump, and an enclosing one comes back.
+    let guard = &RUNTIME[RUNTIME.find("impl UnpausedLane {").unwrap()..];
+    assert!(guard.contains("impl Drop for UnpausedLane"));
 }
 
 #[test]
