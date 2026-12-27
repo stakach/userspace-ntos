@@ -1494,6 +1494,7 @@ impl HostedIrqRootSession {
         };
         // The active contexts, both dependency leases, and marshal tail now belong to the
         // session regardless of how the child exchange stops. No borrow spans the exchange.
+        prepared.before_entry();
         let contexts = IrqImportContexts::capture(&mut prepared);
         let row = self.pending_imports.last_mut().expect("prepared import owner");
         row.prepared = Some(prepared);
