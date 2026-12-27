@@ -3051,7 +3051,7 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
                 continue;
             }
             match crate::driver_launch::hosted_driver_cr8_fault::service(
-                ch, ch.reply_cap, msg.badge, [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                ch, ch.reply_cap, msg.badge, label, [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
             ) {
                 crate::driver_launch::hosted_driver_cr8_fault::Cr8FaultOutcome::Applied => {
                     msg = hosted_irq_reply_recv(
@@ -4404,8 +4404,11 @@ unsafe fn component_pump_loop(
                 pump_reply_recv_into!(ch, *reply_cap, msg, 1, next_ip);
                 continue;
             }
+        }
+        // A #GP at a privileged instruction, or the next step of a lane between `cli` and `sti`.
+        if label == 3 || label == 4 {
             match crate::driver_launch::hosted_driver_cr8_fault::service(
-                ch, *reply_cap, msg.badge, [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                ch, *reply_cap, msg.badge, label, [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
             ) {
                 crate::driver_launch::hosted_driver_cr8_fault::Cr8FaultOutcome::Applied => {
                     pump_reply_recv_into!(ch, *reply_cap, msg, 0, 0);
@@ -4417,6 +4420,8 @@ unsafe fn component_pump_loop(
                 }
                 crate::driver_launch::hosted_driver_cr8_fault::Cr8FaultOutcome::Unrelated => {}
             }
+        }
+        if label == 3 {
             // This also covers win32k DriverEntry: it owns a root-issued kernel activation but
             // deliberately does not enable the later checked-build assert-skip capability.
             match crate::hosted_win32k_cr8_fault::service(

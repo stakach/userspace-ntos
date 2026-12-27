@@ -948,6 +948,42 @@ fn nonbuffered_seed_and_retained_output_preserve_untouched_bytes_through_owned_c
 }
 
 #[test]
+fn a_system_power_request_enters_the_top_of_the_devices_stack_without_a_file() {
+    use crate::power_irp_request::PowerParameters;
+    use nt_power_types::{IRP_MN_SET_POWER, SystemPowerState};
+    let (mut f, lower, _, upper) = stack_fixture();
+    let policy = ExternalFileIrpDispatchPolicy::File;
+    let file_id = read(&f).file_id;
+    let system = PowerParameters::system(IRP_MN_SET_POWER, SystemPowerState::Shutdown as u32)
+        .and_then(|power| power.with_forwarded_context(0, 6))
+        .unwrap();
+    let device = PowerParameters::device(IRP_MN_SET_POWER, 4).unwrap();
+    let mut prepare = |major, file_id, power, input: usize| {
+        let request = ExternalFileIrpRequest {
+            device_id: lower,
+            file_id,
+            user_data: 0,
+            major,
+            parameters: IoParameters::Power(power),
+            ..read(&f)
+        };
+        let buffers = ExternalFileIrpBuffers::new(vec![0; input], vec![]);
+        let prepared = policy.prepare(&mut f.io, request, buffers)?;
+        let projection = prepared.projection();
+        Ok((prepared.route().device_id(), projection.file_id, projection.minor))
+    };
+    for (major, file_id, power, input) in [
+        (major::IRP_MJ_SHUTDOWN, None, system, 0),
+        (major::IRP_MJ_POWER, file_id, system, 0),
+        (major::IRP_MJ_POWER, None, device, 0),
+        (major::IRP_MJ_POWER, None, system, 4),
+    ] {
+        assert_eq!(prepare(major, file_id, power, input), Err(NtStatus::INVALID_PARAMETER));
+    }
+    assert_eq!(prepare(major::IRP_MJ_POWER, None, system, 0), Ok((upper, None, IRP_MN_SET_POWER)));
+}
+
+#[test]
 fn a_shutdown_enters_the_top_of_the_registered_devices_stack_without_a_file() {
     let (mut f, lower, _, upper) = stack_fixture();
     let policy = ExternalFileIrpDispatchPolicy::File;
