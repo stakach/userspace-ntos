@@ -13,8 +13,7 @@
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "service-start", "actions": [{"type": "sc start tcpsvcs\n"}], "wait_seconds": 30},
     {"name": "listeners", "actions": [{"type": "netstat -a\n"}], "wait_seconds": 20},
-    {"name": "lookup", "actions": [{"type": "nslookup example.com\n"}], "wait_seconds": 40},
-    {"name": "loopback-quote", "actions": [{"type": "telnet 127.0.0.1 17\n"}], "wait_seconds": 60},
-    {"name": "console-after", "actions": [{"type": "netstat -a\n"}], "wait_seconds": 20}
+    {"name": "udp-lookup", "actions": [{"type": "nslookup example.com\n"}], "wait_seconds": 60, "readiness_poll_seconds": 4},
+    {"name": "tcp-daytime", "actions": [{"type": "telnet 127.0.0.1 13\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4}
   ]
 }
