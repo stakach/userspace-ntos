@@ -38,6 +38,8 @@ struct HostedIrqActiveLane {
     lane: HostedIrqLaneView,
     transaction: nt_hosted_runtime::HostedIrqTransaction,
     owns_transaction: bool,
+    /// The device the root projected into this lane's resource bank for the transaction.
+    bank: Option<HostedDeviceBinding>,
     parked_services: Vec<nt_hosted_runtime::HostedIrqArenaToken>,
 }
 
@@ -1067,6 +1069,7 @@ impl HostedIrqRootSession {
             lane: target,
             transaction,
             owns_transaction: true,
+            bank: None,
             parked_services: Vec::new(),
         });
         Ok(HostedIrqPreparedTarget {
@@ -1345,6 +1348,12 @@ impl HostedIrqRootSession {
         if lane_has_connection_grant(source, command.grant) {
             return connection_for_service(source, command).map(|connection| Some(connection.binding));
         }
+        // The interrupted provider calls the device's driver, and the driver calls it back.
+        if let Some(binding) = self.dpc_resource
+            .and_then(|resource| hosted_dpc_binding_for_driver(resource, source.projection_instance))
+        {
+            return Ok(Some(binding));
+        }
         match current_hosted_device_dispatch_binding_for_projection(
             source.projection_instance, source.shared_va) {
             Ok(binding) => Ok(Some(binding)),
@@ -1383,12 +1392,19 @@ impl HostedIrqRootSession {
             Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
         };
         let selected_target = self.lanes[target.lane_index].lane;
+        let target_bank = if target.owns_transaction {
+            self.lanes[target.lane_index].bank = resource_binding
+                .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
+            nt_hosted_runtime::HostedIrqTargetBank::Owned
+        } else {
+            nt_hosted_runtime::HostedIrqTargetBank::Borrowed { projected: self.lanes[target.lane_index].bank }
+        };
         let resources = HostedIrqProviderExportResources {
             source_instance: source_lane.projection_instance, source_identity: source_lane.identity,
             source_shared: source_lane.shared_va,
             target_instance: selected_target.projection_instance, target_identity: selected_target.identity,
             target_shared: selected_target.shared_va, target_cnode: selected_target.cnode,
-            target_owns_transaction: target.owns_transaction,
+            target_bank,
             binding: resource_binding,
         };
         let transaction = self.lanes[target.lane_index].transaction;
@@ -2758,6 +2774,37 @@ impl HostedIrqRootSession {
         }
     }
 
+    unsafe fn dma_mapping_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let Ok(lane) = self.lane(lane_index) else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        if command.service_id != FSD_SERVICE_DMA_ADAPTER_LABEL
+            || command.target_domain_id != lane.identity.domain_id
+            || command.target_domain_cookie != lane.identity.domain_cookie
+            || (!self.has_dpc_dispatch_grant(lane, command.grant)
+                && !lane_has_service_grant(lane, command.grant))
+        {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        }
+        let [adapter, operation, token, first, second, third] =
+            command.arguments[..6].try_into().expect("six mapping words");
+        match service_hosted_irq_lane_dma_mapping(
+            lane.projection_instance,
+            lane.identity.domain_id,
+            lane.identity.domain_cookie,
+            adapter,
+            operation,
+            [token, first, second, third],
+        ) {
+            Ok((status, values)) => values_result(status, &values),
+            Err(status) => fatal_service_result(status.raw()),
+        }
+    }
+
     unsafe fn dma_put_sg_service(
         &mut self,
         lane_index: usize,
@@ -3918,6 +3965,9 @@ impl HostedIrqRootSession {
             nt_hosted_runtime::HostedIrqServiceKind::DmaPutSg => {
                 self.dma_put_sg_service(lane_index, command)
             }
+            nt_hosted_runtime::HostedIrqServiceKind::DmaMapping => {
+                self.dma_mapping_service(lane_index, command)
+            }
             // A gate wait is handled before the common terminal service path.
             nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait => {
                 fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
@@ -4495,6 +4545,7 @@ pub(super) unsafe fn dispatch_interrupt(
         lane,
         transaction,
         owns_transaction: false,
+        bank: None,
         parked_services: Vec::new(),
     });
     let mut session = HostedIrqRootSession {
@@ -5077,6 +5128,8 @@ unsafe fn dispatch_next_dpc(
         lane,
         transaction,
         owns_transaction: false,
+        bank: activation.resource.and_then(|resource|
+            hosted_dpc_binding_for_resource(resource, lane.projection_instance)),
         parked_services: Vec::new(),
     });
     let mut session = HostedIrqRootSession {

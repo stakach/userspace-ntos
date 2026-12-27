@@ -12905,17 +12905,46 @@ const HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE: u64 = 15;
 const HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER: u64 = 16;
 const HOSTED_DMA_CONFLICT_RETRY_LIMIT: u32 = 64;
 
+/// One operation on the caller's DMA adapter lease, from whichever lane runs: the reply's
+/// MessageInfo, a status and three values. An interrupt lane may not call the root directly.
+unsafe fn dma_lease_call(
+    adapter: u64, operation: u64, token: u64, operands: [u64; 3],
+) -> (u64, u64, u64, u64, u64) {
+    let [first, second, third] = operands;
+    if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
+        let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        arguments[..6].copy_from_slice(&[adapter, operation, token, first, second, third]);
+        let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+            kind: nt_hosted_runtime::HostedIrqServiceKind::DmaMapping,
+            service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
+            target_domain_id: identity.domain_id,
+            target_domain_cookie: identity.domain_cookie,
+            authority_cookie: 0,
+            grant,
+            argument_count: 6,
+            arguments,
+        });
+        if result.faulted || result.value_count != 3 {
+            hosted_irq_lane_protocol_fault(adapter);
+        }
+        let [value, detail0, detail1, _] = result.values;
+        return (4, result.status as u32 as u64, value, detail0, detail1);
+    }
+    call_on5_raw(
+        (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
+        adapter,
+        (operation << HOSTED_DMA_SERVICE_OPERATION_SHIFT) | token,
+        first, second, third,
+    )
+}
+
 /// This query is only a search hint. The root registration still atomically claims the range
 /// before the provider writes or publishes it.
 unsafe fn dma_root_conflict_next(
     adapter: u64, logical: u64, length: u64,
 ) -> Result<Option<u64>, i32> {
-    let (_label, status, next, _, _) = call_on5(
-        (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
-        adapter,
-        HOSTED_DMA_SERVICE_CHECK_CONFLICT << HOSTED_DMA_SERVICE_OPERATION_SHIFT,
-        logical, length, 0,
-    );
+    let (_reply, status, next, _, _) =
+        dma_lease_call(adapter, HOSTED_DMA_SERVICE_CHECK_CONFLICT, 0, [logical, length, 0]);
     if status as u32 as i32 != STATUS_SUCCESS { return Err(status as u32 as i32); }
     Ok((next != 0).then_some(next))
 }
@@ -13769,12 +13798,8 @@ unsafe fn dma_allocate_private_graph(
 ) -> Option<(u64, u64, u64)> {
     let request_id = HOSTED_DMA_PRIVATE_REQUEST_NEXT.fetch_add(1, Ordering::AcqRel)
         .checked_add(1)?;
-    let (_label, status, map, context, list) = call_on5(
-        (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
-        adapter,
-        operation << HOSTED_DMA_SERVICE_OPERATION_SHIFT,
-        request_id, argument, size,
-    );
+    let (_reply, status, map, context, list) =
+        dma_lease_call(adapter, operation, 0, [request_id, argument, size]);
     if status as u32 as i32 != STATUS_SUCCESS || map == 0 {
         trace_hosted_dma_sg(
             b"private", b"private-graph-rejected",
@@ -14348,11 +14373,8 @@ extern "win64" fn s_dma_map_transfer(
             }
         };
         let mut ownership = PendingMapRecord { record, effect_started: false };
-        let (probe_reply, probe_status, coherent_logical, coherent_reservation, _) = call_on5_raw(
-            (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
-            0,
-            HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE << HOSTED_DMA_SERVICE_OPERATION_SHIFT,
-            source_va, mapped_len, 0,
+        let (probe_reply, probe_status, coherent_logical, coherent_reservation, _) = dma_lease_call(
+            0, HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE, 0, [source_va, mapped_len, 0],
         );
         let coherent = if probe_reply >> 12 != 0 || probe_reply & 0x7f != 4 {
             write_unaligned(length, 0);
@@ -14384,12 +14406,9 @@ extern "win64" fn s_dma_map_transfer(
                 dma_record_store(record, SH_DMA_ALLOC_RECORD_KIND, HOSTED_DMA_RECORD_KIND_COHERENT_MAP);
             }
             ownership.effect_started = true;
-            let (reply, status, alias_id, detail0, detail1) = call_on5_raw(
-                (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
-                adapter,
-                (HOSTED_DMA_SERVICE_MAP_TRANSFER << HOSTED_DMA_SERVICE_OPERATION_SHIFT)
-                    | map_register_base,
-                logical, source_va, mapped_len,
+            let (reply, status, alias_id, detail0, detail1) = dma_lease_call(
+                adapter, HOSTED_DMA_SERVICE_MAP_TRANSFER, map_register_base,
+                [logical, source_va, mapped_len],
             );
             if reply >> 12 == 0 && reply & 0x7f == 4
                 && authenticated_map_no_effect(status as u32 as i32,
@@ -14535,12 +14554,9 @@ extern "win64" fn s_dma_map_transfer(
                 dma_record_store(record, SH_DMA_ALLOC_RECORD_VA, bounce_va);
             }
             ownership.effect_started = true;
-            let (reply, mapped_status, mapping_id, detail0, detail1) = call_on5_raw(
-                (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
-                adapter,
-                (HOSTED_DMA_SERVICE_MAP_TRANSFER << HOSTED_DMA_SERVICE_OPERATION_SHIFT)
-                    | map_register_base,
-                candidate_logical, bounce_va, mapped_len,
+            let (reply, mapped_status, mapping_id, detail0, detail1) = dma_lease_call(
+                adapter, HOSTED_DMA_SERVICE_MAP_TRANSFER, map_register_base,
+                [candidate_logical, bounce_va, mapped_len],
             );
             if reply >> 12 != 0 || reply & 0x7f != 4 {
                 write_unaligned(length, 0);
@@ -35867,14 +35883,7 @@ unsafe fn prepare_hosted_provider_export(
     );
     let dependent_binding = match irq_resources {
         Some(resources) => {
-            // The depth-local marshal slot does not isolate the mutable resource/DMA
-            // projection or port capabilities of a target's entered, suspended parent.
-            // Even a scalar export may modify that physical bank. Until the bank can
-            // be preserved across nesting, admit only a separately owned transaction.
-            if !resources.target_owns_transaction {
-                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
-            }
-            match resources.binding {
+            let binding = match resources.binding {
                 Some(binding) => {
                     // Canonical identity and resource availability are separate. A
                     // resource-free device must not acquire a DMA authority context.
@@ -35884,7 +35893,18 @@ unsafe fn prepare_hosted_provider_export(
                     hosted_resource_binding_by_device_id(binding.device_id)
                 }
                 None => None,
+            };
+            // The depth-local marshal slot does not isolate the resource projection or port
+            // capabilities of a target's entered, suspended parent. A nested call runs with
+            // them as they are, so it can bring no other device.
+            if !resources.target_bank.admits(binding) {
+                trace_hosted_provider_export_rejection(
+                    &singleton.provider, provider_publication_cookie, provider_export_rva,
+                    STATUS_POSSIBLE_DEADLOCK, b"borrowed-bank",
+                );
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
             }
+            binding
         }
         None => current_hosted_device_dispatch_binding(dependent_index)
             .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
@@ -35908,6 +35928,10 @@ unsafe fn prepare_hosted_provider_export(
             }
         } else {
             if ambient.is_some() {
+                trace_hosted_provider_export_rejection(
+                    &singleton.provider, provider_publication_cookie, provider_export_rva,
+                    STATUS_INVALID_DEVICE_REQUEST, b"ambient-device",
+                );
                 return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
             }
             None
@@ -35966,7 +35990,22 @@ unsafe fn prepare_hosted_provider_export(
     } else {
         None
     };
-    if let Some(binding) = dependent_binding {
+    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_owned());
+    if dependent_binding.is_none() && marshal_state.resource_projection_required {
+        trace_hosted_provider_export_rejection(
+            &singleton.provider,
+            provider_publication_cookie,
+            provider_export_rva,
+            STATUS_INVALID_DEVICE_REQUEST,
+            b"resource-required",
+        );
+        abort_provider_export_marshal_before_dispatch(&marshal_state);
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+    } else if borrowed_bank {
+        // These fields live only within one driver service, and the suspended parent is in a
+        // provider call. Everything else in the bank is still the parent's.
+        clear_provider_dma_request_state(provider_shared);
+    } else if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
             binding,
             dependent_shared,
@@ -35993,16 +36032,6 @@ unsafe fn prepare_hosted_provider_export(
             }
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
-    } else if marshal_state.resource_projection_required {
-        trace_hosted_provider_export_rejection(
-            &singleton.provider,
-            provider_publication_cookie,
-            provider_export_rva,
-            STATUS_INVALID_DEVICE_REQUEST,
-            b"resource-required",
-        );
-        abort_provider_export_marshal_before_dispatch(&marshal_state);
-        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
     } else if irq_resources.is_some() {
         // A new private transaction can reuse the lane from an earlier resource-bearing
         // call. Clear its physical port caps and previous device fields before entry.
@@ -37144,7 +37173,7 @@ struct HostedIrqProviderExportResources {
     target_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
     target_shared: u64,
     target_cnode: u64,
-    target_owns_transaction: bool,
+    target_bank: nt_hosted_runtime::HostedIrqTargetBank<HostedDeviceBinding>,
     binding: Option<HostedDeviceBinding>,
 }
 
@@ -58743,6 +58772,33 @@ pub(crate) unsafe fn service_hosted_irq_lane_dma_query_sg(
     hosted_device_allocations::dma_private_sg_members(inst, lease_id, list)
 }
 
+/// Map a transfer for an interrupt lane: `GetScatterGatherList` and its relatives run at
+/// `DISPATCH_LEVEL`. Adapter and common-buffer lifetimes need `PASSIVE_LEVEL` and are refused.
+pub(crate) unsafe fn service_hosted_irq_lane_dma_mapping(
+    instance_index: usize,
+    domain_id: u64,
+    domain_cookie: u64,
+    adapter_address: u64,
+    operation: u64,
+    words: [u64; 4],
+) -> Result<(i32, [u64; 3]), nt_status::NtStatus> {
+    let inst = instance(instance_index).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
+    let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::ACCESS_DENIED)?;
+    if domain.domain_id.raw() != domain_id || domain.cookie != domain_cookie {
+        return Err(nt_status::NtStatus::ACCESS_DENIED);
+    }
+    if !matches!(operation,
+        HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
+            | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD | HOSTED_DMA_SERVICE_MAP_TRANSFER
+            | HOSTED_DMA_SERVICE_CHECK_CONFLICT | HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE)
+    {
+        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    let (status, value, detail0, detail1) =
+        hosted_dma_lease_operation(inst, operation, adapter_address, words);
+    Ok((status, [value, detail0, detail1]))
+}
+
 /// Retire an SG graph through its exact root lease, including every mapping owned by the graph.
 pub(crate) unsafe fn service_hosted_irq_lane_dma_put_sg(
     instance_index: usize,
@@ -71877,85 +71933,18 @@ pub(crate) fn service_hosted_driver_dma_adapter(
 ) -> (i32, u64, u64, u64) {
     let operation = words[0] >> HOSTED_DMA_SERVICE_OPERATION_SHIFT;
     words[0] &= !HOSTED_DMA_SERVICE_OPERATION_MASK;
-    if operation == HOSTED_DMA_SERVICE_CHECK_CONFLICT {
-        if pdo_object == 0 || words[0] != 0 || words[1] == 0
-            || words[2] == 0 || words[3] != 0 {
-            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-        }
-        let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        };
-        let Some(domain) = instance_domain_identity(inst) else {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        };
-        let mut matching = (unsafe { hosted_dma_adapter_leases_mut() }).iter().copied()
-            .filter(|lease| lease.consumer_domain == domain
-                && lease.adapter_address == Some(pdo_object));
-        let Some(lease) = matching.next() else {
-            return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
-        };
-        if matching.next().is_some() {
-            return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
-        }
-        if unsafe { io_manager_mut().hosted_device_pointer_registration(
-            lease.pdo_registration.domain(), lease.pdo_registration.address(),
-        ) } != Some(lease.pdo_registration)
-            || !unsafe { hosted_dma_pdo_generation_is_live(
-                lease.pdo_registration.device_id().raw(), lease.pdo_generation,
-            ) }
-            || unsafe { hosted_dma_owner_is_quarantined(lease.owner) }
-        {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        }
-        let Some((_, grant_len, grant_logical)) = lease.grant else {
-            return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
-        };
-        let in_grant = words[1].checked_sub(grant_logical)
-            .is_some_and(|offset| offset <= grant_len && words[2] <= grant_len - offset);
-        if !in_grant {
-            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-        }
-        return match unsafe { hosted_dma_manager_mut().conflicting_logical_end(
-            lease.owner, lease.adapter_id, words[1], words[2],
-        ) } {
-            Ok(next) => (STATUS_SUCCESS, next.unwrap_or(0), 0, 0),
-            Err(error) => (hosted_dma_status(error).raw(), 0, 0, 0),
-        };
-    }
-    if operation == HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION
-        || operation == HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE
+    if matches!(operation,
+        HOSTED_DMA_SERVICE_CHECK_CONFLICT | HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION
+            | HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE
+            | HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
+            | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD | HOSTED_DMA_SERVICE_MAP_TRANSFER
+            | HOSTED_DMA_SERVICE_FREE_MAP | HOSTED_DMA_SERVICE_PUT_SG
+            | HOSTED_DMA_SERVICE_QUERY_SG | HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER)
     {
-        let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
+        let Some((_index, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         };
-        let Some(domain) = instance_domain_identity(inst) else {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        };
-        if operation == HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION {
-            if pdo_object == 0 || words[0] != 0 || words[1] == 0
-                || words[2] != 0 || words[3] != 0 {
-                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-            }
-            return match unsafe {
-                hosted_scsi_dma_reservation::for_provider(domain, pdo_object, words[1])
-            } {
-                Some(row) => (STATUS_SUCCESS, row.provider_va, row.length, row.reservation_id),
-                None => (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0),
-            };
-        }
-        if operation == HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE {
-            if pdo_object != 0 || words[0] != 0 || words[1] == 0
-                || words[2] == 0 || words[3] != 0 {
-                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-            }
-            return match unsafe {
-                hosted_scsi_dma_reservation::for_source(domain, words[1], words[2])
-            } {
-                Some((row, logical, _)) =>
-                    (STATUS_SUCCESS, logical, row.reservation_id, row.irp_id),
-                None => (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0),
-            };
-        }
+        return hosted_dma_lease_operation(inst, operation, pdo_object, words);
     }
     if operation == HOSTED_DMA_SERVICE_RELEASE_ADAPTER {
         if words != [0; 4] || pdo_object == 0 {
@@ -72063,194 +72052,6 @@ pub(crate) fn service_hosted_driver_dma_adapter(
         };
         current.adapter_address = Some(adapter);
         return (STATUS_SUCCESS, adapter, ops, lease.lease_id);
-    }
-    if matches!(operation,
-        HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
-            | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD | HOSTED_DMA_SERVICE_MAP_TRANSFER
-            | HOSTED_DMA_SERVICE_FREE_MAP | HOSTED_DMA_SERVICE_PUT_SG
-            | HOSTED_DMA_SERVICE_QUERY_SG | HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER)
-    {
-        let Some((_index, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        };
-        let Some(domain) = instance_domain_identity(inst) else {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        };
-        let Some(lease) = (unsafe { hosted_dma_adapter_leases_mut() }).iter().copied()
-            .find(|lease| lease.consumer_domain == domain
-                && lease.adapter_address == Some(pdo_object)) else {
-            return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
-        };
-        if unsafe { io_manager_mut().hosted_device_pointer_registration(
-            lease.pdo_registration.domain(), lease.pdo_registration.address()) }
-            != Some(lease.pdo_registration)
-            || !unsafe { hosted_dma_pdo_generation_is_live(
-                lease.pdo_registration.device_id().raw(), lease.pdo_generation) }
-        {
-            return (STATUS_ACCESS_DENIED, 0, 0, 0);
-        }
-        if matches!(operation,
-            HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
-                | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD | HOSTED_DMA_SERVICE_MAP_TRANSFER
-                | HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER)
-            && unsafe { hosted_dma_owner_is_quarantined(lease.owner) }
-        {
-            return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
-        }
-        let result = match operation {
-            HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER => {
-                let (logical, backing, length) = (words[1], words[2], words[3]);
-                let Some((grant_va, grant_len, grant_logical)) = lease.grant else {
-                    return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
-                };
-                let valid = words[0] == 0
-                    && logical.checked_sub(grant_logical)
-                        .zip(backing.checked_sub(grant_va))
-                        .is_some_and(|(logical_offset, backing_offset)|
-                            logical_offset == backing_offset && length != 0
-                            && logical_offset <= grant_len
-                            && length <= grant_len - logical_offset);
-                if !valid { return (STATUS_INVALID_PARAMETER, 0, 0, 0); }
-                return match unsafe { hosted_dma_manager_mut().register_common_buffer_at(
-                    lease.owner, lease.adapter_id, logical, length, backing,
-                ) } {
-                    Ok(grant) => (STATUS_SUCCESS, grant.common_buffer_id, 0, 0),
-                    Err(DmaError::LogicalViolation) => match unsafe {
-                        hosted_dma_manager_mut().conflicting_logical_end(
-                            lease.owner, lease.adapter_id, logical, length,
-                        )
-                    } {
-                        Ok(Some(next)) if next > logical =>
-                            (nt_status::NtStatus::CONFLICTING_ADDRESSES.raw(), next, 0, 0),
-                        _ => (STATUS_ACCESS_DENIED, 0, 0, 0),
-                    },
-                    Err(error) => (hosted_dma_status(error).raw(), 0, 0, 0),
-                };
-            }
-            HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
-                | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD => {
-                let kind = match operation {
-                    HOSTED_DMA_SERVICE_ALLOC_MAP => hosted_device_allocations::DmaPrivateKind::Map,
-                    HOSTED_DMA_SERVICE_ALLOC_SG_GET => hosted_device_allocations::DmaPrivateKind::ScatterGatherOwned,
-                    _ => hosted_device_allocations::DmaPrivateKind::ScatterGatherBorrowed,
-                };
-                if words[1] == 0 || operation == HOSTED_DMA_SERVICE_ALLOC_MAP
-                    && (words[2] == 0 || words[2] > 64 || words[3] != 0)
-                    || operation == HOSTED_DMA_SERVICE_ALLOC_SG_GET
-                        && (words[2] != 0 || words[3] != 0)
-                    || operation == HOSTED_DMA_SERVICE_ALLOC_SG_BUILD
-                        && (words[2] == 0 || words[3] < HOSTED_SG_LIST_SIZE_ONE)
-                {
-                    return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-                }
-                let borrowed = if operation == HOSTED_DMA_SERVICE_ALLOC_SG_BUILD { words[2] } else { 0 };
-                unsafe { hosted_device_allocations::provision_dma_private_graph(
-                    inst, lease.lease_id, words[1], kind, borrowed) }
-            }
-            HOSTED_DMA_SERVICE_MAP_TRANSFER => {
-                let map = words[0];
-                let (logical, backing, length) = (words[1], words[2], words[3]);
-                let Some((grant_va, grant_len, grant_logical)) = lease.grant else {
-                    return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
-                };
-                let valid = logical.checked_sub(grant_logical)
-                    .zip(backing.checked_sub(grant_va))
-                    .is_some_and(|(logical_offset, backing_offset)|
-                        logical_offset == backing_offset
-                        && length != 0 && logical_offset <= grant_len
-                        && length <= grant_len - logical_offset);
-                if !valid { return (STATUS_INVALID_PARAMETER, 0, 0, 0); }
-                if let Some((row, expected_logical, broker_va)) = unsafe {
-                    hosted_scsi_dma_reservation::for_source(domain, backing, length)
-                } {
-                    let binding = hosted_device_binding_by_device_id(row.controller_device_id);
-                    let state = unsafe {
-                        hosted_device_resource_state_by_device_id(row.controller_device_id)
-                    };
-                    let authorized = expected_logical == logical
-                        && row.owner == lease.owner
-                        && row.provider_domain == domain
-                        && backing.checked_sub(grant_va)
-                            .and_then(|offset| state.and_then(|state|
-                                state.dma_broker_va.checked_add(offset))) == Some(broker_va)
-                        && lease.pdo_registration.device_id().raw()
-                            == binding.map_or(0, |binding| binding.pdo_device_id)
-                        && binding.is_some_and(|binding| binding.used
-                            && binding.projection_domain == domain
-                            && binding.pdo_object == lease.pdo_registration.address())
-                        && state.is_some_and(|state| state.pnp_context_lease
-                            .is_some_and(|context| context.token() == row.window.lease_id)
-                            && state.dma_broker_va != 0)
-                        && unsafe { hosted_dma_pdo_generation_is_live(
-                            lease.pdo_registration.device_id().raw(), lease.pdo_generation) };
-                    if !authorized { return (STATUS_ACCESS_DENIED, 0, 0, 0); }
-                    return match unsafe {
-                        hosted_device_allocations::record_dma_private_coherent_alias(
-                            inst, lease.lease_id, map, logical, backing, length,
-                            || hosted_dma_manager_mut().begin_coherent_reservation_alias(
-                                lease.owner, lease.adapter_id, row.reservation_id,
-                                row.window, broker_va, length,
-                            ).map_err(hosted_dma_status),
-                        )
-                    } {
-                        Ok(alias) => (STATUS_SUCCESS, alias.alias_id(), 0, 0),
-                        Err(status) => (status.raw(), 0, 0, 0),
-                    };
-                }
-                let mut logical_conflict = false;
-                return match unsafe { hosted_device_allocations::record_dma_private_mapping(
-                    inst, lease.lease_id, map, logical, backing, length,
-                    || hosted_dma_manager_mut().ensure_mapping_at(
-                        lease.owner, lease.adapter_id, logical, backing, length)
-                        .map(|mapping| mapping.mapping_id).map_err(|error| {
-                            if error == DmaError::LogicalViolation {
-                                logical_conflict = true;
-                            }
-                            hosted_dma_status(error)
-                        }),
-                ) } {
-                    Ok(mapping_id) => (STATUS_SUCCESS, mapping_id, 0, 0),
-                    Err(_) if logical_conflict => match unsafe {
-                        hosted_dma_manager_mut().conflicting_logical_end(
-                            lease.owner, lease.adapter_id, logical, length,
-                        )
-                    } {
-                        Ok(Some(next)) if next > logical =>
-                            (nt_status::NtStatus::CONFLICTING_ADDRESSES.raw(), next, 0, 0),
-                        _ => (STATUS_ACCESS_DENIED, 0, 0, 0),
-                    },
-                    Err(status) => (status.raw(), 0, 0, 0),
-                };
-            }
-            HOSTED_DMA_SERVICE_FREE_MAP | HOSTED_DMA_SERVICE_PUT_SG => {
-                if words[0] != 0 || words[1] == 0 || words[2] != 0 || words[3] != 0 {
-                    return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-                }
-                return match unsafe { hosted_device_allocations::retire_dma_private_graph_typed(
-                    inst, lease.lease_id, words[1], operation == HOSTED_DMA_SERVICE_PUT_SG,
-                    |mapping| release_hosted_dma_private_mapping(lease.owner, mapping),
-                ) } {
-                    Ok(()) => (STATUS_SUCCESS, 0, 0, 0),
-                    Err(status) => (status.raw(), 0, 0, 0),
-                };
-            }
-            HOSTED_DMA_SERVICE_QUERY_SG => {
-                if words[0] != 0 || words[1] == 0 || words[2] != 0 || words[3] != 0 {
-                    return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-                }
-                return match unsafe { hosted_device_allocations::dma_private_sg_members(
-                    inst, lease.lease_id, words[1])
-                } {
-                    Ok((map, context)) => (STATUS_SUCCESS, map, context, 0),
-                    Err(status) => (status.raw(), 0, 0, 0),
-                };
-            }
-            _ => unreachable!(),
-        };
-        return match result {
-            Ok((map, context, list)) => (STATUS_SUCCESS, map, context, list),
-            Err(status) => (status.raw(), 0, 0, 0),
-        };
     }
     if operation != HOSTED_DMA_SERVICE_REQUEST_ADAPTER {
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
@@ -72528,6 +72329,263 @@ pub(crate) fn service_hosted_driver_dma_adapter(
         adapter.num_map_registers as u64,
         lease_id,
     )
+}
+
+/// An operation on one live DMA adapter lease of `inst`, whose caller the root has already
+/// authenticated. `pdo_object` is the lease's published adapter; `words` are the map token and three
+/// operands.
+fn hosted_dma_lease_operation(
+    inst: DriverInstance,
+    operation: u64,
+    pdo_object: u64,
+    words: [u64; 4],
+) -> (i32, u64, u64, u64) {
+    let Some(domain) = instance_domain_identity(inst) else {
+        return (STATUS_ACCESS_DENIED, 0, 0, 0);
+    };
+    if operation == HOSTED_DMA_SERVICE_CHECK_CONFLICT {
+        if pdo_object == 0 || words[0] != 0 || words[1] == 0
+            || words[2] == 0 || words[3] != 0 {
+            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+        }
+        let mut matching = (unsafe { hosted_dma_adapter_leases_mut() }).iter().copied()
+            .filter(|lease| lease.consumer_domain == domain
+                && lease.adapter_address == Some(pdo_object));
+        let Some(lease) = matching.next() else {
+            return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
+        };
+        if matching.next().is_some() {
+            return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
+        }
+        if unsafe { io_manager_mut().hosted_device_pointer_registration(
+            lease.pdo_registration.domain(), lease.pdo_registration.address(),
+        ) } != Some(lease.pdo_registration)
+            || !unsafe { hosted_dma_pdo_generation_is_live(
+                lease.pdo_registration.device_id().raw(), lease.pdo_generation,
+            ) }
+            || unsafe { hosted_dma_owner_is_quarantined(lease.owner) }
+        {
+            return (STATUS_ACCESS_DENIED, 0, 0, 0);
+        }
+        let Some((_, grant_len, grant_logical)) = lease.grant else {
+            return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
+        };
+        let in_grant = words[1].checked_sub(grant_logical)
+            .is_some_and(|offset| offset <= grant_len && words[2] <= grant_len - offset);
+        if !in_grant {
+            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+        }
+        return match unsafe { hosted_dma_manager_mut().conflicting_logical_end(
+            lease.owner, lease.adapter_id, words[1], words[2],
+        ) } {
+            Ok(next) => (STATUS_SUCCESS, next.unwrap_or(0), 0, 0),
+            Err(error) => (hosted_dma_status(error).raw(), 0, 0, 0),
+        };
+    }
+    if operation == HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION
+        || operation == HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE
+    {
+        if operation == HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION {
+            if pdo_object == 0 || words[0] != 0 || words[1] == 0
+                || words[2] != 0 || words[3] != 0 {
+                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+            }
+            return match unsafe {
+                hosted_scsi_dma_reservation::for_provider(domain, pdo_object, words[1])
+            } {
+                Some(row) => (STATUS_SUCCESS, row.provider_va, row.length, row.reservation_id),
+                None => (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0),
+            };
+        }
+        if operation == HOSTED_DMA_SERVICE_PROBE_SCSI_SOURCE {
+            if pdo_object != 0 || words[0] != 0 || words[1] == 0
+                || words[2] == 0 || words[3] != 0 {
+                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+            }
+            return match unsafe {
+                hosted_scsi_dma_reservation::for_source(domain, words[1], words[2])
+            } {
+                Some((row, logical, _)) =>
+                    (STATUS_SUCCESS, logical, row.reservation_id, row.irp_id),
+                None => (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0),
+            };
+        }
+    }
+    let Some(lease) = (unsafe { hosted_dma_adapter_leases_mut() }).iter().copied()
+        .find(|lease| lease.consumer_domain == domain
+            && lease.adapter_address == Some(pdo_object)) else {
+        return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
+    };
+    if unsafe { io_manager_mut().hosted_device_pointer_registration(
+        lease.pdo_registration.domain(), lease.pdo_registration.address()) }
+        != Some(lease.pdo_registration)
+        || !unsafe { hosted_dma_pdo_generation_is_live(
+            lease.pdo_registration.device_id().raw(), lease.pdo_generation) }
+    {
+        return (STATUS_ACCESS_DENIED, 0, 0, 0);
+    }
+    if matches!(operation,
+        HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
+            | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD | HOSTED_DMA_SERVICE_MAP_TRANSFER
+            | HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER)
+        && unsafe { hosted_dma_owner_is_quarantined(lease.owner) }
+    {
+        return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
+    }
+    let result = match operation {
+        HOSTED_DMA_SERVICE_REGISTER_COMMON_BUFFER => {
+            let (logical, backing, length) = (words[1], words[2], words[3]);
+            let Some((grant_va, grant_len, grant_logical)) = lease.grant else {
+                return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
+            };
+            let valid = words[0] == 0
+                && logical.checked_sub(grant_logical)
+                    .zip(backing.checked_sub(grant_va))
+                    .is_some_and(|(logical_offset, backing_offset)|
+                        logical_offset == backing_offset && length != 0
+                        && logical_offset <= grant_len
+                        && length <= grant_len - logical_offset);
+            if !valid { return (STATUS_INVALID_PARAMETER, 0, 0, 0); }
+            return match unsafe { hosted_dma_manager_mut().register_common_buffer_at(
+                lease.owner, lease.adapter_id, logical, length, backing,
+            ) } {
+                Ok(grant) => (STATUS_SUCCESS, grant.common_buffer_id, 0, 0),
+                Err(DmaError::LogicalViolation) => match unsafe {
+                    hosted_dma_manager_mut().conflicting_logical_end(
+                        lease.owner, lease.adapter_id, logical, length,
+                    )
+                } {
+                    Ok(Some(next)) if next > logical =>
+                        (nt_status::NtStatus::CONFLICTING_ADDRESSES.raw(), next, 0, 0),
+                    _ => (STATUS_ACCESS_DENIED, 0, 0, 0),
+                },
+                Err(error) => (hosted_dma_status(error).raw(), 0, 0, 0),
+            };
+        }
+        HOSTED_DMA_SERVICE_ALLOC_MAP | HOSTED_DMA_SERVICE_ALLOC_SG_GET
+            | HOSTED_DMA_SERVICE_ALLOC_SG_BUILD => {
+            let kind = match operation {
+                HOSTED_DMA_SERVICE_ALLOC_MAP => hosted_device_allocations::DmaPrivateKind::Map,
+                HOSTED_DMA_SERVICE_ALLOC_SG_GET => hosted_device_allocations::DmaPrivateKind::ScatterGatherOwned,
+                _ => hosted_device_allocations::DmaPrivateKind::ScatterGatherBorrowed,
+            };
+            if words[1] == 0 || operation == HOSTED_DMA_SERVICE_ALLOC_MAP
+                && (words[2] == 0 || words[2] > 64 || words[3] != 0)
+                || operation == HOSTED_DMA_SERVICE_ALLOC_SG_GET
+                    && (words[2] != 0 || words[3] != 0)
+                || operation == HOSTED_DMA_SERVICE_ALLOC_SG_BUILD
+                    && (words[2] == 0 || words[3] < HOSTED_SG_LIST_SIZE_ONE)
+            {
+                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+            }
+            let borrowed = if operation == HOSTED_DMA_SERVICE_ALLOC_SG_BUILD { words[2] } else { 0 };
+            unsafe { hosted_device_allocations::provision_dma_private_graph(
+                inst, lease.lease_id, words[1], kind, borrowed) }
+        }
+        HOSTED_DMA_SERVICE_MAP_TRANSFER => {
+            let map = words[0];
+            let (logical, backing, length) = (words[1], words[2], words[3]);
+            let Some((grant_va, grant_len, grant_logical)) = lease.grant else {
+                return (STATUS_DEVICE_NOT_READY, 0, 0, 0);
+            };
+            let valid = logical.checked_sub(grant_logical)
+                .zip(backing.checked_sub(grant_va))
+                .is_some_and(|(logical_offset, backing_offset)|
+                    logical_offset == backing_offset
+                    && length != 0 && logical_offset <= grant_len
+                    && length <= grant_len - logical_offset);
+            if !valid { return (STATUS_INVALID_PARAMETER, 0, 0, 0); }
+            if let Some((row, expected_logical, broker_va)) = unsafe {
+                hosted_scsi_dma_reservation::for_source(domain, backing, length)
+            } {
+                let binding = hosted_device_binding_by_device_id(row.controller_device_id);
+                let state = unsafe {
+                    hosted_device_resource_state_by_device_id(row.controller_device_id)
+                };
+                let authorized = expected_logical == logical
+                    && row.owner == lease.owner
+                    && row.provider_domain == domain
+                    && backing.checked_sub(grant_va)
+                        .and_then(|offset| state.and_then(|state|
+                            state.dma_broker_va.checked_add(offset))) == Some(broker_va)
+                    && lease.pdo_registration.device_id().raw()
+                        == binding.map_or(0, |binding| binding.pdo_device_id)
+                    && binding.is_some_and(|binding| binding.used
+                        && binding.projection_domain == domain
+                        && binding.pdo_object == lease.pdo_registration.address())
+                    && state.is_some_and(|state| state.pnp_context_lease
+                        .is_some_and(|context| context.token() == row.window.lease_id)
+                        && state.dma_broker_va != 0)
+                    && unsafe { hosted_dma_pdo_generation_is_live(
+                        lease.pdo_registration.device_id().raw(), lease.pdo_generation) };
+                if !authorized { return (STATUS_ACCESS_DENIED, 0, 0, 0); }
+                return match unsafe {
+                    hosted_device_allocations::record_dma_private_coherent_alias(
+                        inst, lease.lease_id, map, logical, backing, length,
+                        || hosted_dma_manager_mut().begin_coherent_reservation_alias(
+                            lease.owner, lease.adapter_id, row.reservation_id,
+                            row.window, broker_va, length,
+                        ).map_err(hosted_dma_status),
+                    )
+                } {
+                    Ok(alias) => (STATUS_SUCCESS, alias.alias_id(), 0, 0),
+                    Err(status) => (status.raw(), 0, 0, 0),
+                };
+            }
+            let mut logical_conflict = false;
+            return match unsafe { hosted_device_allocations::record_dma_private_mapping(
+                inst, lease.lease_id, map, logical, backing, length,
+                || hosted_dma_manager_mut().ensure_mapping_at(
+                    lease.owner, lease.adapter_id, logical, backing, length)
+                    .map(|mapping| mapping.mapping_id).map_err(|error| {
+                        if error == DmaError::LogicalViolation {
+                            logical_conflict = true;
+                        }
+                        hosted_dma_status(error)
+                    }),
+            ) } {
+                Ok(mapping_id) => (STATUS_SUCCESS, mapping_id, 0, 0),
+                Err(_) if logical_conflict => match unsafe {
+                    hosted_dma_manager_mut().conflicting_logical_end(
+                        lease.owner, lease.adapter_id, logical, length,
+                    )
+                } {
+                    Ok(Some(next)) if next > logical =>
+                        (nt_status::NtStatus::CONFLICTING_ADDRESSES.raw(), next, 0, 0),
+                    _ => (STATUS_ACCESS_DENIED, 0, 0, 0),
+                },
+                Err(status) => (status.raw(), 0, 0, 0),
+            };
+        }
+        HOSTED_DMA_SERVICE_FREE_MAP | HOSTED_DMA_SERVICE_PUT_SG => {
+            if words[0] != 0 || words[1] == 0 || words[2] != 0 || words[3] != 0 {
+                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+            }
+            return match unsafe { hosted_device_allocations::retire_dma_private_graph_typed(
+                inst, lease.lease_id, words[1], operation == HOSTED_DMA_SERVICE_PUT_SG,
+                |mapping| release_hosted_dma_private_mapping(lease.owner, mapping),
+            ) } {
+                Ok(()) => (STATUS_SUCCESS, 0, 0, 0),
+                Err(status) => (status.raw(), 0, 0, 0),
+            };
+        }
+        HOSTED_DMA_SERVICE_QUERY_SG => {
+            if words[0] != 0 || words[1] == 0 || words[2] != 0 || words[3] != 0 {
+                return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+            }
+            return match unsafe { hosted_device_allocations::dma_private_sg_members(
+                inst, lease.lease_id, words[1])
+            } {
+                Ok((map, context)) => (STATUS_SUCCESS, map, context, 0),
+                Err(status) => (status.raw(), 0, 0, 0),
+            };
+        }
+        _ => unreachable!(),
+    };
+    return match result {
+        Ok((map, context, list)) => (STATUS_SUCCESS, map, context, list),
+        Err(status) => (status.raw(), 0, 0, 0),
+    };
 }
 
 unsafe fn rollback_unpublished_dma_window_mappings(
@@ -76244,6 +76302,17 @@ unsafe fn hosted_dpc_binding_for_resource(
         return None;
     }
     Some(binding)
+}
+
+/// The same device, for the driver that owns it rather than the one that took its interrupt.
+/// A provider such as NDIS queues the DPC and calls the device's driver from it.
+unsafe fn hosted_dpc_binding_for_driver(
+    resource: HostedDpcResourceIdentity,
+    instance: usize,
+) -> Option<HostedDeviceBinding> {
+    hosted_device_binding_by_device_id(resource.device_id).filter(|binding| {
+        binding.instance == instance && hosted_dpc_resource_for_binding(*binding) == Some(resource)
+    })
 }
 
 unsafe fn prepare_hosted_dpc_resource_projection(

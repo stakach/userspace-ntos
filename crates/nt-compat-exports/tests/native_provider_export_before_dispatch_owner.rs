@@ -345,7 +345,10 @@ unsafe fn prepare(pointer_free: bool, irq_source: bool) -> Result<PreparedProvid
     let exec_code_va = 0x5000;
     let reentrant = Some(SELECTION);
     let dependent_binding = Some(BINDING);
-    let irq_resources = None::<()>;
+    #[derive(Clone, Copy)] struct NoIrqBank;
+    impl NoIrqBank { fn is_owned(&self) -> bool { unreachable!("an ordinary export has no IRQ bank") } }
+    #[derive(Clone, Copy)] struct NoIrqResources { target_bank: NoIrqBank }
+    let irq_resources = None::<NoIrqResources>;
     let policy = POLICY;
     let provider_publication_cookie = COOKIE;
     let provider_export_rva = 0x6000;

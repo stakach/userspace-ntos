@@ -216,6 +216,10 @@ pub enum HostedIrqServiceKind {
     /// gate admission attempt. Arguments are `(phase, adapter, SG list, observed release epoch)`;
     /// the last word is a scheduling hint, never a DMA authorization.
     DmaGateWait = 35,
+    /// One operation on a live DMA adapter lease that is legal at `DISPATCH_LEVEL`. Arguments
+    /// are `(adapter, operation, map token, three operands)`; the root owns the operation's
+    /// meaning and answers with a status and three values.
+    DmaMapping = 36,
 }
 
 impl HostedIrqServiceKind {
@@ -256,6 +260,7 @@ impl HostedIrqServiceKind {
             33 => Some(Self::FinishLocalIrpCompletion),
             34 => Some(Self::FreeCompletedSystemBuffer),
             35 => Some(Self::DmaGateWait),
+            36 => Some(Self::DmaMapping),
             _ => None,
         }
     }
@@ -675,6 +680,12 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 4
                         && self.arguments[..4].iter().all(|argument| *argument != 0)
                         && self.arguments[4..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::DmaMapping => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 6
+                        && self.arguments[1] != 0
+                        && self.arguments[6..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::DmaGateWait => {
                     self.authority_cookie == 0
@@ -2167,7 +2178,6 @@ impl HostedIrqSlotPage {
                         || class == HostedIrqTransactionClass::Interrupt)
                     && (kind != HostedIrqDispatchKind::DeferredProcedure
                         || (class == HostedIrqTransactionClass::Dpc && token.depth == 0))
-                    && (kind != HostedIrqDispatchKind::ProviderImport || token.depth == 0)
                     && (kind != HostedIrqDispatchKind::ClassServiceCallback
                         || class == HostedIrqTransactionClass::Callback)
                     && (kind != HostedIrqDispatchKind::IrpDispatch
@@ -2412,7 +2422,6 @@ impl HostedIrqDispatchPage {
                 && transaction.class != HostedIrqTransactionClass::Interrupt)
             || (command.kind == HostedIrqDispatchKind::DeferredProcedure
                 && (transaction.class != HostedIrqTransactionClass::Dpc || depth != 0))
-            || (command.kind == HostedIrqDispatchKind::ProviderImport && depth != 0)
             || (command.kind == HostedIrqDispatchKind::ClassServiceCallback
                 && transaction.class != HostedIrqTransactionClass::Callback)
             || (command.kind == HostedIrqDispatchKind::IrpDispatch
@@ -2895,7 +2904,7 @@ mod tests {
                     Err(HostedIrqArenaError::InvalidCommand));
             }
             assert_eq!(page.root_publish(&control, identity(), transaction, 1, command),
-                Err(HostedIrqArenaError::InvalidCommand));
+                Err(HostedIrqArenaError::NestingViolation));
             let token = page.root_publish(&control, identity(), transaction, 0, command).unwrap();
             assert_eq!(page.0.kind.load(Ordering::Relaxed), 6);
             assert_eq!(page.worker_begin(&control, identity(), token), Ok(command));
@@ -2906,6 +2915,53 @@ mod tests {
             page.worker_complete(&control, identity(), token, success(1)).unwrap();
             assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
             page.root_acknowledge(&control, identity(), token).unwrap();
+            control.root_finish_transaction(identity(), transaction).unwrap();
+        }
+    }
+
+    /// NDIS's interrupt DPC calls a miniport, and the miniport calls NDIS back: the import
+    /// enters the lane that waits for the miniport.
+    #[test]
+    fn a_provider_import_enters_the_lane_that_waits_for_its_caller() {
+        use HostedIrqDispatchKind as Kind;
+        use HostedIrqTransactionClass as Class;
+        for (parent_kind, class) in [
+            (Kind::DeferredProcedure, Class::Dpc),
+            (Kind::InterruptService, Class::Interrupt),
+            (Kind::ProviderImport, Class::Dpc),
+        ] {
+            let control = active_control();
+            let [parent_page, page] = [(); 2].map(|_| HostedIrqDispatchPage::new(identity()));
+            let service_page = HostedIrqServicePage::new(identity());
+            let transaction = control.root_begin_transaction(identity(), class).unwrap();
+            let mut import = dispatch(Kind::ProviderImport);
+            import.object = 0;
+            import.context = 0;
+            import.argument_count = HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8;
+            let parent_command =
+                if parent_kind == Kind::ProviderImport { import } else { dispatch(parent_kind) };
+            let parent = parent_page
+                .root_publish(&control, identity(), transaction, 0, parent_command).unwrap();
+            parent_page.worker_begin(&control, identity(), parent).unwrap();
+            // The parent runs driver code, but waits for nobody.
+            assert_eq!(page.root_publish(&control, identity(), transaction, 1, import),
+                Err(HostedIrqArenaError::NestingViolation));
+            let wait = service_page
+                .worker_publish(&control, identity(), transaction, 0, service()).unwrap();
+            service_page.root_begin(&control, identity(), wait).unwrap();
+
+            let token = page.root_publish(&control, identity(), transaction, 1, import).unwrap();
+            assert_eq!(page.worker_begin(&control, identity(), token), Ok(import));
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(Kind::ProviderImport));
+            assert_eq!(parent_page.running_kind(&control, identity(), parent), Ok(parent_kind));
+            page.worker_complete(&control, identity(), token, success(1)).unwrap();
+            assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
+            page.root_acknowledge(&control, identity(), token).unwrap();
+
+            service_page.root_complete(&control, identity(), wait, success(0)).unwrap();
+            service_page.worker_acknowledge(&control, identity(), wait).unwrap();
+            parent_page.worker_complete(&control, identity(), parent, success(0)).unwrap();
+            parent_page.root_acknowledge(&control, identity(), parent).unwrap();
             control.root_finish_transaction(identity(), transaction).unwrap();
         }
     }
@@ -3062,7 +3118,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3154,6 +3210,32 @@ mod tests {
         free.arguments[4] = 0;
         free.authority_cookie = 1;
         assert!(!free.valid());
+    }
+
+    #[test]
+    fn irq_dma_mapping_carries_one_named_operation_and_its_words() {
+        let kind = HostedIrqServiceKind::from_raw(36).expect("typed DMA mapping service");
+        assert!(!kind.may_request_nested_dispatch());
+        let mut command = service();
+        command.kind = kind;
+        command.authority_cookie = 0;
+        command.argument_count = 6;
+        // [adapter, operation, token, three operands]: a source probe names no adapter.
+        command.arguments = [0, 15, 0, 0x5000_0000, 64, 0, 0, 0, 0, 0, 0, 0];
+        assert!(command.valid());
+        command.arguments[0] = 7;
+        assert!(command.valid());
+        command.arguments[1] = 0;
+        assert!(!command.valid(), "an operation is required");
+        command.arguments[1] = 8;
+        command.arguments[6] = 1;
+        assert!(!command.valid(), "no unnamed operand");
+        command.arguments[6] = 0;
+        command.authority_cookie = 1;
+        assert!(!command.valid());
+        command.authority_cookie = 0;
+        command.argument_count = 4;
+        assert!(!command.valid());
     }
 
     #[test]
@@ -3601,7 +3683,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();
         control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;
