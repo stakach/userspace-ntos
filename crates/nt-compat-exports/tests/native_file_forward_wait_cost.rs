@@ -43,6 +43,10 @@ fn a_waiting_forward_costs_no_poll_and_no_validation() {
 const SUPPORT: &str = r#"
 use std::cell::Cell;
 const STATUS_PENDING: u32 = 0x103;
+mod hosted_file_owners {
+    /// A kept pump stands for itself here: whether it can be collected.
+    pub fn kept_pump_ready(kept: bool) -> bool { kept }
+}
 thread_local! {
     static POLLS: Cell<usize> = const { Cell::new(0) };
     static VALIDATIONS: Cell<usize> = const { Cell::new(0) };
@@ -83,7 +87,7 @@ impl Source {
 struct Work {
     origin: Origin, source: Source, ack: Option<Ack>, source_released: bool, cancel_due: bool,
     cancel_requested: bool, entered: bool, terminal: Option<()>, canonical_irp: Option<IrpId>,
-    initial_status: Option<i32>,
+    initial_status: Option<i32>, kept_pump: Option<bool>,
 }
 impl Work { fn provider_dispatch_ready(&self) -> bool { true } }
 "#;
@@ -92,7 +96,8 @@ const CASES: &str = r#"
 fn waiting() -> Work {
     Work { origin: Origin::default(), source: Source, ack: None, source_released: false,
         cancel_due: false, cancel_requested: false, entered: true, terminal: None,
-        canonical_irp: Some(IrpId(7)), initial_status: Some(STATUS_PENDING as i32) }
+        canonical_irp: Some(IrpId(7)), initial_status: Some(STATUS_PENDING as i32),
+        kept_pump: None }
 }
 
 #[test]
