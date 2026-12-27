@@ -1039,10 +1039,10 @@ fn typed_inner_restore_does_not_retire_the_enclosing_autonomous_worker() { unsaf
             "the enclosing continuation still owes its own original parent restore");
         if mode == NestedPumpMode::RestorePending {
             assert!(pump::autonomous_continuation_parent_due(outer));
-            assert!(pump::redrive_autonomous_continuation(Some(outer)));
-            assert_eq!((RESTORES,RESUMED_RECEIVES),(1,0));
+            // The parent's owner may take one step per root turn: the lane must not run on (#1264).
             assert!(pump::redrive_autonomous_continuation(Some(outer)));
             assert_eq!((RESTORES,RESUMED_RECEIVES),(1,1));
+            assert_eq!(runtime::running_lane(), None);
             assert_eq!(runtime::nested::phase(outer),Some(2));
             assert!(!pump::autonomous_continuation_parent_due(outer));
             runtime::nested::restore_ready(outer).unwrap();
@@ -1064,8 +1064,6 @@ fn continued_autonomous_channel_uses_actual_adopted_reply() { unsafe {
     let inner=INNER_TICKET.unwrap();
     assert_ne!(inner.reply,PRE_ADOPTION_REPLY);
     assert_eq!(runtime::current_reply(s.other),Ok(inner.reply));
-    assert!(pump::redrive_autonomous_continuation(Some(outer)));
-    assert_eq!((RESTORES,RESUMED_RECEIVES),(1,0));
     assert!(pump::redrive_autonomous_continuation(Some(outer)));
     assert_eq!((RESTORES,RESUMED_RECEIVES,TERMINATIONS),(1,1,0));
     runtime::nested::restore_ready(outer).unwrap();
