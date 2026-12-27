@@ -4,6 +4,8 @@ use super::*;
 use super::hosted_forward_projection::{
     write_source_io_status, ForwardProjection, ForwardRequest, ForwardSource,
 };
+use super::hosted_file_forward_source::{CaptureError, FileForwardSource};
+use super::hosted_file_forward_work::Forwards;
 use super::hosted_source_pool_memory::SourcePoolMemory;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
@@ -19,17 +21,6 @@ use nt_io_manager::{
 };
 use nt_io_manager::forward_projection::HostedForwardSourcePin;
 use nt_kernel_abi::{IoStackLocation, Irp};
-use nt_security::ClientMemory;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CaptureError {
-    InvalidCaller,
-    InvalidSourceIrp,
-    InvalidSourceBuffer,
-    InvalidFile,
-    InvalidTarget,
-    UnsupportedBuffer,
-}
 
 enum SourceReleaseKind { Plain, PendingTerminal, ForwardTerminal }
 
@@ -158,11 +149,6 @@ impl CapturedSourceRead {
             .expect("captured source allocation and ticket identity")
     }
 
-    pub(super) fn source_pin_owned(&self) -> bool {
-        self.pinned
-    }
-
-    pub(super) fn source_irp_address(&self) -> u64 { self.allocation.component_address }
     pub(super) fn file_id(&self) -> nt_io_manager::FileId {
         self.source_file.as_ref().expect("source File released").file_id()
     }
@@ -240,25 +226,8 @@ impl CapturedSourceRead {
             .then_some(()).ok_or(CaptureError::InvalidSourceIrp)
     }
 
-    pub(super) fn callback_requested_free(&self) -> bool {
-        hosted_source_irp_ledger::deferred_free_requested(self.source)
-    }
-
     pub(super) fn completion_finished(&self) -> bool {
-        match self.allocation.owner {
-            nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedDriver(_) =>
-                self.callback_requested_free(),
-            nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedCaller(_) =>
-                hosted_source_irp_ledger::caller_terminal_ready(self.source, self.allocation),
-            nt_io_manager::source_irp_ledger::SourceIrpOwner::Win32k => false,
-        }
-    }
-
-    pub(super) fn retire_target_after_pending_source_completion(
-        &mut self,
-        terminal: TerminalReadForward,
-    ) -> Result<ReadCompletion, (CaptureError, TerminalReadForward)> {
-        self.retire_target_after_source_completion(terminal)
+        hosted_file_forward_source::completion_finished(self.source, self.allocation)
     }
 
     pub(super) fn prepare(&mut self) -> Result<PreparedReadForward, CaptureError> {
@@ -282,28 +251,6 @@ impl CapturedSourceRead {
             Ok(completion) => { self.target_retired = true; Ok(completion) }
             Err((_, terminal)) => Err((CaptureError::InvalidTarget, terminal)),
         }
-    }
-
-    pub(super) fn retire_target_after_source_stop(
-        &mut self, terminal: TerminalReadForward,
-    ) -> Result<ReadCompletion, (CaptureError, TerminalReadForward)> {
-        if self.forward_identity != Some(terminal.identity())
-            || self.target_retired || self.callback_requested_free()
-        {
-            return Err((CaptureError::InvalidTarget, terminal));
-        }
-        match terminal.retire(io_manager_mut()) {
-            Ok(completion) => { self.target_retired = true; Ok(completion) }
-            Err((_, terminal)) => Err((CaptureError::InvalidTarget, terminal)),
-        }
-    }
-
-    pub(super) fn release(&mut self) -> Result<(), CaptureError> {
-        self.release_owned(SourceReleaseKind::Plain)
-    }
-
-    pub(super) fn release_pending_terminal(&mut self) -> Result<(), CaptureError> {
-        self.release_owned(SourceReleaseKind::PendingTerminal)
     }
 
     pub(super) fn release_after_terminal(&mut self) -> Result<(), CaptureError> {
@@ -469,6 +416,51 @@ pub(super) unsafe fn capture_admitted(
     }
 }
 
+static mut FORWARDS: Forwards<CapturedSourceRead> = Forwards::new();
+
+impl FileForwardSource for CapturedSourceRead {
+    fn forwards() -> *mut Forwards<Self> {
+        core::ptr::addr_of_mut!(FORWARDS)
+    }
+    fn source_identity(&self) -> SourceIrpForwardIdentity {
+        CapturedSourceRead::source_identity(self)
+    }
+    fn source_pin_owned(&self) -> bool {
+        self.pinned
+    }
+    fn source_irp_address(&self) -> u64 {
+        self.allocation.component_address
+    }
+    fn file_id(&self) -> nt_io_manager::FileId {
+        CapturedSourceRead::file_id(self)
+    }
+    fn device_id(&self) -> nt_io_manager::DeviceId {
+        CapturedSourceRead::device_id(self)
+    }
+    fn validate_source(&self) -> Result<(), CaptureError> {
+        CapturedSourceRead::validate_source(self)
+    }
+    fn completion_finished(&self) -> bool {
+        CapturedSourceRead::completion_finished(self)
+    }
+    fn completion_command(
+        &self,
+        token: u64,
+    ) -> Result<hosted_source_completion_lane::SourceCompletionCommand, CaptureError> {
+        CapturedSourceRead::completion_command(self, token)
+    }
+    fn release(&mut self, pending_terminal: bool) -> Result<(), CaptureError> {
+        self.release_owned(if pending_terminal {
+            SourceReleaseKind::PendingTerminal
+        } else {
+            SourceReleaseKind::Plain
+        })
+    }
+    fn output_length(&self) -> u32 {
+        self.read().length()
+    }
+}
+
 impl ForwardProjection for CapturedSourceRead {
     const MAJOR: u8 = major::IRP_MJ_READ;
     type Error = CaptureError;
@@ -483,15 +475,7 @@ impl ForwardProjection for CapturedSourceRead {
     }
 
     fn refusal_status(error: CaptureError) -> i32 {
-        match error {
-            CaptureError::InvalidCaller | CaptureError::InvalidSourceIrp | CaptureError::InvalidFile => {
-                STATUS_INVALID_HANDLE
-            }
-            CaptureError::InvalidSourceBuffer | CaptureError::UnsupportedBuffer => {
-                STATUS_INVALID_PARAMETER
-            }
-            CaptureError::InvalidTarget => STATUS_INVALID_DEVICE_REQUEST,
-        }
+        error.status()
     }
 
     fn target_request<'a>(&'a self, _: &'a (), requestor_tid: u64) -> ForwardRequest<'a> {

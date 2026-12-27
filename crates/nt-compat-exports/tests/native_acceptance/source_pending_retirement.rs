@@ -62,46 +62,43 @@ fn caller_completion_proof_is_exact_canonical_node_not_driver_free_request() {
     assert!(functions.iter().any(|name| name == "completed"),
         "caller terminal proof must observe the published completion record");
     assert!(!functions.iter().any(|name| name == "deferred_free_requested"));
-    for file in ["hosted_read_capture.rs", "hosted_flush_capture.rs", "hosted_query_information_capture.rs"] {
-        let functions = calls(&source(file), "completion_finished");
-        assert!(functions.iter().any(|name| name == "caller_terminal_ready"),
-            "{file} must distinguish authentic Caller completion from driver free intent");
-    }
+    let shared = calls(&source("hosted_file_forward_source.rs"), "completion_finished");
+    assert!(shared.iter().any(|name| name == "caller_terminal_ready"),
+        "must distinguish authentic Caller completion from driver free intent");
+    assert!(calls(&source("hosted_read_capture.rs"), "completion_finished")
+        .iter().any(|name| name == "completion_finished"), "READ uses the shared proof");
 }
 
 #[test]
 fn pending_only_work_release_uses_exact_terminal_finalizer() {
-    for (capture, work) in [
-        ("hosted_read_capture.rs", "hosted_read_work.rs"),
-        ("hosted_flush_capture.rs", "hosted_flush_work.rs"),
-        ("hosted_query_information_capture.rs", "hosted_query_information_work.rs"),
+    // READ keeps its own pin for the IRQ path; the other kinds share one.
+    for (file, name) in [
+        ("hosted_read_capture.rs", "release_owned"),
+        ("hosted_file_forward_source.rs", "release"),
     ] {
-        let functions = calls(&source(capture), "release_pending_terminal");
-        assert!(functions.iter().any(|name| name == "release_owned"));
-        let owned = calls(&source(capture), "release_owned");
-        assert!(owned.iter().any(|name| name == "release_pending_terminal"),
-            "{capture} cannot replace pending allocation retirement with bare unpin");
-        let work_source = source(work);
-        let functions = inspected_calls(&work_source, "retire_after_terminal");
-        let argument = &functions.1.iter().find(|(name, _)| name == "release_source")
-            .unwrap_or_else(|| panic!("{work}: terminal retirement must release its exact source")).1[0];
-        let Expr::Binary(guard) = expression(argument) else { panic!("{work}: guarded finalizer"); };
-        assert!(matches!(guard.op, syn::BinOp::And(_)));
-        assert!(matches!(expression(&guard.right), Expr::Unary(not)
-            if matches!(not.op, syn::UnOp::Not(_))
-                && matches!(expression(&not.expr), Expr::Path(path) if path.path.is_ident("stopped"))));
-        let Expr::Binary(ownership) = expression(&guard.left) else { panic!("{work}: pending or held ownership"); };
-        assert!(matches!(ownership.op, syn::BinOp::Or(_)));
-        for (call, name) in [(&ownership.left, "pending"), (&ownership.right, "inline_held")] {
-            assert!(matches!(expression(call), Expr::MethodCall(method)
-                if method.method == name && method.args.is_empty()), "{work}: {name}");
+        let released = calls(&source(file), name);
+        for required in ["release_pending_terminal", "unpin"] {
+            assert!(released.iter().any(|name| name == required),
+                "{file} must keep pending retirement separate from a bare unpin: {required}");
         }
-        let finalizer = calls(&work_source, "release_source");
-        assert!(finalizer.iter().any(|name| name == "release_pending_terminal")
-            && finalizer.iter().any(|name| name == "release"),
-            "{work} must keep pending final retirement separate from ordinary unpin");
-        assert!(calls(&source(capture), "release").iter().any(|name| name == "release_owned")
-            && owned.iter().any(|name| name == "unpin"),
-            "ordinary inline producer cleanup must remain separate");
     }
+    let work = source("hosted_file_forward_work.rs");
+    let functions = inspected_calls(&work, "retire_after_terminal");
+    let argument = &functions.1.iter().find(|(name, _)| name == "release_source")
+        .expect("terminal retirement must release its exact source").1[0];
+    let Expr::Binary(guard) = expression(argument) else { panic!("guarded finalizer"); };
+    assert!(matches!(guard.op, syn::BinOp::And(_)));
+    assert!(matches!(expression(&guard.right), Expr::Unary(not)
+        if matches!(not.op, syn::UnOp::Not(_))
+            && matches!(expression(&not.expr), Expr::Path(path) if path.path.is_ident("stopped"))));
+    let Expr::Binary(ownership) = expression(&guard.left) else { panic!("pending or held ownership"); };
+    assert!(matches!(ownership.op, syn::BinOp::Or(_)));
+    for (call, name) in [(&ownership.left, "pending"), (&ownership.right, "inline_held")] {
+        assert!(matches!(expression(call), Expr::MethodCall(method)
+            if method.method == name && method.args.is_empty()), "{name}");
+    }
+    let finalizer = inspected_calls(&work, "release_source");
+    let argument = &finalizer.1.iter().find(|(name, _)| name == "release")
+        .expect("the source must be released").1[0];
+    assert!(matches!(expression(argument), Expr::Path(path) if path.path.is_ident("pending_terminal")));
 }

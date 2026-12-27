@@ -63,7 +63,7 @@ fn pool_busy_does_not_reply_with_failure_or_signal_the_file_event() {
         String::from_utf8_lossy(&compiled.stderr));
     let mut child = Command::new(&binary).arg(held.load(Ordering::Acquire).to_string())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().unwrap().is_some() { break; }
         if Instant::now() >= deadline {

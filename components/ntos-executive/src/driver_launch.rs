@@ -723,8 +723,6 @@ mod hosted_query_information_capture;
 mod hosted_query_path_work;
 #[path = "hosted_write_work.rs"]
 mod hosted_write_work;
-#[path = "hosted_read_work.rs"]
-mod hosted_read_work;
 #[path = "hosted_internal_control_work.rs"]
 mod hosted_internal_control_work;
 #[path = "hosted_device_forward_work.rs"]
@@ -769,10 +767,13 @@ use hosted_irp_transport::{IrpTransport, LaneIrpTransport, PrimaryPumpIrpTranspo
 mod hosted_forward_origin;
 #[path = "hosted_forward_projection.rs"]
 mod hosted_forward_projection;
-#[path = "hosted_flush_work.rs"]
-mod hosted_flush_work;
-#[path = "hosted_query_information_work.rs"]
-mod hosted_query_information_work;
+#[path = "hosted_file_forward_source.rs"]
+mod hosted_file_forward_source;
+#[path = "hosted_file_forward_work.rs"]
+mod hosted_file_forward_work;
+use hosted_flush_capture::CapturedSourceFlush;
+use hosted_query_information_capture::CapturedSourceQueryInformation;
+use hosted_read_capture::CapturedSourceRead;
 #[path = "driver_hosted_token_projection.rs"]
 mod driver_hosted_token_projection;
 #[path = "hosted_primary_token.rs"]
@@ -74689,21 +74690,13 @@ pub(crate) unsafe fn service_hosted_read_forward(
     address: u64,
     irp: u64,
 ) -> Option<(i32, bool)> {
-    match operation {
-        1 => hosted_read_work::submit(ch, irp, address, badge, reply_cap)
-            .map(|status| (status, false)),
-        2 if irp == 0 => hosted_read_work::acknowledge(ch, reply_cap, badge, address)
-            .map(|status| (status, false)),
-        3 => hosted_read_work::arm_pending(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        4 => hosted_read_work::acknowledge_held(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        _ => Some((STATUS_INVALID_PARAMETER, false)),
-    }
+    hosted_file_forward_work::service::<CapturedSourceRead>(
+        ch, reply_cap, badge, operation, address, irp,
+    )
 }
 
 pub(crate) unsafe fn redrive_hosted_read_forward(handler: *mut ExecNtHandler) {
-    hosted_read_work::redrive(handler);
+    hosted_file_forward_work::redrive::<CapturedSourceRead>(handler);
 }
 
 pub(crate) unsafe fn service_hosted_flush_forward(
@@ -74714,29 +74707,21 @@ pub(crate) unsafe fn service_hosted_flush_forward(
     address: u64,
     irp: u64,
 ) -> Option<(i32, bool)> {
-    match operation {
-        1 => hosted_flush_work::submit(ch, irp, address, badge, reply_cap)
-            .map(|status| (status, false)),
-        2 if irp == 0 => hosted_flush_work::acknowledge(ch, reply_cap, badge, address)
-            .map(|status| (status, false)),
-        3 => hosted_flush_work::arm_pending(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        4 => hosted_flush_work::acknowledge_held(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        _ => Some((STATUS_INVALID_PARAMETER, false)),
-    }
+    hosted_file_forward_work::service::<CapturedSourceFlush>(
+        ch, reply_cap, badge, operation, address, irp,
+    )
 }
 
 pub(crate) unsafe fn redrive_hosted_flush_forward(handler: *mut ExecNtHandler) {
-    hosted_flush_work::redrive(handler);
+    hosted_file_forward_work::redrive::<CapturedSourceFlush>(handler);
 }
 
 pub(crate) unsafe fn nested_hosted_flush_ready() -> bool {
-    hosted_flush_work::nested_work_ready()
+    hosted_file_forward_work::nested_work_ready::<CapturedSourceFlush>()
 }
 
 pub(crate) unsafe fn redrive_nested_hosted_flush(handler: *mut ExecNtHandler) -> bool {
-    hosted_flush_work::redrive_nested_ready(handler)
+    hosted_file_forward_work::redrive_nested_ready::<CapturedSourceFlush>(handler)
 }
 
 pub(crate) unsafe fn service_hosted_query_information_forward(
@@ -74747,21 +74732,13 @@ pub(crate) unsafe fn service_hosted_query_information_forward(
     address: u64,
     irp: u64,
 ) -> Option<(i32, bool)> {
-    match operation {
-        1 => hosted_query_information_work::submit(ch, irp, address, badge, reply_cap)
-            .map(|status| (status, false)),
-        2 if irp == 0 => hosted_query_information_work::acknowledge(ch, reply_cap, badge, address)
-            .map(|status| (status, false)),
-        3 => hosted_query_information_work::arm_pending(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        4 => hosted_query_information_work::acknowledge_held(ch, reply_cap, badge, address, irp)
-            .map(|status| (status, false)),
-        _ => Some((STATUS_INVALID_PARAMETER, false)),
-    }
+    hosted_file_forward_work::service::<CapturedSourceQueryInformation>(
+        ch, reply_cap, badge, operation, address, irp,
+    )
 }
 
 pub(crate) unsafe fn redrive_hosted_query_information_forward(handler: *mut ExecNtHandler) {
-    hosted_query_information_work::redrive(handler);
+    hosted_file_forward_work::redrive::<CapturedSourceQueryInformation>(handler);
 }
 
 pub(crate) unsafe fn service_hosted_lower_file_forward(
@@ -75071,19 +75048,19 @@ pub(crate) unsafe fn redrive_nested_hosted_start_fdo()
 }
 
 pub(crate) unsafe fn nested_hosted_query_information_ready() -> bool {
-    hosted_query_information_work::nested_work_ready()
+    hosted_file_forward_work::nested_work_ready::<CapturedSourceQueryInformation>()
 }
 
 pub(crate) unsafe fn redrive_nested_hosted_query_information(handler: *mut ExecNtHandler) -> bool {
-    hosted_query_information_work::redrive_nested_ready(handler)
+    hosted_file_forward_work::redrive_nested_ready::<CapturedSourceQueryInformation>(handler)
 }
 
 pub(crate) unsafe fn nested_hosted_read_ready() -> bool {
-    hosted_read_work::nested_work_ready()
+    hosted_file_forward_work::nested_work_ready::<CapturedSourceRead>()
 }
 
 pub(crate) unsafe fn redrive_nested_hosted_read(handler: *mut ExecNtHandler) -> bool {
-    hosted_read_work::redrive_nested_ready(handler)
+    hosted_file_forward_work::redrive_nested_ready::<CapturedSourceRead>(handler)
 }
 
 pub(crate) unsafe fn nested_hosted_write_ready() -> bool {
