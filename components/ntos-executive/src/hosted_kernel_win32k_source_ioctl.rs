@@ -1818,7 +1818,9 @@ impl Work {
             || !self.accept_terminal_ack() || !self.commit_terminal(handler)) {
             return false;
         }
-        if direct && self.terminal_ack_receipt.is_some() {
+        // The Reply of a pending request already let its caller go on and take its own page
+        // back. Only a parent that is still parked is owed one.
+        if direct && !self.pending && self.terminal_ack_receipt.is_some() {
             self.awaiting_page_handoff = true;
             return false;
         }
@@ -2258,9 +2260,9 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let mut done = if work.awaiting_page_handoff { false }
         else { work.advance(handler, true, hold_inline_terminal) };
     if work.awaiting_page_handoff && !work.indeterminate {
-        // Only a direct inline terminal restores before waking. Pending requests and kernel
-        // jobs have already sent their Reply and must first prove its acknowledgement.
-        let before_wake = !work.reply_entered && !work.pending && work.kernel_job_owner.is_none();
+        // Only a direct inline terminal restores before waking. A kernel job has already sent
+        // its Reply and must first prove its acknowledgement.
+        let before_wake = !work.reply_entered && work.kernel_job_owner.is_none();
         // The binding query can fail before the Reply is entered. Leave the page parked and
         // retain the published packet and terminal receipt for the next exact attempt.
         let stopped = before_wake && runtime::retained_service_owner_stopped(
@@ -2272,7 +2274,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             None
         };
         if !work.terminal_acknowledged || !work.resources_committed
-            || work.discarding || work.cancellation_terminal || stopped
+            || work.pending || work.discarding || work.cancellation_terminal || stopped
             || (!before_wake && !work.reply_acked)
             || (before_wake && (work.reply_acked || !work.packet_prepared
                 || work.packet_lease.is_some() || work.terminal.is_none()))

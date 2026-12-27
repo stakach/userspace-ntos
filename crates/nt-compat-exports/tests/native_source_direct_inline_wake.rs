@@ -32,7 +32,7 @@ fn direct_inline_wake_preserves_an_immediate_handler_return() {
         .replace(
             "/* finish */",
             section(
-                "        if direct && self.terminal_ack_receipt.is_some()",
+                "        if direct && !self.pending && self.terminal_ack_receipt.is_some()",
                 "\n    }\n}",
             ),
         )
@@ -167,7 +167,7 @@ impl Work {
     unsafe fn advance(&mut self, handler: (), direct: bool, _hold_inline_terminal: bool) -> bool {
         if self.indeterminate { return false; }
         /* inline */
-        assert!(!self.pending);
+        if self.pending && self.terminal.is_none() { return false; }
         /* finish */
     }
 }
@@ -265,5 +265,25 @@ fn pending_nested_and_kernel_job_keep_their_own_checkpoint() {
         probe(|p| assert_eq!((p.restores, p.wakes), (0, 1)));
         assert_eq!(work.terminal_ack_receipt.is_some(), !pending);
     }
+}
+
+/// #1308. The Reply of a pending request let its caller go on and take its own page back, so
+/// the later completion finds no parked page.
+#[test]
+fn a_request_that_was_left_pending_owes_its_caller_no_page() {
+    let mut work = Work { pending: true, terminal: None, terminal_ack_receipt: None,
+        terminal_acknowledged: false, resources_committed: false, ..Work::new() };
+    assert!(!drive(&mut work));
+    probe(|p| { assert_eq!((p.restores, p.wakes), (0, 1)); p.ack = true; p.fenced = true; });
+    assert!(!drive(&mut work));
+    assert!(work.reply_acked && !work.awaiting_page_handoff);
+    work.terminal = Some((0, 0));
+    work.terminal_ack_receipt = Some(Ack);
+    work.terminal_acknowledged = true;
+    work.resources_committed = true;
+    let retired = drive(&mut work) || drive(&mut work);
+    assert!(!work.indeterminate, "a finished request became uncertain");
+    assert!(retired);
+    probe(|p| assert_eq!((p.restores, p.wakes), (0, 1)));
 }
 "#;
