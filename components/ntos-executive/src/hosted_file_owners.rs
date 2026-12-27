@@ -269,8 +269,8 @@ impl Row {
     }
 }
 
-/// Counts dispatches refused admission with nothing entered, for callers that retry them
-/// (#427): a nested child refused this way is waiting, not uncertain.
+/// Counts dispatches (#427) and acknowledgements (#1254) refused with nothing entered, for
+/// callers that retry them: a nested child refused this way is waiting, not uncertain.
 static ADMISSION_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// A File caller can report a certain no-entry refusal only after the prepared IRP has
@@ -4632,14 +4632,25 @@ pub(super) fn acknowledge_port_connect(irp_id: IrpId) -> Result<[u8; 16], nt_sta
     Ok(input)
 }
 
+/// Whether the row can start its acknowledgement now. A refusal here enters nothing: the row is
+/// blocked for good or waits for its retry time. It is counted, so that a nested pass that tried
+/// the row is waiting, not uncertain (#1254).
+fn admit_acknowledgement(id: u64) -> Result<(), nt_status::NtStatus> {
+    ensure_completion(id)
+        .and_then(|()| {
+            if monotonic_time_100ns() < row(id).retry_after {
+                return Err(nt_status::NtStatus::DEVICE_BUSY);
+            }
+            Ok(())
+        })
+        .inspect_err(|_| { ADMISSION_REFUSALS.fetch_add(1, Ordering::AcqRel); })
+}
+
 fn acknowledge_with_buffers(irp_id: IrpId) -> Result<ExternalFileIrpBuffers, nt_status::NtStatus> {
     let _durable = crate::allocator::enter_durable();
     let id = find(irp_id).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     trace_file_terminal_ack(6, id, irp_id, None);
-    ensure_completion(id)?;
-    if monotonic_time_100ns() < row(id).retry_after {
-        return Err(nt_status::NtStatus::DEVICE_BUSY);
-    }
+    admit_acknowledgement(id)?;
     let abandoned = io_manager_mut()
         .detached_file_irp_intent(ClientId(IO_MANAGER_COMPONENT_ID), irp_id)?
         .abandoned;

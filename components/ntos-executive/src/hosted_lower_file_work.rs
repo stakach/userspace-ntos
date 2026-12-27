@@ -370,6 +370,12 @@ impl Work {
         if let Some(running) = &self.provider_running {
             return hosted_backend_pumps::collectable(running.ticket());
         }
+        // An acknowledgement that may have been accepted is never sent again (#1254).
+        if self.forward.as_ref().is_some_and(|forward| {
+            matches!(forward.phase(), FileLifecycleForwardPhase::AckIndeterminate(_))
+        }) {
+            return false;
+        }
         if self.post_retirement_pending_terminal.is_some() {
             return true;
         }

@@ -33,8 +33,8 @@ fn uncertain_native_projection_never_replays_into_the_same_physical_cnode() {
     // Execute the actual prepare error classification around the actual resource projection.
     // Stop before any dispatch publication or unrelated success copyouts.
     let classify = section(
-        "    if let Some(binding) = dependent_binding {\n        if let Err(status) = project_provider_resource_state(",
-        "\n    } else if marshal_state.resource_projection_required",
+        "if let Some(binding) = dependent_binding {\n        if let Err(status) = project_provider_resource_state(",
+        "\n    } else if irq_resources.is_some() {",
     );
     let fixture = format!(
         "{SUPPORT}\nmod hosted_port_projection {{\n{LEDGER}\n}}\n{projection}\n{restore}\n{provider_projection}\n\

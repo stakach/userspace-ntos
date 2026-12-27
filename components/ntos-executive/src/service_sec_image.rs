@@ -12946,7 +12946,6 @@ pub(crate) unsafe fn service_sec_image(
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
-            autonomous_root_continuation: None,
             parked_turns: ParkedTurns::new(executor::ParkedTurnPublisher::for_root(
                 &require_root(b"service-loop"),
             )),
@@ -15798,7 +15797,9 @@ pub(crate) unsafe fn drain_root_restores() -> bool {
     let drain = crate::spawn_hosts::shared_ingress::owner::runtime::nested::drain_root_restore_queue();
     trace_root_restore_drain(drain);
     let finished = crate::driver_launch::drive_kept_pumps();
-    drain.restored != 0 || finished != 0
+    // A driver thread at the root waits for one of those pumps: resume it once it is settled.
+    let resumed = crate::spawn_hosts::redrive_autonomous_roots();
+    drain.restored != 0 || finished != 0 || resumed != 0
 }
 
 /// Whether a root-level owner may block in the root progress loop here (#420): the live
@@ -15838,7 +15839,7 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
     if !crate::writable_fs::volume_owner::owns_volume() {
         use crate::executive_ingress::AutonomousServiceProgress as Progress;
         match ingress::service_autonomous().map_err(|_| RootPassError::Transport)? {
-            Progress::Progressed => return Ok(()),
+            Progress::Progressed | Progress::RootRetained => return Ok(()),
             Progress::Idle => {}
             _ => return Err(RootPassError::Transport),
         }

@@ -48,7 +48,7 @@ pub(crate) unsafe fn drive<T: Copy + Eq>(
         if !writable_fs::volume_owner::owns_volume() {
             use crate::executive_ingress::AutonomousServiceProgress as Progress;
             match ingress::service_autonomous().map_err(|_| nt_process::STATUS_UNSUCCESSFUL)? {
-                Progress::Progressed => continue,
+                Progress::Progressed | Progress::RootRetained => continue,
                 Progress::Idle => {}
                 _ => return Err(nt_process::STATUS_UNSUCCESSFUL),
             }

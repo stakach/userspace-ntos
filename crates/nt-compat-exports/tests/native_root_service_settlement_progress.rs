@@ -207,7 +207,7 @@ mod driver_launch {
 mod registry_mutation_work { pub fn redrive_provider() {} }
 mod mutable_hive_mutation_work { pub fn redrive_nested() {} }
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
-mod executive_ingress { pub enum AutonomousServiceProgress { Idle, Progressed, Fenced } }
+mod executive_ingress { pub enum AutonomousServiceProgress { Idle, Progressed, RootRetained, Fenced } }
 mod native_driver_wall_transfer { pub fn redrive(_: &mut crate::ExecNtHandler) -> u64 { 0 } }
 mod kernel_provider_activation { pub fn redrive_ready_completions() -> bool { false } }
 mod component_resume {
@@ -219,6 +219,7 @@ mod component_resume {
     }
 }
 mod spawn_hosts {
+    pub unsafe fn redrive_autonomous_roots() -> usize { 0 }
     pub fn pump_handle_executive_event_badge(_: u64) { panic!("no incidental wake") }
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         use crate::{executive_ingress::AutonomousServiceProgress, nt_component_suspension::IngressExecutionOwner};

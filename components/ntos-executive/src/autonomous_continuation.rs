@@ -4,7 +4,6 @@ use crate::driver_launch::HeldAutonomousRetirement;
 use crate::executive_ingress::AutonomousServiceProgress as Progress;
 use runtime::nested::{NestedRestoreTicket, ParkedParentHandle};
 use runtime::AutonomousRetirementKey;
-use crate::root_reply_park::RootSelectorObservation;
 
 const RETRY_100NS: u64 = 1_600_000;
 static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
@@ -18,19 +17,14 @@ pub(crate) struct AutonomousContinuationTicket {
     route: PeerRoute,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AutonomousRootContinuationProgress { Settled, Progressed, Pending, Fenced }
-
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Phase { Entered, InnerRestore, InnerReceive, Retiring, Fenced, Settled }
+enum Phase { Entered, InnerRestore, InnerReceive, Retiring, Fenced }
 
 struct Row {
     ticket: AutonomousContinuationTicket,
     parent: Option<ParkedParentHandle>,
     parent_ticket: Option<NestedRestoreTicket>,
     parent_awaiting: bool,
-    selector: RootSelectorObservation,
-    root_origin: bool,
     phase: Phase,
     snapshot: Option<(PumpChannel, PumpResult)>,
     retirement: Option<AutonomousRetirementKey>,
@@ -49,8 +43,7 @@ unsafe fn row_mut(ticket: AutonomousContinuationTicket) -> Option<&'static mut R
     (&mut *core::ptr::addr_of_mut!(ROWS)).get_mut(ticket.index)?.as_mut().filter(|row| row.ticket == ticket)
 }
 
-pub(super) unsafe fn reserve(route: PeerRoute, root_origin: bool) -> Result<AutonomousContinuationTicket, runtime::Error> {
-    let selector = crate::root_reply_park::observe_root_selector();
+pub(super) unsafe fn reserve(route: PeerRoute) -> Result<AutonomousContinuationTicket, runtime::Error> {
     let generation = NEXT.fetch_update(Ordering::AcqRel, Ordering::Acquire,
         |next| next.checked_add(1)).map_err(|_| runtime::Error::Capacity)?;
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
@@ -62,7 +55,7 @@ pub(super) unsafe fn reserve(route: PeerRoute, root_origin: bool) -> Result<Auto
     };
     let ticket = AutonomousContinuationTicket { index, generation, route };
     rows[index] = Some(Row { ticket, parent: None, parent_ticket: None, parent_awaiting: false,
-        selector, root_origin, phase: Phase::Entered, snapshot: None, retirement: None, due: None });
+        phase: Phase::Entered, snapshot: None, retirement: None, due: None });
     Ok(ticket)
 }
 
@@ -154,7 +147,7 @@ pub(crate) unsafe fn autonomous_continuation_parent_current(parent: NestedRestor
     runtime::nested::retained_autonomous_parent(parent)
         && (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row|
             row.parent_ticket == Some(parent) && row.parent_awaiting
-                && !matches!(row.phase, Phase::Fenced | Phase::Settled))
+                && row.phase != Phase::Fenced)
 }
 
 pub(crate) unsafe fn autonomous_continuation_parent_due(parent: NestedRestoreTicket) -> bool {
@@ -163,44 +156,17 @@ pub(crate) unsafe fn autonomous_continuation_parent_due(parent: NestedRestoreTic
             .is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
 }
 
-pub(crate) unsafe fn autonomous_root_continuation_current(ticket: AutonomousContinuationTicket) -> bool {
-    row(ticket).is_some_and(|row| row.parent_ticket.is_none() && row.root_origin
-        && row.selector == crate::root_reply_park::observe_root_selector())
-}
-
-pub(crate) unsafe fn autonomous_root_continuation_pending() -> bool {
+/// A chain with no enclosing parent is uncertain, so the root may not go on.
+pub(crate) unsafe fn autonomous_root_chain_fenced() -> bool {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row|
-        row.parent_ticket.is_none() && row.phase != Phase::Entered)
-}
-
-pub(crate) unsafe fn autonomous_root_continuation_wait_permitted(ticket: AutonomousContinuationTicket) -> bool {
-    if !autonomous_root_continuation_current(ticket) || crate::executor::root_scheduling_witness().is_none() {
-        return false;
-    }
-    let Some(leaf) = leaf(ticket) else { return false; };
-    let Some(row) = row(leaf) else { return false; };
-    if row.due.is_none() || matches!(row.phase, Phase::Fenced | Phase::Settled | Phase::Entered) { return false; }
-    if runtime::running_lane().is_none() {
-        return !crate::service_sec_image::component_execution_is_busy();
-    }
-    if row.phase != Phase::InnerReceive { return false; }
-    let Some((channel, result)) = row.snapshot else { return false; };
-    let Some(inner) = result.nested_restore_yield else { return false; };
-    runtime::running_lane() == Some(row.ticket.route.identity().lane)
-        && runtime::channel_route(&channel).ok().flatten() == Some(row.ticket.route)
-        && runtime::dispatch(row.ticket.route).ok() == Some(inner.identity().dispatch())
-        && runtime::current_reply(row.ticket.route).ok() == Some(result.reply_cap)
+        row.parent_ticket.is_none() && row.phase == Phase::Fenced)
 }
 
 pub(crate) unsafe fn autonomous_continuation_parent_fenced(parent: NestedRestoreTicket) -> bool {
     lookup_child(parent).is_err() || (&*core::ptr::addr_of!(ROWS)).iter().flatten()
         .any(|row| row.parent_ticket == Some(parent) && (row.phase == Phase::Fenced
-            || (row.parent_awaiting && !matches!(row.phase, Phase::Entered | Phase::Settled)
+            || (row.parent_awaiting && row.phase != Phase::Entered
                 && !runtime::nested::retained_autonomous_parent(parent))))
-}
-
-pub(crate) unsafe fn autonomous_continuation_next_deadline_for_root(ticket: AutonomousContinuationTicket) -> Option<u64> {
-    autonomous_root_continuation_current(ticket).then(|| leaf_deadline(ticket)).flatten()
 }
 
 unsafe fn fence_one(ticket: AutonomousContinuationTicket) -> Option<NestedRestoreTicket> {
@@ -243,7 +209,8 @@ unsafe fn hold(ticket: AutonomousContinuationTicket) -> Progress {
     match row.parent_ticket {
         Some(parent) if row.phase == Phase::Fenced => Progress::ParentQuarantined(parent),
         Some(parent) => Progress::ParentRetained(parent),
-        None => Progress::RootRetained(ticket),
+        None if row.phase == Phase::Fenced => Progress::RootFenced,
+        None => Progress::RootRetained,
     }
 }
 
@@ -278,7 +245,12 @@ pub(super) unsafe fn retain_result(ticket: AutonomousContinuationTicket,
     channel.reply_cap = result.reply_cap;
     let row = row_mut(ticket).expect("reserved autonomous continuation");
     row.snapshot = Some((channel, result));
-    if authentic && (row.parent_ticket.is_some() || row.root_origin) {
+    // With no enclosing parent every frame of this chain has left the root stack, and the
+    // service it waits for may need an older parent (#1196).
+    let kept = authentic && (row.parent_ticket.is_some() || nested.is_some_and(|inner|
+        runtime::nested::leave_restore_order(inner).is_ok()));
+    if kept {
+        let row = row_mut(ticket).expect("reserved autonomous continuation");
         row.phase = Phase::InnerRestore;
         row.due = Some(crate::monotonic_time_100ns());
         hold(ticket)
@@ -318,8 +290,8 @@ unsafe fn defer(ticket: AutonomousContinuationTicket, phase: Phase) {
     }
 }
 
-/// Child completion hands its outer parent back to its existing restore/receive owner. Root
-/// completion remains named until that exact root selector consumes its settlement.
+/// Child completion hands its outer parent back to its existing restore/receive owner. A
+/// chain with no enclosing parent owes nobody else, so its row ends here.
 unsafe fn settle(ticket: AutonomousContinuationTicket) {
     let parent = row_mut(ticket).and_then(|row| row.parent.take());
     if let Some(parent) = parent {
@@ -330,9 +302,8 @@ unsafe fn settle(ticket: AutonomousContinuationTicket) {
                 fence_chain(ticket);
             }
         }
-    } else if let Some(row) = row_mut(ticket) {
-        row.phase = Phase::Settled;
-        row.due = None;
+    } else {
+        let _ = release(ticket);
     }
 }
 
@@ -362,6 +333,10 @@ unsafe fn redrive_inner(ticket: AutonomousContinuationTicket, phase: Phase) -> b
         fence_chain(ticket); return false;
     };
     if phase == Phase::InnerRestore {
+        // The receive after the restore needs this slot. Refuse before the lane runs again.
+        if result.nested_restore_yield.is_some_and(|inner| hosted_seh_pump::SehLease::busy(
+            ticket.route, inner.identity().dispatch(), result.reply_cap))
+        { defer(ticket, phase); return false; }
         match component_pump_restore_nested_parent(&channel, &result) {
             Ok(NestedParentRestoreOutcome::Restored) => {
                 let row = row_mut(ticket).expect("exact restore owner");
@@ -389,19 +364,16 @@ unsafe fn redrive_inner(ticket: AutonomousContinuationTicket, phase: Phase) -> b
                     let retired = crate::driver_launch::terminate_failed_autonomous_service_held(ticket.route, parent);
                     if matches!(retired, HeldAutonomousRetirement::SharedRetired) { settle(ticket); }
                     else { let _ = retain_retirement(ticket, retired); }
-                } else if autonomous_root_continuation_current(ticket)
-                    && !runtime::nested::any_retained_parent()
-                    && crate::executor::root_scheduling_witness().is_some()
-                {
+                } else {
                     use crate::driver_launch::AutonomousRetirementOutcome;
-                    match crate::driver_launch::terminate_failed_autonomous_service_scoped(ticket.route, true) {
+                    let alone = !runtime::nested::any_retained_parent();
+                    match crate::driver_launch::terminate_failed_autonomous_service_scoped(ticket.route, alone) {
                         AutonomousRetirementOutcome::SharedRetired => settle(ticket),
                         AutonomousRetirementOutcome::RootContained
-                            if crate::executive_ingress::ordinary_autonomous_retirement_scope()
-                                && autonomous_root_continuation_current(ticket) => settle(ticket),
+                            if crate::executive_ingress::ordinary_autonomous_retirement_scope() => settle(ticket),
                         _ => fence_chain(ticket),
                     }
-                } else { fence_chain(ticket); }
+                }
             }
             true
         }
@@ -412,9 +384,15 @@ unsafe fn redrive_inner(ticket: AutonomousContinuationTicket, phase: Phase) -> b
 
 unsafe fn redrive(ticket: AutonomousContinuationTicket) -> bool {
     let Some(leaf) = leaf(ticket) else { fence_chain(ticket); publish(); return false; };
-    let Some(row) = row(leaf) else { return false; };
-    if !row.due.is_some_and(|due| due <= crate::monotonic_time_100ns()) { return false; }
-    let phase = row.phase;
+    leaf_due(leaf) && redrive_leaf(leaf)
+}
+
+unsafe fn leaf_due(leaf: AutonomousContinuationTicket) -> bool {
+    row(leaf).and_then(|row| row.due).is_some_and(|due| due <= crate::monotonic_time_100ns())
+}
+
+unsafe fn redrive_leaf(leaf: AutonomousContinuationTicket) -> bool {
+    let Some(phase) = row(leaf).map(|row| row.phase) else { return false; };
     if crate::executor::root_scheduling_witness().is_none() { defer(leaf, phase); publish(); return false; }
     let row = row_mut(leaf).expect("selected exact autonomous leaf");
     row.phase = Phase::Entered;
@@ -432,27 +410,42 @@ pub(crate) unsafe fn redrive_autonomous_continuation(parent: Option<NestedRestor
     match parent {
         Some(parent) if autonomous_continuation_parent_due(parent) => child_for(parent)
             .is_some_and(|ticket| redrive(ticket)),
-        // The parentless executor must present its exact retained ticket instead.
+        // A chain without a parent is resumed at the root (`redrive_autonomous_roots`).
         _ => false,
     }
 }
 
-pub(crate) unsafe fn redrive_autonomous_root(ticket: AutonomousContinuationTicket)
-    -> AutonomousRootContinuationProgress {
-    use AutonomousRootContinuationProgress::*;
-    if !autonomous_root_continuation_current(ticket) { return Fenced; }
-    if row(ticket).is_some_and(|row| row.phase == Phase::Settled) {
-        let _ = release(ticket);
-        publish();
-        return Settled;
-    }
-    if row(ticket).is_none_or(|row| row.phase == Phase::Fenced) { return Fenced; }
-    let progressed = redrive(ticket);
-    if !autonomous_root_continuation_current(ticket) { return Fenced; }
-    match row(ticket).map(|row| row.phase) {
-        Some(Phase::Settled) => { let _ = release(ticket); publish(); Settled }
-        Some(Phase::Fenced) | None => Fenced,
-        _ if progressed => Progressed,
-        _ => Pending,
-    }
+/// Root boundary, after the kept pumps ran: resume each chain that has no enclosing parent and
+/// whose service has settled or whose retry is due. The root admits other work between its
+/// turns, because the service such a chain waits for may need it. Returns the resumed chains.
+pub(crate) unsafe fn redrive_autonomous_roots() -> usize {
+    if crate::executor::root_scheduling_witness().is_none()
+        || crate::writable_fs::volume_owner::owns_volume()
+        || runtime::receive_child_pending()
+    { return 0; }
+    let count = (&*core::ptr::addr_of!(ROWS)).len();
+    (0..count).filter(|index| redrive_root_at(*index)).count()
+}
+
+unsafe fn redrive_root_at(index: usize) -> bool {
+    let Some(ticket) = (&*core::ptr::addr_of!(ROWS)).get(index).and_then(Option::as_ref)
+        .filter(|row| row.parent_ticket.is_none()
+            && !matches!(row.phase, Phase::Entered | Phase::Fenced))
+        .map(|row| row.ticket) else { return false; };
+    let Some(leaf) = leaf(ticket) else { fence_chain(ticket); publish(); return false; };
+    let settled = inner_ticket(leaf).is_some_and(|inner| runtime::nested::restore_ready_ticket(inner));
+    if !settled && !leaf_due(leaf) { return false; }
+    // Resuming receives on the root thread; a delivered request may still be in its buffer.
+    crate::ipc_message::preserving_received(|| {
+        if !redrive_leaf(leaf) { return false; }
+        // Restore and receive are one step here: no lane may run on between root turns.
+        if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
+            let _ = redrive_leaf(leaf);
+            if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
+                fence_chain(leaf);
+                publish();
+            }
+        }
+        true
+    })
 }
