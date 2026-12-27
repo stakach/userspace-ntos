@@ -417,6 +417,7 @@ version = "0.1.0"
 dependencies = [
  "nt-cache-manager",
  "nt-config-store",
+ "nt-fsrtl",
  "nt-hive-core",
  "nt-io-completion",
  "nt-status",

@@ -6,31 +6,14 @@
 
 use alloc::vec::Vec;
 
+use nt_fsrtl::byte_range::{self, ByteRange, RangeLock};
+
 use crate::{
     STATUS_CANCELLED, STATUS_FILE_LOCK_CONFLICT, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_LOCK_NOT_GRANTED, STATUS_RANGE_NOT_LOCKED, STATUS_SUCCESS,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteRangeLockOwner {
-    pub file_object: u64,
-    pub process_id: u64,
-    pub key: u32,
-}
-
-impl ByteRangeLockOwner {
-    pub const fn new(file_object: u64, process_id: u64, key: u32) -> Self {
-        Self {
-            file_object,
-            process_id,
-            key,
-        }
-    }
-
-    const fn is_valid(self) -> bool {
-        self.file_object != 0 && self.process_id != 0
-    }
-}
+pub use nt_fsrtl::byte_range::LockOwner as ByteRangeLockOwner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteRangeLockRequest {
@@ -59,10 +42,22 @@ impl ByteRangeLockRequest {
         }
     }
 
+    const fn lock(self) -> RangeLock {
+        RangeLock {
+            range: ByteRange {
+                start: self.byte_offset,
+                length: self.length,
+            },
+            owner: self.owner,
+            exclusive: self.exclusive,
+        }
+    }
+
     const fn is_valid(self) -> bool {
         self.file_id != 0
-            && self.owner.is_valid()
-            && (self.length == 0 || self.byte_offset.checked_add(self.length - 1).is_some())
+            && self.owner.file_object != 0
+            && self.owner.process_id != 0
+            && self.lock().range.is_valid()
     }
 }
 
@@ -151,22 +146,8 @@ impl<C> ByteRangeLockTable<C> {
         self.completed.pop()
     }
 
-    fn ranges_overlap(left: ByteRangeLockRequest, right: ByteRangeLockRequest) -> bool {
-        if left.file_id != right.file_id || left.length == 0 || right.length == 0 {
-            return false;
-        }
-        let left_end = left.byte_offset + left.length - 1;
-        let right_end = right.byte_offset + right.length - 1;
-        left.byte_offset <= right_end && right.byte_offset <= left_end
-    }
-
     fn blocks(existing: ByteRangeLockRequest, candidate: ByteRangeLockRequest) -> bool {
-        Self::ranges_overlap(existing, candidate)
-            && if candidate.exclusive {
-                true
-            } else {
-                existing.exclusive && existing.owner != candidate.owner
-            }
+        existing.file_id == candidate.file_id && existing.lock().blocks(candidate.lock())
     }
 
     fn blocked_by_active(&self, request: ByteRangeLockRequest) -> bool {
@@ -388,29 +369,18 @@ impl<C> ByteRangeLockTable<C> {
         write: bool,
     ) -> bool {
         let access = ByteRangeLockRequest::new(file_id, owner, byte_offset, length, write);
-        if !access.is_valid() || length == 0 {
-            return access.is_valid();
-        }
-        if !write {
-            return self.active.iter().copied().all(|lock| {
-                !Self::ranges_overlap(lock, access) || !lock.exclusive || lock.owner == owner
-            });
-        }
-        let access_end = byte_offset + length - 1;
-        if self.active.iter().copied().any(|lock| {
-            lock.file_id == file_id
-                && lock.exclusive
-                && lock.owner == owner
-                && lock.length != 0
-                && lock.byte_offset <= byte_offset
-                && lock.byte_offset + lock.length - 1 >= access_end
-        }) {
-            return true;
-        }
-        self.active
+        let range = access.lock().range;
+        let locks = self
+            .active
             .iter()
-            .copied()
-            .all(|lock| !Self::ranges_overlap(lock, access))
+            .filter(|lock| lock.file_id == file_id)
+            .map(|lock| lock.lock());
+        access.is_valid()
+            && if write {
+                byte_range::may_write(locks, owner, range)
+            } else {
+                byte_range::may_read(locks, owner, range)
+            }
     }
 
     pub fn check_read(
@@ -624,6 +594,10 @@ mod tests {
         assert_eq!(
             locks.check_write(7, owner(12, 3, 0), 100, 1),
             STATUS_SUCCESS
+        );
+        assert_eq!(
+            locks.lock(request(7, 12, 3, 0, 98, 4, true), true, ()),
+            ByteRangeLockResult::Failed(STATUS_LOCK_NOT_GRANTED)
         );
     }
 
