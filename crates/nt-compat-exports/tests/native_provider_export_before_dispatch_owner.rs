@@ -278,6 +278,8 @@ fn retain_indeterminate_hosted_provider_miniport_timer_construction(index: usize
 }
 fn trace_hosted_provider_export_rejection(_: &str, _: u64, _: u64, _: i32, _: &[u8]) {}
 fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
+fn write_refused_provider_status(_: HostedProviderExportMarshalPolicy, _: &ProviderMarshalState,
+    _: usize, _: DriverInstance, _: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], _: i32) {}
 mod hosted_ndis_send_shadow {
     pub fn complete(_: usize, _: usize, _: u64) { panic!("unexpected send completion"); }
 }
