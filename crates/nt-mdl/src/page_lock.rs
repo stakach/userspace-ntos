@@ -44,6 +44,16 @@ pub struct LockedMapping {
     pub writable: bool,
 }
 
+/// The bytes of a driver's buffer that lie in one locked page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedPart {
+    pub alias: u64,
+    /// Where the bytes are in the page.
+    pub within: Range<usize>,
+    /// Where they are in the buffer.
+    pub offset: usize,
+}
+
 #[derive(Debug)]
 struct Frame {
     physical: u64,
@@ -253,6 +263,38 @@ impl FrameLockLedger {
             let physical = lock.pages.get(index)?.physical;
             Some((lock.mapping(index), physical))
         })
+    }
+
+    /// The pages behind `length` bytes at a driver's address. `None` unless one lock holds all of
+    /// them, and allows the access.
+    pub fn parts(
+        &self,
+        domain_id: u64,
+        domain_cookie: u64,
+        address: u64,
+        length: usize,
+        write: bool,
+    ) -> Option<impl Iterator<Item = LockedPart> + '_> {
+        let end = address.checked_add(length as u64)?;
+        let lock = self.locks.iter().find(|lock| {
+            lock.mdl.domain_id == domain_id
+                && lock.mdl.domain_cookie == domain_cookie
+                && length != 0
+                && address >= lock.base
+                && end <= lock.base + lock.pages.len() as u64 * PAGE_SIZE
+                && (lock.writable || !write)
+        })?;
+        let first = address - lock.base;
+        let last = end - 1 - lock.base;
+        Some((first / PAGE_SIZE..=last / PAGE_SIZE).map(move |page| {
+            let start = page * PAGE_SIZE;
+            let within = first.max(start) - start..last.min(start + PAGE_SIZE - 1) + 1 - start;
+            LockedPart {
+                alias: lock.pages[page as usize].alias,
+                offset: (start + within.start - first) as usize,
+                within: within.start as usize..within.end as usize,
+            }
+        }))
     }
 
     /// The page to unmap next when a lock is undone.

@@ -477,6 +477,10 @@ jobs:
                 cp "$path" "${path%.*}-boot1.${path##*.}"
               fi
             done
+            # Boot 2 may fail too, and would overwrite the memory that boot 1 left.
+            if [ -f native-kvm-guest-memory.zst ]; then
+              mv native-kvm-guest-memory.zst native-kvm-guest-memory-boot1.zst
+            fi
             # Boot 2 must earn its own desktop evidence.
             rm -f native-kvm-post-setup-idle.txt native-kvm-stationary.txt native-kvm-verdict.json native-kvm-bound-reached.txt
             # The second boot clears interaction evidence, so keep the first boot's apart.
@@ -605,11 +609,11 @@ jobs:
             native-kvm-cpu-profile-kernel.nm native-kvm-cpu-profile-executive.nm \
             | tee native-kvm-cpu-profile-report.txt
       - name: Upload the guest memory of a failed interaction
-        if: always() && hashFiles('native-kvm-guest-memory.zst') != ''
+        if: always() && hashFiles('native-kvm-guest-memory*.zst') != ''
         uses: actions/upload-artifact@v4
         with:
           name: native-kvm-guest-memory
-          path: native-kvm-guest-memory.zst
+          path: native-kvm-guest-memory*.zst
           compression-level: 0
           retention-days: 7
       - name: Upload native build and startup evidence

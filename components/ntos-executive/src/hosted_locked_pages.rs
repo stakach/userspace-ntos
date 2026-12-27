@@ -124,6 +124,34 @@ pub(super) unsafe fn system_address(mdl: MdlKey, address: u64) -> Option<u64> {
     ledger().base(mdl).map(|base| base + (address & 0xfff))
 }
 
+/// Copy between root and `length` bytes of a driver's locked buffer. `copy` gets root's address of
+/// each part, its place in the buffer and its length. `false` unless `address` is in one locked
+/// buffer of the driver that allows the access.
+pub(super) unsafe fn transfer(
+    domain: HostedDomainIdentity,
+    address: u64,
+    length: usize,
+    write: bool,
+    mut copy: impl FnMut(u64, usize, usize),
+) -> bool {
+    let Some(mut parts) =
+        ledger().parts(domain.domain_id.raw(), domain.cookie, address, length, write)
+    else {
+        return false;
+    };
+    parts.all(|part| {
+        let bytes = part.within.len();
+        temporary_frame_alias::with_scratch_range(
+            part.alias,
+            crate::SMSS_SCRATCH_BASE,
+            part.within,
+            write,
+            |exec| copy(exec, part.offset, bytes),
+        )
+        .is_ok()
+    })
+}
+
 /// Undo the lock of an MDL. `Ok(false)` when it has none. A page that cannot be unmapped stays
 /// locked, and so does the rest of the MDL.
 pub(super) unsafe fn release(mdl: MdlKey) -> Result<bool, u32> {
