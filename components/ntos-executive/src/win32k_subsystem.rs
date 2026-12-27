@@ -2012,21 +2012,27 @@ pub(crate) fn is_reserved_cursor_alias_page(page: u64) -> bool {
     cursor_alias_window().contains_page(page)
 }
 
+/// Not the word in the pool's own header: root does not map the alias pages, and has to see
+/// whether this lock is held.
+static CURSOR_ALIAS_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 struct CursorAliasLockGuard;
 
 impl Drop for CursorAliasLockGuard {
     fn drop(&mut self) {
-        unsafe { (&*((WIN32K_CURSOR_ALIAS_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64))
-            .store(0, Ordering::Release) }
+        CURSOR_ALIAS_BUSY.store(false, Ordering::Release);
     }
 }
 
 unsafe fn cursor_alias_lock() -> Option<CursorAliasLockGuard> {
     let magic = &*((WIN32K_CURSOR_ALIAS_VADDR + shared_pool::MAGIC_OFFSET) as *const AtomicU64);
     if magic.load(Ordering::Acquire) != shared_pool::MAGIC { return None; }
-    let lock = &*((WIN32K_CURSOR_ALIAS_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
     let mut poll = LockPoll::new(b"cursor-alias-pool");
-    while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    while CURSOR_ALIAS_BUSY
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
         poll.yield_once();
     }
     Some(CursorAliasLockGuard)
@@ -2171,6 +2177,16 @@ unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, Provid
         poll.yield_once();
     }
     None
+}
+
+/// Root's view of the locks a win32k lane waits for by yielding. A holder needs only the
+/// processor to release them, so root lets it run before it stops the lane.
+pub(crate) unsafe fn short_lock_held() -> bool {
+    PROVIDER_METADATA_BUSY.load(Ordering::Acquire)
+        || CURSOR_ALIAS_BUSY.load(Ordering::Acquire)
+        || provider_pool_ready()
+            && (&*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64))
+                .load(Ordering::Acquire) != nt_hosted_runtime::HOSTED_POOL_LOCK_FREE
 }
 
 /// Initialize the already mapped provider arena exactly once, before the component is spawned.

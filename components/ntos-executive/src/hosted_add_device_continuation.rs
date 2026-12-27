@@ -265,6 +265,11 @@ impl AddDevicePumpContinuation {
         if self.awaits_root_scheduler_service() {
             return AddDevicePumpProgress::RetainedRefusal(self);
         }
+        let chain = self.pump.as_ref()
+            .and_then(component_scheduler::HostedPumpRestore::chain_parent);
+        if !component_scheduler::settle_chain_on_root(chain) {
+            return AddDevicePumpProgress::RetainedRefusal(self);
+        }
         let Some(pump) = self.pump.take() else {
             return AddDevicePumpProgress::RetainedRefusal(self);
         };
