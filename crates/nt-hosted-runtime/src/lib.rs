@@ -11,6 +11,8 @@ extern crate alloc;
 pub mod cancel_safe_queue;
 mod hosted_irq_arena;
 mod hosted_irq_bank;
+mod irq_target_bank;
+pub use irq_target_bank::HostedIrqTargetBank;
 mod hosted_irq_service_reply;
 mod interrupt_grant_selection;
 pub use interrupt_grant_selection::{

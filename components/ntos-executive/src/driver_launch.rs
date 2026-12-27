@@ -35915,14 +35915,7 @@ unsafe fn prepare_hosted_provider_export(
     );
     let dependent_binding = match irq_resources {
         Some(resources) => {
-            // The depth-local marshal slot does not isolate the mutable resource/DMA
-            // projection or port capabilities of a target's entered, suspended parent.
-            // Even a scalar export may modify that physical bank. Until the bank can
-            // be preserved across nesting, admit only a separately owned transaction.
-            if !resources.target_owns_transaction {
-                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
-            }
-            match resources.binding {
+            let binding = match resources.binding {
                 Some(binding) => {
                     // Canonical identity and resource availability are separate. A
                     // resource-free device must not acquire a DMA authority context.
@@ -35932,7 +35925,18 @@ unsafe fn prepare_hosted_provider_export(
                     hosted_resource_binding_by_device_id(binding.device_id)
                 }
                 None => None,
+            };
+            // The depth-local marshal slot does not isolate the resource projection or port
+            // capabilities of a target's entered, suspended parent. A nested call runs with
+            // them as they are, so it can bring no other device.
+            if !resources.target_bank.admits(binding) {
+                trace_hosted_provider_export_rejection(
+                    &singleton.provider, provider_publication_cookie, provider_export_rva,
+                    STATUS_POSSIBLE_DEADLOCK, b"borrowed-bank",
+                );
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
             }
+            binding
         }
         None => current_hosted_device_dispatch_binding(dependent_index)
             .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
@@ -35956,6 +35960,10 @@ unsafe fn prepare_hosted_provider_export(
             }
         } else {
             if ambient.is_some() {
+                trace_hosted_provider_export_rejection(
+                    &singleton.provider, provider_publication_cookie, provider_export_rva,
+                    STATUS_INVALID_DEVICE_REQUEST, b"ambient-device",
+                );
                 return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
             }
             None
@@ -36014,7 +36022,22 @@ unsafe fn prepare_hosted_provider_export(
     } else {
         None
     };
-    if let Some(binding) = dependent_binding {
+    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_owned());
+    if dependent_binding.is_none() && marshal_state.resource_projection_required {
+        trace_hosted_provider_export_rejection(
+            &singleton.provider,
+            provider_publication_cookie,
+            provider_export_rva,
+            STATUS_INVALID_DEVICE_REQUEST,
+            b"resource-required",
+        );
+        abort_provider_export_marshal_before_dispatch(&marshal_state);
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+    } else if borrowed_bank {
+        // These fields live only within one driver service, and the suspended parent is in a
+        // provider call. Everything else in the bank is still the parent's.
+        clear_provider_dma_request_state(provider_shared);
+    } else if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
             binding,
             dependent_shared,
@@ -36041,16 +36064,6 @@ unsafe fn prepare_hosted_provider_export(
             }
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
-    } else if marshal_state.resource_projection_required {
-        trace_hosted_provider_export_rejection(
-            &singleton.provider,
-            provider_publication_cookie,
-            provider_export_rva,
-            STATUS_INVALID_DEVICE_REQUEST,
-            b"resource-required",
-        );
-        abort_provider_export_marshal_before_dispatch(&marshal_state);
-        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
     } else if irq_resources.is_some() {
         // A new private transaction can reuse the lane from an earlier resource-bearing
         // call. Clear its physical port caps and previous device fields before entry.
@@ -37192,7 +37205,7 @@ struct HostedIrqProviderExportResources {
     target_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
     target_shared: u64,
     target_cnode: u64,
-    target_owns_transaction: bool,
+    target_bank: nt_hosted_runtime::HostedIrqTargetBank<HostedDeviceBinding>,
     binding: Option<HostedDeviceBinding>,
 }
 
@@ -76363,6 +76376,17 @@ unsafe fn hosted_dpc_binding_for_resource(
         return None;
     }
     Some(binding)
+}
+
+/// The same device, for the driver that owns it rather than the one that took its interrupt.
+/// A provider such as NDIS queues the DPC and calls the device's driver from it.
+unsafe fn hosted_dpc_binding_for_driver(
+    resource: HostedDpcResourceIdentity,
+    instance: usize,
+) -> Option<HostedDeviceBinding> {
+    hosted_device_binding_by_device_id(resource.device_id).filter(|binding| {
+        binding.instance == instance && hosted_dpc_resource_for_binding(*binding) == Some(resource)
+    })
 }
 
 unsafe fn prepare_hosted_dpc_resource_projection(

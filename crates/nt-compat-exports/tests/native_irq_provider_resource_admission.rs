@@ -6,6 +6,7 @@ use std::process::Command;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const IRQ: &str = include_str!("../../../components/ntos-executive/src/hosted_irq_broker.rs");
+const BANK: &str = include_str!("../../nt-hosted-runtime/src/irq_target_bank.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let start = source.find(start).unwrap_or_else(|| panic!("missing {start}"));
@@ -29,7 +30,8 @@ fn private_provider_import_admission_precedes_marshal_and_projection() {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter().enumerate().map(|(index, name)| format!("const {name}: u64 = {};\n", index * 8))
         .collect::<String>();
-    let fixture = format!("{SUPPORT}\n{offsets}\n{resource_binding}\n{clear}\n{dma}\n\
+    let bank = BANK.split("#[cfg(test)]").next().unwrap();
+    let fixture = format!("{SUPPORT}\nmod nt_hosted_runtime {{\n{bank}\n}}\nuse nt_hosted_runtime::HostedIrqTargetBank;\n{offsets}\n{resource_binding}\n{clear}\n{dma}\n\
         unsafe fn prepare(irq_resources: Option<Resources>, resource_required: bool) -> Result<(), ProviderExportService> {{\n\
         let dependent_index = 1; let dependent_shared = 0x2000; let provider_shared = 0x4000; let provider_cnode = 5;\n\
         let singleton = Singleton {{ provider: 0, instance: 2 }}; let provider_publication_cookie = 17; let provider_export_rva = 0x500;\n\
@@ -56,8 +58,26 @@ fn private_provider_import_admission_precedes_marshal_and_projection() {
 #[test]
 fn irq_broker_provides_exact_transaction_bank_ownership() {
     let import = between(IRQ, "unsafe fn provider_import_service(", "unsafe fn provider_callback_service(");
-    assert!(import.contains("target_owns_transaction: target.owns_transaction"),
-        "selected lane identity alone cannot authorize replacement of a suspended projection");
+    assert!(import.contains("HostedIrqTargetBank::Borrowed { projected: self.lanes[target.lane_index].bank }"),
+        "a suspended parent keeps its projection, and the nested call learns which device it holds");
+    assert!(import.contains("self.lanes[target.lane_index].bank ="),
+        "a lane that prepares its bank records the device");
+    // The root DPC's bank is prepared from its own resource, so that is what it lends.
+    let dpc = between(IRQ, "dpc_grant: Some((lane.identity, grant))", "settle_dpc_dispatch(");
+    assert!(dpc.contains("dpc_resource: activation.resource"));
+    assert!(IRQ.contains("bank: activation.resource.and_then(|resource|\n            hosted_dpc_binding_for_resource(resource, lane.projection_instance))"));
+}
+
+/// NDIS runs the miniport's handler in a DPC for the miniport's device. What the handler
+/// passes back to NDIS can lie in that device's common buffer.
+#[test]
+fn a_call_from_the_interrupting_devices_driver_carries_that_device() {
+    let binding = between(IRQ, "unsafe fn provider_import_resource_binding(", "unsafe fn provider_import_service(");
+    assert!(binding.contains("hosted_dpc_binding_for_driver(resource, source.projection_instance)"));
+    let driver = between(DRIVER, "unsafe fn hosted_dpc_binding_for_driver(", "\n}\n");
+    assert!(driver.contains("binding.instance == instance"), "only the device's own driver");
+    assert!(driver.contains("hosted_dpc_resource_for_binding(*binding) == Some(resource)"),
+        "a removed or restarted device lends nothing");
 }
 
 const SUPPORT: &str = r#"
@@ -67,7 +87,7 @@ const STATUS_POSSIBLE_DEADLOCK: i32 = -2;
 struct HostedDeviceBinding { device_id: u64, instance: usize, pdo_object: u64 }
 const RESOURCE_BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 9, instance: 1, pdo_object: 0x100 };
 const SCALAR_BINDING: HostedDeviceBinding = HostedDeviceBinding { pdo_object: 0, ..RESOURCE_BINDING };
-#[derive(Clone, Copy)] struct Resources { binding: Option<HostedDeviceBinding>, target_owns_transaction: bool }
+#[derive(Clone, Copy)] struct Resources { binding: Option<HostedDeviceBinding>, target_bank: HostedIrqTargetBank<HostedDeviceBinding> }
 #[derive(Debug, PartialEq, Eq)] enum ProviderExportService { Replied(u64), Fenced }
 struct Singleton { provider: u32, instance: usize }
 struct MarshalState { resource_projection_required: bool }
@@ -152,16 +172,21 @@ unsafe fn project_provider_resource_state(binding: HostedDeviceBinding, source: 
     PROJECTS += 1;
     Ok(())
 }
-fn trace_hosted_provider_export_rejection(_: &u32, _: u64, _: u64, _: i32, _: &[u8]) {}
+static mut REJECTED: usize = 0;
+unsafe fn trace_hosted_provider_export_rejection(_: &u32, _: u64, _: u64, _: i32, _: &[u8]) { REJECTED += 1; }
 unsafe fn abort_provider_export_marshal_before_dispatch(_: &MarshalState) { ABORTS += 1; }
 unsafe fn reset(canonical: Option<HostedDeviceBinding>, row: bool, ambient: Option<HostedDeviceBinding>) {
     CANONICAL = canonical; RESOURCE_ROW = row; AMBIENT = ambient;
-    PREPARES = 0; GUARDS = 0; PROJECTS = 0; ABORTS = 0;
+    PREPARES = 0; GUARDS = 0; PROJECTS = 0; ABORTS = 0; REJECTED = 0;
     CLEAR_FAILS = false; CLEAR_ATTEMPTS = 0; ADDRESS_CLEARS = 0; WRITES = 0; DMA_FIELDS_CLEARED = 0;
 }
 unsafe fn counts() -> (usize, usize, usize, usize) { (PREPARES, GUARDS, PROJECTS, ABORTS) }
 fn irq(binding: Option<HostedDeviceBinding>, fresh: bool) -> Option<Resources> {
-    Some(Resources { binding, target_owns_transaction: fresh })
+    Some(Resources { binding, target_bank: if fresh { HostedIrqTargetBank::Owned }
+        else { HostedIrqTargetBank::Borrowed { projected: None } } })
+}
+fn nested(binding: Option<HostedDeviceBinding>, projected: HostedDeviceBinding) -> Option<Resources> {
+    Some(Resources { binding, target_bank: HostedIrqTargetBank::Borrowed { projected: Some(projected) } })
 }
 "#;
 
@@ -194,16 +219,45 @@ fn reused_physical_bank_refuses_resource_projection_before_marshal() {
     }
 }
 #[test]
-fn resource_free_reused_bank_refuses_unproved_physical_isolation() {
+fn resource_free_nested_call_leaves_the_parents_bank_alone() {
     unsafe {
-        // A depth-local marshal window is insufficient: the entered parent still owns
-        // mutable common resource/DMA fields and may own physical port capabilities.
+        // The entered parent still owns the resource fields and any port capabilities.
         for binding in [Some(SCALAR_BINDING), None] {
             reset(Some(SCALAR_BINDING), false, None);
-            assert_eq!(prepare(irq(binding, false), false), failure(STATUS_POSSIBLE_DEADLOCK));
-            assert_eq!(counts(), (0, 0, 0, 0));
-            assert_eq!(clear_counts(), (0, 0, 0));
+            assert_eq!(prepare(nested(binding, RESOURCE_BINDING), false), Ok(()));
+            assert_eq!(counts(), (1, 0, 0, 0));
+            assert_eq!(clear_counts(), (0, 0, 4), "only the request fields of a finished service");
+            assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
         }
+    }
+}
+#[test]
+fn nested_call_for_the_projected_device_uses_the_parents_bank() {
+    unsafe {
+        reset(Some(RESOURCE_BINDING), true, None);
+        assert_eq!(prepare(nested(Some(RESOURCE_BINDING), RESOURCE_BINDING), true), Ok(()));
+        assert_eq!(counts(), (1, 2, 0, 0), "both contexts name the device; nothing is projected again");
+        assert_eq!(clear_counts(), (0, 0, 4));
+    }
+}
+#[test]
+fn nested_call_for_another_device_is_refused_before_marshal() {
+    unsafe {
+        let other = HostedDeviceBinding { device_id: 8, ..RESOURCE_BINDING };
+        reset(Some(RESOURCE_BINDING), true, None);
+        assert_eq!(prepare(nested(Some(RESOURCE_BINDING), other), false), failure(STATUS_POSSIBLE_DEADLOCK));
+        assert_eq!(counts(), (0, 0, 0, 0));
+        assert_eq!(clear_counts(), (0, 0, 0));
+        assert_eq!(REJECTED, 1, "the refusal is logged");
+    }
+}
+#[test]
+fn nested_call_that_requires_resources_needs_a_device() {
+    unsafe {
+        reset(None, false, None);
+        assert_eq!(prepare(nested(None, RESOURCE_BINDING), true), failure(STATUS_INVALID_DEVICE_REQUEST));
+        assert_eq!(counts(), (1, 0, 0, 1));
+        assert_eq!(clear_counts(), (0, 0, 0));
     }
 }
 #[test]
