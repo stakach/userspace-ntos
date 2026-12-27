@@ -36616,6 +36616,15 @@ type HostedProviderCallbackDispatcher<'a> = dyn FnMut(
     ) -> Result<u64, HostedComponentDispatchError>
     + 'a;
 
+/// The driver's primary lane can take a request now. While it is parked inside a call, that call
+/// owns the lane's request page and marshal bank, so nothing may be written there.
+unsafe fn component_target_free(instance_index: usize) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    hosted_ingress_sources::primary_route(instance_index)
+        .is_some_and(|route| matches!(runtime::ready_for_admission(route), Ok(true)))
+}
+
+/// `None` leaves the target driver as it was.
 unsafe fn prepare_hosted_component_target(
     instance_index: usize,
     inst: DriverInstance,
@@ -36623,7 +36632,10 @@ unsafe fn prepare_hosted_component_target(
     target: u64,
     args: [u64; 4],
     stack_args: [u64; PROVIDER_CALLBACK_STACK_QWORDS],
-) -> (crate::spawn_hosts::PumpChannel, u64) {
+) -> Option<(crate::spawn_hosts::PumpChannel, u64)> {
+    if !component_target_free(instance_index) {
+        return None;
+    }
     let inst = instance(instance_index).unwrap_or(inst);
     let shared = inst.exec_shared_va;
     write_volatile(
@@ -36681,7 +36693,7 @@ unsafe fn prepare_hosted_component_target(
             ..crate::spawn_hosts::HostCaps::default()
         },
     };
-    (ch, shared)
+    Some((ch, shared))
 }
 
 unsafe fn dispatch_hosted_component_target(
@@ -36707,9 +36719,12 @@ unsafe fn dispatch_hosted_component_target(
             nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw())),
         Err(status) => return Err(HostedComponentDispatchError::Status(status)),
     };
-    let (ch, shared) = prepare_hosted_component_target(
+    let Some((ch, shared)) = prepare_hosted_component_target(
         instance_index, inst, exec_code_va, target, args, stack_args,
-    );
+    ) else {
+        return Err(HostedComponentDispatchError::Status(
+            nt_status::NtStatus::DEVICE_BUSY.raw()));
+    };
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     let pr = match component_scheduler::service_continuation::settle_in_service(&service, pump) {
         InService::Finished(pr) => pr,
@@ -36772,10 +36787,12 @@ unsafe fn dispatch_hosted_component_target_at_root(
     args: [u64; 4],
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> RootComponentTarget {
-    let (ch, shared) = prepare_hosted_component_target(
+    let Some((ch, shared)) = prepare_hosted_component_target(
         instance_index, inst, exec_code_va, target, args,
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    );
+    ) else {
+        return RootComponentTarget::Refused;
+    };
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle_at_root(row, pump) {
         component_scheduler::service_continuation::RootTurnProgress::Finished(pr)
@@ -36818,10 +36835,13 @@ unsafe fn dispatch_queued_component_target(
     args: [u64; 4],
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> QueuedComponentTargetProgress {
-    let (ch, shared) = prepare_hosted_component_target(
+    let Some((ch, shared)) = prepare_hosted_component_target(
         instance_index, inst, exec_code_va, target, args,
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    );
+    ) else {
+        return QueuedComponentTargetProgress::Returned(Err(
+            HostedComponentDispatchError::Status(nt_status::NtStatus::DEVICE_BUSY.raw())));
+    };
     // The already claimed queue row keeps this pump and its exact physical Reply across
     // an enclosed service wait. Ordinary target preparation grants no such authority.
     let ch = crate::spawn_hosts::PumpChannel {
@@ -38944,6 +38964,23 @@ unsafe fn service_hosted_provider_callback_with_dispatch(
     }
 }
 
+/// A callback that did not run because its driver is inside a call of its own (#1269).
+fn trace_provider_callback_busy(record: HostedProviderCallbackRecord) {
+    static BUSY: AtomicU64 = AtomicU64::new(0);
+    let n = BUSY.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() {
+        return;
+    }
+    print_str(b"[provider-callback-busy] n/provider/dependent/kind/offset=");
+    for value in [n, record.provider_instance as u64, record.dependent_instance as u64,
+        u64::from(record.callback_kind), u64::from(record.callback_offset)]
+    {
+        print_u64(value);
+        print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 unsafe fn service_hosted_provider_callback_service(
     provider_channel: &crate::spawn_hosts::PumpChannel,
     callback_cookie: u64,
@@ -39011,6 +39048,10 @@ unsafe fn service_hosted_provider_callback_service(
     else {
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
+    if keeps && !component_target_free(record.dependent_instance) {
+        trace_provider_callback_busy(record);
+        return hosted_provider_callback_failure(nt_status::NtStatus::DEVICE_BUSY.raw());
+    }
     record_provider_protocol_receive_request(record);
     let callback_args = [arg0, arg1, arg2, arg3];
     let callback_binding = match hosted_provider_callback_device_binding(

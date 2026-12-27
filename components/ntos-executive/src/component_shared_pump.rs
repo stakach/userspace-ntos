@@ -20,6 +20,7 @@ pub(crate) use autonomous_continuation::{
     autonomous_continuation_due, autonomous_continuation_parent_current,
     autonomous_continuation_parent_due, autonomous_continuation_parent_turn,
     autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
+    autonomous_root_chain_waits,
     redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 

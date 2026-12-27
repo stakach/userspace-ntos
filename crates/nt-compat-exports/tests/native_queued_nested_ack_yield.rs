@@ -73,18 +73,23 @@ mod spawn_hosts {
     #[derive(Clone, Copy)] pub struct PumpChannel { pub caps: HostCaps }
 }
 #[derive(Debug)] struct PumpResult;
-#[derive(Debug)] struct HostedComponentDispatchError;
+#[derive(Debug)] enum HostedComponentDispatchError { Status(i32) }
+mod nt_status {
+    pub struct NtStatus(i32);
+    impl NtStatus {
+        pub const DEVICE_BUSY: Self = Self(0x8000_0011u32 as i32);
+        pub fn raw(self) -> i32 { self.0 }
+    }
+}
 #[derive(Debug)] enum QueuedComponentTargetProgress {
     Returned(Result<u64, HostedComponentDispatchError>),
     Suspended(component_scheduler::HostedPumpRestore),
 }
 fn prepare_hosted_component_target(
     _: usize, _: DriverInstance, _: u64, _: u64, _: [u64; 4], _: [u64; 16],
-) -> (spawn_hosts::PumpChannel, u64) {
-    (spawn_hosts::PumpChannel {
+) -> Option<(spawn_hosts::PumpChannel, u64)> { Some((spawn_hosts::PumpChannel {
         caps: spawn_hosts::HostCaps { parked_dispatch_yield: false },
-    }, 123)
-}
+    }, 123)) }
 fn finish_hosted_component_target(
     _: usize, _: u64, _: PumpResult,
 ) -> Result<u64, HostedComponentDispatchError> { Ok(0) }
@@ -103,7 +108,7 @@ mod component_scheduler {
 const CASES: &str = r#"
 #[test]
 fn durable_queue_owner_grants_only_its_saved_receive() {
-    let ordinary = prepare_hosted_component_target(16, DriverInstance, 0, 0, [0; 4], [0; 16]).0;
+    let ordinary = prepare_hosted_component_target(16, DriverInstance, 0, 0, [0; 4], [0; 16]).unwrap().0;
     assert!(!ordinary.caps.parked_dispatch_yield,
         "ordinary provider callbacks cannot inherit a queue owner's receive authority");
     match unsafe { dispatch_queued_component_target(16, DriverInstance, 0, 0, [0; 4], Caller(7)) } {

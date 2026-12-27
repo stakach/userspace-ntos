@@ -29,6 +29,7 @@ pub(crate) use shared_pump::{
     autonomous_continuation_due, autonomous_continuation_parent_current,
     autonomous_continuation_parent_due, autonomous_continuation_parent_turn,
     autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
+    autonomous_root_chain_waits,
     redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 #[path = "hosted_file_pump_diagnostic.rs"]
@@ -3199,7 +3200,6 @@ pub(crate) unsafe fn service_root_for_parked_callback(
     selector: crate::driver_launch::QueuedCallbackSelector,
     action: crate::driver_launch::QueuedCallbackRootAction,
 ) -> Result<ParkedCallbackRootService, ()> {
-    use shared_ingress::owner::runtime;
     let ((scheduler_end, timer_work, irq_lines, dpcs), scheduler) = {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         // As in `root_progress_pass`: a parent this service could not restore is root's.
@@ -3226,12 +3226,7 @@ pub(crate) unsafe fn service_root_for_parked_callback(
     let autonomous = if crate::writable_fs::volume_owner::owns_volume() {
         Ok(false)
     } else {
-        use crate::executive_ingress::AutonomousServiceProgress as Progress;
-        match runtime::service_autonomous() {
-            Ok(Progress::Progressed | Progress::RootRetained) => Ok(true),
-            Ok(Progress::Idle) => Ok(false),
-            _ => Err(()),
-        }
+        service_threads_beside_callback()
     };
     trace_parked_callback_root_service(selector, scheduler_end, timer_work, irq_lines, dpcs,
         owned_wait, passed, autonomous);
@@ -3241,6 +3236,41 @@ pub(crate) unsafe fn service_root_for_parked_callback(
         worked: scheduler.is_some_and(|sample| !sample.is_empty())
             || owned_wait != 0 || passed || autonomous,
     })
+}
+
+/// Give the drivers' own threads a turn beside a parked callback. A callback that yielded has
+/// its lane running, perhaps until such a thread lets go of the driver's pool, and root does not
+/// receive while a lane runs. Its lane is parked here meanwhile: a thread that has to wait for a
+/// service then waits at the root, not with the callback as its enclosing parent.
+unsafe fn service_threads_beside_callback() -> Result<bool, ()> {
+    use crate::executive_ingress::AutonomousServiceProgress as Progress;
+    use shared_ingress::owner::runtime::{self, nested};
+    let waits = autonomous_root_chain_waits();
+    if !waits && !autonomous_root_chain_fenced() && matches!(runtime::next_autonomous(), Ok(None)) {
+        return Ok(false);
+    }
+    let mut callback = match nested::park_current_service() {
+        nested::ServiceParkOutcome::NoRunningLane => None,
+        nested::ServiceParkOutcome::Parked(parent) => Some(parent),
+        nested::ServiceParkOutcome::RefusedNoEffect(_) => return Ok(false),
+        nested::ServiceParkOutcome::Retained(_) => return Err(()),
+    };
+    if let Some(parent) = callback.as_ref() {
+        // The callback's frames left the root stack when it yielded, so an older thread's
+        // restore need not wait for it. A refusal only leaves that thread for a later turn.
+        let _ = nested::leave_restore_order(parent.ticket());
+    }
+    let resumed = waits
+        && (crate::driver_launch::drive_kept_pumps() != 0) | (redrive_autonomous_roots() != 0);
+    let progress = runtime::service_autonomous();
+    // As after the scheduler service: root owns the restore of a parent it could not restore here.
+    let _ = nested::restore(&mut callback);
+    drop(callback);
+    match progress {
+        Ok(Progress::Progressed | Progress::RootRetained) => Ok(true),
+        Ok(Progress::Idle) => Ok(resumed),
+        _ => Err(()),
+    }
 }
 
 /// Drive the shared root storage pass for a parked provider. Its member owns only
