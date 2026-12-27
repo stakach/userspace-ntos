@@ -15,7 +15,7 @@ fn both_native_allocators_send_the_exact_adapter_to_op14() {
         "struct HostedDmaAdapterMetadata");
     assert!(query.contains("adapter: u64"));
     assert!(query.contains("HOSTED_DMA_SERVICE_CHECK_CONFLICT"));
-    assert!(query.contains("        adapter,"),
+    assert!(query.contains("dma_lease_call(adapter, HOSTED_DMA_SERVICE_CHECK_CONFLICT,"),
         "the root service object must identify the caller's exact adapter");
 
     let common = section(DRIVER, "extern \"win64\" fn s_dma_allocate_common_buffer(",
@@ -33,8 +33,8 @@ fn both_native_allocators_send_the_exact_adapter_to_op14() {
 
 #[test]
 fn root_op14_authenticates_lease_and_queries_canonical_manager() {
-    let service = section(DRIVER, "pub(crate) fn service_hosted_driver_dma_adapter(",
-        "if operation == HOSTED_DMA_SERVICE_RELEASE_ADAPTER {");
+    let service = section(DRIVER, "fn hosted_dma_lease_operation(",
+        "if operation == HOSTED_DMA_SERVICE_QUERY_SCSI_RESERVATION");
     assert!(service.contains("if operation == HOSTED_DMA_SERVICE_CHECK_CONFLICT {"));
     assert!(service.contains("lease.adapter_address == Some(pdo_object)"));
     assert!(service.contains("lease.consumer_domain == domain"));

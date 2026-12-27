@@ -216,6 +216,10 @@ pub enum HostedIrqServiceKind {
     /// gate admission attempt. Arguments are `(phase, adapter, SG list, observed release epoch)`;
     /// the last word is a scheduling hint, never a DMA authorization.
     DmaGateWait = 35,
+    /// One operation on a live DMA adapter lease that is legal at `DISPATCH_LEVEL`. Arguments
+    /// are `(adapter, operation, map token, three operands)`; the root owns the operation's
+    /// meaning and answers with a status and three values.
+    DmaMapping = 36,
 }
 
 impl HostedIrqServiceKind {
@@ -256,6 +260,7 @@ impl HostedIrqServiceKind {
             33 => Some(Self::FinishLocalIrpCompletion),
             34 => Some(Self::FreeCompletedSystemBuffer),
             35 => Some(Self::DmaGateWait),
+            36 => Some(Self::DmaMapping),
             _ => None,
         }
     }
@@ -675,6 +680,12 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 4
                         && self.arguments[..4].iter().all(|argument| *argument != 0)
                         && self.arguments[4..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::DmaMapping => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 6
+                        && self.arguments[1] != 0
+                        && self.arguments[6..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::DmaGateWait => {
                     self.authority_cookie == 0
@@ -3107,7 +3118,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3199,6 +3210,32 @@ mod tests {
         free.arguments[4] = 0;
         free.authority_cookie = 1;
         assert!(!free.valid());
+    }
+
+    #[test]
+    fn irq_dma_mapping_carries_one_named_operation_and_its_words() {
+        let kind = HostedIrqServiceKind::from_raw(36).expect("typed DMA mapping service");
+        assert!(!kind.may_request_nested_dispatch());
+        let mut command = service();
+        command.kind = kind;
+        command.authority_cookie = 0;
+        command.argument_count = 6;
+        // [adapter, operation, token, three operands]: a source probe names no adapter.
+        command.arguments = [0, 15, 0, 0x5000_0000, 64, 0, 0, 0, 0, 0, 0, 0];
+        assert!(command.valid());
+        command.arguments[0] = 7;
+        assert!(command.valid());
+        command.arguments[1] = 0;
+        assert!(!command.valid(), "an operation is required");
+        command.arguments[1] = 8;
+        command.arguments[6] = 1;
+        assert!(!command.valid(), "no unnamed operand");
+        command.arguments[6] = 0;
+        command.authority_cookie = 1;
+        assert!(!command.valid());
+        command.authority_cookie = 0;
+        command.argument_count = 4;
+        assert!(!command.valid());
     }
 
     #[test]
@@ -3646,7 +3683,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();
         control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;

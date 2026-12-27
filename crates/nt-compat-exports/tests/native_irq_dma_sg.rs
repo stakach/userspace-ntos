@@ -116,3 +116,51 @@ fn irq_root_sg_services_use_lease_bound_private_graph() {
             "the {kind} root service must not reenter the ordinary broker or replay mutable records");
     }
 }
+
+/// `GetScatterGatherList` runs at `DISPATCH_LEVEL`: NDIS maps its next send from the DPC that
+/// completed the last one.
+#[test]
+fn irq_lane_maps_a_transfer_through_one_typed_service() {
+    for name in ["dma_allocate_private_graph", "dma_root_conflict_next", "s_dma_map_transfer"] {
+        let helper = wiring(DRIVER, name);
+        assert!(helper.calls.iter().any(|call| call == "dma_lease_call"),
+            "{name} must reach the root on whichever lane it runs");
+        assert!(!helper.calls.iter().any(|call| call.starts_with("call_on")),
+            "{name} must not make an ordinary root call from an interrupt lane");
+    }
+    let call = wiring(DRIVER, "dma_lease_call");
+    let context = call.calls.iter().position(|call| call == "hosted_irq_lane_context").unwrap();
+    let ordinary = call.calls.iter().position(|call| call == "call_on5_raw").unwrap();
+    assert!(context < ordinary);
+    assert!(call.calls.iter().any(|call| call == "hosted_irq_lane_service")
+        && call.paths.iter().any(|part| part == "DmaMapping"));
+}
+
+#[test]
+fn irq_root_mapping_service_admits_only_dispatch_level_operations() {
+    let broker = wiring(BROKER, "dma_mapping_service");
+    for call in ["has_dpc_dispatch_grant", "lane_has_service_grant",
+        "service_hosted_irq_lane_dma_mapping"] {
+        assert!(broker.calls.iter().any(|name| name == call), "missing {call}");
+    }
+    assert!(broker.paths.iter().any(|part| part == "target_domain_id")
+        && broker.paths.iter().any(|part| part == "target_domain_cookie"));
+
+    let root = wiring(DRIVER, "service_hosted_irq_lane_dma_mapping");
+    assert!(root.calls.iter().any(|call| call == "instance_domain_identity"));
+    assert!(root.calls.iter().any(|call| call == "hosted_dma_lease_operation"),
+        "an interrupt lane gets the ordinary lane's answer");
+    let ordinary = wiring(DRIVER, "service_hosted_driver_dma_adapter");
+    assert!(ordinary.calls.iter().any(|call| call == "hosted_dma_lease_operation"));
+
+    let start = DRIVER.find("unsafe fn service_hosted_irq_lane_dma_mapping(").unwrap();
+    let body = &DRIVER[start..start + DRIVER[start..].find("\n}\n").unwrap()];
+    for admitted in ["ALLOC_MAP", "ALLOC_SG_GET", "ALLOC_SG_BUILD", "MAP_TRANSFER",
+        "CHECK_CONFLICT", "PROBE_SCSI_SOURCE"] {
+        assert!(body.contains(&format!("HOSTED_DMA_SERVICE_{admitted}")), "missing {admitted}");
+    }
+    for passive in ["REQUEST_ADAPTER", "RELEASE_ADAPTER", "PROVISION_ADAPTER",
+        "REGISTER_COMMON_BUFFER", "FREE_COMMON_BUFFER"] {
+        assert!(!body.contains(passive), "{passive} needs PASSIVE_LEVEL");
+    }
+}
