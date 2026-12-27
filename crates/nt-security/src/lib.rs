@@ -33,6 +33,7 @@ mod named_object_security;
 mod job_object_security;
 mod keyed_event_object_security;
 mod duplicate_access;
+pub mod descriptor_memory;
 pub mod raw_rtl;
 mod section_security;
 mod debug_object_security;

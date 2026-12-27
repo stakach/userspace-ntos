@@ -229,50 +229,25 @@ unsafe fn sd_control(sd: *const u8) -> u16 {
     unsafe { *(sd.add(0x02) as *const u16) }
 }
 
-/// Resolve a self-relative/absolute SD field to an absolute pointer.
-///
-/// `abs_off` = byte offset of the pointer field in the absolute layout (0x08/0x10/0x18/0x20);
-/// `rel_off` = byte offset of the u32 offset field in the self-relative layout.
-/// Returns null when the component is absent (null ptr / zero offset).
-///
-/// # Safety
-/// `sd` a valid SD header of the form indicated by its Control word.
-unsafe fn sd_component(sd: *const u8, abs_off: usize, rel_off: usize) -> *mut u8 {
-    // SAFETY: the offsets index inside the SD header per the raw layout.
-    unsafe {
-        if sd_control(sd) & SE_SELF_RELATIVE != 0 {
-            let off = *(sd.add(rel_off) as *const u32);
-            if off == 0 {
-                core::ptr::null_mut()
-            } else {
-                sd.add(off as usize) as *mut u8
-            }
-        } else {
-            *(sd.add(abs_off) as *const *mut u8)
-        }
-    }
-}
-
-// The self-relative field offsets: Owner@0x04, Group@0x08, Sacl@0x0C, Dacl@0x10.
 #[inline]
 unsafe fn sd_owner(sd: *const u8) -> *mut u8 {
-    // SAFETY: forwarded to sd_component with the Owner offsets.
-    unsafe { sd_component(sd, 0x08, 0x04) }
+    // SAFETY: `sd` is a valid descriptor per the caller's contract.
+    unsafe { nt_security::descriptor_memory::part(sd, nt_security::descriptor_memory::DescriptorPart::Owner) }
 }
 #[inline]
 unsafe fn sd_group(sd: *const u8) -> *mut u8 {
-    // SAFETY: forwarded to sd_component with the Group offsets.
-    unsafe { sd_component(sd, 0x10, 0x08) }
+    // SAFETY: `sd` is a valid descriptor per the caller's contract.
+    unsafe { nt_security::descriptor_memory::part(sd, nt_security::descriptor_memory::DescriptorPart::Group) }
 }
 #[inline]
 unsafe fn sd_sacl(sd: *const u8) -> *mut u8 {
-    // SAFETY: forwarded to sd_component with the Sacl offsets.
-    unsafe { sd_component(sd, 0x18, 0x0C) }
+    // SAFETY: `sd` is a valid descriptor per the caller's contract.
+    unsafe { nt_security::descriptor_memory::part(sd, nt_security::descriptor_memory::DescriptorPart::Sacl) }
 }
 #[inline]
 unsafe fn sd_dacl(sd: *const u8) -> *mut u8 {
-    // SAFETY: forwarded to sd_component with the Dacl offsets.
-    unsafe { sd_component(sd, 0x20, 0x10) }
+    // SAFETY: `sd` is a valid descriptor per the caller's contract.
+    unsafe { nt_security::descriptor_memory::part(sd, nt_security::descriptor_memory::DescriptorPart::Dacl) }
 }
 
 /// Round `n` up to a multiple of 4.
@@ -1897,32 +1872,8 @@ pub unsafe extern "system" fn rtl_length_security_descriptor(sd: *const c_void) 
     if sd.is_null() {
         return 0;
     }
-    // SAFETY: sd a valid SD; components resolved by sd_* per the form.
-    unsafe {
-        let p = sd as *const u8;
-        let mut len = if sd_control(p) & SE_SELF_RELATIVE != 0 {
-            SD_REL_HEADER
-        } else {
-            SD_ABS_HEADER
-        };
-        let owner = sd_owner(p);
-        if !owner.is_null() {
-            len += round_up4(sid_len(owner));
-        }
-        let group = sd_group(p);
-        if !group.is_null() {
-            len += round_up4(sid_len(group));
-        }
-        let dacl = sd_dacl(p);
-        if !dacl.is_null() {
-            len += round_up4(*(dacl.add(2) as *const u16) as usize);
-        }
-        let sacl = sd_sacl(p);
-        if !sacl.is_null() {
-            len += round_up4(*(sacl.add(2) as *const u16) as usize);
-        }
-        len as u32
-    }
+    // SAFETY: sd is a valid descriptor per the contract.
+    unsafe { nt_security::descriptor_memory::length(sd.cast()) }
 }
 
 /// `RtlGetControlSecurityDescriptor(PSD, PSECURITY_DESCRIPTOR_CONTROL, PULONG Revision)`.
@@ -2005,23 +1956,10 @@ pub unsafe extern "system" fn rtl_get_owner_security_descriptor(
     owner: *mut *mut c_void,
     defaulted: *mut u8,
 ) -> NtStatus {
-    if sd.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: sd valid; out-pointers writable per the contract.
+    // SAFETY: the descriptor is valid and the outputs are null or writable per the contract.
     unsafe {
-        let p = sd as *const u8;
-        if *p != SECURITY_DESCRIPTOR_REVISION {
-            return STATUS_UNKNOWN_REVISION;
-        }
-        if !owner.is_null() {
-            *owner = sd_owner(p) as *mut c_void;
-        }
-        if !defaulted.is_null() {
-            *defaulted = ((sd_control(p) & SE_OWNER_DEFAULTED) == SE_OWNER_DEFAULTED) as u8;
-        }
+        nt_security::descriptor_memory::get_owner(sd.cast(), owner.cast(), defaulted)
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlSetOwnerSecurityDescriptor(PSD, PSID Owner, BOOLEAN OwnerDefaulted) -> NTSTATUS`.
@@ -2068,23 +2006,10 @@ pub unsafe extern "system" fn rtl_get_group_security_descriptor(
     group: *mut *mut c_void,
     defaulted: *mut u8,
 ) -> NtStatus {
-    if sd.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: sd valid; out-pointers writable per the contract.
+    // SAFETY: the descriptor is valid and the outputs are null or writable per the contract.
     unsafe {
-        let p = sd as *const u8;
-        if *p != SECURITY_DESCRIPTOR_REVISION {
-            return STATUS_UNKNOWN_REVISION;
-        }
-        if !group.is_null() {
-            *group = sd_group(p) as *mut c_void;
-        }
-        if !defaulted.is_null() {
-            *defaulted = ((sd_control(p) & SE_GROUP_DEFAULTED) == SE_GROUP_DEFAULTED) as u8;
-        }
+        nt_security::descriptor_memory::get_group(sd.cast(), group.cast(), defaulted)
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlSetGroupSecurityDescriptor(PSD, PSID Group, BOOLEAN GroupDefaulted) -> NTSTATUS`.
@@ -2132,29 +2057,16 @@ pub unsafe extern "system" fn rtl_get_sacl_security_descriptor(
     sacl: *mut *mut c_void,
     defaulted: *mut u8,
 ) -> NtStatus {
-    if sd.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: sd valid; out-pointers writable per the contract.
+    // SAFETY: the descriptor is valid and the outputs are null or writable per the contract.
     unsafe {
-        let p = sd as *const u8;
-        if *p != SECURITY_DESCRIPTOR_REVISION {
-            return STATUS_UNKNOWN_REVISION;
-        }
-        let present = (sd_control(p) & SE_SACL_PRESENT) == SE_SACL_PRESENT;
-        if !sacl_present.is_null() {
-            *sacl_present = present as u8;
-        }
-        if present {
-            if !sacl.is_null() {
-                *sacl = sd_sacl(p) as *mut c_void;
-            }
-            if !defaulted.is_null() {
-                *defaulted = ((sd_control(p) & SE_SACL_DEFAULTED) == SE_SACL_DEFAULTED) as u8;
-            }
-        }
+        nt_security::descriptor_memory::get_acl(
+            sd.cast(),
+            nt_security::raw_rtl::DescriptorAcl::Sacl,
+            sacl_present,
+            sacl.cast(),
+            defaulted,
+        )
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlSetSaclSecurityDescriptor(PSD, BOOLEAN SaclPresent, PACL Sacl, BOOLEAN SaclDefaulted)`.

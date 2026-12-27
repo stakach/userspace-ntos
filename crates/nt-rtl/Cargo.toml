@@ -1,0 +1,8 @@
+[package]
+name = "nt-rtl"
+description = "Run-time library routines shared by ntdll and the kernel: 8.3 short names and LZNT1 compression. no_std."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true

@@ -620,6 +620,7 @@ dependencies = [
  "nt-pe-loader",
  "nt-port-core",
  "nt-printf",
+ "nt-rtl",
  "nt-security",
  "nt-syscall-abi",
  "nt-thread-start",
@@ -791,6 +792,10 @@ version = "0.1.0"
 dependencies = [
  "nt-io-abi",
 ]
+
+[[package]]
+name = "nt-rtl"
+version = "0.1.0"
 
 [[package]]
 name = "nt-rtl-timer-wait"
