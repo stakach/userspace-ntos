@@ -24,7 +24,7 @@ fn item(marker: &str) -> &'static str {
 #[test]
 fn a_control_whose_driver_has_not_returned_stays_with_its_row() {
     let native: String = [
-        "enum RunningControl {", "impl RunningControl {", "fn keep_running(",
+        "enum RunningControl {", "impl RunningControl {", "fn keep_running(", "fn still_running(",
         "fn settle_running_control(", "fn settle_returned_controls(", "fn ensure_completion(",
         "pub(super) fn completion(", "fn copy_chunk(", "fn finish_copy(",
         "pub(super) fn copy_output(", "fn copy_captured(", "pub(super) fn acknowledge(irp_id",
@@ -167,7 +167,9 @@ impl Manager {
         -> Result<(Receipt, Buffers), Rejection<ExternalFileIrpCompletionInvocation>> { unreachable!() }
     fn accepts_external_file_irp_receipt(&self, _: &Receipt) -> bool { true }
     fn prepare_external_file_irp_completion_with_capture(&mut self, r: RetainedExternalFileIrp, _: ExternalFileIrpOutputCapture)
-        -> Result<ExternalFileIrpCompletionInvocation, Rejection<RetainedExternalFileIrp>> { Err(Rejection(NtStatus::DEVICE_BUSY, r)) }
+        -> Result<ExternalFileIrpCompletionInvocation, Rejection<RetainedExternalFileIrp>> { Err(Rejection(NtStatus::PENDING, r)) }
+    fn external_file_irp_completion_ready(&self, _: &RetainedExternalFileIrp, _: ExternalFileIrpOutputCapture)
+        -> Result<(), NtStatus> { Err(NtStatus::PENDING) }
     fn begin_external_file_irp_cancel(&mut self, _: RetainedExternalFileIrp)
         -> Result<ExternalFileIrpCancelInvocation, Rejection<RetainedExternalFileIrp>> { Ok(ExternalFileIrpCancelInvocation) }
     fn finish_external_file_irp_cancel(&mut self, r: ExternalFileIrpCancelReturn)
@@ -235,7 +237,13 @@ struct Row {
 }
 static mut ROWS: Vec<Row> = Vec::new();
 fn rows() -> &'static mut Vec<Row> { unsafe { &mut *core::ptr::addr_of_mut!(ROWS) } }
-fn row(_: u64) -> &'static mut Row { &mut rows()[0] }
+/// How often the native code used the row while its payload was moved out of it.
+static EMPTY: AtomicU64 = AtomicU64::new(0);
+fn row(_: u64) -> &'static mut Row {
+    let row = &mut rows()[0];
+    if row.payload.is_none() { EMPTY.fetch_add(1, Ordering::Relaxed); }
+    row
+}
 fn find(_: IrpId) -> Option<u64> { rows().first().map(|row| row.id) }
 fn remove(_: u64) -> Result<Row, NtStatus> { unsafe { REMOVED = true; } Ok(rows().remove(0)) }
 fn keep(id: u64, payload: Payload) { let row = row(id); row.payload = Some(payload); row.flight = Flight::Idle; row.blocked_status = None; row.retry_after = 0; }
@@ -321,6 +329,24 @@ fn a_row_whose_caller_left_during_the_copy_is_still_acknowledged() {
     assert_eq!(settle_returned_controls(), 1);
     assert_eq!(acknowledge(IRP), Ok(()));
     assert_eq!(sends(), ["copy", "ack"]);
+}
+
+/// A row is asked far more often than it changes, and its payload is large (#620).
+#[test]
+fn asking_a_row_that_does_not_change_moves_nothing() {
+    let asks: [(Payload, fn() -> Result<(), NtStatus>, Result<(), NtStatus>); 3] = [
+        (Payload::Retained(RetainedExternalFileIrp), || completion(IRP).map(|_| ()), Err(NtStatus::PENDING)),
+        (completed(&[7, 8]), || completion(IRP).map(|_| ()), Ok(())),
+        (Payload::Running(RunningControl::Acknowledge(
+            ExternalFileIrpAckInvocation(ExternalFileIrpCompletionInvocation { done: DONE, buffers: Buffers(vec![7, 8]) }),
+            nt_hosted_runtime::BackendTicket)), || acknowledge(IRP), Err(NtStatus::PENDING)),
+    ];
+    for (payload, ask, answer) in asks {
+        start(payload, None);
+        let before = EMPTY.load(Ordering::Relaxed);
+        for _ in 0..3 { assert_eq!(ask(), answer); }
+        assert_eq!(EMPTY.load(Ordering::Relaxed), before);
+    }
 }
 
 #[test]
