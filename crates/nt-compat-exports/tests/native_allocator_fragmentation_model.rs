@@ -45,13 +45,12 @@ impl Heap {
     /// (nodes, nodes of at most QUICK_MAX_BLOCK bytes) in the address-ordered list.
     fn list_nodes(&self) -> (usize, usize) {
         let (mut nodes, mut small) = (0, 0);
-        let mut node = self.words[1];
-        while node != 0 {
-            let size = unsafe { (node as *const usize).read() };
-            nodes += 1;
-            small += usize::from(size <= QUICK_MAX_BLOCK);
-            node = unsafe { ((node + WORD) as *const usize).read() };
-        }
+        unsafe {
+            self.policy.list.for_each(|_, size| {
+                nodes += 1;
+                small += usize::from(size <= QUICK_MAX_BLOCK);
+            })
+        }.unwrap();
         (nodes, small)
     }
 }
@@ -126,9 +125,9 @@ fn small_split_suffixes_no_longer_fragment_the_address_ordered_list() {
     // RED (previous composition): 1,712 visits per walk; 3,243 of 4,654 list nodes were
     // small split remainders that cached small allocations never consumed.
     assert!(previous.small_nodes * 2 > previous.nodes, "{previous:?}");
-    // GREEN: no small fragment reaches the list, and each walk visits a third as many nodes.
+    // GREEN: no small fragment reaches the list, and no operation reads many nodes (#620).
     assert_eq!(current.small_nodes, 0, "{current:?}");
-    assert!(current.visits_per_op * 2 < previous.visits_per_op, "{previous:?} {current:?}");
+    assert!(current.visits_per_op < 64, "{current:?}");
     // The bounded caches cost at most a few percent of heap growth.
     assert!(current.bump < previous.bump + previous.bump / 10, "{previous:?} {current:?}");
 }
