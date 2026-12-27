@@ -1216,6 +1216,7 @@ pub enum HostedProviderExportSideEffect {
     NdisScatterGatherDmaInitialization,
     NdisMiniportInterruptDeregistration,
     NdisPacketFree,
+    NdisSendComplete,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1697,7 +1698,11 @@ pub fn hosted_provider_export_marshal_policy(
         "NdisMQueryInformationComplete" => void_export_policy(&[ProviderHandle, Scalar]),
         "NdisMSetInformationComplete" => void_export_policy(&[ProviderHandle, Scalar]),
         "NdisMResetComplete" => void_export_policy(&[ProviderHandle, Scalar, Scalar]),
-        "NdisMSendComplete" => void_export_policy(&[ProviderHandle, CallerInOutPacket, Scalar]),
+        "NdisMSendComplete" => export_policy_with_effect_and_result(
+            &[ProviderHandle, CallerInOutPacket, Scalar],
+            HostedProviderExportSideEffect::NdisSendComplete,
+            HostedProviderExportResultSemantics::Void,
+        ),
         "NdisMSendResourcesAvailable" => void_export_policy(&[ProviderHandle]),
         "NdisMTransferDataComplete" => {
             void_export_policy(&[ProviderHandle, CallerInOutPacket, Scalar, Scalar])

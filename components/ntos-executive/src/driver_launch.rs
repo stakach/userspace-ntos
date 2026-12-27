@@ -56,6 +56,8 @@ pub(crate) unsafe fn stage_registry_boot_driver_sources(
 }
 #[path = "hosted_dxg_registration.rs"]
 mod hosted_dxg_registration;
+#[path = "hosted_ndis_send_shadow.rs"]
+mod hosted_ndis_send_shadow;
 #[path = "hosted_provider_export_lane.rs"]
 pub(crate) mod hosted_provider_export_lane;
 pub(super) use hosted_dxg_registration::bridge_dxg_registration_entry;
@@ -26973,6 +26975,13 @@ unsafe fn release_hosted_provider_ndis_buffer_shadow_by_component_mdl(
         if !is_dependent && !is_provider {
             continue;
         }
+        // The other driver's copy is only waiting for its release; the caller's MDL is its own.
+        if is_provider
+            && !record.provider_component_owned_by_bridge
+            && record.construction_state == HostedProviderConstructionState::RollingBack
+        {
+            continue;
+        }
         if matched.replace(index).is_some() {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
@@ -27112,13 +27121,16 @@ unsafe fn retain_or_clear_failed_hosted_provider_ndis_packet_construction(
 unsafe fn finish_hosted_provider_ndis_packet_construction(
     index: usize,
     owner: HostedProviderObjectOwner,
+    buffer_owner: PacketBufferOwner,
 ) -> Option<HostedProviderNdisPacketShadow> {
     let record = hosted_provider_ndis_packet_construction_mut(index, owner)?;
     if record.provider_component_va == 0 || record.dependent_component_va == 0 {
         return None;
     }
-    record.construction_buffer_component_vas = [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize];
-    record.construction_buffer_count = 0;
+    if buffer_owner == PacketBufferOwner::Mdl {
+        record.construction_buffer_component_vas = [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize];
+        record.construction_buffer_count = 0;
+    }
     record.construction_state = HostedProviderConstructionState::Published;
     Some(*record)
 }
@@ -27705,8 +27717,6 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
     dependent_inst: DriverInstance,
     provider_component_va: u64,
 ) -> Result<HostedProviderNdisPacketShadow, i32> {
-    let owner = hosted_provider_object_owner_for_pair(provider_instance, dependent_instance)
-        .ok_or(STATUS_DEVICE_NOT_READY)?;
     if let Some((_index, shadow)) =
         find_hosted_provider_ndis_packet_shadow_by_provider_for_dependent(
             provider_instance,
@@ -27716,6 +27726,35 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
     {
         return Ok(shadow);
     }
+    construct_hosted_provider_ndis_packet_shadow_from_provider(
+        provider_instance,
+        provider_inst,
+        dependent_instance,
+        dependent_inst,
+        provider_component_va,
+        PacketBufferOwner::Mdl,
+    )
+}
+
+/// What ends the buffer shadows that were made for a packet shadow.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PacketBufferOwner {
+    /// Each lives until its own MDL is freed.
+    Mdl,
+    /// They end with the packet shadow.
+    Packet,
+}
+
+unsafe fn construct_hosted_provider_ndis_packet_shadow_from_provider(
+    provider_instance: usize,
+    provider_inst: DriverInstance,
+    dependent_instance: usize,
+    dependent_inst: DriverInstance,
+    provider_component_va: u64,
+    buffer_owner: PacketBufferOwner,
+) -> Result<HostedProviderNdisPacketShadow, i32> {
+    let owner = hosted_provider_object_owner_for_pair(provider_instance, dependent_instance)
+        .ok_or(STATUS_DEVICE_NOT_READY)?;
     let Some(provider_packet_exec) = component_to_exec_va_for_instance(
         provider_instance,
         provider_inst,
@@ -27887,7 +27926,7 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
             ),
         );
     }
-    finish_hosted_provider_ndis_packet_construction(construction_index, owner).ok_or_else(|| {
+    finish_hosted_provider_ndis_packet_construction(construction_index, owner, buffer_owner).ok_or_else(|| {
         retain_or_clear_failed_hosted_provider_ndis_packet_construction(
             construction_index,
             STATUS_DEVICE_NOT_READY,
@@ -28010,7 +28049,7 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_provider_from_dependent(
             ),
         );
     }
-    finish_hosted_provider_ndis_packet_construction(construction_index, owner).ok_or_else(|| {
+    finish_hosted_provider_ndis_packet_construction(construction_index, owner, PacketBufferOwner::Mdl).ok_or_else(|| {
         retain_or_clear_failed_hosted_provider_ndis_packet_construction(
             construction_index,
             STATUS_DEVICE_NOT_READY,
@@ -34665,7 +34704,8 @@ unsafe fn complete_provider_export_side_effects(
         }
         HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization => Ok(()),
         HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration => Ok(()),
-        HostedProviderExportSideEffect::NdisPacketFree => Ok(()),
+        HostedProviderExportSideEffect::NdisPacketFree
+        | HostedProviderExportSideEffect::NdisSendComplete => Ok(()),
     }
 }
 
@@ -36113,6 +36153,17 @@ struct PreparedProviderExport {
 }
 
 impl PreparedProviderExport {
+    /// What must be true before the provider runs, and cannot wait for its return.
+    unsafe fn before_entry(&self) {
+        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisSendComplete {
+            hosted_ndis_send_shadow::complete(
+                self.tail.singleton.instance,
+                self.tail.dependent_index,
+                self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
+            );
+        }
+    }
+
     unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
         self.tail.refuse_before_dispatch(status)
     }
@@ -36128,6 +36179,7 @@ impl PreparedProviderExport {
             Option<hosted_provider_export_lane::Selection>,
         ) -> ExportDispatch,
     {
+        self.before_entry();
         let Self { tail, exec_code_va, reentrant } = self;
         let dispatched = dispatch(tail.singleton, tail.provider_inst, exec_code_va, &tail.args,
             tail.caller_rsp, reentrant);
@@ -37592,19 +37644,12 @@ unsafe fn service_ndis_send_callback(
     arg1: u64,
     arg2: u64,
 ) -> Result<u64, i32> {
-    let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+    let shadow = hosted_ndis_send_shadow::lend(
         provider_instance,
         provider_inst,
         record.dependent_instance,
         dependent_inst,
         arg1,
-    )?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
     )?;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch,
@@ -37614,23 +37659,14 @@ unsafe fn service_ndis_send_callback(
         [arg0, shadow.dependent_component_va, arg2, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    let Some((_index, refreshed)) = find_hosted_provider_ndis_packet_shadow_by_dependent(
-        provider_instance,
-        record.dependent_instance,
-        shadow.dependent_component_va,
-    ) else {
-        HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    sync_ndis_packet_shadow_to_provider(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        refreshed,
-        true,
-    )?;
+        let result = hosted_ndis_send_shadow::call_returned(
+            provider_instance,
+            provider_inst,
+            record.dependent_instance,
+            dependent_inst,
+            shadow,
+            kept_result,
+        )?;
     if let Some(binding) = current_hosted_device_dispatch_binding(record.dependent_instance)
         .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id))
     {
@@ -37683,14 +37719,20 @@ unsafe fn service_ndis_send_packets_callback(
         let dependent_packet = if provider_packet == 0 {
             0
         } else {
-            ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+            match hosted_ndis_send_shadow::lend(
                 provider_instance,
                 provider_inst,
                 record.dependent_instance,
                 dependent_inst,
                 provider_packet,
-            )?
-            .dependent_component_va
+            ) {
+                Ok(shadow) => shadow.dependent_component_va,
+                Err(status) => {
+                    hosted_ndis_send_shadow::take_back_unsent(
+                        provider_instance, record.dependent_instance, provider_array_exec, index);
+                    return Err(status);
+                }
+            }
         };
         write_unaligned(
             (dependent_array_exec + index * 8) as *mut u64,
@@ -37707,6 +37749,10 @@ unsafe fn service_ndis_send_packets_callback(
         [arg0, dependent_array_component, arg2, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
+        if kept_result.is_err() {
+            hosted_ndis_send_shadow::take_back_unsent(
+                provider_instance, record.dependent_instance, provider_array_exec, count);
+        }
         let result = kept_result?;
 
     index = 0;
@@ -37720,8 +37766,9 @@ unsafe fn service_ndis_send_packets_callback(
                     provider_packet,
                 )
             else {
-                HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-                return Err(STATUS_INVALID_PARAMETER);
+                // The miniport completed this packet before its call returned.
+                index += 1;
+                continue;
             };
             sync_ndis_packet_shadow_to_provider(
                 provider_instance,

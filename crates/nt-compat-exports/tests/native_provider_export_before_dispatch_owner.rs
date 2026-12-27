@@ -180,7 +180,7 @@ fn hosted_driver_device_route_by_device_id(id: u64) -> Option<(usize, DriverInst
 
 #[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, provider: &'static str, image_frames: u64 }
 const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2, provider: "fixture", image_frames: 1 };
-#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod }
+#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisSendComplete }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
 #[derive(Clone, Copy)] struct ProviderMarshalDeferredFree { dependent_instance: usize, component_va: u64, condition: u8 }
@@ -201,6 +201,7 @@ struct ProviderMarshalState {
     ndis_work_item_parent_constructing: bool,
     callback_parent_construction_index: usize,
     resource_projection_required: bool,
+    ndis_packet_copyback_dependent_component_va: u64,
 }
 fn marshal_state() -> ProviderMarshalState {
     ProviderMarshalState {
@@ -220,6 +221,7 @@ fn marshal_state() -> ProviderMarshalState {
         ndis_work_item_parent_constructing: false,
         callback_parent_construction_index: usize::MAX,
         resource_projection_required: true,
+        ndis_packet_copyback_dependent_component_va: 0,
     }
 }
 const COOKIE: u64 = 110;
@@ -276,6 +278,9 @@ fn retain_indeterminate_hosted_provider_miniport_timer_construction(index: usize
 }
 fn trace_hosted_provider_export_rejection(_: &str, _: u64, _: u64, _: i32, _: &[u8]) {}
 fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
+mod hosted_ndis_send_shadow {
+    pub fn complete(_: usize, _: usize, _: u64) { panic!("unexpected send completion"); }
+}
 mod hosted_dxg_registration { pub mod vidpn {
     pub fn retain_uncertain_method(_: &super::super::ProviderMarshalState) { panic!("unexpected VidPn state"); }
 }}

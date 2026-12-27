@@ -512,6 +512,7 @@ impl Tail {
 }
 struct PreparedProviderExport { tail: Tail, reentrant: Option<()> }
 impl PreparedProviderExport {
+    unsafe fn before_entry(&self) { assert!(!PUBLISHED.load(Ordering::SeqCst)); }
     unsafe fn refuse_before_dispatch(self, _: i32) -> u64 {
         assert!(!PUBLISHED.load(Ordering::SeqCst));
         ABORTS.fetch_add(1, Ordering::SeqCst); 0
