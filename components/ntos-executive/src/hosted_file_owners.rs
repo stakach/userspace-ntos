@@ -3771,7 +3771,7 @@ fn dispatch_with_port_connect<Yield>(
     }
     row(id).queue_not_admitted = admission == Admission::Queue
         && port_connect_device.is_none()
-        && policy == ExternalFileIrpDispatchPolicy::File;
+        && policy.targets_open_file();
     if row(id).queue_not_admitted && queued_ahead(id) {
         // An older IRP for this driver still waits for a lane; never overtake it.
         let irp_id = prepared.irp_id();

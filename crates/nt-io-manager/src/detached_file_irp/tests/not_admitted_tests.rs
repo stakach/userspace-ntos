@@ -61,6 +61,23 @@ fn a_queued_ordinary_irp_cancelled_before_admission_completes_without_entry() {
     assert!(f.trace.borrow().calls.is_empty(), "the provider was never entered");
 }
 
+/// A program's second `bind` met AFD busy with its first and got STATUS_DEVICE_BUSY (#1181).
+#[test]
+fn every_request_a_caller_makes_on_an_open_file_may_wait_for_a_lane() {
+    for major in 0..major::IO_MAJOR_FUNCTION_COUNT as u8 {
+        assert!(ExternalFileIrpDispatchPolicy::for_file_request(major).targets_open_file(),
+            "major {major:#x} is refused when its driver is busy");
+    }
+    for policy in [ExternalFileIrpDispatchPolicy::ReadAtDevice,
+        ExternalFileIrpDispatchPolicy::DeviceControlAtDevice,
+        ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
+        ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice,
+        ExternalFileIrpDispatchPolicy::ScsiAtDevice,
+        ExternalFileIrpDispatchPolicy::TdiAtDevice] {
+        assert!(!policy.targets_open_file(), "{policy:?} has its own retry owner");
+    }
+}
+
 /// No driver touched the caller's buffer, so what the request holds is already the output.
 #[test]
 fn a_nonbuffered_control_cancelled_before_admission_returns_the_callers_own_bytes() {

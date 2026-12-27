@@ -38,3 +38,13 @@ fn a_pended_completion_cannot_stop_the_system_with_its_count() {
     assert!(!DELIVERY.contains("terminal File output exceeds delivery target"));
     assert!(DELIVERY.contains("completed_output_len("));
 }
+
+/// The queue for a busy driver takes every request a caller makes on a File, not one policy.
+#[test]
+fn a_busy_driver_never_becomes_the_status_of_a_callers_device_control() {
+    let owners = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+    let queued = owners.split_once("row(id).queue_not_admitted = admission == Admission::Queue")
+        .expect("queue decision").1.split_once(';').unwrap().0;
+    assert!(queued.contains("policy.targets_open_file()"),
+        "RED: a device control on a busy driver fails with STATUS_DEVICE_BUSY");
+}

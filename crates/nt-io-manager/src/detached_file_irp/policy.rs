@@ -40,6 +40,12 @@ impl ExternalFileIrpDispatchPolicy {
         }
     }
 
+    /// Whether the request is a caller's own on an open File. Only such a request may wait for
+    /// a lane: its caller waits for the terminal, and no refusal of the lane is its status.
+    pub const fn targets_open_file(self) -> bool {
+        matches!(self, Self::File | Self::FileDeviceControl)
+    }
+
     pub const fn output_capture(self) -> ExternalFileIrpOutputCapture {
         match self {
             Self::File | Self::ReadAtDevice => ExternalFileIrpOutputCapture::Information,
