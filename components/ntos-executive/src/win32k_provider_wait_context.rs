@@ -289,9 +289,20 @@ impl ProviderWaitContext {
         }
     }
 
+    /// Take the shared page's header back and restore this caller. Root has resumed this wait,
+    /// so the page belongs to its call again.
     pub(super) unsafe fn restore(self) -> bool {
         match self {
             Self::Hosted(context) => restore_user_callback_request_context(context),
+            Self::Kernel { .. } => self.restore_execution(),
+        }
+    }
+
+    /// Restore this caller only. A nested call has returned, but the shared page is still its
+    /// own until root has received its completion (#1279).
+    pub(super) unsafe fn restore_execution(self) -> bool {
+        match self {
+            Self::Hosted(context) => restore_user_callback_execution_context(context, false),
             Self::Kernel {
                 activation,
                 owner,

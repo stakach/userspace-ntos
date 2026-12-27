@@ -7111,7 +7111,8 @@ unsafe fn provider_wait_rendezvous(
                     sel: read_volatile((WIN32K_SHARED_VADDR + SH_REQ_SSN) as *const u64),
                     drv: 0,
                 });
-                if !wait_context.restore() {
+                // The page keeps the nested call's header until root has its completion.
+                if !wait_context.restore_execution() {
                     park();
                 }
                 identity_trace::trace_identity_switch(
@@ -9048,7 +9049,8 @@ fn lpc_request_wait_reply_retained(
                         sel: read_volatile((WIN32K_SHARED_VADDR + SH_REQ_SSN) as *const u64),
                         drv: 0,
                     });
-                    if !restore_user_callback_request_context(wait_context) {
+                    // The page keeps the nested call's header until root has its completion.
+                    if !restore_user_callback_execution_context(wait_context, false) {
                         return STATUS_INVALID_PARAMETER_I32;
                     }
                     identity_trace::trace_identity_switch(b"lpc-wait-nested-return",
@@ -15784,7 +15786,9 @@ extern "win64" fn s_ke_user_mode_callback_rendezvous(
                         sel: read_volatile((WIN32K_SHARED_VADDR + SH_REQ_SSN) as *const u64),
                         drv: 0,
                     });
-                    if !restore_user_callback_request_context(callback_request_context) {
+                    // The page keeps the nested call's header until root has its completion;
+                    // root writes this callback's reply header before it resumes this lane.
+                    if !restore_user_callback_execution_context(callback_request_context, false) {
                         return 0xC000_000Du32 as i32;
                     }
                     identity_trace::trace_identity_switch(b"callback-nested-return",
