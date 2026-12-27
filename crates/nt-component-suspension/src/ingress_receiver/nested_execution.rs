@@ -96,6 +96,14 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
     }
 
+    /// Whether a restore of this parent would pass the order: nothing runs, and no newer parent
+    /// is on the root stack. The parent under which this is asked is one of those.
+    pub fn nested_restore_turn(&self, scope: &NestedExecutionScope) -> bool {
+        self.validate_receive_scope(scope).is_ok()
+            && !self.execution_busy()
+            && !self.newer_nested_execution(scope)
+    }
+
     /// Take a parked parent out of the newest-first order. Its frames have left the root stack
     /// and a ticket brings it back later, so no older parent sits below it. Older parents must
     /// not wait for it: the work it waits for may need one of them (#1196). The mark ends when
