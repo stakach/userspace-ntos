@@ -83,6 +83,16 @@ impl SehLease {
         Some(Self { slot, route, dispatch, pump: SehPump::new() })
     }
 
+    /// Whether a resume of exactly this dispatch could not claim a slot now. Reads only.
+    pub(super) fn busy(route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64) -> bool {
+        let slots = unsafe { &*core::ptr::addr_of!(RETAINED) };
+        match slots.iter().flatten().find(|record| record.route == route) {
+            Some(record) => record.dispatch != dispatch || record.reply != reply
+                || record.pump.is_none(),
+            None => slots.iter().all(Option::is_some),
+        }
+    }
+
     pub(super) fn finish(&mut self, channel: &PumpChannel, reply: u64, suspended: bool) -> bool {
         let slots = unsafe { &mut *core::ptr::addr_of_mut!(RETAINED) };
         let Some(record) = slots.get_mut(self.slot).and_then(Option::as_mut) else {

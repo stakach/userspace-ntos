@@ -99,7 +99,7 @@ mod writable_fs {{ pub mod volume_owner {{
     pub fn owns_volume() -> bool {{ crate::OWNS_VOLUME.load(crate::Ordering::SeqCst) }}
 }} }}
 mod executive_ingress {{
-    pub enum AutonomousServiceProgress {{ Idle, Progressed, ParentRetained(u64) }}
+    pub enum AutonomousServiceProgress {{ Idle, Progressed, RootRetained, ParentRetained(u64) }}
 }}
 mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
     pub unsafe fn service_autonomous() -> Result<crate::executive_ingress::AutonomousServiceProgress, ()> {{

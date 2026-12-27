@@ -162,7 +162,7 @@ mod executive_ingress {
     use super::*;
     pub(crate) use super::ReceiveScope;
     pub enum ReceiveOutcome { Empty, HeldRootCall, Message(Received), RetainedFailure(()),
-        AutonomousContained, RetainedZwWaitReady(ReceiveScope), AutonomousRootRetained(()),
+        AutonomousContained, RetainedZwWaitReady(ReceiveScope),
         PageBusy(()), OuterBoundary(()) }
     pub fn handles(_:u64)->bool{true}
     pub unsafe fn receive_waiting(_:u64,_:bool,scope:ReceiveScope)->ReceiveOutcome{

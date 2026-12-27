@@ -1380,6 +1380,16 @@ pub(crate) unsafe fn retain_child_work_parent(
     Ok(claim_refused(handle))
 }
 
+/// Take a kept parent whose frames have left the root stack out of the newest-first restore
+/// order, so that older parents need not wait for it (#1196).
+pub(crate) unsafe fn leave_restore_order(ticket: NestedRestoreTicket) -> Result<(), Error> {
+    let parent = (&*core::ptr::addr_of!(PARENTS)).get(ticket.index).and_then(Option::as_ref)
+        .filter(|parent| ticket_matches(ticket, parent) && parent.physical.held())
+        .ok_or(Error::Admission)?;
+    lanes().leave_nested_order(parent.scope.as_ref().ok_or(Error::Admission)?)
+        .map_err(|_| Error::Admission)
+}
+
 /// Both child work and scheduler service first name the same retained physical row. The
 /// transfer is pure; only its caller decides which continuation owns the resulting ticket.
 unsafe fn retain_parked_parent_for_restore(
