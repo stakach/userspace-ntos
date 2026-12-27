@@ -255,6 +255,76 @@ class StartNullRebaselineTests(unittest.TestCase):
             self.assertLess(clock[0], 65)
             self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
 
+    def replay_busy_then_repaint(self, root, scenes, *, sample_seconds=0.9):
+        """KVM 52049651714: Explorer drew its Start button while its busy ring was shown.
+
+        `scenes` names what every aim after the ring shows: the arrow over a scene the
+        neutral frame of that epoch does not hold is unmeasurable.
+        """
+        target = (28, 743)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [
+                                   {"verified_click": list(target)}],
+                                   "wait_seconds": 60}]})
+        clock, inputs, captures, aims = [0.0], [], [], [0]
+        shown = {}
+
+        def perform(batches):
+            inputs.extend(event for events, _pause in batches for event in events)
+            clock[0] += max(0.001, sum(pause for _events, pause in batches) * 0.001)
+
+        def capture(name):
+            captures.append(name)
+            clock[0] += sample_seconds
+            if not name.endswith("-neutral.ppm"):
+                aims[0] += 1
+            scene = "bare" if not aims[0] else scenes(aims[0])
+            shown[name] = "bare" if scene == "busy" else scene
+            (root / name).write_text(scene)
+
+        def probe(before, after, _point):
+            digest = hashlib.sha256((root / after).read_bytes()).hexdigest()
+            if (root / after).read_text() == "busy":
+                return CursorProof((17, 732), after, digest, (22, 22), 0)
+            if shown[before] != shown[after]:
+                return CursorProof(None, after, digest)
+            return CursorProof(target, after, digest, (11, 21), 110)
+
+        runner = InteractionRunner(script, perform, capture, root / "interaction.jsonl",
+                                   clock=lambda: clock[0], cursor_probe=probe)
+        runner.last_capture = "prior.ppm"
+        return runner, script.steps[0], target, inputs, captures, clock
+
+    def test_a_repaint_under_the_busy_ring_reacquires_neutral(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, inputs, captures, clock = self.replay_busy_then_repaint(
+                root, lambda aim: "busy" if aim <= 22 else "start button")
+            self.assertTrue(runner._verified_click(step, target))
+            self.assertEqual(sum("-neutral.ppm" in name for name in captures), 2)
+            self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
+            self.assertLess(clock[0], 30)
+
+    def test_a_repaint_after_a_long_busy_ring_keeps_the_busy_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, inputs, _captures, clock = self.replay_busy_then_repaint(
+                root, lambda aim: "busy" if aim <= 60 else "start button")
+            self.assertTrue(runner._verified_click(step, target))
+            self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
+            self.assertLess(clock[0], 90)
+
+    def test_changing_scenes_after_the_busy_ring_never_press(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, inputs, captures, clock = self.replay_busy_then_repaint(
+                root, lambda aim: "busy" if aim <= 22 else f"scene {aim}")
+            with self.assertRaisesRegex(RuntimeError, "bounded time"):
+                runner._verified_click(step, target)
+            self.assertFalse(any("-rebaseline-" in name for name in captures))
+            self.assertFalse(any(event["type"] == "btn" for event in inputs))
+            self.assertLess(clock[0], 93)
+
 
 if __name__ == "__main__":
     unittest.main()

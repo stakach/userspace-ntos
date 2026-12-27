@@ -1426,7 +1426,8 @@ class InteractionRunner:
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
                         _rebaseline=0, _cursor_started_at=None,
-                        _cursor_budget=None, _samples_used=0, _settled_sha=None):
+                        _cursor_budget=None, _samples_used=0, _settled_sha=None,
+                        _busy_wait=False):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         if text_edit and self.text_cursor_probe is None:
@@ -1524,7 +1525,7 @@ class InteractionRunner:
         calibration = None
         reference_footprint = None
         low_gain = None
-        busy_wait = False
+        busy_wait = _busy_wait
         previous_aim = None
         measured_arrow = None
         allow_start_gap = False
@@ -1668,12 +1669,13 @@ class InteractionRunner:
                 last_off_target = None
                 missing_after_off_target = 0
             # The initial arrow can be lost if the console repaints between
-            # the neutral capture and the first aim. Require three null proofs
+            # the neutral capture and the first aim, or while the busy ring
+            # stood in for it. Require three null proofs
             # and two byte-identical, independently identified frames before
             # another neutral recapture, and never spend two on one settled scene.
             # Nothing in the old frames can authorize a correction or button.
             if (step.name == "start-menu" and _rebaseline < MAX_START_REPAINT_REBASELINES
-                    and not busy_wait and corrections == 0
+                    and corrections == 0
                     and proof.position is None and proof.footprint is None):
                 try:
                     current_sha = hashlib.sha256(
@@ -1700,7 +1702,8 @@ class InteractionRunner:
                             _cursor_started_at=aim_started_at,
                             _cursor_budget=settle_budget,
                             _samples_used=total_samples,
-                            _settled_sha=current_sha)
+                            _settled_sha=current_sha,
+                            _busy_wait=busy_wait)
                     previous_null_sha = current_sha
                 else:
                     initial_nulls = 0
