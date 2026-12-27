@@ -420,7 +420,7 @@ pub const NTDLL_BASE: u64 = 0x0000_0100_0080_0000;
 /// executive/rootserver image window: win32k must be able to attach client TEB/PEB/params frames at
 /// these exact VAs while continuing to execute host glue code. The older 0x51..0x55 image-band
 /// layout overlapped real rootserver text once the component spawner stopped hiding map errors.
-pub const HOSTED_CLIENT_ENV_BASE: u64 = 0x0000_0100_1600_0000;
+pub const HOSTED_CLIENT_ENV_BASE: u64 = nt_executive_layout::client::ENVIRONMENT.base;
 /// 64 KiB spacing keeps the historical main-thread layout shape while fitting all env pages in one
 /// dedicated page table.
 pub const SMSS_TRAMP_VA: u64 = HOSTED_CLIENT_ENV_BASE + 0x0004_0000;
@@ -520,8 +520,13 @@ pub const TP_WORKER_AUX_BADGE_BASE: u64 = 0x200;
 pub const TP_WORKER_EXEC_BASE: u64 = 0x0000_0100_13A0_0000;
 pub const TP_WORKER_EXEC_STRIDE: u64 = TP_WORKER_LAYOUT.stride();
 pub const TP_WORKER_ENV_SCRATCH_OFFSET: u64 = 0x0002_0000;
-pub const TP_WORKER_SLOT1_REGION_BASE: u64 = 0x0000_0100_13E0_0000;
-pub const TP_WORKER_SLOT0_REGION_BASE: u64 = TP_WORKER_SLOT1_REGION_BASE - TP_WORKER_EXEC_STRIDE;
+pub const TP_WORKER_SLOT0_REGION_BASE: u64 = nt_executive_layout::client::WORKER_LANES.base;
+pub const TP_WORKER_SLOT1_REGION_BASE: u64 = TP_WORKER_SLOT0_REGION_BASE + TP_WORKER_EXEC_STRIDE;
+const _: () = assert!(TP_WORKER_EXEC_STRIDE == nt_executive_layout::client::WORKER_LANE_STRIDE);
+const _: () = assert!(TP_WORKER_SLOT_COUNT == nt_executive_layout::WORKER_LANES_PER_PROCESS);
+const _: () = assert!(
+    HOSTED_CLIENT_ENV_BASE == nt_syscall_abi::NT_NATIVE_SEC_IMAGE_MAIN_TEB_VA
+);
 pub const TP_WORKER_STACK_BASE: u64 = TP_WORKER_SLOT0_REGION_BASE;
 pub const TP_WORKER_STACK_FRAMES: u64 = 16;
 pub const TP_WORKER_STACK_TOP: u64 = TP_WORKER_STACK_BASE + TP_WORKER_STACK_FRAMES * 0x1000;

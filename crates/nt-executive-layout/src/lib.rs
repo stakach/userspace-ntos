@@ -349,6 +349,30 @@ pub mod root {
     );
 }
 
+/// Bands of a hosted user process that lie among the addresses a driver host uses. A driver
+/// reaches its caller's memory at the caller's own addresses (#1180), so none of these may meet
+/// a [`component`] band.
+pub mod client {
+    use super::*;
+
+    /// Target lane of one thread after the main one: stack, IPC buffer, TEB and trampoline.
+    /// Every process has the same lanes, each in its own VSpace.
+    pub const WORKER_LANE_STRIDE: u64 = 0x4_0000;
+    pub const WORKER_LANES: Region = Region::new(
+        "client worker lanes",
+        0x0000_0100_157c_0000,
+        WORKER_LANES_PER_PROCESS as u64 * WORKER_LANE_STRIDE,
+    );
+    /// The main thread's TEB, the PEB, the process parameters and the trampoline, in one page
+    /// table. ntdll's system call stubs name the main TEB's address, so it does not move.
+    pub const ENVIRONMENT: Region =
+        Region::new("client environment", 0x0000_0100_1600_0000, TABLE_SPAN);
+
+    /// Every such band, in ascending order.
+    pub const REGIONS: &[Region] = &[WORKER_LANES, ENVIRONMENT];
+    const _: () = assert!(is_ascending(REGIONS));
+}
+
 /// Bands of a spawned executive-image component's VSpace that are placed against its heap.
 pub mod component {
     use super::*;
@@ -363,11 +387,14 @@ pub mod component {
     pub const DRIVER_WORKERS: Region = Region::spanning(
         "driver worker lanes",
         0x0000_0100_1100_0000,
-        RESOURCE_WINDOWS.base,
+        client::WORKER_LANES.base / TABLE_SPAN * TABLE_SPAN,
     );
     /// Windows a driver host maps device resources into, one page table each.
-    pub const RESOURCE_WINDOWS: Region =
-        Region::spanning("device resource windows", 0x0000_0100_1600_0000, HEAP_BASE);
+    pub const RESOURCE_WINDOWS: Region = Region::spanning(
+        "device resource windows",
+        client::ENVIRONMENT.end(),
+        HEAP_BASE,
+    );
     /// The most a component heap may occupy.
     pub const HEAP: Region = Region::new(
         "component heap",
@@ -405,6 +432,7 @@ pub mod component {
     }
 
     const _: () = assert!(is_ascending(REGIONS));
+    const _: () = assert!(client::WORKER_LANES.end() <= client::ENVIRONMENT.base);
     const _: () = assert!(RESOURCE_WINDOWS.base.is_multiple_of(TABLE_SPAN));
     const _: () = assert!(SECTION_VIEWS.base.is_multiple_of(TABLE_SPAN));
 }

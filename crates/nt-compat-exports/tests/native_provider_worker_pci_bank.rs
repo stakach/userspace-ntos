@@ -82,6 +82,11 @@ const FSD_ARG_VADDR: u64 = 0x7000;
 const FSD_ARG_FRAMES: u64 = 1;
 const FSD_WORKER_VADDR: u64 = 0x1000_0000;
 const FSD_WORKER_STRIDE: u64 = 0x20_0000;
+mod nt_executive_layout { pub mod component {
+    pub struct Band;
+    impl Band { pub const fn end(&self) -> u64 { crate::FSD_WORKER_VADDR + 4 * crate::FSD_WORKER_STRIDE } }
+    pub const DRIVER_WORKERS: Band = Band;
+} }
 const FSD_WORKER_STACK_FRAMES: u64 = 32;
 // hosted_provider_export_lane::BANK_OFFSET = FSD_WORKER_KPCR_OFFSET + 0x6000.
 const FSD_WORKER_BANK_OFFSET: u64 = 0x43_000 + 0x6000;
@@ -220,6 +225,8 @@ fn main() {
         buffer, range, HOSTED_PCI_CONFIG_OP_READ, 0x44, 0x71),
         (STATUS_ACCESS_DENIED, 0), "a stale physical channel cannot project a bank");
 
+    assert_eq!(hosted_worker_component_base_for_slot(3), Some(FSD_WORKER_VADDR + 3 * FSD_WORKER_STRIDE));
+    assert_eq!(hosted_worker_component_base_for_slot(4), None, "a lane past the driver's band");
     let out_of_range = FSD_WORKER_VADDR + FSD_WORKER_BANK_OFFSET
         + FSD_SHARED_FRAMES * 0x1000 - 0x80;
     assert_eq!(service_hosted_driver_pci_config(&channel, 3u64 << 32,

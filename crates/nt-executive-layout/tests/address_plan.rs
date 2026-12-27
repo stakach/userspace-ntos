@@ -2,7 +2,7 @@
 //! agrees with it. A band that is moved or resized fails here before it reaches a boot.
 
 use nt_executive_layout::{
-    component, first_overlap, is_ascending, root, Region, COMPONENT_HEAP_MAX_FRAMES,
+    client, component, first_overlap, is_ascending, root, Region, COMPONENT_HEAP_MAX_FRAMES,
     DEMAND_SCRATCH_WINDOW, DYNAMIC_RUNTIME_STRIDE, HEAP_BASE, HOSTED_PROCESS_LIMIT, PAGE,
     PRIVATE_VM_LIMIT, ROOT_HEAP_RESERVATION_FRAMES, STATIC_PROCESS_COUNT, TABLE_SPAN,
     WORKER_LANES_PER_PROCESS, WORKER_MIRROR_STRIDE,
@@ -183,11 +183,11 @@ fn every_component_band_is_where_the_plan_says() {
         (
             &component::DRIVER_WORKERS,
             0x0100_1100_0000,
-            0x0100_1600_0000,
+            0x0100_1560_0000,
         ),
         (
             &component::RESOURCE_WINDOWS,
-            0x0100_1600_0000,
+            0x0100_1620_0000,
             0x0100_1e00_0000,
         ),
         (&component::HEAP, 0x0100_1e00_0000, 0x0100_2380_0000),
@@ -396,6 +396,26 @@ fn the_root_fault_supervisor_has_guarded_private_pages() {
     );
     assert!(slot.ipc.end() <= cell.end());
     assert_disjoint("root fault supervisor", &[slot.guard, slot.stack, slot.ipc]);
+}
+
+/// #1180: a driver follows its caller's pointers at the caller's addresses. A stack buffer or
+/// TEB inside a driver's band would show the driver its own memory instead.
+#[test]
+fn no_client_band_meets_a_driver_band() {
+    for client in client::REGIONS {
+        for driver in component::REGIONS {
+            assert!(
+                client.end() <= driver.base || driver.end() <= client.base,
+                "{} meets {}",
+                client.name,
+                driver.name
+            );
+        }
+        // Whole page tables, so no table holds both kinds of mapping.
+        let first = client.base / TABLE_SPAN * TABLE_SPAN;
+        assert!(!component::driver_owns(first), "{}", client.name);
+        assert!(component::in_shared_band(client.base), "{}", client.name);
+    }
 }
 
 /// A driver's caller has its main stack between the driver's fixed pages and its worker lanes,
