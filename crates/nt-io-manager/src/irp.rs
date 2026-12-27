@@ -430,6 +430,7 @@ pub enum IoParameters {
     DeviceControl(DeviceControlParameters),
     InternalDeviceControl(DeviceControlParameters),
     Scsi(crate::scsi_srb_transport::ScsiParameters),
+    Tdi(TdiParameters),
     FlushBuffers,
     Shutdown,
     QueryInformation(InformationParameters),
@@ -451,7 +452,27 @@ pub enum IoParameters {
     Unsupported,
 }
 
+/// A TDI request in the form of [`crate::tdi_image`]. The block is both input and output.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TdiParameters {
+    pub minor: u8,
+    pub image_len: u32,
+}
+
 impl IoParameters {
+    /// The minor code of the request's stack location.
+    pub fn minor(&self) -> u8 {
+        match self {
+            IoParameters::Pnp(p) => p.minor,
+            IoParameters::Power(p) => p.minor(),
+            IoParameters::LockControl(p) => p.minor,
+            IoParameters::NotifyDirectory(_) => crate::IRP_MN_NOTIFY_CHANGE_DIRECTORY,
+            IoParameters::QueryDirectory(_) => crate::IRP_MN_QUERY_DIRECTORY,
+            IoParameters::Tdi(p) => p.minor,
+            _ => 0,
+        }
+    }
+
     /// The input/output extents represented inside a buffered SystemBuffer for
     /// normal I/O Manager request builders.
     pub fn buffered_lengths(&self, system_buffer_len: usize) -> (u32, u32) {
@@ -466,6 +487,7 @@ impl IoParameters {
                 let transfer = p.data_length.saturating_add(u32::from(p.sense_length));
                 (transfer.min(cap), transfer.saturating_add(64 + 0x58).min(cap))
             }
+            IoParameters::Tdi(p) => (p.image_len.min(cap), p.image_len.min(cap)),
             IoParameters::QueryInformation(p) => (0, p.length.min(cap)),
             IoParameters::SetInformation(p) => (p.length.min(cap), 0),
             IoParameters::QueryEa(p) => (p.ea_list_length.min(cap), p.length.min(cap)),

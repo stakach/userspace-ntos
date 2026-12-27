@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, restart]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, restart]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice
@@ -443,6 +443,7 @@ jobs:
               filebasic) interact_args=(--interact scripts/kvm_filebasic_interaction_steps.json) ;;
               class-output) interact_args=(--interact scripts/kvm_class_output_interaction_steps.json) ;;
               loopback-ping) interact_args=(--interact scripts/kvm_loopback_ping_interaction_steps.json) ;;
+              gateway-ping) interact_args=(--interact scripts/kvm_gateway_ping_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac
@@ -471,11 +472,15 @@ jobs:
               exit "$boot_status"
             fi
             boot1_status=$boot_status
-            for path in native-kvm-smoke.log native-kvm-qemu-stderr.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-phase-timing.jsonl native-kvm-log-times.txt native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
+            for path in native-kvm-smoke.log native-kvm-qemu-stderr.log native-kvm-smoke.ppm native-kvm-qemu-int-tail.log native-kvm-guest-reset-state.json native-kvm-stall-state.json native-kvm-volume-dispatch-state.json native-kvm-cpu-samples.jsonl native-kvm-blockstats.jsonl native-kvm-network.pcap native-kvm-phase-timing.jsonl native-kvm-log-times.txt native-kvm-stationary.txt native-kvm-post-setup-idle.txt native-kvm-verdict.json native-kvm-bound-reached.txt; do
               if [ -f "$path" ]; then
                 cp "$path" "${path%.*}-boot1.${path##*.}"
               fi
             done
+            # Boot 2 may fail too, and would overwrite the memory that boot 1 left.
+            if [ -f native-kvm-guest-memory.zst ]; then
+              mv native-kvm-guest-memory.zst native-kvm-guest-memory-boot1.zst
+            fi
             # Boot 2 must earn its own desktop evidence.
             rm -f native-kvm-post-setup-idle.txt native-kvm-stationary.txt native-kvm-verdict.json native-kvm-bound-reached.txt
             # The second boot clears interaction evidence, so keep the first boot's apart.
@@ -604,11 +609,11 @@ jobs:
             native-kvm-cpu-profile-kernel.nm native-kvm-cpu-profile-executive.nm \
             | tee native-kvm-cpu-profile-report.txt
       - name: Upload the guest memory of a failed interaction
-        if: always() && hashFiles('native-kvm-guest-memory.zst') != ''
+        if: always() && hashFiles('native-kvm-guest-memory*.zst') != ''
         uses: actions/upload-artifact@v4
         with:
           name: native-kvm-guest-memory
-          path: native-kvm-guest-memory.zst
+          path: native-kvm-guest-memory*.zst
           compression-level: 0
           retention-days: 7
       - name: Upload native build and startup evidence
@@ -650,6 +655,8 @@ jobs:
             native-kvm-cpu-profile-executive.nm
             native-kvm-blockstats.jsonl
             native-kvm-blockstats-boot1.jsonl
+            native-kvm-network.pcap
+            native-kvm-network-boot1.pcap
             native-kvm-phase-timing.jsonl
             native-kvm-phase-timing-boot1.jsonl
             native-kvm-log-times.txt

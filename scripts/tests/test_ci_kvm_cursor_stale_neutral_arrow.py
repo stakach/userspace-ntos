@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from scripts.ci_kvm_cursor import prove_cursor_position
-from scripts.ci_kvm_interaction import InteractionRunner, parse_script
+from scripts.ci_kvm_interaction import BUSY_CURSOR_SETTLE_SECONDS, InteractionRunner, parse_script
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "start_stale_neutral_47573413935"
@@ -90,7 +90,7 @@ class StaleNeutralArrowTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "bounded time"):
                 runner._verified_click(script.steps[0], TARGET)
             self.assertGreater(len(aims), 37)
-            self.assertLessEqual(clock[0], 91)
+            self.assertLessEqual(clock[0], BUSY_CURSOR_SETTLE_SECONDS + 1)
             self.assertEqual(buttons, [])
             receipts = [json.loads(line) for line in (root / "interaction.jsonl").read_text().splitlines()]
             self.assertGreater(sum(entry.get("busy_wait", False) for entry in receipts), 0)

@@ -15,7 +15,7 @@ import unittest
 
 from scripts.ci_kvm_cursor import (SEARCH_RADIUS, CursorProof, cursor_is_at_target,
                                    prove_cursor_position, read_ppm)
-from scripts.ci_kvm_interaction import (InteractionRunner, neutral_cursor_point,
+from scripts.ci_kvm_interaction import (BUSY_CURSOR_SETTLE_SECONDS, InteractionRunner, neutral_cursor_point,
                                         parse_script)
 
 
@@ -234,7 +234,7 @@ class BusyAfterRebaselineTests(unittest.TestCase):
                                  for entry in receipts), 1)
             self.assertEqual(len(rebaseline_aims), 42)
             self.assertGreater(clock[0], 30)
-            self.assertLessEqual(clock[0], 91)
+            self.assertLessEqual(clock[0], BUSY_CURSOR_SETTLE_SECONDS + 1)
             self.assertEqual(sum(entry.get("busy_wait", False) for entry in receipts), 40)
             buttons = [index for index, batches in enumerate(inputs)
                        if any(event["type"] == "btn" for events, _pause in batches
@@ -265,7 +265,7 @@ class BusyAfterRebaselineTests(unittest.TestCase):
                 clock, inputs)
             with self.assertRaisesRegex(RuntimeError, "bounded"):
                 runner._verified_click(step, TARGET)
-            self.assertLessEqual(clock[0], 91)
+            self.assertLessEqual(clock[0], BUSY_CURSOR_SETTLE_SECONDS + 1)
             self.assertFalse(any(event["type"] == "btn" for batches in inputs
                                  for events, _pause in batches for event in events))
 

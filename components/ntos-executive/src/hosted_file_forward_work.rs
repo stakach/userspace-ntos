@@ -65,6 +65,9 @@ struct Work<S> {
     source_published: bool,
     source_released: bool,
     initial_status: Option<i32>,
+    /// The source called `IoCancelIrp`. The provider is told on this row's own turn.
+    cancel_due: bool,
+    /// The provider was told.
     cancel_requested: bool,
     ack: Option<RetainedAck>,
 }
@@ -215,6 +218,7 @@ pub(super) unsafe fn submit<S: FileForwardSource>(
         source_published: false,
         source_released: false,
         initial_status: None,
+        cancel_due: false,
         cancel_requested: false,
         ack: None,
     };
@@ -236,6 +240,10 @@ pub(super) unsafe fn submit<S: FileForwardSource>(
         return Some(INSUFFICIENT_RESOURCES);
     }
     None
+}
+
+fn is_error(status: i32) -> bool {
+    status as u32 >> 30 == 3
 }
 
 fn free_row<S>(table: &Forwards<S>) -> Option<usize> {
@@ -296,9 +304,12 @@ impl<S: FileForwardSource> Work<S> {
         self.entered && self.terminal.is_none()
     }
 
+    /// Only looks. Root asks this at every pump, for as long as the request waits.
     unsafe fn terminal_known(&self) -> bool {
         self.terminal.is_some()
-            || self.canonical_irp.is_some_and(|irp| completed_irp_exact(irp.raw()).is_some())
+            || self
+                .canonical_irp
+                .is_some_and(|irp| nested_file_irp_completion_ready_exact(irp.raw()))
     }
 
     unsafe fn completion_lane_ready(&self) -> bool {
@@ -326,7 +337,10 @@ impl<S: FileForwardSource> Work<S> {
             if self.origin.completed() || self.origin.held() && self.source.completion_finished() {
                 return true;
             }
-            return self.completion_lane_ready() && self.terminal_known();
+            if self.cancel_due && !self.cancel_requested && self.outstanding() {
+                return true;
+            }
+            return self.terminal_known() && self.completion_lane_ready();
         }
         if self.origin.reply_entered {
             return false;
@@ -385,14 +399,29 @@ impl<S: FileForwardSource> Work<S> {
 
     /// The terminal the source gets for what the provider reported.
     fn terminal(&self, status: i32, information: u64, mut output: Vec<u8>) -> Terminal {
-        let returned = self.source.returned_bytes(information);
-        match returned.filter(|bytes| *bytes <= output.len()) {
-            Some(bytes) if status as u32 != STATUS_PENDING => {
+        match self.source.returned_bytes(information) {
+            _ if status as u32 == STATUS_PENDING => Terminal::invalid(),
+            Some(bytes) if bytes <= output.len() => {
                 output.truncate(bytes);
+                Terminal { status, information, output }
+            }
+            // The request failed before the provider could write anything.
+            Some(_) if is_error(status) && output.is_empty() => {
                 Terminal { status, information, output }
             }
             _ => Terminal::invalid(),
         }
+    }
+
+    /// Tell the provider once that its request is no longer wanted.
+    unsafe fn cancel_provider(&mut self) {
+        if self.cancel_requested {
+            return;
+        }
+        if let Some(irp) = self.canonical_irp {
+            let _ = cancel_irp_if_pending(irp.raw());
+        }
+        self.cancel_requested = true;
     }
 
     unsafe fn dispatch_provider(&mut self, handler: *mut ExecNtHandler) {
@@ -466,7 +495,9 @@ impl<S: FileForwardSource> Work<S> {
                 0,
                 &mut output,
             ));
-            if copied != Ok(length) {
+            if copied == Ok(0) && is_error(completion.status as i32) {
+                output.clear();
+            } else if copied != Ok(length) {
                 return;
             }
         }
@@ -546,12 +577,7 @@ impl<S: FileForwardSource> Work<S> {
         if !self.origin.release_prepared() {
             return false;
         }
-        if !self.cancel_requested {
-            if let Some(irp) = self.canonical_irp {
-                let _ = cancel_irp_if_pending(irp.raw());
-            }
-            self.cancel_requested = true;
-        }
+        self.cancel_provider();
         self.poll_provider();
         let finished = self.source_released || self.source.completion_finished();
         self.retire_after_terminal(!finished) && self.origin.retire_receipt()
@@ -565,6 +591,10 @@ impl<S: FileForwardSource> Work<S> {
             return false;
         }
         self.poll_provider();
+        if self.cancel_due && self.outstanding() {
+            self.cancel_provider();
+            self.poll_provider();
+        }
         if self.terminal.is_none() {
             return false;
         }
@@ -653,7 +683,8 @@ impl<S: FileForwardSource> Work<S> {
     unsafe fn reply_to_source(&mut self) -> bool {
         let Some(status) = self.initial_status else { return false };
         self.poll_provider();
-        let disposition = if status as u32 == STATUS_PENDING {
+        let finished_early = self.terminal.is_some() && self.source.always_pends();
+        let disposition = if status as u32 == STATUS_PENDING || finished_early {
             HostedForwardDispatchReply::Pending
         } else {
             if !self.origin.release_prepared() {
@@ -669,6 +700,10 @@ impl<S: FileForwardSource> Work<S> {
             }
         };
         self.origin.reply_dispatch(disposition, self.source_published);
+        if self.outstanding() && self.source.always_pends() {
+            // The terminal takes a lane that is free then.
+            let _ = self.origin.release_prepared();
+        }
         false
     }
 }
@@ -792,6 +827,29 @@ pub(super) unsafe fn acknowledge_held<S: FileForwardSource>(
         .unwrap_or(STATUS_SUCCESS)
 }
 
+/// The source no longer wants a request that it passed on. Whether the provider still had it.
+unsafe fn cancel<S: FileForwardSource>(
+    ch: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    caller_badge: u64,
+    source_irp: u64,
+) -> Result<bool, i32> {
+    let (_, source_instance) =
+        instance_for_pump_channel(ch, reply_cap).ok_or(STATUS_INVALID_HANDLE)?;
+    hosted_driver_pump_caller_tcb(ch, reply_cap, caller_badge).ok_or(STATUS_INVALID_HANDLE)?;
+    let Some(index) = source_row::<S>(source_instance, source_irp, None) else {
+        return Ok(false);
+    };
+    let Some(work) = forwards::<S>().work[index].as_mut() else {
+        return Ok(false);
+    };
+    if !work.outstanding() || work.cancel_due {
+        return Ok(false);
+    }
+    work.cancel_due = true;
+    Ok(true)
+}
+
 /// The source completed its IRP inline. `None` keeps this Call until the row has retired.
 pub(super) unsafe fn acknowledge<S: FileForwardSource>(
     ch: &crate::spawn_hosts::PumpChannel,
@@ -852,6 +910,12 @@ pub(super) unsafe fn service<S: FileForwardSource>(
         2 if irp == 0 => acknowledge::<S>(ch, reply_cap, badge, address)?,
         3 => arm_pending::<S>(ch, reply_cap, badge, address, irp),
         4 => acknowledge_held::<S>(ch, reply_cap, badge, address, irp),
+        5 if irp == 0 => {
+            return Some(match cancel::<S>(ch, reply_cap, badge, address) {
+                Ok(cancelled) => (STATUS_SUCCESS, cancelled),
+                Err(status) => (status, false),
+            });
+        }
         _ => STATUS_INVALID_PARAMETER,
     };
     Some((status, false))

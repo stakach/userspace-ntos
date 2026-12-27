@@ -61,8 +61,8 @@ CURSOR_REBASELINE_MISSES = 3
 # Explorer may show its animated busy ring at the desktop or Start target before
 # the first arrow, or after a measured arrow. Extend only passive observation;
 # no movement or button is allowed until two fresh arrow receipts recover.
-BUSY_CURSOR_SETTLE_SECONDS = 90
-BUSY_CURSOR_MAX_SAMPLES = 128
+BUSY_CURSOR_SETTLE_SECONDS = 180
+BUSY_CURSOR_MAX_SAMPLES = 256
 # A pinned corner and two stable arrow receipts can measure a consistently low
 # guest gain. Only that mode sends larger staged movement, still remeasuring
 # after every stage and bounding the predicted guest movement to 128 pixels.

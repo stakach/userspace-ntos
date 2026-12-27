@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts.ci_kvm_interaction import (
+    BUSY_CURSOR_SETTLE_SECONDS,
     DEFAULT_SCRIPT, START_CONSOLE_TITLE, InteractionRunner, Script, action_batches, chord_batches,
     held_click_batches, load_script,
     measured_low_gain, neutral_batches, neutral_cursor_point, parse_script, pointer_batches, relative_deltas,
@@ -3931,8 +3932,8 @@ class InteractionRunnerTests(unittest.TestCase):
 
     def test_verified_click_post_busy_spinner_and_ambiguous_frames_never_press(self):
         cases = {
-            "spinner": [((920, 85), (21, 16), 0)] * 120,
-            "ambiguous": [(None, None, 0)] * 120,
+            "spinner": [((920, 85), (21, 16), 0)] * 240,
+            "ambiguous": [(None, None, 0)] * 240,
         }
         for name, recovery in cases.items():
             with self.subTest(name=name):
@@ -3942,7 +3943,7 @@ class InteractionRunnerTests(unittest.TestCase):
                 self.assertTrue(runner.halted)
                 self.assertEqual(runner.last_failure["error"],
                                  "guest cursor did not settle within bounded time")
-                self.assertGreaterEqual(self.clock.now - aim_started, 90)
+                self.assertGreaterEqual(self.clock.now - aim_started, BUSY_CURSOR_SETTLE_SECONDS)
                 self.assertFalse(any(event["type"] == "btn"
                                      for _count, _at, batches in actions
                                      for events, _pause in batches for event in events))

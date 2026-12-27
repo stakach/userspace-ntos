@@ -90,6 +90,82 @@ impl SourcePoolMemory {
     }
 }
 
+/// All the memory in which a driver may keep what a request points to: its pool, its image and
+/// data, the stacks of its threads, and the pages of a caller that it has locked.
+pub(super) struct SourceDriverMemory<'a> {
+    pool: &'a SourcePoolMemory,
+    instance_index: usize,
+}
+
+impl<'a> SourceDriverMemory<'a> {
+    pub(super) fn new(pool: &'a SourcePoolMemory, instance_index: usize) -> Self {
+        Self { pool, instance_index }
+    }
+
+    fn exec(&self, address: u64, length: usize) -> Option<u64> {
+        let pool = FSD_POOL_VADDR..FSD_POOL_VADDR + FSD_POOL_FRAMES * 0x1000;
+        if pool.contains(&address) {
+            return self.pool.allocation_exec(address, length);
+        }
+        let length = u64::try_from(length).ok().filter(|length| *length != 0)?;
+        hosted_driver_wait_array_exec_va(
+            self.instance_index, self.pool.source, None, address, length,
+        )
+    }
+
+    fn is_locked_page(address: u64) -> bool {
+        use nt_executive_layout::component::LOCKED_PAGES;
+        (LOCKED_PAGES.base..LOCKED_PAGES.end()).contains(&address)
+    }
+
+    fn domain(&self) -> HostedDomainIdentity {
+        HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(self.pool.source.hosted_domain_id),
+            cookie: self.pool.source.hosted_domain_cookie,
+        }
+    }
+}
+
+impl nt_io_manager::tdi_request::SenderMemory for SourceDriverMemory<'_> {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> bool {
+        if Self::is_locked_page(address) {
+            let to = bytes.as_mut_ptr();
+            return unsafe {
+                locked_pages::transfer(self.domain(), address, bytes.len(), false, |exec, at, n| {
+                    core::ptr::copy_nonoverlapping(exec as *const u8, to.add(at), n)
+                })
+            };
+        }
+        let Some(exec) = self.exec(address, bytes.len()) else {
+            return false;
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(exec as *const u8, bytes.as_mut_ptr(), bytes.len());
+        }
+        true
+    }
+}
+
+impl nt_io_manager::tdi_request::SenderMemoryMut for SourceDriverMemory<'_> {
+    fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        if Self::is_locked_page(address) {
+            let from = bytes.as_ptr();
+            return unsafe {
+                locked_pages::transfer(self.domain(), address, bytes.len(), true, |exec, at, n| {
+                    core::ptr::copy_nonoverlapping(from.add(at), exec as *mut u8, n)
+                })
+            };
+        }
+        let Some(exec) = self.exec(address, bytes.len()) else {
+            return false;
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), exec as *mut u8, bytes.len());
+        }
+        true
+    }
+}
+
 impl ClientMemory for SourcePoolMemory {
     fn read(&self, address: u64, dst: &mut [u8]) -> bool {
         let Some(exec) = self.allocation_exec(address, dst.len()) else {

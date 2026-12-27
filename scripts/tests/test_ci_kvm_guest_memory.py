@@ -44,6 +44,14 @@ class GuestMemoryTests(unittest.TestCase):
                 self.assertFalse(save_guest_memory(pathlib.Path("memory"), kept, run))
                 self.assertFalse(kept.exists())
 
+    def test_the_workflow_keeps_the_memory_of_both_boots(self):
+        workflow = (pathlib.Path(__file__).resolve().parents[2]
+                    / ".github/workflows/native-kvm-smoke.yml").read_text()
+        kept_apart = workflow.index(
+            "mv native-kvm-guest-memory.zst native-kvm-guest-memory-boot1.zst")
+        self.assertLess(kept_apart, workflow.index("boot2_args=()"))
+        self.assertIn("path: native-kvm-guest-memory*.zst", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

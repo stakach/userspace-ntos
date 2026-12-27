@@ -93,6 +93,24 @@ pub fn partial_mdl_range(
 
 // --- MdlFlags bits (WDK) -----------------------------------------------------
 
+/// The kernel address and length of the buffer that one MDL describes. A chain has several
+/// buffers, so it has no answer here.
+pub fn described_buffer(mdl: &[u8; MDL_SIZE]) -> Option<(u64, u32)> {
+    let at = |offset: u64| u64::from_le_bytes(core::array::from_fn(|i| mdl[offset as usize + i]));
+    if at(MDL_OFF_NEXT) != 0 {
+        return None;
+    }
+    let flags = (at(MDL_OFF_SIZE) >> 16) as i16;
+    let counts = at(MDL_OFF_BYTE_COUNT);
+    let (length, offset) = (counts as u32, counts >> 32);
+    let address = if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0 {
+        at(MDL_OFF_MAPPED_SYSTEM_VA)
+    } else {
+        at(MDL_OFF_START_VA).checked_add(offset)?
+    };
+    Some((address, length))
+}
+
 pub const MDL_MAPPED_TO_SYSTEM_VA: i16 = 0x0001;
 pub const MDL_SOURCE_IS_NONPAGED_POOL: i16 = 0x0004;
 pub const MDL_PAGES_LOCKED: i16 = 0x0002;
@@ -706,6 +724,26 @@ impl MdlRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_mdl_describes_one_buffer() {
+        let mut mdl = [0; MDL_SIZE];
+        let mut set = |offset: u64, bytes: &[u8]| {
+            mdl[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            mdl
+        };
+        set(MDL_OFF_START_VA, &0x7000u64.to_le_bytes());
+        set(MDL_OFF_BYTE_OFFSET, &0x123u32.to_le_bytes());
+        let locked = set(MDL_OFF_BYTE_COUNT, &0x2000u32.to_le_bytes());
+        assert_eq!(described_buffer(&locked), Some((0x7123, 0x2000)));
+        set(MDL_OFF_MAPPED_SYSTEM_VA, &0x9_0123u64.to_le_bytes());
+        for flag in [MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL] {
+            let mapped = set(MDL_OFF_FLAGS, &(flag | MDL_PAGES_LOCKED).to_le_bytes());
+            assert_eq!(described_buffer(&mapped), Some((0x9_0123, 0x2000)));
+        }
+        let chained = set(MDL_OFF_NEXT, &0x5000u64.to_le_bytes());
+        assert_eq!(described_buffer(&chained), None);
+    }
 
     /// The pool block generation backing the MDLs of tests that never reuse an address.
     const STORAGE: u64 = 1;

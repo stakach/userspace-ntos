@@ -125,7 +125,7 @@ class StartDispatchRunnerTests(unittest.TestCase):
         self.assertEqual(elapsed, 62)
 
     def test_slow_busy_cursor_recovery_consumes_the_same_aim_budget(self):
-        runner, elapsed = self.run_start(aim_seconds=80)
+        runner, elapsed = self.run_start(aim_seconds=170)
         self.assertTrue(runner.halted)
         self.assertEqual(elapsed, 70)
 

@@ -49,6 +49,17 @@ pub(crate) fn validate_external_parameter_layout(
                 || !stack_flags.is_empty()
             { return Err(NtStatus::INVALID_PARAMETER); }
         }
+        IoParameters::Tdi(parameters) => {
+            if major != nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+                || parameters.minor == 0
+                || input_len != parameters.image_len
+                || output_len != parameters.image_len
+                || system_buffer_len != parameters.image_len as usize
+                || !stack_flags.is_empty()
+            {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+        }
         IoParameters::Pnp(parameters) => {
             let expected_input = parameters.input_len();
             let expected_output = parameters.output_len();

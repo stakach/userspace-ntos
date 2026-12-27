@@ -199,3 +199,29 @@ fn completion_bank_is_part_of_the_worker_construction_not_an_append_after_sealin
             "the shared worker factory seals its resource owner; the completion bank must be captured and mapped inside that transaction, not appended through {forbidden}");
     }
 }
+
+/// The first slice captured the job's requestor, and the owner keeps it until the job completes.
+/// A later slice proves that exact row. A second capture is refused, which would leave the lane
+/// resumed with nothing to receive on it (KVM 52044831330).
+#[test]
+fn a_resumed_slice_proves_its_retained_requestor_before_the_lane_runs() {
+    let source = lane_source();
+    let calls = |name: &str| {
+        let function = source.items.iter().find_map(|item| match item {
+            syn::Item::Fn(function) if function.sig.ident == name => Some(function),
+            _ => None,
+        });
+        let mut visitor = Calls::default();
+        visitor.visit_item_fn(function.unwrap_or_else(|| panic!("{name}")));
+        visitor.0
+    };
+    let position = |calls: &[String], name: &str| calls.iter().position(|call| call == name);
+
+    for name in ["poll", "resume_scheduler_yield"] {
+        let calls = calls(name);
+        assert_eq!(position(&calls, "registry_caller"), None, "{name} captures a requestor again");
+        assert!(position(&calls, "retained_requestor").is_some(), "{name}: {calls:?}");
+    }
+    let calls = calls("poll");
+    assert!(position(&calls, "retained_requestor") < position(&calls, "resume_service"));
+}

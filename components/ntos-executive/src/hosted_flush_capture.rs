@@ -1,6 +1,8 @@
 //! A FLUSH_BUFFERS request that one hosted driver passes to another's device. It has no payload.
 
-use super::hosted_file_forward_source::{CaptureError, FileIrpSource, SourceFileIrp};
+use super::hosted_file_forward_source::{
+    CaptureError, FileIrpSource, SourceFile, SourceFileIrp,
+};
 use super::hosted_file_forward_work::Forwards;
 use super::hosted_forward_projection::{ForwardProjection, ForwardRequest, ForwardSource};
 use super::*;
@@ -39,8 +41,15 @@ impl ForwardProjection for CapturedSourceFlush {
         source_irp: u64,
         target_device: u64,
     ) -> Result<Self, CaptureError> {
-        SourceFileIrp::capture(source, source_irp, target_device, Self::MAJOR, |_, _, _| Ok(()))
-            .map(|(irp, ())| Self(irp))
+        SourceFileIrp::capture(
+            source,
+            source_irp,
+            target_device,
+            Self::MAJOR,
+            SourceFile::Original,
+            |_, _, _| Ok(()),
+        )
+        .map(|(irp, ())| Self(irp))
     }
 
     fn refusal_status(error: CaptureError) -> i32 {

@@ -243,6 +243,8 @@ pub enum WdmIoStackParameters {
     /// `IRP_MJ_SCSI` aliases internal device control (0x0f), but its parameter union is a
     /// single SRB pointer. Decode it only when the caller has authenticated a SCSI PDO route.
     Scsi { srb: u64 },
+    /// `Parameters` of a TDI request, whose layout depends on its minor code.
+    Tdi { parameters: [u8; crate::tdi_request::PARAMETERS_BYTES] },
     Wmi {
         provider_id: u64,
         data_path: u64,
@@ -782,6 +784,12 @@ pub fn write_wdm_io_stack_location(
                 return Err(WdmLayoutError::InvalidField);
             }
             put_u64(bytes, 0x08, srb);
+        }
+        WdmIoStackParameters::Tdi { parameters } => {
+            if init.major != nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL || init.minor == 0 {
+                return Err(WdmLayoutError::InvalidField);
+            }
+            bytes[0x08..0x28].copy_from_slice(&parameters);
         }
         WdmIoStackParameters::Wmi {
             provider_id,

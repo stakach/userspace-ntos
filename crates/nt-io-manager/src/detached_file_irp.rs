@@ -500,6 +500,13 @@ fn validate_buffers(
                 && u32::from_le_bytes(p.srb[0x10..0x14].try_into().unwrap()) == p.data_length
                 && p.srb[0x0b] == p.sense_length
         }
+        // A TDI request names the transport address or connection it is for.
+        IoParameters::Tdi(p) => {
+            request.major == major::IRP_MJ_INTERNAL_DEVICE_CONTROL
+                && request.file_id.is_some()
+                && input == p.image_len
+                && output == p.image_len
+        }
         IoParameters::QueryInformation(p) => {
             request.major == major::IRP_MJ_QUERY_INFORMATION && input == 0 && output == p.length
         }
@@ -609,7 +616,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             (&request.parameters, request.major),
             (IoParameters::DeviceControl(_), major::IRP_MJ_DEVICE_CONTROL)
                 | (
-                    IoParameters::InternalDeviceControl(_),
+                    IoParameters::InternalDeviceControl(_) | IoParameters::Tdi(_),
                     major::IRP_MJ_INTERNAL_DEVICE_CONTROL
                 )
         ) {

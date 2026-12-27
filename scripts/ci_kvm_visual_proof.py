@@ -108,7 +108,9 @@ ATTRIB_HELP_TAIL = re.compile(
     r"(?im)^Type ATTRIB without a parameter to display the attributes of all files\.[ \t]*$"
 )
 
-PING_REPLY = re.compile(r"(?im)^[ \t]*Reply from 127[.,]0[.,]0[.,]1[:;.]? +bytes=32\b")
+LOOPBACK_ADDRESS = "127.0.0.1"
+# QEMU's user network answers echo requests to its gateway itself.
+GATEWAY_ADDRESS = "10.0.2.2"
 # OCR can read the zero of `Lost 0 (0% loss)` as a letter or a symbol, but not as another digit.
 PING_NONE_LOST = re.compile(r"(?i)Sent *= *4[.,]? +Received *= *4[.,]? +Lost *=? *[0O@©] +\(")
 
@@ -130,9 +132,13 @@ def contains_ver_result(text):
     return command is not None and RESULT.search(text, command.end()) is not None
 
 
-def contains_loopback_ping(text):
-    """Require a reply from the loopback address and statistics without a lost packet."""
-    reply = PING_REPLY.search(text)
+def contains_ping(text, address):
+    """Require a reply from `address` and statistics without a lost packet.
+
+    OCR can move the address to a line of its own.
+    """
+    pattern = "[.,]".join(address.split("."))
+    reply = re.search(rf"(?im)^[ \t]*Reply from\s+{pattern}[:;.]? +bytes=32\b", text)
     return reply is not None and PING_NONE_LOST.search(text, reply.end()) is not None
 
 
@@ -1631,10 +1637,10 @@ def prove_ver_result(image):
                                "typed ver and response not both visible")
 
 
-def prove_loopback_ping(image):
-    """Require four answered echo requests to this machine's loopback address."""
-    return _prove_console_text(image, contains_loopback_ping, "ping",
-                               "answered ping of 127.0.0.1 not visible")
+def prove_ping(image, address):
+    """Require four answered echo requests to `address`."""
+    return _prove_console_text(image, lambda text: contains_ping(text, address), "ping",
+                               f"answered ping of {address} not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

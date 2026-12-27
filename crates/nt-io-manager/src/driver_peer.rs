@@ -156,7 +156,7 @@ fn build_dispatch_request(
             0,
             0,
         ),
-        crate::irp::IoParameters::Scsi(_) => (
+        crate::irp::IoParameters::Scsi(_) | crate::irp::IoParameters::Tdi(_) => (
             0,
             u32::try_from(ctx.system_buffer.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?,
             u32::try_from(ctx.system_buffer.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?,
@@ -346,7 +346,11 @@ fn build_dispatch_request(
         abi_size: core::mem::size_of::<IrpDispatchRequest>() as u16,
         major: irp.major,
         minor: irp.minor,
-        _reserved0: if scsi.is_some() { nt_io_abi::IRP_DISPATCH_SCSI_SRB } else { 0 },
+        _reserved0: match &irp.parameters {
+            crate::irp::IoParameters::Scsi(_) => nt_io_abi::IRP_DISPATCH_SCSI_SRB,
+            crate::irp::IoParameters::Tdi(_) => nt_io_abi::IRP_DISPATCH_TDI,
+            _ => 0,
+        },
         flags: irp.flags.bits() as u32 | ((irp.control.bits() as u32) << 8),
         irp_flags: irp.request_flags.bits(),
         create_security_length: match &irp.parameters {

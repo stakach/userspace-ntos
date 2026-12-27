@@ -197,3 +197,43 @@ fn a_driver_that_ends_leaves_its_locks_to_be_found() {
     assert_eq!(ledger.first_of_domain(1, 7), None);
     assert!(ledger.is_locked(0x4000));
 }
+
+#[test]
+fn a_range_of_a_locked_buffer_is_split_at_its_pages() {
+    let mut ledger = FrameLockLedger::new();
+    let a = lock(&mut ledger, mdl(1, 0x1000), &[0x4000, 0x5000], false);
+    lock(&mut ledger, mdl(1, 0x2000), &[0x6000], true);
+    let parts = |address, length, write| {
+        ledger.parts(1, 7, address, length, write).map(|parts| {
+            parts
+                .map(|part| (part.within, part.offset))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        parts(a + 0x10, 0x20, false),
+        Some(Vec::from([(0x10..0x30, 0)]))
+    );
+    assert_eq!(
+        parts(a + 0xff0, 0x1010, false),
+        Some(Vec::from([(0xff0..0x1000, 0), (0..0x1000, 0x10)]))
+    );
+    let aliases = ledger.parts(1, 7, a, 0x2000, false).unwrap();
+    assert_eq!(
+        aliases.map(|part| part.alias).collect::<Vec<_>>(),
+        ledger
+            .mappings(0x4000)
+            .chain(ledger.mappings(0x5000))
+            .map(|mapping| mapping.alias)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(parts(a, 0, false), None);
+    assert_eq!(parts(a + 0x1ff0, 0x11, false), None, "past the end");
+    assert_eq!(parts(a - 8, 0x10, false), None, "before the start");
+    assert_eq!(parts(a, usize::MAX, false), None);
+    assert_eq!(parts(a, 8, true), None, "locked for reading only");
+    assert!(
+        ledger.parts(1, 8, a, 8, false).is_none(),
+        "another life of the driver"
+    );
+}
