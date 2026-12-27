@@ -8,8 +8,8 @@ fn hosted_driver_cr8_is_emulated_from_exact_fault_source() {
     assert!(!launch.contains("a KeRaise/LowerIrql write to cr8 → neutralize to nops"));
     assert!(pump.contains("hosted_driver_cr8_fault::service"));
     assert!(fault.contains("fault_source_identity")
-        && fault.contains("decode_cr8_write")
-        && fault.contains("decode_cr8_read")
+        && fault.contains("LaneInstruction::decode(&bytes)")
+        && fault.contains("instruction.project(&mut registers, current_irql)")
         && fault.contains("hosted_current_irql")
         && fault.contains("thread_context::write"));
 }

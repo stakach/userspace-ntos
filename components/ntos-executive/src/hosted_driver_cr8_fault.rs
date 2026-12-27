@@ -1,9 +1,8 @@
-//! Authenticated inline CR8 access from a stopped hosted driver lane.
+//! Authenticated privileged instructions, mostly inline CR8 accesses, of a stopped hosted driver
+//! lane.
 
 use super::*;
-use nt_kernel_exec::x86_cr8::{
-    decode_cr8_read, decode_cr8_write, project_cr8_read, project_cr8_write,
-};
+use nt_kernel_exec::x86_lane_instruction::LaneInstruction;
 
 pub(crate) enum Cr8FaultOutcome { Unrelated, Applied, Rejected }
 
@@ -65,12 +64,10 @@ unsafe fn service_irq_fault(
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = read_volatile((alias + index as u64) as *const u8);
     }
-    let read = decode_cr8_read(&bytes);
-    let write = decode_cr8_write(&bytes);
-    if read.is_none() && write.is_none() {
+    let Some(instruction) = LaneInstruction::decode(&bytes) else {
         irq_cr8_diag(2, u32::from_le_bytes(bytes) as u64);
         return Cr8FaultOutcome::Unrelated;
-    }
+    };
     let arena = &*(lane.arena_va as *const nt_hosted_runtime::HostedIrqArena);
     let Ok(irql) = arena.control.current_irql(lane.identity) else {
         return Cr8FaultOutcome::Rejected;
@@ -83,16 +80,8 @@ unsafe fn service_irq_fault(
         || snapshot.registers[2] != words[2]
     { return Cr8FaultOutcome::Rejected; }
     let mut registers = snapshot.registers;
-    let (mask, next_irql) = if let Some(instruction) = read {
-        let Some(mask) = project_cr8_read(&mut registers, instruction, irql) else {
-            return Cr8FaultOutcome::Rejected;
-        };
-        (mask, None)
-    } else {
-        let Some((next, mask)) = project_cr8_write(&mut registers, write.unwrap()) else {
-            return Cr8FaultOutcome::Rejected;
-        };
-        (mask, Some(next))
+    let Some((mask, next_irql)) = instruction.project(&mut registers, irql) else {
+        return Cr8FaultOutcome::Rejected;
     };
     if hosted_irq_cr8_fault_lane(channel, reply_cap, badge) != Some(lane)
         || arena.control.current_irql(lane.identity) != Ok(irql)
@@ -183,11 +172,9 @@ pub(crate) unsafe fn service(
     for (byte_index, byte) in bytes.iter_mut().enumerate() {
         *byte = read_volatile((alias + byte_index as u64) as *const u8);
     }
-    let read = decode_cr8_read(&bytes);
-    let write = decode_cr8_write(&bytes);
-    if read.is_none() && write.is_none() {
+    let Some(instruction) = LaneInstruction::decode(&bytes) else {
         return Cr8FaultOutcome::Unrelated;
-    }
+    };
     let Some(current_irql) = hosted_current_irql(irql_address) else {
         return Cr8FaultOutcome::Rejected;
     };
@@ -199,16 +186,8 @@ pub(crate) unsafe fn service(
         || snapshot.registers[2] != words[2]
     { return Cr8FaultOutcome::Rejected; }
     let mut registers = snapshot.registers;
-    let (mask, next_irql) = if let Some(instruction) = read {
-        let Some(mask) = project_cr8_read(&mut registers, instruction, current_irql) else {
-            return Cr8FaultOutcome::Rejected;
-        };
-        (mask, None)
-    } else {
-        let Some((next, mask)) = project_cr8_write(&mut registers, write.unwrap()) else {
-            return Cr8FaultOutcome::Rejected;
-        };
-        (mask, Some(next))
+    let Some((mask, next_irql)) = instruction.project(&mut registers, current_irql) else {
+        return Cr8FaultOutcome::Rejected;
     };
     if crate::driver_launch::hosted_exception_stack::fault_source_identity(
         channel, active_reply_cap, badge,
