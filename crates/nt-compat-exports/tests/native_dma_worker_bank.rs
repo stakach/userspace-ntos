@@ -181,6 +181,9 @@ fn hosted_device_binding_by_device_id(id: u64) -> Option<HostedDeviceBinding> {
 mod nt_dma_manager { pub struct Nt5DeviceDescription; impl Nt5DeviceDescription {
     pub fn from_service_words(_: [u64;4]) -> Result<Self,()> { Ok(Self) }
 } }
+mod hosted_irq_broker {
+    pub fn lease_refused(status: super::nt_status::NtStatus) -> super::nt_status::NtStatus { status }
+}
 mod nt_status { #[derive(Clone, Copy, Debug)] pub enum NtStatus { INVALID_DEVICE_REQUEST, ACCESS_DENIED }
     impl NtStatus { pub fn raw(self)->i32 { match self { Self::INVALID_DEVICE_REQUEST => -2, Self::ACCESS_DENIED => -3 } } }
 }

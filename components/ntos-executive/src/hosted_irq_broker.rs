@@ -509,7 +509,24 @@ fn values_result(status: i32, values: &[u64]) -> nt_hosted_runtime::HostedIrqAre
     result
 }
 
+/// Where the last service was refused, for the failure trace: many checks share one status.
+/// The second line is the last DMA lease check that refused, on any path.
+static LAST_REFUSAL_LINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_refusal(slot: usize, caller: &core::panic::Location<'_>) {
+    LAST_REFUSAL_LINES[slot].store(u64::from(caller.line()), Ordering::Relaxed);
+}
+
+/// Record the caller's line as the DMA lease check that refused.
+#[track_caller]
+pub(super) fn lease_refused(status: nt_status::NtStatus) -> nt_status::NtStatus {
+    note_refusal(1, core::panic::Location::caller());
+    status
+}
+
+#[track_caller]
 fn fatal_service_result(status: i32) -> nt_hosted_runtime::HostedIrqArenaResult {
+    note_refusal(0, core::panic::Location::caller());
     nt_hosted_runtime::HostedIrqArenaResult {
         status,
         faulted: true,
@@ -4798,6 +4815,10 @@ fn trace_hosted_irq_service_failure(
     print_u64(command.grant.grant_generation);
     print_str(b" status=0x");
     print_hex(status as u32);
+    print_str(b" refused-at/lease-check=");
+    print_u64(LAST_REFUSAL_LINES[0].load(Ordering::Relaxed));
+    print_str(b"/");
+    print_u64(LAST_REFUSAL_LINES[1].load(Ordering::Relaxed));
     print_str(b"\n");
 }
 
