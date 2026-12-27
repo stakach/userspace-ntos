@@ -12,10 +12,12 @@ extern crate std;
 pub mod byte_range;
 pub mod ecp;
 pub mod file_lock;
+pub mod file_name;
 pub mod filter_context;
 mod list;
 mod locked_slot;
 pub mod name_expression;
+pub mod tunnel;
 pub use locked_slot::with_locked_slot;
 
 pub const STATUS_SUCCESS: i32 = 0;
