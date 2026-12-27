@@ -114,7 +114,7 @@ impl<T: FileIrpSource> FileForwardSource for T {
         self.irp().pinned
     }
     fn source_irp_address(&self) -> u64 {
-        self.irp().allocation.component_address
+        self.irp().source_irp_address()
     }
     fn file_id(&self) -> FileId {
         self.irp().file_id()
@@ -307,6 +307,10 @@ impl SourceFileIrp {
 
     pub(super) fn device_id(&self) -> DeviceId {
         self.target.as_ref().expect("source target released").device_id()
+    }
+
+    pub(super) fn source_irp_address(&self) -> u64 {
+        self.allocation.component_address
     }
 
     pub(super) fn stack(&self) -> &IoStackLocation {

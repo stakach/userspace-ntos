@@ -33,6 +33,30 @@ struct Contents {
 
 static mut FORWARDS: Forwards<CapturedSourceTdi> = Forwards::new();
 
+/// The first requests of a boot, and then fewer: `minor/status/information/data length`.
+fn trace(stage: &[u8], irp: u64, minor: u8, status: u32, information: u64, length: u32) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 128 && !count.is_power_of_two() {
+        return;
+    }
+    print_str(b"[tdi-forward] ");
+    print_str(stage);
+    print_str(b" n/irp/minor/status/information/length=");
+    print_u64(count);
+    print_str(b"/");
+    print_hex_u64(irp);
+    print_str(b"/");
+    print_u64(u64::from(minor));
+    print_str(b"/");
+    print_hex(status);
+    print_str(b"/");
+    print_u64(information);
+    print_str(b"/");
+    print_u64(u64::from(length));
+    print_str(b"\n");
+}
+
 impl From<TdiError> for CaptureError {
     fn from(error: TdiError) -> Self {
         match error {
@@ -116,7 +140,8 @@ impl ForwardProjection for CapturedSourceTdi {
         target_device: u64,
     ) -> Result<Self, CaptureError> {
         let instance_index = source.index();
-        SourceFileIrp::capture(
+        let mut minor = 0;
+        let captured = SourceFileIrp::capture(
             source,
             source_irp,
             target_device,
@@ -124,10 +149,15 @@ impl ForwardProjection for CapturedSourceTdi {
             SourceFile::InStackLocation,
             |pool: &SourcePoolMemory, irp, stack| {
                 let memory = SourceDriverMemory::new(pool, instance_index);
-                contents(&memory, stack.minor_function, stack.parameters, irp.mdl_address.0)
+                minor = stack.minor_function;
+                contents(&memory, minor, stack.parameters, irp.mdl_address.0)
             },
-        )
-        .map(|(irp, contents)| Self { irp, instance_index, contents })
+        );
+        match &captured {
+            Ok((_, contents)) => trace(b"sent", source_irp, minor, 0, 0, contents.data.1),
+            Err(error) => trace(b"refused", source_irp, minor, error.status() as u32, 0, 0),
+        }
+        captured.map(|(irp, contents)| Self { irp, instance_index, contents })
     }
 
     fn refusal_status(error: CaptureError) -> i32 {
@@ -165,6 +195,8 @@ impl ForwardProjection for CapturedSourceTdi {
         output: &[u8],
     ) -> Result<(), CaptureError> {
         let Contents { request, data: (address, length), .. } = &self.contents;
+        let source_irp = self.irp.source_irp_address();
+        trace(b"done", source_irp, request.minor(), status, information, *length);
         self.irp.publish(status, information, |pool, _| {
             // A request that failed returns only its status.
             status >> 30 == 3
