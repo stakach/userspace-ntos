@@ -239,8 +239,8 @@ pub(super) unsafe fn retain_capture_refused(
 /// #671: a resumed pump whose raw pump and Reply stay in the same indeterminate terminal row
 /// as a refused capture: no delivery, replay or reuse. A Wall is retained for good, because
 /// whether its Reply was delivered is unknown, and so is a deferred service with no request
-/// to repark. The other pauses here wait for their owner:
-/// nested restore and child work (#628).
+/// to repark. A nested restore reaches this only when its owner refused the pump (#1243), and
+/// child work never leaves a win32k channel.
 pub(super) unsafe fn retain_paused_pump(
     lane: nt_component_suspension::LaneHandle,
     reply_object: u64,
