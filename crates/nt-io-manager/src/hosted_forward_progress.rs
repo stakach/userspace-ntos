@@ -94,6 +94,8 @@ pub struct HostedForwardOriginProgress {
 pub struct HostedForwardWorkProgress {
     pub initial_status: Option<i32>,
     pub canonical_irp: Option<u64>,
+    /// The provider call was entered and suspended; its pump is collected later.
+    pub kept_pump: bool,
     pub retained: bool,
     pub terminal: bool,
     pub completion: bool,
@@ -232,6 +234,7 @@ mod tests {
         HostedForwardWorkProgress {
             initial_status: Some(nt_status::NtStatus::PENDING.raw()),
             canonical_irp: Some(1),
+            kept_pump: false,
             retained: true,
             terminal: false,
             completion: false,

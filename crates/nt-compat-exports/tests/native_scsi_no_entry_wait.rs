@@ -135,7 +135,7 @@ struct Work {
     canonical_irp: Option<IrpId>,
     no_entry_wait: Option<(PeerRoute, NoEntryWait)>,
     provider_instance: DriverInstance,
-    kept_pump: Option<()>,
+    kept_pump: Option<bool>,
     source: Source,
 }
 impl Work {
@@ -163,6 +163,8 @@ mod runtime {
     }
 }
 mod hosted_file_owners {
+    /// A kept pump stands for itself here: whether it can be collected.
+    pub fn kept_pump_ready(kept: bool) -> bool { kept }
     use super::*;
     pub fn current_admission_epoch_for_provider(
         provider: DriverInstance, route: PeerRoute,
@@ -174,6 +176,16 @@ fn completed_device_control_irp_exact(_: u64) -> Option<()> { None }
 "#;
 
 const CASES: &str = r#"
+#[test]
+fn a_suspended_call_has_nothing_to_do_until_it_can_be_collected() {
+    let mut work = Work::unentered(None);
+    assert!(unsafe { work.ready_for_nested_step() });
+    work.kept_pump = Some(false);
+    assert!(!unsafe { work.ready_for_nested_step() });
+    work.kept_pump = Some(true);
+    assert!(unsafe { work.ready_for_nested_step() });
+}
+
 #[test]
 fn a_certain_no_entry_refusal_makes_only_its_row_unready() {
     IDLE_EPOCH.store(5, Ordering::Relaxed);

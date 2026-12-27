@@ -417,7 +417,11 @@ impl Work {
         {
             return false;
         }
-        if self.terminal_status.is_some() || !self.entered_provider { return true; }
+        if self.terminal_status.is_some() { return true; }
+        if let Some(kept) = self.kept_pump {
+            return hosted_file_owners::kept_pump_ready(kept);
+        }
+        if !self.entered_provider { return true; }
         if !self.cancel_requested
             && runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token)
         {
@@ -746,6 +750,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let before = (
+        work.kept_pump,
         work.inline_held,
         work.canonical_irp.is_some(),
         work.terminal_status,
@@ -759,6 +764,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let done = work.advance(handler);
     let wake = work.pending_wake.take();
     let after = (
+        work.kept_pump,
         work.inline_held,
         work.canonical_irp.is_some(),
         work.terminal_status,

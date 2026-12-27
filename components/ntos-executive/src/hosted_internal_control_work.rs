@@ -276,7 +276,11 @@ impl Work {
         if self.bridge_uncertain { return false; }
         if let Some(ack) = &self.ack { return !ack.reply_entered; }
         if self.reply_entered { return false; }
-        if self.terminal_status.is_some() || !self.entered_provider { return true; }
+        if self.terminal_status.is_some() { return true; }
+        if let Some(kept) = self.kept_pump {
+            return hosted_file_owners::kept_pump_ready(kept);
+        }
+        if !self.entered_provider { return true; }
         if !self.cancel_requested
             && runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token)
         {
@@ -637,6 +641,7 @@ unsafe fn redrive_one(
     let source_address = work.source.source_irp_address();
     let token = work.token;
     let before = (
+        work.kept_pump,
         work.progress,
         work.canonical_irp.is_some(),
         work.terminal_status,
@@ -648,6 +653,7 @@ unsafe fn redrive_one(
     );
     let done = work.advance(handler);
     let after = (
+        work.kept_pump,
         work.progress,
         work.canonical_irp.is_some(),
         work.terminal_status,
