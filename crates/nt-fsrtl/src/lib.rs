@@ -13,6 +13,7 @@ pub mod ecp;
 pub mod filter_context;
 mod list;
 mod locked_slot;
+pub mod name_expression;
 pub use locked_slot::with_locked_slot;
 
 pub const STATUS_SUCCESS: i32 = 0;
