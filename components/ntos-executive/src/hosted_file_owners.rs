@@ -4451,10 +4451,15 @@ pub(super) fn unique_executing_device_irp_row(
     found
 }
 
-/// Keep a control whose driver has not returned. It was entered once and is never sent again;
-/// it is counted like a refusal, so a nested pass that finds it is waiting, not uncertain.
+/// Keep a control whose driver has not returned. It was entered once and is never sent again.
 fn keep_running(id: u64, control: RunningControl) -> nt_status::NtStatus {
     row(id).payload = Some(Payload::Running(control));
+    still_running()
+}
+
+/// A control whose driver has not returned is counted like a refusal, so a nested pass that
+/// finds it is waiting, not uncertain.
+fn still_running() -> nt_status::NtStatus {
     ADMISSION_REFUSALS.fetch_add(1, Ordering::AcqRel);
     nt_status::NtStatus::PENDING
 }
@@ -4463,12 +4468,14 @@ fn keep_running(id: u64, control: RunningControl) -> nt_status::NtStatus {
 /// returned, otherwise the row continues as if the driver had answered in place.
 fn settle_running_control(id: u64) -> Result<(), nt_status::NtStatus> {
     use hosted_backend_pumps::{collect, BackendCollected};
-    let control = match row(id).payload.take() {
-        Some(Payload::Running(control)) => control,
-        other => {
-            row(id).payload = other;
-            return Ok(());
-        }
+    // Look before moving: a row is asked far more often than it changes, and its payload is large.
+    match row(id).payload.as_ref() {
+        Some(Payload::Running(control)) if control.collectable() => {}
+        Some(Payload::Running(_)) => return Err(still_running()),
+        _ => return Ok(()),
+    }
+    let Some(Payload::Running(control)) = row(id).payload.take() else {
+        unreachable!("the row's running control was just seen")
     };
     match control {
         RunningControl::Copy(invocation, ticket) => match collect(ticket) {
@@ -4524,10 +4531,17 @@ fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
     {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    let payload = row(id)
-        .payload
-        .take()
-        .expect("idle File owner missing payload");
+    // Look before moving, as above.
+    match row(id).payload.as_ref().expect("idle File owner missing payload") {
+        // Observing a pending IRP must not erase its cancellation backoff.
+        Payload::Retained(retained) => io_manager_mut()
+            .external_file_irp_completion_ready(retained, row(id).output_capture)?,
+        Payload::NoEntry(_) => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        Payload::Completion(_) if row(id).completion.is_some() => return Ok(()),
+        Payload::Copy(_) | Payload::Acknowledgement(_) => return Ok(()),
+        _ => {}
+    }
+    let payload = row(id).payload.take().expect("the row's payload was just seen");
     match payload {
         Payload::Retained(retained) => {
             let capture = row(id).output_capture;
@@ -4545,31 +4559,22 @@ fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
                 }
                 Err(rejection) => {
                     let (status, retained) = rejection.into_parts();
-                    // Observing a pending IRP must not erase its cancellation backoff.
                     row(id).payload = Some(Payload::Retained(retained));
                     Err(status)
                 }
             }
         }
-        Payload::NoEntry(receipt) => {
-            row(id).payload = Some(Payload::NoEntry(receipt));
-            Err(nt_status::NtStatus::DEVICE_BUSY)
-        }
         Payload::Terminal(terminal) => {
             let irp_id = terminal.completion().id;
             publish_terminal(id, irp_id, terminal)
         }
-        Payload::Completion(completion) if row(id).completion.is_none() => {
+        Payload::Completion(completion) => {
             if let Err(status) = reconcile_terminal_create_name(id, completion.completion()) {
                 retain_create_name_refusal(id, Payload::Completion(completion), status);
                 return Err(status);
             }
             row(id).completion = Some(*completion.completion());
             keep(id, Payload::Completion(completion));
-            Ok(())
-        }
-        payload @ (Payload::Completion(_) | Payload::Copy(_) | Payload::Acknowledgement(_)) => {
-            row(id).payload = Some(payload);
             Ok(())
         }
         other => {

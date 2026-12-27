@@ -151,6 +151,9 @@ fn io_manager_mut() -> Io {
     Io
 }
 impl Io {
+    fn external_file_irp_completion_ready(&self, _: &CompletedIrp, _: ()) -> Result<(), NtStatus> {
+        Ok(())
+    }
     fn prepare_external_file_irp_completion_with_capture(
         &mut self,
         r: CompletedIrp,

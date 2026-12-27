@@ -1281,6 +1281,41 @@ impl<P: ObjectManagerPort> IoManager<P> {
         )
     }
 
+    /// Whether `prepare_external_file_irp_completion_with_capture` would accept this request
+    /// now, and otherwise the status it would refuse with. The owner stays where it is.
+    pub fn external_file_irp_completion_ready(
+        &self,
+        retained: &RetainedExternalFileIrp,
+        capture: ExternalFileIrpOutputCapture,
+    ) -> Result<(), NtStatus> {
+        self.external_file_irp_completion(retained, capture).map(|_| ())
+    }
+
+    /// The completion of a retained request and the output length its capture needs.
+    fn external_file_irp_completion(
+        &self,
+        retained: &RetainedExternalFileIrp,
+        capture: ExternalFileIrpOutputCapture,
+    ) -> Result<(CompletedIrp, usize), NtStatus> {
+        self.validate_detached_owner(&retained.owner)?;
+        let completed = self
+            .completed_irp_snapshot(retained.irp_id())
+            .ok_or(NtStatus::PENDING)?;
+        if completed.completion_origin == IrpCompletionOrigin::NoBackendEntry
+            && capture != ExternalFileIrpOutputCapture::Information
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        if !self.completed_irps.contains(&completed.id)
+            || !matches!(completed.completion_origin,
+                IrpCompletionOrigin::Driver | IrpCompletionOrigin::NoBackendEntry)
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let capture_len = capture.required_len(&retained.owner, &completed)?;
+        Ok((completed, capture_len))
+    }
+
     pub fn prepare_external_file_irp_completion_with_capture(
         &mut self,
         retained: RetainedExternalFileIrp,
@@ -1289,25 +1324,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         ExternalFileIrpCompletionInvocation,
         ExternalFileIrpRejection<RetainedExternalFileIrp>,
     > {
-        let result = self.validate_detached_owner(&retained.owner).and_then(|_| {
-            let completed = self
-                .completed_irp_snapshot(retained.irp_id())
-                .ok_or(NtStatus::PENDING)?;
-            if completed.completion_origin == IrpCompletionOrigin::NoBackendEntry
-                && capture != ExternalFileIrpOutputCapture::Information
-            {
-                return Err(NtStatus::INVALID_PARAMETER);
-            }
-            if !self.completed_irps.contains(&completed.id)
-                || !matches!(completed.completion_origin,
-                    IrpCompletionOrigin::Driver | IrpCompletionOrigin::NoBackendEntry)
-            {
-                return Err(NtStatus::INVALID_PARAMETER);
-            }
-            let capture_len = capture.required_len(&retained.owner, &completed)?;
-            Ok((completed, capture_len))
-        });
-        match result {
+        match self.external_file_irp_completion(&retained, capture) {
             Ok((completion, capture_len)) => Ok(ExternalFileIrpCompletionInvocation {
                 owner: retained.owner,
                 completion,
