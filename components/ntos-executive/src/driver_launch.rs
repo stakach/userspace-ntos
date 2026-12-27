@@ -19961,26 +19961,48 @@ extern "win64" fn s_ob_reference_object_by_handle(
     if handle == 0 || object_out == 0 || access_mode > 1 {
         return STATUS_INVALID_HANDLE;
     }
-    if object_type == nt_object_manager::object_type::process_object_type_addr()
-        || object_type == nt_object_manager::object_type::thread_object_type_addr()
-    {
-        return hosted_driver_ps_handle_reference::ob_reference_object_by_handle(
+    let process_or_thread = |object_type| {
+        hosted_driver_ps_handle_reference::ob_reference_object_by_handle(
             handle, desired_access, object_type, access_mode, object_out, handle_information,
-        );
-    }
-    if object_type == FSD_DATA_EX_EVENT_OBJECT_TYPE_BODY_VA {
-        return hosted_driver_event_reference::reference_object_by_handle(
+        )
+    };
+    let event = || {
+        hosted_driver_event_reference::reference_object_by_handle(
+            handle, desired_access, FSD_DATA_EX_EVENT_OBJECT_TYPE_BODY_VA, access_mode,
+            object_out, handle_information,
+        )
+    };
+    let dynamic = |object_type| {
+        hosted_driver_dynamic_object::reference_object_by_handle(
             handle, desired_access, object_type, access_mode, object_out, handle_information,
-        );
+        )
+    };
+    let file = || {
+        reference_file_by_handle(
+            handle, desired_access, access_mode, object_out, handle_information,
+        )
+    };
+    match object_type {
+        0 => nt_hosted_runtime::reference_by_first_owner([
+            &mut || process_or_thread(0), &mut || dynamic(0), &mut || event(), &mut || file(),
+        ]),
+        FSD_DATA_EX_EVENT_OBJECT_TYPE_BODY_VA => event(),
+        FSD_DATA_IO_FILE_OBJECT_TYPE_BODY_VA => file(),
+        ty if ty == nt_object_manager::object_type::process_object_type_addr()
+            || ty == nt_object_manager::object_type::thread_object_type_addr() =>
+            process_or_thread(ty),
+        ty => dynamic(ty),
     }
-    if object_type != FSD_DATA_IO_FILE_OBJECT_TYPE_BODY_VA {
-        let dynamic = hosted_driver_dynamic_object::reference_object_by_handle(
-            handle, desired_access, object_type, access_mode, object_out, handle_information,
-        );
-        if object_type != 0 || dynamic != STATUS_INVALID_HANDLE {
-            return dynamic;
-        }
-    }
+}
+
+/// `ObReferenceObjectByHandle` for a File object.
+fn reference_file_by_handle(
+    handle: u64,
+    desired_access: u32,
+    access_mode: u8,
+    object_out: u64,
+    handle_information: u64,
+) -> i32 {
     unsafe {
         let (info, status, object, granted_access, attributes) = call_on4_raw(
             (FSD_SERVICE_FILE_LABEL << 12) | 4,
