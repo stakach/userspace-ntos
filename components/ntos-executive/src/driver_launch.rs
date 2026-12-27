@@ -28810,7 +28810,7 @@ unsafe fn provider_marshal_output_ndis_first_buffer(
     arg_value: u64,
 ) -> Result<u64, i32> {
     let Some(dependent_exec_va) =
-        component_to_exec_va_for_instance(dependent_instance, dependent_inst, arg_value, 8)
+        provider_marshal_source_to_exec(state, dependent_instance, dependent_inst, arg_value, 8)
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -28832,7 +28832,7 @@ unsafe fn provider_marshal_output_ndis_first_buffer_va(
     arg_value: u64,
 ) -> Result<u64, i32> {
     let Some(dependent_exec_va) =
-        component_to_exec_va_for_instance(dependent_instance, dependent_inst, arg_value, 8)
+        provider_marshal_source_to_exec(state, dependent_instance, dependent_inst, arg_value, 8)
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -28854,7 +28854,7 @@ unsafe fn provider_marshal_output_ndis_configuration_parameter(
     arg_value: u64,
 ) -> Result<u64, i32> {
     let Some(dependent_exec_va) =
-        component_to_exec_va_for_instance(dependent_instance, dependent_inst, arg_value, 8)
+        provider_marshal_source_to_exec(state, dependent_instance, dependent_inst, arg_value, 8)
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -28877,12 +28877,12 @@ unsafe fn provider_marshal_output_network_address(
     length_arg_value: u64,
 ) -> Result<(u64, u64), i32> {
     let Some(dependent_ptr_exec_va) =
-        component_to_exec_va_for_instance(dependent_instance, dependent_inst, arg_value, 8)
+        provider_marshal_source_to_exec(state, dependent_instance, dependent_inst, arg_value, 8)
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let Some(dependent_len_exec_va) =
-        component_to_exec_va_for_instance(dependent_instance, dependent_inst, length_arg_value, 4)
+        provider_marshal_source_to_exec(state, dependent_instance, dependent_inst, length_arg_value, 4)
     else {
         return Err(STATUS_INVALID_PARAMETER);
     };
