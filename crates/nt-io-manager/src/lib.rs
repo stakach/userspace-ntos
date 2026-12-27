@@ -83,6 +83,7 @@ mod returned_completion;
 mod paging_read_timing;
 mod projection_allocation;
 mod hosted_attached_device_reference;
+pub use hosted_attached_device_reference::HostedStackPosition;
 mod hosted_safe_attach;
 mod hosted_filter_type;
 mod hosted_bus_pdo_publication;

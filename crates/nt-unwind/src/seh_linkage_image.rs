@@ -8,14 +8,14 @@ use crate::{
         FirstRaiseStep, SoftwareRaiseSite, SuspendedDispatch, WalkError,
     },
     raw_context::{RawContext, CONTEXT_AMD64_FULL_SEGMENTS},
-    StackReader, REG_RCX,
+    ExceptionRecord, StackReader, REG_RCX,
 };
 use nt_pe_loader::{
     immutable_support_image, DataDirectory, ExportedSymbol, MappedImage, PeFile, Section,
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -36,10 +36,11 @@ const NAMES: [&str; 20] = [
     "SehProbeForRead",
     "SehProbeAndLockPages",
     "SehLockPagesStep",
+    "SehRaiseException",
 ];
 /// The entries of [`NAMES`] that are data: a zeroed pointer that the loader fills.
 const SLOTS: [usize; 5] = [6, 8, 12, 16, 19];
-const RAISE_LEN: u32 = 0x12a;
+const RAISE_LEN: u32 = 0x137;
 const ACCESS_VIOLATION_LEN: u32 = 10;
 const RESUME_LEN: u32 = 0xb4;
 
@@ -63,6 +64,7 @@ pub struct SehLinkageImage {
     pub unwind_va: u64,
     pub raise_va: u64,
     pub access_violation_va: u64,
+    pub raise_exception_va: u64,
     pub probe_for_write_va: u64,
     pub probe_for_read_va: u64,
     pub probe_and_lock_pages_va: u64,
@@ -112,12 +114,13 @@ fn exact_function(
 
 /// The kernel exports that raise or unwind. They are entries of the SEH image, not of the
 /// component that loads it: a walk needs unwind data for the frame it starts in.
-pub const KERNEL_EXPORTS: [&str; 7] = [
+pub const KERNEL_EXPORTS: [&str; 8] = [
     "ExRaiseAccessViolation",
     "ExRaiseStatus",
     "MmProbeAndLockPages",
     "ProbeForRead",
     "ProbeForWrite",
+    "RtlRaiseException",
     "RtlUnwind",
     "RtlUnwindEx",
 ];
@@ -131,6 +134,7 @@ impl SehLinkageImage {
             "MmProbeAndLockPages" => self.probe_and_lock_pages_va,
             "ProbeForRead" => self.probe_for_read_va,
             "ProbeForWrite" => self.probe_for_write_va,
+            "RtlRaiseException" => self.raise_exception_va,
             "RtlUnwindEx" => self.unwind_entry_va,
             "RtlUnwind" => self.legacy_unwind_va,
             _ => return None,
@@ -157,7 +161,7 @@ impl SehLinkageImage {
     pub fn admit_first_pass(
         &self,
         raw: RawContext,
-        status_word: u64,
+        exception: ExceptionRecord,
         stack_low: u64,
         stack_high: u64,
         image: &dyn ExceptionImageReader,
@@ -165,9 +169,9 @@ impl SehLinkageImage {
         frame_limit: usize,
         suspended: Vec<SuspendedDispatch>,
     ) -> Result<SehRaiseFirstPass, SehRaiseIngressError> {
-        let site = self.admit_raise(&raw, status_word, stack_low, stack_high, image, stack)?;
+        let site = self.admit_raise(&raw, u64::from(exception.code), stack_low, stack_high, image, stack)?;
         let walk = site
-            .into_search(status_word as u32, frame_limit)
+            .into_search(exception, frame_limit)
             .map_err(SehRaiseIngressError::Walk)?;
         let mut walk = self.bound_walk(walk, suspended);
         let step = loop {
@@ -224,6 +228,7 @@ impl SehLinkageImage {
             self.unwind_va,
             self.raise_va,
             self.access_violation_va,
+            self.raise_exception_va,
             self.probe_for_write_va,
             self.probe_for_read_va,
             self.probe_and_lock_pages_va,
@@ -325,7 +330,7 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot] =
+    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception] =
         checked_export_rvas(
             &exports,
             pe.sections(),
@@ -391,6 +396,10 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(access_violation))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
+        raise_exception_va: mapped
+            .load_base
+            .checked_add(u64::from(raise_exception))
+            .ok_or(SehLinkageImageError::AddressOverflow)?,
         probe_for_write_va: mapped
             .load_base
             .checked_add(u64::from(probe_for_write))
@@ -436,7 +445,7 @@ mod tests {
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
             0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
-            0x1e00, 0x3020,
+            0x1e00, 0x3020, 0x1f00,
         ];
         let exports = NAMES
             .iter()
@@ -476,7 +485,7 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020])
+            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00])
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -829,6 +838,7 @@ mod tests {
             unwind_va: 0x5500,
             raise_va: 0x5000,
             access_violation_va: 0x5a00,
+            raise_exception_va: 0x5f00,
             probe_for_write_va: 0x5c00,
             probe_for_read_va: 0x5d00,
             probe_and_lock_pages_va: 0x5e00,
@@ -857,6 +867,7 @@ mod tests {
             ("MmProbeAndLockPages", linkage.probe_and_lock_pages_va),
             ("ProbeForRead", linkage.probe_for_read_va),
             ("ProbeForWrite", linkage.probe_for_write_va),
+            ("RtlRaiseException", linkage.raise_exception_va),
             ("RtlUnwindEx", linkage.unwind_entry_va),
             ("RtlUnwind", linkage.legacy_unwind_va),
         ] {
@@ -883,7 +894,7 @@ mod tests {
                 &fixture,
             )
             .unwrap();
-        assert!(site.into_search(0xc000_0022, 4).is_ok());
+        assert!(site.into_search(ExceptionRecord::raised_status(0xc000_0022), 4).is_ok());
         assert_eq!(fixture.reads.get(), 1);
     }
 
@@ -896,7 +907,7 @@ mod tests {
         let mut raw = raise_context();
         raw.as_bytes_mut()[0x4a0] = 0x5a;
         let first = raise_linkage()
-            .admit_first_pass(raw, 0xc000_0022, 0x1000, 0x1018, &fixture, &fixture, 4, Vec::new())
+            .admit_first_pass(raw, ExceptionRecord::raised_status(0xc000_0022), 0x1000, 0x1018, &fixture, &fixture, 4, Vec::new())
             .unwrap();
         assert_eq!(first.captured.as_bytes()[0x4a0], 0x5a);
         assert!(matches!(

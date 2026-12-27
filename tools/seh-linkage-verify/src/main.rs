@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 20] = [
+const EXPORTS: [&str; 21] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -31,11 +31,18 @@ const EXPORTS: [&str; 20] = [
     "SehProbeForRead",
     "SehProbeAndLockPages",
     "SehLockPagesStep",
+    "SehRaiseException",
 ];
-const RAISE_PROLOGUE: [u8; 8] = [0x9c, 0x48, 0x81, 0xec, 0xf0, 0x04, 0x00, 0x00];
-const RAISE_UNWIND_CODES: [u8; 6] = [8, 1, 0x9e, 0, 1, 2];
-const RAISE_FUNCTION_LEN: u32 = 0x12a;
+// The entry clears EDX, which is no exception record, before it captures the flags.
+const RAISE_PROLOGUE: [u8; 13] = [
+    0xba, 0, 0, 0, 0, 0x9c, 0x48, 0x81, 0xec, 0xf0, 0x04, 0x00, 0x00,
+];
+const RAISE_CAPTURED_OFFSET: u32 = 5;
+const RAISE_UNWIND_CODES: [u8; 6] = [13, 1, 0x9e, 0, 6, 2];
+const RAISE_FUNCTION_LEN: u32 = 0x137;
 const ACCESS_VIOLATION_FUNCTION_LEN: u32 = 10;
+// mov rdx, rcx; mov ecx, [rcx]; jmp into SehRaiseStatus after its first instruction.
+const RAISE_EXCEPTION_FUNCTION_LEN: u32 = 10;
 const RESUME_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x08];
 const RESUME_UNWIND_CODES: [u8; 2] = [4, 2];
 const RESUME_TRANSFER: [u8; 11] = [
@@ -49,8 +56,8 @@ const PROBE_FOR_READ_UNWIND_CODES: [u8; 2] = [4, 0x42];
 // Reviewed no-touch wrapper and shared arithmetic validator. A changed digest
 // requires disassembly review before accepting this source-built PE.
 const PROBE_FOR_READ_CODE_SHA256: [u8; 32] = [
-    0xf3, 0x69, 0x74, 0x16, 0x7e, 0xc7, 0x60, 0x61, 0x0e, 0x19, 0x35, 0xbf, 0x68, 0xd1, 0x46, 0x4c,
-    0x68, 0xff, 0x2f, 0x5a, 0x51, 0x0d, 0xae, 0x36, 0x60, 0x96, 0xe4, 0x7c, 0xc1, 0x07, 0x0a, 0x74,
+    0xf4, 0xbd, 0x10, 0xab, 0x37, 0xbb, 0xfb, 0x5c, 0x0b, 0x9d, 0xd6, 0x57, 0x7e, 0xcf, 0x6c, 0x4b,
+    0xe9, 0x4b, 0x93, 0xab, 0xf6, 0x08, 0xe5, 0xf2, 0x06, 0x51, 0xee, 0x6c, 0x90, 0x03, 0xd4, 0x15,
 ];
 const PROBE_FOR_READ_FUNCTION_LEN: usize = 27;
 const PROBE_VALIDATE_CODE_SHA256: [u8; 32] = [
@@ -60,8 +67,8 @@ const PROBE_VALIDATE_CODE_SHA256: [u8; 32] = [
 const PROBE_VALIDATE_FUNCTION_LEN: usize = 89;
 // Reviewed x64 validation, first-byte page RMW, callback and PE-owned paint witness store.
 const PROBE_FOR_WRITE_CODE_SHA256: [u8; 32] = [
-    0x2c, 0xe3, 0x47, 0x03, 0xf8, 0x45, 0x8f, 0x06, 0xf9, 0x32, 0xce, 0x89, 0xf4, 0x0e, 0xf1, 0xae,
-    0x84, 0xd3, 0xa9, 0xc7, 0x4b, 0x2f, 0x5e, 0xc1, 0x45, 0x9e, 0x68, 0x38, 0x47, 0x8b, 0x7d, 0xfe,
+    0xf6, 0x63, 0x3f, 0x4b, 0x99, 0xd7, 0x2b, 0xad, 0xc8, 0xc6, 0x3d, 0x4b, 0x16, 0x99, 0x62, 0x72,
+    0xc2, 0x57, 0x25, 0x5a, 0xfa, 0x98, 0x99, 0x02, 0xf3, 0x60, 0xac, 0x8f, 0x04, 0x75, 0xed, 0x53,
 ];
 struct ReviewedEntry {
     prologue: &'static [u8],
@@ -81,9 +88,9 @@ const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
     unwind_codes: &[5, 0x72, 1, 0x30],
     length: 147,
     sha256: [
-        0xd4, 0x61, 0x3c, 0xd2, 0xac, 0xb9, 0x74, 0x9b, 0xa7, 0x31, 0xfd, 0x83, 0x11, 0x5e, 0xbf,
-        0x33, 0x42, 0x76, 0x77, 0x01, 0x94, 0x06, 0xb1, 0x3d, 0x42, 0xbf, 0x49, 0xf7, 0xc9, 0x87,
-        0x24, 0x8e,
+        0x6d, 0xe7, 0xb1, 0x42, 0x77, 0x5d, 0x49, 0x1c, 0x5f, 0x11, 0xe6, 0xa3, 0xc5, 0xc0, 0xec,
+        0xa3, 0x81, 0x4f, 0x0c, 0x91, 0x38, 0xa0, 0xd0, 0x1c, 0xcc, 0xf4, 0xef, 0xff, 0x9b, 0x12,
+        0x95, 0xda,
     ],
 };
 const RESUME_CODE_SHA256: [u8; 32] = [
@@ -93,16 +100,16 @@ const RESUME_CODE_SHA256: [u8; 32] = [
 // Reviewed Win64 capture body, including all GPR stores, FXSAVE, selectors and the fail-closed
 // dispatcher call. A changed digest requires disassembly review before native admission.
 const RAISE_CODE_SHA256: [u8; 32] = [
-    0x89, 0xfb, 0x08, 0x39, 0x59, 0x8f, 0x2e, 0x04, 0xd4, 0xd2, 0x28, 0x21, 0xcc, 0x28, 0xb7, 0x2e,
-    0x20, 0x93, 0xc5, 0xba, 0xdf, 0xf7, 0x6f, 0x8e, 0x2f, 0xc0, 0x95, 0x88, 0x52, 0x36, 0x3c, 0x28,
+    0xc8, 0xeb, 0x5d, 0xfa, 0x64, 0xd4, 0x19, 0x8f, 0x7c, 0x19, 0xbd, 0x0c, 0x2b, 0x6d, 0xaa, 0xfb,
+    0xeb, 0x16, 0xcd, 0x19, 0x3b, 0xcf, 0x10, 0x3e, 0x44, 0x26, 0x1c, 0x35, 0xb4, 0xc0, 0xdd, 0x80,
 ];
 const UNWIND_PROLOGUE: [u8; 8] = [0x9c, 0x48, 0x81, 0xec, 0x30, 0x05, 0x00, 0x00];
 const UNWIND_UNWIND_CODES: [u8; 6] = [8, 1, 0xa6, 0, 1, 2];
 // Reviewed Win64 six-argument capture, caller CONTEXT copy and fail-closed dispatch body.
 const UNWIND_FUNCTION_LEN: u32 = 0x1a4;
 const UNWIND_CODE_SHA256: [u8; 32] = [
-    0x66, 0x62, 0x30, 0xec, 0xce, 0xef, 0xc1, 0xf6, 0xdb, 0x71, 0xdf, 0x36, 0xaa, 0xd6, 0x33, 0x3a,
-    0x94, 0xd1, 0xf5, 0x19, 0xf2, 0xad, 0x23, 0xa5, 0xba, 0xf2, 0xb2, 0x21, 0x67, 0xb4, 0x1e, 0xd1,
+    0xdb, 0xad, 0x50, 0x63, 0xd2, 0x09, 0x5f, 0x12, 0x0a, 0x7c, 0x8d, 0x70, 0xd1, 0x86, 0x15, 0x3c,
+    0xb8, 0x47, 0x72, 0xad, 0x7d, 0x48, 0x54, 0xb3, 0x95, 0x11, 0x8c, 0x38, 0xd0, 0xcd, 0x34, 0x08,
 ];
 const LEGACY_UNWIND_PREFIX: [u8; 26] = [
     0x48, 0x81, 0xec, 0x08, 0x05, 0x00, 0x00, // sub rsp,0x508
@@ -155,8 +162,8 @@ const FOREIGN_CALL16_CODE_SHA256: [u8; 32] = [
 // The token-preserving Win64 fault entry, including both terminal UD2 paths.
 const FAULT_ENTRY_FUNCTION_LEN: u32 = 20;
 const FAULT_ENTRY_CODE_SHA256: [u8; 32] = [
-    0x1a, 0xc6, 0x58, 0x42, 0xc7, 0xc4, 0x67, 0xf7, 0x72, 0xad, 0xc8, 0x15, 0x9a, 0x35, 0x30, 0xd0,
-    0x4a, 0x54, 0xcb, 0x6b, 0xf3, 0xb2, 0x93, 0xe3, 0xd9, 0x05, 0xba, 0xca, 0x76, 0x6c, 0x64, 0x4d,
+    0xe5, 0xca, 0x12, 0xa7, 0x18, 0x80, 0x41, 0x0a, 0xb2, 0xa1, 0x7c, 0xb5, 0xd1, 0xc8, 0xb3, 0x7d,
+    0x2f, 0xe1, 0xb0, 0x13, 0xfb, 0x1f, 0xb6, 0xa0, 0xd8, 0x68, 0xde, 0x09, 0xe8, 0x43, 0xb2, 0x99,
 ];
 const NESTED_HANDLER: [u8; 32] = [
     0xb8, 1, 0, 0, 0, // ExceptionContinueSearch
@@ -449,6 +456,71 @@ fn verify_access_violation_entry(
         })
     {
         return Err("access-violation entry code or unwind metadata invalid".into());
+    }
+    println!(
+        "{} RVA=0x{:x} unwind=0x{:x}",
+        export.name, export.rva, function.unwind_info
+    );
+    Ok(())
+}
+
+fn verify_raise_exception_entry(
+    pe: &PeFile<'_>,
+    mapped: &nt_pe_loader::MappedImage,
+    image: &BorrowedExceptionImage<'_>,
+    export: &ExportedSymbol,
+    raise_rva: u32,
+) -> Result<(), String> {
+    let pc = mapped
+        .load_base
+        .checked_add(u64::from(export.rva))
+        .ok_or("raise-exception entry VA overflow")?;
+    let function = match image.lookup_exception_function(pc) {
+        Ok(ExceptionFunction::Function {
+            image_base,
+            function,
+        }) if image_base == mapped.load_base && function.begin == export.rva => function,
+        other => {
+            return Err(format!(
+                "raise-exception entry lacks exact runtime function: {other:?}"
+            ))
+        }
+    };
+    let header: [u8; 4] = mapped
+        .bytes
+        .get(function.unwind_info as usize..function.unwind_info as usize + 4)
+        .ok_or("raise-exception unwind header outside image")?
+        .try_into()
+        .map_err(|_| "raise-exception unwind header malformed")?;
+    let code = mapped
+        .bytes
+        .get(function.begin as usize..function.end as usize)
+        .ok_or("raise-exception body outside image")?;
+    let branch_delta = code
+        .get(6..10)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map(i32::from_le_bytes)
+        .ok_or("raise-exception branch is missing")?;
+    let target = i64::from(function.end) + i64::from(branch_delta);
+    if function.end - function.begin != RAISE_EXCEPTION_FUNCTION_LEN
+        || header != [1, 0, 0, 0]
+        || code.get(..6) != Some(&[0x48, 0x89, 0xca, 0x8b, 0x09, 0xe9][..])
+        || target != i64::from(raise_rva) + i64::from(RAISE_CAPTURED_OFFSET)
+        || !pe.sections().iter().any(|section| {
+            section.name_str() == ".text"
+                && section_contains(section, export.rva, code.len())
+                && section.is_readable()
+                && section.is_executable()
+                && !section.is_writable()
+        })
+        || !pe.sections().iter().any(|section| {
+            section_contains(section, function.unwind_info, 4)
+                && section.is_readable()
+                && !section.is_writable()
+                && !section.is_executable()
+        })
+    {
+        return Err("raise-exception entry code or unwind metadata invalid".into());
     }
     println!(
         "{} RVA=0x{:x} unwind=0x{:x}",
@@ -1191,6 +1263,10 @@ fn verify(path: &str) -> Result<(), String> {
             verify_access_violation_entry(&pe, &mapped, &image, &export, raise_rva)?;
             continue;
         }
+        if export.name == "SehRaiseException" {
+            verify_raise_exception_entry(&pe, &mapped, &image, &export, raise_rva)?;
+            continue;
+        }
         if export.name == "SehUnwindEx" {
             verify_unwind_entry(&pe, &mapped, &image, &export)?;
             continue;
@@ -1486,17 +1562,17 @@ mod tests {
     #[test]
     fn raise_entry_and_dispatch_slot_reject_mutations() {
         let mut bytes = vec![0u8; 0x2200];
-        bytes[0x1000..0x1008].copy_from_slice(&RAISE_PROLOGUE);
-        bytes[0x1128..0x112a].copy_from_slice(&[0x0f, 0x0b]);
+        bytes[0x1000..0x100d].copy_from_slice(&RAISE_PROLOGUE);
+        bytes[0x1135..0x1137].copy_from_slice(&[0x0f, 0x0b]);
         bytes[0x2100..0x2106].copy_from_slice(&RAISE_UNWIND_CODES);
-        assert!(raise_layout_is_exact(&bytes, 0x1000, 0x112a, 0x20fc));
-        assert!(!raise_encoding_is_exact(&bytes, 0x1000, 0x112a, 0x20fc));
+        assert!(raise_layout_is_exact(&bytes, 0x1000, 0x1137, 0x20fc));
+        assert!(!raise_encoding_is_exact(&bytes, 0x1000, 0x1137, 0x20fc));
         assert!(raise_dispatch_slot_is_zero(&bytes, 0x2000));
-        assert!(!raise_layout_is_exact(&bytes, 0x1000, 0x112b, 0x20fc));
+        assert!(!raise_layout_is_exact(&bytes, 0x1000, 0x1138, 0x20fc));
         assert!(!raise_dispatch_slot_is_zero(&bytes, 0x2001));
-        for offset in (0x1000..0x1008).chain(0x1128..0x112a).chain(0x2100..0x2106) {
+        for offset in (0x1000..0x100d).chain(0x1135..0x1137).chain(0x2100..0x2106) {
             bytes[offset] ^= 1;
-            assert!(!raise_layout_is_exact(&bytes, 0x1000, 0x112a, 0x20fc));
+            assert!(!raise_layout_is_exact(&bytes, 0x1000, 0x1137, 0x20fc));
             bytes[offset] ^= 1;
         }
         bytes[0x2007] = 1;

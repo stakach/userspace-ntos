@@ -31,6 +31,9 @@
     .globl SehRaiseStatus
     .seh_proc SehRaiseStatus
 SehRaiseStatus:
+    /* No exception record. This keeps the flags that the context captures. */
+    movl $0, %edx
+.Lraise_captured:
     pushfq
     .seh_stackalloc 8
     subq $0x4f0, %rsp
@@ -91,6 +94,7 @@ SehRaiseStatus:
     jz .Lraise_unbound
     leaq 0x20(%rsp), %rcx
     movl 0xa0(%rsp), %edx
+    movq 0xa8(%rsp), %r8
     callq *%rax
 .Lraise_unbound:
     ud2
@@ -432,6 +436,17 @@ SehRaiseAccessViolation:
     .seh_endprologue
     movl $0xc0000005, %ecx
     jmp SehRaiseStatus
+    .seh_endproc
+
+    /* VOID RtlRaiseException(PEXCEPTION_RECORD). The raise frame takes the code in RCX and the
+       record in RDX, so the exception has the parameters that the caller gave it. */
+    .globl SehRaiseException
+    .seh_proc SehRaiseException
+SehRaiseException:
+    .seh_endprologue
+    movq %rcx, %rdx
+    movl (%rcx), %ecx
+    jmp .Lraise_captured
     .seh_endproc
 
     /* Keep both the page touch and the paint witness store in this admitted PE

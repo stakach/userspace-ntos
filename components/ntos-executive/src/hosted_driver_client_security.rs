@@ -1,5 +1,6 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
-//! `SeImpersonateClientEx`, `SeTokenType` and the release of a client token.
+//! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token, and
+//! `SeSinglePrivilegeCheck` of the calling thread.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
@@ -14,6 +15,7 @@ pub(super) const LABEL: u64 = 0x7E0;
 const CREATE: u64 = 1;
 const IMPERSONATE: u64 = 2;
 const TOKEN_TYPE: u64 = 3;
+const PRIVILEGE: u64 = 4;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -117,6 +119,15 @@ pub(super) extern "win64" fn se_token_type(token: u64) -> u32 {
     token_type as u32
 }
 
+/// `BOOLEAN SeSinglePrivilegeCheck(LUID, KPROCESSOR_MODE)`. The kernel itself needs no privilege.
+pub(super) extern "win64" fn se_single_privilege_check(privilege: u64, mode: u8) -> u8 {
+    if mode == 0 {
+        return 1;
+    }
+    let (status, held, _) = ask(PRIVILEGE, privilege, 0);
+    u8::from(status == STATUS_SUCCESS && held == 1)
+}
+
 /// `ObDereferenceObject` of a token. The marker only picks the service: root releases a reference
 /// it recorded for this address and refuses anything else.
 pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
@@ -151,6 +162,7 @@ pub(super) fn service(
             CREATE => create(provider, caller, value, options),
             IMPERSONATE => impersonate(provider, caller, value, options).map(|()| (0, 0)),
             TOKEN_TYPE if options == 0 => token_type(provider, value).map(|kind| (kind, 0)),
+            PRIVILEGE if options == 0 => holds_privilege(caller, value).map(|held| (held, 0)),
             _ => Err(STATUS_INVALID_PARAMETER),
         }
     })();
@@ -254,6 +266,26 @@ fn impersonate(
         )
     };
     if status == 0 { Ok(()) } else { Err(status as i32) }
+}
+
+/// Whether the calling thread's effective token has this privilege enabled. A client that may only
+/// be identified lends no privilege.
+fn holds_privilege(
+    caller: nt_process::native_handle::NativeHandleCaller,
+    privilege: u64,
+) -> Result<u64, i32> {
+    let luid = nt_security::Luid { low: privilege as u32, high: (privilege >> 32) as i32 };
+    unsafe {
+        crate::with_provider_security_managers(|pm, tokens| {
+            pm.validate_native_handle_caller(caller)?;
+            let thread = caller.original_thread().thread_id();
+            let level = pm.thread_impersonation(thread).map(|client| client.level);
+            let token = pm.effective_token(thread).and_then(|token| tokens.get(token));
+            let token = token.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+            Ok(u64::from(nt_security::holds_single_privilege(token, level, luid)))
+        })
+    }
+    .map_err(|status| status as i32)
 }
 
 fn token_type(provider: DriverInstance, token: u64) -> Result<u64, i32> {

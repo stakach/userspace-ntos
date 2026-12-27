@@ -107,6 +107,18 @@ pub struct ExceptionRecord {
     pub information: Vec<u64>,
 }
 
+impl ExceptionRecord {
+    /// The record that `ExRaiseStatus` builds: noncontinuable and without parameters.
+    pub const fn raised_status(status: u32) -> Self {
+        Self {
+            code: status,
+            flags: EXCEPTION_NONCONTINUABLE,
+            address: 0,
+            information: Vec::new(),
+        }
+    }
+}
+
 /// `EXCEPTION_NONCONTINUABLE`.
 pub const EXCEPTION_NONCONTINUABLE: u32 = 0x0000_0001;
 /// `EXCEPTION_UNWINDING`.

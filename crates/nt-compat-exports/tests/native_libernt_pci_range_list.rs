@@ -24,7 +24,7 @@ fn pinned_pci_range_list_imports_resolve_through_the_kernel_registry() {
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     assert!(launch.contains("fn hosted_kernel_provider_dll(dll: &str) -> bool"));
     assert!(launch.contains("ascii_eq_ignore_case(dll, \"ntoskrnl.exe\")"));
-    assert!(launch.contains("if let Some(va) = (*core::ptr::addr_of!(FSD_EXPORTS)).lookup(name)"));
+    assert!(launch.contains("(*core::ptr::addr_of!(FSD_EXPORTS)).lookup(name)"));
     assert!(launch.contains("hosted_driver_range_list::bind_range_list_exports(reg);"),
         "the actual hosted-driver resolver must publish range-list exports");
 

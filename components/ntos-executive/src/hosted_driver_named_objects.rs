@@ -1,5 +1,5 @@
 //! Objects a driver opens or names by path: `ZwOpenEvent`, `ZwOpenSymbolicLinkObject`,
-//! `ZwQuerySymbolicLinkObject` and `ObQueryNameString`.
+//! `ZwQuerySymbolicLinkObject`, `ObQueryNameString` and `MmGetSystemRoutineAddress`.
 //!
 //! Names cross in the lane's argument page. The executive looks them up in the same namespace, and
 //! puts the handles in the same tables, as it does for a user-mode caller.
@@ -14,6 +14,7 @@ const OPEN_EVENT: u64 = 1;
 const OPEN_SYMBOLIC_LINK: u64 = 2;
 const QUERY_SYMBOLIC_LINK: u64 = 3;
 const DEVICE_NAME: u64 = 4;
+const SYSTEM_ROUTINE: u64 = 5;
 
 const OBJECT_ATTRIBUTES_BYTES: u32 = 0x30;
 const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
@@ -140,6 +141,27 @@ extern "win64" fn ob_query_name_string(
     }
 }
 
+/// `PVOID MmGetSystemRoutineAddress(PUNICODE_STRING)`: null when the kernel has no such export.
+extern "win64" fn mm_get_system_routine_address(name: u64) -> u64 {
+    unsafe {
+        let Some(name) = unicode_string_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(name, false)
+        else {
+            return 0;
+        };
+        if name.is_empty()
+            || !write_registry_arg_ascii(
+                HOSTED_REGISTRY_ARG_KEY_LEN,
+                HOSTED_REGISTRY_ARG_KEY_OFF,
+                &name,
+            )
+        {
+            return 0;
+        }
+        let (status, address) = call(SYSTEM_ROUTINE, 0, 0, 0);
+        if status == STATUS_SUCCESS { address } else { 0 }
+    }
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("ZwOpenEvent", zw_open_event as *const () as usize as u64);
     reg.bind(
@@ -149,6 +171,10 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind(
         "ZwQuerySymbolicLinkObject",
         zw_query_symbolic_link_object as *const () as usize as u64,
+    );
+    reg.bind(
+        "MmGetSystemRoutineAddress",
+        mm_get_system_routine_address as *const () as usize as u64,
     );
     reg.bind("ObQueryNameString", ob_query_name_string as *const () as usize as u64);
 }
@@ -182,19 +208,16 @@ unsafe fn serve(
     if operation == DEVICE_NAME {
         return answer_name(arguments, &device_name(instance, a1)?).map(|()| 0);
     }
+    if operation == SYSTEM_ROUTINE {
+        return system_routine(instance, &staged_name(arguments)?);
+    }
     let caller = crate::provider_registry_caller::resolve(channel)?;
     let handler = &mut *crate::service_sec_image::registry_live_handler_pointer()?;
     if operation == QUERY_SYMBOLIC_LINK {
         let target = handler.provider_symbolic_link_target(caller, a1)?;
         return answer_name(arguments, target).map(|()| 0);
     }
-    let name: ObjectName = read_registry_arg_ascii_at(
-        arguments,
-        HOSTED_REGISTRY_ARG_KEY_LEN,
-        HOSTED_REGISTRY_ARG_KEY_OFF,
-        false,
-    )
-    .ok_or(STATUS_OBJECT_NAME_INVALID as u32)?;
+    let name = staged_name(arguments)?;
     let access = u32::try_from(a1).map_err(|_| INVALID)?;
     let attributes = u32::try_from(a2).map_err(|_| INVALID)?;
     match operation {
@@ -206,6 +229,24 @@ unsafe fn serve(
         }
         _ => Err(INVALID),
     }
+}
+
+unsafe fn staged_name(arguments: u64) -> Result<ObjectName, u32> {
+    read_registry_arg_ascii_at(
+        arguments,
+        HOSTED_REGISTRY_ARG_KEY_LEN,
+        HOSTED_REGISTRY_ARG_KEY_OFF,
+        false,
+    )
+    .ok_or(STATUS_OBJECT_NAME_INVALID as u32)
+}
+
+/// The address an import of this name would get in this driver's image.
+fn system_routine(instance: DriverInstance, name: &ObjectName) -> Result<u64, u32> {
+    const INVALID: u32 = STATUS_OBJECT_NAME_INVALID as u32;
+    let name = core::str::from_utf8(name.as_bytes()).map_err(|_| INVALID)?;
+    let raised = instance.seh_linkage.and_then(|linkage| linkage.kernel_export(name));
+    Ok(raised.or_else(|| kernel_export_addr(name)).unwrap_or(0))
 }
 
 /// The name of the device behind a DEVICE_OBJECT of this driver's domain; empty when it has none.

@@ -423,6 +423,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-fsrtl"
+version = "0.1.0"
+
+[[package]]
 name = "nt-hal-abi"
 version = "0.1.0"
 

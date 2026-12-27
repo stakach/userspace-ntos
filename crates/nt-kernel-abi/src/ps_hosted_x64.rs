@@ -63,6 +63,7 @@ const ETHREAD_ACTIVE_TIMER_LIST_HEAD: usize = 0x4f8;
 pub const ETHREAD_CLIENT_ID_PROCESS: usize = 0x508;
 pub const ETHREAD_CLIENT_ID_THREAD: usize = 0x510;
 const ETHREAD_IRP_LIST: usize = 0x540;
+pub const ETHREAD_TOP_LEVEL_IRP: usize = 0x550;
 pub const ETHREAD_DEVICE_TO_VERIFY: usize = 0x558;
 pub const ETHREAD_CROSS_THREAD_FLAGS: usize = 0x5a0;
 pub const ETHREAD_SYSTEM_THREAD: u32 = 1 << 4;
@@ -142,6 +143,7 @@ pub const PINNED_LAYOUT: &[PinnedField] = &[
     pinned("ETHREAD", "Cid.UniqueProcess", ETHREAD_CLIENT_ID_PROCESS, 0x508, 8, "pstypes.h:1648"),
     pinned("ETHREAD", "Cid.UniqueThread", ETHREAD_CLIENT_ID_THREAD, 0x510, 8, "pstypes.h:1648"),
     pinned("ETHREAD", "IrpList", ETHREAD_IRP_LIST, 0x540, 16, "pstypes.h:1670"),
+    pinned("ETHREAD", "TopLevelIrp", ETHREAD_TOP_LEVEL_IRP, 0x550, 8, "pstypes.h:1671"),
     pinned("ETHREAD", "DeviceToVerify", ETHREAD_DEVICE_TO_VERIFY, 0x558, 8, "pstypes.h:1672"),
     pinned("ETHREAD", "CrossThreadFlags", ETHREAD_CROSS_THREAD_FLAGS, 0x5a0, 4, "pstypes.h:1736"),
 ];

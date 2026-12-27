@@ -26,6 +26,8 @@ pub enum SehCall {
     Raise {
         context_va: u64,
         status: u32,
+        /// The lane's copy of the caller's exception record, zero when the caller gave a status.
+        record_va: u64,
     },
     Prepare {
         token: u64,
@@ -57,9 +59,10 @@ pub enum SehCall {
 impl SehCall {
     pub fn parse(info: u64, words: [u64; 4]) -> Option<Self> {
         match info {
-            x if x == message_info(RAISE_LABEL, 2) => Some(Self::Raise {
+            x if x == message_info(RAISE_LABEL, 3) && words[2] & 15 == 0 => Some(Self::Raise {
                 context_va: aligned_nonzero(words[0])?,
                 status: u32::try_from(words[1]).ok()?,
+                record_va: words[2],
             }),
             x if x == message_info(PREPARE_LABEL, 2) => Some(Self::Prepare {
                 token: nonzero(words[0])?,
@@ -91,8 +94,8 @@ impl SehCall {
 
     pub const fn encode(self) -> (u64, [u64; 4]) {
         match self {
-            Self::Raise { context_va, status } => {
-                (message_info(RAISE_LABEL, 2), [context_va, status as u64, 0, 0])
+            Self::Raise { context_va, status, record_va } => {
+                (message_info(RAISE_LABEL, 3), [context_va, status as u64, record_va, 0])
             }
             Self::Prepare { token, packet_va } => {
                 (message_info(PREPARE_LABEL, 2), [token, packet_va, 0, 0])
@@ -224,6 +227,12 @@ mod tests {
             SehCall::Raise {
                 context_va: 0x1000,
                 status: 0xc000_0022,
+                record_va: 0,
+            },
+            SehCall::Raise {
+                context_va: 0x1000,
+                status: 0x8000_0100,
+                record_va: 0x2000,
             },
             SehCall::Prepare {
                 token: 7,
@@ -261,11 +270,15 @@ mod tests {
             assert_eq!(SehCall::parse(info | (1 << 7), words), None);
         }
         assert_eq!(
-            SehCall::parse(message_info(RAISE_LABEL, 2), [0x1000, 0x1_c000_0022, 0, 0]),
+            SehCall::parse(message_info(RAISE_LABEL, 3), [0x1000, 0x1_c000_0022, 0, 0]),
             None
         );
         assert_eq!(
-            SehCall::parse(message_info(RAISE_LABEL, 2), [0x1008, 1, 0, 0]),
+            SehCall::parse(message_info(RAISE_LABEL, 3), [0x1008, 1, 0, 0]),
+            None
+        );
+        assert_eq!(
+            SehCall::parse(message_info(RAISE_LABEL, 3), [0x1000, 1, 0x2008, 0]),
             None
         );
         assert_eq!(

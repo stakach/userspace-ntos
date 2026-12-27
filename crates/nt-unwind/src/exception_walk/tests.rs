@@ -164,7 +164,7 @@ fn software_raise_admits_exact_caller_and_builds_noncontinuable_search() {
     fixture.stack.insert(LOW + 8, BASE + 0x110);
     let walk = SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture)
         .unwrap()
-        .into_search(0xc000_0005, 3)
+        .into_search(ExceptionRecord::raised_status(0xc000_0005), 3)
         .unwrap();
     assert_eq!(fixture.stack_reads.get(), 1);
     assert_eq!(walk.exception.code, 0xc000_0005);
@@ -223,7 +223,7 @@ fn software_raise_rejects_zero_frame_budget() {
     let site =
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture).unwrap();
     assert!(matches!(
-        site.into_search(0xc000_0005, 0),
+        site.into_search(ExceptionRecord::raised_status(0xc000_0005), 0),
         Err(WalkError::InvalidBudget)
     ));
 }
@@ -237,7 +237,7 @@ fn software_raise_search_stops_at_the_first_owned_handler() {
     let site =
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture).unwrap();
     let FirstRaiseStep::Invoke(invocation) = site
-        .search_to_first_handler(0xc000_0022, 4, &fixture, &fixture)
+        .search_to_first_handler(ExceptionRecord::raised_status(0xc000_0022), 4, &fixture, &fixture)
         .unwrap()
     else {
         panic!("expected the first language handler");
@@ -255,7 +255,7 @@ fn software_raise_search_fails_closed_on_changed_image_or_unreadable_stack() {
     let site =
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture).unwrap();
     assert!(matches!(
-        site.search_to_first_handler(0xc000_0022, 4, &fixture, &fixture),
+        site.search_to_first_handler(ExceptionRecord::raised_status(0xc000_0022), 4, &fixture, &fixture),
         Err(WalkError::UnwindData)
     ));
 
@@ -265,7 +265,7 @@ fn software_raise_search_fails_closed_on_changed_image_or_unreadable_stack() {
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture).unwrap();
     fixture.image_error = Some(ExceptionImageError::UnreadableImage);
     assert!(matches!(
-        site.search_to_first_handler(0xc000_0022, 4, &fixture, &fixture),
+        site.search_to_first_handler(ExceptionRecord::raised_status(0xc000_0022), 4, &fixture, &fixture),
         Err(WalkError::ImageLookup(ExceptionImageError::UnreadableImage))
     ));
 }
@@ -279,7 +279,7 @@ fn software_raise_search_honors_frame_budget_before_second_frame() {
     let site =
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, HIGH, &fixture, &fixture).unwrap();
     assert!(matches!(
-        site.search_to_first_handler(0xc000_0022, 1, &fixture, &fixture),
+        site.search_to_first_handler(ExceptionRecord::raised_status(0xc000_0022), 1, &fixture, &fixture),
         Err(WalkError::FrameLimit)
     ));
 }
@@ -293,7 +293,7 @@ fn software_raise_search_returns_owned_unhandled_outcome() {
     let site =
         SoftwareRaiseSite::admit(raise_context(LOW + 8), LOW, high, &fixture, &fixture).unwrap();
     let FirstRaiseStep::Complete(WalkOutcome::Unhandled { exception, context }) = site
-        .search_to_first_handler(0xc000_0022, 4, &fixture, &fixture)
+        .search_to_first_handler(ExceptionRecord::raised_status(0xc000_0022), 4, &fixture, &fixture)
         .unwrap()
     else {
         panic!("expected a terminal unhandled search");

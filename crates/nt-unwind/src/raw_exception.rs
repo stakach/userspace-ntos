@@ -5,6 +5,10 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
+use alloc::vec::Vec;
+
+use crate::{ExceptionRecord, StackReader};
+
 pub const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
 
 #[repr(C)]
@@ -30,6 +34,28 @@ impl RawExceptionRecord {
             alignment: 0,
             information: [0; EXCEPTION_MAXIMUM_PARAMETERS],
         }
+    }
+
+    /// Read a record that native code built. A chained record is refused because the walk
+    /// cannot carry one. The word after `NumberParameters` is padding and may hold anything.
+    pub fn read(memory: &dyn StackReader, address: u64) -> Option<ExceptionRecord> {
+        let word = |offset: usize| memory.read_u64(address.checked_add(offset as u64)?);
+        let header = word(offset_of!(Self, code))?;
+        let count = word(offset_of!(Self, parameter_count))? as u32 as usize;
+        if word(offset_of!(Self, chained_record))? != 0 || count > EXCEPTION_MAXIMUM_PARAMETERS {
+            return None;
+        }
+        let mut information = Vec::new();
+        information.try_reserve_exact(count).ok()?;
+        for index in 0..count {
+            information.push(word(offset_of!(Self, information) + index * 8)?);
+        }
+        Some(ExceptionRecord {
+            code: header as u32,
+            flags: (header >> 32) as u32,
+            address: word(offset_of!(Self, address))?,
+            information,
+        })
     }
 }
 
@@ -102,6 +128,36 @@ mod tests {
         assert_eq!(&bytes[4..8], &1u32.to_le_bytes());
         assert_eq!(&bytes[0x10..0x18], &0x1234_5678u64.to_le_bytes());
         assert!(bytes[0x20..].iter().all(|byte| *byte == 0));
+    }
+
+    struct Record([u64; 19]);
+
+    impl StackReader for Record {
+        fn read_u64(&self, address: u64) -> Option<u64> {
+            self.0.get(usize::try_from(address.checked_sub(0x4000)?).ok()? / 8).copied()
+        }
+    }
+
+    #[test]
+    fn native_record_is_read_with_its_parameters_and_without_its_padding() {
+        let mut words = [0u64; 19];
+        words[0] = 0x1_8000_0100;
+        words[2] = 0x1234;
+        words[3] = 0xdead_beef_0000_0002;
+        words[4] = 0x7000;
+        words[5] = 0x7100;
+        words[6] = 0x7200;
+        let record = RawExceptionRecord::read(&Record(words), 0x4000).unwrap();
+        assert_eq!((record.code, record.flags, record.address), (0x8000_0100, 1, 0x1234));
+        assert_eq!(record.information, [0x7000, 0x7100]);
+
+        words[3] = 16;
+        assert!(RawExceptionRecord::read(&Record(words), 0x4000).is_none());
+        words[3] = 15;
+        assert_eq!(RawExceptionRecord::read(&Record(words), 0x4000).unwrap().information.len(), 15);
+        assert!(RawExceptionRecord::read(&Record(words), 0x4008).is_none(), "outside the memory");
+        words[1] = 0x5000;
+        assert!(RawExceptionRecord::read(&Record(words), 0x4000).is_none(), "chained");
     }
 
     #[test]

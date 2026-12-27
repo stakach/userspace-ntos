@@ -32,6 +32,22 @@ fn token_generic_access_mapping_matches_nt_object_policy() {
 }
 
 #[test]
+fn a_single_privilege_needs_the_enabled_luid_and_a_client_that_lends_it() {
+    use crate::SecurityImpersonationLevel::{Delegation, Identification, Impersonation};
+    let load_driver = Luid { low: 10, high: 0 };
+    let mut token = AccessToken::admin(MACHINE);
+    for privilege in &mut token.privileges {
+        privilege.enabled = privilege.luid == load_driver;
+    }
+    assert!(holds_single_privilege(&token, None, load_driver));
+    assert!(holds_single_privilege(&token, Some(Impersonation), load_driver));
+    assert!(holds_single_privilege(&token, Some(Delegation), load_driver));
+    assert!(!holds_single_privilege(&token, Some(Identification), load_driver));
+    assert!(!holds_single_privilege(&token, None, Luid { low: 10, high: 1 }));
+    assert!(!holds_single_privilege(&token, None, Luid { low: 20, high: 0 }), "held, not enabled");
+}
+
+#[test]
 fn native_privilege_set_check_marks_only_enabled_full_luid_matches() {
     let token = AccessToken::system();
     let original = 0x40;
