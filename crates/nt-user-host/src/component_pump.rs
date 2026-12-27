@@ -4,6 +4,8 @@
 use core::ops::ControlFlow;
 use nt_component_suspension::{ComponentSuspensionLanes, LaneDispatchIdentity};
 
+use crate::pump_pause::PumpPause;
+
 /// Which typed receive boundary a resumed Win32k pump may yield through.
 /// The nested callback origin is retained with the pending dispatch across reparks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +75,26 @@ pub const fn callback_resume_flush_word(
         return 0;
     }
     ((callback_id as u64) << 32) | (dispatch_id & 0xFFFF_FFFF)
+}
+
+/// Whether a callback resume keeps the pump that came back with this pause for a later owner.
+/// The caller transfers the callback's token to that owner. A completed call and a further
+/// callback end the resume here, and every other pause is refused.
+///
+/// A lane lent to a nested provider can need its restore while a returned callback's call goes
+/// on, as in any other resumed call (#1295). The client of an unwound callback is gone, so its
+/// pump has no Reply to wait with and no owner for that pause.
+pub const fn callback_resume_keeps_pause(origin: CallbackResumeOrigin, pause: PumpPause) -> bool {
+    match pause {
+        PumpPause::Receive | PumpPause::ServiceWait | PumpPause::ProviderWait
+        | PumpPause::ServiceDeferred | PumpPause::LpcWait => true,
+        PumpPause::NestedRestore | PumpPause::NestedRestoreQuarantined =>
+            matches!(origin, CallbackResumeOrigin::Return { .. }),
+        PumpPause::Completed | PumpPause::Callback | PumpPause::CaptureRefused
+        | PumpPause::RootMaintenance | PumpPause::NestedChildReady
+        | PumpPause::NestedChildQuarantined | PumpPause::Scheduler
+        | PumpPause::GuiCopyoutReply | PumpPause::GuiCopyoutPending | PumpPause::Wall => false,
+    }
 }
 
 /// The yield a callback-return resume came back with.

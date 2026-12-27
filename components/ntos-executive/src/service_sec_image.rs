@@ -4870,7 +4870,8 @@ unsafe fn drain_deferred_user_callback_returns(
                 win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
                 | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
                 | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
-                | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
+                | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. }
+                | win32k_glue::CompletedUserCallback::NestedRestoreSuspended { .. } => {
                     let wait = RetainedCallbackWait::suspended(completion, deferred.reply_cap)
                         .expect("a suspended callback completion is a wait");
                     if !effects_ok {

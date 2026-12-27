@@ -261,6 +261,49 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         )
     }
 
+    /// Retain the terminal of a call whose user callback has already returned (#1295). The
+    /// returned callback's token must be the top one and is given up here, so that the lane
+    /// passes from that callback to this terminal without an idle window. An enclosing
+    /// callback's token below it stays live, and `new_callback_token` is published above it.
+    /// Every refusal keeps the returned token and gives both owned values back.
+    pub fn retain_nested_restored_callback_return_owned(
+        &mut self,
+        nested: NestedRestoreKey,
+        current_reply: u64,
+        returned_token: u64,
+        new_callback_token: Option<u64>,
+        admission_sequence: u64,
+        continuation: C,
+        payload: T,
+    ) -> Result<TerminalIdentity, (LaneError, C, T)> {
+        let handle = nested.scope().dispatch().lane();
+        if returned_token == 0 || new_callback_token == Some(returned_token) {
+            return Err((LaneError::InvalidIdentity, continuation, payload));
+        }
+        let taken = self.validate_running(handle, current_reply).and_then(|()| {
+            let tokens = &mut self.lane_mut(handle)?.external_tokens;
+            if tokens.last().copied() != Some(returned_token) {
+                return Err(LaneError::InvalidPhase);
+            }
+            tokens.pop();
+            Ok(tokens.last().copied())
+        });
+        let enclosing = match taken {
+            Ok(enclosing) => enclosing,
+            Err(error) => return Err((error, continuation, payload)),
+        };
+        let retained = self.retain_nested_restored_terminal_with_callback_owned(
+            nested, current_reply, enclosing, new_callback_token, admission_sequence,
+            continuation, payload,
+        );
+        if retained.is_err() {
+            // The refusal changed nothing, so the token goes back into the space it left.
+            self.lane_mut(handle).expect("validated running lane").external_tokens
+                .push(returned_token);
+        }
+        retained
+    }
+
     /// Admit a completed ordinary GUI receive half directly to the existing terminal stages.
     /// The caller retains its root Reply until terminal retirement acknowledges the transfer.
     /// Inside a user callback, `outer_callback_token` names that callback's exact live token;

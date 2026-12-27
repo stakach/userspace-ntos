@@ -49,7 +49,7 @@ fn real_return(statement: &syn::Stmt) -> bool {
 }
 
 #[test]
-fn completed_gui_receipts_are_recorded_at_all_five_real_callback_returns() {
+fn completed_gui_receipts_are_recorded_at_every_real_callback_return() {
     let complete = function(
         &source("win32k_glue.rs"),
         "complete_controlled_user_callback",
@@ -123,8 +123,8 @@ fn completed_gui_receipts_are_recorded_at_all_five_real_callback_returns() {
     let mut returns = Returns(0);
     returns.visit_item_fn(&complete);
     assert_eq!(
-        returns.0, 5,
-        "cover chained, Receive, service and dispatcher waits (provider and LPC share one), and completed outer return"
+        returns.0, 6,
+        "cover chained, Receive, service, nested restore and dispatcher waits (provider and LPC share one), and completed outer return"
     );
     struct Hooks(usize);
     impl<'ast> Visit<'ast> for Hooks {

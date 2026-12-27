@@ -496,7 +496,11 @@ pub(crate) unsafe fn register(
                 reply_object: reply,
             },
         )
-        .map_err(|_| Error::Publication)?;
+        .map_err(|error| {
+            // A refused lane can end its provider, so say which step refused it (#1295).
+            let _ = retirement::failure("register-publish", error);
+            Error::Publication
+        })?;
     peers[index].route = Some(route);
     // The staged lane is now the sole canonical owner; the constructor retains only a snapshot.
     (&mut *core::ptr::addr_of_mut!(INITIAL_REPLIES))[initial_index] = None;
