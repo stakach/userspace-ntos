@@ -5,8 +5,10 @@ use alloc::{vec, vec::Vec};
 
 use crate::sid::Sid;
 use crate::token::{
-    AccessToken, PrivilegeAdjustment, SE_PRIVILEGE_USED_FOR_ACCESS, SE_SECURITY, SE_TAKE_OWNERSHIP,
+    AccessToken, PrivilegeAdjustment, SecurityImpersonationLevel, SE_PRIVILEGE_USED_FOR_ACCESS,
+    SE_SECURITY, SE_TAKE_OWNERSHIP,
 };
+use crate::Luid;
 
 pub type AccessMask = u32;
 
@@ -600,6 +602,20 @@ fn denied_with_partial(
         granted_access: if preserve_partial { granted_access } else { 0 },
         privileges_used,
     }
+}
+
+/// `SeSinglePrivilegeCheck` for user mode. A token that impersonates below
+/// `SecurityImpersonation` lends no privilege.
+pub fn holds_single_privilege(
+    token: &AccessToken,
+    impersonation: Option<SecurityImpersonationLevel>,
+    luid: Luid,
+) -> bool {
+    impersonation.is_none_or(|level| level >= SecurityImpersonationLevel::Impersonation)
+        && token
+            .privileges
+            .iter()
+            .any(|held| held.luid == luid && held.enabled)
 }
 
 /// A privilege-only check (spec §9.7), e.g. `SeLoadDriverPrivilege` for the driver-load path.

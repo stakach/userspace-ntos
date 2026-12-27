@@ -12,6 +12,8 @@ extern crate std;
 pub mod ecp;
 pub mod filter_context;
 mod list;
+mod locked_slot;
+pub use locked_slot::with_locked_slot;
 
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;

@@ -818,6 +818,17 @@ pub(crate) use hosted_driver_uuid::service_hosted_driver_uuid_create;
 mod hosted_driver_device_enumeration;
 #[path = "hosted_driver_push_lock.rs"]
 mod hosted_driver_push_lock;
+#[path = "hosted_driver_device_stack.rs"]
+mod hosted_driver_device_stack;
+use hosted_driver_device_stack::s_io_get_attached_device_reference;
+#[path = "hosted_driver_top_level_irp.rs"]
+mod hosted_driver_top_level_irp;
+#[path = "hosted_driver_transactions.rs"]
+mod hosted_driver_transactions;
+#[path = "hosted_driver_object_handle.rs"]
+mod hosted_driver_object_handle;
+#[path = "hosted_driver_requestor_session.rs"]
+mod hosted_driver_requestor_session;
 #[path = "hosted_driver_fsrtl_ecp.rs"]
 mod hosted_driver_fsrtl_ecp;
 #[path = "hosted_driver_fsrtl_context.rs"]
@@ -1342,6 +1353,7 @@ const FSD_DATA_EX_EVENT_OBJECT_TYPE_CELL_OFF: u64 = 0x210;
 const FSD_DATA_KD_DEBUGGER_NOT_PRESENT_OFF: u64 = 0x218;
 const FSD_DATA_KE_NUMBER_PROCESSORS_OFF: u64 = 0x220;
 const FSD_DATA_KD_COM_PORT_IN_USE_OFF: u64 = 0x228;
+const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -6313,6 +6325,10 @@ unsafe fn initialize_hosted_driver_data_exports(exec_data_va: u64) {
         mm_system_range_start as *mut u64,
         FSD_HOSTED_SYSTEM_RANGE_START,
     );
+    write_volatile(
+        (exec_data_va + FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF) as *mut u64,
+        nt_syscall::system_information::HIGHEST_USER_ADDRESS,
+    );
 
     let io_file_object_type_cell = exec_data_va + FSD_DATA_IO_FILE_OBJECT_TYPE_CELL_OFF;
     let io_file_object_type_body = exec_data_va + FSD_DATA_IO_FILE_OBJECT_TYPE_BODY_OFF;
@@ -6371,6 +6387,7 @@ fn fsd_data_export_addr(name: &str) -> Option<u64> {
         "HalDispatchTable" => FSD_DATA_HAL_DISPATCH_VA,
         "HalPrivateDispatchTable" => FSD_DATA_HAL_PRIVATE_DISPATCH_VA,
         "MmSystemRangeStart" => FSD_DATA_MM_SYSTEM_RANGE_START_VA,
+        "MmHighestUserAddress" => FSD_DATA_VADDR + FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF,
         "KdDebuggerNotPresent" => FSD_DATA_KD_DEBUGGER_NOT_PRESENT_VA,
         "KdComPortInUse" => FSD_DATA_KD_COM_PORT_IN_USE_VA,
         "InitSafeBootMode" => hosted_driver_safe_boot::SAFE_BOOT_MODE_VA,
@@ -6383,7 +6400,7 @@ fn fsd_data_export_addr(name: &str) -> Option<u64> {
         "PsThreadType" => hosted_driver_process_state::THREAD_TYPE_CELL_VA,
         "SeExports" => FSD_DATA_SE_EXPORTS_CELL_VA,
         "KeLoaderBlock" => FSD_DATA_KE_LOADER_BLOCK_CELL_VA,
-        _ => return None,
+        _ => return hosted_driver_transactions::data_export(name),
     })
 }
 
@@ -6888,7 +6905,7 @@ const HOSTED_DEVICE_OP_DELETE_SYMBOLIC_LINK: u64 = 11;
 const HOSTED_DEVICE_OP_SET_INTERFACE_STATE: u64 = 13;
 const HOSTED_DEVICE_OP_REFERENCE_POINTER: u64 = 14;
 pub(crate) const HOSTED_DEVICE_OP_DEREFERENCE_POINTER: u64 = 15;
-const HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP: u64 = 16;
+const HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE: u64 = 16;
 const HOSTED_DEVICE_OP_ATTACH_SAFE: u64 = 17;
 const HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE: u64 = 18;
 const HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM: u64 = 19;
@@ -10247,50 +10264,6 @@ extern "win64" fn s_io_get_related_device_object(file_object: u64) -> u64 {
     }
     let device = unsafe { read_unaligned((file_object + 0x08) as *const u64) };
     device
-}
-
-/// `PDEVICE_OBJECT IoGetAttachedDeviceReference(PDEVICE_OBJECT)`.
-extern "win64" fn s_io_get_attached_device_reference(device: u64) -> u64 {
-    if device == 0 {
-        return 0;
-    }
-    let (words, status, top, reserved0, reserved1) = unsafe { call_on4_raw(
-        (FSD_SERVICE_DEVICE_LABEL << 12) | 4,
-        HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP,
-        device,
-        0,
-        0,
-    ) };
-    if words != 4 || reserved0 != 0 || reserved1 != 0 {
-        unsafe {
-            crate::provider_bugcheck::report(
-                0xc4,
-                [
-                    FSD_SERVICE_DEVICE_LABEL,
-                    HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP,
-                    words,
-                    status,
-                ],
-            );
-        }
-    }
-    if status as u32 as i32 != STATUS_SUCCESS {
-        return 0;
-    }
-    if top == 0 || !unsafe { consumer_device_object_in_local_pool(top) } {
-        unsafe {
-            crate::provider_bugcheck::report(
-                0xc4,
-                [
-                    FSD_SERVICE_DEVICE_LABEL,
-                    HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP,
-                    device,
-                    top,
-                ],
-            );
-        }
-    }
-    top
 }
 
 /// `PVOID MmPageEntireDriver(PVOID AddressWithinSection)`.
@@ -40126,6 +40099,11 @@ fn register_fsd_trampolines() -> bool {
         "IoGetAttachedDeviceReference",
         s_io_get_attached_device_reference as *const () as usize as u64,
     );
+    hosted_driver_device_stack::bind(reg);
+    hosted_driver_top_level_irp::bind(reg);
+    hosted_driver_transactions::bind(reg);
+    hosted_driver_object_handle::bind(reg);
+    hosted_driver_requestor_session::bind(reg);
     reg.bind(
         "IoCreateFile",
         hosted_io_create_file_adapter::s_io_create_file as *const () as usize as u64,
@@ -41131,6 +41109,10 @@ fn register_fsd_trampolines() -> bool {
         "SeFreePrivileges",
         hosted_driver_object_security::se_free_privileges as *const () as usize as u64,
     );
+    reg.bind(
+        "SeSinglePrivilegeCheck",
+        hosted_driver_client_security::se_single_privilege_check as *const () as usize as u64,
+    );
     reg.bind("SeTokenType", hosted_driver_client_security::se_token_type as *const () as usize as u64);
     reg.bind(
         "SeCreateClientSecurity",
@@ -41575,21 +41557,23 @@ pub fn fsd_export_addr(dll: &str, name: &str) -> Option<u64> {
         }
         return None;
     }
+    let address = kernel_export_addr(name);
+    if address.is_none() {
+        unsafe { log_unresolved_driver_import(dll, name) };
+    }
+    address
+}
+
+/// The address of a kernel or HAL export in every driver domain.
+fn kernel_export_addr(name: &str) -> Option<u64> {
     if let Some(addr) = fsd_data_export_addr(name) {
         return Some(addr);
     }
-    if initialize_fsd_export_registry() {
-        // SAFETY: single-threaded; initialization is complete and the registry is read-only.
-        unsafe {
-            if let Some(va) = (*core::ptr::addr_of!(FSD_EXPORTS)).lookup(name) {
-                return Some(va);
-            }
-        }
+    if !initialize_fsd_export_registry() {
+        return None;
     }
-    unsafe {
-        log_unresolved_driver_import(dll, name);
-    }
-    None
+    // SAFETY: single-threaded; initialization is complete and the registry is read-only.
+    unsafe { (*core::ptr::addr_of!(FSD_EXPORTS)).lookup(name) }
 }
 
 struct HostedProviderImportResolver<'a> {
@@ -66220,7 +66204,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_REFERENCE_POINTER
             | HOSTED_DEVICE_OP_REFERENCE_BY_POINTER
             | HOSTED_DEVICE_OP_DEREFERENCE_POINTER
-            | HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP
+            | HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE
             | HOSTED_DEVICE_OP_ATTACH_SAFE
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
@@ -66348,12 +66332,13 @@ pub(crate) fn service_hosted_device(
             return (status.raw(), 0, 0, 0);
         }
     }
-    if op == HOSTED_DEVICE_OP_REFERENCE_ATTACHED_TOP {
-        if arg2 != 0 || arg3 != 0 {
+    if op == HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE {
+        let position = nt_io_manager::HostedStackPosition::from_raw(arg2);
+        let Some(position) = position.filter(|_| arg3 == 0) else {
             trace_hosted_pointer_service(op, pdo_object, None, None,
                 STATUS_INVALID_PARAMETER as u32, b"reserved-arguments");
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-        }
+        };
         let (_, inst, _) = match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
             Ok(identity) => identity,
             Err(status) => {
@@ -66367,14 +66352,13 @@ pub(crate) fn service_hosted_device(
             cookie: inst.hosted_domain_cookie,
         };
         let input = io_manager_mut().hosted_device_pointer_registration(domain, pdo_object);
-        return match unsafe {
-            io_manager_mut().reference_hosted_attached_device(domain, pdo_object)
-        } {
-            Ok(top) => {
+        return match io_manager_mut().reference_hosted_stack_device(domain, pdo_object, position) {
+            Ok(None) => (STATUS_SUCCESS, 0, 0, 0),
+            Ok(Some(top)) => {
                 let registration = io_manager_mut().hosted_device_pointer_registration(domain, top);
                 let callers = registration.and_then(|registration|
                     io_manager_mut().hosted_device_pointer_count(registration).ok());
-                trace_hosted_pointer_service(op, top, registration, callers, 0, b"attached-top");
+                trace_hosted_pointer_service(op, top, registration, callers, 0, b"stack-device");
                 (STATUS_SUCCESS, top, 0, 0)
             }
             Err(status) => {

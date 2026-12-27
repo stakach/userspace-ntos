@@ -2,10 +2,39 @@
 
 const LAUNCH: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const ECP: &str = include_str!("../../../components/ntos-executive/src/hosted_driver_fsrtl_ecp.rs");
+const STACK: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_driver_device_stack.rs");
 const CONTEXT: &str =
     include_str!("../../../components/ntos-executive/src/hosted_driver_fsrtl_context.rs");
 
-/// What the shipped `fltmgr.sys` imports from the two groups.
+/// The modules that bind these groups, each through its own `bind`.
+const MODULES: &[(&str, &str)] = &[
+    ("hosted_driver_fsrtl_ecp", ECP),
+    ("hosted_driver_fsrtl_context", CONTEXT),
+    ("hosted_driver_device_stack", STACK),
+    (
+        "hosted_driver_top_level_irp",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_top_level_irp.rs"),
+    ),
+    (
+        "hosted_driver_transactions",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_transactions.rs"),
+    ),
+    (
+        "hosted_driver_object_handle",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_object_handle.rs"),
+    ),
+    (
+        "hosted_driver_requestor_session",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_requestor_session.rs"),
+    ),
+    (
+        "hosted_driver_named_objects",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_named_objects.rs"),
+    ),
+];
+
+/// What the shipped `fltmgr.sys` imports from these groups.
 const IMPORTED: &[&str] = &[
     "FsRtlAcknowledgeEcp",
     "FsRtlAllocateExtraCreateParameter",
@@ -20,14 +49,38 @@ const IMPORTED: &[&str] = &[
     "FsRtlInitExtraCreateParameterLookasideList",
     "FsRtlInsertExtraCreateParameter",
     "FsRtlInsertPerFileContext",
+    "FsRtlInsertPerFileObjectContext",
     "FsRtlInsertPerStreamContext",
     "FsRtlIsEcpAcknowledged",
     "FsRtlIsEcpFromUserMode",
     "FsRtlLookupPerFileContext",
+    "FsRtlLookupPerFileObjectContext",
     "FsRtlLookupPerStreamContextInternal",
     "FsRtlPrepareToReuseEcp",
     "FsRtlRemoveExtraCreateParameter",
+    "FsRtlRemovePerFileObjectContext",
     "FsRtlSetEcpListIntoIrp",
+    "IoGetBaseFileSystemDeviceObject",
+    "IoGetDeviceAttachmentBaseRef",
+    "IoGetDiskDeviceObject",
+    "IoGetLowerDeviceObject",
+    "IoGetRequestorSessionId",
+    "IoGetTopLevelIrp",
+    "MmGetSystemRoutineAddress",
+    "MmHighestUserAddress",
+    "ObCloseHandle",
+    "SeSinglePrivilegeCheck",
+    "TmCommitComplete",
+    "TmCreateEnlistment",
+    "TmEnableCallbacks",
+    "TmEnlistmentObjectType",
+    "TmPrePrepareComplete",
+    "TmPrepareComplete",
+    "TmResourceManagerObjectType",
+    "TmRollbackComplete",
+    "TmRollbackEnlistment",
+    "ZwCreateResourceManager",
+    "ZwCreateTransactionManager",
 ];
 
 fn body<'a>(source: &'a str, signature: &str) -> &'a str {
@@ -38,13 +91,14 @@ fn body<'a>(source: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn each_import_is_bound_once() {
-    for module in ["hosted_driver_fsrtl_ecp", "hosted_driver_fsrtl_context"] {
+    for (module, _) in MODULES {
         assert_eq!(LAUNCH.matches(&format!("{module}::bind(reg);")).count(), 1, "{module}");
     }
     for name in IMPORTED {
         let quoted = format!("\"{name}\"");
-        let bound = [ECP, CONTEXT, LAUNCH].map(|source| source.matches(&quoted).count());
-        assert_eq!(bound.iter().sum::<usize>(), 1, "{name}");
+        let bound = LAUNCH.matches(&quoted).count()
+            + MODULES.iter().map(|(_, source)| source.matches(&quoted).count()).sum::<usize>();
+        assert_eq!(bound, 1, "{name}");
     }
 }
 
@@ -63,4 +117,23 @@ fn only_a_create_irp_takes_a_parameter_list_and_only_one() {
     let set = body(ECP, "unsafe extern \"win64\" fn list_into_irp(");
     assert!(set.contains("!is_create(irp) || !ecp::is_list(list) || read_unaligned(slot) != 0"));
     assert!(body(ECP, "unsafe fn is_create(").contains("major::IRP_MJ_CREATE"));
+}
+
+/// A transaction call must not look as if it worked.
+#[test]
+fn no_transaction_call_succeeds() {
+    let transactions = MODULES.iter().find(|(name, _)| name.ends_with("transactions")).unwrap().1;
+    assert!(!transactions.contains("STATUS_SUCCESS"));
+    assert_eq!(transactions.matches("    STATUS_NOT_SUPPORTED\n").count(), 2);
+}
+
+/// Offsets of the x64 structures in wdm.h and in the NDK's `EXTENDED_DEVOBJ_EXTENSION`.
+#[test]
+fn a_volumes_disk_comes_from_the_device_object_extension() {
+    for offset in ["DEVICE_OBJECT_EXTENSION: u64 = 0x138", "DEVOBJ_EXTENSION_VPB: u64 = 0x48"] {
+        assert!(STACK.contains(offset), "{offset}");
+    }
+    let disk = body(STACK, "unsafe extern \"win64\" fn disk(");
+    let dismounted = disk.find("return STATUS_VOLUME_DISMOUNTED").unwrap();
+    assert!(dismounted < disk.find("s_obf_reference_object(real)").unwrap());
 }

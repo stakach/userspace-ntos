@@ -1,4 +1,5 @@
-//! Filter contexts of streams and files (`FsRtl*Per{Stream,File}Context*`).
+//! Filter contexts of streams, files and open files
+//! (`FsRtl*Per{Stream,File,FileObject}Context*`).
 //!
 //! The lists are in the file system's own headers, so both the file system and its filters
 //! reach them only when they share one driver domain.
@@ -16,7 +17,13 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("FsRtlLookupPerFileContext", lookup_file as *const () as usize as u64);
     reg.bind("FsRtlRemovePerFileContext", remove_file as *const () as usize as u64);
     reg.bind("FsRtlTeardownPerFileContexts", teardown_file as *const () as usize as u64);
+    reg.bind("FsRtlInsertPerFileObjectContext", insert_open as *const () as usize as u64);
+    reg.bind("FsRtlLookupPerFileObjectContext", lookup_open as *const () as usize as u64);
+    reg.bind("FsRtlRemovePerFileObjectContext", remove_open as *const () as usize as u64);
 }
+
+/// `FILE_OBJECT.FileObjectExtension`, which no driver reads itself.
+const FILE_OBJECT_EXTENSION: u64 = 0xD0;
 
 /// The contexts of a file, behind the file system's `FileContextSupportPointer`.
 #[repr(C)]
@@ -154,4 +161,73 @@ unsafe extern "win64" fn teardown_file(support: *mut u64) {
         slot.store(0, Ordering::Release);
     }
     s_ex_free_pool(contexts as u64);
+}
+
+/// Run `work` on the context list of an open file. The list exists while it has members, so
+/// nothing has to be freed when the file object goes.
+unsafe fn with_open_file<T>(file: u64, work: impl FnOnce(&mut u64) -> T) -> T {
+    let slot = AtomicU64::from_ptr((file + FILE_OBJECT_EXTENSION) as *mut u64);
+    nt_fsrtl::with_locked_slot(slot, crate::yield_now, work)
+}
+
+/// The filter owns the context and removes it itself: there is no free callback.
+unsafe extern "win64" fn insert_open(file: u64, context: *mut FilterContext) -> i32 {
+    if file == 0 || context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // The pool may wait, so the new head is made before the list is locked.
+    let made = pool_alloc(core::mem::size_of::<ContextHead>() as u64);
+    if made == 0 {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ContextHead::initialize(made as *mut ContextHead);
+    let used = with_open_file(file, |head| {
+        let used = *head == 0;
+        if used {
+            *head = made;
+        }
+        filter_context::insert(ContextHead::contexts(*head as *mut ContextHead), context);
+        used
+    });
+    if !used {
+        s_ex_free_pool(made);
+    }
+    STATUS_SUCCESS
+}
+
+unsafe extern "win64" fn lookup_open(
+    file: u64,
+    owner: u64,
+    instance: u64,
+) -> *mut FilterContext {
+    if file == 0 {
+        return core::ptr::null_mut();
+    }
+    pointer(with_open_file(file, |head| {
+        let head = core::ptr::NonNull::new(*head as *mut ContextHead)?;
+        filter_context::lookup(ContextHead::contexts(head.as_ptr()), owner, instance)
+    }))
+}
+
+unsafe extern "win64" fn remove_open(
+    file: u64,
+    owner: u64,
+    instance: u64,
+) -> *mut FilterContext {
+    if file == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut emptied = 0;
+    let found = with_open_file(file, |slot| {
+        let head = core::ptr::NonNull::new(*slot as *mut ContextHead)?.as_ptr();
+        let found = filter_context::remove(ContextHead::contexts(head), owner, instance);
+        if ContextHead::is_empty(head) {
+            emptied = core::mem::replace(slot, 0);
+        }
+        found
+    });
+    if emptied != 0 {
+        s_ex_free_pool(emptied);
+    }
+    pointer(found)
 }
