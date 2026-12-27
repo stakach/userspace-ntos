@@ -77,6 +77,7 @@ const SERVICE_ITEMS: &[&str] = &[
     "static QUEUED_SETTLEMENT_WORK_LEFT",
     "fn queued_settlement_ready(",
     "unsafe fn settle_queued_callbacks(",
+    "fn note_settlement_work_left(",
     "pub(crate) unsafe fn root_work_ready_now(",
     "pub(crate) struct ParkedRootQueuedCallbackPermit",
     "impl ParkedRootQueuedCallbackPermit",

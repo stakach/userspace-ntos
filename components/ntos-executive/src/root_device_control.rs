@@ -81,7 +81,8 @@ impl<const OUT: usize> RootDeviceControl<OUT> {
         };
         match hosted_file_owners::dispatch_deferring(
             caller, request, input, &[0u8; OUT],
-            ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
+            if OUT == 0 { ExternalFileIrpDispatchPolicy::DeviceControlAtDevice }
+                else { ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice },
         ) {
             Ok(hosted_file_owners::DispatchResult::Returned { status, information, buffers, .. }) => {
                 let (_, returned) = buffers.into_parts();

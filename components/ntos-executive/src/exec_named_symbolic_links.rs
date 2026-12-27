@@ -2,9 +2,7 @@
 use super::named_objects::NamedObjectCreate;
 use super::*;
 use nt_security::NamedObjectType;
-use nt_user_host::ps_object_security::{
-    assign_named_object_security, assign_system_named_object_security,
-};
+use nt_user_host::ps_object_security::assign_named_object_security;
 
 /// The type's only invalid attribute (`ob/obinit.c:281`).
 const OBJ_OPENLINK: u32 = 0x0000_0100;
@@ -129,59 +127,26 @@ impl ExecNtHandler {
             assign_named_object_security(NamedObjectType::SymbolicLink, &self.pm,
                 &mut self.token_store, caller, creator.as_deref(), &name.parent_descriptor)
         };
-        let mut descriptor = match assigned {
+        let descriptor = match assigned {
             Ok(descriptor) => descriptor,
             Err(status) => refuse!(b"security", status, tl, u64::MAX),
         };
-        let (canonical_id, existed) =
-            match crate::object_manager_create_or_open_symbolic_link_path(
-                absolute_link,
-                target,
-                permanent,
-                captured.attributes & 0x80 != 0, // OBJ_OPENIF
-                true, // the type is case-insensitive
-            ) {
-                Ok(result) => result,
-                Err(status) => refuse!(b"canonical-create", status.raw() as u32, tl, u64::MAX),
-            };
-        let mut link_target = &tbuf[..tl];
-        let mut driver_target = [0u8; OBJ_NAME_CAP];
-        if existed {
-            // A driver created this link, so it has IoCreateSymbolicLink's descriptor and its own
-            // target; the native namespace has not seen it yet.
-            match self.driver_symbolic_link(
-                absolute_link, &name.parent_descriptor, &mut driver_target,
-            ) {
-                Ok((length, driver_descriptor)) => {
-                    link_target = &driver_target[..length];
-                    descriptor = driver_descriptor;
-                }
-                Err(status) => return status,
-            }
-        }
+        let canonical_id = match crate::object_manager_create_symbolic_link_any_case(
+            absolute_link, target, permanent,
+        ) {
+            Ok(id) => id,
+            Err(status) => refuse!(b"canonical-create", status.raw() as u32, tl, u64::MAX),
+        };
         let index = match self.publish_named_object(&name, OBJ_KIND_SYMBOLIC_LINK,
-            permanent || existed, descriptor) {
+            permanent, descriptor) {
             Ok(index) => index,
             Err(status) => {
-                if !existed {
-                    let _ = crate::object_manager_delete_symbolic_link_exact(
-                        absolute_link, canonical_id);
-                }
+                let _ = crate::object_manager_delete_symbolic_link_exact(
+                    absolute_link, canonical_id);
                 refuse!(b"publish", status, tl, u64::MAX);
             }
         };
-        self.obj_ns[index].bind_symbolic_link(link_target, canonical_id);
-        if existed {
-            let access = match self.authorize_named_object_open(
-                caller, index, desired_access, path) {
-                Ok(access) => access,
-                Err(status) => return status,
-            };
-            return match self.publish_symbolic_link_handle(index, access, out) {
-                Ok(()) => 0x4000_0000,
-                Err(status) => status,
-            };
-        }
+        self.obj_ns[index].bind_symbolic_link(&tbuf[..tl], canonical_id);
         // ObInsertObject grants the creator its request without a check.
         let access = NamedObjectType::SymbolicLink.creator_access(desired_access);
         if let Err(status) = self.publish_symbolic_link_handle(index, access, out) {
@@ -235,25 +200,5 @@ impl ExecNtHandler {
             let _ = self.close_process_handle(pid, handle);
         }
         Err(0xC000_0005)
-    }
-
-    /// The stored target and the descriptor of a link a driver created: `IoCreateSymbolicLink`
-    /// (`io/iomgr/symlink.c:23`) names SePublicDefaultSd for it.
-    unsafe fn driver_symbolic_link(
-        &mut self, path: &str, parent_descriptor: &[u8], target: &mut [u8; OBJ_NAME_CAP],
-    ) -> Result<(usize, Vec<u8>), u32> {
-        let stored = crate::object_manager_query_symbolic_link(path)
-            .map_err(|status| status.raw() as u32)?;
-        if stored.len() > target.len() || stored.iter().any(|&unit| unit > 0x7f) {
-            return Err(nt_fs::STATUS_OBJECT_NAME_INVALID);
-        }
-        for (byte, &unit) in target.iter_mut().zip(&stored) {
-            *byte = unit as u8;
-        }
-        let _durable = allocator::enter_durable();
-        let public = nt_security::public_default_security_descriptor()?;
-        let descriptor = assign_system_named_object_security(NamedObjectType::SymbolicLink,
-            &self.pm, &mut self.token_store, Some(&public), parent_descriptor)?;
-        Ok((stored.len(), descriptor))
     }
 }

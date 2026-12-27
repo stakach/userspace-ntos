@@ -85,3 +85,16 @@ fn completed_hosted_replies_recycle_before_mutable_ingress_borrows() {
     assert!(receive[owner..].contains("if let Some(pending) = owner.pending_receive.as_ref()"),
         "a nested effect during recycling requires a fresh journal check");
 }
+
+/// #1222: a Call that arrives while no spare Reply is left cannot be kept or refused, so the
+/// spare comes before the receive.
+#[test]
+fn a_spare_reply_is_certain_before_the_native_receive() {
+    let receive = native_receive();
+    let spare = receive.find("if !owner.ensure_spare_reply(lanes, probe_tcb)")
+        .expect("spare Reply before a new receive");
+    let native_effect = receive.find("match owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed)")
+        .expect("one native receive effect");
+    assert!(spare < native_effect);
+    assert!(receive[spare..native_effect].contains("return Err(Error::Capacity);"));
+}

@@ -122,6 +122,7 @@ pub(crate) use hosted::{
 pub(crate) use hosted::observed_win32k_call_for_client;
 pub(crate) use hosted::{trace_ifeo_open_miss, trace_ifeo_miss_census, trace_ifeo_root_receive};
 
+/// Replies at the start; the pool grows from here (`component_ingress_reply_growth.rs`).
 const RETAINED_CALL_CAPACITY: usize = 256;
 const PEER_CAPACITY: usize = 256;
 
@@ -390,6 +391,9 @@ pub(crate) unsafe fn allocate_reply(probe_tcb: u64) -> Result<u64, Error> {
         pending.len() - 1
     };
     let owner = owner();
+    if !owner.ensure_spare_reply(lanes(), probe_tcb) {
+        return Err(Error::Capacity);
+    }
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let reply = owner
         .replacements
@@ -984,6 +988,10 @@ pub(crate) unsafe fn receive(
             }
         }
     } else {
+        if !owner.ensure_spare_reply(lanes, probe_tcb) {
+            print_str(b"[ingress-receive-error] stage=receive kind=no-spare-reply\n");
+            return Err(Error::Capacity);
+        }
         let reply = owner.receiver.as_ref().ok_or(Error::Initialization)?.reply();
         match owner.receive(lanes, execution, probe_tcb, blocking, trace_enclosed) {
             Ok(sequence) => {

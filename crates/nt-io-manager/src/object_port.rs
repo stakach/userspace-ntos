@@ -61,7 +61,7 @@ pub trait ObjectManagerPort {
     fn open_device_object(&mut self, path: &NtPath) -> Result<ObjectId, NtStatus>;
 
     /// Create a symbolic link `link -> target` (e.g. `\??\Foo -> \Device\Foo`).
-    fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<(), NtStatus>;
+    fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<ObjectId, NtStatus>;
 
     /// Delete a symbolic link.
     fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), NtStatus>;
@@ -302,12 +302,12 @@ impl ObjectManagerPort for MockObjectPort {
             .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)
     }
 
-    fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<(), NtStatus> {
+    fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<ObjectId, NtStatus> {
         if self.symlinks.iter().any(|(l, _)| l == link) {
             return Err(NtStatus::OBJECT_NAME_COLLISION);
         }
         self.symlinks.push((link.clone(), target.clone()));
-        Ok(())
+        Ok(self.new_object())
     }
 
     fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), NtStatus> {
@@ -563,11 +563,12 @@ mod library {
             Ok(r.id())
         }
 
-        fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<(), NtStatus> {
+        fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<ObjectId, NtStatus> {
             let (parent, leaf) = self.split(link)?;
-            self.om
-                .create_symbolic_link(&parent, &leaf, target.clone(), true)?;
-            Ok(())
+            Ok(self
+                .om
+                .create_symbolic_link(&parent, &leaf, target.clone(), true)?
+                .id())
         }
 
         fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), NtStatus> {

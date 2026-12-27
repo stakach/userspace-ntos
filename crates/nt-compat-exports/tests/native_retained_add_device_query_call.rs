@@ -111,6 +111,15 @@ struct Local { reply_main_slot: AtomicU64 }
 static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(QUERY_REPLY) };
 fn local() -> &'static Local { &LOCAL }
 
+fn badge_has_delay_timer(_: u64) -> bool { panic!("AddDevice owns this wait") }
+fn hosted_irq_lines_from_badge(_: u64) -> u64 { panic!("AddDevice owns this wait") }
+fn service_parked_queued_callback_notification(_: u64) -> Result<(), ()> {
+    panic!("AddDevice owns this wait")
+}
+unsafe fn service_held_owner_storage(_: &mut ExecNtHandler) -> u64 {
+    panic!("AddDevice owns this wait")
+}
+fn note_settlement_work_left() { panic!("AddDevice owns this wait") }
 fn trace_retained_settlement_wait(_: bool, _: bool, _: bool, _: bool, _: u64) {}
 fn trace_retained_add_device_owner(_: &ExecNtHandler, _: Option<&()>) {}
 fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { false }

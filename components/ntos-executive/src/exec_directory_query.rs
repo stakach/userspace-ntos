@@ -5,7 +5,7 @@ use nt_object_manager::directory::pack_directory_entries;
 
 impl ExecNtHandler {
     pub(crate) fn snapshot_provider_directory_entries(
-        &self,
+        &mut self,
         caller: nt_process::native_handle::NativeHandleCaller,
         handle: u64,
     ) -> Result<alloc::vec::Vec<(nt_types::UnicodeString, nt_types::UnicodeString)>, u32> {
@@ -19,9 +19,10 @@ impl ExecNtHandler {
     }
 
     fn snapshot_directory_entries(
-        &self,
+        &mut self,
         dir_idx: usize,
     ) -> Result<alloc::vec::Vec<(nt_types::UnicodeString, nt_types::UnicodeString)>, u32> {
+        self.follow_driver_links();
         let mut entries = alloc::vec::Vec::new();
         entries
             .try_reserve(self.obj_ns.len())

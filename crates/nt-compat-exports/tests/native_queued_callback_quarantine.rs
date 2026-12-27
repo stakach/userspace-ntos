@@ -159,6 +159,7 @@ const SERVICE_ITEMS: &[&str] = &[
     "static QUEUED_SETTLEMENT_BUDGETS_SPENT",
     "static QUEUED_SETTLEMENT_WORK_LEFT",
     "unsafe fn settle_queued_callbacks(",
+    "fn note_settlement_work_left(",
 ];
 
 /// The provider step a member turn runs (#382 T3): compiled over the scripted pump below.
@@ -284,7 +285,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 28 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 30 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -497,6 +498,7 @@ pub mod service_sec_image {
     pub struct NestedChildStep { pub ran: bool, pub indeterminate: bool }
     impl NestedChildStep {
         pub fn ran_child(&self) -> bool { self.ran }
+        pub fn progressed(&self) -> bool { self.ran && !self.indeterminate }
     }
     use crate::component_scheduler::{ProviderPumpStep, ProviderPumpStepResult};
     /// The member-turn outcome, as production names it (#382 T3).
@@ -546,8 +548,29 @@ static HOOK_CHILD_PARENT_FILE_ROW: AtomicU64 = AtomicU64::new(0);
 static HOOK_CHILD_WORKER_READY: AtomicBool = AtomicBool::new(true);
 static UNRELATED_GENERIC_READY: AtomicBool = AtomicBool::new(false);
 static HOOK_CHILD_PREENTRY_REFUSAL: AtomicBool = AtomicBool::new(false);
+/// The steps of the request a callback's own service wait is waiting for. The last one
+/// completes the request, which readies the wait.
+static SERVICE_WAIT_REQUEST_STEPS: AtomicU64 = AtomicU64::new(0);
 unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildStep {
     log("child-step");
+    if matches!(queued_callback_root_action(), Some(QueuedCallbackRootAction::ServiceOwnedWait(_))) {
+        let steps = SERVICE_WAIT_REQUEST_STEPS.load(Ordering::Relaxed);
+        if steps != 0 {
+            log("request-step");
+            SERVICE_WAIT_REQUEST_STEPS.store(steps - 1, Ordering::Relaxed);
+            if steps == 1 {
+                component_scheduler::PARKED_WAIT_READY.store(true, Ordering::Relaxed);
+            }
+        } else if UNRELATED_GENERIC_READY.swap(false, Ordering::Relaxed) {
+            log("unrelated-child");
+        } else {
+            return service_sec_image::NestedChildStep {
+                ran: NEXT_STEP_INDETERMINATE.load(Ordering::Relaxed),
+                indeterminate: NEXT_STEP_INDETERMINATE.load(Ordering::Relaxed),
+            };
+        }
+        return service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+    }
     if UNRELATED_GENERIC_READY.load(Ordering::Relaxed) {
         log("unrelated-child");
     } else if HOOK_CHILD_PARENT_FILE_ROW.load(Ordering::Relaxed) == 1 {
@@ -797,6 +820,7 @@ fn reset() {
     HOOK_CHILD_WORKER_READY.store(true, Ordering::Relaxed);
     UNRELATED_GENERIC_READY.store(false, Ordering::Relaxed);
     HOOK_CHILD_PREENTRY_REFUSAL.store(false, Ordering::Relaxed);
+    SERVICE_WAIT_REQUEST_STEPS.store(0, Ordering::Relaxed);
     service_sec_image::NO_MEMBER.store(0, Ordering::Relaxed);
     service_sec_image::REFUSE.store(false, Ordering::Relaxed);
     component_scheduler::SERVICE_EPOCH.store(0, Ordering::Relaxed);
@@ -1295,7 +1319,7 @@ fn service_wait_newer_file_prepares_and_drives_its_exact_class_child() {
         let entered = log.iter().position(|event| event == "hook-child")
             .expect("the exact class child never entered after worker preparation");
         assert!(prepared < entered, "class dispatch preceded worker preparation: {log:?}");
-        assert!(!log.iter().any(|event| event == "unrelated-child"),
+        assert!(!log[..entered].iter().any(|event| event == "unrelated-child"),
             "unrelated generic work passed the retained File owner: {log:?}");
         assert!(!FILE_UNREADY_PENDING.load(Ordering::Relaxed),
             "the exact class child did not advance its File parent");
@@ -1306,6 +1330,57 @@ fn service_wait_newer_file_prepares_and_drives_its_exact_class_child() {
             "the unACKed callback Reply was restored");
         assert!(!component_scheduler::PARKED_WAIT_READY.load(Ordering::Relaxed),
             "the child must not ACK the Port Hook's service wait");
+    }
+}
+
+/// Boot 52016732388 (#1229): the mount manager's work item waited for its own file request.
+/// Only the root runs that request, no other lane was active, and the root waited for ever.
+#[test]
+fn a_service_wait_runs_the_request_it_waits_for() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, step),
+            QueuedCallbackProgress::RecordedStep));
+        *component_scheduler::NEXT_STOP.lock().unwrap() = Some("dispatch-wait");
+        expect_progress(resume_queued_callback_after_file_settlement(selector), "PendingRestore");
+        SERVICE_WAIT_REQUEST_STEPS.store(3, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "settled",
+            "the callback's own request was left for another event");
+        let log = LOG.lock().unwrap().clone();
+        assert_eq!(log.iter().filter(|event| *event == "request-step").count(), 3, "{log:?}");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 1,
+            "the callback resumes once, after its wait is answered");
+    }
+}
+
+/// A step that made no provable progress leaves the callback waiting; it neither spins nor
+/// quarantines the callback, whose own Reply is untouched.
+#[test]
+fn a_service_wait_whose_request_cannot_move_stays_retained() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for uncertain in [false, true] {
+        reset();
+        unsafe {
+            let selector = park(Q, 79);
+            let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+            assert!(matches!(record_queued_callback_child_step(selector, step),
+                QueuedCallbackProgress::RecordedStep));
+            *component_scheduler::NEXT_STOP.lock().unwrap() = Some("dispatch-wait");
+            expect_progress(resume_queued_callback_after_file_settlement(selector), "PendingRestore");
+            LOG.lock().unwrap().clear();
+            NEXT_STEP_INDETERMINATE.store(uncertain, Ordering::Relaxed);
+            let settlement = settled(settle_queued_callbacks());
+            NEXT_STEP_INDETERMINATE.store(false, Ordering::Relaxed);
+            assert_eq!(settlement, "retained");
+            let log = LOG.lock().unwrap().clone();
+            assert_eq!(log.iter().filter(|event| *event == "child-step").count(), 1, "{log:?}");
+            assert!(matches!(queued_callback_root_action(),
+                Some(QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector));
+            assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+        }
     }
 }
 

@@ -129,7 +129,13 @@ fn native_settlement_services_resolved_backend_before_receive() {
     assert!(after_native[..end].contains("driver_launch::service_pending_file_backends()"),
         "physical settlement must revisit resolved mounted backends once");
 
-    let pump = function_body(SERVICE, "unsafe fn pump_hosted_io_and_redrive_driver_starts(");
+    for caller in ["unsafe fn pump_hosted_io_and_redrive_driver_starts(",
+        "unsafe fn service_held_owner_storage("]
+    {
+        assert!(function_body(SERVICE, caller).contains("service_storage_and_completions()"),
+            "{caller} shares the one storage step");
+    }
+    let pump = function_body(SERVICE, "fn service_storage_and_completions(");
     let coordinator = pump.find("nt_hosted_runtime::service_mounted_around_io_pump(")
         .expect("bounded native service and completion-pump ordering");
     let callbacks = &pump[coordinator..];
