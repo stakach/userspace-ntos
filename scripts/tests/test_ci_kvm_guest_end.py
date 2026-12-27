@@ -9,7 +9,7 @@ from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, parse_script
 
 PROFILES = {end: DEFAULT_SCRIPT.with_name(f"kvm_{name}_interaction_steps.json")
             for end, name in ((GUEST_RESTART, "restart"), (GUEST_POWER_OFF, "power_off"))}
-COMMANDS = {GUEST_RESTART: "shutdown -r -t 0\n", GUEST_POWER_OFF: "shutdown -p\n"}
+COMMANDS = {GUEST_RESTART: "shutdown -r -t 0\n", GUEST_POWER_OFF: "shutdown -s -t 0\n"}
 OFFERED = {GUEST_RESTART: "restart", GUEST_POWER_OFF: "power-off"}
 
 
