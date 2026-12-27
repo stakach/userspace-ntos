@@ -946,11 +946,11 @@ pub(crate) unsafe fn receive(
     blocking: bool,
     trace_enclosed: bool,
 ) -> Result<Arrival, Error> {
-    // Direct root/bootstrap receives must not bypass a retained parentless
-    // autonomous chain. Its exact notification-only continuation is separate.
+    // Direct root/bootstrap receives must not bypass an uncertain autonomous chain that
+    // has no enclosing parent.
     if execution == IngressExecutionOwner::Idle
         && probe_tcb == crate::executive_ingress::ROOT_THREAD_CAP
-        && crate::spawn_hosts::autonomous_root_continuation_pending()
+        && crate::spawn_hosts::autonomous_root_chain_fenced()
     {
         return Err(Error::Retirement);
     }
@@ -1415,9 +1415,8 @@ pub(crate) unsafe fn autonomous_root_execution_clear() -> bool {
 }
 
 pub(crate) unsafe fn service_autonomous_at_root() -> Result<crate::executive_ingress::AutonomousServiceProgress, Error> {
-    // The exact retained parentless chain has its own continuation owner. Even
-    // when its physical lane is momentarily excluded, do not select a sibling.
-    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+    // An uncertain chain with no enclosing parent stops the root: select no sibling.
+    if crate::spawn_hosts::autonomous_root_chain_fenced() {
         return Err(Error::Retirement);
     }
     let Some(route) = next_autonomous()? else {
@@ -1427,9 +1426,8 @@ pub(crate) unsafe fn service_autonomous_at_root() -> Result<crate::executive_ing
 }
 
 pub(crate) unsafe fn service_autonomous() -> Result<crate::executive_ingress::AutonomousServiceProgress, Error> {
-    // The exact retained parentless chain has its own continuation owner. Even
-    // when its physical lane is momentarily excluded, do not select a sibling.
-    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+    // An uncertain chain with no enclosing parent stops the root: select no sibling.
+    if crate::spawn_hosts::autonomous_root_chain_fenced() {
         return Err(Error::Retirement);
     }
     let Some(route) = next_autonomous()? else {

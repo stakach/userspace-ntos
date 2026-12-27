@@ -44,7 +44,10 @@ pub(crate) enum AutonomousServiceProgress {
     ParentRetained(runtime::nested::NestedRestoreTicket),
     ParentQuarantined(runtime::nested::NestedRestoreTicket),
     ParentAcquireRetained,
-    RootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
+    /// The chain has no enclosing parent and waits in its owner table; root turns resume it.
+    RootRetained,
+    /// Such a chain is uncertain: it stays fenced and the root may not go on.
+    RootFenced,
 }
 
 pub(crate) enum ReceiveOutcome {
@@ -55,11 +58,9 @@ pub(crate) enum ReceiveOutcome {
     /// The current Reply remains owned after a refused or uncertain release.
     RetainedFailure(ReceiveRetention),
     /// A stopped autonomous dispatch has retained its exact retirement owner and released
-    /// root execution. Return once to ordinary maintenance without receiving a new message.
+    /// root execution, or a chain with no enclosing parent waits for a kept service. Return once
+    /// to ordinary maintenance without receiving a new message.
     AutonomousContained,
-    /// Only this ordinary root boundary owns the no-message continuation until its exact
-    /// retained autonomous chain settles. No ordinary Receive is authorized meanwhile.
-    AutonomousRootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
     /// A polling receive found no message (#382). Only a parked turn's poll yields it.
     Empty,
     /// The selected held owner's exact next Call (or late ACK) is now ready.
@@ -208,7 +209,7 @@ impl ReceiveOutcome {
                 panic!("retained Zw wait requires the outer service boundary"),
             Self::Empty => panic!("only a parked turn's poll can find no message"),
             Self::HeldRootCall => panic!("a held root's Call requires the outer service boundary"),
-            Self::AutonomousContained | Self::AutonomousRootRetained(_) =>
+            Self::AutonomousContained =>
                 panic!("autonomous containment requires the outer executor"),
             Self::RetainedFailure(_) => {
                 panic!("retained ingress requires the outer service boundary")
@@ -395,10 +396,9 @@ pub(crate) unsafe fn receive_waiting(
         REPLY_MAIN_SLOT.load(Ordering::Relaxed),
         "shared root receive must own the current hosted Reply"
     );
-    // A parentless retained autonomous continuation may have originated outside the
-    // ordinary executor and have no live root-turn selector. Its pending row still
-    // excludes all unrelated root imports and Receive; only its exact owner can drive it.
-    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+    // An uncertain autonomous chain with no enclosing parent excludes every root import and
+    // Receive.
+    if crate::spawn_hosts::autonomous_root_chain_fenced() {
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement);
     }
     if !(&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work() {
@@ -546,16 +546,22 @@ pub(crate) unsafe fn receive_waiting(
                 match runtime::service_autonomous_at_root() {
                     Ok(AutonomousServiceProgress::Progressed) => continue,
                     Ok(AutonomousServiceProgress::Idle) => {}
-                    Ok(AutonomousServiceProgress::RootContained) =>
+                    Ok(AutonomousServiceProgress::RootContained
+                        | AutonomousServiceProgress::RootRetained) =>
                         return ReceiveOutcome::AutonomousContained,
-                    Ok(AutonomousServiceProgress::RootRetained(ticket)) =>
-                        return ReceiveOutcome::AutonomousRootRetained(ticket),
                     _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
                 }
             } else {
                 match runtime::service_autonomous() {
                     Ok(AutonomousServiceProgress::Progressed) => continue,
                     Ok(AutonomousServiceProgress::Idle) => {}
+                    Ok(AutonomousServiceProgress::RootRetained) if scope.runs_selection_pass() =>
+                        return ReceiveOutcome::AutonomousContained,
+                    // This caller takes a message, not a turn. The chain's deadline wakes it.
+                    Ok(AutonomousServiceProgress::RootRetained) => {
+                        crate::service_sec_image::rearm_registered_active_delay_timer();
+                        continue;
+                    }
                     _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
                 }
             }
@@ -622,7 +628,7 @@ pub(crate) unsafe fn ordinary_autonomous_retirement_scope() -> bool {
         && !crate::service_sec_image::component_execution_is_busy()
         && !runtime::receive_child_pending()
         && runtime::autonomous_root_execution_clear()
-        && !crate::spawn_hosts::autonomous_root_continuation_pending()
+        && !crate::spawn_hosts::autonomous_root_chain_fenced()
         && !crate::writable_fs::volume_owner::owns_volume()
         && !parked.add_device_exclusive
         && !parked.queued_callback_exclusive

@@ -49,7 +49,7 @@ thread_local! {
     pub static NEXT_ZW_CALL: Cell<Option<u64>> = const { Cell::new(None) };
     pub static WAITING_PARENT: Cell<bool> = const { Cell::new(false) };
     pub static EXPECTED_ZW_SCOPE: Cell<Option<ReceiveScope>> = const { Cell::new(None) };
-    pub static PARENTLESS_AUTONOMOUS_PENDING: Cell<bool> = const { Cell::new(false) };
+    pub static PARENTLESS_AUTONOMOUS_FENCED: Cell<bool> = const { Cell::new(false) };
     /// Whether the child's ACK was sent and acknowledged (C1): such a child is not quarantined.
     pub static ACK_ACKNOWLEDGED: Cell<bool> = const { Cell::new(false) };
     /// The slot the root held when it quarantined the child's settlement.
@@ -80,7 +80,7 @@ pub static mut HANDOFF_GATE: Gate = Gate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim: u64, file:u64, queued:Option<u64> } }
-pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained(u64) }
+pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained, RootFenced }
 pub fn ordinary_autonomous_retirement_scope() -> bool { false }
 
 #[derive(Debug)]
@@ -90,7 +90,6 @@ pub enum ReceiveOutcome {
     PageBusy(runtime::ReceivePageBlocker),
     RetainedFailure(ReceiveRetention),
     AutonomousContained,
-    AutonomousRootRetained(u64),
     RetainedZwWaitReady(ReceiveScope),
     HeldRootCall,
     Empty,
@@ -225,8 +224,8 @@ pub mod crate_paths {
         }
     }
     pub mod spawn_hosts {
-        pub fn autonomous_root_continuation_pending() -> bool {
-            super::super::PARENTLESS_AUTONOMOUS_PENDING.with(std::cell::Cell::get)
+        pub fn autonomous_root_chain_fenced() -> bool {
+            super::super::PARENTLESS_AUTONOMOUS_FENCED.with(std::cell::Cell::get)
         }
         pub unsafe fn query_component_reply_binding(_: u64, _: u64)
             -> Result<super::super::ReplyBindingObservation, ()>
@@ -242,6 +241,7 @@ pub mod crate_paths {
     }
     pub mod service_sec_image {
         pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+        pub unsafe fn rearm_registered_active_delay_timer() {}
         pub unsafe fn parked_turn_snapshot() -> Snapshot {
             Snapshot { add_device_exclusive: super::super::ADD_DEVICE_TURN.with(std::cell::Cell::get),
                 queued_callback_exclusive: false }
@@ -344,7 +344,7 @@ fn only_an_executor_receive_hands_over_a_waiting_parent() {
 
 fn held_zw(scope:ReceiveScope, ready:Option<u64>, arrival:Option<u64>){
     CHILD_PENDING.with(|v|v.set(false));
-    PARENTLESS_AUTONOMOUS_PENDING.with(|v|v.set(false));
+    PARENTLESS_AUTONOMOUS_FENCED.with(|v|v.set(false));
     HELD_ZW_OWNER.with(|v|v.set(true));
     EXPECTED_ZW_SCOPE.with(|v|v.set(Some(scope)));
     READY_ZW_TOKEN.with(|v|v.set(ready));
@@ -496,17 +496,17 @@ fn exact_child_quarantine_releases_conflict_before_held_wait_selection(){
 fn parentless_autonomous_gate_still_excludes_held_zw_wait_receive(){
     let scope=ReceiveScope::FileEntryZwWait(35);
     held_zw(scope,Some(35),None);
-    PARENTLESS_AUTONOMOUS_PENDING.with(|v|v.set(true));
+    PARENTLESS_AUTONOMOUS_FENCED.with(|v|v.set(true));
     let outcome=unsafe{receive_waiting(0,true,scope)};
     assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement)));
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
 }
-/// An isolated source can leave a retained autonomous row without an executor turn.
-/// It still fences unrelated ordinary root admission before a Reply or Call is imported.
+/// An uncertain autonomous chain with no enclosing parent fences ordinary root admission
+/// before a Reply or Call is imported.
 #[test]
-fn parentless_unowned_autonomous_row_excludes_root_receive() {
+fn fenced_parentless_autonomous_row_excludes_root_receive() {
     CHILD_PENDING.with(|pending| pending.set(false));
-    PARENTLESS_AUTONOMOUS_PENDING.with(|pending| pending.set(true));
+    PARENTLESS_AUTONOMOUS_FENCED.with(|pending| pending.set(true));
     REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
     let outcome = unsafe { receive_waiting(CHILD_REPLY, true, ReceiveScope::OrdinaryExecutor) };
     assert!(matches!(outcome, ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement)));
