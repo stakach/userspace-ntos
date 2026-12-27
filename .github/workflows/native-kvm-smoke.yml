@@ -604,6 +604,14 @@ jobs:
           python3 scripts/ci_kvm_cpu_profile.py report native-kvm-cpu-profile.txt \
             native-kvm-cpu-profile-kernel.nm native-kvm-cpu-profile-executive.nm \
             | tee native-kvm-cpu-profile-report.txt
+      - name: Upload the guest memory of a failed interaction
+        if: always() && hashFiles('native-kvm-guest-memory.zst') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-kvm-guest-memory
+          path: native-kvm-guest-memory.zst
+          compression-level: 0
+          retention-days: 7
       - name: Upload native build and startup evidence
         if: always()
         uses: actions/upload-artifact@v4

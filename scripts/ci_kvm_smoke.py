@@ -21,6 +21,7 @@ if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
+    from .ci_kvm_guest_memory import interaction_failed, save_guest_memory
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -52,6 +53,7 @@ else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
+    from ci_kvm_guest_memory import interaction_failed, save_guest_memory
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -99,6 +101,7 @@ INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
 LOG_TIMES = ROOT / "native-kvm-log-times.txt"
 # Guest memory as a file in RAM, for the reader of the kernel's debug ring.
 GUEST_MEMORY = Path("/dev/shm/native-kvm-guest-memory")
+KEPT_GUEST_MEMORY = ROOT / "native-kvm-guest-memory.zst"
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"
 # The boot reached its bounded stop without a guest fault: a disk worth continuing.
@@ -1311,6 +1314,7 @@ def main():
     INTERRUPT_TRACE.unlink(missing_ok=True)
     INTERRUPT_TRACE_TAIL.unlink(missing_ok=True)
     STALL_STATE.unlink(missing_ok=True)
+    KEPT_GUEST_MEMORY.unlink(missing_ok=True)
     GUEST_RESET_STATE.unlink(missing_ok=True)
     VOLUME_DISPATCH_STATE.unlink(missing_ok=True)
     CPU_SAMPLES.unlink(missing_ok=True)
@@ -1727,6 +1731,9 @@ def main():
                 QMP_SOCKET.unlink(missing_ok=True)
                 if debug_ring is not None:
                     debug_ring.stop()
+                    if (interaction is not None
+                            and interaction_failed(interaction, len(interaction_script.steps))):
+                        save_guest_memory(GUEST_MEMORY, KEPT_GUEST_MEMORY)
                     GUEST_MEMORY.unlink(missing_ok=True)
             if args.trace_interrupts and INTERRUPT_TRACE.is_file():
                 with INTERRUPT_TRACE.open("rb") as trace:
