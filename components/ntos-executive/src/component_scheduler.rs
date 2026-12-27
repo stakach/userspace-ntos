@@ -1768,6 +1768,13 @@ unsafe fn drive_entered_pump(
         } else {
             SchedulerYieldStep::Quarantined(ticket)
         };
+        // The receive may have adopted a later Call than the entry channel names. Only the
+        // lane's current Reply may refresh it; the resume check fences a pump that disagrees.
+        if result.reply_cap != 0
+            && route.and_then(|route| runtime::current_reply(route).ok()) == Some(result.reply_cap)
+        {
+            channel.reply_cap = result.reply_cap;
+        }
         let dispatch = route.and_then(|route| runtime::dispatch(route).ok());
         return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
             entered: EnteredPump {
