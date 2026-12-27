@@ -58,6 +58,9 @@ pub(crate) unsafe fn stage_registry_boot_driver_sources(
 mod hosted_dxg_registration;
 #[path = "hosted_ndis_send_shadow.rs"]
 mod hosted_ndis_send_shadow;
+#[path = "hosted_provider_call_frame.rs"]
+mod hosted_provider_call_frame;
+use hosted_provider_call_frame::ProviderCallFrame;
 #[path = "hosted_provider_export_lane.rs"]
 pub(crate) mod hosted_provider_export_lane;
 pub(super) use hosted_dxg_registration::bridge_dxg_registration_entry;
@@ -1674,17 +1677,15 @@ pub const SH_HANDOFF_ARENA_BASE: u64 = SH_RESOURCE_ADDRESS_RECORDS
 pub const SH_HANDOFF_ARENA_LIMIT: u64 = FSD_SHARED_FRAMES * 0x1000;
 pub const SH_DLL_INITIALIZE_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in: DllInitialize routines
 pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 = hosted_dependency_initialize::ARENA_BYTES;
-pub const SH_PROVIDER_EXPORT_ARG2: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: captured r8
-pub const SH_PROVIDER_EXPORT_ARG3: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x08; // in: captured r9
-pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x10; // in: dependent stack
-pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x18; // in: stack args
+pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: dependent stack
+pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + 0x08; // in: stack args
 pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 = 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BASE: u64 =
     SH_PROVIDER_EXPORT_STACK_BASE + SH_PROVIDER_EXPORT_STACK_QWORDS * 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BYTES: u64 = 0x800;
 pub const SH_PROVIDER_EXPORT_SCRATCH_BYTES: u64 =
-    0x18 + SH_PROVIDER_EXPORT_STACK_QWORDS * 8 + SH_PROVIDER_EXPORT_MARSHAL_BYTES;
-pub const SH_WORK_QUEUE_BASE: u64 = SH_PROVIDER_EXPORT_ARG2 + SH_PROVIDER_EXPORT_SCRATCH_BYTES; // in/out: queued Ex/Io work items
+    0x08 + SH_PROVIDER_EXPORT_STACK_QWORDS * 8 + SH_PROVIDER_EXPORT_MARSHAL_BYTES;
+pub const SH_WORK_QUEUE_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + SH_PROVIDER_EXPORT_SCRATCH_BYTES; // in/out: queued Ex/Io work items
 pub const SH_WORK_QUEUE_DROPS: u64 = SH_WORK_QUEUE_BASE + 0x10;
 pub const SH_WORK_QUEUE_DRAINED: u64 = SH_WORK_QUEUE_DROPS + 0x08;
 pub const SH_WORK_QUEUE_ENTRIES: u64 = SH_WORK_QUEUE_BASE + 0x20;
@@ -1704,7 +1705,7 @@ pub const SH_DMA_ALLOC_RECORDS: u64 =
 pub const SH_DMA_ALLOC_RECORD_LIMIT: u64 = SH_HANDOFF_ARENA_LIMIT;
 const _: () = assert!(SH_DMA_ALLOC_RECORDS > SH_HOSTED_CURRENT_IRQL);
 const _: () = assert!(SH_VIDEO_HW_START_IO_CALLS + 8 <= SH_HANDOFF_ARENA_BASE);
-const _: () = assert!(SH_PROVIDER_EXPORT_ARG2 <= SH_HANDOFF_ARENA_LIMIT);
+const _: () = assert!(SH_PROVIDER_EXPORT_CALLER_RSP <= SH_HANDOFF_ARENA_LIMIT);
 const _: () = assert!(SH_WORK_QUEUE_BASE >= SH_PROVIDER_EXPORT_MARSHAL_BASE);
 const _: () = assert!(
     SH_WORK_QUEUE_ENTRIES + SH_WORK_QUEUE_CAPACITY * SH_WORK_QUEUE_ENTRY_SIZE
@@ -35423,35 +35424,20 @@ pub(crate) unsafe fn service_hosted_provider_export(
     dependent_channel: &crate::spawn_hosts::PumpChannel,
     provider_export_rva: u64,
     provider_publication_cookie: u64,
-    arg0: u64,
-    arg1: u64,
+    frame: u64,
 ) -> Option<u64> {
-    if hosted_provider_call_instance(dependent_channel.shared_va).is_none() {
+    let Some((instance, inst)) = hosted_provider_call_instance(dependent_channel.shared_va) else {
         return Some(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
-    }
-    let caller_rsp =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_CALLER_RSP) as *const u64);
-    let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
-    args[0] = arg0;
-    args[1] = arg1;
-    args[2] =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_ARG2) as *const u64);
-    args[3] =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_ARG3) as *const u64);
-    let mut stack_index = 0u64;
-    while stack_index < SH_PROVIDER_EXPORT_STACK_QWORDS {
-        args[4 + stack_index as usize] = read_volatile(
-            (dependent_channel.shared_va + SH_PROVIDER_EXPORT_STACK_BASE + stack_index * 8)
-                as *const u64,
-        );
-        stack_index += 1;
-    }
+    };
+    let Some(frame) = ProviderCallFrame::read(dependent_channel, instance, inst, frame) else {
+        return Some(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+    };
     service_hosted_provider_export_explicit(
         dependent_channel,
         provider_export_rva,
         provider_publication_cookie,
-        caller_rsp,
-        args,
+        frame.caller_rsp,
+        frame.arguments,
     )
 }
 
@@ -38967,30 +38953,19 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     provider_channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
     callback_cookie: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
+    frame: u64,
 ) -> Option<u64> {
-    let Some((provider_instance, _)) = hosted_provider_call_instance(provider_channel.shared_va)
+    let Some((provider_instance, inst)) = hosted_provider_call_instance(provider_channel.shared_va)
     else {
         return Some(hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY));
     };
+    let Some(frame) = ProviderCallFrame::read(provider_channel, provider_instance, inst, frame)
+    else {
+        return Some(hosted_provider_callback_failure(STATUS_INVALID_PARAMETER));
+    };
     let source = hosted_provider_call_source(provider_channel, provider_instance);
-    let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
-    args[0] = arg0;
-    args[1] = arg1;
-    args[2] = arg2;
-    args[3] = read_volatile((provider_channel.shared_va + SH_PROVIDER_EXPORT_ARG3) as *const u64);
-    let mut stack_index = 0usize;
-    while stack_index < PROVIDER_CALLBACK_STACK_QWORDS {
-        args[4 + stack_index] = read_volatile(
-            (provider_channel.shared_va + SH_PROVIDER_EXPORT_STACK_BASE + stack_index as u64 * 8)
-                as *const u64,
-        );
-        stack_index += 1;
-    }
     service_hosted_provider_callback_explicit(
-        provider_channel, reply_cap, callback_cookie, args, source)
+        provider_channel, reply_cap, callback_cookie, frame.arguments, source)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
@@ -42498,26 +42473,6 @@ unsafe fn capture_hosted_provider_arguments(
     arguments
 }
 
-/// Hand the register and stack arguments that do not fit the Call to the root. It reads them
-/// from the bank of the lane that made the Call, so a dispatch worker must use its own bank.
-unsafe fn publish_hosted_provider_arguments(
-    arguments: &[u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
-    caller_rsp: u64,
-) {
-    let shared = hosted_component_resource_shared_va();
-    write_volatile((shared + SH_PROVIDER_EXPORT_ARG2) as *mut u64, arguments[2]);
-    write_volatile((shared + SH_PROVIDER_EXPORT_ARG3) as *mut u64, arguments[3]);
-    write_volatile((shared + SH_PROVIDER_EXPORT_CALLER_RSP) as *mut u64, caller_rsp);
-    let mut index = 0usize;
-    while index < SH_PROVIDER_EXPORT_STACK_QWORDS as usize {
-        write_volatile(
-            (shared + SH_PROVIDER_EXPORT_STACK_BASE + index as u64 * 8) as *mut u64,
-            arguments[4 + index],
-        );
-        index += 1;
-    }
-}
-
 #[no_mangle]
 extern "win64" fn s_hosted_provider_export_gate_body(
     provider_export_rva: u64,
@@ -42557,13 +42512,13 @@ extern "win64" fn s_hosted_provider_export_gate_body(
             }
             return result.values[0];
         }
-        publish_hosted_provider_arguments(&arguments, caller_rsp);
+        let frame = ProviderCallFrame { arguments, caller_rsp };
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
             provider_export_rva,
             provider_publication_cookie,
-            arg0,
-            arg1,
+            core::ptr::addr_of!(frame) as u64,
+            0,
         );
         while result == FSD_DISPATCH_LABEL {
             component_dispatch_provider_callback_wait_request();
@@ -42613,13 +42568,13 @@ extern "win64" fn s_hosted_provider_callback_gate_body(
             }
             return result.values[0];
         }
-        publish_hosted_provider_arguments(&arguments, caller_rsp);
+        let frame = ProviderCallFrame { arguments, caller_rsp };
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_CALLBACK_LABEL << 12) | 4,
             callback_cookie,
-            arg0,
-            arg1,
-            arg2,
+            core::ptr::addr_of!(frame) as u64,
+            0,
+            0,
         );
         while result == FSD_DISPATCH_LABEL {
             component_dispatch_provider_callback_wait_request();
