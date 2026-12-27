@@ -1,0 +1,8 @@
+[package]
+name = "nt-fsrtl"
+description = "The driver-local part of the NT file system runtime library: extra create parameters and filter contexts. no_std."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true

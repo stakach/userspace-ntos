@@ -21,6 +21,7 @@ nt-driver-start
 nt-driver-supervisor
 nt-driver-test-fixtures
 nt-executive-layout
+nt-fsrtl
 nt-hal-abi
 nt-hive-regf
 nt-interrupt-authority

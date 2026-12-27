@@ -818,6 +818,10 @@ pub(crate) use hosted_driver_uuid::service_hosted_driver_uuid_create;
 mod hosted_driver_device_enumeration;
 #[path = "hosted_driver_push_lock.rs"]
 mod hosted_driver_push_lock;
+#[path = "hosted_driver_fsrtl_ecp.rs"]
+mod hosted_driver_fsrtl_ecp;
+#[path = "hosted_driver_fsrtl_context.rs"]
+mod hosted_driver_fsrtl_context;
 #[path = "hosted_driver_gop.rs"]
 mod hosted_driver_gop;
 pub(crate) use hosted_driver_gop::service_hosted_driver_gop_query;
@@ -40076,6 +40080,8 @@ fn register_fsd_trampolines() -> bool {
         "IoBuildSynchronousFsdRequest",
         hosted_synchronous_fsd_request::build as *const () as usize as u64,
     );
+    hosted_driver_fsrtl_ecp::bind(reg);
+    hosted_driver_fsrtl_context::bind(reg);
     hosted_partition_table::bind(reg);
     hosted_disk_signature::bind(reg);
     reg.bind("IoCancelIrp", s_io_cancel_irp as *const () as usize as u64);
