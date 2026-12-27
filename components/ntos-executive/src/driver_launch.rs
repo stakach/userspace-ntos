@@ -67613,12 +67613,26 @@ unsafe fn read_hosted_device_resource_state_from_shared(
         interrupt_claim: previous_state.and_then(|state| state.interrupt_claim),
         interrupt_assignment_published: previous_state
             .is_some_and(|state| state.interrupt_assignment_published),
-        interface_type: read_volatile((sh + SH_RESOURCE_INTERFACE_TYPE) as *const u32),
-        bus_number: read_volatile((sh + SH_RESOURCE_BUS_NUMBER) as *const u32),
-        address: read_volatile((sh + SH_RESOURCE_ADDRESS) as *const u32),
-        pci_vendor_device: read_volatile((sh + SH_RESOURCE_PCI_VENDOR_DEVICE) as *const u32),
-        pci_class_rev: read_volatile((sh + SH_RESOURCE_PCI_CLASS_REV) as *const u32),
-        pci_irq: read_volatile((sh + SH_RESOURCE_PCI_IRQ) as *const u32),
+        // PnP gave the row its bus identity. The calling lane's bank may be blank (a DPC
+        // clears it) or describe another device, so it only seeds a missing row.
+        interface_type: previous_state
+            .map(|state| state.interface_type)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_INTERFACE_TYPE) as *const u32)),
+        bus_number: previous_state
+            .map(|state| state.bus_number)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_BUS_NUMBER) as *const u32)),
+        address: previous_state
+            .map(|state| state.address)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_ADDRESS) as *const u32)),
+        pci_vendor_device: previous_state
+            .map(|state| state.pci_vendor_device)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_PCI_VENDOR_DEVICE) as *const u32)),
+        pci_class_rev: previous_state
+            .map(|state| state.pci_class_rev)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_PCI_CLASS_REV) as *const u32)),
+        pci_irq: previous_state
+            .map(|state| state.pci_irq)
+            .unwrap_or_else(|| read_volatile((sh + SH_RESOURCE_PCI_IRQ) as *const u32)),
         pci_command_owned_bits: previous_state
             .map(|state| state.pci_command_owned_bits)
             .unwrap_or(0),
