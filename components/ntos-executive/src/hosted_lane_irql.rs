@@ -1,0 +1,70 @@
+//! Which byte holds the IRQL of the hosted lane behind a pump channel.
+//!
+//! The driver's exports raise and lower the calling lane's own byte (`hosted_lane_irql_byte`).
+//! Root needs the same byte when it emulates an inline CR8 access, checks an interrupt lock or
+//! carries a caller's IRQL into another driver.
+
+use super::*;
+
+/// The KPCR page, in root's address space, of the system thread this channel names. Dispatch,
+/// provider-export and completion workers bring their own bank and are not system threads.
+fn system_thread_kpcr(
+    inst: DriverInstance,
+    caller: &HostedDriverCaller,
+    channel: &crate::spawn_hosts::PumpChannel,
+) -> Option<u64> {
+    let runtime = caller.runtime.filter(|runtime| {
+        runtime.shared_bank.is_none()
+            && runtime.tcb == channel.tcb
+            && channel.shared_va == inst.exec_shared_va
+    })?;
+    hosted_worker_exec_base_for_alias(runtime.exec_alias_slot)?.checked_add(FSD_WORKER_KPCR_OFFSET)
+}
+
+/// The IRQL byte of the exact physical lane: the primary, a provider-export worker, an ordinary
+/// dispatch worker, a source-completion worker (#427) or a thread the driver created (#1260).
+/// None borrows another's, and a caller that is not the channel's own thread names no byte.
+pub(super) unsafe fn address(
+    index: usize,
+    inst: DriverInstance,
+    caller: &HostedDriverCaller,
+    channel: &crate::spawn_hosts::PumpChannel,
+) -> Option<u64> {
+    if caller.runtime.map_or(inst.tcb, |runtime| runtime.tcb) != channel.tcb {
+        return None;
+    }
+    let thread_kpcr = system_thread_kpcr(inst, caller, channel);
+    let lane = nt_hosted_runtime::hosted_instance_lane(
+        caller.runtime.is_none()
+            && channel.shared_va == inst.exec_shared_va,
+        hosted_provider_export_lane::matches_channel(index, inst, channel),
+        hosted_class_irp_lane::matches_channel(index, inst, channel),
+        hosted_source_completion_lane::matches_channel(index, inst, channel),
+        thread_kpcr.is_some(),
+    )?;
+    nt_hosted_runtime::hosted_lane_irql_address(
+        lane,
+        inst.exec_shared_va,
+        channel.shared_va,
+        SH_HOSTED_CURRENT_IRQL,
+        thread_kpcr,
+    )
+}
+
+/// The IRQL a provider's lane calls back at. Its channel's bank holds it, except for a system
+/// thread, whose channel names the primary's bank.
+pub(super) unsafe fn provider_callback_irql(
+    index: usize,
+    inst: DriverInstance,
+    channel: &crate::spawn_hosts::PumpChannel,
+) -> u8 {
+    let kpcr = channel
+        .ingress_route
+        .and_then(|route| hosted_driver_caller(index, inst, route.badge()))
+        .and_then(|caller| system_thread_kpcr(inst, &caller, channel));
+    let address = match kpcr {
+        Some(kpcr) => kpcr + nt_hosted_runtime::KPCR_IRQL,
+        None => channel.shared_va + SH_HOSTED_CURRENT_IRQL,
+    };
+    read_volatile(address as *const u8)
+}

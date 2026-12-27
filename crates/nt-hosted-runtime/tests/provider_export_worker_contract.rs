@@ -1,7 +1,7 @@
 use nt_hosted_runtime::{
     HostedProviderObjectOwner, HostedProviderWorkerIdentity, HostedWorkerBankLayout,
     HostedProviderExportCompletion, classify_hosted_provider_export_completion,
-    select_hosted_provider_export_worker, select_hosted_cr8_bank,
+    select_hosted_provider_export_worker,
 };
 
 fn owner() -> HostedProviderObjectOwner {
@@ -86,16 +86,34 @@ fn worker_bank_maps_full_checked_arena_before_arg_window() {
 }
 
 #[test]
-fn cr8_continuation_uses_only_authenticated_lane_local_irql_bank() {
-    let primary = 0x1000;
-    let worker = 0x2000;
-    assert_eq!(select_hosted_cr8_bank(primary, primary, true, false), Some(primary));
-    assert_eq!(select_hosted_cr8_bank(primary, worker, false, true), Some(worker));
-    assert_eq!(select_hosted_cr8_bank(primary, worker, false, false), None);
-    assert_eq!(select_hosted_cr8_bank(primary, worker, true, false), None);
-    assert_eq!(select_hosted_cr8_bank(primary, primary, false, true), None);
-    assert_eq!(select_hosted_cr8_bank(primary, worker, true, true), None);
-    assert_eq!(select_hosted_cr8_bank(0, worker, false, true), None);
+fn a_lanes_irql_lives_only_in_storage_that_lane_owns() {
+    use nt_hosted_runtime::{hosted_lane_irql_address, HostedInstanceLane::*, KPCR_IRQL};
+    const PRIMARY: u64 = 0x1000;
+    const WORKER: u64 = 0x9000;
+    const KPCR: u64 = 0x5_3000;
+    let at = |lane, channel, kpcr| hosted_lane_irql_address(lane, PRIMARY, channel, 0x990, kpcr);
+    assert_eq!(at(Primary, PRIMARY, None), Some(PRIMARY + 0x990));
+    assert_eq!(at(Worker, WORKER, None), Some(WORKER + 0x990));
+    assert_eq!(at(SystemThread, PRIMARY, Some(KPCR)), Some(KPCR + KPCR_IRQL));
+    // No lane reaches another's byte.
+    assert_eq!(at(Primary, WORKER, None), None);
+    assert_eq!(at(Worker, PRIMARY, None), None);
+    assert_eq!(at(SystemThread, PRIMARY, None), None);
+    assert_eq!(at(SystemThread, WORKER, Some(KPCR)), None);
+    assert_eq!(at(Primary, PRIMARY, Some(KPCR)), None);
+    assert_eq!(at(Worker, WORKER, Some(KPCR)), None);
+    assert_eq!(hosted_lane_irql_address(Worker, 0, WORKER, 0x990, None), None);
+}
+
+/// KVM 52071634678: tcpip's receive worker, a thread the driver created itself, read `%cr8` for
+/// its first received frame. It matched no lane, so the fault ended the thread.
+#[test]
+fn a_drivers_own_system_thread_is_a_lane_of_its_instance() {
+    use nt_hosted_runtime::{hosted_instance_lane, HostedInstanceLane};
+    assert_eq!(hosted_instance_lane(false, false, false, false, true),
+        Some(HostedInstanceLane::SystemThread));
+    assert_eq!(hosted_instance_lane(true, false, false, false, true), None);
+    assert_eq!(hosted_instance_lane(false, false, true, false, true), None);
 }
 
 #[test]
@@ -116,11 +134,11 @@ fn provider_export_completion_retains_worker_after_guarded_failure_or_wall() {
 #[test]
 fn an_ordinary_worker_lane_emulates_cr8_against_its_own_irql() {
     use nt_hosted_runtime::{hosted_instance_lane, HostedInstanceLane};
-    assert_eq!(hosted_instance_lane(false, false, true, false), Some(HostedInstanceLane::Worker));
-    assert_eq!(hosted_instance_lane(false, true, false, false), Some(HostedInstanceLane::Worker));
-    assert_eq!(hosted_instance_lane(true, false, false, false), Some(HostedInstanceLane::Primary));
-    assert_eq!(hosted_instance_lane(false, false, false, false), None, "an unauthenticated lane");
-    assert_eq!(hosted_instance_lane(true, false, true, false), None, "one lane, one authority");
+    assert_eq!(hosted_instance_lane(false, false, true, false, false), Some(HostedInstanceLane::Worker));
+    assert_eq!(hosted_instance_lane(false, true, false, false, false), Some(HostedInstanceLane::Worker));
+    assert_eq!(hosted_instance_lane(true, false, false, false, false), Some(HostedInstanceLane::Primary));
+    assert_eq!(hosted_instance_lane(false, false, false, false, false), None, "an unauthenticated lane");
+    assert_eq!(hosted_instance_lane(true, false, true, false, false), None, "one lane, one authority");
 }
 
 /// Boot 44985671350 boot 1: with storahci's primary parked, a disk SRB ran on its worker lane,
@@ -131,11 +149,11 @@ fn an_ordinary_worker_lane_emulates_cr8_against_its_own_irql() {
 #[test]
 fn every_authenticated_lane_of_an_instance_may_synchronise_with_its_interrupt() {
     use nt_hosted_runtime::{hosted_instance_lane, HostedInstanceLane};
-    assert_eq!(hosted_instance_lane(false, false, true, false), Some(HostedInstanceLane::Worker));
-    assert_eq!(hosted_instance_lane(false, true, false, false), Some(HostedInstanceLane::Worker));
-    assert_eq!(hosted_instance_lane(true, false, false, false), Some(HostedInstanceLane::Primary));
+    assert_eq!(hosted_instance_lane(false, false, true, false, false), Some(HostedInstanceLane::Worker));
+    assert_eq!(hosted_instance_lane(false, true, false, false, false), Some(HostedInstanceLane::Worker));
+    assert_eq!(hosted_instance_lane(true, false, false, false, false), Some(HostedInstanceLane::Primary));
     // A foreign instance's lane matches none of this instance's lanes.
-    assert_eq!(hosted_instance_lane(false, false, false, false), None);
+    assert_eq!(hosted_instance_lane(false, false, false, false, false), None);
 }
 
 /// Boot 44997226178 boot 1: after 5b142e2c9 admitted storahci's worker lane to the interrupt
@@ -145,21 +163,21 @@ fn every_authenticated_lane_of_an_instance_may_synchronise_with_its_interrupt() 
 /// while the worker (b7182adba) raises its own. The check reads the calling lane's IRQL.
 #[test]
 fn an_interrupt_lock_checks_the_calling_lanes_own_irql() {
-    use nt_hosted_runtime::{hosted_instance_lane, hosted_lane_irql_bank, interrupt_lock_irql_matches};
+    use nt_hosted_runtime::{hosted_instance_lane, hosted_lane_irql_address, interrupt_lock_irql_matches};
     const PRIMARY_BANK: u64 = 0x1000;
     const WORKER_BANK: u64 = 0x9000;
     const SYNCHRONIZE_IRQL: u8 = 5;
     let irql_at = |bank: u64| if bank == WORKER_BANK { SYNCHRONIZE_IRQL } else { 0 };
 
     // storahci's worker raised to SynchronizeIrql; its parked primary is still at PASSIVE.
-    let lane = hosted_instance_lane(false, false, true, false).unwrap();
-    let bank = hosted_lane_irql_bank(lane, PRIMARY_BANK, WORKER_BANK);
+    let lane = hosted_instance_lane(false, false, true, false, false).unwrap();
+    let bank = hosted_lane_irql_address(lane, PRIMARY_BANK, WORKER_BANK, 0, None).unwrap();
     assert_eq!(bank, WORKER_BANK);
     assert!(interrupt_lock_irql_matches(SYNCHRONIZE_IRQL, irql_at(bank)));
 
     // The primary's own acquisition keeps reading the primary bank.
-    let lane = hosted_instance_lane(true, false, false, false).unwrap();
-    assert_eq!(hosted_lane_irql_bank(lane, PRIMARY_BANK, PRIMARY_BANK), PRIMARY_BANK);
+    let lane = hosted_instance_lane(true, false, false, false, false).unwrap();
+    assert_eq!(hosted_lane_irql_address(lane, PRIMARY_BANK, PRIMARY_BANK, 0, None), Some(PRIMARY_BANK));
     // A caller that did not raise, or a passive interrupt, is refused.
     assert!(!interrupt_lock_irql_matches(SYNCHRONIZE_IRQL, 0));
     assert!(!interrupt_lock_irql_matches(1, 1));
@@ -175,9 +193,9 @@ fn a_dispatch_projects_device_resources_into_its_own_lane_bank() {
     use nt_hosted_runtime::{hosted_instance_lane, hosted_resource_projection_bank};
     const PRIMARY_BANK: u64 = 0x1000;
     const WORKER_BANK: u64 = 0x9000;
-    let worker = hosted_instance_lane(false, false, true, false).unwrap();
+    let worker = hosted_instance_lane(false, false, true, false, false).unwrap();
     assert_eq!(hosted_resource_projection_bank(worker, PRIMARY_BANK, WORKER_BANK), Some(WORKER_BANK));
-    let primary = hosted_instance_lane(true, false, false, false).unwrap();
+    let primary = hosted_instance_lane(true, false, false, false, false).unwrap();
     assert_eq!(hosted_resource_projection_bank(primary, PRIMARY_BANK, PRIMARY_BANK), Some(PRIMARY_BANK));
     // A worker's projection can never target the primary bank.
     assert_eq!(hosted_resource_projection_bank(worker, PRIMARY_BANK, PRIMARY_BANK), None);
@@ -189,6 +207,6 @@ fn a_dispatch_projects_device_resources_into_its_own_lane_bank() {
 #[test]
 fn a_completion_lane_is_an_authenticated_lane_of_its_instance() {
     use nt_hosted_runtime::{hosted_instance_lane, HostedInstanceLane};
-    assert_eq!(hosted_instance_lane(false, false, false, true), Some(HostedInstanceLane::Worker));
-    assert_eq!(hosted_instance_lane(false, false, true, true), None, "one lane, one authority");
+    assert_eq!(hosted_instance_lane(false, false, false, true, false), Some(HostedInstanceLane::Worker));
+    assert_eq!(hosted_instance_lane(false, false, true, true, false), None, "one lane, one authority");
 }
