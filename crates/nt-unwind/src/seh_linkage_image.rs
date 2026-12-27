@@ -104,7 +104,31 @@ fn exact_function(
     )
 }
 
+/// The kernel exports that raise or unwind. They are entries of the SEH image, not of the
+/// component that loads it: a walk needs unwind data for the frame it starts in.
+pub const KERNEL_EXPORTS: [&str; 6] = [
+    "ExRaiseAccessViolation",
+    "ExRaiseStatus",
+    "ProbeForRead",
+    "ProbeForWrite",
+    "RtlUnwind",
+    "RtlUnwindEx",
+];
+
 impl SehLinkageImage {
+    /// The address of one of [`KERNEL_EXPORTS`].
+    pub fn kernel_export(&self, name: &str) -> Option<u64> {
+        Some(match name {
+            "ExRaiseStatus" => self.raise_va,
+            "ExRaiseAccessViolation" => self.access_violation_va,
+            "ProbeForRead" => self.probe_for_read_va,
+            "ProbeForWrite" => self.probe_for_write_va,
+            "RtlUnwindEx" => self.unwind_entry_va,
+            "RtlUnwind" => self.legacy_unwind_va,
+            _ => return None,
+        })
+    }
+
     /// End a walk at the frames that entered the component, and lead it out of each dispatch whose
     /// handler is still running.
     pub fn bound_walk(
@@ -842,6 +866,26 @@ mod tests {
             fault_dispatch_slot_rva: 0x3010,
             probe_paint_marker_slot_rva: 0x3018,
         }
+    }
+
+    /// An export that raises must be code of this image: the walk begins at its return address,
+    /// and only an admitted image has unwind data for its own frame.
+    #[test]
+    fn exports_that_raise_or_unwind_are_entries_of_this_image() {
+        let linkage = raise_linkage();
+        for (name, address) in [
+            ("ExRaiseStatus", linkage.raise_va),
+            ("ExRaiseAccessViolation", linkage.access_violation_va),
+            ("ProbeForRead", linkage.probe_for_read_va),
+            ("ProbeForWrite", linkage.probe_for_write_va),
+            ("RtlUnwindEx", linkage.unwind_entry_va),
+            ("RtlUnwind", linkage.legacy_unwind_va),
+        ] {
+            assert_eq!(linkage.kernel_export(name), Some(address), "{name}");
+        }
+        assert!(KERNEL_EXPORTS.iter().all(|name| linkage.kernel_export(name).is_some()));
+        assert_eq!(linkage.kernel_export("ExAllocatePool"), None);
+        assert_eq!(linkage.kernel_export("probeforread"), None, "export names are exact");
     }
 
     #[test]

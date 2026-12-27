@@ -474,7 +474,7 @@ SehProbeForWrite:
     movq 0x30(%rsp), %r8
     movq SehProbePaintMarker(%rip), %rax
     testq %rax, %rax
-    jz .Lprobe_unbound
+    jz .Lprobe_done                 /* only win32k has a paint witness */
     callq *%rax
     testq %rax, %rax
     jz .Lprobe_done

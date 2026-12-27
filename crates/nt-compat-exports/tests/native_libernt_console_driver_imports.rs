@@ -31,6 +31,9 @@ fn bound_names() -> BTreeSet<String> {
     for arm in data.split('"').skip(1).step_by(2) {
         names.insert(arm.to_owned());
     }
+    // The exports that raise or unwind come from the SEH image.
+    assert!(launch.contains("self.seh_linkage.kernel_export(request.name)"));
+    names.extend(nt_unwind::seh_linkage_image::KERNEL_EXPORTS.map(str::to_owned));
     names
 }
 

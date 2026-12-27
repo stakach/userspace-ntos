@@ -40,7 +40,8 @@ first argument; `CLANG` and `RUST_LLD` select the cross compiler and linker.
 
 The executive build stages the verified DLL in the OS image and maps it RX/RO_NX into each hosted
 driver domain. `SehProbeForWrite` validates the user range, reads and writes the first byte of
-each covered page, and writes the authenticated paint-slot witness inside its admitted PE frame.
+each covered page. In win32k it then writes the authenticated paint-slot witness inside its
+admitted PE frame; a driver domain leaves `SehProbePaintMarker` empty and has no witness.
 This lets a win32k caller's SEH handler catch a late buffer fault. `SehProbeForRead` validates
 range and alignment without touching pages, as in NT5. Invalid read probes raise through the
 same admitted PE exception path. `SehUnwindEx` captures a full caller context on its own stack,
