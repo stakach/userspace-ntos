@@ -384,7 +384,21 @@ unsafe fn redrive_inner(ticket: AutonomousContinuationTicket, phase: Phase) -> b
 
 unsafe fn redrive(ticket: AutonomousContinuationTicket) -> bool {
     let Some(leaf) = leaf(ticket) else { fence_chain(ticket); publish(); return false; };
-    leaf_due(leaf) && redrive_leaf(leaf)
+    leaf_due(leaf) && redrive_step(leaf)
+}
+
+/// Resume one leaf. The restore sets the lane running, so its receive belongs to the same step:
+/// no lane may run on between root turns, whoever owns the parent (#1264).
+unsafe fn redrive_step(leaf: AutonomousContinuationTicket) -> bool {
+    if !redrive_leaf(leaf) { return false; }
+    if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
+        let _ = redrive_leaf(leaf);
+        if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
+            fence_chain(leaf);
+            publish();
+        }
+    }
+    true
 }
 
 unsafe fn leaf_due(leaf: AutonomousContinuationTicket) -> bool {
@@ -436,16 +450,5 @@ unsafe fn redrive_root_at(index: usize) -> bool {
     let settled = inner_ticket(leaf).is_some_and(|inner| runtime::nested::restore_ready_ticket(inner));
     if !settled && !leaf_due(leaf) { return false; }
     // Resuming receives on the root thread; a delivered request may still be in its buffer.
-    crate::ipc_message::preserving_received(|| {
-        if !redrive_leaf(leaf) { return false; }
-        // Restore and receive are one step here: no lane may run on between root turns.
-        if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
-            let _ = redrive_leaf(leaf);
-            if row(leaf).is_some_and(|row| row.phase == Phase::InnerReceive) {
-                fence_chain(leaf);
-                publish();
-            }
-        }
-        true
-    })
+    crate::ipc_message::preserving_received(|| redrive_step(leaf))
 }
