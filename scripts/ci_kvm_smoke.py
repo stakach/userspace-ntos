@@ -93,6 +93,7 @@ GUEST_RESET_STATE = ROOT / "native-kvm-guest-reset-state.json"
 VOLUME_DISPATCH_STATE = ROOT / "native-kvm-volume-dispatch-state.json"
 CPU_SAMPLES = ROOT / "native-kvm-cpu-samples.jsonl"
 BLOCKSTATS = ROOT / "native-kvm-blockstats.jsonl"
+NETWORK_CAPTURE = ROOT / "native-kvm-network.pcap"
 STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
@@ -1000,6 +1001,11 @@ def profile_socket_arguments(environment):
     return ["-qmp", f"unix:{path},server=on,wait=off"]
 
 
+def network_capture_arguments(path):
+    """Record every frame of the guest's adapter, whose netdev `run_specs.sh` names."""
+    return ["-object", f"filter-dump,id=netcapture,netdev=ntnet0,file={path}"]
+
+
 def read_bootdisk_blockstats():
     """Read completed I/O counters without changing guest execution."""
     with socket.socket(socket.AF_UNIX) as connection:
@@ -1328,6 +1334,7 @@ def main():
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
     QEMU_STDERR_LOG.unlink(missing_ok=True)
+    NETWORK_CAPTURE.unlink(missing_ok=True)
     for stale in ROOT.glob("native-kvm-interact-*.ppm"):
         stale.unlink()
     command = [
@@ -1336,6 +1343,7 @@ def main():
         f"unix:{QMP_SOCKET},server=on,wait=off",
         # run_specs.sh passes -no-reboot; a triple fault now pauses with its registers intact.
         *QEMU_SHUTDOWN_ACTION,
+        *network_capture_arguments(NETWORK_CAPTURE),
     ]
     # The workflow names the CPU model. `-cpu host` alone never exposes invariant TSC:
     # QEMU treats the bit as unmigratable, so the workflow requests `invtsc=on`. KVM
