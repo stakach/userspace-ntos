@@ -14949,8 +14949,7 @@ extern "win64" fn s_zw_create_key(
         return STATUS_INVALID_PARAMETER_I32;
     }
     unsafe {
-        if let Err(status) = stage_win32k_registry_metadata(desired_access, object_attributes, false) { return status; }
-        if read_unaligned(object_attributes as *const u32) < 48 {
+        if read_unaligned(object_attributes as *const u32) != 48 {
             return STATUS_INVALID_PARAMETER_I32;
         }
         let object_name = read_unaligned((object_attributes + 0x10) as *const u64);
@@ -14975,27 +14974,29 @@ extern "win64" fn s_zw_create_key(
         {
             return STATUS_INVALID_PARAMETER_I32;
         }
-        if !write_win32k_registry_bytes(
-            WIN32K_REGISTRY_KEY_LEN,
-            WIN32K_REGISTRY_KEY_OFF,
-            &path,
-        ) {
-            return STATUS_INVALID_PARAMETER_I32;
-        }
-        if !write_win32k_registry_bytes(
-            WIN32K_REGISTRY_VALUE_LEN,
-            WIN32K_REGISTRY_KEY_OFF + path.len() as u64,
-            class.as_deref().unwrap_or(&[]),
-        ) {
-            return STATUS_INVALID_PARAMETER_I32;
-        }
         let root = read_unaligned((object_attributes + 8) as *const u64);
-        let (status, handle, create_disposition) = win32k_registry_broker_call_with_params(
-            WIN32K_REGISTRY_OP_CREATE_KEY,
-            root,
-            create_options,
-            u64::from(class.is_some()),
-        );
+        let (status, handle, create_disposition) = nt_hosted_runtime::request_registry_create(|| {
+            if let Err(status) = stage_win32k_registry_metadata(desired_access, object_attributes, false) {
+                return (status, 0, 0);
+            }
+            if !write_win32k_registry_bytes(
+                WIN32K_REGISTRY_KEY_LEN,
+                WIN32K_REGISTRY_KEY_OFF,
+                &path,
+            ) || !write_win32k_registry_bytes(
+                WIN32K_REGISTRY_VALUE_LEN,
+                WIN32K_REGISTRY_KEY_OFF + path.len() as u64,
+                class.as_deref().unwrap_or(&[]),
+            ) {
+                return (STATUS_INVALID_PARAMETER_I32, 0, 0);
+            }
+            win32k_registry_broker_call_with_params(
+                WIN32K_REGISTRY_OP_CREATE_KEY,
+                root,
+                create_options,
+                u64::from(class.is_some()),
+            )
+        }, crate::yield_now);
         if status != 0 {
             return status;
         }

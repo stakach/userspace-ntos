@@ -271,9 +271,6 @@ unsafe fn create_registry_path(
             Ok(resolved) => resolved,
             Err(status) => return Ready((status, 0, 0)),
         };
-        if resolved.mount_generation != expected_generation {
-            return Ready((0xc000_0059u32 as i32, 0, 0));
-        }
         resolved.physical_path
     } else {
         alloc::string::String::from(path)

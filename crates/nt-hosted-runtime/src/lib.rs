@@ -106,6 +106,7 @@ mod rpc_op6_client_capture;
 mod wait_owner_latency;
 mod root_receive_idle_probe;
 mod hosted_pool_lock;
+mod registry_create;
 mod device_reply_lock;
 
 pub use win32k_bulk_stage::{
@@ -212,6 +213,9 @@ pub use root_receive_idle_probe::{RootReceiveIdleObservation, RootReceiveIdlePro
 pub use device_reply_lock::{
     acquire_device_reply_lock, admit_dpc_over_device_reply_lock, device_reply_holder,
     release_device_reply_lock, DeviceReplyAcquire, DeviceReplyDpcAdmission, DeviceReplyRelease,
+};
+pub use registry_create::{
+    registry_create_status, request_registry_create, REGISTRY_CREATE_AGAIN,
 };
 pub use hosted_pool_lock::{
     admit_root_pool_lock, release_hosted_pool_lock, request_past_pool_holder,
