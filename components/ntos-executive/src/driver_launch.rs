@@ -565,6 +565,8 @@ pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
 }
 #[path = "hosted_work_queue_owner.rs"]
 mod hosted_work_queue_owner;
+#[path = "hosted_work_item_workers.rs"]
+pub(crate) mod hosted_work_item_workers;
 #[path = "hosted_work_queue_refusal.rs"]
 mod hosted_work_queue_refusal;
 
@@ -1384,6 +1386,7 @@ const FSD_DATA_KD_COM_PORT_IN_USE_OFF: u64 = 0x228;
 const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
 const FSD_DATA_LEGAL_CHARACTERS_OFF: u64 = 0xA48;
 const FSD_DATA_FILE_CACHE_OFF: u64 = 0xA50;
+const FSD_DATA_WORK_ITEM_EVENT_OFF: u64 = 0xA58;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -10242,6 +10245,7 @@ unsafe fn enqueue_hosted_work_item(
             .fetch_add(1, Ordering::Relaxed);
         return false;
     }
+    hosted_work_item_workers::queued();
     true
 }
 
@@ -77499,6 +77503,14 @@ unsafe fn enroll_hosted_driver_thread(
             && row.tcb == runtime.tcb)
         .expect("retained system thread disappeared before startup").ingress_route = Some(route);
     Ok(route)
+}
+
+pub(crate) const FSD_SERVICE_WORK_ITEM_LABEL: u64 = hosted_work_item_workers::LABEL;
+
+pub(crate) unsafe fn service_hosted_work_item(
+    ch: &crate::spawn_hosts::PumpChannel, reply: u64, badge: u64, operation: u64,
+) -> (i32, [u64; 3]) {
+    hosted_work_item_workers::service(ch, reply, badge, operation)
 }
 
 pub(crate) fn service_hosted_driver_ps_create_system_thread(

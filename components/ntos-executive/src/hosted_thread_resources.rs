@@ -379,6 +379,11 @@ pub(super) unsafe fn finish_public_handle_publication(
     PublicHandlePublicationResult::Refused { status, instance, handle }
 }
 
+/// Give back a thread that root built for itself and never started.
+pub(super) unsafe fn cancel_unstarted(id: usize) {
+    mark_unstarted_cancelled(owner(id));
+}
+
 /// A lost physical identity cannot justify starting or cancelling a different worker.
 unsafe fn start_prepared_worker(
     selector: u64, instance: usize, handle: u64,
