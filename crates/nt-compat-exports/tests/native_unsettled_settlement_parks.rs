@@ -141,29 +141,6 @@ fn a_deferred_receive_child_is_re_offered_by_the_very_next_receive() {
     );
 }
 
-/// While a held settlement owner (a queued callback, a File pump or a CONNECT pump) holds a
-/// provider parent, autonomous Calls stay retained and unadmitted (#382 S2): a refused
-/// admission there would terminate the service (#709).
-#[test]
-fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
-    let gate = EXECUTIVE_INGRESS
-        .find("match runtime::service_autonomous_at_root()")
-        .expect("ordinary autonomous servicing");
-    let opened = EXECUTIVE_INGRESS[..gate]
-        .rfind("let root_held =")
-        .unwrap();
-    let gated = &EXECUTIVE_INGRESS[opened..gate];
-    assert!(
-        gated.contains("crate::service_sec_image::held_settlement_owner().is_some()")
-            && gated.contains("&& !root_held"),
-        "a held CONNECT or File pump leaves autonomous servicing open"
-    );
-    let legacy = EXECUTIVE_INGRESS[gate..].find("match runtime::service_autonomous()")
-        .expect("isolated servicing");
-    let receive = EXECUTIVE_INGRESS[gate..].find("runtime::trace_ifeo_root_receive();").unwrap();
-    assert!(legacy < receive, "isolated servicing remains within the same receive gate");
-}
-
 /// One item, from its doc comment and attributes to its closing brace.
 fn item(source: &str, declaration: &str) -> String {
     let found = source

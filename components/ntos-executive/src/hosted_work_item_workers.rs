@@ -257,6 +257,17 @@ unsafe fn next(
     if let Err(Some(dispatch)) = workers.begin(thread, item.owed) {
         mark_hosted_provider_ndis_work_item_dispatch_indeterminate(dispatch);
     }
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    if TRACED.fetch_add(1, Ordering::Relaxed) < 64 {
+        print_str(b"[work-item] item instance=");
+        print_u64(index as u64);
+        print_str(b" thread=");
+        print_u64(thread);
+        print_str(b" routine=0x");
+        print_hex((item.routine >> 32) as u32);
+        print_hex(item.routine as u32);
+        print_str(b"\n");
+    }
     // This worker is busy now. The next item needs another one.
     provide_worker(index);
     Ok([item.routine, item.arguments[0], item.arguments[1]])
