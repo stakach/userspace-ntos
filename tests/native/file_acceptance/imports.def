@@ -40,3 +40,7 @@ EXPORTS
     NtOpenKey
     NtQueryKey
     NtQueryInformationProcess
+    NtOpenDirectoryObject
+    NtQueryDirectoryObject
+    NtOpenSymbolicLinkObject
+    NtQuerySymbolicLinkObject

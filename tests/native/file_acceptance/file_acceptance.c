@@ -67,6 +67,10 @@ IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, s
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
+IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtQuerySymbolicLinkObject(HANDLE, UNICODE_STRING *, uint32_t *);
 
 _Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "AMD64 OBJECT_ATTRIBUTES");
 _Static_assert(sizeof(IO_STATUS_BLOCK) == 16, "AMD64 IOSB");
@@ -1035,6 +1039,80 @@ static void named_token_case(void)
     ++completed;
 }
 
+/* What GetFinalPathNameByHandle and QueryDosDevice do: a File handle's NT name starts with its
+   volume's device, the mount manager turns that device into a drive letter, and the mount
+   manager's own Volume{...} link in \?? leads to the same device. */
+static void drive_letter_case(void)
+{
+    uint16_t units[128];
+    UNICODE_STRING path = string("\\SystemRoot\\Fonts", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    HANDLE folder = 0, manager = 0, directory = 0, link = 0;
+    IO_STATUS_BLOCK iosb = untouched(); uint32_t used = 0;
+    struct { UNICODE_STRING name; uint16_t text[256]; } object;
+    status("drive-letter-folder", NtOpenFile(&folder, 0x80 | SYNC, &oa, &iosb, 7,
+           DIRECTORY | SYNC_NONALERT), SUCCESS);
+    status("drive-letter-name", NtQueryObject(folder, 1, &object, sizeof(object), &used), SUCCESS);
+    /* The device is the first two components: "\Device\<volume>". */
+    size_t device_units = 0, total = object.name.Length / 2;
+    for (unsigned separators = 0; device_units != total; ++device_units)
+        if (object.name.Buffer[device_units] == '\\' && ++separators == 3) break;
+    eq("drive-letter-name", "has-path-after-device", device_units != 0 && device_units != total, 1);
+
+    path = string("\\Device\\MountPointManager", units);
+    status("mount-manager-open", NtOpenFile(&manager, 0x80 | SYNC, &oa, &iosb, 3,
+           NON_DIRECTORY | SYNC_NONALERT), SUCCESS);
+    struct { uint16_t bytes, name[127]; } target;
+    struct { uint32_t bytes; uint16_t text[126]; } paths;
+    if (device_units > 127) fail();
+    target.bytes = (uint16_t)(device_units * 2);
+    for (size_t i = 0; i != device_units; ++i) target.name[i] = object.name.Buffer[i];
+    fill(&paths, sizeof(paths), 0);
+    /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end. */
+    status("drive-letter-query", NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
+           &target, 2 + target.bytes, &paths, sizeof(paths)), SUCCESS);
+    eq("drive-letter-query", "list-bytes", paths.bytes, 8);
+    eq("drive-letter-query", "information", iosb.Information, 12);
+    eq("drive-letter-query", "letter", paths.text[0] >= 'A' && paths.text[0] <= 'Z', 1);
+    eq("drive-letter-query", "colon", paths.text[1], ':');
+    status("mount-manager-close", NtClose(manager), SUCCESS);
+
+    path = string("\\??", units);
+    status("dos-devices-open", NtOpenDirectoryObject(&directory, 1, &oa), SUCCESS);
+    static const char prefix[] = "Volume{", type[] = "SymbolicLink";
+    struct { UNICODE_STRING name, type; uint16_t text[256]; } entry;
+    uint32_t context = 0, volumes = 0, matching = 0;
+    for (uint8_t restart = 1;; restart = 0) {
+        NTSTATUS listed = NtQueryDirectoryObject(directory, &entry, sizeof(entry), 1, restart,
+                                                 &context, &used);
+        if (listed != SUCCESS) {
+            status("dos-devices-end", listed, (NTSTATUS)0x8000001au);
+            break;
+        }
+        int is_volume = entry.name.Length >= (sizeof(prefix) - 1) * 2;
+        for (unsigned i = 0; is_volume && i != sizeof(prefix) - 1; ++i)
+            is_volume = entry.name.Buffer[i] == (uint8_t)prefix[i];
+        if (!is_volume) continue;
+        ++volumes;
+        if (!name_ends_with((const unsigned char *)entry.type.Buffer, entry.type.Length, type)) fail();
+        OBJECT_ATTRIBUTES volume = attributes(directory, &entry.name);
+        uint16_t leads_to[128]; UNICODE_STRING destination = {0, sizeof(leads_to), leads_to};
+        /* How many volumes there are is up to the disk, so only a refusal is reported here. */
+        NTSTATUS refused = NtOpenSymbolicLinkObject(&link, 1, &volume);
+        if (refused != SUCCESS) status("volume-link-open", refused, SUCCESS);
+        refused = NtQuerySymbolicLinkObject(link, &destination, 0);
+        if (refused != SUCCESS) status("volume-link-query", refused, SUCCESS);
+        if (NtClose(link) != SUCCESS) fail();
+        matching += destination.Length == target.bytes &&
+                    same(leads_to, target.name, target.bytes);
+    }
+    eq("volume-links", "listed", volumes != 0, 1);
+    eq("volume-links", "to-the-system-volume", matching, 1);
+    status("dos-devices-close", NtClose(directory), SUCCESS);
+    status("drive-letter-folder-close", NtClose(folder), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1123,7 +1201,8 @@ void NtProcessStartup(void *peb)
     mailslot_case();
     icmp_echo_case();
     directory_watch_case();
-    eq("PASS", "cases", completed, 28);
+    drive_letter_case();
+    eq("PASS", "cases", completed, 29);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
