@@ -232,6 +232,7 @@ mod service_sec_image {
 mod hosted_backend_pumps {pub(crate) use crate::ready_receive_identity;}
 mod hosted_driver_reinitialization {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod hosted_driver_pnp_notification {pub unsafe fn ready_identity()->Option<u64>{None}}
+mod hosted_driver_fs_change {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod driver_launch {
     use super::*;
     pub(crate) use crate::kept_receive_ready_identity;

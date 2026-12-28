@@ -54,7 +54,7 @@ pub(super) extern "win64" fn ob_create_object_type(
         if init.length as usize != core::mem::size_of::<ObjectTypeInitializer>() {
             return STATUS_INVALID_PARAMETER;
         }
-        if !init.supports_hosted_delete() {
+        if !init.supports_hosted_callbacks() {
             return STATUS_NOT_SUPPORTED;
         }
         let _guard = component_device_reply_lock();
@@ -144,7 +144,7 @@ pub(crate) fn service(
         ) else { return (STATUS_INVALID_PARAMETER, 0); };
         let init = read_volatile(arg as *const ObjectTypeInitializer);
         let name_length = read_volatile((arg + ARG_NAME_LENGTH) as *const u16) as usize;
-        if !init.supports_hosted_delete()
+        if !init.supports_hosted_callbacks()
             || name_length == 0 || name_length % 2 != 0 || name_length > NAME_CAP_UNITS * 2
         { return (STATUS_INVALID_PARAMETER, 0); }
         let Some(image) = hosted_driver_process_notify::published_image_for_callback(index, inst, init.methods[3])
@@ -178,6 +178,7 @@ pub(crate) fn service(
         let definition = DynamicTypeDefinition {
             name,
             delete_procedure: init.methods[3],
+            close_procedure: init.methods[2],
             invalid_attributes: init.invalid_attributes,
             generic_mapping: [
                 init.generic_mapping.generic_read,

@@ -223,6 +223,7 @@ impl<P> IoManager<P> {
             || has_inbound_provider_link
             || self.hosted_device_pointers.retains_domain(identity)
             || self.hosted_file_systems.retains_domain(identity)
+            || self.hosted_file_system_notifications.retains_domain(identity)
         {
             return Err(NtStatus::DEVICE_BUSY);
         }

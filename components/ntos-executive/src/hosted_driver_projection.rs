@@ -15,6 +15,10 @@ const WDM_X64_DEVICE_OBJECT_DRIVER_OBJECT_OFFSET: u64 = 0x08;
 const WDM_X64_DEVICE_OBJECT_NEXT_DEVICE_OFFSET: u64 = 0x10;
 const WDM_X64_DEVICE_OBJECT_ATTACHED_DEVICE_OFFSET: u64 = 0x18;
 const WDM_X64_DEVICE_OBJECT_STACK_SIZE_OFFSET: u64 = 0x4c;
+const WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET: u64 = 0x40;
+const WDM_X64_DRIVER_OBJECT_SIZE: u32 = 0x150;
+pub(crate) const WDM_X64_DRIVER_OBJECT_NAME_OFFSET: u64 = 0x38;
+pub(crate) const IO_TYPE_DRIVER: u16 = 4;
 
 pub(crate) struct HostedDeviceProjection {
     device_object: u64,
@@ -79,6 +83,45 @@ pub(crate) unsafe fn create_hosted_device_projection(
     }
 
     Ok(HostedDeviceProjection { device_object })
+}
+
+/// A copy of another driver's device for a driver that lives in a different address space, with a
+/// copy of that driver's `DRIVER_OBJECT` behind it. One allocation holds both and the name.
+///
+/// The copy is on no driver's device list: the driver object only says who owns the device.
+pub(crate) unsafe fn create_foreign_device_projection(
+    device_type: u32,
+    flags: u32,
+    characteristics: u32,
+    stack_size: u8,
+    driver_name: &[u16],
+    allocate: unsafe fn(u64) -> u64,
+    free: unsafe fn(u64),
+) -> Result<u64, i32> {
+    let name_bytes = u16::try_from(driver_name.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let device = create_hosted_device_projection(
+        0,
+        WDM_X64_DRIVER_OBJECT_SIZE + u32::from(name_bytes),
+        device_type,
+        flags,
+        characteristics,
+        allocate,
+        free,
+    )?
+    .device_object;
+    let driver = read_unaligned((device + WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *const u64);
+    let name = driver + u64::from(WDM_X64_DRIVER_OBJECT_SIZE);
+    core::ptr::write_bytes(driver as *mut u8, 0, WDM_X64_DRIVER_OBJECT_SIZE as usize);
+    core::ptr::copy_nonoverlapping(driver_name.as_ptr(), name as *mut u16, driver_name.len());
+    write_unaligned(driver as *mut u16, IO_TYPE_DRIVER);
+    write_unaligned((driver + 2) as *mut u16, WDM_X64_DRIVER_OBJECT_SIZE as u16);
+    let unicode = driver + WDM_X64_DRIVER_OBJECT_NAME_OFFSET;
+    write_unaligned(unicode as *mut [u16; 2], [name_bytes; 2]);
+    write_unaligned((unicode + 8) as *mut u64, name);
+    write_unaligned((device + WDM_X64_DEVICE_OBJECT_DRIVER_OBJECT_OFFSET) as *mut u64, driver);
+    write_unaligned((device + WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *mut u64, 0);
+    write_unaligned((device + WDM_X64_DEVICE_OBJECT_STACK_SIZE_OFFSET) as *mut u8, stack_size);
+    Ok(device)
 }
 
 /// Unlink and release a component-local `DEVICE_OBJECT` allocated by

@@ -113,7 +113,7 @@ extern "win64" fn zw_query_symbolic_link_object(handle: u64, target: u64, length
 }
 
 /// `NTSTATUS ObQueryNameString(PVOID Object, POBJECT_NAME_INFORMATION, ULONG Length,
-/// PULONG ReturnLength)`. Only device objects are named here; another object is refused.
+/// PULONG ReturnLength)`. Device and driver objects are named here; another object is refused.
 extern "win64" fn ob_query_name_string(
     object: u64,
     information: u64,
@@ -121,11 +121,19 @@ extern "win64" fn ob_query_name_string(
     return_length: u64,
 ) -> i32 {
     unsafe {
-        let (status, _) = call(DEVICE_NAME, object, 0, 0);
-        if status != STATUS_SUCCESS {
-            return status;
-        }
-        let Some(name) = answered_name() else {
+        let name = if is_driver_object(object) {
+            unicode_string_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(
+                object + crate::hosted_driver_projection::WDM_X64_DRIVER_OBJECT_NAME_OFFSET,
+                false,
+            )
+        } else {
+            let (status, _) = call(DEVICE_NAME, object, 0, 0);
+            if status != STATUS_SUCCESS {
+                return status;
+            }
+            answered_name()
+        };
+        let Some(name) = name else {
             return STATUS_OBJECT_NAME_INVALID;
         };
         let needed = object_name_information_bytes(name.as_bytes());
@@ -139,6 +147,11 @@ extern "win64" fn ob_query_name_string(
             None => STATUS_OBJECT_NAME_INVALID,
         }
     }
+}
+
+/// A DRIVER_OBJECT carries its own path. Drivers only ever see their own and copies of others.
+unsafe fn is_driver_object(object: u64) -> bool {
+    read_unaligned(object as *const u16) == crate::hosted_driver_projection::IO_TYPE_DRIVER
 }
 
 /// `PVOID MmGetSystemRoutineAddress(PUNICODE_STRING)`: null when the kernel has no such export.

@@ -87,6 +87,8 @@ pub use hosted_attached_device_reference::HostedStackPosition;
 mod hosted_safe_attach;
 mod hosted_filter_type;
 mod hosted_bus_pdo_publication;
+mod hosted_file_system_notification;
+pub use hosted_file_system_notification::FileSystemNotification;
 mod hosted_file_system_registry;
 pub mod mount_points;
 pub mod volume_mount;
@@ -417,6 +419,8 @@ pub struct IoManager<P> {
     file_references: file_reference::FileReferenceStore,
     hosted_device_pointers: hosted_device_pointer::HostedDevicePointerStore,
     hosted_file_systems: hosted_file_system_registry::HostedFileSystemRegistry,
+    hosted_file_system_notifications:
+        hosted_file_system_notification::HostedFileSystemNotifications,
     shutdown_notifications: shutdown_notification::ShutdownNotifications,
     files: GenStore<FileId, FileRecord>,
     irps: GenStore<IrpId, IrpRecord>,
@@ -452,6 +456,7 @@ impl<P> IoManager<P> {
             file_references: file_reference::FileReferenceStore::default(),
             hosted_device_pointers: hosted_device_pointer::HostedDevicePointerStore::default(),
             hosted_file_systems: hosted_file_system_registry::HostedFileSystemRegistry::default(),
+            hosted_file_system_notifications: Default::default(),
             shutdown_notifications: shutdown_notification::ShutdownNotifications::default(),
             files: GenStore::new(),
             irps: GenStore::new(),
