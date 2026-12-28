@@ -180,7 +180,7 @@ pub(super) unsafe fn copy(canonical_irp_id: u64, offset: u64, capacity: u64) -> 
     if !PHASES.transition(index, CAPTURED, COPYING) {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    let pushed = pool_push_request_bytes(canonical_irp_id, slot.snapshot, 0, 0, capacity);
+    let pushed = pool_push_request_bytes(canonical_irp_id, slot.snapshot, capacity);
     let current = *data(index);
     if current.snapshot != slot.snapshot || current.snapshot_generation != slot.snapshot_generation {
         PHASES.publish(index, BLOCKED);

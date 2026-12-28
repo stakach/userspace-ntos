@@ -10,6 +10,7 @@ mod hosted_lane_window;
 const LENGTH: u64 = 0x2;
 const BUFFER: u64 = 0x10;
 const FSD_ARG_VADDR: u64 = 0x1000;
+const FSD_SHARED_VADDR: u64 = 0x100;
 
 thread_local! {
     static LANE_WINDOW: Cell<u64> = const { Cell::new(0) };
@@ -31,6 +32,9 @@ mod hosted_provider_export_lane {
 }
 
 mod hosted_class_irp_lane {
+    pub fn current_component_bank() -> Option<u64> {
+        super::CLASS_LANE.get().then_some(0x30)
+    }
     pub fn current_component_arg() -> Option<u64> {
         super::CLASS_LANE.get().then_some(0x3000)
     }
@@ -64,6 +68,14 @@ fn each_lane_hands_over_its_own_name() {
 
     unsafe { hosted_lane_window::clear_name(LENGTH) };
     assert_eq!((name(&main), name(&worker)), (&b"Partition1"[..], &b""[..]));
+}
+
+#[test]
+fn a_request_runs_in_its_worker_s_window_or_the_main_one() {
+    assert_eq!(hosted_lane_window::component_window(), 0x100);
+    CLASS_LANE.set(true);
+    assert_eq!(hosted_lane_window::component_window(), 0x30);
+    CLASS_LANE.set(false);
 }
 
 #[test]

@@ -33,16 +33,19 @@ pub(super) trait IrpTransport {
     unsafe fn push_output(&self, irp_id: u64, src: u64, len: u64) -> bool;
 }
 
-/// The component's primary pump: each exchange is a Call on the primary channel.
+/// The component's primary pump: each exchange is a Call on the primary channel, unless its bytes
+/// travel with the request or the answer ([`hosted_small_payloads`]).
 pub(super) struct PrimaryPumpIrpTransport;
 
 impl IrpTransport for PrimaryPumpIrpTransport {
     unsafe fn pull_input(&self, irp_id: u64, dst: u64, len: u64) -> bool {
-        pull_request_bytes(FSD_SERVICE_PULL_IRP_INPUT_LABEL, irp_id, dst, len)
+        hosted_small_payloads::take_input(hosted_lane_window::component_window(), dst, len)
+            || pull_request_bytes(FSD_SERVICE_PULL_IRP_INPUT_LABEL, irp_id, dst, len)
     }
 
     unsafe fn pull_output(&self, irp_id: u64, dst: u64, len: u64) -> bool {
-        pull_request_bytes(FSD_SERVICE_PULL_IRP_OUTPUT_LABEL, irp_id, dst, len)
+        hosted_small_payloads::take_seed(hosted_lane_window::component_window(), dst, len)
+            || pull_request_bytes(FSD_SERVICE_PULL_IRP_OUTPUT_LABEL, irp_id, dst, len)
     }
 
     unsafe fn bind_packet(&self, owner_node: u64, irp_id: u64, irp: u64) -> Result<PacketBinding, i32> {
@@ -70,7 +73,7 @@ impl IrpTransport for PrimaryPumpIrpTransport {
     }
 
     unsafe fn push_output(&self, irp_id: u64, src: u64, len: u64) -> bool {
-        pool_push_request_bytes(irp_id, src, 0, 0, len)
+        pool_push_request_bytes(irp_id, src, len)
     }
 }
 

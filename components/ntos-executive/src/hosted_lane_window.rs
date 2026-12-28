@@ -6,6 +6,12 @@
 
 use super::*;
 
+/// The window of the lane that runs a request, for the driver: root dispatches only to the main
+/// lane and to request workers.
+pub(super) fn component_window() -> u64 {
+    hosted_class_irp_lane::current_component_bank().unwrap_or(FSD_SHARED_VADDR)
+}
+
 /// The running lane's argument page, for the driver.
 pub(super) fn component_arg() -> u64 {
     hosted_provider_export_lane::current_component_arg()
