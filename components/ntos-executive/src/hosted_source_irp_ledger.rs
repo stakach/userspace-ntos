@@ -946,6 +946,7 @@ unsafe fn mdl_identity_unlocked(
 ) -> Option<(SourceMdlAllocationIdentity, u64)> {
     let pool = exact_pool_identity_unlocked(inst, mdl, nt_mdl::MDL_SIZE as u64)?;
     let key = hosted_mdl_key(domain, mdl)?;
+    hosted_mdl_registration::adopt_built_unlocked(inst, key).ok()?;
     let registry = hosted_mdl_registry_mut();
     let id = registry.id_for(key)?;
     if registry.byte_count(id) != Some(expected_length) || !registry.is_locked(id) {

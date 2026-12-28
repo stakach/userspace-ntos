@@ -251,6 +251,7 @@ dependencies = [
  "nt-io-manager",
  "nt-kernel-abi",
  "nt-kernel-exec",
+ "nt-mdl",
  "nt-memory-manager",
  "nt-object-manager",
  "nt-pe-loader",

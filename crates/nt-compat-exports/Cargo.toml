@@ -11,6 +11,7 @@ authors.workspace = true
 undocumented_unsafe_blocks = "deny"
 
 [dev-dependencies]
+nt-mdl = { path = "../nt-mdl" }
 sha2 = "0.10"
 nt-ahci = { path = "../nt-ahci" }
 nt-acpi = { path = "../nt-acpi" }
