@@ -3,6 +3,7 @@
 use super::*;
 use nt_io_manager::pending_irp_graph::captured::{CapturedGraph, GraphRoles, PreparedInventory};
 use nt_io_manager::pending_irp_graph::GraphReleaseKind;
+use nt_io_manager::pending_irp_graph_retirement::{retire_whole_graph, RETIRE_WHOLE_GRAPH};
 use nt_io_manager::retained_query_path_forward::SourceIrpTicket;
 use nt_io_manager::scsi_source_retention::{
     ScsiSourceChildren, ScsiSourceRetentionLedger,
@@ -3307,6 +3308,14 @@ pub(super) fn service(
         7 | 8 | 9 | 10 | 11 | 12 | 13 => projected_graph_control_for_instance(
             instance_index, inst, op, component_address, bytes, stack_count,
         ),
+        RETIRE_WHOLE_GRAPH => match retire_whole_graph(stack_count, |step, argument| {
+            projected_graph_control_for_instance(
+                instance_index, inst, step as u64, component_address, bytes, argument,
+            )
+        }) {
+            Ok(()) => (STATUS_SUCCESS, 0, 0),
+            Err(refusal) => (refusal.status, refusal.step as u64, 0),
+        },
         _ => (STATUS_INVALID_PARAMETER, 0, 0),
     }
 }

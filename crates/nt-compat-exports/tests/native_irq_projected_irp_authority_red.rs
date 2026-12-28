@@ -211,6 +211,12 @@ fn irq_projected_graph_release_uses_root_authenticated_lane_control() {
     assert!(release.ordered.iter().any(|call| call == "projected_graph_control_request")
         && !release.ordered.iter().any(|call| call == "call_on4_raw"),
         "target graph release must use one transport selector, never a raw primary fallback");
+    // The lane's grant names the single steps, so only the primary may ask for all at once.
+    let whole = release.paths.iter().position(|path| path == "RETIRE_WHOLE_GRAPH")
+        .expect("the primary retires a packet's graph with one request");
+    let lane = release.paths.iter().position(|path| path == "hosted_irq_lane_context")
+        .expect("the request must be kept from an IRQ lane");
+    assert!(lane < whole);
     for name in ["source_irp_release_disposition", "retained_caller_source_pin"] {
         let mut path = Calls::default();
         path.visit_block(&function(&driver, name).block);
