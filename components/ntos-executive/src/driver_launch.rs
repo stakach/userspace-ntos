@@ -829,6 +829,8 @@ mod hosted_driver_object_handle;
 mod hosted_driver_fs_change;
 #[path = "hosted_driver_fsrtl_filter.rs"]
 mod hosted_driver_fsrtl_filter;
+#[path = "hosted_driver_requestor_process.rs"]
+mod hosted_driver_requestor_process;
 #[path = "hosted_driver_requestor_session.rs"]
 mod hosted_driver_requestor_session;
 #[path = "hosted_driver_fsrtl_ecp.rs"]
@@ -20419,6 +20421,10 @@ fn query_requestor(irp: u64, query: IrpRequestorQuery) -> u64 {
 
 /// Requestor identity belongs to the retained IRP thread, not the thread completing its I/O.
 extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
+    hosted_driver_requestor_process::requestor_process(irp)
+}
+
+fn attached_requestor_process(irp: u64) -> u64 {
     query_requestor(irp, IrpRequestorQuery::Process)
 }
 
