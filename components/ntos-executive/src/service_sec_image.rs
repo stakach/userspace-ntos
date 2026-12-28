@@ -18193,19 +18193,23 @@ unsafe fn redrive_global_post_syscall_work(nt_handler: &mut ExecNtHandler) {
         activated,
         nt_handler,
     );
-    if hosted_io_progress != 0
-        || FILE_IO_DELIVERY_RETRY_PENDING.swap(false, Ordering::AcqRel)
-    {
-        let t = begin();
-        let delivered = pending_file_io_redrive_all(nt_handler);
-        let cleaned = file_cleanup_redrive_all(nt_handler);
-        let pumped = driver_launch::pump_hosted_file_lifecycle() as u64;
-        end(Step::ProgressFileRedrive, t, delivered + cleaned + pumped);
-    }
-    if nt_handler.pipe_endpoint_progress || hosted_io_progress != 0 {
-        let t = begin();
-        let _ = end(Step::PipeFileRedrive, t, pending_file_io_redrive_all(nt_handler));
-    }
+    nt_hosted_runtime::redrive_files_after_call(
+        nt_handler,
+        hosted_io_progress != 0,
+        &FILE_IO_DELIVERY_RETRY_PENDING,
+        |nt_handler| {
+            let t = begin();
+            let delivered = pending_file_io_redrive_all(nt_handler);
+            let cleaned = file_cleanup_redrive_all(nt_handler);
+            let pumped = driver_launch::pump_hosted_file_lifecycle() as u64;
+            end(Step::ProgressFileRedrive, t, delivered + cleaned + pumped)
+        },
+        |nt_handler| nt_handler.pipe_endpoint_progress,
+        |nt_handler| {
+            let t = begin();
+            let _ = end(Step::PipeFileRedrive, t, pending_file_io_redrive_all(nt_handler));
+        },
+    );
     // Cancellation drains are ordered after the original IRP owners. A waiter becomes
     // runnable only once generic/LISTEN publication has ACKed and removed every exact
     // manager IRP for its File and requestor thread.

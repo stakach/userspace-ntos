@@ -72,6 +72,7 @@ pub use hosted_dma_grant::{
     dma_grant_after_adapter_acquire, dma_grant_after_bank_refresh, DmaGrantEvidence,
 };
 mod native_cache_claim_drain;
+mod file_redrive;
 mod mounted_completion_pass;
 mod retained_system_fold_phase;
 mod driver_load_receipt;
@@ -270,6 +271,7 @@ pub use hosted_install_pipe_diagnostic::{is_install_pipe_name, InstallChildIdent
 pub use native_block_stage_sample::{NativeBlockStageObservation, NativeBlockStageOwner, NativeBlockStageSample,
     NativeBlockStageSampler};
 pub use native_cache_claim_drain::{drain_cached_claims, CacheClaimStep};
+pub use file_redrive::redrive_files_after_call;
 pub use mounted_completion_pass::service_mounted_around_io_pump;
 pub use retained_system_fold_phase::RetainedSystemFoldPhase;
 
