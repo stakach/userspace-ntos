@@ -340,3 +340,16 @@ fn queued_peer_lifecycle_scan_runs_only_while_a_release_is_queued() {
         .is_some());
     assert_eq!(io.peer_file_lifecycle_scans(), 2);
 }
+
+#[test]
+fn the_stamp_of_settled_files_changes_when_one_waits_or_goes_away() {
+    let (mut io, client, file, ..) = external_file(false, false);
+    let stamp = io.settled_files_stamp().unwrap();
+    assert_eq!(io.settled_files_stamp(), Some(stamp));
+    io.queue_external_file_release(client, file).unwrap();
+    assert_eq!(io.settled_files_stamp(), None);
+    assert!(io.take_deferred_file_close(file));
+    assert_eq!(io.settled_files_stamp(), Some(stamp));
+    assert!(io.remove_file(file).is_some());
+    assert!(io.settled_files_stamp().is_some_and(|now| now != stamp));
+}
