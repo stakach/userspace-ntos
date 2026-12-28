@@ -5,7 +5,6 @@ rare failure leaves its cause in guest memory only, and once QEMU has stopped th
 guest exactly as it was.
 """
 
-from array import array
 import mmap
 from pathlib import Path
 import subprocess
@@ -67,11 +66,6 @@ class GuestMemory:
             data += self.memory[at:at + count]
             address += count
         return bytes(data)
-
-    def words(self, space, address, limit):
-        """The same in words of eight bytes."""
-        data = self.read(space, address, limit)
-        return array("Q", data[:len(data) & ~7])
 
 
 def interaction_failed(interaction, steps):

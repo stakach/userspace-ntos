@@ -18,15 +18,15 @@ import sys
 import time
 
 try:
-    from .ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
+    from .ci_kvm_guest_memory import GUEST_MEMORY, PAGE, GuestMemory
 except ImportError:
-    from ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
+    from ci_kvm_guest_memory import GUEST_MEMORY, PAGE, GuestMemory
 
 BOOT = "# boot"
 REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
              for name in ("RIP", "RSP", "RBP", "CR3", "HLT")}
 KERNEL_START = 1 << 63
-# No stack holds more than this many bytes.
+# An intact frame is searched this far.
 STACK_BYTES = 1 << 20
 
 
@@ -54,32 +54,34 @@ def follows_call(code):
     return code[-5] == 0xe8 or any(indirect(length) for length in (2, 3, 4, 6, 7))
 
 
-def call_chain(pointer, frame, stack, is_return):
-    """The return addresses outwards from the frame at `frame`, given the words from `pointer` up.
+def call_chain(pointer, frame, word, is_return):
+    """The return addresses outwards from the frame at `frame`, on the stack from `pointer` up.
 
-    The executive and its drivers keep frame pointers: each frame holds the caller's, then the
-    return address. The guest runs on between the registers and the stack, so the innermost
-    functions can have returned. If the frames do not lead to the outermost one, the first that
-    does is searched from `pointer` up.
+    `word` reads the guest's memory, and gives None where nothing is mapped. The executive and
+    its drivers keep frame pointers: each frame holds the caller's, then the return address. The
+    guest runs on meanwhile, so the innermost functions can have returned. If the frames do not
+    lead to the outermost one, the first that does is searched from `pointer` up.
     """
     def walk(frame):
         chain, floor = [], pointer
-        while (frame >= floor and frame % 8 == 0
-               and (index := (frame - pointer) // 8) + 1 < len(stack)):
-            if not is_return(stack[index + 1]):
+        while frame >= floor and frame % 8 == 0:
+            outer, address = word(frame), word(frame + 8)
+            if address is None or not is_return(address):
                 # Nothing called the outermost function.
-                return chain, bool(chain) and stack[index] == 0
-            chain.append(stack[index + 1])
-            floor, frame = frame + 16, stack[index]
+                return chain, bool(chain) and outer == 0
+            chain.append(address)
+            floor, frame = frame + 16, outer
         return chain, bool(chain) and frame == 0
 
-    end = pointer + 8 * len(stack)
     chain, complete = walk(frame)
     if complete:
         return chain
-    for index, outer in enumerate(stack):
-        at = pointer + 8 * index
-        if (outer == 0 or at < outer < end) and index + 1 < len(stack):
+    end = pointer + STACK_BYTES
+    for at in range(pointer, end, 8):
+        outer = word(at)
+        if outer is None:
+            break
+        if outer == 0 or at < outer < end:
             found, complete = walk(at)
             if complete:
                 return found
@@ -92,20 +94,35 @@ class Guest:
     def __init__(self, path):
         self.path, self.memory, self.returns = path, None, {}
 
-    def stack(self, space, pointer):
-        """The words from a stack pointer up."""
+    def stack(self, space):
+        """A reader of single words in one address space, for one sample.
+
+        It reads only what is asked for, and each page once: the longer a sample takes, the more
+        of the stack belongs to another moment.
+        """
+        pages = {}
+
+        def word(address):
+            page, inside = address & ~(PAGE - 1), address & (PAGE - 1)
+            if page not in pages:
+                pages[page] = self.read(space, page, PAGE)
+            word = pages[page][inside:inside + 8]
+            return int.from_bytes(word, "little") if len(word) == 8 else None
+        return word
+
+    def read(self, space, address, count):
         if self.memory is None:
             try:
                 self.memory = GuestMemory.open(self.path)
             except (OSError, ValueError):  # not there yet
-                return []
-        return self.memory.words(space, pointer, STACK_BYTES)
+                return b""
+        return self.memory.read(space, address, count)
 
     def is_return(self, space, address):
         """Whether the instruction in front of `address` is a call."""
         key = space, address
         if key not in self.returns:
-            self.returns[key] = follows_call(self.memory.read(space, address - 7, 7))
+            self.returns[key] = follows_call(self.read(space, address - 7, 7))
         return self.returns[key]
 
 
@@ -134,7 +151,7 @@ def sample_boot(stream, output, hz, guest, clock=time.monotonic, sleep=time.slee
             rip, pointer, frame, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
             if not halted and rip < KERNEL_START:
-                chain = call_chain(pointer, frame, guest.stack(space, pointer),
+                chain = call_chain(pointer, frame, guest.stack(space),
                                    lambda address: guest.is_return(space, address))
                 line += " " + ",".join(f"{at:x}" for at in chain)
             print(line.rstrip(), file=output, flush=True)

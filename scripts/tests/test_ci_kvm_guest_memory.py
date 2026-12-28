@@ -54,7 +54,7 @@ class GuestMemoryTests(unittest.TestCase):
 
 
 class GuestPageTests(unittest.TestCase):
-    """A stack is found through the page tables that the guest keeps in its own memory."""
+    """An address is found through the page tables that the guest keeps in its own memory."""
 
     def setUp(self):
         self.memory = bytearray(16 * 4096)
@@ -73,22 +73,21 @@ class GuestPageTests(unittest.TestCase):
         at = table + 8 * (index & 511)
         self.memory[at:at + 8] = value.to_bytes(8, "little")
 
-    def test_a_stack_crosses_pages_and_ends_where_nothing_is_mapped(self):
-        words = GuestMemory(self.memory).words(self.space, 0x10006ffdff8, 1 << 20)
-        self.assertEqual(list(words[:3]), [11, 12, 0])
-        self.assertEqual(len(words), 1 + 512)
+    def test_a_read_crosses_pages_and_ends_where_nothing_is_mapped(self):
+        data = GuestMemory(self.memory).read(self.space, 0x10006ffdff8, 1 << 20)
+        self.assertEqual((data[0], data[8]), (11, 12))
+        self.assertEqual(len(data), 8 + 4096)
 
-    def test_a_stack_is_read_only_up_to_the_limit(self):
-        words = GuestMemory(self.memory).words(self.space, 0x10006ffdff8, 16)
-        self.assertEqual(list(words), [11, 12])
+    def test_a_read_stops_at_its_limit(self):
+        data = GuestMemory(self.memory).read(self.space, 0x10006ffdff8, 9)
+        self.assertEqual(data, bytes([11, 0, 0, 0, 0, 0, 0, 0, 12]))
 
     def test_a_large_page_is_followed(self):
-        words = GuestMemory(self.memory).words(self.space, 0x10006a05000, 8)
-        self.assertEqual(list(words), [12])
+        self.assertEqual(GuestMemory(self.memory).read(self.space, 0x10006a05000, 1), b"\x0c")
 
     def test_nothing_is_read_from_another_address_space_or_a_missing_table(self):
         for space, address in ((0x6000, 0x10006ffe000), (0x7ff000000, 0x10006ffe000), (0x1000, 0x8)):
-            self.assertEqual(list(GuestMemory(self.memory).words(space, address, 64)), [])
+            self.assertEqual(GuestMemory(self.memory).read(space, address, 64), b"")
 
     def test_memory_above_the_device_hole_follows_low_memory_in_the_file(self):
         self.assertEqual(file_offset(0x1234, 3 << 30), 0x1234)
