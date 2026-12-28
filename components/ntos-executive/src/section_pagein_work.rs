@@ -24,7 +24,7 @@ use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 use nt_hosted_runtime::CompletionStep;
 
 const RETRY_DELAY: u64 = 1_000_000;
-const LOCAL_FAULT_STEPS: usize = 16;
+const LOCAL_STEPS: usize = 16;
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
 
 #[derive(Clone, Copy)]
@@ -116,7 +116,7 @@ struct Work {
     capture: driver_launch::hosted_file_capture::Capture,
     origin_driver: u64,
     read_id: Option<PendingSectionPageReadId>,
-    ready_probe: Option<PendingSectionPageReadId>,
+    ready_probe: Option<IrpId>,
     read_timing: Option<ReadTiming>,
     query_output: [u8; 24],
     query_status: u32,
@@ -1108,19 +1108,17 @@ fn trace_installer_read_timing(owner: nt_hosted_runtime::SpanOwner, reply: u64,
     });
 }
 
-/// A published terminal grants one early pass to its own retained data fault read.
+/// A published terminal grants one early pass to the row that waits for it.
 /// The normal drive still owns completion validation, copying and acknowledgement.
-unsafe fn published_fault_read(work: &Work) -> Option<PendingSectionPageReadId> {
-    if !matches!(work.purpose, Purpose::Fault) {
-        return None;
-    }
-    let Phase::Pending(irp) = &work.phase else { return None; };
-    let read = work.read_id?;
-    if work.ready_probe == Some(read)
-        || (&*core::ptr::addr_of!(READS)).bound_key_if(
-            read, work.section, work.lease, work.page_index,
-        ) != Some(irp.raw())
-    {
+unsafe fn published_irp(work: &Work) -> Option<IrpId> {
+    let irp = match &work.phase {
+        Phase::QueryPending(irp) => *irp,
+        Phase::Pending(irp) if (&*core::ptr::addr_of!(READS)).bound_key_if(
+            work.read_id?, work.section, work.lease, work.page_index,
+        ) == Some(irp.raw()) => *irp,
+        _ => return None,
+    };
+    if work.ready_probe == Some(irp) {
         return None;
     }
     // A retained File or CONNECT owner can reach ordinary Receive preparation while its
@@ -1131,19 +1129,19 @@ unsafe fn published_fault_read(work: &Work) -> Option<PendingSectionPageReadId> 
     {
         return None;
     }
-    driver_launch::io_manager_mut().completed_irp(*irp).map(|_| read)
+    driver_launch::io_manager_mut().completed_irp(irp).map(|_| irp)
 }
 
-unsafe fn has_published_fault_read() -> bool {
+unsafe fn has_published_irp() -> bool {
     (&*core::ptr::addr_of!(WORK)).iter().flatten()
-        .any(|work| published_fault_read(work).is_some())
+        .any(|work| published_irp(work).is_some())
 }
 
 /// The ordinary root Receive boundary can observe completions published after maintenance.
 /// Latch their wake for the common timer arm without borrowing the manager in timer code.
 pub(crate) unsafe fn refresh_published_read_wake() {
     if !ACTIVE.load(Ordering::Acquire) {
-        PUBLISHED_READ_WAKE.store(has_published_fault_read(), Ordering::Release);
+        PUBLISHED_READ_WAKE.store(has_published_irp(), Ordering::Release);
     }
 }
 
@@ -1154,7 +1152,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     PUBLISHED_READ_WAKE.store(false, Ordering::Release);
     let retry_due = completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
         <= monotonic_time_100ns();
-    if !retry_due && !has_published_fault_read() {
+    if !retry_due && !has_published_irp() {
         ACTIVE.store(false, Ordering::Release);
         return;
     }
@@ -1166,18 +1164,17 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             continue;
         };
         if !retry_due {
-            let Some(read) = published_fault_read(&work) else {
+            let Some(irp) = published_irp(&work) else {
                 (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
                 continue;
             };
-            work.ready_probe = Some(read);
+            work.ready_probe = Some(irp);
         }
         EXECUTING_INDEX.store(index as u64, Ordering::Release);
         EXECUTING_TID.store(work.tid, Ordering::Release);
         EXECUTING_PI.store(work.pi as u64, Ordering::Release);
         *core::ptr::addr_of_mut!(EXECUTING_PROBE) = diagnostic_probe(&work, true);
         let phase_before = core::mem::discriminant(&work.phase);
-        let is_fault = matches!(work.purpose, Purpose::Fault);
         let caller_pi = work.purpose.caller_pi(work.pi);
         EXECUTING_CALLER_PI.store(caller_pi as u64, Ordering::Release);
         let decision = service_sec_image::with_pagein_caller_target_context(
@@ -1192,12 +1189,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             false,
             0,
             |handler| {
-                if !is_fault {
-                    return if advance(handler, &mut work) {
-                        DriveDecision::Complete
-                    } else { DriveDecision::RetryLater };
-                }
-                LocalDriveBudget::new(LOCAL_FAULT_STEPS).drive_while_local(|| {
+                LocalDriveBudget::new(LOCAL_STEPS).drive_while_local(|| {
                     // A nested provider pump can inspect this row while it is out of WORK.
                     *core::ptr::addr_of_mut!(EXECUTING_PROBE) = diagnostic_probe(&work, true);
                     let before = core::mem::discriminant(&work.phase);
