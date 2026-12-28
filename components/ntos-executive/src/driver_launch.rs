@@ -55000,6 +55000,28 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
     if let IoParameters::DeviceControl(control) = &mut params {
         control.output_address = output_address;
     }
+    dispatch_external_irp_parameters_exact(
+        device_id, canonical_file_id, major, file_id, caller, params, in_data, out,
+        stack_flags, initial_information, origin,
+    )
+}
+
+/// Send a request with its typed parameters to the top of the exact device stack.
+fn dispatch_external_irp_parameters_exact(
+    device_id: u64,
+    canonical_file_id: Option<FileId>,
+    major: u8,
+    file_id: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    params: IoParameters,
+    in_data: &[u8],
+    out: &mut [u8],
+    stack_flags: StackFlags,
+    initial_information: u64,
+    origin: Option<FileRpcOrigin>,
+) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
+    let (input_len, output_len, _) =
+        external_dispatch_buffer_lengths(in_data.len(), out.len())?;
     let control_code = match &params {
         IoParameters::DeviceControl(parameters)
         | IoParameters::InternalDeviceControl(parameters) => parameters.ioctl_code,
