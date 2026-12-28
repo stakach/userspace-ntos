@@ -162,6 +162,13 @@ def contains_daytime(text, address):
     return command is not None and DAYTIME.search(text, command.end()) is not None
 
 
+def contains_file_text(text, name, content):
+    """Require `content` below the command that types the file `name`."""
+    command = re.search(rf"(?i)type\s+[a-z]:\s*\S?\s*{re.escape(name)}", text)
+    words = r"\s+".join(map(re.escape, content.split()))
+    return command is not None and re.search(words, text[command.end():]) is not None
+
+
 def contains_ver_input(text):
     """Require the last console input line to be an exact, unreturned `ver`."""
     title = READY_TITLE.search(text)
@@ -1690,6 +1697,12 @@ def prove_daytime(image, address):
     """Require the time that telnet received from `address`."""
     return _prove_console_text(image, lambda text: contains_daytime(text, address), "daytime",
                                f"time from {address} not visible")
+
+
+def prove_file_text(image, name, content):
+    """Require the text of a file that `type` printed."""
+    return _prove_console_text(image, lambda text: contains_file_text(text, name, content),
+                               "file text", f"text of {name} not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

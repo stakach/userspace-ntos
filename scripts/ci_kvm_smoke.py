@@ -26,6 +26,7 @@ if __package__:
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                      neutral_cursor_point, screenshot_name)
+    from . import ci_kvm_data_disk as data_disk
     from .ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
@@ -41,7 +42,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                      prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, prove_file_text, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -58,6 +59,7 @@ else:
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
                                     neutral_cursor_point, screenshot_name)
+    import ci_kvm_data_disk as data_disk
     from ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
@@ -73,7 +75,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                    prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, prove_file_text, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -1288,6 +1290,8 @@ def main():
     parser.add_argument("--require-focus-observer", action="store_true",
                         help="diagnostic profile: require the no-window observer READY receipt "
                              "before Start-menu input")
+    parser.add_argument("--data-disk", type=Path,
+                        help="attach this raw image as the guest's second disk")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
                             metavar="STEPS_JSON",
                         help="after the sealed Explorer desktop, drive guest input from a step "
@@ -1353,6 +1357,8 @@ def main():
     if cpu_model := os.environ.get("QEMU_CPU_MODEL"):
         command += ["-cpu", cpu_model]
     command += profile_socket_arguments(os.environ)
+    if args.data_disk is not None:
+        command += data_disk.qemu_arguments(args.data_disk.resolve())
     if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
         GUEST_MEMORY.unlink(missing_ok=True)
         command += guest_memory_arguments(GUEST_MEMORY, os.environ["QEMU_MEMORY"])
@@ -1418,6 +1424,8 @@ def main():
             checks["gateway-ping"] = lambda name: prove_ping(ROOT / name, GATEWAY_ADDRESS)
             checks["udp-lookup"] = lambda name: prove_lookup(ROOT / name, LOOKUP_NAME)
             checks["tcp-daytime"] = lambda name: prove_daytime(ROOT / name, LOOPBACK_ADDRESS)
+            checks["ntfs-file"] = lambda name: prove_file_text(
+                ROOT / name, data_disk.PROOF_FILE, data_disk.PROOF_TEXT)
             interaction = InteractionRunner(
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,

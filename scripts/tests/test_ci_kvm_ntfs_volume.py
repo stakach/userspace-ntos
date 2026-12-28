@@ -1,0 +1,56 @@
+import json
+import re
+import struct
+import unittest
+from pathlib import Path
+
+from scripts.ci_kvm_data_disk import (NTFS_PARTITION_TYPE, PROOF_FILE, PROOF_TEXT,
+                                      partition_table, qemu_arguments)
+from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
+from scripts.ci_kvm_visual_proof import contains_file_text
+
+SCRIPT = DEFAULT_SCRIPT.with_name("kvm_ntfs_volume_interaction_steps.json")
+COMMAND = f"C:\\Users\\User>type d:\\{PROOF_FILE}\n"
+
+
+class NtfsVolumeTests(unittest.TestCase):
+    def test_the_table_names_one_ntfs_partition(self):
+        sector = partition_table(2048, 131072)
+        self.assertEqual((len(sector), sector[510:]), (512, b"\x55\xAA"))
+        self.assertNotEqual(sector[0x1B8:0x1BC], bytes(4), "NT signs a disk without a signature")
+        entry = sector[0x1BE:0x1CE]
+        self.assertEqual(entry[4], NTFS_PARTITION_TYPE)
+        self.assertEqual(struct.unpack_from("<II", entry, 8), (2048, 131072))
+        self.assertEqual(sector[0x1CE:0x1FE], bytes(48))
+
+    def test_the_disk_joins_the_boot_disk_s_controller(self):
+        self.assertIn("ide-hd,drive=datadisk,bus=ahci0.1", qemu_arguments("x.img"))
+
+    def test_only_the_text_after_its_command_passes(self):
+        self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
+        for text in (COMMAND, PROOF_TEXT + COMMAND, PROOF_TEXT,
+                     COMMAND + "The system cannot find the path specified.",
+                     COMMAND.replace("type", "dir") + PROOF_TEXT):
+            with self.subTest(text=text):
+                self.assertFalse(contains_file_text(text, PROOF_FILE, PROOF_TEXT))
+
+    def test_the_profile_ends_the_desktop_steps_with_a_polled_read(self):
+        desktop = json.loads(DEFAULT_SCRIPT.read_text())["steps"]
+        steps = json.loads(SCRIPT.read_text())["steps"]
+        self.assertEqual(steps[:len(desktop)], desktop)
+        self.assertEqual(steps[-1]["name"], "ntfs-file")
+        self.assertEqual(steps[-1]["actions"], [{"type": f"type d:\\{PROOF_FILE}\n"}])
+        self.assertGreater(steps[-1]["wait_seconds"], steps[-1]["readiness_poll_seconds"])
+
+    def test_the_workflow_makes_and_attaches_the_disk(self):
+        workflow = (Path(__file__).resolve().parents[2]
+                    / ".github/workflows/native-kvm-smoke.yml").read_text()
+        options = re.search(r"options: \[(desktop,[^\]]*)\]", workflow)[1].split(", ")
+        self.assertIn("ntfs-volume", options)
+        self.assertIn(f"scripts/{SCRIPT.name}", workflow)
+        self.assertIn("scripts/ci_kvm_data_disk.py native-kvm-data-disk.img", workflow)
+        self.assertEqual(workflow.count('"${data_disk_args[@]}"'), 2, "both boots have the disk")
+
+
+if __name__ == "__main__":
+    unittest.main()
