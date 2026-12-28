@@ -27,7 +27,6 @@ const SYMLINK_TYPE_NAME: &str = "SymbolicLink";
 
 /// The core root directories created at bootstrap (spec §9.1).
 const ROOT_DIRECTORIES: &[&str] = &[
-    "??",
     "Device",
     "Global??",
     "KnownDlls",
@@ -237,12 +236,16 @@ impl ObjectManager {
                 _ => {}
             }
         }
-        self.create_symbolic_link(
-            &root,
-            &UnicodeString::from_str("DosDevices"),
-            NtPath::parse_str("\\??")?,
-            true,
-        )?;
+        // NT looks `\??` up in the caller's device map. There is one map, the system's, and its
+        // directory is `\GLOBAL??`.
+        for (name, target) in [("??", "\\Global??"), ("DosDevices", "\\??")] {
+            self.create_symbolic_link(
+                &root,
+                &UnicodeString::from_str(name),
+                NtPath::parse_str(target)?,
+                true,
+            )?;
+        }
         if let Some(filesystem) = filesystem {
             self.create_directory(&filesystem, &UnicodeString::from_str("Filters"), true)?;
         }

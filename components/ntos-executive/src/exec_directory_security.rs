@@ -130,7 +130,7 @@ pub(super) fn prepare_boot_directory_security(
             let mut audit = nt_security::SecurityAssignmentAudit::default();
             let assigned = if entry.parent == OBJ_PARENT_ROOT || entry.name().eq_ignore_ascii_case(b"device") {
                 nt_security::assign_object_directory_root_security(&subject, &mut audit)
-            } else if entry.name() == b"??" || entry.name().eq_ignore_ascii_case(b"global??") {
+            } else if entry.name().eq_ignore_ascii_case(b"global??") {
                 nt_security::assign_dos_devices_directory_security(
                     &subject,
                     protection_mode,

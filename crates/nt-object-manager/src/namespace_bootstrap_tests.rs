@@ -145,3 +145,20 @@ fn user_owned_link_removal_does_not_remove_existing_core_directories() {
         manager.lookup_path(&path("\\??"), CI).unwrap().id()
     );
 }
+
+/// #1324: `\??` is the device map's directory, and the system's is `\GLOBAL??`
+/// (`references/reactos/ntoskrnl/ob/obname.c:700`). The mount manager names a volume through one,
+/// and programs look for it through the other.
+#[test]
+fn dos_devices_and_global_dos_devices_are_one_directory() {
+    let mut manager = bootstrapped();
+    let global = manager.lookup_path(&path("\\GLOBAL??"), CI).unwrap();
+    for name in ["\\??", "\\DosDevices"] {
+        assert_eq!(manager.lookup_path(&path(name), CI).unwrap().id(), global.id(), "{name}");
+    }
+    let made = manager.create_symbolic_link(
+        &global, &UnicodeString::from_str("D:"), path("\\Device\\Volume3"), true).unwrap();
+    for name in ["\\??\\D:", "\\DosDevices\\d:", "\\GLOBAL??\\D:"] {
+        assert_eq!(manager.lookup_link(&path(name), CI).unwrap().id(), made.id(), "{name}");
+    }
+}
