@@ -1,7 +1,6 @@
 //! Resumable FAT file-range reads over exact caller-supplied sectors.
 
-use alloc::vec::Vec;
-
+use crate::cluster_runs::ClusterRuns;
 use crate::{FatPathError, FatPathGeometry};
 
 const EOC: u32 = 0x0fff_fff8;
@@ -21,7 +20,7 @@ pub enum FatRangeProgress { Pending, Complete }
 pub struct FatVerifiedChain {
     geometry: FatPathGeometry,
     first_cluster: u32,
-    clusters: Vec<u32>,
+    clusters: ClusterRuns,
 }
 
 impl FatVerifiedChain {
@@ -31,32 +30,28 @@ impl FatVerifiedChain {
     }
 
     pub fn absorb(&mut self, cursor: &FatRangeLookup) -> Result<(), FatPathError> {
-        if self.geometry != cursor.geometry || cursor.visited.first() != Some(&self.first_cluster) {
+        if self.geometry != cursor.geometry || cursor.first_cluster() != self.first_cluster {
             return Err(FatPathError::Invalid);
         }
-        let common = self.clusters.len().min(cursor.visited.len());
-        if self.clusters[..common] != cursor.visited[..common] {
-            return Err(FatPathError::Corrupt);
-        }
-        if cursor.visited.len() > self.clusters.len() {
-            self.clusters.try_reserve(cursor.visited.len() - self.clusters.len())
-                .map_err(|_| FatPathError::NoCapacity)?;
-            self.clusters.extend_from_slice(&cursor.visited[self.clusters.len()..]);
-        }
+        if cursor.visited.is_prefix_of(&self.clusters) { return Ok(()); }
+        if !self.clusters.is_prefix_of(&cursor.visited) { return Err(FatPathError::Corrupt); }
+        self.clusters = cursor.visited.prefix(cursor.visited.len())
+            .ok_or(FatPathError::NoCapacity)?;
         Ok(())
     }
 
     pub fn lookup(&self, offset: u32, length: usize) -> Result<FatRangeLookup, FatPathError> {
         let mut cursor = FatRangeLookup::new(self.geometry, self.first_cluster, offset, length)?;
-        let known = &self.clusters[1..self.clusters.len().min(cursor.needed_clusters)];
-        cursor.visited.try_reserve(known.len()).map_err(|_| FatPathError::NoCapacity)?;
-        cursor.visited.extend_from_slice(known);
+        cursor.visited = self.clusters.prefix(cursor.needed_clusters)
+            .ok_or(FatPathError::NoCapacity)?;
         Ok(cursor)
     }
 
     pub fn geometry(&self) -> FatPathGeometry { self.geometry }
     pub fn first_cluster(&self) -> u32 { self.first_cluster }
     pub fn len(&self) -> usize { self.clusters.len() }
+    /// What the chain costs in memory.
+    pub fn runs(&self) -> usize { self.clusters.runs() }
 }
 
 /// Resolves every cluster of the range first, then asks for its data. All of the data is then
@@ -64,7 +59,7 @@ impl FatVerifiedChain {
 pub struct FatRangeLookup {
     geometry: FatPathGeometry,
     /// The file's proven clusters, from its first one.
-    visited: Vec<u32>,
+    visited: ClusterRuns,
     /// Clusters from the file's first one through the last one of the range.
     needed_clusters: usize,
     /// File offset of the next byte.
@@ -93,9 +88,8 @@ impl FatRangeLookup {
         { return Err(FatPathError::Invalid); }
         let last_byte = u64::from(offset).checked_add(length as u64 - 1)
             .ok_or(FatPathError::Invalid)?;
-        let mut visited = Vec::new();
-        visited.try_reserve(1).map_err(|_| FatPathError::NoCapacity)?;
-        visited.push(first_cluster);
+        let mut visited = ClusterRuns::new();
+        if !visited.push(first_cluster) { return Err(FatPathError::NoCapacity); }
         Ok(Self {
             geometry, visited,
             needed_clusters: (last_byte / u64::from(cluster_bytes)) as usize + 1,
@@ -139,11 +133,8 @@ impl FatRangeLookup {
         let needed = self.remaining / 512 + (self.remaining % 512 + skip).div_ceil(512);
         let limit = max.min(u32::try_from(needed).unwrap_or(u32::MAX));
         let (index, sector_in_cluster) = self.data_position();
-        let mut count = self.geometry.sectors_per_cluster - sector_in_cluster;
-        for pair in self.visited[index..].windows(2) {
-            if count >= limit || pair[0].checked_add(1) != Some(pair[1]) { break; }
-            count += (limit - count).min(self.geometry.sectors_per_cluster);
-        }
+        let adjacent = u32::try_from(self.visited.adjacent_from(index)).unwrap_or(u32::MAX);
+        let count = adjacent.saturating_mul(self.geometry.sectors_per_cluster) - sector_in_cluster;
         Some(count.min(limit))
     }
 
@@ -187,22 +178,22 @@ impl FatRangeLookup {
 
     /// Prove the successor of the last proven cluster from the FAT sector that holds it.
     fn follow_fat_entry(&mut self, bytes: &[u8; 512]) -> Result<(), FatPathError> {
-        let byte = (*self.visited.last().ok_or(FatPathError::Invalid)? as usize % 128) * 4;
+        let byte = (self.visited.last().ok_or(FatPathError::Invalid)? as usize % 128) * 4;
         let next = u32::from_le_bytes(bytes[byte..byte + 4].try_into().unwrap()) & 0x0fff_ffff;
         let clusters = (self.geometry.total_sectors - self.geometry.data_start_sector)
             / self.geometry.sectors_per_cluster;
         if next >= EOC || next == BAD
             || next.checked_sub(2).is_none_or(|index| index >= clusters)
-            || self.visited.contains(&next)
+            || self.visited.contains(next)
         { return Err(FatPathError::Corrupt); }
-        self.visited.try_reserve(1).map_err(|_| FatPathError::NoCapacity)?;
-        self.visited.push(next);
-        Ok(())
+        if self.visited.push(next) { Ok(()) } else { Err(FatPathError::NoCapacity) }
     }
 
     pub fn written(&self) -> usize { self.written }
     pub fn geometry(&self) -> FatPathGeometry { self.geometry }
-    pub fn first_cluster(&self) -> u32 { self.visited[0] }
+    pub fn first_cluster(&self) -> u32 {
+        self.visited.get(0).expect("a cursor starts at a cluster")
+    }
     pub fn verified_len(&self) -> usize { self.visited.len() }
     pub fn is_complete(&self) -> bool { self.remaining == 0 }
 }
@@ -210,6 +201,7 @@ impl FatRangeLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     fn geometry() -> FatPathGeometry {
         FatPathGeometry { fat_start_sector: 1, data_start_sector: 10,
