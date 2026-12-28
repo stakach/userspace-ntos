@@ -29,6 +29,9 @@ class NtfsVolumeTests(unittest.TestCase):
 
     def test_only_the_text_after_its_command_passes(self):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
+        # Run 52265636320: OCR read the small "l" of the console font as a capital one.
+        self.assertTrue(contains_file_text(
+            COMMAND + PROOF_TEXT.replace("line", "Line") + "\n", PROOF_FILE, PROOF_TEXT))
         for text in (COMMAND, PROOF_TEXT + COMMAND, PROOF_TEXT,
                      COMMAND + "The system cannot find the path specified.",
                      COMMAND + f"d:\\{PROOF_FILE} - The system cannot find the path specified.",
