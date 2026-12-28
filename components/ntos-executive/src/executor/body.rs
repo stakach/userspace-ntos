@@ -63,6 +63,8 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
         });
         return ControlFlow::Break(Turn::Exit);
     }
+    lp.ingress.served_call = None;
+    let turn_started = monotonic_time_100ns();
     // A rescan turn has no event: maintenance ends it with the turn's own receive.
     let rescan = lp.ingress.parked_turns.take_rescan();
     let (ingress, native_ingress_request) = loop_maintenance::maintain(lp, rescan)?;
@@ -73,6 +75,8 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
         return ControlFlow::Break(Turn::Exit);
     }
     let ev = loop_admission::admit(lp, ingress, native_ingress_request)?;
+    lp.ingress.served_call =
+        Some(super::service_quantum::ServedCall::new(&ev.event_runtime, turn_started));
     // A CPU exception (label 3). The DEBUG ntdll emits `int 0x2d` (DebugService/DPRINT),
     // which #GPs with no kernel debugger; emulate it as a no-op by skipping past the
     // `int 0x2d; int3` pair (echo the registers, advance the fault IP by 3, restart).

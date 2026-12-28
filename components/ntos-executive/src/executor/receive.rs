@@ -224,8 +224,12 @@ pub(super) unsafe fn reply_receive(
     crate::hot_service_latency_census::reply_preparing();
     let (blocking, scope) = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking, scope))
+    let call = ingress.served_call.take();
+    let outcome = crate::executive_ingress::reply_receive_waiting(
+        reply, len, r0, r1, r2, r3,
+        || if let Some(call) = call { super::service_quantum::charge(nt_handler, call) },
+        blocking, scope);
+    settle(ingress, nt_handler, exit, outcome)
 }
 
 /// The value-only send result is observed before the next receive. The normal
@@ -243,8 +247,17 @@ pub(super) unsafe fn reply_receive_observed(
     crate::hot_service_latency_census::reply_preparing();
     let (blocking, scope) = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
-    settle(ingress, nt_handler, exit, crate::executive_ingress::reply_receive_observed(
-        reply, len, r0, r1, r2, r3, on_send, blocking, scope))
+    let call = ingress.served_call.take();
+    let outcome = crate::executive_ingress::reply_receive_observed(
+        reply, len, r0, r1, r2, r3,
+        |observation| {
+            if let Some(call) = call.filter(|_| observation.delivered()) {
+                super::service_quantum::charge(nt_handler, call)
+            }
+            on_send(observation)
+        },
+        blocking, scope);
+    settle(ingress, nt_handler, exit, outcome)
 }
 
 /// Ready the root's next receive and say whether it may block. A parked turn's receive polls

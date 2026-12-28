@@ -3083,7 +3083,7 @@ fn is_dynamic_hive_selector(sel: u32) -> bool {
 }
 
 /// The clock interval reported as `KeMaximumIncrement`, in 100 ns units.
-const SYSTEM_TIME_INCREMENT_100NS: u32 = 10_000;
+pub(crate) const SYSTEM_TIME_INCREMENT_100NS: u32 = 10_000;
 
 pub(crate) fn native_basic_system_information(
 ) -> nt_syscall::system_information::SystemBasicInformation {
