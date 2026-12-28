@@ -69,7 +69,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
     let root_start = ROOT_RECEIVE.find("// The snapshot journal owns the mounted volume through").unwrap();
     let root = &ROOT_RECEIVE[root_start..];
-    let root = &root[root.find("let turns = crate::service_sec_image::parked_turn_snapshot();").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
+    let root = &root[root.find("let root_held = crate::service_sec_image::parked_turn_snapshot()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
     let auto_owner = AUTO_OWNER.lines().filter(|line| !line.starts_with("//!"))
         .collect::<Vec<_>>().join("\n");
     let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n#[derive(Debug)]\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
@@ -214,7 +214,7 @@ struct PumpChannel { route: PeerRoute, reply_cap: u64 }
 // Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
 // The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained, RootFenced }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,8 +446,8 @@ mod ipc_message { pub fn preserving_received<R>(run: impl FnOnce() -> R) -> R { 
 mod service_sec_image {
     use super::*;
     pub unsafe fn component_execution_lane_is_idle(lane: LaneHandle) -> bool { lanes().phase(lane) == Ok(LanePhase::Idle) }
-    pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
-    pub fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: false, queued_callback_exclusive: false } }
+    pub struct Snapshot { pub add_device_exclusive: bool }
+    pub fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: false } }
     pub unsafe fn component_execution_is_busy() -> bool { lanes().execution_busy() }
     pub unsafe fn rearm_registered_active_delay_timer() { TIMER_REARMS += 1; }
     pub fn held_settlement_owner() -> Option<()> { unsafe { HELD_PARENT.then_some(()) } }

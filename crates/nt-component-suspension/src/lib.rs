@@ -94,24 +94,8 @@ pub use peer_installation::{AutonomousStartError, PeerAdmissionFence, PeerCapabi
 mod retained_ingress;
 mod retained_dispatch;
 mod retained_child_dispatch;
-mod root_child_retirement;
-pub use root_child_retirement::{RootChildRetirementError, RootChildRetirementWatches};
-mod hosted_work_queue_claim;
-pub use hosted_work_queue_claim::{HostedWorkQueueClaim, HostedWorkQueueClaimError};
-mod hosted_work_queue_claims;
-pub use hosted_work_queue_claims::{
-    HostedWorkQueueClaims, HostedWorkQueueClaimsError, HostedWorkQueueWorker,
-};
-mod queued_callback_continuation;
-pub use queued_callback_continuation::{
-    queued_callback_lane_admission, queued_callback_row_fenced,
-    queued_callback_row_waits_on_quarantined, queued_callback_rows_unsettled,
-    queued_callback_service_epoch_advances,
-    take_queued_callback_notification_credit,
-    oldest_due_owned_wait,
-    select_queued_callback_row, QueuedCallbackContinuation, QueuedCallbackLaneAdmission,
-    QueuedCallbackOccupancy,
-};
+mod root_service;
+pub use root_service::{oldest_due_wait, root_service_epoch_advances};
 mod hosted_work_queue_admission;
 pub use hosted_work_queue_admission::{
     HostedWorkQueueAdmission, HostedWorkQueueAdmissionError, HostedWorkQueueCursors,

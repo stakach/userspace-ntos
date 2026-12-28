@@ -110,7 +110,7 @@ fn refused_child_certificate_resumes_only_its_exact_start() {
         .split("if start_child_steps == 64")
         .nth(1)
         .expect("finite root START child budget")
-        .split("break 'queued_callback_settlement;")
+        .split("break 'root_settlement;")
         .next()
         .unwrap();
     assert!(

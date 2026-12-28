@@ -1,13 +1,11 @@
 //! #382 T3 C': a driver-turn member never becomes a second root.
 //!
-//! KVM 48267466955: a queued-callback step's pump received with no lane executing, so its
-//! member parked on an idle wait and ran whatever root received next, until a VM fault on its
-//! stack. Under C' a member's blocking idle receive ends the turn with the pump's existing
-//! scheduler yield. Root's queued-callback park owns the root-global work: it runs the
-//! scheduler service and the nested root progress pass, then advances a published service
-//! epoch. A member's owed scheduler service completes only once that epoch has advanced since
-//! its yield, and the queue owner does not even start a retry turn before then. A row that
-//! keeps retrying into the same yield is reported, bounded, as a parked idle stall.
+//! KVM 48267466955: a provider step's pump received with no lane executing, so its member
+//! parked on an idle wait and ran whatever root received next, until a VM fault on its stack.
+//! Under C' a member's blocking idle receive ends the turn with the pump's existing scheduler
+//! yield. Root owns the root-global work beside a parked provider: it runs the scheduler service
+//! and the nested root progress pass, then advances a published service epoch. A member's owed
+//! scheduler service completes only once that epoch has advanced since its yield.
 
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const PASS: &str =
@@ -16,8 +14,6 @@ const SCHED: &str = include_str!("../../../components/ntos-executive/src/compone
 const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
 const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
-const QUEUE: &str =
-    include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
 const TURN: &str =
@@ -45,25 +41,7 @@ fn ordered(body: &str, steps: &[&str]) {
 }
 
 #[test]
-fn a_reparked_callback_row_keeps_owning_the_root() {
-    use nt_component_suspension::{
-        queued_callback_lane_admission, queued_callback_rows_unsettled,
-        QueuedCallbackLaneAdmission, QueuedCallbackOccupancy,
-    };
-    // The yield leaves the row Parked with its retained pump: provider admission stays fenced.
-    assert!(QueuedCallbackOccupancy::Parked.owns_root());
-    assert!(queued_callback_rows_unsettled([(1, QueuedCallbackOccupancy::Parked)], |_| false));
-    assert_eq!(
-        queued_callback_lane_admission(Some(QueuedCallbackOccupancy::Parked), false),
-        QueuedCallbackLaneAdmission::SettleFirst
-    );
-    // A retained scheduler yield goes back into the row through the ordinary retention.
-    let resume = body_of(QUEUE, "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(");
-    assert!(resume.contains("retained => retain_result(selector, retained)"));
-}
-
-#[test]
-fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
+fn one_progress_pass_runs_on_the_pump_off_members_and_beside_a_parked_provider() {
     assert!(!PASS.contains("trait NestedProgressHost"), "one host struct, no trait");
     assert!(PASS.contains("pub(super) struct NestedProgressHost<'a>"));
     assert!(PASS.contains("pump: Option<(&'a PumpChannel, PeerRoute)>"));
@@ -112,41 +90,14 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
     ] {
         assert_eq!(receive.matches(step).count(), 1, "`{step}` has one gated site");
     }
-    // Root's own queued-callback park runs the same pass with no pump, and the root-global
-    // services the pump ran inline before #382 T3 that drive what they start.
-    let root = body_of(SPAWN, "pub(crate) unsafe fn service_root_for_parked_callback(");
-    ordered(
-        root,
-        &[
-            "scope.service_irq_yield(0)",
-            "service_parked_provider_progress()",
-            "crate::writable_fs::volume_owner::owns_volume()",
-            "service_threads_beside_callback()",
-        ],
-    );
-    ordered(
-        body_of(SPAWN, "unsafe fn service_threads_beside_callback("),
-        &[
-            "nested::park_current_service()",
-            "nested::leave_restore_order(",
-            "redrive_autonomous_roots()",
-            "runtime::service_autonomous()",
-            "nested::restore(&mut callback)",
-        ],
-    );
+    // Root runs the same pass, with no pump, beside a parked provider.
     let progress = body_of(SPAWN, "pub(crate) unsafe fn service_parked_provider_progress(");
     ordered(progress, &[
         "nested_root_progress::nested_root_progress_pass(",
         "nested_root_progress::NestedProgressHost::root()",
     ]);
     assert!(MAINTENANCE.contains("crate::spawn_hosts::service_parked_provider_progress()"));
-    // A resumed retained service leaves its lane Running; this park drives no lane, so root's
-    // next receive would meet it undriven at the running-lane gate.
-    assert!(!root.contains("resume_acknowledged_retained_services"),
-        "root's callback park resumed a lane nothing drives");
-    // The epoch is root's decision at its park, never this service's.
-    assert!(!root.contains("note_root_scheduler_service"));
-    let callers = [PUMP, SPAWN, FLOW, SCHED, QUEUE, SERVICE]
+    let callers = [PUMP, SPAWN, FLOW, SCHED, SERVICE]
         .iter()
         .map(|source| source.matches("nested_root_progress_pass(").count())
         .sum::<usize>();
@@ -169,41 +120,11 @@ fn a_members_blocking_idle_receive_yields_instead_of_parking() {
 }
 
 #[test]
-fn roots_callback_park_services_before_it_retries_or_blocks() {
-    let park = body_of(FLOW, "pub(super) unsafe fn park_queued_callback_root_receive(");
-    ordered(
-        park,
-        &[
-            "let ingress_event = !*root_event_consumed;",
-            "*root_event_consumed = true;",
-            "service_parked_queued_callback_scheduler(&permit, ingress_event)",
-            "if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)",
-            "&& queued_child_yield_owns_dispatch(&permit)",
-            "prepare_parked_queued_callback_receive(",
-            "let received = match receive(",
-        ],
-    );
-    let scheduler_service = body_of(FLOW, "unsafe fn service_parked_queued_callback_scheduler(");
-    ordered(scheduler_service, &[
-            "crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)",
-            "queued_callback_first_owed_service(permit.0)",
-            "take_queued_callback_notification_credit(",
-            "let fresh_event = ingress_event || pre_serviced_event;",
-            "queued_callback_service_epoch_advances(",
-            "crate::driver_launch::note_root_scheduler_service();",
-    ]);
-    // Only root's two parked-provider paths can advance the epoch.
-    for source in [PUMP, SPAWN, SCHED, QUEUE, SERVICE] {
+fn only_roots_parked_provider_pass_advances_the_service_epoch() {
+    for source in [PUMP, SPAWN, SCHED, SERVICE, FLOW] {
         assert!(!source.contains("note_root_scheduler_service();"));
     }
-    for root in [FLOW, MAINTENANCE] {
-        assert_eq!(root.matches("note_root_scheduler_service();").count(), 1);
-    }
-    let awaits = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_awaits_root_service(");
-    ordered(awaits, &["same_selector(row, selector)", "HostedPumpRestore::awaits_root_service"]);
-    let first = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_first_owed_service(");
-    ordered(first, &["same_selector(row, selector) && row.idle_retries == 0",
-        "HostedPumpRestore::awaits_root_service"]);
+    assert_eq!(MAINTENANCE.matches("note_root_scheduler_service();").count(), 1);
 }
 
 #[test]
@@ -270,52 +191,6 @@ fn a_retained_member_park_quarantines_the_exact_pump_without_receive_or_replay()
     let owner = body_of(SCHED, "pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {");
     assert!(owner.contains("Self::SchedulerYieldRetained(pending) if !pending.retryable()"));
     assert!(owner.contains("Owner::Unretryable"));
-    let row = body_of(QUEUE, "unsafe fn retain_result(");
-    assert!(row.contains("QuarantineCause::undrivable(&pump)"));
-}
-
-#[test]
-fn a_retry_with_no_root_service_since_the_yield_starts_no_member_turn() {
-    let resume = body_of(QUEUE, "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(");
-    ordered(
-        resume,
-        &[
-            "component_scheduler::HostedPumpRestore::awaits_root_service",
-            "if retry && awaits_root_service { return QueuedCallbackProgress::AwaitingRootService; }",
-            "row.continuation.begin_resume()",
-            "run_queued_callback_step_turn(",
-        ],
-    );
-    let settle = body_of(SERVICE, "unsafe fn settle_queued_callback_turn(");
-    assert!(settle.contains("Progress::AwaitingRootService => FilePumpTurn::Retained"));
-}
-
-#[test]
-fn a_row_retrying_into_the_same_yield_reports_a_bounded_stall() {
-    assert!(QUEUE.contains("const IDLE_RETRY_STALL: u64 = 64;"));
-    let resume = body_of(QUEUE, "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(");
-    ordered(
-        resume,
-        &[
-            "let same_yield = retry && (next.awaits_root_service() || matches!(next,",
-            "note_idle_retry(selector, same_yield)",
-        ],
-    );
-    let note = body_of(QUEUE, "unsafe fn note_idle_retry(");
-    ordered(
-        note,
-        &[
-            "row.idle_retries = if same_yield { row.idle_retries.saturating_add(1) } else { 0 };",
-            "row.idle_retries <= IDLE_RETRY_STALL",
-            "[executor-turn] parked-idle-stall route=",
-            " wait=idle retries=",
-        ],
-    );
-    // Bounded: the first eight stalls past the threshold, then powers of two.
-    assert!(note.contains("over > 8 && !over.is_power_of_two()"));
-    // The row census names each row's retry turns.
-    let census = body_of(QUEUE, "pub(crate) unsafe fn trace_connect_callback_rows(");
-    assert!(census.contains("/retries=") && census.contains("row.idle_retries"));
 }
 
 #[test]

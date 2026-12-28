@@ -193,7 +193,7 @@ fn a_pagein_wait_keeps_the_lane_gate_and_restores_the_parent_before_reusing_a_me
     let source = syn::parse_file(RECEIVE).unwrap();
     let prepare = calls(function(&source, "prepare_receive"));
     assert!(position(&prepare, "drive_running_lane") < position(&prepare, "prepare_receive"));
-    assert!(position(&prepare, "prepare_receive") < position(&prepare, "settle_queued_fence_before_receive"));
+    assert!(position(&prepare, "prepare_receive") < position(&prepare, "prepare_service_receive"));
     let maintenance = syn::parse_file(MAINTENANCE).unwrap();
     let maintain = calls(function(&maintenance, "maintain"));
     assert!(position(&maintain, "run_receive") < position(&maintain, "receive_child_root_action"));

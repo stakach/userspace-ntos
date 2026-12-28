@@ -913,7 +913,7 @@ fn a_worker_claimed_create_that_returned_leaves_the_worker_to_the_next_ordinary_
 }
 
 /// #382 step C: a parked root turn no longer defers unrelated Calls, so the parked provider's
-/// own lane admission is the only re-entrancy guard. While a queued callback's dispatch stays
+/// own lane admission is the only re-entrancy guard. While a driver callback's dispatch stays
 /// parked on its lane, a newly admitted Call aimed at that lane is refused by lane admission
 /// and stays retained, and while it holds the execution token every lane refuses; another
 /// lane's Call still admits once the token is released.
@@ -940,7 +940,7 @@ fn a_parked_dispatch_refuses_a_call_for_its_own_lane_but_not_another_lane() {
         ReplyBindingObservation::BoundToTarget
     });
 
-    // The queued callback's Call enters its provider.
+    // The callback's Call enters its provider.
     call(&mut owner, &lanes);
     pool.retain(&mut owner, &lanes, &mut peers, provider.badge(), free, bound).unwrap();
     let callback = pool.admit(&mut owner, provider, &mut lanes, &peers, 1, 2, observe(30))

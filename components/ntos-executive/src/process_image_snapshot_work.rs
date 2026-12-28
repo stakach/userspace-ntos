@@ -306,8 +306,7 @@ unsafe fn unannounced_completed_read(work: &Work) -> Option<u64> {
 pub(crate) unsafe fn refresh_published_read_wake() {
     if ACTIVE.load(Ordering::Acquire) || !has_queued_work() { return; }
     // A foreign frame may still own the manager; do not look at it then.
-    let parked = service_sec_image::parked_turn_snapshot();
-    if parked.add_device_exclusive || parked.queued_callback_exclusive
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive
         || service_sec_image::held_settlement_owner().is_some()
         || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
     { return; }

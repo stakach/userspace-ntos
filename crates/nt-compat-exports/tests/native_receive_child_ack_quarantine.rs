@@ -80,7 +80,7 @@ impl Gate {
 pub static mut HANDOFF_GATE: Gate = Gate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim: u64, file:u64, queued:Option<u64> } }
+pub enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64) }
 pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained, RootFenced }
 pub fn ordinary_autonomous_retirement_scope() -> bool { false }
 
@@ -247,11 +247,10 @@ pub mod crate_paths {
         }
     }
     pub mod service_sec_image {
-        pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+        pub struct Snapshot { pub add_device_exclusive: bool }
         pub unsafe fn rearm_registered_active_delay_timer() {}
         pub unsafe fn parked_turn_snapshot() -> Snapshot {
-            Snapshot { add_device_exclusive: super::super::ADD_DEVICE_TURN.with(std::cell::Cell::get),
-                queued_callback_exclusive: false }
+            Snapshot { add_device_exclusive: super::super::ADD_DEVICE_TURN.with(std::cell::Cell::get) }
         }
         pub unsafe fn held_settlement_owner() -> Option<u32> {
             super::super::HELD_ZW_OWNER.with(std::cell::Cell::get).then_some(1)
@@ -265,8 +264,7 @@ pub mod crate_paths {
         pub unsafe fn retained_zw_wait_receive_ready(scope:ReceiveScope)->Result<bool,()>{
             if EXPECTED_ZW_SCOPE.with(Cell::get)!=Some(scope){return Err(());}
             let token=match scope{
-                ReceiveScope::FileEntryZwWait(token)|ReceiveScope::QueuedZwWait(token)=>token,
-                ReceiveScope::QueuedFileEntryZwWait{file,..}=>file,
+                ReceiveScope::FileEntryZwWait(token)=>token,
                 _=>return Err(()),
             };
             Ok(READY_ZW_TOKEN.with(Cell::get)==Some(token))
@@ -360,23 +358,21 @@ fn held_zw(scope:ReceiveScope, ready:Option<u64>, arrival:Option<u64>){
     REPLY_MAIN_SLOT.store(0,Ordering::Relaxed);
 }
 #[test]
-fn exact_file_and_queued_successor_call_return_typed_root_selection(){
-    for scope in [ReceiveScope::FileEntryZwWait(35),ReceiveScope::QueuedZwWait(35)]{
-        held_zw(scope,None,Some(35));
-        let outcome=unsafe{receive_waiting(0,true,scope)};
-        assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope),
-            "exact retained successor must return a typed selection, got {outcome:?}");
-        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),1,"do not block again after the retained Call");
-    }
+fn exact_file_successor_call_returns_typed_root_selection(){
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,None,Some(35));
+    let outcome=unsafe{receive_waiting(0,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope),
+        "exact retained successor must return a typed selection, got {outcome:?}");
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),1,"do not block again after the retained Call");
 }
 #[test]
 fn already_retained_successor_needs_no_physical_receive(){
-    for scope in [ReceiveScope::FileEntryZwWait(35),ReceiveScope::QueuedZwWait(35)]{
-        held_zw(scope,Some(35),None);
-        let outcome=unsafe{receive_waiting(0,true,scope)};
-        assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
-        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
-    }
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,Some(35),None);
+    let outcome=unsafe{receive_waiting(0,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
 }
 #[test]
 fn foreign_component_call_is_retained_without_selecting_this_wait(){
@@ -441,54 +437,24 @@ fn stale_held_receipt_excludes_physical_receive(){
 }
 #[test]
 fn quarantined_independent_reply_preserves_exact_held_receive_scope(){
-    for scope in [ReceiveScope::FileEntryZwWait(35),ReceiveScope::QueuedZwWait(35)]{
-        held_zw(scope,Some(35),None);
-        REPLY_MAIN_SLOT.store(CHILD_REPLY,Ordering::Relaxed);
-        let outcome=unsafe{receive_after_reply(CHILD_REPLY,false,true,scope)};
-        assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
-        assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed),0);
-        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
-    }
-}
-#[test]
-fn queued_file_child_successor_returns_exact_scoped_selection(){
-    for queued in [None,Some(36)]{
-        let scope=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued};
-        held_zw(scope,None,Some(35));
-        let outcome=unsafe{receive_waiting(0,true,scope)};
-        assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
-        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),1);
-    }
-}
-#[test]
-fn queued_file_child_foreign_arrival_cannot_spend_the_scope(){
-    let scope=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:Some(36)};
-    held_zw(scope,None,Some(99));
-    let outcome=unsafe{receive_waiting(0,true,scope)};
-    assert!(matches!(outcome,ReceiveOutcome::Message((7,..))));
-    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),2);
-}
-#[test]
-fn changed_queue_claim_fences_the_child_scope(){
-    let selected=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:None};
-    let stale=ReceiveScope::QueuedFileEntryZwWait{claim:8,file:35,queued:None};
-    held_zw(selected,Some(35),None);
-    let outcome=unsafe{receive_waiting(0,true,stale)};
-    assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::RetainedZwWait)));
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,Some(35),None);
+    REPLY_MAIN_SLOT.store(CHILD_REPLY,Ordering::Relaxed);
+    let outcome=unsafe{receive_after_reply(CHILD_REPLY,false,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed),0);
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
 }
 #[test]
-fn pending_receive_child_precedes_every_held_wait_scope(){
-    for scope in [ReceiveScope::FileEntryZwWait(35),ReceiveScope::QueuedZwWait(35),
-        ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:None}]{
-        held_zw(scope,Some(35),None);
-        CHILD_PENDING.with(|v|v.set(true));
-        let outcome=unsafe{receive_waiting(0,true,scope)};
-        assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)),
-            "pending Receive child must keep its exclusive custody, got {outcome:?}");
-        assert!(CHILD_PENDING.with(Cell::get));
-        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
-    }
+fn pending_receive_child_precedes_the_held_wait_scope(){
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,Some(35),None);
+    CHILD_PENDING.with(|v|v.set(true));
+    let outcome=unsafe{receive_waiting(0,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)),
+        "pending Receive child must keep its exclusive custody, got {outcome:?}");
+    assert!(CHILD_PENDING.with(Cell::get));
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
 }
 #[test]
 fn refused_receive_child_quarantine_cannot_yield_held_wait_ready(){
@@ -568,7 +534,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 20 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]
@@ -583,5 +549,4 @@ fn retained_zw_wait_wake_uses_an_explicit_receive_outcome_and_exact_root_receipt
     assert!(settle[retained..].contains("retained_zw_wait_receipt_exact("));
     let prepare=item(receive,"unsafe fn prepare_receive(");
     assert!(prepare.contains("ReceiveScope::FileEntryZwWait("));
-    assert!(prepare.contains("queued_zw_wait_receive_scope("));
 }

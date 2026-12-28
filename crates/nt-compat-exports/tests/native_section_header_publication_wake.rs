@@ -148,7 +148,7 @@ fn foreign_terminal_identity_or_non_header_phase_cannot_wake() {
 fn held_or_exclusive_root_cannot_lookup_or_enter_header() {
     unsafe {
         let mut handler = ExecNtHandler { pm: Pm };
-        for flag in [&HELD_OWNER, &ADD_DEVICE, &QUEUED_CALLBACK, &RECEIVE_CHILD] {
+        for flag in [&HELD_OWNER, &ADD_DEVICE, &RECEIVE_CHILD] {
             reset();
             PUBLISHED = Some((IRP_B, terminal(2)));
             flag.store(true, Ordering::Release);

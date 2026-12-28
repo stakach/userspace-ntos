@@ -26,7 +26,6 @@ pub(crate) struct DispatchWitness<'a> {
     pub request: Option<&'a nt_syscall_abi::NativeSyscallRequest>,
     pub arguments: &'a [u64],
     pub add_device_turn: bool,
-    pub queued_turn: bool,
 }
 
 const WIRE_WORDS: usize = 6;
@@ -54,7 +53,7 @@ pub(crate) fn record_dispatch(witness: DispatchWitness<'_>) {
     for (slot, argument) in slots[16..16 + ARGUMENTS].iter_mut().zip(witness.arguments) {
         *slot = *argument;
     }
-    slots[20] = u64::from(witness.add_device_turn) | u64::from(witness.queued_turn) << 1;
+    slots[20] = u64::from(witness.add_device_turn);
     for (slot, value) in DISPATCH.iter().zip(slots) {
         slot.store(value, Ordering::Relaxed);
     }

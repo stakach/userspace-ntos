@@ -8,18 +8,15 @@ use nt_driver_start::{
     ParkedWait, ReadyNow, RootHold, TurnWake, WakeEpochs, WakeSource,
 };
 
-const WAITS: [ParkedWait; 15] = [
+const WAITS: [ParkedWait; 12] = [
     ParkedWait::ChildCall,
     ParkedWait::Irq,
     ParkedWait::LaneIdle,
-    ParkedWait::CallbackRetire,
-    ParkedWait::CallbackQuarantine,
     ParkedWait::ProviderCompletion,
     ParkedWait::StartBudget,
     ParkedWait::PumpChild,
     ParkedWait::BusyLaneCall,
     ParkedWait::RetainedOwner,
-    ParkedWait::RestoreRetry,
     ParkedWait::ParentRetry,
     ParkedWait::OwnerDeadline,
     ParkedWait::DeferredChild,
@@ -29,7 +26,6 @@ const WAITS: [ParkedWait; 15] = [
 fn states() -> Vec<ParkedTurnState> {
     let mut states = vec![
         ParkedTurnState::Claimed,
-        ParkedTurnState::Quarantined,
         ParkedTurnState::Released,
         ParkedTurnState::Uncertain,
     ];
@@ -46,9 +42,9 @@ fn no_parked_turn_state_is_strandable() {
             "{state:?} has no event and can strand its turn"
         );
         match state {
-            ParkedTurnState::Quarantined
-            | ParkedTurnState::Released
-            | ParkedTurnState::Uncertain => assert_eq!(wake, Some(TurnWake::Terminal), "{state:?}"),
+            ParkedTurnState::Released | ParkedTurnState::Uncertain => {
+                assert_eq!(wake, Some(TurnWake::Terminal), "{state:?}")
+            }
             // A CONNECT pump's empty child observation waits on its decision's inputs (#652).
             ParkedTurnState::Parked(ParkedWait::PumpChild) => {
                 assert_eq!(wake, Some(TurnWake::Epoch(WakeSource::LocalChild)))
@@ -64,9 +60,8 @@ fn no_parked_turn_state_is_strandable() {
 
 /// Everything that can hold the root at a receive: a parked turn, or a settlement owner that
 /// holds a physical parent and its Reply with no turn parked on it (#382 S2).
-const HOLDS: [RootHold; 4] = [
+const HOLDS: [RootHold; 3] = [
     RootHold::Turn,
-    RootHold::Owner(ParkedTurn::QueuedCallback),
     RootHold::Owner(ParkedTurn::FilePump),
     RootHold::Owner(ParkedTurn::ConnectPump),
 ];
@@ -89,7 +84,7 @@ fn no_parked_state_is_strandable_under_any_hold() {
     }
 }
 
-/// #382 S3d: a START child runs only with no AddDevice and no queued-callback turn parked. A
+/// #382 S3d: a START child runs only with no AddDevice turn parked. A
 /// File pump it leaves awaiting its own child parks the root through the retained-owner wait
 /// (maintenance.rs START arms), held by that pump alone, with no turn parked.
 #[test]
@@ -111,7 +106,7 @@ fn with_nothing_held_root_owned_settlement_work_consults_the_record() {
     assert!(wake_record_consulted(
         None,
         ReadyNow {
-            queued_settlement: Some(1),
+            settlement_work: Some(1),
             ..ReadyNow::NONE
         }
     ));
@@ -124,16 +119,6 @@ fn with_nothing_held_root_owned_settlement_work_consults_the_record() {
     ));
 }
 
-/// KVM 47788636284: a turn parked on a refused restore retry had no wake. Its refusals are
-/// released only by root event handling, so the next root event wakes it, never a shot.
-#[test]
-fn a_restore_retry_wakes_on_the_next_root_event() {
-    assert_eq!(
-        parked_turn_wake(ParkedTurnState::Parked(ParkedWait::RestoreRetry)),
-        Some(TurnWake::Endpoint)
-    );
-}
-
 /// KVM 47825354837 (main): a parked AddDevice refused its parent restore on every pass. Without
 /// main's 100 ms shot (#382 step D), only the next root event may retry it, never a timer.
 #[test]
@@ -144,7 +129,7 @@ fn an_add_device_parent_retry_wakes_on_the_next_root_event() {
     );
 }
 
-/// #382 S2: a held parent (queued callback, CONNECT pump or File pump) returns its selected
+/// #382 S2: a held parent (CONNECT pump or File pump) returns its selected
 /// Receive child to its row. No settlement runs that child: a pass with a pending Receive child
 /// skips every settlement and admits only the child. So the child's one wake is the root's
 /// next receive, which re-imports it ahead of any native arrival. A version that withheld it
@@ -175,8 +160,6 @@ fn each_root_made_progress_wakes_through_its_own_epoch() {
         (ParkedWait::LaneIdle, WakeSource::LaneIdle),
         // A busy-lane refusal leaves the Call in its row; the lane's release is its event.
         (ParkedWait::BusyLaneCall, WakeSource::LaneIdle),
-        (ParkedWait::CallbackRetire, WakeSource::CallbackRetire),
-        (ParkedWait::CallbackQuarantine, WakeSource::Quarantine),
         (ParkedWait::ProviderCompletion, WakeSource::Completion),
         (ParkedWait::StartBudget, WakeSource::Budget),
         // #382 T3: a step that found no admissible pool member waits for a member's release,
@@ -194,8 +177,6 @@ fn each_root_made_progress_wakes_through_its_own_epoch() {
 fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
     match source {
         WakeSource::LaneIdle => epochs.lane_idle += 1,
-        WakeSource::CallbackRetire => epochs.callback_retired += 1,
-        WakeSource::Quarantine => epochs.callback_quarantined += 1,
         WakeSource::Completion => epochs.completion += 1,
         WakeSource::FileBlock => epochs.file_blocked += 1,
         WakeSource::ConnectQuarantine => epochs.connect_quarantined += 1,
@@ -209,8 +190,6 @@ fn advance(epochs: &mut WakeEpochs, source: WakeSource) {
 fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
     for source in [
         WakeSource::LaneIdle,
-        WakeSource::CallbackRetire,
-        WakeSource::Quarantine,
         WakeSource::Completion,
         WakeSource::FileBlock,
         WakeSource::ConnectQuarantine,
@@ -219,8 +198,6 @@ fn an_advance_after_the_pass_polls_and_unchanged_epochs_block() {
     ] {
         let mut epochs = WakeEpochs {
             lane_idle: 7,
-            callback_retired: 3,
-            callback_quarantined: 1,
             completion: 40,
             file_blocked: 2,
             connect_quarantined: 5,
@@ -252,8 +229,8 @@ fn n_rescans_each_need_a_distinct_advance() {
         WakeSource::LaneIdle,
         WakeSource::Completion,
         WakeSource::LaneIdle,
-        WakeSource::CallbackRetire,
-        WakeSource::Quarantine,
+        WakeSource::FileBlock,
+        WakeSource::LocalChild,
     ];
     let mut polls = 0;
     for source in sources {
@@ -418,10 +395,10 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 8] {
         ),
         (
             ReadyNow {
-                queued_settlement: Some(1),
+                settlement_work: Some(1),
                 ..ReadyNow::NONE
             },
-            WakeSource::QueuedSettlement,
+            WakeSource::SettlementWork,
         ),
         (
             ReadyNow {
@@ -448,7 +425,7 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 8] {
 }
 
 /// KVM 47836735695 and 47836742106 (#656): a pass parked its turn with work ready to run and no
-/// epoch moved. Main's 100 ms queued-callback shot ran the next pass by accident; step D removed
+/// epoch moved. Main's 100 ms retry shot ran the next pass by accident; step D removed
 /// it, and the root blocked forever. Ready work never lets a parked receive block.
 #[test]
 fn each_ready_now_state_makes_the_parked_receive_poll() {
@@ -506,7 +483,7 @@ fn ready_work_polls_once_per_identity() {
             nested_runner: ready.nested_runner.map(|identity| identity + 1),
             add_device_child: ready.add_device_child.map(|identity| identity + 1),
             deferred_start: ready.deferred_start.map(|identity| identity + 1),
-            queued_settlement: ready.queued_settlement.map(|identity| identity + 1),
+            settlement_work: ready.settlement_work.map(|identity| identity + 1),
             ps_exit_retry: ready.ps_exit_retry.map(|identity| identity + 1),
             plain_file_restore: ready.plain_file_restore.map(|identity| identity + 1),
             kept_receive: ready.kept_receive.map(|identity| identity + 1),

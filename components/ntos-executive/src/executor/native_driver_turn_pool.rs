@@ -42,10 +42,8 @@ mod census {
     pub(super) const MESSAGE_RESTORED: u32 = 1 << 1;
     /// Root's AddDevice fence, as `parked_turn_snapshot` reported it on the member.
     pub(super) const ADD_DEVICE_FENCE: u32 = 1 << 2;
-    /// Root's queued-callback fence, likewise.
-    pub(super) const QUEUED_CALLBACK_FENCE: u32 = 1 << 3;
     /// The turn's client scratch window was installed and read back.
-    pub(super) const SCRATCH_INSTALLED: u32 = 1 << 4;
+    pub(super) const SCRATCH_INSTALLED: u32 = 1 << 3;
     /// The turn's client process index, read back, occupies the bits from here.
     pub(super) const CLIENT_SHIFT: u32 = 8;
     /// A process index that does not fit is not echoed.
@@ -199,7 +197,6 @@ impl NativeWorkerProbe {
         };
         let mut expected = census::IPC_SEEDED | census::MESSAGE_RESTORED | census::SCRATCH_INSTALLED;
         if fences.add_device_exclusive { expected |= census::ADD_DEVICE_FENCE; }
-        if fences.queued_callback_exclusive { expected |= census::QUEUED_CALLBACK_FENCE; }
         if client.pi < census::CLIENT_LIMIT {
             expected |= (client.pi as u32) << census::CLIENT_SHIFT;
         }
@@ -343,7 +340,6 @@ unsafe fn state_census(client: ClientContext) -> u32 {
     }
     let fences = crate::service_sec_image::parked_turn_snapshot();
     if fences.add_device_exclusive { result |= census::ADD_DEVICE_FENCE; }
-    if fences.queued_callback_exclusive { result |= census::QUEUED_CALLBACK_FENCE; }
     if local.scratch_base.load(Ordering::Relaxed) == client.scratch_base {
         result |= census::SCRATCH_INSTALLED;
     }

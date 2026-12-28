@@ -340,7 +340,7 @@ fn a_root_retained_yield_on_its_running_lane_is_driven_by_the_next_member_turn()
 
 #[test]
 fn a_members_owed_service_waits_for_roots_service_epoch() {
-    // #382 C': a member's owed scheduler service is root's. Until root's queued-callback park
+    // #382 C': a member's owed scheduler service is root's. Until root's pass beside a parked provider
     // advances the epoch, the retry retains the exact yield without receiving; afterwards the
     // owed step completes as a receive without the member running the service.
     reset(0);

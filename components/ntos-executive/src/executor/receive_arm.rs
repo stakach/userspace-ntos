@@ -33,9 +33,7 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'
     // The same registry, so a parked turn strands no owner the idle receive would wake
     // for. A due owner the turn's pass could not run arms once per identity, not a spin.
     let now = nt_time_snapshot();
-    // A queued callback's own wait comes first: another wait must not mask its deadline.
-    let zw_wait = crate::driver_launch::queued_callback_zw_wait_timer(now).flatten()
-        .or_else(|| crate::driver_launch::hosted_zw_wait_timer(now));
+    let zw_wait = crate::driver_launch::hosted_zw_wait_timer(now);
     let file_wait = crate::driver_launch::generic_file_entry_wait_timer(now);
     let scoped_zw = zw_wait.map(|(deadline, _)| deadline);
     let file_deadline = file_wait.flatten().map(|(deadline, _)| deadline);
@@ -48,42 +46,8 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'
         .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT, token));
     let selected = due_owners.select_with_publications(
         now.monotonic_100ns, &owners, &[publication, zw_publication, file_publication]);
-    let shot_before = [
-        u64::from(LAST_REARM_AUTHORITY.is_armed()),
-        LAST_REARM_AUTHORITY.physical_wake_100ns(),
-        LAST_REARM_SOURCE.load(Ordering::Relaxed),
-        TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed),
-    ];
-    let programmed = match selected {
+    match selected {
         Some((deadline, source)) => delay_timer_program(deadline, source),
         None => true,
-    };
-    if crate::driver_launch::unsettled_queued_callback() {
-        trace_queued_root_receive_arm(now, selected, programmed, shot_before);
     }
-    programmed
-}
-
-/// The queued callback's parked receive may have no new due owner to arm. Record that
-/// decision without selecting or programming the deadline a second time.
-fn trace_queued_root_receive_arm(
-    now: nt_delay_execution::TimeSnapshot, selected: Option<(u64, u64)>, programmed: bool,
-    shot_before: [u64; 4],
-) {
-    let n = QUEUED_ROOT_RECEIVE_ARM_TRACED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 8 && !n.is_power_of_two() { return; }
-    print_str(b"[queued-root-receive-arm] n/selected/deadline/source/programmed/now/shot-before-armed/shot-before-wake/shot-before-source/shot-before-programmed/shot-after-armed/shot-after-wake/shot-after-source/shot-after-programmed/shots-retained/irq/ticks=");
-    for value in [n, u64::from(selected.is_some()), selected.map_or(0, |row| row.0),
-        selected.map_or(0, |row| row.1), u64::from(programmed), now.monotonic_100ns,
-        shot_before[0], shot_before[1], shot_before[2], shot_before[3],
-        u64::from(LAST_REARM_AUTHORITY.is_armed()),
-        LAST_REARM_AUTHORITY.physical_wake_100ns(),
-        LAST_REARM_SOURCE.load(Ordering::Relaxed),
-        TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed),
-        TIMER_SHOTS_RETAINED.load(Ordering::Relaxed),
-        DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire),
-        TIMER_TICKS_SEEN.load(Ordering::Relaxed)] {
-        print_str(b"/"); print_u64(value);
-    }
-    print_str(b"\n");
 }

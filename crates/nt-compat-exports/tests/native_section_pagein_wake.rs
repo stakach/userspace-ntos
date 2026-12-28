@@ -153,10 +153,9 @@ mod service_sec_image {
     use super::*;
     pub struct ParkedTurns {
         pub add_device_exclusive: bool,
-        pub queued_callback_exclusive: bool,
     }
     pub fn parked_turn_snapshot() -> ParkedTurns {
-        ParkedTurns { add_device_exclusive: false, queued_callback_exclusive: false }
+        ParkedTurns { add_device_exclusive: false }
     }
     pub fn held_settlement_owner() -> Option<()> {
         HELD_OWNER.load(Ordering::Acquire).then_some(())

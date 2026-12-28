@@ -20,7 +20,6 @@ pub(crate) use autonomous_continuation::{
     autonomous_continuation_due, autonomous_continuation_parent_current,
     autonomous_continuation_parent_due, autonomous_continuation_parent_turn,
     autonomous_continuation_parent_fenced, autonomous_root_chain_fenced,
-    autonomous_root_chain_waits,
     redrive_autonomous_continuation, redrive_autonomous_roots,
 };
 
@@ -1313,7 +1312,7 @@ pub(super) unsafe fn receive(
         retained_seh || (ch.caps.kind == ReqKind::Syscall && !ch.caps.kernel_irq_yield);
     // A driver-turn member runs none of root's global work (#382 C'): the scheduler/IRQ and
     // timer checkpoints, the nested root progress pass, inline nested File work, retained and
-    // autonomous services, and the registry retry timer. Root's queued-callback park runs them.
+    // autonomous services, and the registry retry timer. Root runs them beside the parked turn.
     let off_member = !crate::executor::on_turn_member();
     let mut irq_checkpoint = inline_irq_checkpoint && off_member && inline_irq_work_pending();
     let mut timer_probe_consumed = false;
@@ -1395,7 +1394,7 @@ pub(super) unsafe fn receive(
         }
         // Root-global storage progress this receive's frame must drive while it retains its
         // parent: one authoritative pass, with this pump parking its exact parent per step.
-        // A driver-turn member never runs it: root's queued-callback park does (#382 C').
+        // A driver-turn member never runs it: root does, beside the parked turn (#382 C').
         // It can wait in place again, so it also needs stack to be left (#1192). A child-work
         // channel's yield below unwinds this stack and needs none.
         let nested_room = off_member && crate::root_stack_room::admits_nested_work();

@@ -1359,122 +1359,10 @@ pub(super) unsafe fn nested_work_ready() -> bool {
         })
 }
 
-/// A queued callback may run its child under an unready File owner only when
-/// that exact top File owner captured a ready Hook source.
-pub(super) unsafe fn nested_class_work_ready_for_parent_file(parent_file_row_id: u64) -> bool {
-    class_sources().iter().any(|row| row.parent_file_owner_row_id == parent_file_row_id
-        && class_source_ready(row))
-}
-
 unsafe fn class_source_ready(row: &ClassSource) -> bool {
     row.quarantine.is_none() && row.pump_key.is_none() && row.unowned_yield.is_none()
         && (!row.entered || (row.terminal_status.is_some() && !row.published)
             || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
-}
-
-fn class_source_progress_bits(row: &ClassSource) -> [bool; 11] {
-    [row.entered, row.pending.is_some(), row.pump_key.is_some(),
-        row.unowned_yield.is_some(), row.returned_terminal.is_some(),
-        row.terminal_status.is_some(), row.canonical_acknowledged,
-        row.pin_released, row.source_released, row.published,
-        row.quarantine.is_some()]
-}
-
-/// Run only the newest ready class source captured by the top File row. A
-/// pre-entry refusal is Waiting; an entered step without proof is Uncertain.
-pub(super) unsafe fn redrive_nested_class_for_parent_file(
-    parent_file_row_id: u64,
-) -> nt_component_suspension::NestedChildRedrive {
-    use nt_component_suspension::NestedChildRedrive as Outcome;
-    let Some(index) = class_sources().iter().rposition(|row|
-        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
-    else { return Outcome::Waiting };
-    let ptr = class_sources()[index].as_mut() as *mut ClassSource;
-    let was_entered = (*ptr).entered;
-    if !was_entered {
-        // `prepare_available` may construct or resume a worker before this source
-        // changes state. Ordinary root redrive owns that startup; this targeted
-        // step enters only when read-only selection finds an existing worker.
-        let Some((port_index, port_instance, _)) =
-            hosted_driver_device_route_by_device_id((*ptr).port_device.device_id().raw())
-        else { return Outcome::Waiting };
-        if instance_domain_identity(port_instance) != Some((*ptr).port_device.domain())
-            || hosted_class_irp_lane::select_new(port_index).is_none()
-        { return Outcome::Waiting; }
-    }
-    let before = class_source_progress_bits(&*ptr);
-    advance_class_source(&mut *ptr);
-    if (*ptr).origin.preparation_uncertain()
-        || (*ptr).quarantine.is_some() || (*ptr).unowned_yield.is_some() { Outcome::Uncertain }
-    else if (*ptr).entered && (*ptr).pending.is_none()
-        && (*ptr).terminal_status.is_none() && !(*ptr).published { Outcome::Uncertain }
-    else if class_source_progress_bits(&*ptr) != before { Outcome::Progressed }
-    else if was_entered || (*ptr).entered { Outcome::Uncertain }
-    else { Outcome::Waiting }
-}
-
-/// The selected queued callback is waiting for its own Hook Reply, while the
-/// newer File pump holds this exact class source. Its ordinary class worker may
-/// still be entered by the enclosing Port Hook. Prepare a distinct worker under
-/// the class lane's durable startup row before attempting the captured source;
-/// neither the callback's Reply nor its child-step receipt is touched here.
-pub(super) unsafe fn redrive_nested_class_for_parent_file_service_wait(
-    parent_file_row_id: u64,
-) -> nt_component_suspension::NestedChildRedrive {
-    use nt_component_suspension::NestedChildRedrive as Outcome;
-    let Some(work) = class_sources().iter().rev().find(|row|
-        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
-    else { return Outcome::Waiting };
-    if work.entered { return redrive_nested_class_for_parent_file(parent_file_row_id); }
-    // Worker construction is itself a native effect. Authenticate the exact
-    // captured Hook projection before starting it, as class admission does.
-    if hosted_reverse_class_projection::validate(work.owner_id).is_err()
-        || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
-            != Ok(work.port_device)
-    { return Outcome::Waiting; }
-    let Some((port_index, port_instance, _)) =
-        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
-    else { return Outcome::Waiting };
-    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
-        return Outcome::Waiting;
-    }
-    // A worker startup can enter and retain its own physical Reply even when
-    // the source has not changed. Compare the durable lane owners before
-    // classifying a busy result as a pure pre-entry refusal.
-    let before = hosted_class_irp_lane::ordinary_pool_census(port_index);
-    let preparation = hosted_class_irp_lane::prepare_available(port_index);
-    let after = hosted_class_irp_lane::ordinary_pool_census(port_index);
-    // A previously fenced startup is no more admissible than one fenced by
-    // this attempt; neither is evidence of a clean pre-entry refusal.
-    if after.4 != 0 { return Outcome::Uncertain; }
-    if after.3 > 0 { return Outcome::OwnedPending; }
-    if after != before { return Outcome::Progressed; }
-    if preparation.is_err() { return Outcome::Waiting; }
-    redrive_nested_class_for_parent_file(parent_file_row_id)
-}
-
-/// A retained startup of the exact class source nested under this File row is
-/// root work once per changed scheduler phase. This digest is only a poll hint:
-/// the lane row authenticates the physical Reply again before each retry.
-pub(super) unsafe fn nested_class_startup_retry_identity_for_parent_file(
-    parent_file_row_id: u64,
-) -> Option<u64> {
-    let work = class_sources().iter().rev().find(|row|
-        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row)
-            && !row.entered)?;
-    hosted_reverse_class_projection::validate(work.owner_id).ok()?;
-    if hosted_reverse_class_projection::port_source_for_hook(work.owner_id).ok()?
-        != work.port_device { return None; }
-    let (port_index, port_instance, _) =
-        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())?;
-    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
-        return None;
-    }
-    let startup = hosted_class_irp_lane::startup_retry_identity(port_index)?;
-    Some([parent_file_row_id, work.owner_id, work.port_device.device_id().raw(),
-        work.port_device.address(), work.port_device.generation(), startup]
-        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word|
-            (hash ^ word).wrapping_mul(0x100_0000_01b3)))
 }
 
 pub(super) fn entered_port_source_unpublished() -> bool {
@@ -1513,10 +1401,10 @@ fn hook_pump_row_lost(
     hosted_file_owners::hook_pump_state(irp_id, key, owner_id, device).is_err()
 }
 
-/// A Hook source above `floor` whose pump row is lost is the root's broken invariant: its
-/// bounded receipt, then the fault that stops the loop by name.
-pub(super) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::FilePumpFault> {
-    let (owner, irp, row) = lost_hook_pump_source_after(floor)?;
+/// A Hook source whose pump row is lost is the root's broken invariant: its bounded receipt,
+/// then the fault that stops the loop by name.
+pub(super) fn lost_hook_pump() -> Option<hosted_file_owners::FilePumpFault> {
+    let (owner, irp, row) = lost_hook_pump_source()?;
     let fault = hosted_file_owners::FilePumpFault::HookRowLost;
     static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
@@ -1533,15 +1421,13 @@ pub(super) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::Fil
     Some(fault)
 }
 
-/// The first Hook source above `floor` whose pump row is lost: `(owner, irp, row)`.
-fn lost_hook_pump_source_after(floor: u64) -> Option<(u64, u64, u64)> {
-    class_sources().iter().find(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.quarantine.is_none() && !row.pump_return_consumed
+/// The first Hook source whose pump row is lost: `(owner, irp, row)`.
+fn lost_hook_pump_source() -> Option<(u64, u64, u64)> {
+    class_sources().iter().find(|row| row.quarantine.is_none() && !row.pump_return_consumed
         && hook_pump_row_lost(row.pending, row.pump_key, row.owner_id,
             row.port_device.device_id()))
         .map(|row| (row.owner_id, row.irp, row.file_owner_row_id.unwrap_or(0)))
-    .or_else(|| port_sources().iter().find(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.quarantine.is_none() && !row.pump_return_consumed
+    .or_else(|| port_sources().iter().find(|row| row.quarantine.is_none() && !row.pump_return_consumed
         && hook_pump_row_lost(row.pending, row.pump_key, row.owner_id,
             row.source.class_target_registration().device_id()))
         .map(|row| (row.owner_id, row.irp, row.file_owner_row_id.unwrap_or(0))))
@@ -1552,53 +1438,33 @@ fn lost_hook_pump_source_after(floor: u64) -> Option<(u64, u64, u64)> {
 /// which quarantines its source. A real
 /// provider Pending is handled by the ordinary completion path after the pump has returned.
 pub(super) fn returned_hook_pump_ready() -> bool {
-    returned_hook_pump_ready_after(0)
-}
-
-/// A nested queue may publish only Hook sources created after its File-owner
-/// boundary. The retained row ID remains available after the File row retires.
-pub(super) fn returned_hook_pump_ready_after(floor: u64) -> bool {
-    class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.quarantine.is_none()
+    class_sources().iter().any(|row| row.quarantine.is_none()
         && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.port_device.device_id())))
-    || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.quarantine.is_none()
+    || port_sources().iter().any(|row| row.quarantine.is_none()
         && (row.pump_return_consumed && !row.published
             || returned_hook_pump_ready_for(row.pending, row.pump_key, row.owner_id,
                 row.source.class_target_registration().device_id())))
 }
 
-fn source_after_floor(file_owner_row_id: Option<u64>, floor: u64) -> bool {
-    floor == 0 || file_owner_row_id.is_some_and(|id| id > floor)
-}
-
 /// A consumed File terminal is still owned until the original Hook source Reply is published.
 /// A provider Pending has not consumed its pump return and remains on the ordinary path.
 pub(super) fn hook_source_unsettled() -> bool {
-    hook_source_unsettled_after(0)
-}
-
-pub(super) fn hook_source_unsettled_after(floor: u64) -> bool {
-    class_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-        && row.quarantine.is_none() && row.pump_return_consumed && !row.published)
-        || port_sources().iter().any(|row| source_after_floor(row.file_owner_row_id, floor)
-            && row.quarantine.is_none() && row.pump_return_consumed && !row.published)
+    class_sources().iter().any(|row|
+        row.quarantine.is_none() && row.pump_return_consumed && !row.published)
+        || port_sources().iter().any(|row|
+            row.quarantine.is_none() && row.pump_return_consumed && !row.published)
 }
 
 /// Advance only entered Hook work whose real File terminal is held for observation. Never
 /// dispatch a fresh Hook from this flat-root settlement phase.
 pub(super) unsafe fn redrive_returned_hook_pump() -> bool {
-    redrive_returned_hook_pump_after(0)
-}
-
-pub(super) unsafe fn redrive_returned_hook_pump_after(floor: u64) -> bool {
     let mut progressed = false;
     let class_count = class_sources().len();
     for index in 0..class_count {
         let ptr = class_sources()[index].as_mut() as *mut ClassSource;
-        if source_after_floor((*ptr).file_owner_row_id, floor) && (*ptr).quarantine.is_none()
+        if (*ptr).quarantine.is_none()
             && ((*ptr).pump_return_consumed && !(*ptr).published
                 || returned_hook_state((*ptr).pending, (*ptr).pump_key, (*ptr).owner_id,
                     (*ptr).port_device.device_id()) == Some(hosted_file_owners::HookPumpState::Returned))
@@ -1621,7 +1487,7 @@ pub(super) unsafe fn redrive_returned_hook_pump_after(floor: u64) -> bool {
                 (*ptr).pending.map_or(0, |id| id.raw()), (*ptr).pump_key.is_some(),
                 u64::from((*ptr).pump_return_consumed), u64::from((*ptr).published));
         }
-        if source_after_floor((*ptr).file_owner_row_id, floor) && (*ptr).quarantine.is_none()
+        if (*ptr).quarantine.is_none()
             && ((*ptr).pump_return_consumed && !(*ptr).published
                 || returned_hook_state((*ptr).pending, (*ptr).pump_key, (*ptr).owner_id,
                     (*ptr).source.class_target_registration().device_id())

@@ -354,7 +354,7 @@ fn root_add_device_disposition(_handler:&ExecNtHandler,_owner:u64)
 fn nested_hosted_file_work_ready()->bool{false}
 fn nested_runner_deadlines()->Vec<Option<u64>>{Vec::new()}
 mod parked_turns{pub fn deferred_start_ready()->bool{false}}
-fn queued_settlement_ready()->Option<u64>{None}
+fn settlement_work_ready()->Option<u64>{None}
 mod kernel_provider_activation{pub fn process_exit_retry_ready_identity()->Option<u64>{None}}
 mod service_sec_image{pub fn drive_one_nested_file_child_step()->(){panic!("unexpected child")}}
 "#;

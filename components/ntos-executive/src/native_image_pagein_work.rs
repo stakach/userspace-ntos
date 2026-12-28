@@ -558,8 +558,7 @@ pub(crate) unsafe fn refresh_published_read_wake() {
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
     if ACTIVE.load(Ordering::Acquire) || !rows.iter().any(Option::is_some) { return; }
     // A foreign frame may still own the manager; do not look at it then.
-    let parked = service_sec_image::parked_turn_snapshot();
-    if parked.add_device_exclusive || parked.queued_callback_exclusive
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive
         || service_sec_image::held_settlement_owner().is_some()
         || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
     { return; }

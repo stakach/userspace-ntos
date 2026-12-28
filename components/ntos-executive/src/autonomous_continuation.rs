@@ -164,12 +164,6 @@ pub(crate) unsafe fn autonomous_continuation_parent_turn(parent: NestedRestoreTi
             inner_ticket(leaf).is_none_or(|inner| runtime::nested::restore_in_order(inner)))
 }
 
-/// A chain with no enclosing parent is owed another root turn.
-pub(crate) unsafe fn autonomous_root_chain_waits() -> bool {
-    (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row|
-        row.parent_ticket.is_none() && !matches!(row.phase, Phase::Entered | Phase::Fenced))
-}
-
 /// A chain with no enclosing parent is uncertain, so the root may not go on.
 pub(crate) unsafe fn autonomous_root_chain_fenced() -> bool {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row|

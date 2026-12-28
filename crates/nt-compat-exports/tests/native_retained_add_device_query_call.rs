@@ -57,13 +57,11 @@ const QUERY_SSN: u64 = 185;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum QueuedCallbackPark { Retry, Turn(Turn), Admit(nt_driver_start::ParkedTurn) }
+enum ParkOutcome { Turn(Turn), Admit }
 struct Message { badge: u64, mi: u64, m0: u64, m1: u64, m2: u64, m3: u64 }
 struct ParkedTurns { add_device: Option<()> }
 impl ParkedTurns {
     fn add_device(&self) -> Option<&()> { self.add_device.as_ref() }
-    fn queued_callbacks(&self) -> &[()] { &[] }
-    fn queued_callback_top(&self) -> Option<u64> { None }
     fn observe_park(&mut self) {}
 }
 struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
@@ -113,36 +111,18 @@ fn local() -> &'static Local { &LOCAL }
 
 fn badge_has_delay_timer(_: u64) -> bool { panic!("AddDevice owns this wait") }
 fn hosted_irq_lines_from_badge(_: u64) -> u64 { panic!("AddDevice owns this wait") }
-fn service_parked_queued_callback_notification(_: u64) -> Result<(), ()> {
+fn service_held_owner_notification(_: u64) -> Result<(), ()> {
     panic!("AddDevice owns this wait")
 }
 unsafe fn service_held_owner_storage(_: &mut ExecNtHandler) -> u64 {
     panic!("AddDevice owns this wait")
 }
 fn note_settlement_work_left() { panic!("AddDevice owns this wait") }
-fn trace_retained_settlement_wait(_: bool, _: bool, _: bool, _: bool, _: u64) {}
+fn trace_retained_settlement_wait(_: bool, _: u64) {}
 fn trace_retained_add_device_owner(_: &ExecNtHandler, _: Option<&()>) {}
-fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { false }
-unsafe fn park_queued_callback_root_receive(
-    _: &mut Message, _: &mut Ingress, _: &mut ExecNtHandler,
-    _: &mut LoopExit, _: &mut bool, _: bool,
-) -> QueuedCallbackPark { panic!("AddDevice owns this wait") }
 fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool { true }
 mod driver_launch {
-    pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
-    pub(crate) unsafe fn queued_callback_awaits_root_service(_: u64) -> bool {
-        panic!("AddDevice owns this wait")
-    }
     pub(crate) fn scheduler_service_epoch() -> u64 { 0 }
-}
-struct ParkedRootQueuedCallbackPermit(u64);
-impl ParkedRootQueuedCallbackPermit {
-    fn retained() -> Option<Self> { panic!("this test has no queued callback") }
-}
-fn service_parked_queued_callback_scheduler(
-    _: &ParkedRootQueuedCallbackPermit, _: bool,
-) -> Result<bool, ()> {
-    panic!("this test has no queued callback")
 }
 struct ParkedRootHeldOwnerPermit;
 impl ParkedRootHeldOwnerPermit {
@@ -151,7 +131,7 @@ impl ParkedRootHeldOwnerPermit {
 }
 mod nt_driver_start {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum ParkedTurn { AddDevice, QueuedCallback }
+    pub enum ParkedTurn { AddDevice, FilePump }
     pub enum ParkedTurnCall { Admit, Defer }
 }
 /// The root's own deferrals (win32k publication busy, volume journal) are the policy's.
@@ -241,14 +221,14 @@ fn delivered_query_runs_under_the_add_device_turn() {
     reset(true, false);
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.deferred_sequence, None,
         "a Call returned to its row is delivered again by the next receive: the root spins");
     assert_eq!(state.receives, 0, "root receive may not replace the unexecuted Call");
     assert!(state.delivered_unexecuted && !consumed);
-    assert_eq!(result, QueuedCallbackPark::Admit(nt_driver_start::ParkedTurn::AddDevice));
+    assert_eq!(result, ParkOutcome::Admit);
 }
 
 #[test]
@@ -257,7 +237,7 @@ fn a_root_deferral_returns_the_query_to_its_owner_before_receive() {
     state().lock().unwrap().root_deferral = true;
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.deferred_sequence, Some(QUERY_SEQUENCE),
@@ -265,7 +245,7 @@ fn a_root_deferral_returns_the_query_to_its_owner_before_receive() {
     assert!(!state.received_before_defer,
         "root receive may not replace an unexecuted Call before ownership transfer");
     assert_eq!(state.receives, 1);
-    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert_eq!(result, ParkOutcome::Turn(Turn::Next));
 }
 
 #[test]
@@ -273,12 +253,12 @@ fn acknowledged_call_has_no_unexecuted_owner_to_return() {
     reset(false, true);
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.deferred_sequence, None);
     assert_eq!(state.receives, 1);
-    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
+    assert_eq!(result, ParkOutcome::Turn(Turn::Next));
 }
 
 #[test]
@@ -287,12 +267,12 @@ fn changed_reply_cannot_authorize_replacement_receive() {
     LOCAL.reply_main_slot.store(QUERY_REPLY + 1, Ordering::Relaxed);
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.deferred_sequence, None);
     assert_eq!(state.receives, 0, "a changed Reply cannot replace the unexecuted Call");
-    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
+    assert_eq!(result, ParkOutcome::Turn(Turn::Exit));
 }
 
 #[test]
@@ -301,11 +281,11 @@ fn uncertain_call_cannot_authorize_replacement_receive() {
     state().lock().unwrap().refused = true;
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.receives, 0);
-    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
+    assert_eq!(result, ParkOutcome::Turn(Turn::Exit));
 }
 
 #[test]
@@ -314,11 +294,11 @@ fn stale_add_device_parent_cannot_defer_or_receive() {
     state().lock().unwrap().permit_live = false;
     let (mut msg, mut ingress, mut handler, mut exit, mut consumed) = row();
     let result = unsafe { wait_retained_settlement(
-        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed, true,
+        &mut msg, &mut ingress, &mut handler, &mut exit, &mut consumed,
     ) };
     let state = state().lock().unwrap();
     assert_eq!(state.deferred_sequence, None);
     assert_eq!(state.receives, 0);
-    assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
+    assert_eq!(result, ParkOutcome::Turn(Turn::Exit));
 }
 "#;

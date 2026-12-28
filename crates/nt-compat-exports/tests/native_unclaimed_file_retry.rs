@@ -18,7 +18,7 @@ impl Drop for FixtureDirectory {
 #[test]
 fn unclaimed_retryable_file_pump_is_driven_without_a_new_child() {
     let selector = OWNERS
-        .split_once("pub(super) unsafe fn redrive_retryable_generic_file_pump_after(")
+        .split_once("pub(super) unsafe fn redrive_retryable_generic_file_pump(")
         .expect("native retry selector")
         .1
         .split_once("\npub(super) enum DispatchResult")
@@ -35,7 +35,7 @@ fn unclaimed_retryable_file_pump_is_driven_without_a_new_child() {
         .split_once("\nfn pump_occupies(")
         .expect("native Hook row occupancy")
         .1
-        .split_once("\npub(super) fn generic_file_pump_unsettled_after(")
+        .split_once("\npub(super) fn generic_file_pump_unsettled(")
         .expect("Hook row fence boundary")
         .0;
     assert!(!selector.contains("drive_one_nested_file_child_step"),
@@ -43,7 +43,7 @@ fn unclaimed_retryable_file_pump_is_driven_without_a_new_child() {
     let source = format!(
         "{SUPPORT}\nimpl Row {{{row_authority}\n}}\nfn pump_occupies({fences}\n\
          mod native {{\nuse super::*;\n\
-         pub(super) unsafe fn redrive_retryable_generic_file_pump_after({selector}\n}}\n{CASES}"
+         pub(super) unsafe fn redrive_retryable_generic_file_pump({selector}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-unclaimed-file-retry-{}-{}",
@@ -138,7 +138,7 @@ fn redrive_recorded_generic_file_pump(_: GenericFilePumpSelector) -> GenericFile
 "#;
 
 const CASES: &str = r#"
-use native::redrive_retryable_generic_file_pump_after;
+use native::redrive_retryable_generic_file_pump;
 
 fn row(id: u64, flight: Flight, claimed: bool, key: u64, live: bool, retryable: bool) -> Row {
     Row {
@@ -170,7 +170,7 @@ fn no_effects() {
 #[test]
 fn exact_unclaimed_retryable_row_gets_one_receive_only_retry() {
     reset(vec![row(27, Flight::PumpSuspended, false, 41, true, true)]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::SchedulerYielded);
     assert!(rows()[0].hook_pump_claimed);
     assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
@@ -183,14 +183,14 @@ fn durable_retry_waits_for_its_exact_owner_then_resumes() {
     let Some(Payload::PumpSuspended(pump)) = kept.payload.as_mut() else { unreachable!() };
     pump.continuation.awaiting_wake = true;
     reset(vec![kept]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
     assert!(!rows()[0].hook_pump_claimed, "Busy must leave the same exact row unclaimed");
     let Some(Payload::PumpSuspended(pump)) = rows()[0].payload.as_mut() else { unreachable!() };
     assert!(pump.continuation.retry_without_new_child(), "Busy remains durably retryable");
     pump.continuation.awaiting_wake = false;
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::SchedulerYielded);
     assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
     assert_eq!(CHILD_STEPS.load(Ordering::SeqCst), 0);
@@ -202,7 +202,7 @@ fn stale_key_cannot_claim_or_resume_the_row() {
     let Some(Payload::PumpSuspended(pump)) = stale.payload.as_mut() else { unreachable!() };
     pump.invocation.key = 40;
     reset(vec![stale]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -210,7 +210,7 @@ fn stale_key_cannot_claim_or_resume_the_row() {
 #[test]
 fn stale_physical_authority_cannot_resume_the_row() {
     reset(vec![row(27, Flight::PumpSuspended, true, 41, false, true)]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -220,7 +220,7 @@ fn missing_completion_storage_cannot_claim_or_resume_the_row() {
     let mut stale = row(27, Flight::PumpSuspended, false, 41, true, true);
     stale.completion_storage = None;
     reset(vec![stale]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -230,7 +230,7 @@ fn replaced_completion_storage_cannot_claim_or_resume_the_row() {
     let mut stale = row(27, Flight::PumpSuspended, false, 41, true, true);
     stale.completion_storage = Some((427, 1428));
     reset(vec![stale]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -240,7 +240,7 @@ fn empty_authority_set_cannot_claim_or_resume_the_row() {
     let mut stale = row(27, Flight::PumpSuspended, false, 41, true, true);
     stale.authorities.clear();
     reset(vec![stale]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -249,7 +249,7 @@ fn empty_authority_set_cannot_claim_or_resume_the_row() {
 fn a_newer_unsettled_hook_row_blocks_the_older_retry() {
     reset(vec![row(27, Flight::PumpSuspended, true, 41, true, true),
         row(28, Flight::PumpReturned, false, 42, true, false)]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }
@@ -257,7 +257,7 @@ fn a_newer_unsettled_hook_row_blocks_the_older_retry() {
 #[test]
 fn an_own_wait_without_an_ack_is_not_retryable() {
     reset(vec![row(27, Flight::PumpSuspended, false, 41, true, false)]);
-    assert_eq!(unsafe { redrive_retryable_generic_file_pump_after(0) },
+    assert_eq!(unsafe { redrive_retryable_generic_file_pump() },
         GenericFilePumpDrive::NoWork);
     no_effects();
 }

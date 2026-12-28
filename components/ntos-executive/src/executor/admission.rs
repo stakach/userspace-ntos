@@ -125,7 +125,6 @@ pub(super) unsafe fn admit<'a>(
         ).expect("selected Receive child owns its exact fault observation");
         assert!(receive_vspace::validate_current(&nt_handler, event_runtime.binding(), observed),
             "Receive child and held provider require exact distinct current VSpace objects");
-        let callback_turn = lp.ingress.parked_turns.queued_callback_top();
         let mut restarted = false;
         let phase: &'static [u8] = match service_receive_child_fault(
             &mut nt_handler,
@@ -133,7 +132,6 @@ pub(super) unsafe fn admit<'a>(
             event_runtime.binding(),
             procs[event_runtime.pi].pml4,
             procs[event_runtime.pi].scratch_base,
-            callback_turn,
         ) {
             Ok(ReceiveChildFaultOutcome::Serviced) => {
                 if procs[event_runtime.pi].faults == 0 {

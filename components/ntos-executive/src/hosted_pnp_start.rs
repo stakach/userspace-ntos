@@ -1680,9 +1680,8 @@ impl OwnedHostedPnpStartBatch {
     }
 }
 
-/// A parked AddDevice turn keeps every other devnode's START unentered (#658), and an unsettled
-/// queued callback keeps them all (#850). The parked-turn owner decides; a deferred START waits
-/// in `pending_grant_admission` until the turn ends.
+/// A parked AddDevice turn keeps every other devnode's START unentered (#658). The
+/// parked-turn owner decides; a deferred START waits in `pending_grant_admission` until the turn ends.
 fn start_waits_for_parked_turn() -> bool {
     let root = crate::service_sec_image::require_root(b"start-admission");
     crate::service_sec_image::start_device_admission(&root)

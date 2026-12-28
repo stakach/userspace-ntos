@@ -57,8 +57,8 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let settle = block(SERVICE, "pub(in crate::driver_launch) unsafe fn settle_for_file_owner(", "\n    let unfinished =");
     let settle = settle.replace("pub(in crate::driver_launch) ", "");
     let occupies=item(FILE_OWNERS,"fn pump_occupies(");
-    let newest=item(FILE_OWNERS,"pub(super) fn newest_generic_file_pump_after(");
-    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file_after(");
+    let newest=format!("pub(super) {}",item(FILE_OWNERS,"fn newest_generic_file_pump("));
+    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file(");
     let parked_owner=if FILE.contains("fn parked_child_owner(") {
         r#"unsafe fn entry_owner(cap: EntryFileWait, parent: &ParkedParentHandle,
             wait: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner> {
@@ -70,16 +70,8 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
         r#"unsafe fn entry_owner(_: EntryFileWait, _: &ParkedParentHandle,
             _: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner> { None }"#
     };
-    let scoped_row=if FILE_OWNERS.contains("pub(super) unsafe fn parked_entry_file_wait_after(") {
-        item(FILE_OWNERS,"pub(super) unsafe fn parked_entry_file_wait_after(")
-    } else {
-        r#"pub(super) unsafe fn parked_entry_file_wait_after(_:u64)->Option<win32k_glue::ServiceWaitYield>{None}"#
-    };
-    let scoped_service=if FILE.contains("pub(crate) unsafe fn service_generic_file_entry_wait_after(") {
-        item(FILE,"pub(crate) unsafe fn service_generic_file_entry_wait_after(")
-    } else {
-        r#"pub(crate) unsafe fn service_generic_file_entry_wait_after(_:u64)->u64{0}"#
-    };
+    let scoped_row=item(FILE_OWNERS,"pub(super) unsafe fn parked_entry_file_wait(");
+    let scoped_service=item(FILE,"pub(crate) unsafe fn service_generic_file_entry_wait(");
     let retained_owner=if FILE.contains("fn retained_child_owner(") {
         r#"unsafe fn retained_entry_owner(cap: EntryFileWait, parent: &ParkedParentHandle,
             wait: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner> {
@@ -91,19 +83,10 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
         r#"unsafe fn retained_entry_owner(_: EntryFileWait, _: &ParkedParentHandle,
             _: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner>{None}"#
     };
-    let retained_row=if FILE_OWNERS.contains("pub(super) unsafe fn retained_entry_file_wait_after(") {
-        format!("#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n{}\n{}\n{}",
-            item(FILE_OWNERS,"pub(crate) struct GenericFileEntryWaitSelector {"),
-            item(FILE_OWNERS,"impl GenericFileEntryWaitSelector {"),
-            item(FILE_OWNERS,"pub(super) unsafe fn retained_entry_file_wait_after("))
-    } else {
-        r#"#[derive(Clone,Copy,Debug,Eq,PartialEq)]
-        pub(crate) struct GenericFileEntryWaitSelector {
-            row_id:u64,irp_id:IrpId,key:u64,parent:NestedRestoreTicket,
-            route:PeerRoute,dispatch:LaneDispatchIdentity,reply:u64,token:u64,
-        }
-        pub(super) unsafe fn retained_entry_file_wait_after(_:u64)->Option<GenericFileEntryWaitSelector>{None}"#.to_owned()
-    };
+    let retained_row=format!("#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n{}\n{}\n{}",
+        item(FILE_OWNERS,"pub(crate) struct GenericFileEntryWaitSelector {"),
+        item(FILE_OWNERS,"impl GenericFileEntryWaitSelector {"),
+        item(FILE_OWNERS,"pub(super) unsafe fn retained_entry_file_wait("));
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let fixture = format!(
         "#[path={:?}] mod parked_dispatch;\n{SUPPORT}\n{scope}\n{handle}\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{ticket}\n{handle_impl}\n{witness}\n{ordinary}\n{park_wrapper}\n{park}\n{entry_wait}\n\
@@ -162,14 +145,14 @@ fn held_file_wake_uses_the_sealed_suspended_owner_before_child_selection() {
     assert!(pump.contains("parked_service_wait_for_owner(") && pump.contains("parked_child_owner("));
     let adapter=item(continuation,"pub(super) unsafe fn parked_entry_file_service_wait(");
     assert!(adapter.contains("self.native.parked_entry_file_service_wait("));
-    let row=item(FILE_OWNERS,"pub(super) unsafe fn parked_entry_file_wait_after(");
-    assert!(row.contains("selected_suspended_entry_file_after(floor)") && row.contains("parked_entry_file_service_wait("));
-    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file_after(");
-    assert!(selected.contains("newest_generic_file_pump_after(floor)"));
-    let root=item(root_service,"unsafe fn settle_one_generic_file_pump_after(");
-    let service=root.find("service_generic_file_entry_wait_after(floor)").expect("exact File wake");
-    let returned=root.find("returned_hook_pump_ready_after(floor)").unwrap();
-    let child=root.find("claim_suspended_generic_file_pump_after(floor)").unwrap();
+    let row=item(FILE_OWNERS,"pub(super) unsafe fn parked_entry_file_wait(");
+    assert!(row.contains("selected_suspended_entry_file()") && row.contains("parked_entry_file_service_wait("));
+    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file(");
+    assert!(selected.contains("newest_generic_file_pump()"));
+    let root=item(root_service,"unsafe fn settle_one_generic_file_pump(");
+    let service=root.find("service_generic_file_entry_wait()").expect("exact File wake");
+    let returned=root.find("returned_hook_pump_ready()").unwrap();
+    let child=root.find("claim_suspended_generic_file_pump()").unwrap();
     assert!(returned<service && service<child,"collect terminal first; wake owner before selecting child");
 }
 
@@ -698,15 +681,13 @@ unsafe fn suspended_hook_entry_parent() -> NestedRestoreTicket {
     ticket
 }
 #[test]
-fn exact_suspended_hook_file_above_floor_wakes_only_its_owned_wait() { unsafe {
+fn exact_suspended_hook_file_wakes_only_its_owned_wait() { unsafe {
     let ticket=suspended_hook_entry_parent();
-    assert_eq!(hosted_file_owners::newest_generic_file_pump_after(6),Some(7));
-    assert_eq!(service_generic_file_entry_wait_after(7),0,"callback floor excludes its older File");
-    assert_eq!(SCOPED_SENDS.with(Cell::get),0);
-    assert_eq!(service_generic_file_entry_wait_after(6),1,
+    assert_eq!(hosted_file_owners::newest_generic_file_pump(),Some(7));
+    assert_eq!(service_generic_file_entry_wait(),1,
         "exact suspended File's selected owner needs its own scoped Zw wait ACK");
     assert_eq!(SCOPED_SENDS.with(Cell::get),1);
-    assert_eq!(service_generic_file_entry_wait_after(6),0,"ACKed wait cannot send again");
+    assert_eq!(service_generic_file_entry_wait(),0,"ACKed wait cannot send again");
     assert_eq!(SCOPED_SENDS.with(Cell::get),1);
     assert_eq!(entry_file_parent_reply(ticket),Some(PARENT_REPLY));
     assert_eq!(HANDLE_DROPS.with(Cell::get),0,"wake never restores the File entry parent");
@@ -716,7 +697,7 @@ fn stale_or_newer_generic_file_owner_cannot_borrow_the_older_entry_parent() { un
     for case in 0..11 {
         let _ticket=suspended_hook_entry_parent();
         hosted_file_owners::obstruct(case);
-        assert_eq!(service_generic_file_entry_wait_after(6),0,"row/floor control {case}");
+        assert_eq!(service_generic_file_entry_wait(),0,"row control {case}");
         assert_eq!(SCOPED_SENDS.with(Cell::get),0);
         assert_eq!(HANDLE_DROPS.with(Cell::get),0);
     }
@@ -738,7 +719,7 @@ fn suspended_file_cannot_wake_foreign_wait_or_stale_parent_receipt() { unsafe {
             8=>PARKED_CHILD.with(|v|v.set(Some((CHILD_REPLY,CHILD_TOKEN+1)))),
             _=>unreachable!(),
         }
-        assert_eq!(service_generic_file_entry_wait_after(6),0,"parent/wait control {case}");
+        assert_eq!(service_generic_file_entry_wait(),0,"parent/wait control {case}");
         assert_eq!(SCOPED_SENDS.with(Cell::get),0);
     }
 } }
@@ -746,22 +727,22 @@ fn suspended_file_cannot_wake_foreign_wait_or_stale_parent_receipt() { unsafe {
 #[test]
 fn exact_file_row_retains_scope_after_successful_ack_and_uncertain_entry(){unsafe{
     let ticket=suspended_hook_entry_parent();
-    assert!(hosted_file_owners::parked_entry_file_wait_after(6).is_some());
-    let receipt=hosted_file_owners::retained_entry_file_wait_after(6).expect("exact suspended owner");
-    assert_eq!(service_generic_file_entry_wait_after(6),1);
-    assert!(hosted_file_owners::parked_entry_file_wait_after(6).is_none());
-    assert_eq!(hosted_file_owners::retained_entry_file_wait_after(6),Some(receipt),
+    assert!(hosted_file_owners::parked_entry_file_wait().is_some());
+    let receipt=hosted_file_owners::retained_entry_file_wait().expect("exact suspended owner");
+    assert_eq!(service_generic_file_entry_wait(),1);
+    assert!(hosted_file_owners::parked_entry_file_wait().is_none());
+    assert_eq!(hosted_file_owners::retained_entry_file_wait(),Some(receipt),
         "the real parked parent retains the same receive scope after its child's ACK");
     assert_eq!(entry_file_parent_reply(ticket),Some(PARENT_REPLY));
     assert_eq!(HANDLE_DROPS.with(Cell::get),0);
     let ticket=suspended_hook_entry_parent();
-    let receipt=hosted_file_owners::retained_entry_file_wait_after(6).expect("exact suspended owner");
+    let receipt=hosted_file_owners::retained_entry_file_wait().expect("exact suspended owner");
     // Physical Reply entry is indeterminate; preserve its canonical row but
     // withdraw the Parked-only send authority.
     PARKED_CHILD.with(|v|v.set(None));
-    assert_eq!(service_generic_file_entry_wait_after(6),0);
+    assert_eq!(service_generic_file_entry_wait(),0);
     assert_eq!(SCOPED_SENDS.with(Cell::get),0);
-    assert_eq!(hosted_file_owners::retained_entry_file_wait_after(6),Some(receipt));
+    assert_eq!(hosted_file_owners::retained_entry_file_wait(),Some(receipt));
     assert_eq!(entry_file_parent_reply(ticket),Some(PARENT_REPLY));
     assert_eq!(HANDLE_DROPS.with(Cell::get),0);
 }}
@@ -779,7 +760,7 @@ fn retained_scope_still_excludes_stale_parent_or_foreign_wait_after_entry(){unsa
             4=>hosted_file_owners::obstruct(2),
             _=>unreachable!(),
         }
-        assert!(hosted_file_owners::retained_entry_file_wait_after(6).is_none());
+        assert!(hosted_file_owners::retained_entry_file_wait().is_none());
         assert_eq!(SCOPED_SENDS.with(Cell::get),0);
         assert_eq!(HANDLE_DROPS.with(Cell::get),0);
     }

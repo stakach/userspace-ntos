@@ -80,7 +80,7 @@ fn a_quarantined_file_pump_is_settlement_progress_and_a_fault_stops_by_name() {
     const SERVICE: &str =
         include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let settle = SERVICE
-        .split_once("unsafe fn settle_one_generic_file_pump_after(")
+        .split_once("unsafe fn settle_one_generic_file_pump(")
         .expect("generic File settlement")
         .1
         .split_once("\n}\n")

@@ -44,8 +44,6 @@ fn item(source: &str, declaration: &str) -> String {
 fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
     let production = [
         item(RECEIVE, "pub(super) unsafe fn drive_running_lane("),
-        item(RECEIVE, "pub(super) enum QueuedSettlement {"),
-        item(RECEIVE, "pub(super) unsafe fn settle_queued_callbacks_before_receive("),
         item(SERVICE, "unsafe fn running_lane_gate("),
         item(SERVICE, "unsafe fn drive_exact_running_start_parent("),
         item(SERVICE, "unsafe fn current_add_device_turn("),
@@ -55,7 +53,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
     .join("\n");
     let gate_loop = [
         item(PUMP, "pub enum RunningLaneGate {"),
-        item(PUMP, "pub fn drive_running_lane_before_idle_receive<L, B>("),
+        item(PUMP, "pub fn drive_running_lane_before_idle_receive<L>("),
     ]
     .join("\n");
     let selection = [
@@ -74,7 +72,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
     ]
     .join("\n");
     let fixture = format!(
-        "{SUPPORT}\nmod nt_user_host {{ pub mod component_pump {{\nuse std::ops::ControlFlow;\n{gate_loop}\n}} }}\n\
+        "{SUPPORT}\nmod nt_user_host {{ pub mod component_pump {{\n{gate_loop}\n}} }}\n\
          mod nt_driver_start {{\nuse crate::PeerRoute;\n{selection}\n}}\n{production}\n{CASES}"
     );
     let directory = std::env::temp_dir().join(format!(
@@ -120,7 +118,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 16 passed"),
+        stdout.contains("test result: ok. 14 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -151,7 +149,7 @@ fn the_running_lane_gate_takes_no_snapshot_of_the_parked_turns() {
         .find("let add_device = current_add_device_turn(turns, prerequisite, handler);")
         .expect("each pass reads the turn as it is now");
     for driver in [
-        "settle_queued_callbacks_before_receive()",
+        "settle_suspended_connect_pumps_with_defer()",
         "drive_exact_running_start_parent(",
         "redrive_flat_root_add_device_selected(",
     ] {
@@ -190,7 +188,7 @@ impl SettlementFault {
     const fn reason(self) -> &'static [u8] { match self {} }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked, Fault(SettlementFault) }
+enum ConnectPumpSettlement { Settled, AwaitingLocalChild, Retained, Blocked, Fault(SettlementFault) }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootAddDeviceOwner { DriverStart(u64) }
 pub struct RootStartPrerequisite;
@@ -227,11 +225,7 @@ struct State {
     /// The owner's AddDevice parent is ready for its retry.
     retry_parent: bool,
     fence: bool,
-    /// What the queued callbacks settle to, and whether that settlement retires the lane.
-    queued: ConnectPumpSettlement,
-    queued_retires_lane: bool,
     connect: ConnectPumpSettlement,
-    queued_settled: bool,
     connect_settled: bool,
     maintenance: Vec<MaintenanceOwner>,
     gui: Vec<GuiCopyoutOwner>,
@@ -241,8 +235,7 @@ struct State {
 }
 static STATE: Mutex<State> = Mutex::new(State {
     running: None, receives: 0, stage: Stage::AddDevice, retry_parent: false, fence: false,
-    queued: ConnectPumpSettlement::Settled, queued_retires_lane: false,
-    connect: ConnectPumpSettlement::Settled, queued_settled: false, connect_settled: false,
+    connect: ConnectPumpSettlement::Settled, connect_settled: false,
     maintenance: Vec::new(), gui: Vec::new(), waits: Vec::new(), effects: Vec::new(),
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -293,9 +286,9 @@ fn print_str(_: &[u8]) {}
 fn print_u64(_: u64) {}
 unsafe fn trace_running_lane_transitions() {}
 
-pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+pub struct Snapshot { pub add_device_exclusive: bool }
 fn parked_turn_snapshot() -> Snapshot {
-    Snapshot { add_device_exclusive: state().fence, queued_callback_exclusive: false }
+    Snapshot { add_device_exclusive: state().fence }
 }
 /// Production: the same reservation ends its turn and lowers the published fence.
 unsafe fn release_root_add_device_turn(
@@ -335,20 +328,6 @@ unsafe fn redrive_flat_root_add_device_selected(_: &mut ExecNtHandler, _: RootAd
     }
 }
 fn print_root_add_device_owner(_: &ExecNtHandler, _: RootAddDeviceOwner) {}
-/// The queue owner's settlement, scripted. A settlement other than `Settled` is logged.
-fn settle_queued_callbacks() -> ConnectPumpSettlement {
-    let mut state = state();
-    let settlement = state.queued;
-    state.queued_settled = settlement == ConnectPumpSettlement::Settled;
-    if settlement != ConnectPumpSettlement::Settled {
-        state.effects.push("settle-queued");
-        if state.queued_retires_lane {
-            state.receives += 1;
-            state.running = None;
-        }
-    }
-    settlement
-}
 #[derive(Clone, Copy)]
 pub struct DeferredRunningLane;
 impl DeferredRunningLane {
@@ -363,19 +342,8 @@ unsafe fn settle_suspended_connect_pumps_with_defer()
     if !state.connect_settled { state.effects.push("settle-connect"); }
     (settlement, None)
 }
-mod loop_receive {
-    pub(crate) use crate::{settle_queued_callbacks_before_receive, QueuedSettlement};
-}
-/// No queued callback here owns a yielded child's running dispatch.
-struct ParkedRootQueuedCallbackPermit;
-impl ParkedRootQueuedCallbackPermit {
-    fn retained() -> Option<Self> { None }
-}
-unsafe fn queued_child_yield_owns_dispatch(_: &ParkedRootQueuedCallbackPermit) -> bool {
-    panic!("no permit is retained")
-}
 fn trace_running_lane_gate(_: &RunningSnapshot, _: u64, _: bool) {}
-fn trace_unreserved_running_start(_: u64, _: u64, _: u64, _: u64) {}
+fn trace_unreserved_running_start(_: u64, _: u64, _: u64) {}
 fn trace_cross_lane_running_start_refusal(_: ConnectPumpSettlement, _: bool, _: u64, _: u64, _: u64) {}
 
 mod ipc_message {
@@ -411,8 +379,8 @@ mod component_resume {
         running: &RunningSnapshot,
     ) -> bool {
         let mut state = state();
-        assert!(state.queued_settled && state.connect_settled,
-            "the gate must first settle both existing lower-level owners");
+        assert!(state.connect_settled,
+            "the gate must first settle the existing lower-level owner");
         let mut exact = state.gui.iter().filter(|owner|
             owner.running.lane == running.lane && owner.running.dispatch == running.dispatch
                 && !owner.fenced);
@@ -433,8 +401,8 @@ mod component_resume {
         running: &RunningSnapshot,
     ) -> bool {
         let mut state = state();
-        assert!(state.queued_settled && state.connect_settled,
-            "the gate must first settle both existing lower-level owners");
+        assert!(state.connect_settled,
+            "the gate must first settle the existing lower-level owner");
         let mut exact = state.maintenance.iter().filter(|owner|
             owner.running.lane == running.lane
                 && owner.running.route == running.route
@@ -513,19 +481,9 @@ struct Outcome {
 }
 
 fn gate(running: RunningSnapshot, retry_parent: bool) -> Outcome {
-    gate_queued(running, retry_parent, ConnectPumpSettlement::Settled, false)
-}
-
-fn gate_queued(
-    running: RunningSnapshot, retry_parent: bool, queued: ConnectPumpSettlement,
-    queued_retires_lane: bool,
-) -> Outcome {
     {
         let mut state = state();
-        state.queued = queued;
-        state.queued_retires_lane = queued_retires_lane;
         state.connect = ConnectPumpSettlement::Settled;
-        state.queued_settled = false;
         state.connect_settled = false;
         state.maintenance.clear();
         state.gui.clear();
@@ -561,25 +519,22 @@ fn named(reason: Option<&'static [u8]>) -> Option<String> {
 }
 
 fn maintenance_gate(
-    owners: &[MaintenanceOwner], queued: ConnectPumpSettlement, connect: ConnectPumpSettlement,
+    owners: &[MaintenanceOwner], connect: ConnectPumpSettlement,
 ) -> Outcome {
-    owned_gate(MAINTENANCE_LANE, owners, &[], queued, connect)
+    owned_gate(MAINTENANCE_LANE, owners, &[], connect)
 }
 
 fn gui_gate(owners: &[GuiCopyoutOwner], connect: ConnectPumpSettlement) -> Outcome {
-    owned_gate(GUI_LANE, &[], owners, ConnectPumpSettlement::Settled, connect)
+    owned_gate(GUI_LANE, &[], owners, connect)
 }
 
 fn owned_gate(
     running: RunningSnapshot, maintenance: &[MaintenanceOwner], gui: &[GuiCopyoutOwner],
-    queued: ConnectPumpSettlement, connect: ConnectPumpSettlement,
+    connect: ConnectPumpSettlement,
 ) -> Outcome {
     {
         let mut state = state();
-        state.queued = queued;
-        state.queued_retires_lane = false;
         state.connect = connect;
-        state.queued_settled = false;
         state.connect_settled = false;
         state.maintenance = maintenance.to_vec();
         state.gui = gui.to_vec();
@@ -623,7 +578,7 @@ fn future_due_post_receive_maintenance_owner_drives_its_running_lane() {
         ..maintenance_owner(MaintenanceWitness::PostReceive) };
     let outcome = maintenance_gate(
         &[foreign_due, maintenance_owner(MaintenanceWitness::PostReceive)],
-        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled,
+        ConnectPumpSettlement::Settled,
     );
     assert_eq!(named(outcome.reason), None);
     assert!(matches!(outcome.flow, ControlFlow::Continue(())));
@@ -634,7 +589,7 @@ fn future_due_post_receive_maintenance_owner_drives_its_running_lane() {
 fn future_due_maintenance_owner_waiting_for_page_drives_its_running_lane() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let outcome = maintenance_gate(&[maintenance_owner(MaintenanceWitness::WaitingForPage)],
-        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+        ConnectPumpSettlement::Settled);
     assert_eq!(named(outcome.reason), None);
     assert!(matches!(outcome.flow, ControlFlow::Continue(())));
     assert_eq!(outcome.effects, ["maintenance-parent"]);
@@ -648,7 +603,7 @@ fn maintenance_owner_for_other_dispatch_or_fenced_witness_never_drives() {
         ..maintenance_owner(MaintenanceWitness::PostReceive)
     };
     let outcome = maintenance_gate(&[foreign, maintenance_owner(MaintenanceWitness::Fenced)],
-        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+        ConnectPumpSettlement::Settled);
     assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
     assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
     assert!(outcome.effects.is_empty());
@@ -660,22 +615,17 @@ fn maintenance_owner_that_makes_no_receive_progress_still_stops_the_root() {
     let owner = MaintenanceOwner { progresses: false,
         ..maintenance_owner(MaintenanceWitness::WaitingForPage) };
     let outcome = maintenance_gate(&[owner],
-        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+        ConnectPumpSettlement::Settled);
     assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
     assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
     assert_eq!(outcome.effects, ["maintenance-parent"], "one attempted owner is not evidence of progress");
 }
 
 #[test]
-fn unsettled_queued_or_connect_owner_defers_even_exact_maintenance() {
+fn an_unsettled_connect_owner_defers_even_exact_maintenance() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     let owner = maintenance_owner(MaintenanceWitness::PostReceive);
-    let queued = maintenance_gate(&[owner],
-        ConnectPumpSettlement::Blocked, ConnectPumpSettlement::Settled);
-    assert_eq!(named(queued.reason).as_deref(), Some("queued-callback-blocked"));
-    assert_eq!(queued.effects, ["settle-queued"]);
-    let connect = maintenance_gate(&[owner],
-        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Retained);
+    let connect = maintenance_gate(&[owner], ConnectPumpSettlement::Retained);
     assert_eq!(named(connect.reason).as_deref(), Some("idle-receive-running-lane"));
     assert_eq!(connect.effects, ["settle-connect"]);
 }
@@ -785,31 +735,5 @@ fn a_lane_no_owner_drives_still_stops_the_root() {
     assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
     assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
     assert_eq!(outcome.turn, Some(OWNER), "an exit changes no turn");
-}
-
-/// A `Blocked` queued settlement is a proven stop. At the queued fence's receive preparation it
-/// is the exit `queued-callback-blocked`; the gate's pass must be the same exit, not an
-/// `idle-receive-running-lane` that names the wrong owner. The source here: a resumed child's
-/// pump came back with a step it does not own, so the row keeps both and settles `Blocked`.
-#[test]
-fn a_blocked_queued_settlement_stops_the_root_with_its_own_reason() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    let outcome = gate_queued(OTHER_LANE, false, ConnectPumpSettlement::Blocked, false);
-    assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
-    assert_eq!(named(outcome.reason).as_deref(), Some("queued-callback-blocked"));
-    assert_eq!(outcome.effects, ["settle-queued"], "nothing runs after a proven stop");
-    assert_eq!(outcome.turn, Some(OWNER), "an exit changes no turn");
-}
-
-/// The same `Blocked` settlement, where the settlement's own progress retired the lane. The
-/// gate then saw an idle root and the receive went ahead: the stop was discarded.
-#[test]
-fn a_blocked_queued_settlement_is_never_discarded() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    let outcome = gate_queued(OTHER_LANE, false, ConnectPumpSettlement::Blocked, true);
-    assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)),
-        "a Blocked settlement never lets the receive go ahead");
-    assert_eq!(named(outcome.reason).as_deref(), Some("queued-callback-blocked"));
-    assert_eq!(outcome.effects, ["settle-queued"]);
 }
 "#;

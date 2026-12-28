@@ -111,13 +111,13 @@ fn a_plain_refusal_is_reserved_first_and_a_plain_fault_stops_the_loop() {
     );
     let file = between(
         SERVICE,
-        "unsafe fn settle_one_generic_file_pump_after(",
+        "unsafe fn settle_one_generic_file_pump(",
         "\nunsafe fn pending_driver_start_redrive_all",
     );
     let latched = file
         .find("plain_file_pump_fault()")
         .expect("the File settlement stops on a latched plain fault");
-    assert!(latched < file.find("returned_hook_pump_ready_after(floor)").unwrap());
+    assert!(latched < file.find("if crate::driver_launch::returned_hook_pump_ready()").unwrap());
 }
 
 const SUPPORT: &str = r#"

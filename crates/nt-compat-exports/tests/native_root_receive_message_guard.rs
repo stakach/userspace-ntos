@@ -9,12 +9,11 @@ use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 
 /// Every service-loop function that returns with the root's next event in the message buffer.
-const ROOT_RECEIVES: [&str; 6] = [
+const ROOT_RECEIVES: [&str; 5] = [
     "receive",
     "reply_receive",
     "reply_receive_observed",
     "wait_retained_settlement",
-    "park_queued_callback_root_receive",
     "park_unsettled",
 ];
 

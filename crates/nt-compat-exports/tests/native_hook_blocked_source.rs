@@ -152,20 +152,18 @@ fn a_blocked_class_or_port_hook_pump_is_not_ready() {
     with_state(Ok(HookPumpState::Blocked));
     *class_sources() = vec![class(27)];
     port_sources().clear();
-    assert!(!returned_hook_pump_ready_after(0), "the class source's quarantined pump");
+    assert!(!returned_hook_pump_ready(), "the class source's quarantined pump");
     class_sources().clear();
     *port_sources() = vec![port(27)];
-    assert!(!returned_hook_pump_ready_after(0), "the port source's quarantined pump");
+    assert!(!returned_hook_pump_ready(), "the port source's quarantined pump");
 }
 
 #[test]
-fn a_returned_hook_pump_is_still_ready_above_its_floor_only() {
+fn a_returned_hook_pump_is_still_ready() {
     with_state(Ok(HookPumpState::Returned));
     *class_sources() = vec![class(27)];
     port_sources().clear();
-    assert!(returned_hook_pump_ready_after(0));
-    assert!(returned_hook_pump_ready_after(26));
-    assert!(!returned_hook_pump_ready_after(27));
+    assert!(returned_hook_pump_ready());
 }
 
 #[test]
@@ -174,7 +172,7 @@ fn suspended_and_pending_hook_pumps_are_not_ready() {
         with_state(Ok(state));
         *class_sources() = vec![class(27)];
         *port_sources() = vec![port(28)];
-        assert!(!returned_hook_pump_ready_after(0), "{state:?}");
+        assert!(!returned_hook_pump_ready(), "{state:?}");
     }
 }
 
@@ -185,7 +183,7 @@ fn a_consumed_unpublished_terminal_is_still_ready() {
     source.pump_return_consumed = true;
     *class_sources() = vec![source];
     port_sources().clear();
-    assert!(returned_hook_pump_ready_after(0));
+    assert!(returned_hook_pump_ready());
 }
 
 #[test]
@@ -193,28 +191,27 @@ fn a_lost_hook_pump_row_is_not_a_ready_pump_the_root_waits_on() {
     with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
     *class_sources() = vec![class(27)];
     port_sources().clear();
-    assert!(!returned_hook_pump_ready_after(0),
+    assert!(!returned_hook_pump_ready(),
         "a lost row is the root's broken invariant, a named stop, never a ready pump (#382 S3c)");
 }
 
 #[test]
-fn a_lost_unconsumed_hook_pump_row_is_a_named_stop_above_its_floor_only() {
+fn a_lost_unconsumed_hook_pump_row_is_a_named_stop() {
     with_state(Err(nt_status::NtStatus::INVALID_HANDLE));
     *class_sources() = vec![class(27)];
     port_sources().clear();
-    assert_eq!(lost_hook_pump_after(0), Some(hosted_file_owners::FilePumpFault::HookRowLost));
-    assert_eq!(lost_hook_pump_after(27), None, "below the floor it belongs to an older parent");
+    assert_eq!(lost_hook_pump(), Some(hosted_file_owners::FilePumpFault::HookRowLost));
     class_sources().clear();
     *port_sources() = vec![port(28)];
-    assert_eq!(lost_hook_pump_after(0), Some(hosted_file_owners::FilePumpFault::HookRowLost));
+    assert_eq!(lost_hook_pump(), Some(hosted_file_owners::FilePumpFault::HookRowLost));
     port_sources()[0].pump_return_consumed = true;
-    assert_eq!(lost_hook_pump_after(0), None, "a consumed return is the source's own");
+    assert_eq!(lost_hook_pump(), None, "a consumed return is the source's own");
     port_sources()[0].pump_return_consumed = false;
     port_sources()[0].quarantine = Some(());
-    assert_eq!(lost_hook_pump_after(0), None, "a quarantined source is not lost");
+    assert_eq!(lost_hook_pump(), None, "a quarantined source is not lost");
     with_state(Ok(HookPumpState::Suspended));
     port_sources()[0].quarantine = None;
-    assert_eq!(lost_hook_pump_after(0), None, "a live row is not lost");
+    assert_eq!(lost_hook_pump(), None, "a live row is not lost");
 }
 
 #[test]
@@ -233,10 +230,10 @@ fn a_source_holding_an_unowned_yield_is_never_a_ready_pump() {
         "no redrive can select a source without a pump key");
     *class_sources() = vec![class_source];
     *port_sources() = vec![port_source];
-    assert!(!returned_hook_pump_ready_after(0),
+    assert!(!returned_hook_pump_ready(),
         "an unowned yield is quarantined on its source, never a ready pump the root waits on");
-    assert!(!hook_source_unsettled_after(0));
-    assert_eq!(lost_hook_pump_after(0), None, "the source owns its yield: it is not lost");
+    assert!(!hook_source_unsettled());
+    assert_eq!(lost_hook_pump(), None, "the source owns its yield: it is not lost");
 }
 
 #[test]
@@ -250,9 +247,9 @@ fn a_quarantined_consumed_source_is_neither_ready_nor_unsettled() {
     port_source.quarantine = Some(());
     *class_sources() = vec![class_source];
     *port_sources() = vec![port_source];
-    assert!(!returned_hook_pump_ready_after(0),
+    assert!(!returned_hook_pump_ready(),
         "a quarantined source holds its consumed return for good: no redrive can publish it");
-    assert!(!hook_source_unsettled_after(0),
+    assert!(!hook_source_unsettled(),
         "a quarantined source must not park the root on it");
 }
 "#;
@@ -279,16 +276,16 @@ fn a_taken_hook_return_is_owned_by_its_source_before_any_check() {
     const SERVICE: &str =
         include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let settle = SERVICE
-        .split_once("unsafe fn settle_one_generic_file_pump_after(")
+        .split_once("unsafe fn settle_one_generic_file_pump(")
         .expect("File settlement")
         .1
         .split_once("\nunsafe fn pending_driver_start_redrive_all")
         .expect("File settlement boundary")
         .0;
     let lost = settle
-        .find("lost_hook_pump_after(floor)")
+        .find("lost_hook_pump()")
         .expect("a lost Hook pump row is a named stop");
-    assert!(lost < settle.find("returned_hook_pump_ready_after(floor)").unwrap());
+    assert!(lost < settle.find("if crate::driver_launch::returned_hook_pump_ready()").unwrap());
 }
 
 #[test]
