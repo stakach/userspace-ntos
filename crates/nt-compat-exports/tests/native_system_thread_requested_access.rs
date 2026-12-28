@@ -50,7 +50,7 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
     let kernel_tag = NATIVE_HANDLE.lines().find(|line| line.starts_with("pub const KERNEL_HANDLE_TAG:")).unwrap();
     let granularity = include_str!("../../nt-process/src/lib.rs").lines()
         .find(|line| line.starts_with("pub const CLIENT_ID_GRANULARITY:")).unwrap();
-    let mut fixture = format!("{granularity}\nmod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{}",
+    let mut fixture = format!("extern crate alloc;\n{granularity}\nmod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{}",
         MESSAGE.split("\n#[cfg(test)]").next().unwrap(), item(LAYOUT, "pub struct ObjectAttributes {"),
         item(LAYOUT, "pub struct ClientId {"),
         SUPPORT.replace("/* attributes */", &system_thread_attributes::policy()).replace("/* client-id codec */", item(NATIVE_HANDLE, "pub fn system_thread_client_id_word(")));

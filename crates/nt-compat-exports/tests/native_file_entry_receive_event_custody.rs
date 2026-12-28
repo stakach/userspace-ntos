@@ -13,7 +13,7 @@ fn item<'a>(source:&'a str,signature:&str)->&'a str{
 #[test]
 fn selected_file_pass_preserves_the_current_event_owner(){
     let mut fixture=String::from(SUPPORT);
-    fixture.push_str("\nmod nt_component_suspension {\n");
+    fixture.push_str("\nextern crate alloc;\nmod nt_component_suspension {\n");
     fixture.push_str(&MESSAGE[..MESSAGE.find("/// A receive observation").unwrap()]);
     fixture.push_str("\n}\n");
     fixture.push_str("\nmod ipc_message { use super::*;\n");

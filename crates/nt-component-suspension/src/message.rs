@@ -1,8 +1,14 @@
 //! Owned x86-64 seL4 receive data, independent of the live IPC buffer and reply ownership.
 
+use alloc::boxed::Box;
+
 /// ABI extent: tag, 120 message words, user data, three cap/badge words, and receive path.
 pub const IPC_BUFFER_WORDS: usize = 128;
 const MESSAGE_WORDS: usize = 120;
+/// Words that travel in registers.
+const REGISTER_WORDS: usize = 4;
+/// Length, extra caps and unwrapped caps in a message tag. The label is above them.
+const TAG_EXTENT: u64 = 0xfff;
 
 #[derive(Clone)]
 pub struct IpcBufferSnapshot {
@@ -43,22 +49,47 @@ pub fn preserving_message_buffer<R>(
 /// A receive observation, not evidence that a Call bound a Reply object. Badge/tag values alone
 /// cannot distinguish a Call, Send, notification, or empty nonblocking receive. Captured cap words
 /// are metadata, not ownership of transferred capabilities. This object has no Drop-side effects.
+///
+/// A held Call is moved and searched many times, and most requests fit in the registers. Only a
+/// message that uses the IPC buffer keeps a copy of it, outside this object.
 #[derive(Clone)]
 pub struct ReceivedMessage {
     badge: u64,
     info: u64,
-    registers: [u64; 4],
-    buffer: IpcBufferSnapshot,
+    registers: [u64; REGISTER_WORDS],
+    buffer: Option<Box<IpcBufferSnapshot>>,
 }
 
 impl ReceivedMessage {
-    pub fn new(badge: u64, info: u64, registers: [u64; 4], buffer: IpcBufferSnapshot) -> Self {
+    pub fn new(
+        badge: u64,
+        info: u64,
+        registers: [u64; REGISTER_WORDS],
+        buffer: IpcBufferSnapshot,
+    ) -> Self {
+        Self::receive(badge, info, registers, |index| buffer.words[index])
+    }
+
+    /// Take a message from the live IPC buffer. The caller must prevent IPC or mutation of the
+    /// buffer meanwhile, and must keep the allocation of a long message for as long as the message.
+    pub fn receive(
+        badge: u64,
+        info: u64,
+        registers: [u64; REGISTER_WORDS],
+        read: impl FnMut(usize) -> u64,
+    ) -> Self {
+        let buffer = Self::uses_buffer(info).then(|| Box::new(IpcBufferSnapshot::capture(read)));
         Self {
             badge,
             info,
             registers,
             buffer,
         }
+    }
+
+    /// Whether the tag tells of words behind the registers, or of capabilities.
+    pub const fn uses_buffer(info: u64) -> bool {
+        info & TAG_EXTENT > REGISTER_WORDS as u64
     }
 
     pub fn badge(&self) -> u64 {
@@ -81,17 +112,19 @@ impl ReceivedMessage {
         if index >= self.message_len()? {
             return None;
         }
-        Some(if index < self.registers.len() {
-            self.registers[index]
-        } else {
-            self.buffer.words[index + 1]
-        })
+        match self.registers.get(index) {
+            Some(word) => Some(*word),
+            None => self.buffer.as_ref().map(|buffer| buffer.words[index + 1]),
+        }
     }
 
     /// Restore the exact buffer, not a normalized message: fast MRs are authoritative registers
     /// and need not have been written into their corresponding IPC-buffer slots by the kernel.
+    /// A message that does not use the buffer changes nothing.
     pub fn restore_buffer(&self, write: impl FnMut(usize, u64)) {
-        self.buffer.restore(write);
+        if let Some(buffer) = &self.buffer {
+            buffer.restore(write);
+        }
     }
 }
 
@@ -174,7 +207,39 @@ mod tests {
             }
             let mut restored = [0; IPC_BUFFER_WORDS];
             message.restore_buffer(|i, word| restored[i] = word);
-            assert_eq!(restored, core::array::from_fn(|i| 1000 + i as u64));
+            let expected = if length > 4 {
+                core::array::from_fn(|i| 1000 + i as u64)
+            } else {
+                [0; IPC_BUFFER_WORDS]
+            };
+            assert_eq!(restored, expected);
         }
+    }
+
+    #[test]
+    fn a_message_in_registers_never_reads_the_buffer() {
+        for length in 0..=4 {
+            let message = ReceivedMessage::receive(7, (0x799 << 12) | length, [1, 2, 3, 4], |_| {
+                panic!("the registers hold the whole message")
+            });
+            assert_eq!(message.word(3), (length == 4).then_some(4));
+            assert_eq!(message.word(4), None);
+        }
+    }
+
+    #[test]
+    fn a_short_message_with_capabilities_keeps_their_words() {
+        for caps in [1 << 7, 1 << 9] {
+            let message = ReceivedMessage::receive(7, caps | 1, [1, 0, 0, 0], |i| 500 + i as u64);
+            let mut restored = [0; IPC_BUFFER_WORDS];
+            message.restore_buffer(|i, word| restored[i] = word);
+            assert_eq!(restored[122], 622);
+        }
+    }
+
+    /// A Call holds up to two messages, and the store moves it several times.
+    #[test]
+    fn a_held_message_is_small() {
+        assert!(core::mem::size_of::<ReceivedMessage>() <= 64);
     }
 }

@@ -48,12 +48,11 @@ pub(crate) unsafe fn capture_received(
 ) -> ReceivedMessage {
     let base = executor::local().ipc_buffer.load(Ordering::Relaxed) as *const u64;
     assert!(!base.is_null(), "receive has no root message buffer");
-    ReceivedMessage::new(
-        badge,
-        info,
-        registers,
-        IpcBufferSnapshot::capture(|index| core::ptr::read_volatile(base.add(index))),
-    )
+    // A held Call can outlive the request that is being served.
+    let _durable = crate::allocator::enter_durable();
+    ReceivedMessage::receive(badge, info, registers, |index| {
+        core::ptr::read_volatile(base.add(index))
+    })
 }
 
 /// Materialize a retained receive for legacy handlers that still read the root IPC bank.
