@@ -6073,6 +6073,18 @@ unsafe fn component_pump_loop(
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 2, status as u32 as u64, cookie, 0, 0);
             continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_FS_CHANGE_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, value) = if msg.mi == ((crate::driver_launch::FSD_SERVICE_FS_CHANGE_LABEL << 12) | 4) {
+                crate::driver_launch::service_hosted_driver_fs_change(
+                    ch, *reply_cap, msg.badge, [msg.m0, msg.m1, msg.m2, msg.m3],
+                )
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, 0)
+            };
+            pump_reply_recv4_into!(ch, *reply_cap, msg, 2, status as u32 as u64, value, 0, 0);
+            continue;
         } else if label == crate::driver_launch::FSD_SERVICE_POFX_LABEL
             && ch.caps.kind == ReqKind::Irp
         {
@@ -7107,7 +7119,7 @@ unsafe fn component_pump_loop(
             && ch.caps.kind == ReqKind::Irp
         {
             let result = crate::driver_launch::service_hosted_provider_export(
-                ch, msg.m0, msg.m1, msg.m2, msg.m3,
+                ch, msg.m0, msg.m1, msg.m2,
             );
             if let Some(result) = result {
                 pump_reply_recv_into!(ch, *reply_cap, msg, 1, result);
@@ -7122,7 +7134,7 @@ unsafe fn component_pump_loop(
             && ch.caps.kind == ReqKind::Irp
         {
             let result = crate::driver_launch::service_hosted_provider_callback(
-                ch, *reply_cap, msg.m0, msg.m1, msg.m2, msg.m3,
+                ch, *reply_cap, msg.m0, msg.m1,
             );
             let Some(result) = result else {
                 outcome.provider_wait_suspended = true;

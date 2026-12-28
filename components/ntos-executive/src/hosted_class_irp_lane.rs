@@ -8,12 +8,15 @@ use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_component_suspension::{peer_registry::PeerRoute, NestedRestoreChain,
     NestedRestoreResultKey};
-use nt_object_manager::hosted_dynamic_type::{DynamicDeleteTicket, DynamicObjectLease};
+use nt_object_manager::hosted_dynamic_type::{DynamicCallbackTicket, DynamicObjectLease};
 use nt_component_suspension::{next_ready_pending_lane, PendingLaneReadiness};
 use core::sync::atomic::AtomicUsize;
 
 const LABEL: u64 = 0x7bd;
-pub(super) const FSD_DISPATCH_DYNAMIC_DELETE: u64 = u64::MAX - 0x7bd;
+/// Calls a routine of a driver's own object type.
+pub(super) const FSD_DISPATCH_DYNAMIC_OBJECT: u64 = u64::MAX - 0x7bd;
+const OBJECT_ARGUMENT_SLOTS: [u64; 4] =
+    [SH_REQ_FILEID, SH_REQ_CONTROL_ID, SH_REQ_FSCTL, SH_REQ_OUTLEN];
 const BANK_OFFSET: u64 = FSD_WORKER_KPCR_OFFSET + 0x1000;
 /// A full SH-layout bank, so a worker's dispatch can hold its device's resource projection.
 const ARG_OFFSET: u64 = BANK_OFFSET + FSD_SHARED_FRAMES * 0x1000;
@@ -119,7 +122,7 @@ struct Lane {
     /// not claim the worker bank; `current_irp` separately owns bank-resident affinity.
     active_irp: Option<u64>,
     startup_dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
-    delete_ticket: Option<DynamicDeleteTicket>,
+    delete_ticket: Option<DynamicCallbackTicket>,
     delete_restore: Option<PendingDeleteRestore>,
     delete_unattributed_result: Option<crate::spawn_hosts::PumpResult>,
     wall: Option<component_scheduler::HostedPumpRestore>,
@@ -1052,7 +1055,7 @@ pub(super) unsafe fn claim_delete(
         || !row.current_irp.admits_new() || row.delete_ticket.is_some()
     { return false; }
     let Some(registry) = hosted_driver_dynamic_type::registry_mut() else { return false; };
-    if registry.take_delete_into(lease, &mut row.delete_ticket).is_err() { return false; }
+    if registry.take_callback_into(lease, &mut row.delete_ticket).is_err() { return false; }
     row.phase = Phase::DeletePrepared;
     true
 }
@@ -1090,9 +1093,12 @@ pub(super) unsafe fn dispatch_callback(
     let Ok(ch) = channel(index, worker, crate::spawn_hosts::InitialAction::ReplyRequest)
     else { return DeleteCallbackProgress::Retained; };
     write_volatile((selection.shared + SH_DRVOBJ) as *mut u64, selection.shared);
-    write_volatile((selection.shared + SH_REQ_MAJOR) as *mut u64, FSD_DISPATCH_DYNAMIC_DELETE);
+    write_volatile((selection.shared + SH_REQ_MAJOR) as *mut u64, FSD_DISPATCH_DYNAMIC_OBJECT);
     write_volatile((selection.shared + SH_REQ_MINOR) as *mut u64, callback);
-    write_volatile((selection.shared + SH_REQ_FILEID) as *mut u64, object);
+    for (slot, argument) in OBJECT_ARGUMENT_SLOTS.iter()
+        .zip(hosted_driver_dynamic_delete::callback_arguments(ticket)) {
+        write_volatile((selection.shared + slot) as *mut u64, argument);
+    }
     write_volatile((selection.shared + SH_REQ_STATUS) as *mut i32, 0);
     write_volatile((selection.shared + SH_REQ_INFO) as *mut u64, 0);
     if instance_domain_identity(inst) != Some((&*core::ptr::addr_of!(LANES))[index].domain)
@@ -1337,7 +1343,7 @@ pub(super) unsafe fn poll_pending_delete(instance_index: usize) -> DeleteCallbac
     }
 }
 
-pub(super) unsafe fn completed_delete_ticket(instance_index: usize) -> Option<DynamicDeleteTicket> {
+pub(super) unsafe fn completed_delete_ticket(instance_index: usize) -> Option<DynamicCallbackTicket> {
     let row = &(&*core::ptr::addr_of!(LANES))[index_for(instance_index)?];
     (row.phase == Phase::DeleteCompleted && row.delete_restore.is_none()
         && row.delete_unattributed_result.is_none()).then_some(row.delete_ticket?)
@@ -1346,7 +1352,7 @@ pub(super) unsafe fn completed_delete_ticket(instance_index: usize) -> Option<Dy
 /// Called only after exact Object Manager retirement. A refused final acknowledgement leaves
 /// the completed ticket in the class lane; pool reuse must not be inferred from a copied cap.
 pub(super) unsafe fn acknowledge_completed_delete(
-    instance_index: usize, ticket: DynamicDeleteTicket,
+    instance_index: usize, ticket: DynamicCallbackTicket,
 ) -> bool {
     let Some(index) = index_for(instance_index) else { return false; };
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
@@ -1537,17 +1543,19 @@ unsafe extern "win64" fn entry(shared: u64) {
 unsafe fn execute(request: &crate::spawn_hosts::DispatchReq) -> (i32, u64) {
     let shared = request.drv;
     if current_component_bank() != Some(shared) { return (STATUS_INVALID_PARAMETER, 0); }
-    if request.sel == FSD_DISPATCH_DYNAMIC_DELETE {
+    if request.sel == FSD_DISPATCH_DYNAMIC_OBJECT {
         let callback = read_volatile((shared + SH_REQ_MINOR) as *const u64);
-        let object = read_volatile((shared + SH_REQ_FILEID) as *const u64);
-        if callback == 0 || object == 0 { return (STATUS_INVALID_PARAMETER, 0); }
+        if callback == 0 { return (STATUS_INVALID_PARAMETER, 0); }
         let Some(jb) = current_jump_buffer() else { return (STATUS_INVALID_HANDLE, 0); };
         let boundary = read_volatile((FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL16_VA) as *const u64);
         if boundary == 0 { return (STATUS_INVALID_DEVICE_REQUEST, 0); }
         write_volatile(jb, 0);
         write_volatile(jb.add(1), 0);
         write_volatile(jb.add(2), 0);
-        let args = [object, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut args = [0u64; 12];
+        for (argument, slot) in args.iter_mut().zip(OBJECT_ARGUMENT_SLOTS) {
+            *argument = read_volatile((shared + slot) as *const u64);
+        }
         fsd_guarded_call_vector(callback, args.as_ptr(), 12, jb, boundary);
         if read_volatile(jb.add(2)) != 0 { return (STATUS_UNSUCCESSFUL, 0); }
         return (STATUS_SUCCESS, 0);

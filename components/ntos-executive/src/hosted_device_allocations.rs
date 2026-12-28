@@ -1637,6 +1637,8 @@ pub(super) fn publish_registration(
 pub(super) enum DeviceListOwner {
     Linked,
     Unlinked,
+    /// Another driver's device. Its copied DRIVER_OBJECT has no device list to unlink from.
+    Foreign,
 }
 
 pub(super) unsafe fn stage_device_projection(
@@ -1670,7 +1672,8 @@ pub(super) unsafe fn stage_device_projection(
     }
     if (list_owner == DeviceListOwner::Linked && driver_object == 0)
         || (list_owner == DeviceListOwner::Unlinked
-            && (driver_object != 0 || next_device != 0)) {
+            && (driver_object != 0 || next_device != 0))
+        || (list_owner == DeviceListOwner::Foreign && (driver_object == 0 || next_device != 0)) {
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
     // The executive allocates the VPB while holding the authenticated provider pool lock.
@@ -1697,7 +1700,8 @@ pub(super) unsafe fn stage_device_projection(
         }
         Some(vpb)
     } else { None };
-    rows()[row_index].staged_driver_object = Some(driver_object);
+    rows()[row_index].staged_driver_object =
+        Some(if list_owner == DeviceListOwner::Foreign { 0 } else { driver_object });
     rows()[row_index].owned_vpb = owned_vpb;
     if let Some(vpb) = owned_vpb {
         write_unaligned((exec - 8 + 0x38) as *mut u64, vpb.component_address);

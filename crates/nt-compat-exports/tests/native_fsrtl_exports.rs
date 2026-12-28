@@ -29,6 +29,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_fsrtl_filter.rs"),
     ),
     (
+        "hosted_driver_fs_change",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_fs_change.rs"),
+    ),
+    (
         "hosted_driver_requestor_session",
         include_str!("../../../components/ntos-executive/src/hosted_driver_requestor_session.rs"),
     ),
@@ -74,6 +78,8 @@ const IMPORTED: &[&str] = &[
     "IoGetLowerDeviceObject",
     "IoGetRequestorSessionId",
     "IoGetTopLevelIrp",
+    "IoRegisterFsRegistrationChange",
+    "IoUnregisterFsRegistrationChange",
     "MmGetSystemRoutineAddress",
     "MmHighestUserAddress",
     "ObCloseHandle",

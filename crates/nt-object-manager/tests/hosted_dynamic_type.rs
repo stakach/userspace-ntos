@@ -20,6 +20,7 @@ fn dxgk_type(delete_procedure: u64) -> DynamicTypeDefinition {
     DynamicTypeDefinition {
         name: "DxgkSharedResource".encode_utf16().collect(),
         delete_procedure,
+        close_procedure: 0,
         invalid_attributes: 0x100, // OBJ_OPENLINK
         generic_mapping: [0x20000, 0x20001, 0x20000, 0x1F0001],
         valid_access_mask: 0x1F0001,
@@ -66,15 +67,15 @@ fn deletion_is_one_shot_and_keeps_callback_owner_live_until_completion() {
     let ty = registry.register(owner, dxgk_type(callback)).unwrap();
     let object = registry.publish_object(ty, 0xFFFF_9000_0000_1000).unwrap();
     registry.fail_insert(object).unwrap();
-    let ticket = registry.take_delete(object).unwrap();
+    let ticket = registry.take_callback(object).unwrap();
 
     assert_eq!(ticket.owner, owner);
     assert_eq!(ticket.callback, callback);
     assert_eq!(ticket.object, 0xFFFF_9000_0000_1000);
-    assert!(registry.take_delete(object).is_none());
+    assert!(registry.take_callback(object).is_none());
     assert!(registry.blocks_owner_retirement(owner));
-    registry.complete_delete(ticket).unwrap();
-    assert!(registry.complete_delete(ticket).is_err());
+    registry.complete_callback(ticket).unwrap();
+    assert!(registry.complete_callback(ticket).is_err());
     // ObCreateObjectType has no corresponding unregister; the type's callback still owns the image.
     assert!(registry.blocks_owner_retirement(owner));
 }

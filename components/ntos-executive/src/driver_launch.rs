@@ -58,6 +58,9 @@ pub(crate) unsafe fn stage_registry_boot_driver_sources(
 mod hosted_dxg_registration;
 #[path = "hosted_ndis_send_shadow.rs"]
 mod hosted_ndis_send_shadow;
+#[path = "hosted_provider_call_frame.rs"]
+mod hosted_provider_call_frame;
+use hosted_provider_call_frame::ProviderCallFrame;
 #[path = "hosted_provider_export_lane.rs"]
 pub(crate) mod hosted_provider_export_lane;
 pub(super) use hosted_dxg_registration::bridge_dxg_registration_entry;
@@ -237,6 +240,7 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
+        .saturating_add(hosted_driver_fs_change::redrive())
         .saturating_add(hosted_volume_mount::redrive())
         .saturating_add(hosted_drive_letter::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
@@ -247,6 +251,7 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
         hosted_driver_pnp_notification::ready_identity(),
+        hosted_driver_fs_change::ready_identity(),
         hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
@@ -827,6 +832,8 @@ mod hosted_driver_top_level_irp;
 mod hosted_driver_transactions;
 #[path = "hosted_driver_object_handle.rs"]
 mod hosted_driver_object_handle;
+#[path = "hosted_driver_fs_change.rs"]
+mod hosted_driver_fs_change;
 #[path = "hosted_driver_fsrtl_filter.rs"]
 mod hosted_driver_fsrtl_filter;
 #[path = "hosted_driver_requestor_session.rs"]
@@ -1008,6 +1015,7 @@ mod hosted_driver_client_security;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
+pub(crate) use hosted_driver_fs_change::service as service_hosted_driver_fs_change;
 pub(crate) use hosted_driver_guarded_mutex::service as service_hosted_driver_guarded_mutex;
 pub(crate) use hosted_driver_pofx::service as service_hosted_driver_pofx;
 pub(crate) use hosted_driver_power_setting::service as service_hosted_driver_power_setting;
@@ -1692,17 +1700,15 @@ pub const SH_HANDOFF_ARENA_BASE: u64 = SH_RESOURCE_ADDRESS_RECORDS
 pub const SH_HANDOFF_ARENA_LIMIT: u64 = FSD_SHARED_FRAMES * 0x1000;
 pub const SH_DLL_INITIALIZE_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in: DllInitialize routines
 pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 = hosted_dependency_initialize::ARENA_BYTES;
-pub const SH_PROVIDER_EXPORT_ARG2: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: captured r8
-pub const SH_PROVIDER_EXPORT_ARG3: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x08; // in: captured r9
-pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x10; // in: dependent stack
-pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x18; // in: stack args
+pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: dependent stack
+pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + 0x08; // in: stack args
 pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 = 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BASE: u64 =
     SH_PROVIDER_EXPORT_STACK_BASE + SH_PROVIDER_EXPORT_STACK_QWORDS * 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BYTES: u64 = 0x800;
 pub const SH_PROVIDER_EXPORT_SCRATCH_BYTES: u64 =
-    0x18 + SH_PROVIDER_EXPORT_STACK_QWORDS * 8 + SH_PROVIDER_EXPORT_MARSHAL_BYTES;
-pub const SH_WORK_QUEUE_BASE: u64 = SH_PROVIDER_EXPORT_ARG2 + SH_PROVIDER_EXPORT_SCRATCH_BYTES; // in/out: queued Ex/Io work items
+    0x08 + SH_PROVIDER_EXPORT_STACK_QWORDS * 8 + SH_PROVIDER_EXPORT_MARSHAL_BYTES;
+pub const SH_WORK_QUEUE_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + SH_PROVIDER_EXPORT_SCRATCH_BYTES; // in/out: queued Ex/Io work items
 pub const SH_WORK_QUEUE_DROPS: u64 = SH_WORK_QUEUE_BASE + 0x10;
 pub const SH_WORK_QUEUE_DRAINED: u64 = SH_WORK_QUEUE_DROPS + 0x08;
 pub const SH_WORK_QUEUE_ENTRIES: u64 = SH_WORK_QUEUE_BASE + 0x20;
@@ -1722,7 +1728,7 @@ pub const SH_DMA_ALLOC_RECORDS: u64 =
 pub const SH_DMA_ALLOC_RECORD_LIMIT: u64 = SH_HANDOFF_ARENA_LIMIT;
 const _: () = assert!(SH_DMA_ALLOC_RECORDS > SH_HOSTED_CURRENT_IRQL);
 const _: () = assert!(SH_VIDEO_HW_START_IO_CALLS + 8 <= SH_HANDOFF_ARENA_BASE);
-const _: () = assert!(SH_PROVIDER_EXPORT_ARG2 <= SH_HANDOFF_ARENA_LIMIT);
+const _: () = assert!(SH_PROVIDER_EXPORT_CALLER_RSP <= SH_HANDOFF_ARENA_LIMIT);
 const _: () = assert!(SH_WORK_QUEUE_BASE >= SH_PROVIDER_EXPORT_MARSHAL_BASE);
 const _: () = assert!(
     SH_WORK_QUEUE_ENTRIES + SH_WORK_QUEUE_CAPACITY * SH_WORK_QUEUE_ENTRY_SIZE
@@ -1956,6 +1962,7 @@ pub const FSD_SERVICE_CONNECT_FORWARD_LABEL: u64 = 0x7A7;
 pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
 pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
+pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2032,6 +2039,7 @@ const _: () = {
         FSD_SERVICE_GOP_QUERY_LABEL,
         FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL,
         FSD_SERVICE_PNP_NOTIFICATION_LABEL,
+        FSD_SERVICE_FS_CHANGE_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -2099,6 +2107,7 @@ pub const FSD_DISPATCH_DRAIN_FILE_RETIREMENTS: u64 = u64::MAX - 0x781;
 pub const FSD_DISPATCH_DRIVER_REINIT: u64 = u64::MAX - 0x782;
 pub const FSD_DISPATCH_BOOT_DRIVER_REINIT: u64 = u64::MAX - 0x787;
 pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
+pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -35402,35 +35411,20 @@ pub(crate) unsafe fn service_hosted_provider_export(
     dependent_channel: &crate::spawn_hosts::PumpChannel,
     provider_export_rva: u64,
     provider_publication_cookie: u64,
-    arg0: u64,
-    arg1: u64,
+    frame: u64,
 ) -> Option<u64> {
-    if hosted_provider_call_instance(dependent_channel.shared_va).is_none() {
+    let Some((instance, inst)) = hosted_provider_call_instance(dependent_channel.shared_va) else {
         return Some(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
-    }
-    let caller_rsp =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_CALLER_RSP) as *const u64);
-    let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
-    args[0] = arg0;
-    args[1] = arg1;
-    args[2] =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_ARG2) as *const u64);
-    args[3] =
-        read_volatile((dependent_channel.shared_va + SH_PROVIDER_EXPORT_ARG3) as *const u64);
-    let mut stack_index = 0u64;
-    while stack_index < SH_PROVIDER_EXPORT_STACK_QWORDS {
-        args[4 + stack_index as usize] = read_volatile(
-            (dependent_channel.shared_va + SH_PROVIDER_EXPORT_STACK_BASE + stack_index * 8)
-                as *const u64,
-        );
-        stack_index += 1;
-    }
+    };
+    let Some(frame) = ProviderCallFrame::read(dependent_channel, instance, inst, frame) else {
+        return Some(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+    };
     service_hosted_provider_export_explicit(
         dependent_channel,
         provider_export_rva,
         provider_publication_cookie,
-        caller_rsp,
-        args,
+        frame.caller_rsp,
+        frame.arguments,
     )
 }
 
@@ -38946,30 +38940,19 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     provider_channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
     callback_cookie: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
+    frame: u64,
 ) -> Option<u64> {
-    let Some((provider_instance, _)) = hosted_provider_call_instance(provider_channel.shared_va)
+    let Some((provider_instance, inst)) = hosted_provider_call_instance(provider_channel.shared_va)
     else {
         return Some(hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY));
     };
+    let Some(frame) = ProviderCallFrame::read(provider_channel, provider_instance, inst, frame)
+    else {
+        return Some(hosted_provider_callback_failure(STATUS_INVALID_PARAMETER));
+    };
     let source = hosted_provider_call_source(provider_channel, provider_instance);
-    let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
-    args[0] = arg0;
-    args[1] = arg1;
-    args[2] = arg2;
-    args[3] = read_volatile((provider_channel.shared_va + SH_PROVIDER_EXPORT_ARG3) as *const u64);
-    let mut stack_index = 0usize;
-    while stack_index < PROVIDER_CALLBACK_STACK_QWORDS {
-        args[4 + stack_index] = read_volatile(
-            (provider_channel.shared_va + SH_PROVIDER_EXPORT_STACK_BASE + stack_index as u64 * 8)
-                as *const u64,
-        );
-        stack_index += 1;
-    }
     service_hosted_provider_callback_explicit(
-        provider_channel, reply_cap, callback_cookie, args, source)
+        provider_channel, reply_cap, callback_cookie, frame.arguments, source)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
@@ -40105,6 +40088,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_top_level_irp::bind(reg);
     hosted_driver_transactions::bind(reg);
     hosted_driver_object_handle::bind(reg);
+    hosted_driver_fs_change::bind(reg);
     hosted_driver_fsrtl_filter::bind(reg);
     hosted_driver_requestor_session::bind(reg);
     reg.bind(
@@ -41968,6 +41952,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_PNP_NOTIFICATION {
         return hosted_driver_pnp_notification::component_dispatch();
     }
+    if major == FSD_DISPATCH_FS_CHANGE {
+        return hosted_driver_fs_change::component_dispatch();
+    }
     let request_drv = match read_volatile((FSD_SHARED_VADDR + SH_DRVOBJ) as *const u64) {
         0 => req.drv,
         drv => drv,
@@ -42495,26 +42482,6 @@ unsafe fn capture_hosted_provider_arguments(
     arguments
 }
 
-/// Hand the register and stack arguments that do not fit the Call to the root. It reads them
-/// from the bank of the lane that made the Call, so a dispatch worker must use its own bank.
-unsafe fn publish_hosted_provider_arguments(
-    arguments: &[u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
-    caller_rsp: u64,
-) {
-    let shared = hosted_component_resource_shared_va();
-    write_volatile((shared + SH_PROVIDER_EXPORT_ARG2) as *mut u64, arguments[2]);
-    write_volatile((shared + SH_PROVIDER_EXPORT_ARG3) as *mut u64, arguments[3]);
-    write_volatile((shared + SH_PROVIDER_EXPORT_CALLER_RSP) as *mut u64, caller_rsp);
-    let mut index = 0usize;
-    while index < SH_PROVIDER_EXPORT_STACK_QWORDS as usize {
-        write_volatile(
-            (shared + SH_PROVIDER_EXPORT_STACK_BASE + index as u64 * 8) as *mut u64,
-            arguments[4 + index],
-        );
-        index += 1;
-    }
-}
-
 #[no_mangle]
 extern "win64" fn s_hosted_provider_export_gate_body(
     provider_export_rva: u64,
@@ -42554,13 +42521,13 @@ extern "win64" fn s_hosted_provider_export_gate_body(
             }
             return result.values[0];
         }
-        publish_hosted_provider_arguments(&arguments, caller_rsp);
+        let frame = ProviderCallFrame { arguments, caller_rsp };
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
             provider_export_rva,
             provider_publication_cookie,
-            arg0,
-            arg1,
+            core::ptr::addr_of!(frame) as u64,
+            0,
         );
         while result == FSD_DISPATCH_LABEL {
             component_dispatch_provider_callback_wait_request();
@@ -42610,13 +42577,13 @@ extern "win64" fn s_hosted_provider_callback_gate_body(
             }
             return result.values[0];
         }
-        publish_hosted_provider_arguments(&arguments, caller_rsp);
+        let frame = ProviderCallFrame { arguments, caller_rsp };
         let (_label, mut result, _, _, _) = call_on4(
             (FSD_SERVICE_PROVIDER_CALLBACK_LABEL << 12) | 4,
             callback_cookie,
-            arg0,
-            arg1,
-            arg2,
+            core::ptr::addr_of!(frame) as u64,
+            0,
+            0,
         );
         while result == FSD_DISPATCH_LABEL {
             component_dispatch_provider_callback_wait_request();
@@ -71242,6 +71209,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             hosted_device_property_transfers_mut().remove_domain(domain);
             hosted_driver_device_interfaces::retire_domain(domain);
             hosted_driver_pnp_notification::retire_domain(domain);
+            io_manager_mut().retire_file_system_notifications(domain);
             hosted_driver_pofx::retire_domain(domain);
             hosted_driver_kmutex::retire_domain(domain);
             hosted_driver_guarded_mutex::retire_domain(domain);

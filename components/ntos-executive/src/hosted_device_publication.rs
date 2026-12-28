@@ -35,6 +35,17 @@ pub(super) fn register_unlinked_hosted_device_projection(
         hosted_device_allocations::DeviceListOwner::Unlinked)
 }
 
+/// Bind a driver's copy of a device that another driver owns.
+pub(super) fn register_foreign_hosted_device_projection(
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    address: u64,
+    device: nt_io_manager::DeviceId,
+) -> Result<nt_io_manager::HostedDevicePointerRegistration, ProjectionPublicationError> {
+    register_with_list_owner(inst, domain, address, device,
+        hosted_device_allocations::DeviceListOwner::Foreign)
+}
+
 fn register_with_list_owner(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
@@ -62,7 +73,7 @@ fn register_with_list_owner(
     // Bus-created unlinked PDO projections deliberately use FILE_DEVICE_UNKNOWN even when
     // their canonical Device record has a more specific class. IoCreateDevice's linked FDO
     // must still match the caller-supplied type captured by the canonical operation.
-    let device_type = if list_owner == hosted_device_allocations::DeviceListOwner::Linked {
+    let device_type = if list_owner != hosted_device_allocations::DeviceListOwner::Unlinked {
         io_manager_mut().device(device)
             .ok_or(ProjectionPublicationError { status: nt_status::NtStatus::INVALID_HANDLE,
                 retained: true, accepted: None, cleanup_unbound: !existing })?.device_type.0

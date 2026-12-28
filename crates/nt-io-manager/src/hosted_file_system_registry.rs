@@ -85,7 +85,12 @@ impl<P> IoManager<P> {
             .rows
             .try_reserve(1)
             .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
-        let reference = self.retain_device_reference(pointer.device_id())?;
+        let mut reference = self.retain_device_reference(pointer.device_id())?;
+        if let Err(status) = self.announce_file_system(pointer.device_id(), true) {
+            self.release_device_reference(&mut reference)
+                .expect("the new registration owns its device reference");
+            return Err(status);
+        }
         let index = if low_priority {
             self.hosted_file_systems
                 .rows
@@ -140,6 +145,7 @@ impl<P> IoManager<P> {
             .operations
             .checked_add(1)
             .ok_or(NtStatus::INSUFFICIENT_RESOURCES)?;
+        self.announce_file_system(pointer.device_id(), false)?;
         let mut registration = self.hosted_file_systems.rows.remove(index);
         if let Err(status) = self.release_device_reference(&mut registration.reference) {
             self.hosted_file_systems.rows.insert(index, registration);
