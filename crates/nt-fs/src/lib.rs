@@ -25,6 +25,7 @@ mod fat_directory_walk;
 mod fat_path_lookup;
 mod fat_path_lookup_census;
 mod fat_directory_lookup;
+mod cluster_runs;
 mod fat_range_lookup;
 mod fat_overlay_prepare;
 mod fat_range_cursor;

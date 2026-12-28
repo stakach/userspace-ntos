@@ -20,7 +20,6 @@ use nt_user_host::entered_spawn_abort::{AbortPhase, AliasFailure, EnteredSpawnAb
 const RESOURCES: u32 = nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
 const NOT_READY: u32 = 0xc000_00a3;
 const RETRY_DELAY: u64 = 1_000_000;
-const WINDOW: usize = 32 * 1024;
 /// Phases one root turn may advance before other owners get their turn.
 const TURN_STEPS: usize = 8;
 
@@ -207,7 +206,8 @@ pub(crate) unsafe fn submit_routed_process_image(
     let capture = Capture { caller, logical, requestor, parent, parent_pid, view: Some(view),
         create, desired_access, output, previous_mode,
         file, device, file_context, origin_driver };
-    let read = match ImageRead::new((area, lease), extent, WINDOW, capture) {
+    let read = match ImageRead::new((area, lease), extent,
+        nt_memory_manager::routed_image_read::MAX_IMAGE_READ_WINDOW, capture) {
         Ok(read) => read,
         Err(mut capture) => {
             release_capture(handler, &mut capture);
@@ -732,18 +732,17 @@ unsafe fn advance_read(work: &mut Work) -> Step {
         work.phase = Phase::RevokeReply;
         return Step::Progress;
     }
-    if let Some((key, offset, remaining)) = read.copy_position() {
-        let mut bytes = [0u8; 4096];
-        let limit = remaining.min(bytes.len());
+    if let Some((key, offset, target)) = read.copy_target() {
+        let limit = target.len();
         let copied = match completion_retry::step(driver_launch::copy_completed_irp_output_exact(
-            key, offset as u64, &mut bytes[..limit]))
+            key, offset as u64, target))
         {
             CompletionStep::Done(copied) if copied != 0 && copied <= limit => copied,
             CompletionStep::Done(_) => { assert!(read.fail_copy(key, nt_memory_manager::routed_image_read::STATUS_IO_DEVICE_ERROR)); return Step::Progress; }
             CompletionStep::Retry => return Step::Wait,
             CompletionStep::Failed(status) => { assert!(read.fail_copy(key, status)); return Step::Progress; }
         };
-        if !read.copy_fragment(key, offset, &bytes[..copied]) {
+        if !read.copied(key, offset, copied) {
             read.quarantine();
             work.phase = Phase::Indeterminate;
         }

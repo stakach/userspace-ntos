@@ -125,7 +125,7 @@ fn root_never_yield_spins_on_a_component_pool_lock() {
     // The only waiting acquisition of the shared word is the component's own view.
     let waiting: Vec<_> = functions.0.iter()
         .filter(|(_, _, effects)| effects.paths.iter().any(|path| path == "COMPONENT_POOL_LOCK_OFF")
-            && (effects.loops != 0 || effects.calls.iter().any(|name| name == "yield_now")))
+            && (effects.loops != 0 || effects.paths.iter().any(|name| name == "yield_now")))
         .map(|(file, name, _)| format!("{file}:{name}"))
         .collect();
     assert_eq!(waiting, ["hosted_pool_lock.rs:component_pool_lock"],

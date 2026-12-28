@@ -32,7 +32,8 @@ fn pending_windows_require_exact_copy_and_ack_before_advancing() {
 
 #[test]
 fn process_sized_snapshot_advances_only_after_each_pending_window_ack() {
-    const EXTENT: usize = 197_632;
+    // The shipped cmd.exe. In 32 KB windows it took fifty reads one after the other (#620).
+    const EXTENT: usize = 1_609_216;
     let mut read = RoutedImageRead::<_, u64, _>::new(
         (17, 29), EXTENT as u64, MAX_IMAGE_READ_WINDOW,
         String::from("exact Section and File owner"),
@@ -45,8 +46,11 @@ fn process_sized_snapshot_advances_only_after_each_pending_window_ack() {
         assert_eq!(window.length, (EXTENT - offset).min(MAX_IMAGE_READ_WINDOW));
         assert!(read.bind_pending(key));
         assert!(read.terminal(key, 0, window.length as u64));
-        let bytes = vec![(key & 0xff) as u8; window.length];
-        assert!(read.copy_fragment(key, 0, &bytes));
+        let (irp, from, target) = read.copy_target().unwrap();
+        assert_eq!((irp, from, target.len()), (key, 0, window.length), "one copy per window");
+        target.fill((key & 0xff) as u8);
+        assert!(!read.copied(key + 1, 0, window.length));
+        assert!(read.copied(key, 0, window.length));
         assert_eq!(read.acknowledgment_key(), Some(key));
         assert!(read.enter_window().is_none(), "next window waits for provider ACK");
         read = read.into_terminal().err().expect("source owner cannot publish before ACK");
@@ -55,13 +59,32 @@ fn process_sized_snapshot_advances_only_after_each_pending_window_ack() {
         offset += window.length;
         key += 1;
     }
-    assert_eq!(key, 107, "197632 bytes require seven bounded reads");
+    assert_eq!(key, 107, "seven bounded reads");
     let (owner, bytes) = read.into_terminal().ok().unwrap();
     assert_eq!(owner, "exact Section and File owner");
     let bytes = bytes.unwrap();
     assert_eq!(bytes.len(), EXTENT);
     assert_eq!(&bytes[..MAX_IMAGE_READ_WINDOW], &[100u8; MAX_IMAGE_READ_WINDOW]);
-    assert_eq!(&bytes[6 * MAX_IMAGE_READ_WINDOW..], &[106u8; 1024]);
+    assert_eq!(&bytes[6 * MAX_IMAGE_READ_WINDOW..], &[106u8; EXTENT - 6 * MAX_IMAGE_READ_WINDOW]);
+}
+
+/// A backend may hand over less than was asked for.
+#[test]
+fn a_copy_into_the_image_goes_on_where_the_last_one_ended() {
+    let mut read = RoutedImageRead::<_, u64, _>::new(17, 6, 6, 99u32).unwrap();
+    assert!(read.copy_target().is_none());
+    read.enter_window().unwrap();
+    assert!(read.bind_pending(41) && read.terminal(41, 0, 6));
+    let (_, _, target) = read.copy_target().unwrap();
+    target[..4].copy_from_slice(b"abcd");
+    assert!(!read.copied(41, 0, 0) && !read.copied(41, 0, 7) && !read.copied(41, 1, 4));
+    assert!(read.copied(41, 0, 4));
+    let (key, offset, target) = read.copy_target().unwrap();
+    assert_eq!((key, offset, target.len()), (41, 4, 2));
+    target.copy_from_slice(b"ef");
+    assert!(read.copied(41, 4, 2));
+    assert!(read.copy_target().is_none() && read.acknowledge(41));
+    assert_eq!(read.into_terminal().ok().unwrap().1.unwrap(), b"abcdef");
 }
 
 #[test]

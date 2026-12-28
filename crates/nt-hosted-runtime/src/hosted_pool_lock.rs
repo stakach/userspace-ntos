@@ -57,6 +57,31 @@ pub fn try_acquire_hosted_pool_lock(
         .map_err(|word| HostedPoolLockHolder::decode(word).unwrap_or(HostedPoolLockHolder::Unknown(word)))
 }
 
+/// The request of a waiting component thread that root give one turn to the thread on whose stack
+/// the given address lies. It has no other effect. An operation of the source-IRP label, which
+/// both ordinary and interrupt lanes can call.
+pub const LET_HOLDER_RUN: u64 = 22;
+
+/// A component thread's own acquisition. Yielding only reaches threads of the waiter's priority,
+/// and a holder can have a lower one: an interrupt lane runs above the driver's other threads,
+/// and a driver can raise a thread itself. `run_holder` therefore asks root to run the holder,
+/// which the word names by its stack pointer.
+pub fn acquire_as_component(
+    lock: &AtomicU64,
+    waiter: HostedPoolLockHolder,
+    mut yield_now: impl FnMut(),
+    mut run_holder: impl FnMut(u64),
+) {
+    while let Err(holder) = try_acquire_hosted_pool_lock(lock, waiter) {
+        yield_now();
+        if let HostedPoolLockHolder::Component { stack_pointer } = holder {
+            if lock.load(Ordering::Relaxed) == holder.word() {
+                run_holder(stack_pointer);
+            }
+        }
+    }
+}
+
 /// Dispatches of a contended lock's holders before root gives up on one admission.
 pub const ROOT_POOL_HANDOFF_ROUNDS: usize = 8;
 

@@ -3132,6 +3132,10 @@ pub(super) fn service(
         return (STATUS_INVALID_HANDLE, 0, 0);
     }
     match op {
+        nt_hosted_runtime::LET_HOLDER_RUN if bytes == 0 && stack_count == 0 => {
+            unsafe { hosted_pool_lock::let_holder_run(inst, component_address) };
+            (STATUS_SUCCESS, 0, 0)
+        }
         QUERY_REQUESTOR_PROCESS if stack_count == 0 => {
             if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {
                 return (STATUS_INVALID_HANDLE, 0, 0);
