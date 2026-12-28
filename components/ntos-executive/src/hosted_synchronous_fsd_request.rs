@@ -1,4 +1,5 @@
-//! Native `IoBuildSynchronousFsdRequest` materialization for hosted drivers.
+//! Native `IoBuildSynchronousFsdRequest` and `IoBuildAsynchronousFsdRequest` materialization for
+//! hosted drivers.
 //!
 //! The shared planner owns WDM layout policy. This adapter owns component-pool
 //! allocations and transfers them to the registered source IRP only after the
@@ -54,7 +55,7 @@ impl UnpublishedRequest {
         self.mdl_locked
     }
 
-    unsafe fn publish(mut self, plan: KernelBuiltIrpPlan, event: u64, iosb: u64) -> u64 {
+    unsafe fn write_header(&self, plan: &KernelBuiltIrpPlan, event: u64, iosb: u64) {
         write_unaligned((self.irp + 0x08) as *mut u64, self.mdl);
         write_unaligned((self.irp + 0x10) as *mut u32, plan.irp_flags);
         write_unaligned((self.irp + 0x18) as *mut u64, self.system_buffer);
@@ -62,6 +63,17 @@ impl UnpublishedRequest {
         write_unaligned((self.irp + 0x50) as *mut u64, event);
         write_unaligned((self.irp + 0x70) as *mut u64, plan.user_buffer);
         write_unaligned((self.irp + 0x98) as *mut u64, s_current_thread());
+    }
+
+    /// Hand the request and its buffers to the driver, which frees them when it completes.
+    fn release(mut self) -> u64 {
+        self.system_buffer = 0;
+        self.mdl = 0;
+        core::mem::take(&mut self.irp)
+    }
+
+    unsafe fn publish(mut self, plan: KernelBuiltIrpPlan, event: u64, iosb: u64) -> u64 {
+        self.write_header(&plan, event, iosb);
 
         let (label, status, ticket, generation, _) = call_on4(
             (FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
@@ -152,38 +164,64 @@ pub(super) extern "win64" fn build(
     iosb: u64,
 ) -> u64 {
     unsafe {
-        let Ok(major) = u8::try_from(major) else {
-            return 0;
-        };
-        let transfer = matches!(major, major::IRP_MJ_READ | major::IRP_MJ_WRITE);
-        if device == 0
-            || event == 0
-            || iosb == 0
-            || (transfer
-                && (starting_offset == 0
-                    || (length != 0
-                        && (buffer == 0 || buffer.checked_add(u64::from(length)).is_none()))))
-        {
+        if event == 0 || iosb == 0 {
             return 0;
         }
-        let Some((stack_count, device_flags)) = device_contract(device) else {
-            return 0;
-        };
-        let byte_offset = transfer
-            .then(|| read_unaligned(starting_offset as *const u64));
-        let Ok(plan) = plan_synchronous_fsd_request(
-            major,
-            stack_count,
-            device_flags,
-            device,
-            buffer,
-            length,
-            byte_offset,
-        ) else {
-            return 0;
-        };
-        materialize_fsd_plan(plan, event, iosb)
+        plan_fsd_request(major, device, buffer, length, starting_offset)
+            .map_or(0, |plan| materialize_fsd_plan(plan, event, iosb))
     }
+}
+
+/// `PIRP IoBuildAsynchronousFsdRequest(ULONG MajorFunction, PDEVICE_OBJECT, PVOID Buffer, ULONG
+/// Length, PLARGE_INTEGER StartingOffset, PIO_STATUS_BLOCK)`. The I/O manager does not track the
+/// request: the driver's completion routine frees it and its buffers.
+pub(super) extern "win64" fn build_asynchronous(
+    major: u32,
+    device: u64,
+    buffer: u64,
+    length: u32,
+    starting_offset: u64,
+    iosb: u64,
+) -> u64 {
+    unsafe {
+        let Some(plan) = plan_fsd_request(major, device, buffer, length, starting_offset) else {
+            return 0;
+        };
+        let Some(request) = fill_fsd_request(&plan) else { return 0; };
+        request.write_header(&plan, 0, iosb);
+        request.release()
+    }
+}
+
+unsafe fn plan_fsd_request(
+    major: u32,
+    device: u64,
+    buffer: u64,
+    length: u32,
+    starting_offset: u64,
+) -> Option<KernelBuiltIrpPlan> {
+    let major = u8::try_from(major).ok()?;
+    let transfer = matches!(major, major::IRP_MJ_READ | major::IRP_MJ_WRITE);
+    if device == 0
+        || (transfer
+            && (starting_offset == 0
+                || (length != 0
+                    && (buffer == 0 || buffer.checked_add(u64::from(length)).is_none()))))
+    {
+        return None;
+    }
+    let (stack_count, device_flags) = device_contract(device)?;
+    let byte_offset = transfer.then(|| read_unaligned(starting_offset as *const u64));
+    plan_synchronous_fsd_request(
+        major,
+        stack_count,
+        device_flags,
+        device,
+        buffer,
+        length,
+        byte_offset,
+    )
+    .ok()
 }
 
 /// Build a sector read for disk identity/partition inspection. The distinct
@@ -227,9 +265,14 @@ pub(super) unsafe fn build_disk_metadata_write(
 }
 
 unsafe fn materialize_fsd_plan(plan: KernelBuiltIrpPlan, event: u64, iosb: u64) -> u64 {
-    let Some(mut request) = UnpublishedRequest::allocate(plan.stack_count) else { return 0; };
+    fill_fsd_request(&plan).map_or(0, |request| request.publish(plan, event, iosb))
+}
+
+/// Allocate a planned request with its buffer or locked MDL and its first stack location.
+unsafe fn fill_fsd_request(plan: &KernelBuiltIrpPlan) -> Option<UnpublishedRequest> {
+    let mut request = UnpublishedRequest::allocate(plan.stack_count)?;
     if plan.system_buffer_len != 0 {
-        if !request.allocate_system_buffer(plan.system_buffer_len) { return 0; }
+        if !request.allocate_system_buffer(plan.system_buffer_len) { return None; }
         if plan.system_buffer_input_len != 0 {
             core::ptr::copy_nonoverlapping(
                 plan.system_buffer_input as *const u8,
@@ -239,14 +282,14 @@ unsafe fn materialize_fsd_plan(plan: KernelBuiltIrpPlan, event: u64, iosb: u64) 
         }
     }
     if let Some(mdl) = plan.mdl {
-        if !request.allocate_mdl(mdl.buffer, mdl.length, mdl.access) { return 0; }
+        if !request.allocate_mdl(mdl.buffer, mdl.length, mdl.access) { return None; }
     }
     let stack = request.irp + plan.next_stack_offset as u64;
     let stack_bytes = core::slice::from_raw_parts_mut(
         stack as *mut u8, WDM_X64_IO_STACK_LOCATION_SIZE,
     );
-    if write_wdm_io_stack_location(stack_bytes, plan.stack).is_err() { return 0; }
-    request.publish(plan, event, iosb)
+    write_wdm_io_stack_location(stack_bytes, plan.stack).ok()?;
+    Some(request)
 }
 
 /// Build a driver-local device-control IRP with the same source-ledger publication

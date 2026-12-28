@@ -360,7 +360,7 @@ pub fn write_wdm_file_object(
 
 const WDM_X64_FILE_OBJECT_FLAGS_OFFSET: usize = 0x50;
 const WDM_X64_FILE_OBJECT_CURRENT_BYTE_OFFSET_OFFSET: usize = 0x68;
-const FO_SYNCHRONOUS_IO: u32 = 0x0000_0002;
+pub(crate) const FO_SYNCHRONOUS_IO: u32 = 0x0000_0002;
 
 /// The `Parameters.Read/Write.ByteOffset` a driver receives for this FILE_OBJECT: a synchronous
 /// File's file-pointer sentinel becomes its `CurrentByteOffset` (NT5 read.c/write.c).

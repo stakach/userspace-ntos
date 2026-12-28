@@ -20,7 +20,11 @@ fn a_request_survives_the_page_with_every_field() {
         (DriverSecurityOperation::AccessCheck, ProcessorMode::UserMode, Some(&[1u8, 2, 3][..]), None),
         (DriverSecurityOperation::AccessCheck, ProcessorMode::KernelMode, None, None),
         (
-            DriverSecurityOperation::Assign { is_container: true },
+            DriverSecurityOperation::Assign {
+                is_container: true,
+                inheritance: SecurityAssignmentInheritance::Extended { flags: 0x23 },
+                object_type: Some(*b"0123456789abcdef"),
+            },
             ProcessorMode::KernelMode,
             Some(&[9u8; 7][..]),
             Some(&[8u8; 5][..]),
@@ -38,7 +42,11 @@ fn a_request_survives_the_page_with_every_field() {
             None,
         ),
         (
-            DriverSecurityOperation::Assign { is_container: false },
+            DriverSecurityOperation::Assign {
+                is_container: false,
+                inheritance: SecurityAssignmentInheritance::Legacy,
+                object_type: None,
+            },
             ProcessorMode::KernelMode,
             None,
             Some(&[8u8; 5][..]),
@@ -65,8 +73,8 @@ fn a_request_survives_the_page_with_every_field() {
 
 #[test]
 fn a_malformed_or_oversized_request_is_refused() {
-    let mut page = [0u8; 64];
-    assert!(check(Some(&[0; 25])).encode(&mut page).is_none());
+    let mut page = [0u8; 96];
+    assert!(check(Some(&[0; 33])).encode(&mut page).is_none());
     assert!(check(Some(&[])).encode(&mut page).is_none());
     let creator_on_check = DriverSecurityRequest { creator: Some(&[1]), ..check(None) };
     assert!(creator_on_check.encode(&mut page).is_none());

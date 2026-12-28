@@ -232,3 +232,16 @@ fn driver_words_round_trip_through_the_request_contract() {
         }
     }
 }
+
+#[test]
+fn an_operation_is_synchronous_by_its_file_its_api_or_its_paging_flag() {
+    let sync_file = crate::wdm_x64::FO_SYNCHRONOUS_IO;
+    assert!(is_operation_synchronous(0, sync_file));
+    assert!(is_operation_synchronous(IRP_SYNCHRONOUS_API, 0));
+    assert!(is_operation_synchronous(IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO, 0));
+    assert!(!is_operation_synchronous(IRP_NOCACHE, 0));
+    // Asynchronous paging I/O stays asynchronous on a synchronous file.
+    assert!(!is_operation_synchronous(IRP_PAGING_IO, sync_file));
+    // The same bit on a buffered read says where its data goes.
+    assert!(!is_operation_synchronous(IRP_BUFFERED_IO | IRP_INPUT_OPERATION, 0));
+}

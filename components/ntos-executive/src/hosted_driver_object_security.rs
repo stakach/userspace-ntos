@@ -1,4 +1,5 @@
-//! The security-descriptor calls of a driver in its own domain: `SeAssignSecurity`,
+//! The security-descriptor calls of a driver in its own domain: `SeAssignSecurity(Ex)`,
+//! `SeDeassignSecurity`,
 //! `SeAccessCheck`, `SeOpenObjectAuditAlarm`, `SeQuerySecurityDescriptorInfo`,
 //! `SeSetSecurityDescriptorInfo`, `ObSetSecurityObjectByPointer` and the
 //! `Ob…SecurityDescriptor` cache.
@@ -12,7 +13,9 @@ use nt_kernel_abi::security_create_x64::{AccessState, SecuritySubjectContext};
 use nt_security::driver_security_request::{
     used_privilege_set, DriverSecurityOperation, DriverSecurityRequest,
 };
-use nt_security::{GenericMapping, ProcessorMode, FILE_GENERIC_MAPPING};
+use nt_security::{
+    GenericMapping, ProcessorMode, SecurityAssignmentInheritance, FILE_GENERIC_MAPPING,
+};
 
 pub(super) const LABEL: u64 = 0x7DF;
 
@@ -95,6 +98,58 @@ pub(super) extern "win64" fn se_assign_security(
     mapping: u64,
     _pool_type: u32,
 ) -> i32 {
+    let operation = DriverSecurityOperation::Assign {
+        is_container: is_directory != 0,
+        inheritance: SecurityAssignmentInheritance::Legacy,
+        object_type: None,
+    };
+    unsafe { assign(parent, explicit, new_descriptor, operation, subject_context, mapping) }
+}
+
+/// `NTSTATUS SeAssignSecurityEx(ParentDescriptor, ExplicitDescriptor, PSECURITY_DESCRIPTOR
+/// *NewDescriptor, GUID *ObjectType, BOOLEAN IsDirectoryObject, ULONG AutoInheritFlags,
+/// SubjectContext, GenericMapping, POOL_TYPE)`.
+pub(super) extern "win64" fn se_assign_security_ex(
+    parent: u64,
+    explicit: u64,
+    new_descriptor: u64,
+    object_type: u64,
+    is_directory: u8,
+    auto_inherit_flags: u32,
+    subject_context: u64,
+    mapping: u64,
+    _pool_type: u32,
+) -> i32 {
+    let object_type =
+        (object_type != 0).then(|| unsafe { read_unaligned(object_type as *const [u8; 16]) });
+    let operation = DriverSecurityOperation::Assign {
+        is_container: is_directory != 0,
+        inheritance: SecurityAssignmentInheritance::Extended { flags: auto_inherit_flags },
+        object_type,
+    };
+    unsafe { assign(parent, explicit, new_descriptor, operation, subject_context, mapping) }
+}
+
+/// `NTSTATUS SeDeassignSecurity(PSECURITY_DESCRIPTOR *)`: frees what an assignment returned.
+pub(super) extern "win64" fn se_deassign_security(descriptor: u64) -> i32 {
+    unsafe {
+        let assigned = read_unaligned(descriptor as *const u64);
+        write_unaligned(descriptor as *mut u64, 0);
+        if assigned != 0 {
+            pool_free(assigned);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+unsafe fn assign(
+    parent: u64,
+    explicit: u64,
+    new_descriptor: u64,
+    operation: DriverSecurityOperation,
+    subject_context: u64,
+    mapping: u64,
+) -> i32 {
     unsafe {
         let Some(mapping) = read_mapping(mapping).filter(|_| new_descriptor != 0) else {
             return STATUS_INVALID_PARAMETER;
@@ -110,7 +165,7 @@ pub(super) extern "win64" fn se_assign_security(
             let answer = ask(
                 subject_context,
                 &DriverSecurityRequest {
-                    operation: DriverSecurityOperation::Assign { is_container: is_directory != 0 },
+                    operation,
                     mode,
                     desired_access: 0,
                     previously_granted: 0,
@@ -599,7 +654,7 @@ unsafe fn decide(
                 Ok((u32::from(due), Vec::new()))
             }
             DriverSecurityOperation::SetDevice => Err(nt_process::STATUS_INVALID_PARAMETER),
-            DriverSecurityOperation::Assign { is_container } => {
+            DriverSecurityOperation::Assign { is_container, inheritance, object_type } => {
                 let mut audit = nt_security::SecurityAssignmentAudit::default();
                 let assigned = nt_security::assign_object_security_with_audit(
                     &nt_security::ObjectSecurityAssignment {
@@ -615,8 +670,8 @@ unsafe fn decide(
                         mapping: &request.mapping,
                         is_container,
                         mode: request.mode,
-                        object_type: None,
-                        inheritance: nt_security::SecurityAssignmentInheritance::Legacy,
+                        object_type: object_type.as_ref(),
+                        inheritance,
                     },
                     &mut audit,
                 );
