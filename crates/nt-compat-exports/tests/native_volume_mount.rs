@@ -38,6 +38,7 @@ struct World {
     sends: Vec<Send>,
     sent_to: Vec<DeviceId>,
     inputs: Vec<Vec<u8>>,
+    codes: Vec<u32>,
     no_mount_manager: bool,
     arrival_undelivered: bool,
     completed: Option<(DeviceId, Vec<u8>)>,
@@ -165,6 +166,10 @@ mod hosted_file_owners {
         match crate::world(|world| {
             world.sent_to.push(request.device_id);
             world.inputs.push(input.to_vec());
+            let nt_io_manager::IoParameters::DeviceControl(control) = &request.parameters else {
+                panic!("only device controls are sent")
+            };
+            world.codes.push(control.ioctl_code);
             world.sends.remove(0)
         }) {
             crate::Send::Refuse(status) => Err(status),
@@ -292,6 +297,7 @@ unsafe fn bind_boot_volume() {
 #[test]
 fn the_mount_manager_is_told_the_boot_volumes_letter_once_it_knows_the_volume() {
     let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION)),
+        Send::Refuse(NtStatus::DEVICE_BUSY), Send::Return(Vec::new()),
         Send::Refuse(NtStatus::DEVICE_BUSY), Send::Return(Vec::new())]);
     unsafe {
         assert_eq!(hosted_drive_letter::redrive(), 0, "no volume, no letter");
@@ -303,28 +309,33 @@ fn the_mount_manager_is_told_the_boot_volumes_letter_once_it_knows_the_volume() 
         world(|world| world.at_root = true);
         assert_eq!(hosted_drive_letter::redrive(), 0, "a busy driver is asked again");
         assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 0, "busy with the letter it was given");
+        assert_eq!(hosted_drive_letter::redrive(), 1);
         assert_eq!(hosted_drive_letter::redrive(), 0, "told once");
     }
     world(|world| {
-        assert_eq!(world.sent_to, [DeviceId(12), MOUNT_MANAGER, MOUNT_MANAGER]);
+        assert_eq!(world.sent_to, [DeviceId(12), MOUNT_MANAGER, MOUNT_MANAGER, MOUNT_MANAGER, MOUNT_MANAGER]);
         let volume = NtPath::parse_str(r"\Device\HarddiskVolume12").unwrap();
         let request = nt_io_manager::mount_points::drive_letter_request(b'C', &volume).unwrap();
-        assert_eq!(world.inputs[1..], [request.clone(), request]);
+        assert_eq!(world.inputs[1..], [request.clone(), request, Vec::new(), Vec::new()]);
+        // The other volumes get their letters only after the boot volume has its own.
+        assert_eq!(world.codes[1..], [0x006D_C000, 0x006D_C000, 0x006D_C014, 0x006D_C014]);
     });
 }
 
 #[test]
 fn a_letter_request_that_the_driver_keeps_is_followed_to_its_end() {
-    let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION)), Send::Keep]);
+    let _serial = start(vec![Send::Return(gpt(BOOT_PARTITION)), Send::Keep, Send::Return(Vec::new())]);
     unsafe {
         bind_boot_volume();
         assert_eq!(hosted_drive_letter::redrive(), 1);
         assert_eq!(hosted_drive_letter::redrive(), 0, "the driver still has it");
         world(|world| world.completed = Some((MOUNT_MANAGER, Vec::new())));
         assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert_eq!(hosted_drive_letter::redrive(), 1);
         assert_eq!(hosted_drive_letter::redrive(), 0);
     }
-    world(|world| assert_eq!((world.sent_to.len(), world.acks), (2, 1)));
+    world(|world| assert_eq!((world.sent_to.len(), world.acks), (3, 1)));
 }
 
 #[test]
