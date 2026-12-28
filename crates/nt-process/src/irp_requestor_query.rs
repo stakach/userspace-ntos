@@ -7,10 +7,8 @@ use crate::{ProcessManager, STATUS_INVALID_HANDLE};
 pub enum IrpRequestorQuery {
     /// `IoGetRequestorProcess`: its `EPROCESS`, or 0 when the IRP has no requestor.
     Process = 0,
-    /// `IoIs32bitProcess`: 1 for a WOW64 process.
-    Is32Bit = 1,
     /// `IoGetRequestorSessionId`: its session, or [`NO_REQUESTOR_SESSION`] without a requestor.
-    SessionId = 2,
+    SessionId = 1,
 }
 
 /// Not a session number, which is a ULONG.
@@ -20,8 +18,7 @@ impl IrpRequestorQuery {
     pub const fn from_raw(raw: u64) -> Option<Self> {
         match raw {
             0 => Some(Self::Process),
-            1 => Some(Self::Is32Bit),
-            2 => Some(Self::SessionId),
+            1 => Some(Self::SessionId),
             _ => None,
         }
     }
@@ -32,9 +29,6 @@ impl IrpRequestorQuery {
             (Self::SessionId, None) => Ok(NO_REQUESTOR_SESSION),
             (_, None) => Ok(0),
             (Self::Process, Some(process)) => Ok(process),
-            (Self::Is32Bit, Some(process)) => pm
-                .wow64_pointer_for_kernel_process_object(process)
-                .map(|wow64| u64::from(wow64 != 0)),
             // A process outside every session counts as one of session 0 here.
             (Self::SessionId, Some(process)) => pm
                 .kernel_process_session_id_ex(process)
@@ -46,11 +40,9 @@ impl IrpRequestorQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::IrpRequestorQuery::{self, Is32Bit, Process, SessionId};
+    use super::IrpRequestorQuery::{self, Process, SessionId};
     use super::NO_REQUESTOR_SESSION;
-    use crate::{ProcessManager, STATUS_INVALID_HANDLE, STATUS_INVALID_IMAGE_FORMAT};
-    use nt_driver_test_fixtures::minimal_pe;
-    use nt_pe_loader::PeFile;
+    use crate::{ProcessManager, STATUS_INVALID_HANDLE};
 
     #[test]
     fn the_answer_is_about_the_requestor_and_never_guessed() {
@@ -58,14 +50,6 @@ mod tests {
         let pid = manager.create_process("requestor.exe", None, None);
         assert!(manager.publish_process_kernel_object(pid, 0x1000));
         assert_eq!(Process.answer(&manager, Some(0x1000)), Ok(0x1000));
-        assert_eq!(Is32Bit.answer(&manager, Some(0x1000)), Err(STATUS_INVALID_IMAGE_FORMAT));
-        let image = minimal_pe();
-        manager
-            .admit_validated_process_image(pid, &PeFile::parse(&image).unwrap())
-            .unwrap();
-        assert_eq!(Is32Bit.answer(&manager, Some(0x1000)), Ok(0));
-        assert_eq!(Is32Bit.answer(&manager, Some(0x2000)), Err(STATUS_INVALID_HANDLE));
-        assert_eq!(Is32Bit.answer(&manager, None), Ok(0));
         assert_eq!(Process.answer(&manager, None), Ok(0));
     }
 
@@ -83,9 +67,9 @@ mod tests {
 
     #[test]
     fn raw_values_round_trip() {
-        for query in [Process, Is32Bit, SessionId] {
+        for query in [Process, SessionId] {
             assert_eq!(IrpRequestorQuery::from_raw(query as u64), Some(query));
         }
-        assert_eq!(IrpRequestorQuery::from_raw(3), None);
+        assert_eq!(IrpRequestorQuery::from_raw(2), None);
     }
 }

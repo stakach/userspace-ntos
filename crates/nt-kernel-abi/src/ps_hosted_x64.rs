@@ -30,6 +30,9 @@ pub const EPROCESS_SECTION_BASE_ADDRESS: usize = 0x2b0;
 /// The handle `PsSetProcessWindowStation` stores and `PsGetProcessWin32WindowStation` returns.
 pub const EPROCESS_WIN32_WINDOW_STATION: usize = 0x2c8;
 pub const EPROCESS_PEB: usize = 0x2e0;
+/// `WoW64Process`, NULL for a native process. Only AMD64 images are admitted, so the projection
+/// leaves it NULL; an owner of 32-bit processes has to publish it here.
+pub const EPROCESS_WOW64_PROCESS: usize = 0x310;
 /// Address returned by PsGetProcessImageFileName; fifteen bytes, then `PriorityClass`.
 pub const EPROCESS_IMAGE_FILE_NAME: usize = 0x338;
 pub const EPROCESS_IMAGE_FILE_NAME_BYTES: usize = 15;
@@ -123,6 +126,7 @@ pub const PINNED_LAYOUT: &[PinnedField] = &[
     pinned("EPROCESS", "SectionBaseAddress", EPROCESS_SECTION_BASE_ADDRESS, 0x2b0, 8, "pstypes.h:2100"),
     pinned("EPROCESS", "Win32WindowStation", EPROCESS_WIN32_WINDOW_STATION, 0x2c8, 8, "pstypes.h:2103"),
     pinned("EPROCESS", "Peb", EPROCESS_PEB, 0x2e0, 8, "pstypes.h:2106"),
+    pinned("EPROCESS", "WoW64Process", EPROCESS_WOW64_PROCESS, 0x310, 8, "pstypes.h:2112"),
     pinned("EPROCESS", "ImageFileName", EPROCESS_IMAGE_FILE_NAME, 0x338, 15, "pstypes.h:2117"),
     pinned("EPROCESS", "ThreadListHead", EPROCESS_THREAD_LIST_HEAD, 0x370, 16, "pstypes.h:2123"),
     pinned("KTHREAD", "ThreadFlags", KTHREAD_THREAD_FLAGS, 0x78, 4, "ketypes.h:2220"),

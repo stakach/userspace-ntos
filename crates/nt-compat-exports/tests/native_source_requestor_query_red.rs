@@ -68,16 +68,3 @@ fn requestor_process_lookup_uses_checked_owner_instead_of_raw_ethread() {
             "checked query must execute {effect}");
     }
 }
-
-/// tcpip.sys asks this for every device control that carries a user structure (#1141).
-#[test]
-fn a_32_bit_check_follows_the_irp_to_its_own_requestor() {
-    let adapter = include_str!(
-        "../../../components/ntos-executive/src/hosted_driver_process_bitness.rs"
-    );
-    let check = adapter.split_once("fn io_is_32bit_process(").expect("export").1;
-    let kernel = check.find("WDM_X64_IRP_REQUESTOR_MODE_OFFSET").expect("requestor mode");
-    let query = check.find("query_requestor(irp, IrpRequestorQuery::Is32Bit)").expect("query");
-    assert!(kernel < query, "a kernel-mode request has no 32-bit caller to ask about");
-    assert!(check.contains("if irp == 0"), "only the NULL form asks about the current process");
-}
