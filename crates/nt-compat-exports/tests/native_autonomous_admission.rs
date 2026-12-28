@@ -163,6 +163,9 @@ static mut REFUSED_ADMISSION: Option<(PeerRoute, u64)> = None;
 static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
 static mut ADMISSION_REFUSALS: Vec<AdmissionRefusal> = Vec::new();
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
+unsafe fn peer_index(route: PeerRoute) -> Option<usize> {
+    (&*core::ptr::addr_of!(NATIVE_PEERS)).iter().position(|peer| peer.route == Some(route))
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhysicalSourceKind { Primary, SystemThread { id: u64 } }
 #[derive(Clone, Copy)]

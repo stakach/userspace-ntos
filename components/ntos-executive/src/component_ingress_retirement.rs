@@ -535,10 +535,7 @@ unsafe fn retire_exact(route: PeerRoute) -> Result<(), Error> {
             return finish_source_heap_tail(index);
         }
     }
-    let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .position(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+    let index = peer_index(route).ok_or(Error::UnknownPeer)?;
     let installation_index = owner()
         .installations
         .iter()

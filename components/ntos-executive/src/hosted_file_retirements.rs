@@ -76,22 +76,39 @@ unsafe fn pending(index: usize, expected: DriverInstance) -> Result<bool, nt_sta
         || current.tcb != expected.tcb
         || current.pml4 != expected.pml4
         || current.exec_shared_va != expected.exec_shared_va
-        || hosted_primary_retirement::started(index, current)
     {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    Ok(current.exec_shared_va != 0
-        && read_volatile((current.exec_shared_va + SH_FILE_RETIREMENTS) as *const u64) != 0)
+    announced(index, &current).ok_or(nt_status::NtStatus::DEVICE_BUSY)
 }
 
+/// Whether this instance's component has retirements for the executive. `None` once a release
+/// journal owns its primary: the word may no longer be mapped.
+unsafe fn announced(index: usize, inst: &DriverInstance) -> Option<bool> {
+    if hosted_primary_retirement::started(index, inst) {
+        return None;
+    }
+    Some(inst.exec_shared_va != 0
+        && read_volatile((inst.exec_shared_va + SH_FILE_RETIREMENTS) as *const u64) != 0)
+}
+
+/// Every pass of the service loop asks this, so it only looks at the rows.
 unsafe fn any_pending() -> bool {
-    let count = driver_instances().map(Vec::len).unwrap_or(0);
-    (0..count).any(|index| instance(index).is_some_and(|inst| pending(index, inst) == Ok(true)))
+    driver_instances().is_some_and(|rows| {
+        rows.iter().enumerate()
+            .any(|(index, inst)| inst.used && announced(index, inst) == Some(true))
+    })
 }
 
 pub(super) fn instance_quiesced(index: usize) -> bool {
     running().as_ref().is_none_or(|row| row.index != index)
         && instance(index).is_none_or(|inst| unsafe { pending(index, inst) == Ok(false) })
+}
+
+/// Nothing is left to retry.
+fn settled() {
+    NEXT_RETRY.store(0, Ordering::Release);
+    RETRY_READY.store(0, Ordering::Release);
 }
 
 fn postpone(now: u64) {
@@ -100,8 +117,7 @@ fn postpone(now: u64) {
 
 pub(super) fn retry_deadline(now: u64) -> Option<u64> {
     if running().is_none() && !unsafe { any_pending() } {
-        NEXT_RETRY.store(0, Ordering::Release);
-        RETRY_READY.store(0, Ordering::Release);
+        settled();
         return None;
     }
     let next = NEXT_RETRY.load(Ordering::Acquire);
@@ -164,6 +180,10 @@ pub(super) unsafe fn drain() -> u64 {
         None | Some(Drained::Running) => return 0,
         Some(Drained::Done(result)) => result.unwrap_or(0),
     };
+    if !any_pending() {
+        settled();
+        return freed;
+    }
     let now = monotonic_time_100ns();
     let ready = RETRY_READY.swap(0, Ordering::AcqRel) != 0;
     let next = NEXT_RETRY.load(Ordering::Acquire);
@@ -188,8 +208,7 @@ pub(super) unsafe fn drain() -> u64 {
         }
     }
     if !any_pending() {
-        NEXT_RETRY.store(0, Ordering::Release);
-        RETRY_READY.store(0, Ordering::Release);
+        settled();
     }
     freed
 }

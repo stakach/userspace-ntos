@@ -262,8 +262,7 @@ fn multiple_peers_complete_out_of_order_without_releasing_other_slots() {
     let (_, mut peers_a, route_a, call_a) = call(40);
     let (_, mut peers_b, route_b, call_b) = call_for(44, 2, 11);
     let mut store = RetainedWork::new(20, 2).unwrap();
-    let backing = store.slots.as_ptr();
-    let capacity = store.slots.capacity();
+    let backing = store.slots.backing();
     for call in [call_a, call_b] {
         let ticket = store.reserve(call.reply()).unwrap();
         assert!(store.commit(ticket, call).is_ok());
@@ -277,8 +276,7 @@ fn multiple_peers_complete_out_of_order_without_releasing_other_slots() {
         );
     }
     assert_eq!(store.available(), 2);
-    assert_eq!(store.slots.as_ptr(), backing);
-    assert_eq!(store.slots.capacity(), capacity);
+    assert_eq!(store.slots.backing(), backing);
 }
 
 #[test]
@@ -327,7 +325,7 @@ fn nested_arrival_cannot_steal_checked_out_restore_capacity() {
     let (mut lanes, mut peers_a, route_a, call_a) = call(40);
     let (_, mut peers_b, route_b, call_b) = call_for(44, 2, 11);
     let mut store = RetainedWork::new(20, 2).unwrap();
-    let backing = store.slots.as_ptr();
+    let backing = store.slots.backing();
     let ticket = store.reserve(40).unwrap();
     assert!(store.commit(ticket, call_a).is_ok());
     let mut first = store.checkout(route_a).unwrap();
@@ -356,26 +354,49 @@ fn nested_arrival_cannot_steal_checked_out_restore_capacity() {
         144
     );
     assert_eq!(store.available(), 2);
-    assert_eq!(store.slots.as_ptr(), backing);
+    assert_eq!(store.slots.backing(), backing);
 }
 
 #[test]
 fn a_search_reads_only_as_far_as_the_last_slot_in_use() {
     let mut store = RetainedWork::<u64>::new(20, 256).unwrap();
-    assert_eq!(store.used().len(), 0);
+    assert_eq!(store.slots.used().len(), 0);
     let mut first = store.reserve(40).unwrap();
     let mut second = store.reserve(41).unwrap();
     let mut third = store.reserve(42).unwrap();
-    assert_eq!(store.used().len(), 3);
+    assert_eq!(store.slots.used().len(), 3);
     store.release_reservation(&mut second).unwrap();
-    assert_eq!(store.used().len(), 3, "a later slot is in use");
+    assert_eq!(store.slots.used().len(), 3, "a later slot is in use");
     assert!(store.excludes_reply(42));
     store.release_reservation(&mut third).unwrap();
-    assert_eq!(store.used().len(), 1);
+    assert_eq!(store.slots.used().len(), 1);
     let mut again = store.reserve(43).unwrap();
-    assert_eq!(store.used().len(), 2, "the first vacant slot is taken again");
+    assert_eq!(store.slots.used().len(), 2, "the first vacant slot is taken again");
     store.release_reservation(&mut first).unwrap();
     store.release_reservation(&mut again).unwrap();
-    assert_eq!(store.used().len(), 0);
+    assert_eq!(store.slots.used().len(), 0);
     assert_eq!(store.available(), 256);
+}
+
+#[test]
+fn a_reply_is_found_in_each_state_of_its_slot_and_not_after_it() {
+    let (_, _, route, held) = call(40);
+    let mut store = RetainedWork::new(20, 3).unwrap();
+    let mut other = store.reserve(39).unwrap();
+    let kind = |store: &RetainedWork<u64>| store.reply_owner(40).map(|owner| owner.kind);
+    assert_eq!((kind(&store), store.excludes_reply(40)), (None, false));
+    let slot = store.reserve(40).unwrap();
+    assert_eq!(kind(&store), Some(RetainedReplyKind::Reserved));
+    assert!(store.commit(slot, held).is_ok());
+    assert_eq!(kind(&store), Some(RetainedReplyKind::Stored));
+    // A vacated slot in front must not shift what the search finds.
+    store.release_reservation(&mut other).unwrap();
+    assert!(store.next_unadmitted(route).is_some_and(|call| call.reply() == 40));
+    let taken = store.checkout_reply(route, 40).unwrap();
+    assert_eq!(kind(&store), Some(RetainedReplyKind::CheckedOut));
+    assert!(store.next_unadmitted(route).is_none());
+    assert!(store.restore(taken).is_ok());
+    assert!(store.stored_reply(route, 40).is_ok());
+    assert!(store.stored_reply(route, 39).is_err());
+    assert!(!store.excludes_reply(39) && !store.excludes_reply(0));
 }

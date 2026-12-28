@@ -4361,6 +4361,14 @@ pub(super) fn contains(irp_id: IrpId) -> bool {
     find(irp_id).is_some()
 }
 
+/// Whether nothing but the driver's completion can move this IRP: it has no row here, or one that
+/// only holds the pending request.
+pub(super) fn only_holds(irp_id: IrpId) -> bool {
+    rows().iter().find(|row| row.irp_id == Some(irp_id)).is_none_or(|row| {
+        row.flight == Flight::Idle && matches!(row.payload, Some(Payload::Retained(_)))
+    })
+}
+
 /// Observe the exact unentered READ owner without advancing its flight or borrowing a provider.
 #[allow(dead_code)]
 pub(super) fn queued_read_matches(irp_id: IrpId, file_id: FileId, tid: u64) -> bool {

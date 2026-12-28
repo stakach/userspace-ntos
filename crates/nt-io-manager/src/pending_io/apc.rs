@@ -189,9 +189,11 @@ impl PendingFileIoTable {
         &self,
         tid: u64,
     ) -> Option<(PendingFileIoIdentity, PendingFileIo)> {
-        self.drain_exact().find(|(identity, pending)| {
-            pending.tid == tid && self.apc_candidate(identity.slot, *pending)
-        })
+        self.rows()
+            .find(|(identity, pending)| {
+                pending.tid == tid && self.apc_candidate(identity.slot, **pending)
+            })
+            .map(|(identity, pending)| (identity, *pending))
     }
 
     /// The native adapter must reserve its provenance and claim the exact PM APC before entry.
@@ -543,8 +545,8 @@ impl PendingFileIoTable {
     }
 
     pub fn has_apc_matching(&self, mut matches: impl FnMut(&PendingFileIo) -> bool) -> bool {
-        self.drain_exact()
-            .any(|(identity, pending)| self.apc_owned_slot(identity.slot) && matches(&pending))
+        self.rows()
+            .any(|(identity, pending)| self.apc_owned_slot(identity.slot) && matches(pending))
     }
     pub fn has_apc_for_thread(&self, tid: u64) -> bool {
         self.has_apc_matching(|pending| pending.tid == tid)
@@ -553,7 +555,7 @@ impl PendingFileIoTable {
         &self,
         mut matches: impl FnMut(&PendingFileIo) -> bool,
     ) -> bool {
-        self.drain_exact().any(|(identity, pending)| {
+        self.rows().any(|(identity, pending)| {
             self.apc_controls[identity.slot].is_some_and(|control| {
                 control.disposition == PendingFileApcDisposition::UserApc
                     || matches!(
@@ -572,11 +574,11 @@ impl PendingFileIoTable {
                                 ..
                             }
                     )
-            }) && matches(&pending)
+            }) && matches(pending)
         })
     }
     pub fn next_apc_after(&self, cursor: Option<usize>) -> Option<PendingFileIoIdentity> {
-        self.drain_exact().find_map(|(identity, _)| {
+        self.rows().find_map(|(identity, _)| {
             (cursor.is_none_or(|cursor| identity.slot > cursor)
                 && self.apc_controls[identity.slot].is_some_and(|control| {
                     matches!(
