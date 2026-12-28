@@ -43,6 +43,7 @@ thread_local! {
     /// The selected Receive child is delivered and not acknowledged.
     pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };
     pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
+    pub static DRIVER_THREAD_CALLS: Cell<u64> = const { Cell::new(0) };
     pub static HELD_ZW_OWNER: Cell<bool> = const { Cell::new(false) };
     pub static ADD_DEVICE_TURN: Cell<bool> = const { Cell::new(false) };
     pub static READY_ZW_TOKEN: Cell<Option<u64>> = const { Cell::new(None) };
@@ -191,7 +192,13 @@ pub mod runtime {
         CHILD_PENDING.with(|pending| pending.set(false));
         Ok(Some(Cause::AckNotSent))
     }
-    pub unsafe fn service_autonomous() -> Result<AutonomousServiceProgress, Error> { Ok(AutonomousServiceProgress::Idle) }
+    pub unsafe fn service_autonomous() -> Result<AutonomousServiceProgress, Error> { Ok(driver_thread()) }
+    unsafe fn driver_thread() -> AutonomousServiceProgress {
+        super::DRIVER_THREAD_CALLS.with(|calls| match calls.get() {
+            0 => AutonomousServiceProgress::Idle,
+            left => { calls.set(left - 1); AutonomousServiceProgress::Progressed }
+        })
+    }
     pub unsafe fn service_autonomous_at_root() -> Result<AutonomousServiceProgress, Error> {
         panic!("isolated child ACK may not authorize root containment")
     }
@@ -398,6 +405,23 @@ fn a_call_under_a_held_root_returns_to_its_selection_pass(){
     ADD_DEVICE_TURN.with(|v|v.set(false));
 }
 /// Nothing holds the root, or the caller cannot run a pass: the Call waits in its row.
+/// #1316: NT keeps a driver's threads running while a PnP action or another owner waits, and
+/// that owner may wait for one of them. What the thread did may let the owner go on.
+#[test]
+fn a_driver_thread_is_served_under_a_held_root_and_then_the_owner_is_selected(){
+    for (scope,turn) in [(ReceiveScope::OrdinaryExecutor,true),(ReceiveScope::HeldExecutor,true),
+        (ReceiveScope::HeldExecutor,false)]{
+        held_zw(scope,None,None);
+        ADD_DEVICE_TURN.with(|v|v.set(turn));
+        HELD_ZW_OWNER.with(|v|v.set(!turn));
+        DRIVER_THREAD_CALLS.with(|v|v.set(1));
+        let outcome=unsafe{receive_waiting(0,true,scope)};
+        ADD_DEVICE_TURN.with(|v|v.set(false));
+        assert_eq!(DRIVER_THREAD_CALLS.with(|v|v.replace(0)),0,"the thread's Call was served");
+        assert!(matches!(outcome,ReceiveOutcome::HeldRootCall),"got {outcome:?}");
+        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
+    }
+}
 #[test]
 fn a_call_without_a_held_root_keeps_receiving(){
     for (scope,owner) in [(ReceiveScope::HeldExecutor,false),(ReceiveScope::Isolated,true)]{
@@ -544,7 +568,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 19 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 20 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]

@@ -32,7 +32,7 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
         .split_once("\n    } {").unwrap().0;
     assert!(grant.contains("prepare_thread_creation_handle_grant("));
     assert!(service.find("let handle_attributes =").unwrap() < service.find("let granted_access =").unwrap());
-    assert!(service.find("let granted_access =").unwrap() < service.find("try_reserve(1)").unwrap());
+    assert!(service.find("let granted_access =").unwrap() < service.find("build_hosted_driver_thread(").unwrap());
     for signature in ["pub(crate) unsafe fn call_on5_raw(", "unsafe fn call_on6_raw("] {
         assert!(item(DRIVER, signature).contains("component_call_ipc_buffer()"));
     }

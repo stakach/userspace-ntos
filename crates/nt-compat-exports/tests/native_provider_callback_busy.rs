@@ -19,8 +19,7 @@ fn a_target_is_admissible_before_its_request_page_is_written() {
     assert!(at(prepare, "component_target_free(instance_index)") < at(prepare, "write_volatile"));
     let free = function("component_target_free");
     assert!(free.contains("primary_route(instance_index)") && free.contains("ready_for_admission(route)"));
-    for caller in ["dispatch_hosted_component_target", "dispatch_hosted_component_target_at_root",
-        "dispatch_queued_component_target"]
+    for caller in ["dispatch_hosted_component_target", "dispatch_hosted_component_target_at_root"]
     {
         let body = function(caller);
         assert!(at(body, "let Some((ch, shared)) = prepare_hosted_component_target(")

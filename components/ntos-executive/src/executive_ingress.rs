@@ -532,17 +532,31 @@ pub(crate) unsafe fn receive_waiting(
             return ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild);
         }
         // The snapshot journal owns the mounted volume through COMMIT and its terminal ACK.
-        // Autonomous Calls stay retained and unadmitted while that ownership is live, while a
-        // held Receive parent awaits its child, and while a held settlement owner (a queued
-        // callback, a File pump or a CONNECT pump) holds a provider parent (#382 S2, #709).
+        // Autonomous Calls stay retained and unadmitted while that ownership is live and while a
+        // held Receive parent awaits its child. A parked turn or a held settlement owner does not
+        // stop them: it may be waiting for that very thread (#1316).
         let turns = crate::service_sec_image::parked_turn_snapshot();
         let root_held = turns.add_device_exclusive || turns.queued_callback_exclusive
             || crate::service_sec_image::held_settlement_owner().is_some();
         if !runtime::receive_child_pending()
             && !crate::writable_fs::volume_owner::owns_volume()
-            && !root_held
         {
-            if scope == ReceiveScope::OrdinaryExecutor {
+            if root_held {
+                match runtime::service_autonomous() {
+                    // What the thread did may let the held owner go on.
+                    Ok(AutonomousServiceProgress::Progressed) if scope.runs_selection_pass() =>
+                        return ReceiveOutcome::HeldRootCall,
+                    Ok(AutonomousServiceProgress::Progressed) => continue,
+                    Ok(AutonomousServiceProgress::Idle) => {}
+                    Ok(AutonomousServiceProgress::RootRetained) if scope.runs_selection_pass() =>
+                        return ReceiveOutcome::AutonomousContained,
+                    Ok(AutonomousServiceProgress::RootRetained) => {
+                        crate::service_sec_image::rearm_registered_active_delay_timer();
+                        continue;
+                    }
+                    _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
+                }
+            } else if scope == ReceiveScope::OrdinaryExecutor {
                 match runtime::service_autonomous_at_root() {
                     Ok(AutonomousServiceProgress::Progressed) => continue,
                     Ok(AutonomousServiceProgress::Idle) => {}
