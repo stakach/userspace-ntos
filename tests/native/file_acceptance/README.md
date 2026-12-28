@@ -79,6 +79,9 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Every group b
   lies in the caller's own output buffer.
 - A directory opened for asynchronous I/O reports a created and a deleted file through a completion
   routine, as the shell's directory watcher asks for it, and ends the last request when it closes.
+- A folder handle on the system volume leads to a drive letter, as `GetFinalPathNameByHandle` asks
+  for it: `NtQueryObject` names the volume's device and the mount manager answers `X:` for it. The
+  mount manager's `Volume{...}` link is listed in `\??` and leads to the same device.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without
