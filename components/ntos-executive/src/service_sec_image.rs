@@ -18942,27 +18942,34 @@ unsafe fn pending_file_io_redrive_pass(
 
     let mut completions = crate::pending_file_completion_scan::CompletionScan::begin(
         driver_launch::publish_backend_completions);
-    let mut snapshot: alloc::vec::Vec<_> = (&*core::ptr::addr_of!(PENDING_FILE_IO))
-        .drain_exact()
-        .filter(|(_, pending)| !finish_settled_busy_only
-            || pending.busy.is_some_and(|busy| busy.is_settled()))
-        .collect();
+    let mut snapshot = alloc::vec::Vec::new();
     // Publish provider CREATE metadata before transfers whose completion depends on that endpoint
     // transition. In particular, a client pipe CREATE records/consumes its exact server-instance
     // readiness before the accepted LISTEN exposes its completion event.
-    snapshot.sort_by_key(|(_, pending)| {
-        matches!(
-            pending.operation,
-            nt_io_manager::PendingFileIoOperation::Transfer
-        )
-    });
+    for transfers in [false, true] {
+        snapshot.extend((&*core::ptr::addr_of!(PENDING_FILE_IO)).rows()
+            .filter(|(_, pending)| {
+                matches!(pending.operation, nt_io_manager::PendingFileIoOperation::Transfer)
+                    == transfers
+                    && (!finish_settled_busy_only
+                        || pending.busy.is_some_and(|busy| busy.is_settled()))
+            })
+            .map(|(identity, pending)| (identity, pending.irp_id)));
+    }
     let mut delivered = 0u64;
-    for (identity, mut pending) in snapshot {
+    for (identity, irp_id) in snapshot {
         let slot = identity.slot();
         let Some(live) = (&*core::ptr::addr_of!(PENDING_FILE_IO))
-            .get_exact(identity).filter(|live| live.irp_id == pending.irp_id)
+            .row_exact(identity).filter(|live| live.irp_id == irp_id)
         else { continue; };
-        pending = live;
+        // Most rows of most passes are pipe listens and input reads that wait for minutes. Such
+        // a row has nothing to deliver, so it is not worth a copy and a delivery lease. Deferred
+        // APC admission still gets the turn that the end of a lease gives it.
+        if live.only_its_driver_completes_it() && driver_launch::irp_waits_for_its_driver(irp_id) {
+            crate::pending_file_apc::schedule_admission();
+            continue;
+        }
+        let mut pending = *live;
         if matches!(pending.operation,
             nt_io_manager::PendingFileIoOperation::OwnedModeInputCapture(_))
         {

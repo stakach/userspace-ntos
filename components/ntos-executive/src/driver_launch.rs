@@ -47725,6 +47725,15 @@ pub(crate) unsafe fn completed_irp_copy_requires_retry(irp_id: u64) -> bool {
     published_completed_irp_copy_requires_retry(irp_id)
 }
 
+/// Whether the published state shows that this IRP is not complete and that its File owner has
+/// no control of its own to finish. The full lookup finds no completion then, and does nothing.
+pub(crate) fn irp_waits_for_its_driver(irp_id: u64) -> bool {
+    let irp_id = IrpId(irp_id);
+    io_manager_mut().irp(irp_id)
+        .is_some_and(|irp| irp.state != nt_io_manager::IrpState::Completed)
+        && hosted_file_owners::only_holds(irp_id)
+}
+
 /// [`completed_irp_copy_requires_retry`] over completions already published.
 pub(crate) fn published_completed_irp_copy_requires_retry(irp_id: u64) -> bool {
     irp_id != 0 && io_manager_mut().irp(IrpId(irp_id))

@@ -322,6 +322,21 @@ impl PendingFileIo {
         self.route.local_file_object().is_some()
     }
 
+    /// Whether a driver's completion is all this request can wait for. The others have a step or
+    /// a result of their own, which a delivery pass must look at.
+    pub const fn only_its_driver_completes_it(&self) -> bool {
+        use PendingFileIoOperation as Operation;
+        !self.is_local()
+            && match self.operation {
+                Operation::Transfer
+                | Operation::Create(_)
+                | Operation::ObjectNameQuery(_)
+                | Operation::Security(_) => true,
+                Operation::AttributeQuery(query) => query.inline_terminal.is_none(),
+                _ => false,
+            }
+    }
+
     /// Executive-owned terminal results remain authoritative throughout delivery and abandonment.
     /// A Hosted route does not turn an inline result into a driver completion receipt.
     pub fn owned_terminal_result(&self) -> Option<(u32, u64)> {
@@ -1227,7 +1242,7 @@ impl PendingFileIoTable {
     }
 
     pub fn identity(&self, slot: usize) -> Option<PendingFileIoIdentity> {
-        self.get(slot)?;
+        self.slots.get(slot)?.as_ref()?;
         let generation = *self.owner_generations.get(slot)?;
         (self.identity != 0 && generation != 0).then_some(PendingFileIoIdentity {
             table: self.identity,
@@ -1237,15 +1252,26 @@ impl PendingFileIoTable {
     }
 
     pub fn get_exact(&self, identity: PendingFileIoIdentity) -> Option<PendingFileIo> {
-        (self.identity(identity.slot) == Some(identity))
-            .then(|| self.get(identity.slot))
-            .flatten()
+        self.row_exact(identity).copied()
+    }
+
+    /// The row itself. It is large, and most readers want one field of it.
+    pub fn row_exact(&self, identity: PendingFileIoIdentity) -> Option<&PendingFileIo> {
+        if self.identity(identity.slot) != Some(identity) {
+            return None;
+        }
+        self.slots[identity.slot].as_ref()
+    }
+
+    /// Every row with its identity, in slot order.
+    pub fn rows(&self) -> impl Iterator<Item = (PendingFileIoIdentity, &PendingFileIo)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(slot, row)| {
+            row.as_ref().zip(self.identity(slot)).map(|(row, identity)| (identity, row))
+        })
     }
 
     pub fn drain_exact(&self) -> impl Iterator<Item = (PendingFileIoIdentity, PendingFileIo)> + '_ {
-        self.drain_all().filter_map(|(slot, pending)| {
-            self.identity(slot).map(|identity| (identity, pending))
-        })
+        self.rows().map(|(identity, row)| (identity, *row))
     }
 
     /// Validate that a terminal manager projection belongs to this exact delivery owner.

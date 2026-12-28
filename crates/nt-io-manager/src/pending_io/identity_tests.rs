@@ -320,3 +320,39 @@ fn every_specialized_or_legacy_removal_clears_owner_generation() {
     assert!(table.is_empty());
     assert!(table.reset());
 }
+
+#[test]
+fn rows_lend_what_the_copying_views_return() {
+    let mut table = PendingFileIoTable::new();
+    table.park(PendingFileIo { irp_id: 1, ..transfer() }).unwrap();
+    let ended = table.park(PendingFileIo { irp_id: 2, ..create() }).unwrap();
+    table.park(PendingFileIo { irp_id: 3, ..transfer() }).unwrap();
+    table.take_create_exact(ended, 2).unwrap();
+    let lent: Vec<_> = table.rows().map(|(identity, row)| (identity, *row)).collect();
+    assert_eq!(lent, table.drain_exact().collect::<Vec<_>>());
+    assert_eq!(lent.iter().map(|(_, row)| row.irp_id).collect::<Vec<_>>(), [1, 3]);
+    for (identity, row) in &lent {
+        assert_eq!(table.row_exact(*identity), Some(row));
+    }
+}
+
+#[test]
+fn only_a_request_without_a_step_of_its_own_waits_for_its_driver() {
+    use PendingFileIoOperation as Operation;
+    let row = |operation| PendingFileIo { operation, ..transfer() };
+    assert!(row(Operation::Transfer).only_its_driver_completes_it());
+    let mut query = PendingFileAttributeQuery {
+        inline_terminal: None,
+        information_class: 4,
+    };
+    assert!(row(Operation::AttributeQuery(query)).only_its_driver_completes_it());
+    query.inline_terminal = Some((0, 0));
+    assert!(!row(Operation::AttributeQuery(query)).only_its_driver_completes_it());
+    for operation in [
+        Operation::SetFileName(Default::default()),
+        Operation::OwnedInline(Default::default()),
+        Operation::LocalBuffered(Default::default()),
+    ] {
+        assert!(!row(operation).only_its_driver_completes_it(), "{operation:?}");
+    }
+}
