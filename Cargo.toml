@@ -69,6 +69,7 @@ members = [
     "crates/nt-hive-regf",
     "crates/nt-fs",
     "crates/nt-fsrtl",
+    "crates/nt-rtl",
     "crates/nt-cache-manager",
     "crates/nt-memory-manager",
     "crates/nt-address-space",

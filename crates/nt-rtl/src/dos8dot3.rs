@@ -330,7 +330,7 @@ mod tests {
         let mut context = GenerateNameContext::default();
         let output = generate_8dot3_name(&u("Menu D\u{e9}marrer"), true, &mut context, |unit| {
             Some(OemMappedChar {
-                unit: crate::rtl::strings::upcase_char(unit),
+                unit: if unit == 0xe9 { 0xc9 } else { unit },
                 width: 1,
             })
         });

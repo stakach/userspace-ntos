@@ -20,6 +20,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+pub mod driver_cache;
+
 pub const PAGE_SIZE: usize = 4096;
 
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;

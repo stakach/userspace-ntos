@@ -139,7 +139,9 @@ nt-hive-regf = { path = "../../crates/nt-hive-regf" }
 # Real in-memory filesystem (MemFs + Zw*/Nt* file APIs) — backs the executive's file-existence
 # answers (NtQueryAttributesFile) with a real NT namespace instead of a name-scoped substring fake.
 nt-fs = { path = "../../crates/nt-fs" }
+nt-cache-manager = { path = "../../crates/nt-cache-manager" }
 nt-fsrtl = { path = "../../crates/nt-fsrtl" }
+nt-rtl = { path = "../../crates/nt-rtl" }
 # Kernel-exec runtime — the real KEVENT EventStore backs the sync-object syscalls; its
 # session_section primitive backs win32k's MmCreateSection/MmMapView*.
 nt-kernel-exec = { path = "../../crates/nt-kernel-exec" }

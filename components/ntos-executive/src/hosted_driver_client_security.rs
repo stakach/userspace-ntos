@@ -1,11 +1,12 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
-//! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token, and
-//! `SeSinglePrivilegeCheck` of the calling thread.
+//! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token,
+//! `Se{Capture,Release}SubjectContext`, and `SeSinglePrivilegeCheck` of the calling thread.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
 
 use super::*;
+use nt_kernel_abi::security_create_x64::SecuritySubjectContext;
 use nt_security::{
     client_qos_word, ClientSecurityContext, EffectiveClientTokenSource, SecurityContextTrackingMode,
     SecurityImpersonationLevel, SecurityQualityOfService, TokenType,
@@ -16,6 +17,8 @@ const CREATE: u64 = 1;
 const IMPERSONATE: u64 = 2;
 const TOKEN_TYPE: u64 = 3;
 const PRIVILEGE: u64 = 4;
+const SUBJECT_CLIENT: u64 = 5;
+const SUBJECT_PRIMARY: u64 = 6;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -141,6 +144,26 @@ pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
     token
 }
 
+/// `VOID SeCaptureSubjectContext(PSECURITY_SUBJECT_CONTEXT)`. The call cannot fail; a subject that
+/// could not be captured names no token, and every check with it is refused.
+pub(super) unsafe extern "win64" fn se_capture_subject_context(context: u64) {
+    let mut subject = SecuritySubjectContext::default();
+    let (status, primary, process_id) = ask(SUBJECT_PRIMARY, 0, 0);
+    if status == STATUS_SUCCESS {
+        let (status, client, level) = ask(SUBJECT_CLIENT, 0, 0);
+        if status == STATUS_SUCCESS {
+            subject.client_token = nt_kernel_abi::GuestAddr(client);
+            subject.impersonation_level = level as u32;
+            subject.primary_token = nt_kernel_abi::GuestAddr(primary);
+            subject.process_audit_id = nt_kernel_abi::GuestAddr(process_id);
+        } else {
+            // Without its client the subject would be the more powerful process.
+            s_ps_dereference_primary_token(primary);
+        }
+    }
+    write_unaligned(context as *mut SecuritySubjectContext, subject);
+}
+
 /// `VOID SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT)`: gives back both token references.
 pub(super) unsafe extern "win64" fn se_release_subject_context(context: u64) {
     const CLIENT_TOKEN: u64 = 0x00;
@@ -176,6 +199,8 @@ pub(super) fn service(
             CREATE => create(provider, caller, value, options),
             IMPERSONATE => impersonate(provider, caller, value, options).map(|()| (0, 0)),
             TOKEN_TYPE if options == 0 => token_type(provider, value).map(|kind| (kind, 0)),
+            SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
+            SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
             PRIVILEGE if options == 0 => holds_privilege(caller, value).map(|held| (held, 0)),
             _ => Err(STATUS_INVALID_PARAMETER),
         }
@@ -207,10 +232,6 @@ fn create(
         if pm.thread_kernel_object(thread.thread_id()) != Some(client_thread) {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        let process_body = pm
-            .process_kernel_object(thread.process_id())
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let process_sequence = pm.process_sequence_for_kernel_process_object(process_body)?;
         let source = match pm.thread_impersonation(thread.thread_id()) {
             Some(client) => EffectiveClientTokenSource::Impersonating {
                 token: client.token,
@@ -224,11 +245,7 @@ fn create(
             },
         };
         let created = context.insert(ClientSecurityContext::create(tokens, source, qos, false)?);
-        Ok(hosted_primary_token::ReferencedToken {
-            token: created.token_id(),
-            process_body,
-            process_sequence,
-        })
+        token_of_process(pm, thread.process_id(), created.token_id())
     });
     let effective_only =
         context.as_ref().is_some_and(ClientSecurityContext::direct_access_effective_only);
@@ -238,6 +255,51 @@ fn create(
             .map_err(|status| status as i32)?;
     }
     projected.map(|address| (address, u64::from(effective_only)))
+}
+
+fn token_of_process(
+    pm: &nt_process::ProcessManager,
+    process: nt_process::ProcessId,
+    token: nt_security::TokenId,
+) -> Result<hosted_primary_token::ReferencedToken, u32> {
+    let process_body =
+        pm.process_kernel_object(process).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let process_sequence = pm.process_sequence_for_kernel_process_object(process_body)?;
+    Ok(hosted_primary_token::ReferencedToken { token, process_body, process_sequence })
+}
+
+/// The client the calling thread impersonates and its level, or no token.
+fn subject_client(
+    provider: DriverInstance,
+    caller: nt_process::native_handle::NativeHandleCaller,
+) -> Result<(u64, u64), i32> {
+    let thread = caller.original_thread();
+    let client = unsafe {
+        crate::with_provider_security_managers(|pm, _| {
+            pm.validate_native_handle_caller(caller)?;
+            Ok(pm.thread_impersonation(thread.thread_id()).map(|client| (client.token, client.level)))
+        })
+    }
+    .map_err(|status| status as i32)?;
+    let Some((token, level)) = client else { return Ok((0, 0)) };
+    hosted_primary_token::project(provider, |pm, _| {
+        token_of_process(pm, thread.process_id(), token)
+    })
+    .map(|address| (address, level as u64))
+}
+
+/// The primary token of the calling thread's process, and the process id audits name.
+fn subject_primary(
+    provider: DriverInstance,
+    caller: nt_process::native_handle::NativeHandleCaller,
+) -> Result<(u64, u64), i32> {
+    let process = caller.original_thread().process_id();
+    hosted_primary_token::project(provider, |pm, _| {
+        pm.validate_native_handle_caller(caller)?;
+        let token = pm.process_primary_token(process).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        token_of_process(pm, process, token)
+    })
+    .map(|address| (address, u64::from(process)))
 }
 
 /// `PsImpersonateClient` on the thread that sent the request being served.

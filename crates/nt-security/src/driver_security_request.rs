@@ -8,16 +8,24 @@ use alloc::vec::Vec;
 
 use crate::{
     create_token::luid_for_privilege_name, AccessCheckResult, AccessMask, GenericMapping,
-    ProcessorMode,
+    ObjectTypeGuid, ProcessorMode, SecurityAssignmentInheritance,
 };
 
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
-const HEADER_WORDS: usize = 10;
+const HEADER_WORDS: usize = 16;
+
+const ASSIGN_EXTENDED: u32 = 1;
+const ASSIGN_OBJECT_TYPE: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverSecurityOperation {
     AccessCheck,
-    Assign { is_container: bool },
+    /// `SeAssignSecurity` or, with an extended inheritance, `SeAssignSecurityEx`.
+    Assign {
+        is_container: bool,
+        inheritance: SecurityAssignmentInheritance,
+        object_type: Option<ObjectTypeGuid>,
+    },
     /// Audit an open that was granted or refused `desired_access`.
     AuditOpen { granted: bool },
     /// Change the security of one of the driver's devices. The message goes with the device in
@@ -52,8 +60,8 @@ impl<'a> DriverSecurityRequest<'a> {
         let operation = match self.operation {
             DriverSecurityOperation::AccessCheck if self.creator.is_some() => return None,
             DriverSecurityOperation::AccessCheck => 1,
-            DriverSecurityOperation::Assign { is_container: false } => 2,
-            DriverSecurityOperation::Assign { is_container: true } => 3,
+            DriverSecurityOperation::Assign { is_container: false, .. } => 2,
+            DriverSecurityOperation::Assign { is_container: true, .. } => 3,
             // Only an object with a descriptor can ask for an audit.
             DriverSecurityOperation::AuditOpen { .. } if self.object.is_none() => return None,
             DriverSecurityOperation::AuditOpen { granted: false } => 4,
@@ -61,6 +69,20 @@ impl<'a> DriverSecurityRequest<'a> {
             DriverSecurityOperation::SetDevice if self.creator.is_none() => return None,
             DriverSecurityOperation::SetDevice => 6,
         };
+        let mut assignment = [0u32; 6];
+        if let DriverSecurityOperation::Assign { inheritance, object_type, .. } = self.operation {
+            if let SecurityAssignmentInheritance::Extended { flags } = inheritance {
+                assignment[0] = ASSIGN_EXTENDED;
+                assignment[1] = flags;
+            }
+            if let Some(guid) = object_type {
+                assignment[0] |= ASSIGN_OBJECT_TYPE;
+                for (word, bytes) in assignment[2..].iter_mut().zip(guid.as_chunks::<4>().0) {
+                    *word = u32::from_le_bytes(*bytes);
+                }
+            }
+        }
+        let [options, flags, guid @ ..] = assignment;
         Some([
             operation,
             u32::from(self.mode == ProcessorMode::UserMode),
@@ -72,6 +94,12 @@ impl<'a> DriverSecurityRequest<'a> {
             self.mapping.generic_all,
             length(self.object)?,
             length(self.creator)?,
+            options,
+            flags,
+            guid[0],
+            guid[1],
+            guid[2],
+            guid[3],
         ])
     }
 
@@ -104,8 +132,18 @@ impl<'a> DriverSecurityRequest<'a> {
         let present = |bytes: &'a [u8]| (!bytes.is_empty()).then_some(bytes);
         let operation = match word(0) {
             1 if creator.is_empty() => DriverSecurityOperation::AccessCheck,
-            2 => DriverSecurityOperation::Assign { is_container: false },
-            3 => DriverSecurityOperation::Assign { is_container: true },
+            2 | 3 if word(10) & !(ASSIGN_EXTENDED | ASSIGN_OBJECT_TYPE) == 0 => {
+                DriverSecurityOperation::Assign {
+                    is_container: word(0) == 3,
+                    inheritance: if word(10) & ASSIGN_EXTENDED != 0 {
+                        SecurityAssignmentInheritance::Extended { flags: word(11) }
+                    } else {
+                        SecurityAssignmentInheritance::Legacy
+                    },
+                    object_type: (word(10) & ASSIGN_OBJECT_TYPE != 0)
+                        .then(|| header[48..64].try_into().unwrap()),
+                }
+            }
             4 | 5 if !object.is_empty() => {
                 DriverSecurityOperation::AuditOpen { granted: word(0) == 5 }
             }

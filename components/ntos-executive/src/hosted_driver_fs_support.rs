@@ -1,0 +1,159 @@
+//! Small routines file system drivers use on their own data: descriptor readers, short names,
+//! decompression, bitmap counts, request checks and the VPB lock.
+
+use super::*;
+use nt_io_manager::irp_request_flags::is_operation_synchronous;
+use nt_ntdll_layout::UnicodeString;
+use nt_rtl::dos8dot3::{generate_8dot3_name, GenerateNameContext};
+use nt_security::descriptor_memory as descriptor;
+use nt_security::raw_rtl::DescriptorAcl;
+
+unsafe extern "win64" fn get_owner(sd: *const u8, owner: *mut *mut u8, defaulted: *mut u8) -> u32 {
+    descriptor::get_owner(sd, owner, defaulted)
+}
+
+unsafe extern "win64" fn get_group(sd: *const u8, group: *mut *mut u8, defaulted: *mut u8) -> u32 {
+    descriptor::get_group(sd, group, defaulted)
+}
+
+unsafe extern "win64" fn get_dacl(
+    sd: *const u8,
+    present: *mut u8,
+    acl: *mut *mut u8,
+    defaulted: *mut u8,
+) -> u32 {
+    descriptor::get_acl(sd, DescriptorAcl::Dacl, present, acl, defaulted)
+}
+
+unsafe extern "win64" fn get_sacl(
+    sd: *const u8,
+    present: *mut u8,
+    acl: *mut *mut u8,
+    defaulted: *mut u8,
+) -> u32 {
+    descriptor::get_acl(sd, DescriptorAcl::Sacl, present, acl, defaulted)
+}
+
+unsafe extern "win64" fn descriptor_length(sd: *const u8) -> u32 {
+    if sd.is_null() { 0 } else { descriptor::length(sd) }
+}
+
+unsafe extern "win64" fn number_of_clear_bits(bitmap: *const u8) -> u32 {
+    if bitmap.is_null() { 0 } else { rtl_bitmap::number_of_clear_bits(bitmap) }
+}
+
+/// `NTSTATUS RtlGenerate8dot3Name(PCUNICODE_STRING Name, BOOLEAN AllowExtendedCharacters,
+/// PGENERATE_NAME_CONTEXT, PUNICODE_STRING Name8dot3)`. The caller's buffer holds 12 characters.
+/// The kernel has no OEM table yet, so a character outside ASCII never enters a short name.
+unsafe extern "win64" fn generate_short_name(
+    name: *const UnicodeString,
+    allow_extended: u8,
+    context: *mut GenerateNameContext,
+    short_name: *mut UnicodeString,
+) -> i32 {
+    let name = name.read_unaligned();
+    let units: &[u16] = if name.buffer == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(name.buffer as *const u16, usize::from(name.length) / 2)
+    };
+    let generated = generate_8dot3_name(units, allow_extended != 0, &mut *context, |_| None);
+    let mut output = short_name.read_unaligned();
+    core::ptr::copy_nonoverlapping(generated.as_ptr(), output.buffer as *mut u16, generated.len());
+    output.length = (generated.len() * 2) as u16;
+    short_name.write_unaligned(output);
+    STATUS_SUCCESS
+}
+
+/// `NTSTATUS RtlDecompressBuffer(USHORT Format, PUCHAR, ULONG, PUCHAR, ULONG, PULONG FinalSize)`.
+unsafe extern "win64" fn decompress_buffer(
+    format: u16,
+    uncompressed: *mut u8,
+    uncompressed_size: u32,
+    compressed: *const u8,
+    compressed_size: u32,
+    final_size: *mut u32,
+) -> u32 {
+    if uncompressed.is_null() || compressed.is_null() {
+        return STATUS_INVALID_PARAMETER as u32;
+    }
+    let output = core::slice::from_raw_parts_mut(uncompressed, uncompressed_size as usize);
+    let input = core::slice::from_raw_parts(compressed, compressed_size as usize);
+    match nt_rtl::compression::decompress_buffer(format, output, input) {
+        Ok(written) => {
+            final_size.write_unaligned(written as u32);
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+/// `NTSTATUS IoCheckEaBufferValidity(PFILE_FULL_EA_INFORMATION, ULONG Length, PULONG ErrorOffset)`.
+unsafe extern "win64" fn check_ea_buffer(list: *const u8, length: u32, error: *mut u32) -> i32 {
+    let list: &[u8] =
+        if length == 0 { &[] } else { core::slice::from_raw_parts(list, length as usize) };
+    match nt_io_manager::validate_ea_buffer(list) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(bad) => {
+            error.write_unaligned(bad.offset as u32);
+            nt_status::NtStatus::EA_LIST_INCONSISTENT.raw()
+        }
+    }
+}
+
+/// `BOOLEAN IoIsOperationSynchronous(PIRP)`.
+unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
+    let irp_flags = read_unaligned((irp + 0x10) as *const u32);
+    let stack = read_unaligned((irp + 0xB8) as *const u64);
+    let file = read_unaligned((stack + 0x30) as *const u64);
+    // A request a driver built itself may name no file.
+    let file_flags = if file == 0 { 0 } else { read_unaligned((file + 0x50) as *const u32) };
+    u8::from(is_operation_synchronous(irp_flags, file_flags))
+}
+
+static VPB_SPIN_LOCK: AtomicU64 = AtomicU64::new(0);
+
+/// `VOID IoAcquireVpbSpinLock(PKIRQL)`.
+unsafe extern "win64" fn acquire_vpb_lock(old_irql: *mut u8) {
+    old_irql.write(hosted_driver_spin_lock::acquire_raise_to_dpc(VPB_SPIN_LOCK.as_ptr() as u64));
+}
+
+/// `VOID IoReleaseVpbSpinLock(KIRQL)`.
+extern "win64" fn release_vpb_lock(old_irql: u8) {
+    hosted_driver_spin_lock::release_restore_irql(VPB_SPIN_LOCK.as_ptr() as u64, old_irql);
+}
+
+const SECTION_DATA: u64 = 0x00;
+const SECTION_IMAGE: u64 = 0x10;
+
+unsafe fn has_section(pointers: u64, which: u64) -> bool {
+    read_unaligned((pointers + which) as *const u64) != 0
+}
+
+/// `BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS, MMFLUSH_TYPE)`. An image that is mapped
+/// stays mapped, so the caller may not write to the file or delete it.
+unsafe extern "win64" fn flush_image_section(pointers: u64, _flush_type: u32) -> u8 {
+    (!has_section(pointers, SECTION_IMAGE)).into()
+}
+
+/// `BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS, PLARGE_INTEGER NewFileSize)`.
+unsafe extern "win64" fn can_file_be_truncated(pointers: u64, _new_size: u64) -> u8 {
+    (!has_section(pointers, SECTION_IMAGE) && !has_section(pointers, SECTION_DATA)).into()
+}
+
+pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind("RtlGetOwnerSecurityDescriptor", get_owner as *const () as usize as u64);
+    reg.bind("RtlGetGroupSecurityDescriptor", get_group as *const () as usize as u64);
+    reg.bind("RtlGetDaclSecurityDescriptor", get_dacl as *const () as usize as u64);
+    reg.bind("RtlGetSaclSecurityDescriptor", get_sacl as *const () as usize as u64);
+    reg.bind("RtlLengthSecurityDescriptor", descriptor_length as *const () as usize as u64);
+    reg.bind("RtlNumberOfClearBits", number_of_clear_bits as *const () as usize as u64);
+    reg.bind("RtlGenerate8dot3Name", generate_short_name as *const () as usize as u64);
+    reg.bind("RtlDecompressBuffer", decompress_buffer as *const () as usize as u64);
+    reg.bind("MmFlushImageSection", flush_image_section as *const () as usize as u64);
+    reg.bind("MmCanFileBeTruncated", can_file_be_truncated as *const () as usize as u64);
+    reg.bind("IoCheckEaBufferValidity", check_ea_buffer as *const () as usize as u64);
+    reg.bind("IoIsOperationSynchronous", is_synchronous as *const () as usize as u64);
+    reg.bind("IoAcquireVpbSpinLock", acquire_vpb_lock as *const () as usize as u64);
+    reg.bind("IoReleaseVpbSpinLock", release_vpb_lock as *const () as usize as u64);
+}

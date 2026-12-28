@@ -2,8 +2,7 @@
 //!
 //! ReactOS' ntdll implements the public compression exports for LZNT1. Its compressor emits valid
 //! uncompressed LZNT1 chunks; its decompressor handles both uncompressed and compressed chunks,
-//! including fragment offsets. This module keeps that logic host-testable and leaves the DLL shim to
-//! perform raw pointer marshalling.
+//! including fragment offsets. The exports do the raw pointer marshalling.
 
 pub type NtStatus = u32;
 
@@ -151,7 +150,7 @@ fn lznt1_decompress(
     dst: &mut [u8],
     src: &[u8],
     mut offset: usize,
-    mut workspace: Option<&mut [u8]>,
+    workspace: Option<&mut [u8]>,
 ) -> Result<usize, NtStatus> {
     let mut src_pos = 0usize;
     let mut dst_pos = 0usize;
@@ -188,7 +187,7 @@ fn lznt1_decompress(
             return Ok(dst_pos);
         }
         if (chunk_header & 0x8000) != 0 {
-            let Some(workspace) = workspace.as_deref_mut() else {
+            let Some(workspace) = workspace else {
                 return Err(STATUS_ACCESS_VIOLATION);
             };
             if workspace.len() < LZNT1_CHUNK {

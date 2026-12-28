@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 mod consumer;
 use consumer as hosted_consumer_file_objects;
 #[allow(clippy::undocumented_unsafe_blocks)]
+#[path = "../../../components/ntos-executive/src/hosted_own_file_references.rs"]
+mod hosted_own_file_references;
+#[allow(clippy::undocumented_unsafe_blocks)]
 #[path = "../../../components/ntos-executive/src/hosted_file_pointer_open.rs"]
 mod pointer_open;
 
@@ -241,6 +244,32 @@ unsafe fn open_by_pointer(caller: NativeHandleCaller, file: FileId, device: Devi
     assert!(POOL.with_borrow(|p| p.is_empty()));
 }
 
+/// The driver whose device was opened refers to its own FILE_OBJECT. Each reference is one on the
+/// File, which is what keeps IRP_MJ_CLOSE back.
+unsafe fn owner_references(caller: NativeHandleCaller, file: FileId, device: DeviceId) {
+    const OWN: u64 = 0xf000;
+    let (owner, stranger) = (PumpChannel(0, caller), PumpChannel(1, caller));
+    let domain = DRIVERS.with_borrow(|drivers| drivers[0].domain);
+    io_manager_mut().bind_hosted_file_identity(domain, OWN, file).unwrap();
+    let count = || io_manager_mut().file_reference_count(file);
+    let before = count();
+
+    assert_eq!(consumer::reference_pointer(&owner, 1, OWN), (0, OWN));
+    let handle = publish(caller, file, device, 3, 0);
+    assert_eq!(consumer::reference_handle(&owner, 1, handle, 1, 1), (0, OWN, 3, 0));
+    assert_eq!(count(), before + 2);
+    assert_eq!(
+        consumer::reference_pointer(&stranger, 1, OWN),
+        (STATUS_INVALID_PARAMETER, 0)
+    );
+    assert_eq!(consumer::dereference_pointer(&stranger, 1, OWN), STATUS_INVALID_PARAMETER);
+
+    assert_eq!(consumer::dereference_pointer(&owner, 1, OWN), 0);
+    assert_eq!(consumer::dereference_pointer_deferred(domain, OWN), 0);
+    assert_eq!(count(), before);
+    assert_eq!(consumer::dereference_pointer(&owner, 1, OWN), STATUS_INVALID_PARAMETER);
+}
+
 #[test]
 fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
     let mut io = Box::new(Io::new(MockObjectPort::new()));
@@ -281,6 +310,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
     let sibling = open();
     let cancelled = open();
     let reopened = open();
+    let owned = open();
     let domain = io.register_hosted_domain();
     let other = io.register_hosted_domain();
     DRIVERS.with_borrow_mut(|v| {
@@ -402,6 +432,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         assert!(POOL.with_borrow(|p| p.is_empty()));
 
         open_by_pointer(caller, reopened, device);
+        owner_references(caller, owned, device);
 
         // A nested close cancels a building row. Maintenance must leave the
         // allocation owned by the builder until it can roll back safely.

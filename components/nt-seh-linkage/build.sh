@@ -23,6 +23,9 @@ mkdir -p "$OUT"
     /export:SehProbeForWrite /export:SehProbeForRead \
     /export:SehProbePaintMarker,DATA \
     /export:SehProbeAndLockPages /export:SehLockPagesStep,DATA \
+    /export:SehCcCopyRead /export:SehCcCopyWrite /export:SehCcInitializeCacheMap \
+    /export:SehIoCreateStreamFileObject /export:SehRaisingCall \
+    /export:SehRaisingCallStep,DATA \
     /export:SehUnwindEx /export:SehUnwind /export:SehResumeContext \
     /export:SehFaultEntry /export:SehRaiseDispatch,DATA \
     /export:SehUnwindDispatch,DATA /export:SehFaultDispatch,DATA \

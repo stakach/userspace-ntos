@@ -26,6 +26,11 @@ const _: () = assert!(core::mem::offset_of!(Waiter, previous) == 40);
 const _: () = assert!(core::mem::offset_of!(Waiter, shares) == 48);
 const _: () = assert!(core::mem::offset_of!(Waiter, flags) == 52);
 
+/// `VOID ExInitializePushLock(PEX_PUSH_LOCK)`.
+pub(super) unsafe extern "win64" fn initialize(lock: *mut u64) {
+    lock.write_unaligned(0);
+}
+
 fn fatal(address: u64, stage: u64) -> ! {
     unsafe { crate::provider_bugcheck::report(0xc4, [TAG, address, stage, 0]) }
 }

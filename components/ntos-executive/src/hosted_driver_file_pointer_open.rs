@@ -5,10 +5,6 @@ use super::*;
 pub(super) const OPERATION: u64 = 14;
 const STATUS_OBJECT_TYPE_MISMATCH: i32 = nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH as i32;
 
-unsafe fn is_file_object(object: u64) -> bool {
-    hosted_file_objects::fo_is_registered(object) || consumer_file_object_in_local_pool(object)
-}
-
 /// `None` when neither the object nor the requested type is a file.
 pub(super) unsafe fn open_if_file(
     object: u64,
@@ -23,7 +19,7 @@ pub(super) unsafe fn open_if_file(
     if !wants_file && object_type != 0 {
         return None;
     }
-    if object == 0 || !is_file_object(object) {
+    if object == 0 || !file_object_in_local_pool(object) {
         return wants_file.then_some(STATUS_OBJECT_TYPE_MISMATCH);
     }
     if handle_out == 0 {

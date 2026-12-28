@@ -86,7 +86,7 @@ unsafe fn mounted_device(vpb: u64) -> Option<u64> {
 }
 
 /// `PDEVICE_OBJECT IoGetBaseFileSystemDeviceObject(PFILE_OBJECT)`: takes no reference.
-unsafe extern "win64" fn base_file_system(file: u64) -> u64 {
+pub(super) unsafe extern "win64" fn base_file_system(file: u64) -> u64 {
     let device = pointer(file + FILE_OBJECT_DEVICE_OBJECT);
     if let Some(mounted) = mounted_device(pointer(file + FILE_OBJECT_VPB)) {
         return mounted;
