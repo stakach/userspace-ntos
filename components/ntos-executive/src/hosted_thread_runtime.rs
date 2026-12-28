@@ -166,6 +166,9 @@ impl HostedThreadQuiesceRecord {
 
 pub(crate) struct HostedThreadRuntimeTable {
     pub(crate) entries: Vec<RuntimeSlot>,
+    /// A slot is over 3 KB, and each request looks its thread up several times.
+    by_badge: nt_user_host::slot_hint::SlotHints,
+    by_tid: nt_user_host::slot_hint::SlotHints,
     pub(crate) allocation_failures: u64,
     pub(crate) store_failures: u64,
 }
@@ -221,6 +224,8 @@ impl HostedThreadRuntimeTable {
     pub(crate) const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            by_badge: nt_user_host::slot_hint::SlotHints::new(),
+            by_tid: nt_user_host::slot_hint::SlotHints::new(),
             allocation_failures: 0,
             store_failures: 0,
         }
@@ -854,13 +859,21 @@ impl HostedThreadRuntimeTable {
         )
     }
 
+    fn find_slot(
+        &self,
+        hints: &nt_user_host::slot_hint::SlotHints,
+        key: u64,
+        matches: impl Fn(&RuntimeSlot) -> bool,
+    ) -> Option<&RuntimeSlot> {
+        hints.find(key, self.entries.len(), |index| matches(&self.entries[index]))
+            .map(|index| &self.entries[index])
+    }
+
     pub(crate) fn get_by_tid(&self, tid: u64) -> Option<HostedThreadRuntime> {
         (tid != 0).then_some(())?;
-        self.entries
-            .iter()
-            .filter_map(RuntimeSlot::owner)
+        self.find_slot(&self.by_tid, tid, |slot| slot.owner().is_some_and(|entry| entry.is_live() && entry.tid == tid))
+            .and_then(RuntimeSlot::owner)
             .map(|entry| entry.runtime)
-            .find(|entry| entry.is_live() && entry.tid == tid)
     }
 
     pub(crate) fn unbuilt_reservation_by_tid(&self, tid: u64) -> Option<HostedThreadRuntime> {
@@ -880,11 +893,9 @@ impl HostedThreadRuntimeTable {
     }
 
     pub(crate) fn executable_by_tid(&self, tid: u64) -> Option<HostedThreadRuntime> {
-        self.entries
-            .iter()
-            .filter_map(RuntimeSlot::executable)
+        self.find_slot(&self.by_tid, tid, |slot| slot.executable().is_some_and(|entry| entry.tid == tid))
+            .and_then(RuntimeSlot::executable)
             .map(|entry| entry.runtime)
-            .find(|entry| entry.tid == tid)
     }
 
     /// The copied ingress runtime is only a lookup key. The published owner retains core authority.
@@ -1088,11 +1099,9 @@ impl HostedThreadRuntimeTable {
     }
 
     pub(crate) fn executable_by_badge(&self, badge: u64) -> Option<HostedThreadRuntime> {
-        self.entries
-            .iter()
-            .filter_map(RuntimeSlot::executable)
+        self.find_slot(&self.by_badge, badge, |slot| slot.executable().is_some_and(|entry| entry.badge == badge))
+            .and_then(RuntimeSlot::executable)
             .map(|entry| entry.runtime)
-            .find(|entry| entry.badge == badge)
     }
 
     pub(crate) fn executable_by_role(
@@ -1192,11 +1201,9 @@ impl HostedThreadRuntimeTable {
     }
 
     pub(crate) fn get_by_badge(&self, badge: u64) -> Option<HostedThreadRuntime> {
-        self.entries
-            .iter()
-            .filter_map(RuntimeSlot::owner)
+        self.find_slot(&self.by_badge, badge, |slot| slot.owner().is_some_and(|entry| entry.is_live() && entry.badge == badge))
+            .and_then(RuntimeSlot::owner)
             .map(|entry| entry.runtime)
-            .find(|entry| entry.is_live() && entry.badge == badge)
     }
 
     pub(crate) fn set_lpc_server_context(&mut self, badge: u64, port: u64, process: u32) -> bool {
@@ -1373,8 +1380,9 @@ impl HostedThreadRuntimes {
     ) -> Result<HostedThreadRuntime, nt_user_host::thread_slot::ThreadIngressError> {
         use nt_user_host::thread_slot::ThreadIngressError;
         let table = unsafe { &*self.table };
-        let slot = table.entries.iter()
-            .find(|slot| slot.owner().is_some_and(|runtime| runtime.badge == badge))
+        let slot = table
+            .find_slot(&table.by_badge, badge, |slot|
+                slot.owner().is_some_and(|runtime| runtime.badge == badge))
             .ok_or(ThreadIngressError::UnknownBadge)?;
         slot.admit_ingress(badge, current_process).map(|entry| entry.runtime)
     }
