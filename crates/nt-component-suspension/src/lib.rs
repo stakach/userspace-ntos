@@ -94,12 +94,6 @@ pub use peer_installation::{AutonomousStartError, PeerAdmissionFence, PeerCapabi
 mod retained_ingress;
 mod retained_dispatch;
 mod retained_child_dispatch;
-mod hosted_work_queue_claim;
-pub use hosted_work_queue_claim::{HostedWorkQueueClaim, HostedWorkQueueClaimError};
-mod hosted_work_queue_claims;
-pub use hosted_work_queue_claims::{
-    HostedWorkQueueClaims, HostedWorkQueueClaimsError, HostedWorkQueueWorker,
-};
 mod root_service;
 pub use root_service::{oldest_due_wait, root_service_epoch_advances};
 mod hosted_work_queue_admission;
