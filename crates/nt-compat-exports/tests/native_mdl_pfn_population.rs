@@ -4,6 +4,8 @@
 //! layout, validation and partial windows are covered in `nt_mdl::pfn`.
 
 const LAUNCH: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+const REGISTRATION: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_mdl_registration.rs");
 const PFN: &str = include_str!("../../../components/ntos-executive/src/hosted_mdl_pfn.rs");
 
 fn arm(operation: &str) -> &'static str {
@@ -58,11 +60,11 @@ fn pfns_come_from_owned_frame_capabilities_not_driver_metadata() {
 
 #[test]
 fn every_mdl_registration_names_the_pool_block_that_holds_it() {
-    let registrations: Vec<_> = LAUNCH.match_indices(".register(key,").collect();
-    assert_eq!(registrations.len(), 2, "native and projected MDLs");
-    for (at, _) in registrations {
-        assert!(LAUNCH[at..].starts_with(".register(key, storage, "));
-        let before = &LAUNCH[at.saturating_sub(400)..at];
-        assert!(before.contains("hosted_mdl_storage_generation(inst, "));
+    // A driver's own MDL is registered at its first use, a projected one when it is made.
+    for (source, call) in [(REGISTRATION, ".adopt(key, storage, "), (LAUNCH, ".register(key, storage, ")] {
+        let name = &call[..call.find(" storage").unwrap()];
+        assert_eq!(source.matches(name).count(), 1, "{name}");
+        let at = source.find(call).expect("the storage generation is named");
+        assert!(source[at.saturating_sub(400)..at].contains("hosted_mdl_storage_generation(inst, "));
     }
 }

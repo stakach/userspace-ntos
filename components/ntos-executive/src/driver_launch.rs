@@ -954,6 +954,8 @@ mod hosted_driver_process_state;
 pub(crate) mod hosted_driver_ps_handle_reference;
 #[path = "hosted_driver_create_mdl.rs"]
 mod hosted_driver_create_mdl;
+#[path = "hosted_mdl_registration.rs"]
+mod hosted_mdl_registration;
 #[path = "hosted_mdl_pfn.rs"]
 mod hosted_mdl_pfn;
 #[path = "hosted_locked_pages.rs"]
@@ -2128,7 +2130,6 @@ const HOSTED_INTERRUPT_OP_CONNECT: u64 = 1;
 const HOSTED_INTERRUPT_OP_DISCONNECT: u64 = 2;
 const HOSTED_INTERRUPT_OP_ACQUIRE_LOCK: u64 = 3;
 const HOSTED_INTERRUPT_OP_RELEASE_LOCK: u64 = 4;
-const HOSTED_MDL_OP_REGISTER: u64 = 1;
 const HOSTED_MDL_OP_BUILD_NONPAGED: u64 = 2;
 const HOSTED_MDL_OP_BIND_PARTIAL: u64 = 3;
 const HOSTED_MDL_OP_UNLOCK: u64 = 4;
@@ -11772,8 +11773,6 @@ extern "win64" fn s_po_set_power_state(device: u64, power_type: u32, state: u32)
     unsafe { hosted_power_broker::component_report(device, power_type, state) }
 }
 
-/// `PMDL IoAllocateMdl(PVOID, ULONG, BOOLEAN, BOOLEAN, PIRP)` — allocate and initialize a
-/// single-buffer MDL. `Next` remains the public chain link defined by the NT ABI.
 /// Another thread of this driver may hold the pool meanwhile.
 unsafe fn hosted_mdl_service(op: u64, mdl: u64, virtual_address: u64, length: u64) -> i32 {
     nt_hosted_runtime::request_past_pool_holder(
@@ -11827,6 +11826,9 @@ unsafe fn require_hosted_mdl_service(op: u64, mdl: u64, virtual_address: u64, le
     }
 }
 
+/// `PMDL IoAllocateMdl(PVOID, ULONG, BOOLEAN, BOOLEAN, PIRP)` — allocate and initialize a
+/// single-buffer MDL. `Next` remains the public chain link defined by the NT ABI. Root learns of
+/// the MDL when it is first built, locked or bound.
 extern "win64" fn s_io_allocate_mdl(
     virtual_address: u64,
     length: u32,
@@ -11889,13 +11891,6 @@ extern "win64" fn s_io_allocate_mdl(
             (mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *mut u32,
             (virtual_address & 0xFFF) as u32,
         );
-        let status =
-            hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64);
-        if status != STATUS_SUCCESS {
-            hosted_mdl_pfn::note_allocation_refusal(mdl, virtual_address, length, status);
-            pool_free(mdl);
-            return 0;
-        }
         if let Some(slot) = link {
             write_unaligned(slot as *mut u64, mdl);
         }
@@ -11906,7 +11901,8 @@ extern "win64" fn s_io_allocate_mdl(
 /// `VOID IoFreeMdl(PMDL)`.
 extern "win64" fn s_io_free_mdl(mdl: u64) {
     unsafe {
-        if mdl == 0 {
+        // Root knows nothing of an MDL that was never used.
+        if mdl == 0 || pool_free_private(mdl) {
             return;
         }
         let status = hosted_mdl_service(HOSTED_MDL_OP_FREE, mdl, 0, 0);
@@ -72616,7 +72612,10 @@ fn hosted_mdl_status(error: nt_mdl::MdlError) -> nt_status::NtStatus {
         nt_mdl::MdlError::InsufficientResources | nt_mdl::MdlError::LeaseIdsExhausted => {
             nt_status::NtStatus::INSUFFICIENT_RESOURCES
         }
-        nt_mdl::MdlError::InvalidKey | nt_mdl::MdlError::StaleId | nt_mdl::MdlError::OutOfRange => {
+        nt_mdl::MdlError::InvalidKey
+        | nt_mdl::MdlError::InvalidDescriptor
+        | nt_mdl::MdlError::StaleId
+        | nt_mdl::MdlError::OutOfRange => {
             nt_status::NtStatus::INVALID_PARAMETER
         }
     }
@@ -72644,40 +72643,15 @@ unsafe fn service_hosted_driver_mdl_for_instance(
     if !hosted_instance_pool_quiescent(inst.exec_pool_va) {
         return nt_hosted_runtime::HOSTED_POOL_BUSY;
     }
-    match operation {
-        HOSTED_MDL_OP_REGISTER => {
-            let Ok(length) = u32::try_from(length) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let Some(mdl_bytes) = nt_mdl::mdl_allocation_size(virtual_address, length) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let Some(mdl_exec) =
-                hosted_instance_pool_allocation_exec_if_live(inst, mdl, u64::from(mdl_bytes))
-            else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if read_unaligned((mdl_exec + nt_mdl::MDL_OFF_SIZE) as *const i16)
-                != mdl_bytes as i16
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_START_VA) as *const u64)
-                    != virtual_address & !0xfff
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != length
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32)
-                    != (virtual_address & 0xfff) as u32
-            {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let Some(storage) = hosted_mdl_storage_generation(inst, mdl) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if let Err(error) =
-                hosted_mdl_registry_mut().register(key, storage, virtual_address, length)
-            {
-                return hosted_mdl_status(error).raw();
-            }
-            // An MDL that was freed as plain pool can have left a lock behind.
-            locked_pages::release(key).map_or_else(|status| status as i32, |_| STATUS_SUCCESS)
+    if matches!(
+        operation,
+        HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES | HOSTED_MDL_OP_BIND_PARTIAL,
+    ) {
+        if let Err(status) = hosted_mdl_registration::adopt(inst, key) {
+            return status;
         }
+    }
+    match operation {
         HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES => {
             // MmBuildMdlForNonPagedPool / MmProbeAndLockPages: record the real PFN of every
             // spanned page before the registry marks the MDL built. Only a lock can describe
@@ -72885,6 +72859,10 @@ unsafe fn service_hosted_driver_mdl_for_instance(
                 Ok(Some(true)) => return STATUS_SUCCESS,
                 Ok(Some(false)) | Ok(None) => {}
                 Err(status) => return status.raw(),
+            }
+            // Root may have looked at the block of an MDL that was never used.
+            if let Err(status) = hosted_mdl_registration::adopt(inst, key) {
+                return status;
             }
             if let Err(error) = hosted_mdl_registry_mut().can_free_key(key) {
                 return hosted_mdl_status(error).raw();

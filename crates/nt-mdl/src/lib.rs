@@ -24,8 +24,11 @@ extern crate alloc;
 
 pub mod contiguous;
 pub mod create_mdl;
+mod description;
 pub mod page_lock;
 pub mod pfn;
+
+pub use description::MdlDescription;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -137,6 +140,8 @@ pub const fn source_mdl_has_retained_mapping(
 pub enum MdlError {
     /// A caller supplied a null domain identity, generation, or MDL address.
     InvalidKey,
+    /// An MDL without a row has no room for the range it describes, or describes none.
+    InvalidDescriptor,
     /// The exact domain-generation and MDL address already names a live record.
     AlreadyExists,
     /// The MDL ID is unknown or stale.
@@ -721,6 +726,8 @@ impl MdlRegistry {
     }
 }
 
+#[cfg(test)]
+mod description_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
