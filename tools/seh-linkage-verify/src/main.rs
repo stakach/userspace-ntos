@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 21] = [
+const EXPORTS: [&str; 27] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -32,6 +32,12 @@ const EXPORTS: [&str; 21] = [
     "SehProbeAndLockPages",
     "SehLockPagesStep",
     "SehRaiseException",
+    "SehCcCopyRead",
+    "SehCcCopyWrite",
+    "SehCcInitializeCacheMap",
+    "SehIoCreateStreamFileObject",
+    "SehRaisingCall",
+    "SehRaisingCallStep",
 ];
 // The entry clears EDX, which is no exception record, before it captures the flags.
 const RAISE_PROLOGUE: [u8; 13] = [
@@ -93,6 +99,27 @@ const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
         0x6d, 0xe7, 0xb1, 0x42, 0x77, 0x5d, 0x49, 0x1c, 0x5f, 0x11, 0xe6, 0xa3, 0xc5, 0xc0, 0xec,
         0xa3, 0x81, 0x4f, 0x0c, 0x91, 0x38, 0xa0, 0xd0, 0x1c, 0xcc, 0xf4, 0xef, 0xff, 0x9b, 0x12,
         0x95, 0xda,
+    ],
+};
+/// The exports that enter SehRaisingCall, by their number.
+const RAISING_CALLS: [&str; 4] = [
+    "SehCcCopyRead",
+    "SehCcCopyWrite",
+    "SehCcInitializeCacheMap",
+    "SehIoCreateStreamFileObject",
+];
+// Reviewed homing of the arguments, step callback and raise of a refusal.
+const RAISING_CALL: ReviewedEntry = ReviewedEntry {
+    prologue: &[
+        0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x4c, 0x89, 0x44, 0x24, 0x18,
+        0x4c, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x83, 0xec, 0x38,
+    ],
+    unwind_codes: &[24, 0x62],
+    length: 85,
+    sha256: [
+        0x0a, 0xd2, 0xa9, 0x66, 0x0a, 0x0a, 0xb5, 0xda, 0xf3, 0x90, 0x3e, 0xc8, 0x2c, 0x64, 0x9b,
+        0x85, 0x8c, 0xfc, 0x7d, 0xc9, 0x10, 0x75, 0xfb, 0xcc, 0x5f, 0x7d, 0x23, 0xeb, 0x16, 0xfb,
+        0x1d, 0xae,
     ],
 };
 const RESUME_CODE_SHA256: [u8; 32] = [
@@ -1161,6 +1188,11 @@ fn verify(path: &str) -> Result<(), String> {
         .find(|export| export.name == "SehUnwindEx")
         .ok_or("missing six-argument unwind export")?
         .rva;
+    let raising_call_rva = exports
+        .iter()
+        .find(|export| export.name == "SehRaisingCall")
+        .ok_or("missing raising call export")?
+        .rva;
     let mapped = pe
         .map(pe.image_base())
         .map_err(|error| format!("map: {error:?}"))?;
@@ -1174,6 +1206,7 @@ fn verify(path: &str) -> Result<(), String> {
             || export.name == "SehFaultDispatch"
             || export.name == "SehProbePaintMarker"
             || export.name == "SehLockPagesStep"
+            || export.name == "SehRaisingCallStep"
         {
             verify_dispatch_slot(&pe, &mapped, &export)?;
             continue;
@@ -1188,6 +1221,15 @@ fn verify(path: &str) -> Result<(), String> {
         }
         if export.name == "SehProbeAndLockPages" {
             verify_reviewed_entry(&pe, &mapped, &image, &export, &PROBE_AND_LOCK_PAGES)?;
+            continue;
+        }
+        if export.name == "SehRaisingCall" {
+            verify_reviewed_entry(&pe, &mapped, &image, &export, &RAISING_CALL)?;
+            continue;
+        }
+        if let Some(number) = RAISING_CALLS.iter().position(|name| export.name == *name) {
+            let prefix = [0xb8, number as u8, 0, 0, 0];
+            verify_tail_entry(&pe, &mapped, &image, &export, prefix, raising_call_rva)?;
             continue;
         }
         if export.name == "SehProbeForRead" {

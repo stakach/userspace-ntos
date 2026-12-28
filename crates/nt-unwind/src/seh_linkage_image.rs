@@ -15,7 +15,7 @@ use nt_pe_loader::{
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 27] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -37,9 +37,15 @@ const NAMES: [&str; 21] = [
     "SehProbeAndLockPages",
     "SehLockPagesStep",
     "SehRaiseException",
+    "SehCcCopyRead",
+    "SehCcCopyWrite",
+    "SehCcInitializeCacheMap",
+    "SehIoCreateStreamFileObject",
+    "SehRaisingCall",
+    "SehRaisingCallStep",
 ];
 /// The entries of [`NAMES`] that are data: a zeroed pointer that the loader fills.
-const SLOTS: [usize; 5] = [6, 8, 12, 16, 19];
+const SLOTS: [usize; 6] = [6, 8, 12, 16, 19, 26];
 const RAISE_LEN: u32 = 0x137;
 const ACCESS_VIOLATION_LEN: u32 = 10;
 const RESUME_LEN: u32 = 0xb4;
@@ -68,6 +74,8 @@ pub struct SehLinkageImage {
     pub probe_for_write_va: u64,
     pub probe_for_read_va: u64,
     pub probe_and_lock_pages_va: u64,
+    /// The entries of [`RAISING_CALLS`].
+    pub raising_call_vas: [u64; RAISING_CALLS.len()],
     pub unwind_entry_va: u64,
     pub legacy_unwind_va: u64,
     pub foreign_call2_va: u64,
@@ -79,6 +87,7 @@ pub struct SehLinkageImage {
     pub fault_dispatch_slot_rva: u32,
     pub probe_paint_marker_slot_rva: u32,
     pub lock_pages_step_slot_rva: u32,
+    pub raising_call_step_slot_rva: u32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -125,9 +134,21 @@ pub const KERNEL_EXPORTS: [&str; 8] = [
     "RtlUnwindEx",
 ];
 
+/// The kernel exports that raise a failure of the component's step. The step gets the place in
+/// this list.
+pub const RAISING_CALLS: [&str; 4] = [
+    "CcCopyRead",
+    "CcCopyWrite",
+    "CcInitializeCacheMap",
+    "IoCreateStreamFileObject",
+];
+
 impl SehLinkageImage {
-    /// The address of one of [`KERNEL_EXPORTS`].
+    /// The address of one of [`KERNEL_EXPORTS`] or [`RAISING_CALLS`].
     pub fn kernel_export(&self, name: &str) -> Option<u64> {
+        if let Some(number) = RAISING_CALLS.iter().position(|call| *call == name) {
+            return Some(self.raising_call_vas[number]);
+        }
         Some(match name {
             "ExRaiseStatus" => self.raise_va,
             "ExRaiseAccessViolation" => self.access_violation_va,
@@ -232,6 +253,10 @@ impl SehLinkageImage {
             self.probe_for_write_va,
             self.probe_for_read_va,
             self.probe_and_lock_pages_va,
+            self.raising_call_vas[0],
+            self.raising_call_vas[1],
+            self.raising_call_vas[2],
+            self.raising_call_vas[3],
             self.unwind_entry_va,
             self.legacy_unwind_va,
             self.foreign_call2_va,
@@ -330,13 +355,33 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception] =
+    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception, cc_copy_read, cc_copy_write, cc_initialize_cache_map, io_create_stream_file_object, _raising_call, raising_call_step_slot] =
         checked_export_rvas(
             &exports,
             pe.sections(),
             pe.headers().data_directory(DIRECTORY_ENTRY_EXPORT),
         )?;
-    let slots = [slot, unwind_slot, fault_slot, probe_paint_marker_slot, lock_pages_step_slot];
+    let slots = [
+        slot,
+        unwind_slot,
+        fault_slot,
+        probe_paint_marker_slot,
+        lock_pages_step_slot,
+        raising_call_step_slot,
+    ];
+    let mut raising_call_vas = [0; RAISING_CALLS.len()];
+    let raising_calls = [
+        cc_copy_read,
+        cc_copy_write,
+        cc_initialize_cache_map,
+        io_create_stream_file_object,
+    ];
+    for (va, rva) in raising_call_vas.iter_mut().zip(raising_calls) {
+        *va = mapped
+            .load_base
+            .checked_add(u64::from(rva))
+            .ok_or(SehLinkageImageError::AddressOverflow)?;
+    }
     if !slots.into_iter().all(|slot| {
         slot_is_zero(
             pe.bytes_at_rva(slot, 8),
@@ -412,6 +457,7 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(probe_and_lock_pages))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
+        raising_call_vas,
         unwind_entry_va,
         legacy_unwind_va,
         foreign_call2_va,
@@ -423,6 +469,7 @@ pub fn admit(
         fault_dispatch_slot_rva: fault_slot,
         probe_paint_marker_slot_rva: probe_paint_marker_slot,
         lock_pages_step_slot_rva: lock_pages_step_slot,
+        raising_call_step_slot_rva: raising_call_step_slot,
     })
 }
 
@@ -445,7 +492,7 @@ mod tests {
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
             0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
-            0x1e00, 0x3020, 0x1f00,
+            0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x3028,
         ];
         let exports = NAMES
             .iter()
@@ -485,7 +532,7 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00])
+            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x3028])
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -842,6 +889,7 @@ mod tests {
             probe_for_write_va: 0x5c00,
             probe_for_read_va: 0x5d00,
             probe_and_lock_pages_va: 0x5e00,
+            raising_call_vas: [0x6000, 0x6010, 0x6020, 0x6030],
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,
             foreign_call2_va: 0x5700,
@@ -853,6 +901,7 @@ mod tests {
             fault_dispatch_slot_rva: 0x3010,
             probe_paint_marker_slot_rva: 0x3018,
             lock_pages_step_slot_rva: 0x3020,
+            raising_call_step_slot_rva: 0x3028,
         }
     }
 
@@ -870,6 +919,10 @@ mod tests {
             ("RtlRaiseException", linkage.raise_exception_va),
             ("RtlUnwindEx", linkage.unwind_entry_va),
             ("RtlUnwind", linkage.legacy_unwind_va),
+            ("CcCopyRead", 0x6000),
+            ("CcCopyWrite", 0x6010),
+            ("CcInitializeCacheMap", 0x6020),
+            ("IoCreateStreamFileObject", 0x6030),
         ] {
             assert_eq!(linkage.kernel_export(name), Some(address), "{name}");
         }

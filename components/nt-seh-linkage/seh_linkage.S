@@ -16,6 +16,8 @@
  * void SehProbeForWrite(void *address, size_t length, size_t alignment);
  * void SehProbeForRead(const void *address, size_t length, size_t alignment);
  * void SehProbeAndLockPages(void *mdl, uint8_t access_mode, uint32_t operation);
+ * SehCcCopyRead, SehCcCopyWrite, SehCcInitializeCacheMap, SehIoCreateStreamFileObject: exports
+ *     that raise their failures; each enters SehRaisingCall with its number in EAX.
  * void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
  *                  void *return_value, void *context_record, void *history_table);
  * void SehUnwind(void *target_frame, void *target_ip, void *exception_record,
@@ -653,6 +655,56 @@ SehProbeAndLockPages:
     ud2
     .seh_endproc
 
+    /* Kernel exports that do their work in the component and raise its failure in the driver. The
+       component cannot raise by itself: a walk does not pass its frames. */
+    .macro RAISING_CALL name, number
+    .globl \name
+    .seh_proc \name
+\name:
+    .seh_endprologue
+    movl $\number, %eax
+    jmp.d32 SehRaisingCall
+    .seh_endproc
+    .endm
+    RAISING_CALL SehCcCopyRead, 0
+    RAISING_CALL SehCcCopyWrite, 1
+    RAISING_CALL SehCcInitializeCacheMap, 2
+    RAISING_CALL SehIoCreateStreamFileObject, 3
+
+    /* SehRaisingCallStep(number, arguments, result) answers with an NTSTATUS. The driver's
+       arguments are the unbroken array that begins at its home space. A negative status is
+       raised; otherwise the driver gets *result. */
+    .globl SehRaisingCall
+    .seh_proc SehRaisingCall
+SehRaisingCall:
+    movq %rcx, 8(%rsp)
+    movq %rdx, 16(%rsp)
+    movq %r8, 24(%rsp)
+    movq %r9, 32(%rsp)
+    subq $0x38, %rsp
+    .seh_stackalloc 0x38
+    .seh_endprologue
+    movl %eax, %ecx
+    leaq 0x40(%rsp), %rdx
+    leaq 0x28(%rsp), %r8
+    movq $0, (%r8)
+    movq SehRaisingCallStep(%rip), %rax
+    testq %rax, %rax
+    jz .Lraising_call_unbound
+    callq *%rax
+    testl %eax, %eax
+    js .Lraising_call_failed
+    movq 0x28(%rsp), %rax
+    addq $0x38, %rsp
+    retq
+.Lraising_call_unbound:
+    movl $0xc0000002, %eax
+.Lraising_call_failed:
+    movl %eax, %ecx
+    callq SehRaiseStatus
+    ud2
+    .seh_endproc
+
     .section .rdata,"dr"
     .p2align 3
     .globl SehRaiseDispatch
@@ -673,4 +725,8 @@ SehProbePaintMarker:
     .p2align 3
     .globl SehLockPagesStep
 SehLockPagesStep:
+    .quad 0
+    .p2align 3
+    .globl SehRaisingCallStep
+SehRaisingCallStep:
     .quad 0
