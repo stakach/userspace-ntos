@@ -75,7 +75,7 @@ pub struct SehLinkageImage {
     pub probe_for_read_va: u64,
     pub probe_and_lock_pages_va: u64,
     /// The entries of [`RAISING_CALLS`].
-    pub raising_call_vas: [u64; RAISING_CALLS.len()],
+    pub raising_call_rvas: [u32; RAISING_CALLS.len()],
     pub unwind_entry_va: u64,
     pub legacy_unwind_va: u64,
     pub foreign_call2_va: u64,
@@ -123,9 +123,13 @@ fn exact_function(
 
 /// The kernel exports that raise or unwind. They are entries of the SEH image, not of the
 /// component that loads it: a walk needs unwind data for the frame it starts in.
-pub const KERNEL_EXPORTS: [&str; 8] = [
+pub const KERNEL_EXPORTS: [&str; 12] = [
+    "CcCopyRead",
+    "CcCopyWrite",
+    "CcInitializeCacheMap",
     "ExRaiseAccessViolation",
     "ExRaiseStatus",
+    "IoCreateStreamFileObject",
     "MmProbeAndLockPages",
     "ProbeForRead",
     "ProbeForWrite",
@@ -144,10 +148,10 @@ pub const RAISING_CALLS: [&str; 4] = [
 ];
 
 impl SehLinkageImage {
-    /// The address of one of [`KERNEL_EXPORTS`] or [`RAISING_CALLS`].
+    /// The address of one of [`KERNEL_EXPORTS`].
     pub fn kernel_export(&self, name: &str) -> Option<u64> {
         if let Some(number) = RAISING_CALLS.iter().position(|call| *call == name) {
-            return Some(self.raising_call_vas[number]);
+            return Some(self.image_base + u64::from(self.raising_call_rvas[number]));
         }
         Some(match name {
             "ExRaiseStatus" => self.raise_va,
@@ -253,10 +257,10 @@ impl SehLinkageImage {
             self.probe_for_write_va,
             self.probe_for_read_va,
             self.probe_and_lock_pages_va,
-            self.raising_call_vas[0],
-            self.raising_call_vas[1],
-            self.raising_call_vas[2],
-            self.raising_call_vas[3],
+            self.image_base + u64::from(self.raising_call_rvas[0]),
+            self.image_base + u64::from(self.raising_call_rvas[1]),
+            self.image_base + u64::from(self.raising_call_rvas[2]),
+            self.image_base + u64::from(self.raising_call_rvas[3]),
             self.unwind_entry_va,
             self.legacy_unwind_va,
             self.foreign_call2_va,
@@ -369,19 +373,12 @@ pub fn admit(
         lock_pages_step_slot,
         raising_call_step_slot,
     ];
-    let mut raising_call_vas = [0; RAISING_CALLS.len()];
-    let raising_calls = [
+    let raising_call_rvas = [
         cc_copy_read,
         cc_copy_write,
         cc_initialize_cache_map,
         io_create_stream_file_object,
     ];
-    for (va, rva) in raising_call_vas.iter_mut().zip(raising_calls) {
-        *va = mapped
-            .load_base
-            .checked_add(u64::from(rva))
-            .ok_or(SehLinkageImageError::AddressOverflow)?;
-    }
     if !slots.into_iter().all(|slot| {
         slot_is_zero(
             pe.bytes_at_rva(slot, 8),
@@ -457,7 +454,7 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(probe_and_lock_pages))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
-        raising_call_vas,
+        raising_call_rvas,
         unwind_entry_va,
         legacy_unwind_va,
         foreign_call2_va,
@@ -889,7 +886,7 @@ mod tests {
             probe_for_write_va: 0x5c00,
             probe_for_read_va: 0x5d00,
             probe_and_lock_pages_va: 0x5e00,
-            raising_call_vas: [0x6000, 0x6010, 0x6020, 0x6030],
+            raising_call_rvas: [0x2000, 0x2010, 0x2020, 0x2030],
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,
             foreign_call2_va: 0x5700,
