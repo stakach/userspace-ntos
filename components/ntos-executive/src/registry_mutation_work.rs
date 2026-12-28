@@ -799,6 +799,8 @@ struct Work {
     persistence: MutationPersistence,
     receipt: Option<SystemHiveMutationCommitReceipt>,
     opening: Option<cm_key_ownership::PublicationOpen>,
+    /// The new Key of a process, from its open until `Complete` hands it to the process.
+    opened: Option<KeyRef>,
     status: u32,
     cancelled: bool,
     commit_entered: bool,
@@ -806,6 +808,19 @@ struct Work {
     last_refusal: Option<(&'static str, u32)>,
     refusal_count: u64,
     retry_at: u64,
+}
+
+impl Work {
+    /// Whether this pass can run the write's next step. A process's write needs its process
+    /// only once CM has released the writer lease: for its handle and its reply. All steps
+    /// before run anywhere, because a driver may wait for that lease with root held (#1348).
+    fn runs(&self, with_process: bool) -> bool {
+        with_process
+            || matches!(self.caller, Caller::Provider(_))
+            || !matches!(self.phase, Phase::Complete | Phase::ReadyReply | Phase::ReplyEntered
+                | Phase::ReplySent | Phase::RevokeReply | Phase::RetypeReply
+                | Phase::ReconcileRuntime)
+    }
 }
 
 static mut ATTEMPTS: CmMutationBeginAttempts =
@@ -1316,33 +1331,33 @@ pub(crate) unsafe fn print_quiesce_owners() {
     }
 }
 
-/// A provider's retained storage admission is the authority for its native header recheck.
-/// The numeric recheck id alone never authorizes unrelated mounted block work.
-pub(crate) fn pending_provider_header_recheck() -> Option<u64> {
+/// A write's retained storage admission is the authority for its native header recheck.
+/// The numeric recheck id alone never authorizes unrelated mounted block work. A nested wait
+/// serves a process's write too: a driver's write may wait for its lease.
+pub(crate) fn pending_header_recheck() -> Option<u64> {
     unsafe {
         if ACTIVE.load(Ordering::Acquire) {
             return None;
         }
         (&*core::ptr::addr_of!(WORK)).iter().flatten().find_map(|work| {
-            (matches!(&work.caller, Caller::Provider(_)) && matches!(&work.phase, Phase::Admit))
+            matches!(&work.phase, Phase::Admit)
                 .then(|| work.persistence.admission_recheck_id())
                 .flatten()
         })
     }
 }
 
-/// A provider mutation waiting for its own native WAL PREPARE, marker, abort, or anchor.
+/// A mutation waiting for its own native WAL PREPARE, marker, abort, or anchor.
 /// The row remains pinned while the physical command is outstanding. A numeric work id alone
 /// cannot authorize native I/O; the exact retained owner and phase are checked here.
-pub(crate) fn pending_provider_native_wal_io() -> Option<u64> {
+pub(crate) fn pending_native_wal_io() -> Option<u64> {
     unsafe {
         if ACTIVE.load(Ordering::Acquire) {
             return None;
         }
         (&*core::ptr::addr_of!(WORK)).iter().flatten().find_map(|work| {
-            if !matches!(&work.caller, Caller::Provider(_))
-                || !matches!(&work.phase,
-                    Phase::Durable | Phase::CommitDurable | Phase::DurableAbort(_))
+            if !matches!(&work.phase,
+                Phase::Durable | Phase::CommitDurable | Phase::DurableAbort(_))
             {
                 return None;
             }
@@ -1453,15 +1468,14 @@ fn persistence_name(owner: &PersistenceOwner) -> &'static str {
     }
 }
 
-/// Eligibility is value-only. The selected row is taken only after the exact caller kind and
+/// Eligibility is value-only. The selected row is taken only after its next step and
 /// deadline have been checked, so an unrelated refusal cannot delay another retained owner.
 fn select_ready_mutation(
-    rows: &[Option<Work>], start: usize, now: u64, provider_only: bool,
+    rows: &[Option<Work>], start: usize, now: u64, with_process: bool,
 ) -> Option<usize> {
     nt_config_client::mutation_retry_schedule::select_ready_index(
         rows.len(), start, now, |index| rows[index].as_ref().and_then(|work| {
-            (!provider_only || matches!(work.caller, Caller::Provider(_)))
-                .then_some(work.retry_at)
+            work.runs(with_process).then_some(work.retry_at)
         }),
     )
 }
@@ -1492,7 +1506,7 @@ pub(crate) unsafe fn wake_header_recheck_waiter(recheck_id: u64) {
     }
 }
 
-/// A completed mutation has released the CM writer lease. Ready each row whose latest refusal
+/// A mutation has released the CM writer lease. Ready each row whose latest refusal
 /// was BEGIN's busy answer, which is what it waits for; `RETRY_DELAY` remains the bound for a
 /// lease held outside this table.
 unsafe fn wake_writer_waiters() {
@@ -1535,10 +1549,10 @@ pub(crate) unsafe fn claim_next_native_wal_io() -> Option<writable_fs::native_sn
     None
 }
 
-/// Claim only the retained provider row selected under a parked Receive parent. The outer
+/// Claim only the retained row selected under a parked Receive parent. The outer
 /// executor may claim any work; nested Receive has authority for this one exact WAL owner.
 pub(crate) unsafe fn claim_native_wal_io_for(id: u64) -> Option<writable_fs::native_snapshot_io::SnapshotClaim> {
-    if pending_provider_native_wal_io() != Some(id) {
+    if pending_native_wal_io() != Some(id) {
         return None;
     }
     let work = (&mut *core::ptr::addr_of_mut!(WORK)).iter_mut().flatten()
@@ -1674,7 +1688,7 @@ pub(crate) unsafe fn submit_hosted(
     let work = Some(Work {
         id: next_work_id(),
         caller: Caller::Hosted(caller), phase: Phase::Begin(attempt), prepared: None, persistence: MutationPersistence::new(),
-        receipt: None, opening: None, status: 0,
+        receipt: None, opening: None, opened: None, status: 0,
         cancelled: false, commit_entered: false, published: false,
         last_refusal: None, refusal_count: 0, retry_at: 0,
     });
@@ -1804,7 +1818,7 @@ pub(crate) unsafe fn submit_hosted_existing(
     let work = Some(Work {
         id: next_work_id(),
         caller: Caller::Hosted(hosted), phase: Phase::Begin(attempt), prepared: None, persistence: MutationPersistence::new(),
-        receipt: None, opening: None, status: 0,
+        receipt: None, opening: None, opened: None, status: 0,
         cancelled: false, commit_entered: false, published: false,
         last_refusal: None, refusal_count: 0, retry_at: 0,
     });
@@ -1869,7 +1883,7 @@ pub(crate) unsafe fn submit_hosted_system_locale(
     let work = Some(Work {
         id: next_work_id(),
         caller: Caller::Hosted(caller), phase: Phase::Begin(attempt), prepared: None, persistence: MutationPersistence::new(),
-        receipt: None, opening: None, status: 0,
+        receipt: None, opening: None, opened: None, status: 0,
         cancelled: false, commit_entered: false, published: false,
         last_refusal: None, refusal_count: 0, retry_at: 0,
     });
@@ -1941,7 +1955,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     redrive_inner(Some(handler), None);
 }
 
-/// Bootstrap and provider pumps may progress provider work without inventing a hosted handler.
+/// Bootstrap and provider pumps may progress every write as far as it runs without its process.
 #[inline(never)]
 pub(crate) unsafe fn redrive_provider() -> bool {
     // Keep the common empty/already-running path out of redrive_inner's large Work frame.
@@ -1971,7 +1985,7 @@ unsafe fn redrive_inner(mut context: HostedContext<'_>, gate_time: Option<u64>) 
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
         let count = rows.len();
         let start = CURSOR.load(Ordering::Relaxed) as usize;
-        select_ready_mutation(rows, start, now, context.is_none())
+        select_ready_mutation(rows, start, now, context.is_some())
             .and_then(|index| rows[index].take().map(|work| (index, work)))
     };
     if let Some((index, mut work)) = selected {
@@ -1980,6 +1994,7 @@ unsafe fn redrive_inner(mut context: HostedContext<'_>, gate_time: Option<u64>) 
         *core::ptr::addr_of_mut!(EXECUTING) = work.caller.logical();
         // Bound each sweep; long journals resume fairly on the next maintenance tick.
         for _ in 0..16 {
+            if !work.runs(context.is_some()) { break; }
             *core::ptr::addr_of_mut!(EXECUTING) =
                 if matches!(work.phase, Phase::ReconcileRuntime) { None } else { work.caller.logical() };
             let previous_phase = phase_progress_fingerprint(&work.phase);
@@ -1997,6 +2012,9 @@ unsafe fn redrive_inner(mut context: HostedContext<'_>, gate_time: Option<u64>) 
                 }
                 Ok(false) => {
                     immediate_progress = previous_phase != phase_progress_fingerprint(&work.phase);
+                    if immediate_progress && matches!(work.phase, Phase::Complete) {
+                        wake_writer_waiters();
+                    }
                 }
                 Err(status) => {
                     work.last_refusal = Some((phase_name(&work.phase), status as u32));
@@ -2011,7 +2029,6 @@ unsafe fn redrive_inner(mut context: HostedContext<'_>, gate_time: Option<u64>) 
         }
         if completed {
             PENDING.fetch_sub(1, Ordering::Release);
-            wake_writer_waiters();
         } else {
             work.retry_at = if failed {
                 monotonic_time_100ns().saturating_add(RETRY_DELAY)
@@ -2044,7 +2061,9 @@ unsafe fn advance(
     admit_retry_substage: &mut AdmitRetrySubstage,
 ) -> Result<bool, i32> {
     work.cancelled |= match &work.caller {
-        Caller::Hosted(caller) => caller_cancelled(&**context.as_ref().unwrap(), caller),
+        // Without its process here, the next pass that has it asks.
+        Caller::Hosted(caller) => context.as_ref()
+            .is_some_and(|handler| caller_cancelled(&**handler, caller)),
         Caller::Provider(caller) => caller.cancelled(),
     };
     if work.cancelled && work.status == 0 { work.status = 0xC000_0120; }
@@ -2370,11 +2389,18 @@ unsafe fn advance(
                     lease: opened.lease,
                     physical_path: nt_hive_core::canon_path(&opened.physical_path),
                 }) {
-                    Ok(target) => {
-                        let result = publish_target(context, &mut work.caller, target);
-                        work.published = result.is_ok();
-                        result
-                    }
+                    Ok(target) => match &mut work.caller {
+                        // Its handle table may be out of reach here: `Complete` publishes it.
+                        Caller::Hosted(_) => {
+                            work.opened = Some(target);
+                            Ok(())
+                        }
+                        Caller::Provider(caller) => {
+                            let result = caller.bind_target(target).map_err(|status| status as u32);
+                            work.published = result.is_ok();
+                            result
+                        }
+                    },
                     Err(status) => {
                         let _ = config_manager_retire_system_hive_key(opened.lease);
                         Err(status)
@@ -2445,6 +2471,11 @@ unsafe fn advance(
             match &mut work.caller {
                 Caller::Hosted(caller) => {
                     let handler = &mut **context.as_mut().unwrap();
+                    if let Some(target) = work.opened.take() {
+                        let result = publish_target(handler, caller, target);
+                        work.published = result.is_ok();
+                        work.status = result.err().unwrap_or(0);
+                    }
                     match &mut caller.completion {
                         HostedCompletion::Create { publication, parent_owner, .. } => {
                             crate::exec_handler::registry_admission::trace_computer_name_registry(
@@ -2576,25 +2607,20 @@ unsafe fn advance(
     Ok(false)
 }
 
-unsafe fn publish_target(context: &mut HostedContext<'_>, caller: &mut Caller, target: KeyRef) -> Result<(), u32> {
-    match caller {
-        Caller::Hosted(caller) => {
-            let handler = &mut **context.as_mut().unwrap();
-            if caller_cancelled(handler, caller) || !handler.validate_provider_logical_caller(caller.logical) {
-                handler.release_registry_key_target(target);
-                return Err(0xC000_004B);
-            }
-            let HostedCompletion::Create { publication, grant, .. } = &mut caller.completion else {
-                unreachable!("existing Key has no target publication")
-            };
-            let saved_pi = handler.pi;
-            handler.pi = caller.pi;
-            let result = handler.finish_hosted_registry_publication(
-                publication, target, *grant, true,
-            );
-            handler.pi = saved_pi;
-            result
-        }
-        Caller::Provider(caller) => caller.bind_target(target).map_err(|status| status as u32),
+/// Give the process its handle for the Key that its write created.
+unsafe fn publish_target(
+    handler: &mut ExecNtHandler, caller: &mut HostedCaller, target: KeyRef,
+) -> Result<(), u32> {
+    if caller_cancelled(handler, caller) || !handler.validate_provider_logical_caller(caller.logical) {
+        handler.release_registry_key_target(target);
+        return Err(0xC000_004B);
     }
+    let HostedCompletion::Create { publication, grant, .. } = &mut caller.completion else {
+        unreachable!("existing Key has no target publication")
+    };
+    let saved_pi = handler.pi;
+    handler.pi = caller.pi;
+    let result = handler.finish_hosted_registry_publication(publication, target, *grant, true);
+    handler.pi = saved_pi;
+    result
 }

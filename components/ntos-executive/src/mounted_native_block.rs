@@ -1627,13 +1627,13 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
 
 pub(super) unsafe fn service_registry_recheck(id: u64) -> usize {
     service_registry_exact(id,
-        crate::registry_mutation_work::pending_provider_header_recheck,
+        crate::registry_mutation_work::pending_header_recheck,
         crate::writable_fs::native_snapshot_io::claim_registry_header_recheck)
 }
 
 pub(super) unsafe fn service_registry_wal(id: u64) -> usize {
     service_registry_exact(id,
-        crate::registry_mutation_work::pending_provider_native_wal_io,
+        crate::registry_mutation_work::pending_native_wal_io,
         crate::writable_fs::native_snapshot_io::claim_registry_wal_for)
 }
 

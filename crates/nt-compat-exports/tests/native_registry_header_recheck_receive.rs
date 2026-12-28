@@ -68,15 +68,14 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
 
     // The provider mutation is already in Admitting. A numeric id by itself cannot authorize
     // arbitrary disk work; selection must come from the retained row and exact recheck owner.
-    let selector = registry.find("pub(crate) fn pending_provider_header_recheck(")
+    let selector = registry.find("pub(crate) fn pending_header_recheck(")
         .expect("the retained provider row must expose its exact native header recheck id");
     let selector_body = &registry[selector..registry[selector..].find("\n}\n").unwrap() + selector + 2];
-    assert!(selector_body.contains("Caller::Provider")
-        && selector_body.contains("Phase::Admit")
+    assert!(selector_body.contains("Phase::Admit")
         && selector_body.contains("admission_recheck_id()"));
 
     serviced_with_receive_parent_parked(
-        "registry_mutation_work::pending_provider_header_recheck()",
+        "registry_mutation_work::pending_header_recheck()",
         "service_mounted_native_registry_recheck(",
     );
 
@@ -85,7 +84,7 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
     let service_body = &native[service_start..native[service_start..].find("\n}\n").unwrap()
         + service_start + 2];
     assert!(service_body.contains("service_registry_exact(id,")
-        && service_body.contains("pending_provider_header_recheck")
+        && service_body.contains("pending_header_recheck")
         && service_body.contains("claim_registry_header_recheck")
         && !service_body.contains("claim_next_native_snapshot_io()")
         && !service_body.contains("retained_native_storage_recheck_route()"),
@@ -132,17 +131,16 @@ fn retained_registry_wal_prepare_is_serviced_inside_parked_receive() {
     // Once Admit reaches Durable, the provider's first WAL PREPARE returns DEVICE_BUSY
     // with an async effect retained by this row. The outer service loop cannot run while
     // Receive holds the caller, so the same parked parent must service that exact owner.
-    let selector = registry.find("pub(crate) fn pending_provider_native_wal_io(")
+    let selector = registry.find("pub(crate) fn pending_native_wal_io(")
         .expect("retained provider WAL owner must be discoverable during Receive");
     let selector_body = &registry[selector..registry[selector..].find("\n}\n").unwrap() + selector + 2];
-    assert!(selector_body.contains("Caller::Provider")
-        && selector_body.contains("Phase::Durable")
+    assert!(selector_body.contains("Phase::Durable")
         && selector_body.contains("PersistenceOwner::Wal")
         && selector_body.contains("ACTIVE"),
         "selection must come from a quiescent retained provider WAL row");
 
     serviced_with_receive_parent_parked(
-        "registry_mutation_work::pending_provider_native_wal_io()",
+        "registry_mutation_work::pending_native_wal_io()",
         "service_mounted_native_registry_wal(",
     );
 
@@ -151,7 +149,7 @@ fn retained_registry_wal_prepare_is_serviced_inside_parked_receive() {
     let service_body = &native[service_start..native[service_start..].find("\n}\n").unwrap()
         + service_start + 2];
     assert!(service_body.contains("service_registry_exact(id,")
-        && service_body.contains("pending_provider_native_wal_io")
+        && service_body.contains("pending_native_wal_io")
         && service_body.contains("claim_registry_wal_for")
         && !service_body.contains("claim_next_native_snapshot_io()"));
     let shared_start = native.find("unsafe fn service_registry_exact(")
