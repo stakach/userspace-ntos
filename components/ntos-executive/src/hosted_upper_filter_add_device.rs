@@ -425,7 +425,12 @@ impl UpperFilterAttachContinuation {
             if self.active.is_none() {
                 match self.begin_next() {
                     Ok(false) => return UpperFilterAttachProgress::Completed(Ok(())),
-                    Err(_status) => {
+                    Err(status) => {
+                        print_str(b"[pnp-upper-filter] attachment refused status=0x");
+                        print_hex(status.raw() as u32);
+                        print_str(b" devnode=");
+                        print_str(self.instance_path.as_bytes());
+                        print_str(b"\n");
                         // Even a pre-claim ledger refusal may follow an earlier attached filter.
                         // The exact plan is already reserved, so lower-stack rollback is unsafe.
                         self.blocked_plan = true;
@@ -667,6 +672,21 @@ impl UpperFilterAttachContinuation {
             }
         }
     }
+}
+
+/// Whether a filter in the ordered plan is inside an earlier call, or its dispatch page still
+/// holds one. An attachment plan is reserved for good, so it begins only when none is (#1314).
+/// A driver that is gone is not busy: its attachment reports what is wrong.
+pub(crate) fn upper_filter_busy(ordered_drivers: &[u64]) -> bool {
+    ordered_drivers.iter().any(|driver_id| {
+        let Some((index, _)) = instance_by_driver_id(*driver_id) else { return false };
+        unsafe {
+            let class_instance = hosted_provider_dispatch_route_for_instance(index)
+                .map_or(index, |route| route.provider_instance);
+            driver_primary_busy(class_instance) || instance(class_instance)
+                .is_some_and(|inst| retained_hosted_irp_bank_owner(inst.exec_shared_va).is_some())
+        }
+    })
 }
 
 /// Reserve the ordered plan once, then transfer its exact claim and native phase to the batch
