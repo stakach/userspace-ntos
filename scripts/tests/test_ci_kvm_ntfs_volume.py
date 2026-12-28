@@ -10,7 +10,10 @@ from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
 from scripts.ci_kvm_visual_proof import contains_file_text
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_ntfs_volume_interaction_steps.json")
-COMMAND = f"C:\\Users\\User>type d:\\{PROOF_FILE}\n"
+# The mount manager gives letters in the order in which the volumes arrive, and the boot disk has
+# a second small partition. The new volume is D: or E:.
+TYPED = f"type d:\\{PROOF_FILE} e:\\{PROOF_FILE}\n"
+COMMAND = f"C:\\Users\\User>{TYPED}"
 
 
 class NtfsVolumeTests(unittest.TestCase):
@@ -30,6 +33,7 @@ class NtfsVolumeTests(unittest.TestCase):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
         for text in (COMMAND, PROOF_TEXT + COMMAND, PROOF_TEXT,
                      COMMAND + "The system cannot find the path specified.",
+                     COMMAND + f"d:\\{PROOF_FILE} - The system cannot find the path specified.",
                      COMMAND.replace("type", "dir") + PROOF_TEXT):
             with self.subTest(text=text):
                 self.assertFalse(contains_file_text(text, PROOF_FILE, PROOF_TEXT))
@@ -39,7 +43,7 @@ class NtfsVolumeTests(unittest.TestCase):
         steps = json.loads(SCRIPT.read_text())["steps"]
         self.assertEqual(steps[:len(desktop)], desktop)
         self.assertEqual(steps[-1]["name"], "ntfs-file")
-        self.assertEqual(steps[-1]["actions"], [{"type": f"type d:\\{PROOF_FILE}\n"}])
+        self.assertEqual(steps[-1]["actions"], [{"type": TYPED}])
         self.assertGreater(steps[-1]["wait_seconds"], steps[-1]["readiness_poll_seconds"])
 
     def test_the_workflow_makes_and_attaches_the_disk(self):

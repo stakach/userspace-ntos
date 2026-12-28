@@ -11,7 +11,7 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "ntfs-directory", "actions": [{"type": "dir d:\\\n"}], "wait_seconds": 30},
-    {"name": "ntfs-file", "actions": [{"type": "type d:\\proof.txt\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4}
+    {"name": "ntfs-directory", "actions": [{"type": "dir d:\\ e:\\\n"}], "wait_seconds": 30},
+    {"name": "ntfs-file", "actions": [{"type": "type d:\\proof.txt e:\\proof.txt\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4}
   ]
 }
