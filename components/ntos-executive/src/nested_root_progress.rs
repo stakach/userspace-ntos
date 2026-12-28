@@ -154,7 +154,7 @@ pub(super) unsafe fn nested_root_progress_pass(
     }
     let header_recheck = {
         let _stage = host.enter_stage(Stage::RegistryHeaderReady);
-        crate::registry_mutation_work::pending_provider_header_recheck()
+        crate::registry_mutation_work::pending_header_recheck()
     };
     if let Some(id) = header_recheck {
         let _stage = host.enter_stage(Stage::NestedRegistryRecheck);
@@ -171,7 +171,7 @@ pub(super) unsafe fn nested_root_progress_pass(
     }
     let registry_wal = {
         let _stage = host.enter_stage(Stage::RegistryWalReady);
-        crate::registry_mutation_work::pending_provider_native_wal_io()
+        crate::registry_mutation_work::pending_native_wal_io()
     };
     if let Some(id) = registry_wal {
         let _stage = host.enter_stage(Stage::NestedRegistryWal);
