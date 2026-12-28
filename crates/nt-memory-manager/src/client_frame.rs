@@ -11,12 +11,7 @@ pub use reclaim::{ClientFrameReclaimError, ClientFrameReclaimIntent, ClientFrame
 
 static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(1);
 
-#[path = "client_frame_storage.rs"]
-mod storage;
-use storage::RecordStorage;
-#[path = "client_frame_index.rs"]
-mod index;
-use index::FrameKeyIndex;
+use crate::page_rows::{PageKeyIndex, PageRow, RecordStorage};
 
 fn allocate_record_id(counter: &AtomicU64) -> Result<u64, ClientFrameInsertError> {
     counter
@@ -47,6 +42,12 @@ pub struct ClientFrameRecord {
     pub age: u64,
     cleanup: Option<reclaim::ReclaimState>,
     transfer_id: Option<NonZeroU64>,
+}
+
+impl PageRow for ClientFrameRecord {
+    fn page_key(&self) -> (u64, u64) {
+        (self.pi, self.page)
+    }
 }
 
 impl ClientFrameRecord {
@@ -141,8 +142,8 @@ impl ReclaimingByProcess {
 }
 
 pub struct ClientFrameRegistry {
-    records: RecordStorage,
-    index: FrameKeyIndex,
+    records: RecordStorage<ClientFrameRecord>,
+    index: PageKeyIndex,
     #[cfg(test)]
     lookup_steps: core::cell::Cell<usize>,
     #[cfg(test)]
@@ -166,7 +167,7 @@ impl ClientFrameRegistry {
     pub const fn new() -> Self {
         Self {
             records: RecordStorage::new(),
-            index: FrameKeyIndex::new(),
+            index: PageKeyIndex::new(),
             #[cfg(test)]
             lookup_steps: core::cell::Cell::new(0),
             #[cfg(test)]

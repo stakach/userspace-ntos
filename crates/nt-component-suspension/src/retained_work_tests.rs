@@ -400,3 +400,30 @@ fn a_reply_is_found_in_each_state_of_its_slot_and_not_after_it() {
     assert!(store.stored_reply(route, 39).is_err());
     assert!(!store.excludes_reply(39) && !store.excludes_reply(0));
 }
+
+#[test]
+fn a_waiting_call_is_noticed_whenever_it_begins_to_wait() {
+    let (_, _, route, held) = call(40);
+    let mut store = RetainedWork::new(20, 3).unwrap();
+    let waits = |store: &RetainedWork<u64>| store.next_unadmitted(route).is_some();
+    assert!(!waits(&store));
+    let slot = store.reserve(40).unwrap();
+    assert!(!waits(&store), "a reservation holds no Call");
+    assert!(store.commit(slot, held).is_ok());
+    assert!(waits(&store) && waits(&store));
+    let dispatch = crate::LaneDispatchIdentity {
+        lane: crate::LaneHandle { index: 0, generation: 1 }, epoch: 1,
+    };
+    store.stored_reply_mut(route, 40).unwrap().admitted = Some(dispatch);
+    assert!(!waits(&store) && !waits(&store));
+    assert!(store.slots.may_wait_for(route), "the last change is not looked at yet");
+    let mut other = store.reserve(41).unwrap();
+    assert!(!store.slots.may_wait_for(route), "an admitted Call needs no search");
+    store.release_reservation(&mut other).unwrap();
+    store.stored_reply_mut(route, 40).unwrap().admitted = None;
+    assert!(waits(&store), "an admission taken back lets the Call wait again");
+    let taken = store.checkout_reply(route, 40).unwrap();
+    assert!(!waits(&store));
+    assert!(store.restore(taken).is_ok());
+    assert!(waits(&store));
+}

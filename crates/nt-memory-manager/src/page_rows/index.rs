@@ -1,23 +1,23 @@
-//! Fallible, chunked lookup for dense client-frame rows.
+//! Fallible, chunked lookup of dense rows by process and page.
 //!
 //! Slots hold row indices, never authority. Exact record snapshots remain the authority for
 //! reclamation and transfer. Tombstones make removal allocation-free, including after a terminal
 //! backend effect; insertion rebuilds the table before publishing another row when needed.
-use super::storage::RecordStorage;
+use super::{storage::RecordStorage, PageRow};
 use alloc::vec::Vec;
 
 const SLOTS_PER_CHUNK: usize = 256;
 const EMPTY: usize = usize::MAX;
 const DELETED: usize = usize::MAX - 1;
 
-pub(super) struct FrameKeyIndex {
+pub(crate) struct PageKeyIndex {
     chunks: Vec<Vec<usize>>,
     slots: usize,
     used: usize,
 }
 
-impl FrameKeyIndex {
-    pub(super) const fn new() -> Self {
+impl PageKeyIndex {
+    pub(crate) const fn new() -> Self {
         Self {
             chunks: Vec::new(),
             slots: 0,
@@ -44,9 +44,9 @@ impl FrameKeyIndex {
     }
 
     /// Return the slot and row for an exact key, plus probes for regression measurement.
-    pub(super) fn find(
+    pub(crate) fn find<R: PageRow>(
         &self,
-        records: &RecordStorage,
+        records: &RecordStorage<R>,
         pi: u64,
         page: u64,
     ) -> (Option<(usize, usize)>, usize) {
@@ -62,8 +62,7 @@ impl FrameKeyIndex {
                 return (None, probes);
             }
             if index != DELETED {
-                let record = &records[index];
-                if record.pi == pi && record.page == page {
+                if records[index].page_key() == (pi, page) {
                     return (Some((position, index)), probes);
                 }
             }
@@ -114,7 +113,11 @@ impl FrameKeyIndex {
 
     /// Prepare a table for at least `needed` live rows. A failed allocation leaves this table
     /// and every published row untouched. Rehash may change private slots but never row identity.
-    pub(super) fn try_reserve(&mut self, records: &RecordStorage, needed: usize) -> Result<(), ()> {
+    pub(crate) fn try_reserve<R: PageRow>(
+        &mut self,
+        records: &RecordStorage<R>,
+        needed: usize,
+    ) -> Result<(), ()> {
         let doubled = needed.checked_mul(2).ok_or(())?;
         let target = doubled
             .max(SLOTS_PER_CHUNK)
@@ -125,36 +128,37 @@ impl FrameKeyIndex {
         }
         let mut replacement = Self::allocate(target.max(self.slots))?;
         for (index, record) in records.iter().enumerate() {
-            replacement.place(record.pi, record.page, index);
+            let (pi, page) = record.page_key();
+            replacement.place(pi, page, index);
         }
         *self = replacement;
         Ok(())
     }
 
     /// Precondition: `try_reserve` succeeded for one additional row.
-    pub(super) fn insert(&mut self, pi: u64, page: u64, index: usize) {
+    pub(crate) fn insert(&mut self, pi: u64, page: u64, index: usize) {
         self.place(pi, page, index);
     }
 
     /// Remove a key and repair the dense row moved into its position. No allocation is allowed.
-    pub(super) fn swap_remove(
+    pub(crate) fn swap_remove<R: PageRow>(
         &mut self,
-        records: &mut RecordStorage,
+        records: &mut RecordStorage<R>,
         index: usize,
-    ) -> super::ClientFrameRecord {
-        let removed = records[index];
+    ) -> R {
+        let (pi, page) = records[index].page_key();
         let last_index = records.len() - 1;
         let removed_slot = self
-            .find(records, removed.pi, removed.page)
+            .find(records, pi, page)
             .0
-            .expect("published frame has index slot")
+            .expect("published row has index slot")
             .0;
         let moved_slot = if index != last_index {
-            let moved = records[last_index];
+            let (pi, page) = records[last_index].page_key();
             Some(
-                self.find(records, moved.pi, moved.page)
+                self.find(records, pi, page)
                     .0
-                    .expect("moved frame has index slot")
+                    .expect("moved row has index slot")
                     .0,
             )
         } else {

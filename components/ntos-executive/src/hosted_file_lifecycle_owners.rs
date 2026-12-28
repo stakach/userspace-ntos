@@ -44,9 +44,36 @@ static RETRY_READY: AtomicBool = AtomicBool::new(false);
 // Stable File identities, not vector positions, survive swap-removal of retired rows.
 static mut NEXT_PUMP_FILE_ID: u64 = 0;
 
-fn rows() -> &'static mut Vec<Row> {
+/// The stamp of the I/O manager's Files when no row had or awaited work. `u64::MAX` is no stamp.
+static QUIET_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn rows() -> &'static [Row] {
     // Executive work is serialized. No row borrow spans a hosted invocation.
+    unsafe { &*core::ptr::addr_of!(ROWS) }
+}
+
+/// The only way to change a row, so that a change also ends the quiet.
+fn rows_mut() -> &'static mut Vec<Row> {
+    QUIET_AT.store(u64::MAX, Ordering::Relaxed);
     unsafe { &mut *core::ptr::addr_of_mut!(ROWS) }
+}
+
+/// Nearly always every row just waits for its File to be closed. The File says so by queueing
+/// the close or by going away, and until then every question about the rows has the same answer.
+fn quiet() -> bool {
+    let stamp = io_manager_mut().settled_files_stamp();
+    if stamp.is_none() {
+        return false;
+    }
+    if stamp == Some(QUIET_AT.load(Ordering::Relaxed)) {
+        return true;
+    }
+    let quiet = rows().iter().all(|row| !row.executing && row.payload.is_none()
+        && row.retry_after == 0 && io_manager_mut().file(row.file_id).is_some());
+    if let (true, Some(stamp)) = (quiet, stamp) {
+        QUIET_AT.store(stamp, Ordering::Relaxed);
+    }
+    quiet
 }
 
 fn index(file_id: FileId) -> Option<usize> {
@@ -55,10 +82,10 @@ fn index(file_id: FileId) -> Option<usize> {
 
 fn release_requestor(index: usize) {
     unsafe {
-        crate::with_provider_process_manager(|pm| rows()[index].requestor.release(pm))
+        crate::with_provider_process_manager(|pm| rows_mut()[index].requestor.release(pm))
     }
     .expect("retained lifecycle requestor must release its exact Ps pair");
-    rows().swap_remove(index);
+    rows_mut().swap_remove(index);
 }
 
 /// Reserve the exact original thread before the last handle or thread can go away.
@@ -85,10 +112,10 @@ pub(super) fn reserve(
     if index(file_id).is_some() {
         return Err((nt_status::NtStatus::OBJECT_NAME_COLLISION, requestor));
     }
-    if let Err(_) = rows().try_reserve(1) {
+    if let Err(_) = rows_mut().try_reserve(1) {
         return Err((nt_status::NtStatus::INSUFFICIENT_RESOURCES, requestor));
     }
-    rows().push(Row {
+    rows_mut().push(Row {
         file_id,
         caller,
         requestor,
@@ -117,9 +144,9 @@ pub(super) fn cancel(file_id: FileId) -> bool {
 
 fn retain(file_id: FileId, payload: Payload, status: nt_status::NtStatus) {
     let index = index(file_id).expect("lifecycle File owner missing");
-    rows()[index].payload = Some(payload);
-    rows()[index].blocked = Some(status);
-    rows()[index].retry_after = monotonic_time_100ns().saturating_add(1_000_000);
+    rows_mut()[index].payload = Some(payload);
+    rows_mut()[index].blocked = Some(status);
+    rows_mut()[index].retry_after = monotonic_time_100ns().saturating_add(1_000_000);
 }
 
 /// Use the same minimum for the timer and its due notification. The row index is
@@ -134,6 +161,9 @@ fn retry_candidate(owners: &[Row]) -> Option<(usize, &Row)> {
 /// outer pump can retry it. Timer delivery only requests that pump.
 pub(super) fn retry_deadline() -> Option<u64> {
     if RETRY_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    if quiet() {
         return None;
     }
     retry_candidate(rows()).map(|(_, row)| row.retry_after)
@@ -226,7 +256,7 @@ fn finish_returned(file_id: FileId, returned: FileLifecycleReturn) -> bool {
     match io_manager_mut().finish_file_lifecycle(returned) {
         Ok(FileLifecycleResult::Returned { .. }) => true,
         Ok(FileLifecycleResult::Outstanding(owner)) => {
-            rows()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
+            rows_mut()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
             true
         }
         Ok(FileLifecycleResult::NotEntered { status, prepared }) => {
@@ -297,7 +327,7 @@ fn dispatch_prepared(
     match hosted_file_dispatch::execute_kept(route, executor, &projection, &[], &mut []) {
         BackendDispatch::Returned(result) => finish_returned(file_id, invocation.returned(outcome(result))),
         BackendDispatch::Pending(ticket) => {
-            rows()[index(file_id).expect("lifecycle File owner missing")].payload =
+            rows_mut()[index(file_id).expect("lifecycle File owner missing")].payload =
                 Some(Payload::Running(invocation, ticket));
             true
         }
@@ -308,7 +338,7 @@ fn dispatch_prepared(
 fn collect_running(file_id: FileId, invocation: FileLifecycleInvocation, ticket: BackendTicket) -> bool {
     match hosted_backend_pumps::collect(ticket) {
         BackendCollected::Pending(ticket) => {
-            rows()[index(file_id).expect("lifecycle File owner missing")].payload =
+            rows_mut()[index(file_id).expect("lifecycle File owner missing")].payload =
                 Some(Payload::Running(invocation, ticket));
             false
         }
@@ -366,11 +396,11 @@ fn finish_ack(file_id: FileId, returned: FileLifecycleAckReturn) -> bool {
         Ok(FileLifecycleAckResult::Acknowledged { .. }) => true,
         Ok(FileLifecycleAckResult::Retained(owner)) => {
             let uncertain = owner.acknowledgement_is_uncertain();
-            rows()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
+            rows_mut()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
             if uncertain {
-                rows()[index(file_id).unwrap()].blocked = Some(nt_status::NtStatus::DEVICE_BUSY);
+                rows_mut()[index(file_id).unwrap()].blocked = Some(nt_status::NtStatus::DEVICE_BUSY);
             } else {
-                rows()[index(file_id).unwrap()].retry_after =
+                rows_mut()[index(file_id).unwrap()].retry_after =
                     monotonic_time_100ns().saturating_add(1_000_000);
             }
             true
@@ -385,16 +415,16 @@ fn finish_ack(file_id: FileId, returned: FileLifecycleAckReturn) -> bool {
 
 fn drive_retained(file_id: FileId, owner: RetainedFileLifecycle) -> bool {
     if owner.acknowledgement_is_uncertain() {
-        rows()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
+        rows_mut()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
         return false;
     }
     let ack = match io_manager_mut().begin_retained_file_lifecycle_ack(owner) {
         Ok(ack) => ack,
         Err(rejection) => {
             let (status, owner) = rejection.into_parts();
-            rows()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
+            rows_mut()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
             if status != nt_status::NtStatus::DELETE_PENDING {
-                rows()[index(file_id).unwrap()].blocked = Some(status);
+                rows_mut()[index(file_id).unwrap()].blocked = Some(status);
             }
             return false;
         }
@@ -409,7 +439,7 @@ fn drive_retained(file_id: FileId, owner: RetainedFileLifecycle) -> bool {
         ) {
             BackendDispatch::Returned(result) => result,
             BackendDispatch::Pending(ticket) => {
-                rows()[index(file_id).unwrap()].payload = Some(Payload::AckRunning(ack, ticket));
+                rows_mut()[index(file_id).unwrap()].payload = Some(Payload::AckRunning(ack, ticket));
                 return true;
             }
         },
@@ -424,7 +454,7 @@ fn drive_retained(file_id: FileId, owner: RetainedFileLifecycle) -> bool {
 fn collect_ack_running(file_id: FileId, ack: FileLifecycleAckInvocation, ticket: BackendTicket) -> bool {
     match hosted_backend_pumps::collect(ticket) {
         BackendCollected::Pending(ticket) => {
-            rows()[index(file_id).unwrap()].payload = Some(Payload::AckRunning(ack, ticket));
+            rows_mut()[index(file_id).unwrap()].payload = Some(Payload::AckRunning(ack, ticket));
             false
         }
         BackendCollected::Collected(result, _) =>
@@ -440,10 +470,10 @@ fn drive_payload(file_id: FileId, executor: NativeHandleCaller) -> bool {
     {
         return false;
     }
-    let Some(payload) = rows()[slot].payload.take() else { return false };
-    rows()[slot].executing = true;
-    rows()[slot].blocked = None;
-    rows()[slot].retry_after = 0;
+    let Some(payload) = rows_mut()[slot].payload.take() else { return false };
+    rows_mut()[slot].executing = true;
+    rows_mut()[slot].blocked = None;
+    rows_mut()[slot].retry_after = 0;
     let progress = match payload {
         Payload::Prepared(prepared) => dispatch_prepared(file_id, prepared, executor),
         Payload::Running(invocation, ticket) => collect_running(file_id, invocation, ticket),
@@ -452,7 +482,7 @@ fn drive_payload(file_id: FileId, executor: NativeHandleCaller) -> bool {
         Payload::AckRunning(ack, ticket) => collect_ack_running(file_id, ack, ticket),
         Payload::AckReturned(returned) => finish_ack(file_id, returned),
     };
-    rows()[index(file_id).expect("executing lifecycle owner retained")].executing = false;
+    rows_mut()[index(file_id).expect("executing lifecycle owner retained")].executing = false;
     progress
 }
 
@@ -524,10 +554,10 @@ pub(super) fn nested_step(file_id: FileId, executor: NativeHandleCaller) -> bool
             Some(Payload::Retained(owner)) => io_manager_mut().retained_file_lifecycle_ack_ready(owner),
             _ => false,
         };
-        rows()[slot].executing = true;
+        rows_mut()[slot].executing = true;
         pump_io_manager();
         let slot = index(file_id).expect("completion-draining lifecycle owner retained");
-        rows()[slot].executing = false;
+        rows_mut()[slot].executing = false;
         completion_progress = !was_ready && match rows()[slot].payload.as_ref() {
             Some(Payload::Retained(owner)) => io_manager_mut().retained_file_lifecycle_ack_ready(owner),
             _ => false,
@@ -542,9 +572,9 @@ pub(super) fn nested_step(file_id: FileId, executor: NativeHandleCaller) -> bool
             Ok(Some(prepared)) => prepared,
             _ => return false,
         };
-        rows()[slot].executing = true;
+        rows_mut()[slot].executing = true;
         let progress = dispatch_prepared(file_id, prepared, executor);
-        rows()[index(file_id).expect("executing lifecycle owner")].executing = false;
+        rows_mut()[index(file_id).expect("executing lifecycle owner")].executing = false;
         progress
     };
     let slot = index(file_id).expect("stepped lifecycle owner retained");
@@ -552,6 +582,9 @@ pub(super) fn nested_step(file_id: FileId, executor: NativeHandleCaller) -> bool
 }
 
 fn first_nested_ready() -> Option<FileId> {
+    if quiet() {
+        return None;
+    }
     let mut clock = PassClock::new(|| monotonic_time_100ns());
     first_ready(rows().len(), &mut clock, nested_ready_at).map(|slot| rows()[slot].file_id)
 }
@@ -602,9 +635,9 @@ pub(super) fn pump(executor: NativeHandleCaller) -> usize {
             Err(_) => break,
         };
         let file_id = prepared.file_id();
-        rows()[index(file_id).expect("queued lifecycle owner")].executing = true;
+        rows_mut()[index(file_id).expect("queued lifecycle owner")].executing = true;
         progress += usize::from(dispatch_prepared(file_id, prepared, executor));
-        rows()[index(file_id).expect("executing lifecycle owner")].executing = false;
+        rows_mut()[index(file_id).expect("executing lifecycle owner")].executing = false;
     }
     closer::release_closers(executor);
     progress + retire()
@@ -613,6 +646,9 @@ pub(super) fn pump(executor: NativeHandleCaller) -> usize {
 /// Retire only after the canonical File is gone and every outstanding lifecycle
 /// IRP has resolved. The manager's generational FileId prevents ABA reuse.
 pub(super) fn retire() -> usize {
+    if quiet() {
+        return 0;
+    }
     let mut retired = 0;
     let mut cursor = 0;
     while cursor < rows().len() {

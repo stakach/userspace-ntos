@@ -53,6 +53,7 @@ thread_local! {
     static PM: RefCell<ProcessManager> = RefCell::default();
 }
 fn rows() -> &'static mut Vec<Row> { ROWS.with_borrow_mut(|rows| unsafe { &mut *(*rows as *mut _) }) }
+fn rows_mut() -> &'static mut Vec<Row> { rows() }
 fn io_manager_mut() -> &'static mut Manager {
     MANAGER.with_borrow_mut(|manager| unsafe { &mut *(*manager as *mut _) })
 }

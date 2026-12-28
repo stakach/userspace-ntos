@@ -25,7 +25,7 @@ fn block<'a>(source: &'a str, marker: &str) -> &'a str {
 #[test]
 fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
     let mut fixture = String::from(SUPPORT);
-    for marker in ["enum Payload {", "struct Row {", "fn rows(", "fn index(",
+    for marker in ["enum Payload {", "struct Row {", "fn rows(", "fn rows_mut(", "fn quiet(", "fn index(",
         "fn retain(", "fn retry_candidate(", "pub(super) fn retry_deadline(",
         "fn trace_overdue_retry(", "pub(super) fn retry_wake_due(", "fn payload_kind(",
         "fn finish_returned(", "fn collect_running(", "fn drive_payload(", "pub(super) fn pump(",
@@ -33,7 +33,7 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
         fixture.push_str(block(LIFECYCLE, marker));
         fixture.push('\n');
     }
-    for marker in ["static mut ROWS:", "static RETRY_READY:", "static mut NEXT_PUMP_FILE_ID:",
+    for marker in ["static mut ROWS:", "static QUIET_AT:", "static RETRY_READY:", "static mut NEXT_PUMP_FILE_ID:",
         "static LIFECYCLE_OVERDUE_TRACE_N:"] {
         fixture.push_str(LIFECYCLE.lines().find(|line| line.starts_with(marker)).unwrap());
         fixture.push('\n');
@@ -121,8 +121,9 @@ struct Rejection(FileLifecycleReturn);
 impl Rejection {
     fn into_parts(self) -> (NtStatus, FileLifecycleReturn) { (NtStatus::DEVICE_BUSY, self.0) }
 }
-struct Manager { attempted: Vec<OwnerKey>, reject: Option<FileId> }
-static mut MANAGER: Manager = Manager { attempted: Vec::new(), reject: None };
+struct Manager { attempted: Vec<OwnerKey>, reject: Option<FileId>, stamp: Option<u64>, asked: std::cell::Cell<u32> }
+static mut MANAGER: Manager = Manager { attempted: Vec::new(), reject: None,
+    stamp: Some(0), asked: std::cell::Cell::new(0) };
 fn io_manager_mut() -> &'static mut Manager { unsafe { &mut *core::ptr::addr_of_mut!(MANAGER) } }
 impl Manager {
     fn finish_file_lifecycle(&mut self, returned: FileLifecycleReturn) -> Result<FileLifecycleResult, Rejection> {
@@ -135,7 +136,8 @@ impl Manager {
     fn prepare_next_queued_peer_file_lifecycle(&mut self, _: impl Fn(FileId) -> Option<u64>) -> Result<Option<PreparedFileLifecycle>, ()> {
         Ok(None)
     }
-    fn file(&self, _: FileId) -> Option<()> { Some(()) }
+    fn file(&self, _: FileId) -> Option<()> { self.asked.set(self.asked.get() + 1); Some(()) }
+    fn settled_files_stamp(&self) -> Option<u64> { self.stamp }
 }
 fn release_requestor(_: usize) { panic!("fixture retains all live File references") }
 mod closer { pub fn release_closers(_: super::NativeHandleCaller) {} }
@@ -144,7 +146,8 @@ fn drive_retained(_: FileId, _: RetainedFileLifecycle) -> bool { panic!("no nati
 fn collect_ack_running(_: FileId, _: FileLifecycleAckInvocation, _: BackendTicket) -> bool { panic!("no running ACK") }
 fn finish_ack(_: FileId, _: FileLifecycleAckReturn) -> bool { panic!("no native ACK") }
 fn reset() {
-    rows().clear();
+    rows_mut().clear();
+    io_manager_mut().stamp = Some(0);
     unsafe { (&mut *core::ptr::addr_of_mut!(COLLECTIONS)).clear(); }
     io_manager_mut().attempted.clear();
     io_manager_mut().reject = None;
@@ -157,7 +160,7 @@ fn reset() {
 }
 fn insert_inert(id: u64) -> FileId {
     let file = FileId(id);
-    rows().push(Row { file_id: file, caller: NativeHandleCaller,
+    rows_mut().push(Row { file_id: file, caller: NativeHandleCaller,
         requestor: NativeThreadProcessReference(id as u32), payload: None,
         retry_after: 0, blocked: None, executing: false });
     file
@@ -171,7 +174,7 @@ fn insert_returned(id: u64) -> OwnerKey {
 fn insert_running(id: u64) -> OwnerKey {
     let file = insert_inert(id);
     let key = OwnerKey { file, irp: 0x1000 + id, generation: 0x2000 + id };
-    rows()[index(file).unwrap()].payload = Some(Payload::Running(
+    rows_mut()[index(file).unwrap()].payload = Some(Payload::Running(
         FileLifecycleInvocation(key), BackendTicket(0x3000 + id)));
     key
 }
@@ -183,6 +186,26 @@ fn payload_key(file: FileId) -> Option<OwnerKey> {
 
 const CASES: &str = r#"
 #[test]
+fn quiet_rows_are_asked_again_after_a_file_or_a_row_changed() {
+    reset();
+    for id in 1..=3 { insert_inert(id); }
+    let asked = || io_manager_mut().asked.replace(0);
+    asked();
+    assert!(quiet());
+    assert_eq!(asked(), 3);
+    assert!(quiet() && retry_deadline().is_none() && retire() == 0);
+    assert_eq!(asked(), 0, "nothing changed, so no row is read");
+    io_manager_mut().stamp = Some(1); // a File went away
+    assert!(quiet());
+    assert_eq!(asked(), 3);
+    io_manager_mut().stamp = None; // a File waits to be closed
+    assert!(!quiet());
+    io_manager_mut().stamp = Some(1);
+    let returned = insert_returned(4);
+    assert!(!quiet());
+    assert_eq!(retry_deadline(), Some(row(returned.file).retry_after));
+}
+#[test]
 fn due_owner_after_32_inert_rows_consumes_its_published_retry() {
     reset();
     for id in 1..=32 { insert_inert(id); }
@@ -193,7 +216,7 @@ fn due_owner_after_32_inert_rows_consumes_its_published_retry() {
     let future_due = row(future.file).retry_after;
     set_now(100);
     let executing = insert_returned(35);
-    rows()[index(executing.file).unwrap()].executing = true;
+    rows_mut()[index(executing.file).unwrap()].executing = true;
     set_now(due);
     assert_eq!(retry_deadline(), Some(due));
     assert_eq!(retry_wake_due(due), 1);
