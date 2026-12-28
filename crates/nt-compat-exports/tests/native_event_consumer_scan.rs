@@ -34,6 +34,7 @@ fn native_event_consumer_checks_only_relevant_waits_in_order() {
         (WAITS, "pub(super) fn object_waiter_next_after_sequence("),
         (MAIN, "fn object_waiter_ready_selection("),
         (MAIN, "fn object_waiter_oldest_event_consumer_sequence("),
+        (MAIN, "unsafe fn wait_select_object_ready("),
     ] {
         fixture.push_str(&item(source, signature));
         fixture.push('\n');
@@ -42,7 +43,7 @@ fn native_event_consumer_checks_only_relevant_waits_in_order() {
     // readiness still runs outside the live table borrow and in admission order.
     for signature in [
         "fn object_waiter_next_after_sequence_matching(",
-        "pub(super) fn object_waiter_next_event_candidate_after_sequence(",
+        "pub(super) fn object_waiter_next_naming_after_sequence(",
     ] {
         if WAITS.contains(signature) {
             fixture.push_str(&item(WAITS, signature));
@@ -101,9 +102,9 @@ impl CountedTable{
     fn is_claimed(&self,id:ObjectWaiterIdentity)->bool{self.table.is_claimed(id)}
 }
 static mut OBJECT_WAITERS:CountedTable=CountedTable::new();
-struct ExecNtHandler{ready:Vec<u64>,probes:RefCell<Vec<(u64,u64)>>}
+struct ExecNtHandler{ready:Vec<u64>,probes:RefCell<Vec<(u64,u64)>>,selected:Vec<u64>}
 impl ExecNtHandler{
-    fn new(ready:Vec<u64>)->Self{Self{ready,probes:RefCell::new(Vec::new())}}
+    fn new(ready:Vec<u64>)->Self{Self{ready,probes:RefCell::new(Vec::new()),selected:Vec::new()}}
     fn wait_object_ready_for(&self,object:WaitObject,tid:u64)->bool{
         self.probes.borrow_mut().push((object.raw(),tid));self.ready.contains(&object.raw())
     }
@@ -114,12 +115,35 @@ unsafe fn park(sequence:u64,objects:&[WaitObject],all:bool)->ObjectWaiterIdentit
     (&mut *core::ptr::addr_of_mut!(OBJECT_WAITERS)).table.insert(ObjectWaiterRecord::new(sequence,objects,all))
         .ok().expect("real waiter table admitted fixture row")
 }
+// The arbiter itself: a selected wait is claimed and leaves every later pass.
+unsafe fn object_waiter_select_ready(handler:&mut ExecNtHandler,id:ObjectWaiterIdentity,
+    record:ObjectWaiterRecord,_:&'static [u8])->bool{
+    if object_waiter_ready_selection(handler,record).is_none(){return false;}
+    claim(id);handler.selected.push(record.sequence);true
+}
 unsafe fn claim(id:ObjectWaiterIdentity){
     (&mut *core::ptr::addr_of_mut!(OBJECT_WAITERS)).table.claim_reply(id,1,0).unwrap();
 }
 "#;
 
 const CASES: &str = r#"
+#[test]
+fn a_signaled_file_probes_only_the_waits_that_name_it(){unsafe{
+    reset();let file=WaitObject::file(17);let blocked=event(300);
+    let mut ready=vec![file.raw()];
+    for n in 1..=48 {let object=event(n);park(n as u64,&[object],false);ready.push(object.raw());}
+    let mut handler=ExecNtHandler::new(ready);
+    VISITS.store(0,Ordering::Relaxed);
+    wait_select_object_ready(&mut handler,file);
+    assert!(handler.probes.borrow().is_empty()&&handler.selected.is_empty());
+    assert!(VISITS.load(Ordering::Relaxed)<=48,"a File nobody waits on costs one table scan");
+    // Every wait on a File sees its level signal, oldest first; a wait for all of its
+    // objects still needs the others.
+    park(60,&[file],false);park(52,&[file],false);park(55,&[blocked,file],true);
+    wait_select_object_ready(&mut handler,file);
+    assert_eq!(handler.selected,[52,60]);
+    assert!(handler.probes.borrow().iter().all(|(_,tid)|*tid>=52));
+}}
 #[test]
 fn unrelated_waits_are_not_readiness_probed(){unsafe{
     reset();let target=event(100);

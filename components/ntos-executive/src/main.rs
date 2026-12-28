@@ -20036,6 +20036,13 @@ unsafe fn wait_wake_dispatcher_set(handler: &mut ExecNtHandler) -> u64 {
     object_wait_reply::redrive(handler)
 }
 
+/// Wake the waiters that `object`'s own signal can satisfy. A signal changes one object only,
+/// so a wait that does not name it is no nearer to its end than before.
+unsafe fn wait_wake_object(handler: &mut ExecNtHandler, object: WaitObject) -> u64 {
+    wait_select_object_ready(handler, object);
+    object_wait_reply::redrive(handler)
+}
+
 /// Close the readiness-to-registration window between native syscall dispatch and reply-cap
 /// parking. The dispatcher scan may immediately resume this waiter if its condition became true
 /// during post-dispatch work. The caller must only mark the thread as waiting when its record
@@ -20087,7 +20094,7 @@ fn object_waiter_oldest_event_consumer_sequence(
 ) -> Option<u64> {
     let target = WaitObject::dispatcher(event_index);
     let mut sequence = 0;
-    while let Some((_, record)) = object_waiter_next_event_candidate_after_sequence(sequence, target) {
+    while let Some((_, record)) = object_waiter_next_naming_after_sequence(sequence, target) {
         sequence = record.sequence;
         let Some((selected_slot, _)) = object_waiter_ready_selection(handler, record) else {
             continue;
@@ -20106,6 +20113,14 @@ unsafe fn wait_select_dispatcher_ready(handler: &mut ExecNtHandler) {
     while let Some((identity, record)) = object_waiter_next_after_sequence(sequence) {
         sequence = record.sequence;
         let _ = object_waiter_select_ready(handler, identity, record, b"scan");
+    }
+}
+
+unsafe fn wait_select_object_ready(handler: &mut ExecNtHandler, object: WaitObject) {
+    let mut sequence = 0;
+    while let Some((identity, record)) = object_waiter_next_naming_after_sequence(sequence, object) {
+        sequence = record.sequence;
+        let _ = object_waiter_select_ready(handler, identity, record, b"object");
     }
 }
 

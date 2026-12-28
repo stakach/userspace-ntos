@@ -6,7 +6,7 @@ use super::*;
 /// The namespace a table File belongs to. Hosted driver Files and each local FILE_OBJECT table
 /// number their objects independently; the domain is kept beside the number rather than encoded
 /// into its bits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileCompletionDomain {
     #[default]
     Hosted,
@@ -15,7 +15,7 @@ pub enum FileCompletionDomain {
 }
 
 /// One File of the completion table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileCompletionId {
     pub domain: FileCompletionDomain,
     pub object: u64,
@@ -66,8 +66,7 @@ impl FileCompletionTable {
         if id.domain == FileCompletionDomain::Hosted || self.entry(id).is_some() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let entry = self.free_entry()?;
-        *entry = FileCompletionEntry {
+        self.publish(FileCompletionEntry {
             domain: id.domain,
             file_id: id.object,
             device_id: LOCAL_FILE_DEVICE,
@@ -75,8 +74,7 @@ impl FileCompletionTable {
             io_mode,
             signaled: true,
             ..FileCompletionEntry::default()
-        };
-        Ok(())
+        })
     }
 
     /// FileCompletionInformation on a local FILE_OBJECT: admit it if this is its first use and

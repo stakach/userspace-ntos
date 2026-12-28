@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use nt_types::{Generation, ObjectId};
+use nt_types::{Generation, IdentityIndex, ObjectId};
 
 /// Canonical identity of one executive Event object.
 #[repr(transparent)]
@@ -524,7 +524,11 @@ impl LeaseRecord {
 #[derive(Default)]
 pub struct EventObjectRegistry {
     events: Vec<EventRecord>,
+    /// The record each native identity was given last; `events` decides whether it is live.
+    natives: IdentityIndex<u64>,
     leases: Vec<LeaseRecord>,
+    /// Every lease slot below this one is live.
+    first_free_lease: usize,
     next_signal_sequence: u64,
 }
 
@@ -532,7 +536,9 @@ impl EventObjectRegistry {
     pub const fn new() -> Self {
         Self {
             events: Vec::new(),
+            natives: IdentityIndex::new(),
             leases: Vec::new(),
+            first_free_lease: 0,
             next_signal_sequence: 1,
         }
     }
@@ -540,7 +546,9 @@ impl EventObjectRegistry {
     pub fn with_capacity(events: usize, leases: usize) -> Self {
         Self {
             events: Vec::with_capacity(events),
+            natives: IdentityIndex::new(),
             leases: Vec::with_capacity(leases),
+            first_free_lease: 0,
             next_signal_sequence: 1,
         }
     }
@@ -586,8 +594,11 @@ impl EventObjectRegistry {
     }
 
     fn allocate_lease_slot(&mut self) -> Result<(usize, Generation), EventObjectError> {
-        if let Some(slot) = self.leases.iter().position(|record| !record.live) {
-            return Ok((slot, self.leases[slot].generation.next()));
+        while let Some(record) = self.leases.get(self.first_free_lease) {
+            if !record.live {
+                return Ok((self.first_free_lease, record.generation.next()));
+            }
+            self.first_free_lease += 1;
         }
         self.leases
             .try_reserve(1)
@@ -632,11 +643,7 @@ impl EventObjectRegistry {
         if native_identity == 0 {
             return Err(EventObjectError::InvalidNativeIdentity);
         }
-        if self
-            .events
-            .iter()
-            .any(|record| record.live && record.native_identity == native_identity)
-        {
+        if self.id_for_native(native_identity).is_some() {
             return Err(EventObjectError::NativeIdentityInUse);
         }
         if provider_local_identity.is_some_and(|identity| {
@@ -648,7 +655,14 @@ impl EventObjectRegistry {
         }) {
             return Err(EventObjectError::ProviderIdentityInUse);
         }
+        self.natives
+            .try_reserve()
+            .map_err(|_| EventObjectError::OutOfMemory)?;
         let (slot, generation) = self.allocate_event_slot()?;
+        // Zero is never a native identity, so a fresh record names no previous one.
+        let previous = self.events[slot].native_identity;
+        self.natives
+            .assign((previous != 0).then_some(previous), native_identity, slot);
         self.events[slot] = EventRecord {
             generation,
             live: true,
@@ -661,11 +675,11 @@ impl EventObjectRegistry {
     }
 
     pub fn id_for_native(&self, native_identity: u64) -> Option<EventObjectId> {
-        self.events
-            .iter()
-            .enumerate()
-            .find(|(_, record)| record.live && record.native_identity == native_identity)
-            .map(|(slot, record)| EventObjectId(ObjectId::new(record.generation, slot as u64)))
+        let slot = self.natives.slot(native_identity)?;
+        let record = &self.events[slot];
+        record
+            .live
+            .then(|| EventObjectId(ObjectId::new(record.generation, slot as u64)))
     }
 
     pub fn id_for_provider_body(&self, body: u64) -> Option<EventObjectId> {
@@ -967,6 +981,7 @@ impl EventObjectRegistry {
         }
         *count -= 1;
         self.leases[lease_slot].live = false;
+        self.first_free_lease = self.first_free_lease.min(lease_slot);
         Ok(self.try_retire(event_slot))
     }
 
