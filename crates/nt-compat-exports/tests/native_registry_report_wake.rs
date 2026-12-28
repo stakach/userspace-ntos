@@ -112,7 +112,7 @@ fn registry_reports_wake_only_the_ordinary_handler_receive() {
     let arm = block(ARM, "pub(super) unsafe fn arm_root_receive(").unwrap();
     assert!(arm.contains("timer_deadline::arm_queued_work_receive_poll("));
     let ordinary = block(RECEIVE, "unsafe fn prepare_receive(").unwrap();
-    assert!(ordinary.contains("prepare_parked_add_device_receive(") && ordinary.contains("prepare_parked_retained_receive(")
+    assert!(ordinary.contains("prepare_parked_add_device_receive(") && ordinary.contains("prepare_parked_file_entry_receive(")
         && ordinary.contains("prepare_service_receive(nt_handler)"));
     assert!(MAINTAIN.contains("crate::registry_mutation_work::redrive(&mut nt_handler);"));
     // An empty nonblocking receive sets root_event_consumed/rescan and can reach the next
@@ -160,12 +160,11 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
 extern crate self as registry_mutation_work;
 static HELD: AtomicBool = AtomicBool::new(false);
 static ADD: AtomicBool = AtomicBool::new(false);
-static QUEUED: AtomicBool = AtomicBool::new(false);
 static CHILD: AtomicBool = AtomicBool::new(false);
 fn held_settlement_owner() -> Option<()> { HELD.load(Ordering::Relaxed).then_some(()) }
-struct ParkedTurnSnapshot { add_device_exclusive: bool, queued_callback_exclusive: bool }
+struct ParkedTurnSnapshot { add_device_exclusive: bool }
 fn parked_turn_snapshot() -> ParkedTurnSnapshot {
-    ParkedTurnSnapshot { add_device_exclusive: ADD.load(Ordering::Relaxed), queued_callback_exclusive: QUEUED.load(Ordering::Relaxed) }
+    ParkedTurnSnapshot { add_device_exclusive: ADD.load(Ordering::Relaxed) }
 }
 mod component_resume {
     pub enum ReceivePreparation { Ready, PendingDelivery }
@@ -210,7 +209,7 @@ fn reset() {
     COMMITTED_CHANGES_READY.store(false, Ordering::Relaxed);
     unsafe { (*core::ptr::addr_of_mut!(COMMITTED_CHANGES)).clear(); }
     HELD.store(false, Ordering::Relaxed); ADD.store(false, Ordering::Relaxed);
-    QUEUED.store(false, Ordering::Relaxed); CHILD.store(false, Ordering::Relaxed);
+    CHILD.store(false, Ordering::Relaxed);
     services::reset(); timer_deadline::reset();
 }
 fn queue_reports() {
@@ -266,7 +265,7 @@ fn ordinary_root_activation_uses_actual_queued_work_poll_not_registry_retry() {
 }
 #[test]
 fn held_provider_or_parked_turn_cannot_force_report_poll() {
-    for gate in [&HELD, &ADD, &QUEUED, &CHILD] {
+    for gate in [&HELD, &ADD, &CHILD] {
         reset(); queue_reports(); gate.store(true, Ordering::Relaxed);
         let mut handler = ExecNtHandler::default();
         assert!(unsafe { prepare_service_receive(&mut handler) });

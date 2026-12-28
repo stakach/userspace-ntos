@@ -124,7 +124,6 @@ pub(super) unsafe fn syscall_nt_route(
             request: native_ingress_request.as_ref(),
             arguments: &argv[..n.min(4)],
             add_device_turn: lp.ingress.parked_turns.add_device().is_some(),
-            queued_turn: !lp.ingress.parked_turns.queued_callbacks().is_empty(),
         });
     }
     // Refresh the handler's per-call executive context, then clear the stop side-signal

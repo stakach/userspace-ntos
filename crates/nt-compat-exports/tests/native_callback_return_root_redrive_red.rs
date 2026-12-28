@@ -24,9 +24,8 @@ fn ordinary_root_turn_retries_ready_return_after_receive_restore_and_paging_chec
     assert!(pass.contains("SavedMessageBuffer::capture()"),
         "callback completion can invoke capabilities without replacing the current ingress");
     assert!(pass.contains("lp.ingress.receive_boundary.is_none()")
-        && pass.contains("receive_child_pending()")
-        && pass.contains("unsettled_queued_callback()"),
-        "the root pass must respect exact held parent and exclusive callback owners");
+        && pass.contains("receive_child_pending()"),
+        "the root pass must respect exact held parent");
 }
 
 #[test]

@@ -470,17 +470,15 @@ pub(crate) fn pending_start_child_ready() -> bool {
 }
 
 /// Bounded frontier probe for STARTs whose root child has not yet run. It samples before
-/// AddDevice/callback settlement, where an early root return would hide the selector entirely.
+/// AddDevice settlement, where an early root return would hide the selector entirely.
 pub(crate) unsafe fn trace_pending_start_child_root_gate() {
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let epoch = hosted_admission_epoch();
     let (retained, ready, refused, retryable) = hosted_backend_pumps::start_child_probe(epoch);
     if retained == 0 { return; }
-    let gates = u64::from(unsettled_queued_callback())
-        | (u64::from(crate::service_sec_image::parked_turn_snapshot().add_device_exclusive) << 1)
-        | (u64::from(crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive) << 2)
-        | (u64::from(generic_file_pump_unsettled_after(0)) << 3);
+    let gates = u64::from(crate::service_sec_image::parked_turn_snapshot().add_device_exclusive)
+        | (u64::from(generic_file_pump_unsettled()) << 1);
     let state = retained.min(0xff) | (ready.min(0xff) << 8)
         | (refused.min(0xff) << 16) | (retryable.min(0xff) << 24) | (gates << 32);
     let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -491,14 +489,11 @@ pub(crate) unsafe fn trace_pending_start_child_root_gate() {
     print_u64(retryable); print_str(b"/"); print_u64(gates); print_str(b"\n");
 }
 
-/// The actual flat-root START selector gate, sampled after callback settlement. Keep the
-/// local AddDevice turn separate from the global fence: either can prevent selection.
+/// The actual flat-root START selector gate. Keep the local AddDevice turn separate from the global fence: either can prevent selection.
 pub(crate) fn trace_start_child_selector_gate(
     steps: usize,
     local_add_device: Option<(u64, nt_driver_start::PendingOperationReservation)>,
     add_device_exclusive: bool,
-    queued_callback_exclusive: bool,
-    queued_callback_unsettled: bool,
     generic_file_unsettled: bool,
     hook_source_unsettled: bool,
 ) {
@@ -509,11 +504,9 @@ pub(crate) fn trace_start_child_selector_gate(
     if retained == 0 { return; }
     let gates = u64::from(local_add_device.is_some())
         | (u64::from(add_device_exclusive) << 1)
-        | (u64::from(queued_callback_exclusive) << 2)
-        | (u64::from(queued_callback_unsettled) << 3)
-        | (u64::from(generic_file_unsettled) << 4)
-        | (u64::from(hook_source_unsettled) << 5)
-        | (u64::from(steps >= 64) << 6);
+        | (u64::from(generic_file_unsettled) << 2)
+        | (u64::from(hook_source_unsettled) << 3)
+        | (u64::from(steps >= 64) << 4);
     let owner_slot = local_add_device.map_or(0, |(_, owner)| owner.slot() as u64);
     let state = retained.min(0xff) | (ready.min(0xff) << 8)
         | (refused.min(0xff) << 16) | (retryable.min(0xff) << 24)
@@ -565,8 +558,6 @@ mod hosted_file_dispatch;
 pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
     hosted_file_dispatch::trace_primary_wait_before_root_idle();
 }
-#[path = "hosted_work_queue_owner.rs"]
-mod hosted_work_queue_owner;
 #[path = "hosted_work_item_workers.rs"]
 pub(crate) mod hosted_work_item_workers;
 
@@ -587,21 +578,6 @@ fn print_instance_driver_name(index: usize) {
         }
     }
 }
-pub(crate) use hosted_work_queue_owner::{
-    QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
-    UnselectableRow, settle_unselectable_queued_callback,
-    queued_callback_file_floor, queued_callback_root_action,
-    queued_callback_recorded_wait_owner,
-    watch_queued_callback_root_retirement, queued_callback_root_retired,
-    queued_callback_root_watch_present, queued_callback_refreshed_selector,
-    consume_queued_callback_root_retirement, queued_callback_newer_root_child,
-    record_queued_callback_child_step, resume_queued_callback_after_file_settlement,
-    unsettled_queued_callback, queued_callback_claim_quarantined,
-    queued_callback_settlement_epochs, queued_callback_awaits_root_service,
-    record_queued_callback_notification, take_queued_callback_notification_credit,
-    queued_callback_first_owed_service, trace_queued_callback_service_decision,
-    trace_pre_serviced_queued_notification,
-};
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
 /// Observation only: the syscall owner captured with the canonical READ/WRITE File route.
@@ -18451,95 +18427,12 @@ unsafe fn drain_hosted_driver_dpc_snapshot() -> u64 {
     delivered
 }
 
-type HostedDriverWaitOwner = (
-    nt_component_suspension::peer_registry::PeerRoute,
-    nt_component_suspension::LaneDispatchIdentity,
-    u64,
-);
-
-fn hosted_driver_wait_owner(waiter: &HostedDriverRawWaiter) -> HostedDriverWaitOwner {
-    (waiter.shared.route, waiter.shared.dispatch, waiter.reply_cap)
-}
-
-/// Capture the selected callback's exact wait owner before its Reply changes the row. The
-/// recorded claim is a diagnostic filter only; it grants no authority to select or wake.
-unsafe fn trace_queued_callback_wait_selection(
-    waiter: &HostedDriverRawWaiter, scoped: bool, redrive: bool,
-) {
-    static MATCHED: AtomicU64 = AtomicU64::new(0);
-    if queued_callback_recorded_wait_owner() != Some(hosted_driver_wait_owner(waiter)) {
-        return;
-    }
-    let n = MATCHED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 32 && !n.is_power_of_two() { return; }
-    print_str(b"[queued-wait-selected] n/scoped/redrive/route/lane/lane-gen/epoch/reply/token/instance/sequence=");
-    for value in [n, u64::from(scoped), u64::from(redrive),
-        waiter.shared.route.badge(), waiter.shared.dispatch.lane().index as u64,
-        waiter.shared.dispatch.lane().generation, waiter.shared.dispatch.epoch(),
-        waiter.reply_cap, waiter.shared.token, waiter.instance as u64, waiter.sequence] {
-        print_str(b"/"); print_u64(value);
-    }
-    print_str(b"\n");
-}
-
-/// The root callback owns only this physical member route. Its waiter may be selected and
-/// ACKed while the callback bank stays parked; the member pump later drives that same route.
-pub(crate) unsafe fn service_queued_callback_owner_due_wait(
-    selector: QueuedCallbackSelector,
-    expected_action: QueuedCallbackRootAction,
-) -> u64 {
-    if !matches!(expected_action,
-        QueuedCallbackRootAction::NeedsChild(current)
-        | QueuedCallbackRootAction::ResumeRecordedStep(current)
-        | QueuedCallbackRootAction::RetryRestore(current)
-        | QueuedCallbackRootAction::ServiceOwnedWait(current) if current == selector)
-        || queued_callback_root_action() != Some(expected_action)
-    { return 0; }
-    let woken = hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()));
-    if woken != 0 || !matches!(expected_action, QueuedCallbackRootAction::ServiceOwnedWait(_)) {
-        return woken;
-    }
-    // KeWait and ZwWait have different retained semantic owners. Re-select the
-    // callback after the dispatcher wait pass and use its saved canonical token.
-    let Some(wait) = hosted_work_queue_owner::queued_callback_retained_service_wait(selector) else {
-        return 0;
-    };
-    let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
-    if reconciled != 0 { return reconciled; }
-    hosted_kernel_file_control::redrive_wait_for_owner(wait)
-}
-
-/// Some denotes the selected queued ServiceOwnedWait scope even if its Zw wait
-/// is absent, already entered, or infinite. Only that saved token can publish
-/// a finite deadline for this held receive. Revalidate the claim before use.
-pub(crate) unsafe fn queued_callback_zw_wait_timer(
-    now: nt_time::TimeSnapshot,
-) -> Option<Option<(u64, u64)>> {
-    let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = queued_callback_root_action()
-        else { return None; };
-    Some(hosted_work_queue_owner::queued_callback_parked_service_wait(selector)
-        .and_then(|wait| hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
-            .map(|deadline| (deadline, wait.token))))
-}
-
-/// A selected Hook File child above the current exact callback floor has its
-/// own independently eligible Zw wait. The queued callback's earlier due row
-/// must not mask this child's future wake. No provider is run by the selector.
+/// The newest suspended Hook File entry's own Zw wait, if one is parked. `Some(None)`: it has
+/// no finite deadline. No provider is run by the selector.
 pub(crate) unsafe fn generic_file_entry_wait_timer(
     now: nt_time::TimeSnapshot,
 ) -> Option<Option<(u64, u64)>> {
-    let floor = if unsettled_queued_callback() {
-        let selector = match queued_callback_root_action()? {
-            QueuedCallbackRootAction::NeedsChild(selector)
-            | QueuedCallbackRootAction::ResumeRecordedStep(selector)
-            | QueuedCallbackRootAction::RetryRestore(selector)
-            | QueuedCallbackRootAction::ServiceOwnedWait(selector) => selector,
-        };
-        queued_callback_file_floor(selector)?
-    } else {
-        0
-    };
-    let wait = hosted_file_owners::parked_entry_file_wait_after(floor)?;
+    let wait = hosted_file_owners::parked_entry_file_wait()?;
     Some(hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
         .map(|deadline| (deadline, wait.token)))
 }
@@ -18549,34 +18442,24 @@ pub(crate) unsafe fn hosted_zw_wait_timer(now: nt_time::TimeSnapshot) -> Option<
 }
 
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
-    hosted_driver_wait_wake_due_inner(now, None)
-}
-
-unsafe fn hosted_driver_wait_wake_due_inner(
-    now: nt_time::TimeSnapshot, owner: Option<HostedDriverWaitOwner>,
-) -> u64 {
-    let mut woken = hosted_driver_wait_redrive_selected_for_owner(
-        owner, owner.map(|_| now.monotonic_100ns),
-    );
+    let mut woken = hosted_driver_wait_redrive_selected();
     loop {
         let due_sequence = {
             let Some(waiters) = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS)).as_ref() else {
                 return woken;
             };
-            nt_component_suspension::oldest_due_owned_wait(owner, waiters.iter()
+            nt_component_suspension::oldest_due_wait(waiters.iter()
                 .filter(|waiter| waiter.wake_status.is_none())
-                .map(|waiter| (hosted_driver_wait_owner(waiter), waiter.sequence,
-                    waiter.deadline.is_due(now), waiter.deadline.ordering_key(now))))
+                .map(|waiter| (waiter.sequence, waiter.deadline.is_due(now),
+                    waiter.deadline.ordering_key(now))))
         };
         let Some(sequence) = due_sequence else {
             break;
         };
         let index = hosted_driver_waiters_mut().iter().position(|waiter|
-            waiter.sequence == sequence && waiter.wake_status.is_none()
-                && owner.is_none_or(|owner| hosted_driver_wait_owner(waiter) == owner))
+            waiter.sequence == sequence && waiter.wake_status.is_none())
             .expect("selected exact hosted wait disappeared before Reply");
         let waiter = hosted_driver_waiters_mut().remove(index);
-        trace_queued_callback_wait_selection(&waiter, owner.is_some(), false);
         let api_multiple = waiter.api_multiple;
         if reply_hosted_driver_waiter(waiter, STATUS_TIMEOUT_I32, b"deadline") {
             record_hosted_driver_wait_timeout(api_multiple);
@@ -18639,12 +18522,6 @@ pub(super) unsafe fn hosted_driver_wait_select_event_consumer(
 }
 
 pub(super) unsafe fn hosted_driver_wait_redrive_selected() -> u64 {
-    hosted_driver_wait_redrive_selected_for_owner(None, None)
-}
-
-unsafe fn hosted_driver_wait_redrive_selected_for_owner(
-    owner: Option<HostedDriverWaitOwner>, retry_now: Option<u64>,
-) -> u64 {
     let mut delivered = 0;
     let mut cursor = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
         .as_ref().map(Vec::len).unwrap_or(0);
@@ -18652,12 +18529,9 @@ unsafe fn hosted_driver_wait_redrive_selected_for_owner(
         cursor -= 1;
         let selected = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
             .as_ref().and_then(|rows| rows.get(cursor))
-            .filter(|row| owner.is_none_or(|owner| hosted_driver_wait_owner(row) == owner)
-                && retry_now.is_none_or(|now| row.reply_retry_at <= now))
             .and_then(|row| row.wake_status);
         let Some(status) = selected else { continue; };
         let waiter = hosted_driver_waiters_mut().remove(cursor);
-        trace_queued_callback_wait_selection(&waiter, owner.is_some(), true);
         if reply_hosted_driver_waiter(waiter, status, b"reply-redrive") {
             delivered += 1;
         }
@@ -52835,7 +52709,7 @@ impl Drop for HostedIoPumpObservation {
     }
 }
 
-/// Advance completion and cleanup owners without admitting a new passive queued callback.
+/// Advance completion and cleanup owners without admitting a new passive work item.
 /// Each completion path still enforces its own provider and Reply ownership prerequisites.
 pub(crate) fn pump_hosted_io_completions() -> usize {
     use crate::reply_tail_step_census::{begin, end, Step};
@@ -69566,7 +69440,7 @@ static NESTED_PNP_WAIT_TRACE_ROWS: AtomicU64 = AtomicU64::new(0);
 static NESTED_PNP_WAIT_TRACE_LIMIT_REPORTED: AtomicBool = AtomicBool::new(false);
 const NESTED_PNP_WAIT_TRACE_LIMIT: u64 = 64;
 
-/// The early service tokens include boot's first queued callback; later tokens are sampled
+/// The early service tokens include boot's first driver waits; later tokens are sampled
 /// logarithmically. Read only the root-owned waiter at its admission or selected wake.
 fn trace_hosted_driver_wait_boundary(
     stage: &[u8], cause: &[u8], waiter: &HostedDriverRawWaiter, status: i32,
@@ -75023,32 +74897,6 @@ pub(crate) unsafe fn nested_hosted_hook_forward_ready() -> bool {
     hosted_input_hook_live::nested_work_ready()
 }
 
-pub(crate) unsafe fn nested_hosted_hook_class_ready_for_parent_file(row_id: u64) -> bool {
-    hosted_input_hook_live::nested_class_work_ready_for_parent_file(row_id)
-}
-
-pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file(
-    row_id: u64,
-) -> nt_component_suspension::NestedChildRedrive {
-    hosted_input_hook_live::redrive_nested_class_for_parent_file(row_id)
-}
-
-pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file_service_wait(
-    row_id: u64,
-) -> nt_component_suspension::NestedChildRedrive {
-    hosted_input_hook_live::redrive_nested_class_for_parent_file_service_wait(row_id)
-}
-
-/// The selected unACKed callback owns the only File parent whose class worker
-/// startup can make this root poll useful. The returned digest grants no effect.
-pub(crate) unsafe fn nested_hosted_hook_class_startup_retry_identity() -> Option<u64> {
-    let QueuedCallbackRootAction::ServiceOwnedWait(selector) = queued_callback_root_action()?
-        else { return None };
-    let floor = queued_callback_file_floor(selector)?;
-    let row = top_generic_file_waiting_for_child_after(floor)?;
-    hosted_input_hook_live::nested_class_startup_retry_identity_for_parent_file(row)
-}
-
 pub(crate) unsafe fn redrive_nested_hosted_hook_forward() -> bool {
     hosted_input_hook_live::redrive_nested_ready()
 }
@@ -75057,21 +74905,13 @@ pub(crate) fn returned_hook_pump_ready() -> bool {
     hosted_input_hook_live::returned_hook_pump_ready()
 }
 
-/// An unconsumed Hook source above `floor` lost its exact pump row: a named stop (#382 S3c).
-pub(crate) fn lost_hook_pump_after(floor: u64) -> Option<hosted_file_owners::FilePumpFault> {
-    hosted_input_hook_live::lost_hook_pump_after(floor)
-}
-
-pub(crate) fn returned_hook_pump_ready_after(floor: u64) -> bool {
-    hosted_input_hook_live::returned_hook_pump_ready_after(floor)
+/// An unconsumed Hook source lost its exact pump row: a named stop (#382 S3c).
+pub(crate) fn lost_hook_pump() -> Option<hosted_file_owners::FilePumpFault> {
+    hosted_input_hook_live::lost_hook_pump()
 }
 
 pub(crate) unsafe fn redrive_returned_hook_pump() -> bool {
     hosted_input_hook_live::redrive_returned_hook_pump()
-}
-
-pub(crate) unsafe fn redrive_returned_hook_pump_after(floor: u64) -> bool {
-    hosted_input_hook_live::redrive_returned_hook_pump_after(floor)
 }
 
 pub(crate) unsafe fn redrive_hosted_connect_forward() {
@@ -81672,14 +81512,6 @@ pub(crate) fn connect_port_lane_quarantined(
 /// selects its exact child after the provider stack has unwound, before restoring CONNECT.
 pub(crate) use hosted_file_owners::GenericFilePumpDrive;
 
-pub(crate) fn generic_file_owner_high_water() -> u64 {
-    hosted_file_owners::generic_file_owner_high_water()
-}
-
-pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
-    hosted_file_owners::generic_file_pump_unsettled_after(floor)
-}
-
 pub(crate) use hosted_file_owners::GenericFileEntryWaitSelector;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -81689,76 +81521,20 @@ pub(crate) enum GenericFileEntryReceiveScope {
     Fenced,
 }
 
-/// The nonqueued root may retain only a selected Hook File's own Zw wait.
+/// The root may retain only a selected Hook File's own Zw wait.
 /// Presence of the local candidate selects the scope, never its authority;
 /// other service kinds keep their existing root handling.
 pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryReceiveScope {
     use GenericFileEntryReceiveScope as Scope;
-    if unsettled_queued_callback() { return Scope::Absent; }
-    let Some(candidate) = hosted_file_owners::entry_file_wait_candidate_after(0)
+    let Some(candidate) = hosted_file_owners::entry_file_wait_candidate()
         else { return Scope::Absent; };
     if !hosted_kernel_file_control::has_wait_owner(candidate) { return Scope::Absent; }
-    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(0)
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait()
         else { return Scope::Fenced; };
     if !hosted_kernel_file_control::retains_wait_for_owner(receipt.wait()) {
         return Scope::Fenced;
     }
     Scope::Exact(receipt)
-}
-
-/// A queued claim and its newer Hook File can independently own waits. Keep
-/// both wake identities without opening a different queue claim or File row.
-struct QueuedZwWaitReceiveSelection {
-    scope: crate::executive_ingress::ReceiveScope,
-    callback: Option<crate::win32k_glue::ServiceWaitYield>,
-    file: Option<crate::win32k_glue::ServiceWaitYield>,
-    floor: u64,
-}
-
-unsafe fn select_queued_zw_wait_receive(
-    selector: QueuedCallbackSelector,
-) -> Result<Option<QueuedZwWaitReceiveSelection>, ()> {
-    use crate::executive_ingress::ReceiveScope;
-    if !matches!(queued_callback_root_action(),
-        Some(QueuedCallbackRootAction::NeedsChild(current)
-            | QueuedCallbackRootAction::ResumeRecordedStep(current)
-            | QueuedCallbackRootAction::RetryRestore(current)
-            | QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector)
-    {
-        return Ok(None);
-    }
-    let floor = queued_callback_file_floor(selector).ok_or(())?;
-    let callback = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)
-        .filter(|wait| hosted_kernel_file_control::has_wait_owner(*wait));
-    if callback.is_some_and(|wait| !hosted_kernel_file_control::retains_wait_for_owner(wait)) {
-        return Err(());
-    }
-    let file = if hosted_file_owners::entry_file_wait_candidate_after(floor)
-        .is_some_and(|wait| hosted_kernel_file_control::has_wait_owner(wait))
-    {
-        let wait = hosted_file_owners::retained_entry_file_wait_after(floor)
-            .ok_or(())?.wait();
-        if !hosted_kernel_file_control::retains_wait_for_owner(wait) { return Err(()); }
-        Some(wait)
-    } else {
-        None
-    };
-    let scope = if let Some(file) = file {
-        ReceiveScope::QueuedFileEntryZwWait {
-            claim: selector.sequence(), file: file.token, queued: callback.map(|wait| wait.token),
-        }
-    } else if let Some(callback) = callback {
-        ReceiveScope::QueuedZwWait(callback.token)
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(QueuedZwWaitReceiveSelection { scope, callback, file, floor }))
-}
-
-pub(crate) unsafe fn queued_zw_wait_receive_scope(
-    selector: QueuedCallbackSelector,
-) -> Result<Option<crate::executive_ingress::ReceiveScope>, ()> {
-    Ok(select_queued_zw_wait_receive(selector)?.map(|selection| selection.scope))
 }
 
 /// Read-only readiness at the same receive boundary, including after a native
@@ -81774,36 +81550,8 @@ pub(crate) unsafe fn retained_zw_wait_receive_ready(
             let wait = selector.wait();
             if wait.token != token { return Err(()); }
             // The normal File pass first publishes returned Hook terminals.
-            if returned_hook_pump_ready_after(0) { return Ok(false); }
-            hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true)
-        }
-        ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } => {
-            let selector = match queued_callback_root_action() {
-                Some(QueuedCallbackRootAction::NeedsChild(selector)
-                    | QueuedCallbackRootAction::ResumeRecordedStep(selector)
-                    | QueuedCallbackRootAction::RetryRestore(selector)
-                    | QueuedCallbackRootAction::ServiceOwnedWait(selector)) => selector,
-                _ => return Err(()),
-            };
-            let selected = select_queued_zw_wait_receive(selector)?.ok_or(())?;
-            if selected.scope != scope { return Err(()); }
-            let returned_hook = returned_hook_pump_ready_after(selected.floor);
-            if let Some(wait) = selected.callback {
-                // Root settlement may reconcile this ACK before the child,
-                // but an acknowledged callback cannot restore over that child.
-                let allow_restore = !returned_hook
-                    && !generic_file_pump_unsettled_after(selected.floor);
-                if hosted_kernel_file_control::wait_receive_ready_for_owner(wait, allow_restore)? {
-                    return Ok(true);
-                }
-            }
-            if let Some(wait) = selected.file {
-                // Returned source publication precedes even File late-ACK
-                // reconciliation in the selected inner settlement pass.
-                if returned_hook { return Ok(false); }
-                return hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true);
-            }
-            Ok(false)
+            if returned_hook_pump_ready() { return Ok(false); }
+            hosted_kernel_file_control::wait_receive_ready_for_owner(wait)
         }
         _ => Err(()),
     }
@@ -81811,24 +81559,12 @@ pub(crate) unsafe fn retained_zw_wait_receive_ready(
 
 /// The newest exact suspended Hook File invocation may ACK its own Zw wait,
 /// while keeping the File IRP and parked entry parent in their existing row.
-pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {
-    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(floor) else { return 0; };
+pub(crate) unsafe fn service_generic_file_entry_wait() -> u64 {
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait() else { return 0; };
     let wait = receipt.wait();
     let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
     if reconciled != 0 { return reconciled; }
     hosted_kernel_file_control::redrive_wait_for_owner(wait)
-}
-
-pub(crate) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
-    hosted_file_owners::top_generic_file_waiting_for_child_after(floor)
-}
-
-pub(crate) fn generic_file_pump_fences_after(floor: u64) -> bool {
-    hosted_file_owners::generic_file_pump_fences_after(floor)
-}
-
-pub(crate) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
-    hosted_file_owners::generic_file_pump_quarantined_after(floor)
 }
 
 pub(crate) fn file_row_block_epoch() -> u64 {
@@ -81839,16 +81575,9 @@ pub(crate) fn connect_row_quarantine_epoch() -> u64 {
     hosted_connect_live::connect_row_quarantine_epoch()
 }
 
-pub(crate) fn claim_suspended_generic_file_pump_after(
-    floor: u64,
+pub(crate) fn recorded_suspended_generic_file_pump(
 ) -> Option<hosted_file_owners::GenericFilePumpSelector> {
-    hosted_file_owners::claim_suspended_generic_file_pump_after(floor)
-}
-
-pub(crate) fn recorded_suspended_generic_file_pump_after(
-    floor: u64,
-) -> Option<hosted_file_owners::GenericFilePumpSelector> {
-    hosted_file_owners::recorded_suspended_generic_file_pump_after(floor)
+    hosted_file_owners::recorded_suspended_generic_file_pump()
 }
 
 pub(crate) fn record_suspended_generic_file_pump_child_step(
@@ -81862,12 +81591,6 @@ pub(crate) unsafe fn redrive_recorded_generic_file_pump(
     selector: hosted_file_owners::GenericFilePumpSelector,
 ) -> hosted_file_owners::GenericFilePumpDrive {
     hosted_file_owners::redrive_recorded_generic_file_pump(selector)
-}
-
-pub(crate) unsafe fn redrive_retryable_generic_file_pump_after(
-    floor: u64,
-) -> hosted_file_owners::GenericFilePumpDrive {
-    hosted_file_owners::redrive_retryable_generic_file_pump_after(floor)
 }
 
 pub(crate) fn claim_suspended_generic_file_pump(
@@ -81893,10 +81616,6 @@ pub(crate) fn generic_file_pump_unsettled() -> bool {
 
 pub(crate) fn hook_source_unsettled() -> bool {
     hosted_input_hook_live::hook_source_unsettled()
-}
-
-pub(crate) fn hook_source_unsettled_after(floor: u64) -> bool {
-    hosted_input_hook_live::hook_source_unsettled_after(floor)
 }
 
 enum FileTransferOwner {
@@ -83367,8 +83086,8 @@ impl FileIrpPumpContinuation {
     // work can reuse the transport. It is payload attached to canonical FileId,
     // never the cross-domain identity itself.
     let file_context = read_volatile((sh + SH_REQ_FILEID) as *const u64);
-    // Publish this IRP's canonical result before a queued callback may enter and retain its
-    // physical parent. The flat-root completion pump drains the work queue afterwards.
+    // Publish this IRP's canonical result before anything else may enter the provider and
+    // retain its physical parent.
     if let Some(binding) = provider_binding {
         if let Err(status) = import_provider_device_dispatch_state(
             binding, dependent_inst.exec_shared_va, sh,

@@ -479,7 +479,7 @@ fn parked_yield_requires_exact_durable_park_for_the_same_wait() {
     let _ = token;
 }
 
-/// A queued-callback turn: a queue claim (slot, generation) and the provider's Reply.
+/// A driver turn: a queue claim (slot, generation) and the provider's Reply.
 struct QueueClaimTurn {
     claim: (u32, u64),
     reply: RootReplyIdentity,

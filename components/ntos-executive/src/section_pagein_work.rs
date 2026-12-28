@@ -1125,8 +1125,7 @@ unsafe fn published_fault_read(work: &Work) -> Option<PendingSectionPageReadId> 
     }
     // A retained File or CONNECT owner can reach ordinary Receive preparation while its
     // foreign frame still owns the manager. Do not inspect the manager in that case.
-    let parked = service_sec_image::parked_turn_snapshot();
-    if parked.add_device_exclusive || parked.queued_callback_exclusive
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive
         || service_sec_image::held_settlement_owner().is_some()
         || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
     {

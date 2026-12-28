@@ -175,8 +175,8 @@ mod nested {
 }
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 mod service_sec_image {
-    pub struct Parked { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
-    pub fn parked_turn_snapshot() -> Parked { Parked { add_device_exclusive: false, queued_callback_exclusive: false } }
+    pub struct Parked { pub add_device_exclusive: bool }
+    pub fn parked_turn_snapshot() -> Parked { Parked { add_device_exclusive: false } }
     pub fn held_settlement_owner() -> Option<()> { None }
 }
 mod spawn_hosts {

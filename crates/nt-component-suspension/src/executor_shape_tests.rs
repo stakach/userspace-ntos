@@ -5,7 +5,7 @@ use super::*;
 use ExecutorResume::{RouteRetired, Routed, Unrouted};
 use ExecutorYield::{Done, Idle, Parked};
 
-/// Executor A blocks on a driver while executor B serves a queued callback that itself blocks.
+/// Executor A blocks on a driver while executor B serves a newer callback that itself blocks.
 fn parked_parent_and_callback(root: &mut Root, driver: ExecutorWait, callback: ExecutorWait) -> (ExecutorHandle, ExecutorHandle) {
     let a = root.turn(Unrouted, Parked(driver));
     let b = root.turn(Unrouted, Parked(callback));
@@ -16,7 +16,7 @@ fn parked_parent_and_callback(root: &mut Root, driver: ExecutorWait, callback: E
 }
 
 #[test]
-fn queued_callback_turn_parks_its_own_executor_and_completes_lifo() {
+fn newer_callback_turn_parks_its_own_executor_and_completes_lifo() {
     let mut routes = Routes::new();
     let (driver, callback) = (wait(routes.route(), 11), wait(routes.route(), 12));
     let mut root = Root::new(2, 2);

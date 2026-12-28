@@ -222,7 +222,11 @@ fn queue(kind: u64, work_item: u64, routine: fn(u64, u64), arg0: u64, arg1: u64)
     }
 }
 fn sender(sender: &mpsc::Sender<u64>) -> u64 { sender as *const _ as u64 }
-fn tell(to: u64, value: u64) { unsafe { (*(to as *const mpsc::Sender<u64>)).send(value).unwrap() } }
+/// The test may end as soon as it has the value, so the worker sends through a sender of its own.
+fn tell(to: u64, value: u64) {
+    let own = unsafe { (*(to as *const mpsc::Sender<u64>)).clone() };
+    own.send(value).unwrap();
+}
 const LONG: Duration = Duration::from_secs(20);
 
 #[test]

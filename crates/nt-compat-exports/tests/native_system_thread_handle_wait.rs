@@ -21,7 +21,7 @@ fn actual_hosted_thread_wait_and_file_custody() {
     let end=CONTROL[start..].find("pub(super) extern \"win64\" fn s_zw_wait_for_single_object(").unwrap()+start;
     fixture.push_str(&CONTROL[start..end]);
     fixture.push_str(&item(CONTROL,"pub(super) extern \"win64\" fn s_zw_wait_for_single_object(").replace("extern \"win64\"","extern \"C\""));
-    fixture.push_str("\npub unsafe fn receive_ready(wait:win32k_glue::ServiceWaitYield)->Result<bool,()> { wait_receive_ready_for_owner(wait, true) }");
+    fixture.push_str("\npub unsafe fn receive_ready(wait:win32k_glue::ServiceWaitYield)->Result<bool,()> { wait_receive_ready_for_owner(wait) }");
     fixture.push_str("\npub fn pending()->usize { unsafe { (&*core::ptr::addr_of!(WAITS)).iter().flatten().count() } }\n}\n");
     fixture.push_str(CASES);
     let dir=std::env::temp_dir().join(format!("ntos-thread-handle-wait-{}-{}",std::process::id(),

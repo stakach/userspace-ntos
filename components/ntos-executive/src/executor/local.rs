@@ -159,8 +159,7 @@ fn root_parked_turn_signals() -> &'static ParkedTurnSignals {
 /// member's exact yield or terminal returns the run token (`ExecutorTable::resume` and
 /// `accept_yield`). A fault supervisor has its own scheduling context but reads only its entry
 /// arguments, never this set. Writers, all on the executor holding the run token:
-/// - `add_device_exclusive`, `queued_callback_exclusive`, `queued_callback_admitted`: root's
-///   service-loop owner only.
+/// - `add_device_exclusive`: root's service-loop owner only.
 /// - `add_device_owner_drive`: the batch drive in progress (`StartAdmissionDrive`), saved and
 ///   restored LIFO around each drive.
 /// - `start_deferred`: set by `start_device_admission` in a batch drive, cleared by root's
@@ -170,9 +169,6 @@ fn root_parked_turn_signals() -> &'static ParkedTurnSignals {
 /// self-contained for its host layout test.
 pub(crate) struct ParkedTurnSignals {
     add_device_exclusive: AtomicBool,
-    queued_callback_exclusive: AtomicBool,
-    /// Calls a parked queued-callback turn admitted, saturating. A receipt, not authority.
-    queued_callback_admitted: AtomicU64,
     /// The batch drive in progress is the flat-root AddDevice phase's, which drives only the
     /// turn owner's batch. Saved and restored around every batch drive, so a nested drive
     /// never inherits it.
@@ -185,8 +181,6 @@ impl ParkedTurnSignals {
     pub(crate) const fn new() -> Self {
         Self {
             add_device_exclusive: AtomicBool::new(false),
-            queued_callback_exclusive: AtomicBool::new(false),
-            queued_callback_admitted: AtomicU64::new(0),
             add_device_owner_drive: AtomicBool::new(false),
             start_deferred: AtomicBool::new(false),
         }
@@ -194,14 +188,6 @@ impl ParkedTurnSignals {
 
     pub(crate) fn add_device_exclusive(&self) -> bool {
         self.add_device_exclusive.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn queued_callback_exclusive(&self) -> bool {
-        self.queued_callback_exclusive.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn queued_callback_admitted(&self) -> u64 {
-        self.queued_callback_admitted.load(Ordering::Relaxed)
     }
 
     pub(crate) fn add_device_owner_drive(&self) -> bool {
@@ -227,25 +213,6 @@ impl ParkedTurnPublisher {
         self.0
             .add_device_exclusive
             .store(exclusive, Ordering::Release);
-    }
-
-    pub(crate) fn set_queued_callback_exclusive(&self, exclusive: bool) {
-        self.0
-            .queued_callback_exclusive
-            .store(exclusive, Ordering::Release);
-    }
-
-    /// Count one admitted Call, saturating, and return the new total.
-    pub(crate) fn note_queued_callback_admitted(&self) -> u64 {
-        let admitted = self
-            .0
-            .queued_callback_admitted
-            .load(Ordering::Relaxed)
-            .saturating_add(1);
-        self.0
-            .queued_callback_admitted
-            .store(admitted, Ordering::Relaxed);
-        admitted
     }
 
     /// Enter a batch drive's standing; returns the enclosing drive's.

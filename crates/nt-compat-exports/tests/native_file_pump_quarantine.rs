@@ -79,24 +79,6 @@ fn a_blocked_hook_file_row_fences_older_rows_but_does_not_own_the_root() {
     );
 }
 
-#[test]
-fn a_queued_callback_waits_below_every_occupied_file_row_quarantined_or_not() {
-    const QUEUE: &str =
-        include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
-    let resume = QUEUE
-        .split_once("pub(crate) unsafe fn resume_queued_callback_after_file_settlement(")
-        .expect("queued callback resume")
-        .1
-        .split_once("QueuedCallbackProgress::InnerFilePending")
-        .expect("inner File fence")
-        .0;
-    assert!(
-        resume.contains("generic_file_pump_fences_after(floor)")
-            && !resume.contains("generic_file_pump_unsettled_after"),
-        "the callback's nesting fence must count a quarantined File row above its floor"
-    );
-}
-
 const ROWS: &str = r#"
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Flight { Dispatch, PumpSuspended, PumpReturned, Idle, Blocked }
@@ -110,9 +92,8 @@ fn reset(next: Vec<Row>) {
 "#;
 
 const ROW_CASES: &str = r#"
-/// With no row Blocked, every S3b predicate equals the one it replaced: any Hook row above the
-/// floor in PumpSuspended or PumpReturned. This covers every stack of up to four rows, and
-/// every floor. A healthy boot schedules the File stack exactly as before (#382 S3b).
+/// With no row Blocked, every S3b predicate equals the one it replaced: any Hook row in
+/// PumpSuspended or PumpReturned. This covers every stack of up to four rows. A healthy boot schedules the File stack exactly as before (#382 S3b).
 #[test]
 fn without_a_blocked_row_every_predicate_matches_the_one_it_replaced() {
     let flights = [Flight::Dispatch, Flight::PumpSuspended, Flight::PumpReturned, Flight::Idle];
@@ -131,18 +112,14 @@ fn without_a_blocked_row_every_predicate_matches_the_one_it_replaced() {
                 });
             }
             reset(next);
-            for floor in 0..=5 {
-                let replaced = rows().iter().any(|owner| owner.id > floor
-                    && owner.hook_pump.is_some()
-                    && matches!(owner.flight, Flight::PumpSuspended | Flight::PumpReturned));
-                assert_eq!(generic_file_pump_unsettled_after(floor), replaced);
-                assert_eq!(generic_file_pump_fences_after(floor), replaced);
-                assert!(!generic_file_pump_quarantined_after(floor));
-                for owner in rows().iter() {
-                    assert_eq!(newer_pump_fences(owner.id), rows().iter().any(|inner|
-                        inner.id > owner.id && inner.hook_pump.is_some()
-                        && matches!(inner.flight, Flight::PumpSuspended | Flight::PumpReturned)));
-                }
+            let replaced = rows().iter().any(|owner| owner.hook_pump.is_some()
+                && matches!(owner.flight, Flight::PumpSuspended | Flight::PumpReturned));
+            assert_eq!(generic_file_pump_unsettled(), replaced);
+            assert!(!rows().iter().any(pump_quarantined));
+            for owner in rows().iter() {
+                assert_eq!(newer_pump_fences(owner.id), rows().iter().any(|inner|
+                    inner.id > owner.id && inner.hook_pump.is_some()
+                    && matches!(inner.flight, Flight::PumpSuspended | Flight::PumpReturned)));
             }
         }
     }
@@ -151,7 +128,7 @@ fn without_a_blocked_row_every_predicate_matches_the_one_it_replaced() {
 #[test]
 fn a_lone_blocked_row_leaves_the_root_settled() {
     reset(vec![hook(27, Flight::Blocked)]);
-    assert!(!generic_file_pump_unsettled_after(0),
+    assert!(!generic_file_pump_unsettled(),
         "a quarantined row the root can never drive must not park the root on it");
 }
 
@@ -160,20 +137,17 @@ fn a_blocked_row_still_fences_the_older_row_it_is_nested_above() {
     reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::Blocked)]);
     assert!(newer_pump_fences(27), "the older parent must not resume past its blocked child");
     assert!(!newer_pump_fences(28));
-    assert!(!generic_file_pump_unsettled_after(0),
+    assert!(!generic_file_pump_unsettled(),
         "a parent waiting on a child that can never finish holds only its own lane");
-    assert!(!generic_file_pump_unsettled_after(27),
-        "above the parent only the quarantined row remains");
 }
 
 #[test]
 fn an_unrelated_live_row_still_owns_the_root_while_the_parent_waits() {
     reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::Blocked),
         hook(29, Flight::PumpSuspended)]);
-    assert!(generic_file_pump_unsettled_after(0), "the live row above the quarantine is driven");
-    assert!(generic_file_pump_unsettled_after(28));
+    assert!(generic_file_pump_unsettled(), "the live row above the quarantine is driven");
     rows()[2].flight = Flight::Idle;
-    assert!(!generic_file_pump_unsettled_after(0),
+    assert!(!generic_file_pump_unsettled(),
         "once it settles, only the waiting parent and its quarantined child remain");
 }
 
@@ -181,25 +155,16 @@ fn an_unrelated_live_row_still_owns_the_root_while_the_parent_waits() {
 fn every_row_below_a_quarantined_row_waits_on_it() {
     reset(vec![hook(26, Flight::PumpReturned), hook(27, Flight::PumpSuspended),
         hook(28, Flight::Blocked)]);
-    assert!(!generic_file_pump_unsettled_after(0));
+    assert!(!generic_file_pump_unsettled());
     reset(vec![hook(27, Flight::PumpSuspended), hook(28, Flight::PumpSuspended)]);
-    assert!(generic_file_pump_unsettled_after(0), "with no quarantine the stack owns the root");
-}
-
-#[test]
-fn a_blocked_row_fences_a_queued_callback_floor_below_it() {
-    reset(vec![hook(28, Flight::Blocked)]);
-    assert!(generic_file_pump_fences_after(27),
-        "a callback older than the quarantined row stays nested below it");
-    assert!(!generic_file_pump_fences_after(28));
+    assert!(generic_file_pump_unsettled(), "with no quarantine the stack owns the root");
 }
 
 #[test]
 fn live_pump_rows_still_own_the_root() {
     for flight in [Flight::PumpSuspended, Flight::PumpReturned] {
         reset(vec![hook(27, flight)]);
-        assert!(generic_file_pump_unsettled_after(0), "{flight:?}");
-        assert!(!generic_file_pump_unsettled_after(27), "{flight:?}");
+        assert!(generic_file_pump_unsettled(), "{flight:?}");
     }
 }
 
@@ -208,7 +173,7 @@ fn rows_outside_the_pump_stack_neither_fence_nor_own_the_root() {
     reset(vec![hook(27, Flight::Dispatch), hook(28, Flight::Idle),
         Row { id: 29, hook_pump: None, flight: Flight::Blocked }]);
     assert!(!newer_pump_fences(0));
-    assert!(!generic_file_pump_unsettled_after(0));
+    assert!(!generic_file_pump_unsettled());
 }
 "#;
 

@@ -97,8 +97,6 @@ fn every_receive_arms_through_the_one_function() {
     assert!(idle.contains("return arm_root_receive(handler, ReceiveArm::Idle)"));
     for prepare in [
         "pub(super) unsafe fn prepare_parked_add_device_receive(",
-        "pub(super) unsafe fn prepare_parked_queued_callback_receive(",
-        "pub(super) unsafe fn prepare_parked_retained_receive(",
     ] {
         assert!(body_of(PARKED, prepare)
             .contains("arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))"),
@@ -109,8 +107,8 @@ fn every_receive_arms_through_the_one_function() {
     assert!(parked.contains("root_polled_owners(handler, now,"));
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
     let preparation = body_of(receive, "unsafe fn prepare_receive(");
-    for prepare in ["prepare_parked_add_device_receive(", "prepare_parked_queued_callback_receive(",
-        "prepare_parked_retained_receive(", "prepare_service_receive("]
+    for prepare in ["prepare_parked_add_device_receive(", "prepare_parked_file_entry_receive(",
+        "prepare_service_receive("]
     {
         assert!(preparation.contains(prepare), "the root receive prepares through {prepare}");
     }
@@ -370,9 +368,9 @@ fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
     assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT").count(),1);
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;"));
     let arm=body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");
-    assert!(arm.contains("queued_callback_zw_wait_timer("));
+    assert!(arm.contains("driver_launch::hosted_zw_wait_timer(now)"));
     assert!(arm.contains("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT"));
-    let ack=body_of(MAIN, "unsafe fn ack_parked_queued_callback_timer(");
+    let ack=body_of(MAIN, "unsafe fn ack_held_owner_timer(");
     assert!(ack.contains("delay_timer_ack_irq()"));
     for forbidden in ["wake_due", "delay_timer_interrupt", "redrive_wait", "resume_"] {
         assert!(!ack.contains(forbidden),"physical ACK must not run a wait or unrelated owner");

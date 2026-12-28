@@ -1984,10 +1984,6 @@ fn trace_generic_file_no_candidate() {
     }
 }
 
-pub(super) fn generic_file_owner_high_water() -> u64 {
-    unsafe { NEXT_ID.saturating_sub(1) }
-}
-
 /// A Hook File row that holds its place in the root's pump stack: its pump is suspended, its
 /// terminal returned unobserved, or it is blocked. Every older row is nested below it.
 fn pump_occupies(owner: &Row) -> bool {
@@ -2018,35 +2014,14 @@ fn pump_owns_root(owner: &Row) -> bool {
     pump_occupies(owner) && !pump_quarantined(owner) && !waits_on_quarantined(owner)
 }
 
-pub(super) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
-    rows().iter().any(|owner| owner.id > floor && pump_owns_root(owner))
-}
-
-/// Every occupied row created above a queued callback's File floor, quarantined or not, is
-/// nested above that callback.
-/// Whether a quarantined Hook row is nested above `floor`: work below it waits for good.
-pub(super) fn generic_file_pump_quarantined_after(floor: u64) -> bool {
-    rows().iter().any(|owner| owner.id > floor && pump_quarantined(owner))
-}
-
-pub(super) fn generic_file_pump_fences_after(floor: u64) -> bool {
-    newer_pump_fences(floor)
-}
-
 pub(super) fn generic_file_pump_unsettled() -> bool {
-    generic_file_pump_unsettled_after(0)
+    rows().iter().any(pump_owns_root)
 }
 
 /// Claim the most recently created ready File child. A claimed parent cannot run a second
 /// child; the sealed receipt is kept until any inner File child has settled.
 pub(super) fn claim_suspended_generic_file_pump() -> Option<GenericFilePumpSelector> {
-    claim_suspended_generic_file_pump_after(0)
-}
-
-pub(super) fn claim_suspended_generic_file_pump_after(
-    floor: u64,
-) -> Option<GenericFilePumpSelector> {
-    let newest = newest_generic_file_pump_after(floor);
+    let newest = newest_generic_file_pump();
     let index = rows().iter().position(|owner| Some(owner.id) == newest);
     let Some(index) = index else {
         trace_generic_file_no_candidate();
@@ -2081,10 +2056,10 @@ pub(super) fn claim_suspended_generic_file_pump_after(
         })
 }
 
-/// The physical top File pump above a callback's captured floor, including an
-/// unready or quarantined row that still fences older work.
-pub(super) fn newest_generic_file_pump_after(floor: u64) -> Option<u64> {
-    rows().iter().filter(|owner| owner.id > floor && pump_occupies(owner))
+/// The physical top File pump, including an unready or quarantined row that still
+/// fences older work.
+fn newest_generic_file_pump() -> Option<u64> {
+    rows().iter().filter(|owner| pump_occupies(owner))
         .map(|owner| owner.id).max()
 }
 
@@ -2115,23 +2090,23 @@ impl GenericFileEntryWaitSelector {
 
 /// A candidate on the physical newest root-owning Hook row, even if its saved
 /// wait now fails the exact retained proof. It selects no native effect.
-pub(super) fn entry_file_wait_candidate_after(floor: u64)
+pub(super) fn entry_file_wait_candidate()
     -> Option<crate::win32k_glue::ServiceWaitYield>
 {
-    let id = newest_generic_file_pump_after(floor)?;
+    let id = newest_generic_file_pump()?;
     let row = rows().iter().find(|row| row.id == id)?;
     if !pump_owns_root(row) { return None; }
     let Some(Payload::PumpSuspended(pump)) = row.payload.as_ref() else { return None; };
     pump.continuation.entry_file_wait_candidate()
 }
 
-/// Select only the newest occupied Hook File row above this callback's floor.
-/// An unselectable or quarantined newer row fences older work. All borrowers
-/// of this read-only row complete before a native effect.
-fn selected_suspended_entry_file_after(floor: u64)
+/// Select only the newest occupied Hook File row. An unselectable or quarantined
+/// newer row fences older work. All borrowers of this read-only row complete before a
+/// native effect.
+fn selected_suspended_entry_file()
     -> Option<(&'static Row, &'static SuspendedFilePumpOwner, ExternalFileIrpPumpKey)>
 {
-    let id = newest_generic_file_pump_after(floor)?;
+    let id = newest_generic_file_pump()?;
     let row = rows().iter().find(|row| row.id == id)?;
     let identity = row.hook_pump?;
     let Some(Payload::PumpSuspended(pump)) = row.payload.as_ref() else { return None; };
@@ -2146,41 +2121,22 @@ fn selected_suspended_entry_file_after(floor: u64)
     Some((row, pump, identity.current_key))
 }
 
-pub(super) unsafe fn parked_entry_file_wait_after(
-    floor: u64,
-) -> Option<crate::win32k_glue::ServiceWaitYield> {
-    let (row, pump, _) = selected_suspended_entry_file_after(floor)?;
+pub(super) unsafe fn parked_entry_file_wait() -> Option<crate::win32k_glue::ServiceWaitYield> {
+    let (row, pump, _) = selected_suspended_entry_file()?;
     let (owner, wait) = pump.continuation.parked_entry_file_service_wait()?;
     owner.matches_suspended(row).then_some(wait)
 }
 
 /// Keep the exact File receive scope even after its retained child's Reply
 /// entered or was ACKed. This receipt cannot authorize sending another Reply.
-pub(super) unsafe fn retained_entry_file_wait_after(
-    floor: u64,
-) -> Option<GenericFileEntryWaitSelector> {
-    let (row, pump, key) = selected_suspended_entry_file_after(floor)?;
+pub(super) unsafe fn retained_entry_file_wait() -> Option<GenericFileEntryWaitSelector> {
+    let (row, pump, key) = selected_suspended_entry_file()?;
     let (owner, parent, parent_reply, wait) = pump.continuation.retained_entry_file_service_wait()?;
     if !owner.matches_suspended(row) { return None; }
     Some(GenericFileEntryWaitSelector {
         row_id: row.id, irp_id: row.irp_id?, key, parent, parent_reply,
         route: wait.route, dispatch: wait.dispatch, reply: wait.reply, token: wait.token,
     })
-}
-
-/// The top Hook File pump is waiting for its first child, with no sealed child
-/// receipt or retryable next Call. Only its own nested source can unblock it.
-pub(super) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
-    let id = newest_generic_file_pump_after(floor)?;
-    let owner = rows().iter().find(|owner| owner.id == id)?;
-    let identity = owner.hook_pump?;
-    let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
-    (owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
-        && owner.recorded_generic_child_ran.is_none()
-        && owner.irp_id.is_some() && owner.authorities.iter().all(|authority| authority.live())
-        && pump.invocation.key() == identity.current_key
-        && !pump.continuation.child_work_ready()
-        && !pump.continuation.retry_without_new_child()).then_some(id)
 }
 
 fn exact_generic_pump(selector: GenericFilePumpSelector) -> bool {
@@ -2339,8 +2295,8 @@ pub(super) fn record_suspended_generic_file_pump_child_step(
     GenericFilePumpDrive::Retained
 }
 
-/// Resume only the already-recorded File child. The root must first settle any queued callback
-/// or newer File pump created by that child; no second child selection occurs here.
+/// Resume only the already-recorded File child. The root must first settle any newer
+/// File pump created by that child; no second child selection occurs here.
 pub(super) unsafe fn redrive_recorded_generic_file_pump(
     selector: GenericFilePumpSelector,
 ) -> GenericFilePumpDrive {
@@ -2382,14 +2338,12 @@ pub(super) unsafe fn redrive_suspended_generic_file_pump(
     }
 }
 
-/// Select an already-sealed File receipt above a parked queue callback's owner floor.
+/// Select an already-sealed File receipt.
 /// The saved ran-child bit stays in the row across a no-effects physical restore retry.
-pub(super) fn recorded_suspended_generic_file_pump_after(
-    floor: u64,
-) -> Option<GenericFilePumpSelector> {
+pub(super) fn recorded_suspended_generic_file_pump() -> Option<GenericFilePumpSelector> {
     rows().iter().filter_map(|owner| {
         let identity = owner.hook_pump?;
-        if owner.id <= floor || owner.flight != Flight::PumpSuspended
+        if owner.flight != Flight::PumpSuspended
             || !owner.hook_pump_claimed || owner.recorded_generic_child_ran.is_none()
             || !owner.authorities.iter().all(|authority| authority.live())
             || newer_pump_fences(owner.id)
@@ -2407,15 +2361,9 @@ pub(super) fn recorded_suspended_generic_file_pump_after(
 
 /// Retry only a sealed child receipt or a certified no-effect restore refusal.
 pub(super) unsafe fn redrive_retryable_generic_file_pump() -> GenericFilePumpDrive {
-    redrive_retryable_generic_file_pump_after(0)
-}
-
-pub(super) unsafe fn redrive_retryable_generic_file_pump_after(
-    floor: u64,
-) -> GenericFilePumpDrive {
     let selected = rows().iter().enumerate().rev().find_map(|(index, owner)| {
         let identity = owner.hook_pump?;
-        if owner.id <= floor || owner.flight != Flight::PumpSuspended
+        if owner.flight != Flight::PumpSuspended
             || owner.primary_device != Some(identity.device)
             || !owner.live_route()
             || newer_pump_fences(owner.id)

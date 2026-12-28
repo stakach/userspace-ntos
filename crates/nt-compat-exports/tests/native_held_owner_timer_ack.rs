@@ -1,4 +1,4 @@
-//! #895: the selected queued wait's timer notification is still a physical ACK only.
+//! #895: a timer notification a held owner's wait receives is a physical ACK only.
 //! Compile the actual notification and ACK bodies with real delivery exclusion and shot
 //! authority. The IRQ/device sink may refuse; no WaitWork or other timer fanout is supplied.
 use std::process::Command;
@@ -26,7 +26,7 @@ fn constant<'a>(source: &'a str, signature: &str) -> &'a str {
     &source[start..end]
 }
 #[test]
-fn actual_queued_notification_ack_never_admits_a_semantic_wait() {
+fn held_owner_notification_ack_never_admits_a_semantic_wait() {
     let mut fixture=String::from(SUPPORT);
     fixture.push_str("\nmod gate {\n");
     fixture.push_str(&GATE[..GATE.find("#[cfg(test)]").unwrap()]);
@@ -42,10 +42,10 @@ fn actual_queued_notification_ack_never_admits_a_semantic_wait() {
     fixture.push_str(constant(BADGE,"pub const TIMER_BADGE:"));fixture.push('\n');
     fixture.push_str(constant(BADGE,"pub const IRQ_BADGE:"));fixture.push('\n');
     fixture.push_str(item(MAIN,"pub(crate) const fn badge_has_delay_timer("));fixture.push('\n');
-    fixture.push_str(item(MAIN,"unsafe fn ack_parked_queued_callback_timer("));fixture.push('\n');
-    fixture.push_str(item(SERVICE,"unsafe fn service_parked_queued_callback_notification("));fixture.push('\n');
+    fixture.push_str(item(MAIN,"unsafe fn ack_held_owner_timer("));fixture.push('\n');
+    fixture.push_str(item(SERVICE,"unsafe fn service_held_owner_notification("));fixture.push('\n');
     fixture.push_str(CASES);
-    let dir=std::env::temp_dir().join(format!("ntos-queued-zw-timer-ack-{}-{}",std::process::id(),
+    let dir=std::env::temp_dir().join(format!("ntos-held-owner-timer-ack-{}-{}",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir(&dir).unwrap();
     let input=dir.join("fixture.rs");let binary=dir.join("fixture-tests");
@@ -54,9 +54,9 @@ fn actual_queued_notification_ack_never_admits_a_semantic_wait() {
         .args(["--edition=2021","--test","-Awarnings"]).arg(input).arg("-o").arg(&binary).output().unwrap();
     let run=compiled.status.success().then(||Command::new(&binary).arg("--test-threads=1").output().unwrap());
     let _=std::fs::remove_dir_all(dir);
-    assert!(compiled.status.success(),"queued timer ACK fixture compile:\n{}",String::from_utf8_lossy(&compiled.stderr));
+    assert!(compiled.status.success(),"held owner timer ACK fixture compile:\n{}",String::from_utf8_lossy(&compiled.stderr));
     let run=run.unwrap();
-    assert!(run.status.success(),"queued timer ACK fixture:\n{}\n{}",String::from_utf8_lossy(&run.stdout),String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(),"held owner timer ACK fixture:\n{}\n{}",String::from_utf8_lossy(&run.stdout),String::from_utf8_lossy(&run.stderr));
 }
 const SUPPORT:&str=r#"
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
@@ -101,10 +101,10 @@ fn events()->Vec<&'static str>{EVENTS.lock().unwrap().clone()}
 "#;
 const CASES:&str=r#"
 #[test]
-fn exact_queued_timer_ack_carries_no_semantic_fanout(){unsafe{
+fn held_owner_timer_ack_carries_no_semantic_fanout(){unsafe{
     for source in [74,9,71] {
         init(source);
-        assert_eq!(service_parked_queued_callback_notification(TIMER_BADGE|IRQ_BADGE|1),Ok(()));
+        assert_eq!(service_held_owner_notification(TIMER_BADGE|IRQ_BADGE|1),Ok(()));
         assert_eq!(events(),vec!["latch","irq","ack"]);
         assert!(!LAST_REARM_AUTHORITY.is_armed());
         assert_eq!(LAST_REARM_AUTHORITY.physical_wake_100ns(),1500);
@@ -116,7 +116,7 @@ fn exact_queued_timer_ack_carries_no_semantic_fanout(){unsafe{
 fn busy_gate_has_no_physical_ack_or_shot_retirement(){unsafe{
     init(74);
     let guard=TIMER_DELIVERY_GATE.try_enter().unwrap();
-    assert_eq!(service_parked_queued_callback_notification(TIMER_BADGE),Err(nt_status::NtStatus::DEVICE_BUSY));
+    assert_eq!(service_held_owner_notification(TIMER_BADGE),Err(nt_status::NtStatus::DEVICE_BUSY));
     assert_eq!(events(),vec!["latch","irq"]);
     assert!(LAST_REARM_AUTHORITY.is_armed());
     assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),0);
@@ -128,7 +128,7 @@ fn busy_gate_has_no_physical_ack_or_shot_retirement(){unsafe{
 fn uncertain_physical_ack_returns_failure_without_an_extra_wait_effect(){unsafe{
     init(74);
     ACK_FAIL.store(true,Ordering::Relaxed);
-    assert_eq!(service_parked_queued_callback_notification(TIMER_BADGE),Err(nt_status::NtStatus(2)));
+    assert_eq!(service_held_owner_notification(TIMER_BADGE),Err(nt_status::NtStatus(2)));
     assert_eq!(events(),vec!["latch","irq","ack"]);
     assert!(!LAST_REARM_AUTHORITY.is_armed());
     assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),1);
@@ -137,7 +137,7 @@ fn uncertain_physical_ack_returns_failure_without_an_extra_wait_effect(){unsafe{
 #[test]
 fn irq_only_does_not_consume_a_timer_shot(){unsafe{
     init(74);
-    assert_eq!(service_parked_queued_callback_notification(IRQ_BADGE|1),Ok(()));
+    assert_eq!(service_held_owner_notification(IRQ_BADGE|1),Ok(()));
     assert_eq!(events(),vec!["latch","irq"]);
     assert!(LAST_REARM_AUTHORITY.is_armed());
     assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),0);

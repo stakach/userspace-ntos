@@ -47,7 +47,6 @@ static RECV_COUNT: AtomicU64 = AtomicU64::new(0);
 static LOCAL_REPLY: AtomicU64 = AtomicU64::new(1);
 
 const ROOT_ADD_DEVICE: u64 = 1;
-const ROOT_QUEUED_CALLBACK: u64 = 2;
 const ROOT_OWNED_FILE: u64 = 4;
 const ROOT_INITIAL_REPLY: u64 = 8;
 const ROOT_ACTIVE_CALLBACK: u64 = 16;
@@ -58,11 +57,10 @@ static ROOT_OWNERS: AtomicU64 = AtomicU64::new(0);
 static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 
-struct Turns { add_device_exclusive: bool, queued_callback_exclusive: bool }
+struct Turns { add_device_exclusive: bool }
 fn parked_turn_snapshot() -> Turns {
     let mask = ROOT_OWNERS.load(Ordering::Relaxed);
-    Turns { add_device_exclusive: mask & ROOT_ADD_DEVICE != 0,
-        queued_callback_exclusive: mask & ROOT_QUEUED_CALLBACK != 0 }
+    Turns { add_device_exclusive: mask & ROOT_ADD_DEVICE != 0 }
 }
 fn pending_device_control_outstanding() -> bool { false }
 fn pending_owned_file_work_outstanding() -> bool {
@@ -190,7 +188,7 @@ fn a_contained_worker_cannot_hide_a_runnable_or_unknown_sibling() {
 fn only_the_ordinary_gate_may_stop_an_all_parked_owner() {
     scenario(vec![State::Waiting { parked: true }, State::Inactive], false,
         0, Turn::Exit, b"wait-all-live-parked");
-    for owner in [ROOT_ADD_DEVICE, ROOT_QUEUED_CALLBACK, ROOT_OWNED_FILE, ROOT_INITIAL_REPLY, ROOT_ACTIVE_CALLBACK, ROOT_KEYED, ROOT_PRE_CAPACITY_FOLD, ROOT_NATIVE_FOLD_ADMISSION] {
+    for owner in [ROOT_ADD_DEVICE, ROOT_OWNED_FILE, ROOT_INITIAL_REPLY, ROOT_ACTIVE_CALLBACK, ROOT_KEYED, ROOT_PRE_CAPACITY_FOLD, ROOT_NATIVE_FOLD_ADMISSION] {
         scenario(vec![State::Waiting { parked: true }, State::Inactive], false,
             owner, Turn::Next, b"");
     }

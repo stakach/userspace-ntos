@@ -754,11 +754,8 @@ unsafe fn backend_resume_scope_available() -> bool {
 /// Ordinary START redrive waits behind younger physical owners and a parked AddDevice.
 /// That turn may resume only its independently checked START prerequisite.
 unsafe fn ordinary_start_fences() -> u64 {
-    let turns = crate::service_sec_image::parked_turn_snapshot();
-    u64::from(crate::driver_launch::unsettled_queued_callback())
-        | (u64::from(turns.queued_callback_exclusive) << 1)
-        | (u64::from(crate::driver_launch::generic_file_pump_unsettled_after(0)) << 2)
-        | (u64::from(turns.add_device_exclusive) << 3)
+    u64::from(crate::driver_launch::generic_file_pump_unsettled())
+        | (u64::from(crate::service_sec_image::parked_turn_snapshot().add_device_exclusive) << 1)
 }
 
 /// The ordinary root pass may have seen a kept row before its provider's next Call was
@@ -884,24 +881,17 @@ fn trace_exact_start_redrive(stage: u64, id: u64, returned: bool) {
             row_state[4] = u64::from(continuation.awaiting_own_wake());
         }
     });
-    let fences = u64::from(unsafe { crate::driver_launch::unsettled_queued_callback() })
-        | (u64::from(crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive) << 1)
-        | (u64::from(crate::driver_launch::generic_file_pump_unsettled_after(0)) << 2);
-    print_str(b"[start-exact-redrive] n/stage/id/returned/row/retryable/ready/kind/own-wake/fences=");
+    let file_fence = u64::from(crate::driver_launch::generic_file_pump_unsettled());
+    print_str(b"[start-exact-redrive] n/stage/id/returned/row/retryable/ready/kind/own-wake/file-fence=");
     for value in [n, stage, id, u64::from(returned), row_state[0], row_state[1],
-        row_state[2], row_state[3], row_state[4], fences] {
+        row_state[2], row_state[3], row_state[4], file_fence] {
         print_u64(value); print_str(b"/");
     }
     print_str(b"\n");
 }
 
 pub(super) unsafe fn exact_start_resume_allowed() -> bool {
-    if !backend_resume_scope_available() { return false; }
-    if crate::driver_launch::unsettled_queued_callback()
-        || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-        || crate::driver_launch::generic_file_pump_unsettled_after(0)
-    { return false; }
-    true
+    backend_resume_scope_available() && !crate::driver_launch::generic_file_pump_unsettled()
 }
 
 unsafe fn resume_claimed_backend(id: u64, parent: KeptBackend) -> bool {

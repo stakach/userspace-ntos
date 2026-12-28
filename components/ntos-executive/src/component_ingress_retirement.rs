@@ -443,7 +443,6 @@ pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
         || crate::writable_fs::volume_owner::owns_volume()
         || crate::service_sec_image::held_settlement_owner().is_some()
         || crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
-        || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
     { return 0; }
     let now = crate::monotonic_time_100ns();
     let mut completed = 0;

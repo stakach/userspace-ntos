@@ -1,9 +1,9 @@
 //! Between-event maintenance of the service loop (issue #382, loop hoist).
 //!
 //! Everything a turn does before it admits an event: the root-turn fences, restoration of a
-//! retained receive boundary, queued-callback and AddDevice root turns, IRQ, timer and
-//! redrive passes, the progress watchdog and durability. It yields the ingress binding the
-//! turn admitted, if any, and the captured native request.
+//! retained receive boundary, the AddDevice root turn, IRQ, timer and redrive passes, the
+//! progress watchdog and durability. It yields the ingress binding the turn admitted, if any,
+//! and the captured native request.
 //!
 //! The text is the loop's, moved verbatim: an exit from the service loop is now a
 //! `Break(Turn::Exit)`, the end of a turn a `Break(Turn::Next)`, and the flow macros are
@@ -28,32 +28,23 @@ pub(crate) const BOOT_MILESTONE_STALL_BUDGET_100NS: u64 = 180 * 10_000_000;
 unsafe fn admit_parked_turn_call(
     lp: &mut LoopState<'_>,
     request: Option<nt_syscall_abi::NativeSyscallRequest>,
-    turn: nt_driver_start::ParkedTurn,
 ) -> ControlFlow<Turn, Maintained> {
     let ingress = match lp.handler.admit_hosted_thread_ingress(lp.msg.badge) {
         Ok(runtime) => Some(runtime),
         Err(_) => return ControlFlow::Break(lp.reject_hosted_ingress()),
     };
     lp.handler.loop_ctx = lp.handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
-    if turn == nt_driver_start::ParkedTurn::QueuedCallback {
-        note_queued_callback_turn_admission(&lp.ingress.parked_turns);
-    }
     ControlFlow::Continue((ingress, request))
 }
 
 /// The stop a settlement that cannot park records, named for the owner whose settlement it
-/// is (#382 S2). A queued callback's awaited child or restore without its exact selector
-/// permit has lost its identity; every other stop is a Blocked settlement.
-fn unsettled_stop(owner: nt_driver_start::ParkedTurn, settlement: ConnectPumpSettlement) -> &'static [u8] {
+/// is (#382 S2).
+fn unsettled_stop(owner: nt_driver_start::ParkedTurn) -> &'static [u8] {
     use nt_driver_start::ParkedTurn as Owner;
-    use ConnectPumpSettlement as S;
-    match (owner, settlement) {
-        (Owner::QueuedCallback, S::AwaitingLocalChild | S::RetryableRestore) =>
-            b"queued-callback-owner",
-        (Owner::QueuedCallback, _) => b"queued-callback-unsettled",
-        (Owner::FilePump, _) => b"file-pump-unsettled",
-        (Owner::ConnectPump, _) => b"connect-pump-unsettled",
-        (Owner::AddDevice, _) => b"add-device-unsettled",
+    match owner {
+        Owner::FilePump => b"file-pump-unsettled",
+        Owner::ConnectPump => b"connect-pump-unsettled",
+        Owner::AddDevice => b"add-device-unsettled",
     }
 }
 
@@ -69,13 +60,12 @@ fn settlement_fault(
     ControlFlow::Break(Turn::Exit)
 }
 
-/// A root settlement that did not settle (#382 S2). A retained owner, or an awaited local child
-/// or retryable restore, still holds its Reply and waits for its next root event, so the pass
-/// parks on that event and lets through only a Call the held owner admits. A queued callback
-/// parks its own under its exact selector permit; a File or CONNECT pump's own parks as a held
-/// owner, whose receive compares the child decision's inputs (#382 S3d). No later provider
-/// enters in this pass. `owner` names the settlement; a refusal stops the loop under that
-/// owner's reason.
+/// A root settlement that did not settle (#382 S2). A retained owner, or one that awaits a
+/// local child, still holds its Reply and waits for its next root event, so the pass parks on
+/// that event and lets through only a Call the held owner admits. A File or CONNECT pump holds
+/// only its own row, and its receive compares the child decision's inputs (#382 S3d). No later
+/// provider enters in this pass. `owner` names the settlement; a refusal stops the loop under
+/// that owner's reason.
 #[track_caller]
 unsafe fn park_unsettled(
     lp: &mut LoopState<'_>,
@@ -87,34 +77,21 @@ unsafe fn park_unsettled(
     let nt_handler = &mut *lp.handler;
     let park = match settlement {
         ConnectPumpSettlement::Settled => unreachable!("a settled pass never parks"),
-        ConnectPumpSettlement::Retained => wait_retained_settlement(
-            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
-        ),
-        // The queued callback that owns it parks it under its exact selector permit.
-        ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
-            if ParkedRootQueuedCallbackPermit::retained().is_some() =>
-            park_queued_callback_root_receive(
-                &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
-            ),
-        // A pump's own holds only its own row: it waits as a held owner.
-        ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
-            if owner.parks_own_child() =>
+        ConnectPumpSettlement::Retained | ConnectPumpSettlement::AwaitingLocalChild =>
             wait_retained_settlement(
-                &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed, false,
+                &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, root_event_consumed,
             ),
-        ConnectPumpSettlement::AwaitingLocalChild | ConnectPumpSettlement::RetryableRestore
-        | ConnectPumpSettlement::Blocked => {
+        ConnectPumpSettlement::Blocked => {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
-            lp.exit.record(unsettled_stop(owner, settlement));
+            lp.exit.record(unsettled_stop(owner));
             return ControlFlow::Break(Turn::Exit);
         }
         ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
     };
     match park {
-        QueuedCallbackPark::Retry => unreachable!("a pass-level park never retries"),
-        QueuedCallbackPark::Turn(turn) => ControlFlow::Break(turn),
-        QueuedCallbackPark::Admit(turn) => admit_parked_turn_call(lp, request, turn),
+        ParkOutcome::Turn(turn) => ControlFlow::Break(turn),
+        ParkOutcome::Admit => admit_parked_turn_call(lp, request),
     }
 }
 
@@ -227,33 +204,26 @@ pub(super) unsafe fn maintain(
         crate::ipc_message::preserving_received(|| {
             // Restores no continuation kept are root-owned (#333); retry them before admitting work.
             drain_root_restores();
-            let queued_callback_fences_providers = parked_turn_snapshot().queued_callback_exclusive
-                || crate::driver_launch::unsettled_queued_callback();
             // A dependent service has already parked its Reply before publishing a queued worker.
             // Start at most one worker here, on the outer root turn, after old root restores and
             // before a new event is admitted. A selected child must settle before this startup pump.
-            if !queued_callback_fences_providers
-                && !parked_turn_snapshot().add_device_exclusive
+            if !parked_turn_snapshot().add_device_exclusive
                 && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
             {
                 crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
             }
             #[cfg(not(feature = "mup-provider-kernel-only"))]
-            if !queued_callback_fences_providers {
-                service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
-            }
-            if !queued_callback_fences_providers {
-                hosted_spawn_uncertainty::redrive(&mut nt_handler);
-                // An exit callback still running in its provider continues here, at a root
-                // boundary, as does a ticket no earlier turn could enter (#420).
-                crate::process_terminal_receipt::drain_hosted_process_exit_notifications(&mut *nt_handler);
-                // Driver ZwTerminateProcess already applied Ps policy; reclaim its mechanisms here.
-                for (pi, identity) in crate::provider_process_termination::take() {
-                    if nt_handler.capture_process_identity(pi as usize) == Some(identity) {
-                        super::loop_process_termination::teardown_remote_process(
-                            &mut *nt_handler, pi,
-                        );
-                    }
+            service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
+            hosted_spawn_uncertainty::redrive(&mut nt_handler);
+            // An exit callback still running in its provider continues here, at a root
+            // boundary, as does a ticket no earlier turn could enter (#420).
+            crate::process_terminal_receipt::drain_hosted_process_exit_notifications(&mut *nt_handler);
+            // Driver ZwTerminateProcess already applied Ps policy; reclaim its mechanisms here.
+            for (pi, identity) in crate::provider_process_termination::take() {
+                if nt_handler.capture_process_identity(pi as usize) == Some(identity) {
+                    super::loop_process_termination::teardown_remote_process(
+                        &mut *nt_handler, pi,
+                    );
                 }
             }
         });
@@ -439,8 +409,6 @@ pub(super) unsafe fn maintain(
         && lp.ingress.parked_turns.add_device().is_none()
         && !parked_turn_snapshot().add_device_exclusive
     {
-        // A parked queued-callback turn admits the NtCallbackReturn Call itself (#382), so it
-        // no longer holds back the same return deferred earlier.
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         drain_deferred_user_callback_returns(&mut nt_handler, CallbackDrain::BetweenEvents, procs);
     }
@@ -531,55 +499,6 @@ pub(super) unsafe fn maintain(
     }
     let mut add_device_service_steps = 0;
     let mut add_device_scheduler_attempted = false;
-    if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
-        && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
-    {
-        if lp.ingress.parked_turns.queued_callback_top().is_none() {
-            trace_queued_callback_notification_refusal(
-                b"missing-turn", lp.ingress.parked_turns.queued_callbacks());
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-missing-turn");
-            return ControlFlow::Break(Turn::Exit);
-        }
-        let Some(selector) = queued_callback_notification_owner(&mut lp.ingress.parked_turns) else {
-            trace_queued_callback_notification_refusal(
-                b"witness-mismatch", lp.ingress.parked_turns.queued_callbacks());
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-witness-mismatch");
-            return ControlFlow::Break(Turn::Exit);
-        };
-        let consumed_before = root_event_consumed;
-        // The turn has no deadline: the notification is serviced and the pass continues.
-        if service_parked_queued_callback_notification(lp.msg.badge).is_err() {
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-notification");
-            return ControlFlow::Break(Turn::Exit);
-        }
-        let Some(permit) = lp.ingress.parked_turns
-            .refresh_queued_callback_after_notification(selector)
-        else {
-            trace_queued_callback_notification_refusal(
-                b"owner-changed", lp.ingress.parked_turns.queued_callbacks());
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-arrival-owner-changed");
-            return ControlFlow::Break(Turn::Exit);
-        };
-        if !crate::driver_launch::record_queued_callback_notification(permit.0) {
-            trace_queued_callback_notification_refusal(
-                b"credit-refused", lp.ingress.parked_turns.queued_callbacks());
-            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-arrival-credit-refused");
-            return ControlFlow::Break(Turn::Exit);
-        }
-        root_event_consumed = true;
-        crate::driver_launch::trace_pre_serviced_queued_notification(
-            permit.0, lp.msg.badge, rescan, consumed_before, root_event_consumed);
-    }
     if lp.ingress.parked_turns.add_device().is_some() && !root_event_consumed {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if let Err(status) = service_parked_add_device_notification(lp.msg.badge) {
@@ -592,84 +511,15 @@ pub(super) unsafe fn maintain(
         }
     }
     let mut start_child_steps = 0;
-    'queued_callback_settlement: loop {
+    'root_settlement: loop {
         if lp.ingress.parked_turns.add_device().is_none() {
             lp.ingress.root_start_prerequisite = None;
         }
-        // A callback reached by the preceding AddDevice child owns a nested physical
-        // Reply. Settle it before running another AddDevice child or resuming the batch.
         {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             crate::driver_launch::hosted_work_item_workers::provide_workers();
         }
-        let callback_settlement = {
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            settle_queued_callbacks()
-        };
-        match callback_settlement {
-            ConnectPumpSettlement::Settled => {
-                if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"queued-callback-settle");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            }
-            ConnectPumpSettlement::AwaitingLocalChild => {
-                if lp.ingress.parked_turns.add_device().is_none() {
-                    match park_queued_callback_root_receive(
-                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                    ) {
-                        QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                        QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                            lp, native_ingress_request, turn),
-                    };
-                }
-                lp.ingress.parked_turns.observe_park();
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"add-device-child-receive");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-                let received = receive(
-                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
-                )?;
-                (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
-                return ControlFlow::Break(Turn::Next);
-            }
-            ConnectPumpSettlement::RetryableRestore => {
-                match park_queued_callback_root_receive(
-                    &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                ) {
-                    QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                        lp, native_ingress_request, turn),
-                };
-            }
-            // Retained waits for the next root event; only Blocked exits.
-            ConnectPumpSettlement::Retained => {
-                match wait_retained_settlement(
-                    &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                ) {
-                    QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                        lp, native_ingress_request, turn),
-                };
-            }
-            // An uncertain child quarantines its own queue row and settles (#628). Blocked
-            // remains only for a queue or File owner whose exact identity no longer holds.
-            ConnectPumpSettlement::Blocked => {
-                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                lp.exit.stop_ssn = 0;
-                lp.exit.record(b"queued-callback-blocked");
-                return ControlFlow::Break(Turn::Exit);
-            }
-            ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
-        }
+        begin_settlement_pass();
         // A retained START may have a ready File child even while a different AddDevice
         // row is ready. Run that child at the flat root before entering a new AddDevice
         // provider, which can park this turn before the later maintenance pass (#494).
@@ -678,13 +528,10 @@ pub(super) unsafe fn maintain(
             RootAddDeviceOwner::PnpRebalance(owner) => (2, owner),
         });
         let add_device_exclusive = parked_turn_snapshot().add_device_exclusive;
-        let queued_callback_exclusive = parked_turn_snapshot().queued_callback_exclusive;
-        let queued_callback_unsettled = crate::driver_launch::unsettled_queued_callback();
-        let generic_file_unsettled = crate::driver_launch::generic_file_pump_unsettled_after(0);
+        let generic_file_unsettled = crate::driver_launch::generic_file_pump_unsettled();
         let hook_source_unsettled = crate::driver_launch::hook_source_unsettled();
         crate::driver_launch::trace_start_child_selector_gate(
             start_child_steps, local_add_device, add_device_exclusive,
-            queued_callback_exclusive, queued_callback_unsettled,
             generic_file_unsettled, hook_source_unsettled,
         );
         // A certified no-entry AddDevice child may have transferred its receipt
@@ -706,8 +553,6 @@ pub(super) unsafe fn maintain(
             }
         });
         if start_child_steps < 64
-            && !queued_callback_exclusive
-            && !queued_callback_unsettled
             && !generic_file_unsettled
             && !hook_source_unsettled
         {
@@ -744,69 +589,17 @@ pub(super) unsafe fn maintain(
             }
             if ran_start_child {
                 start_child_steps += 1;
-                match settle_queued_callbacks() {
-                    ConnectPumpSettlement::Settled => {
-                        if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
-                            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                            lp.exit.stop_ssn = 0;
-                            lp.exit.record(b"start-child-callback-settle");
-                            return ControlFlow::Break(Turn::Exit);
-                        }
-                    }
-                    ConnectPumpSettlement::AwaitingLocalChild
-                    | ConnectPumpSettlement::RetryableRestore => {
-                        match park_queued_callback_root_receive(
-                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, true,
-                        ) {
-                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                                lp, native_ingress_request, turn),
-                        }
-                    }
-                    ConnectPumpSettlement::Retained => {
-                        match wait_retained_settlement(
-                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, true,
-                        ) {
-                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                                lp, native_ingress_request, turn),
-                        }
-                    }
-                    ConnectPumpSettlement::Blocked => {
-                        lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                        lp.exit.stop_ssn = 0;
-                        lp.exit.record(b"start-child-callback-blocked");
-                        return ControlFlow::Break(Turn::Exit);
-                    }
-                    ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
-                }
                 match settle_suspended_file_pumps() {
-                    ConnectPumpSettlement::Settled => continue 'queued_callback_settlement,
+                    ConnectPumpSettlement::Settled => continue 'root_settlement,
                     ConnectPumpSettlement::AwaitingLocalChild
-                    | ConnectPumpSettlement::RetryableRestore => {
+                    | ConnectPumpSettlement::Retained => {
                         match wait_retained_settlement(
                             &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, true,
+                            &mut root_event_consumed,
                         ) {
-                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                                lp, native_ingress_request, turn),
-                        }
-                    }
-                    ConnectPumpSettlement::Retained => {
-                        match wait_retained_settlement(
-                            &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                            &mut root_event_consumed, true,
-                        ) {
-                            QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                            QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                            QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                                lp, native_ingress_request, turn),
+                            ParkOutcome::Turn(turn) => return ControlFlow::Break(turn),
+                            ParkOutcome::Admit => return admit_parked_turn_call(
+                                lp, native_ingress_request),
                         }
                     }
                     ConnectPumpSettlement::Blocked => {
@@ -826,15 +619,13 @@ pub(super) unsafe fn maintain(
             if lp.ingress.parked_turns.add_device().is_some() {
                 lp.ingress.parked_turns.note_budget_remaining();
             }
-            break 'queued_callback_settlement;
+            break 'root_settlement;
         }
         // The prior START child deposit can make its kept parent retryable. Resume that
         // parent before a fresh AddDevice parks this root turn; a real return wakes the
         // ordinary I/O redrive below, where its exact ticket is collected once (#494).
         if local_add_device.is_none()
             && !add_device_exclusive
-            && !queued_callback_exclusive
-            && !queued_callback_unsettled
             && !generic_file_unsettled
             && !hook_source_unsettled
             && crate::driver_launch::pending_start_parent_retryable()
@@ -843,16 +634,16 @@ pub(super) unsafe fn maintain(
             // pass. Recheck it within this turn's finite budget before yielding (#494).
             let _ = crate::driver_launch::drive_kept_pumps();
             if start_child_steps < 64 && crate::driver_launch::pending_start_child_ready() {
-                continue 'queued_callback_settlement;
+                continue 'root_settlement;
             }
             // A zero return can also leave an exact parent kept after a no-effect restore
             // refusal. Yield this root pass rather than admitting AddDevice over it.
-            break 'queued_callback_settlement;
+            break 'root_settlement;
         }
         // A hung AddDevice holds every PnP device action (#382 S4f): no AddDevice child
         // step and no new AddDevice. Non-PnP maintenance continues below.
         if nt_handler.pnp_freeze.is_some() {
-            break 'queued_callback_settlement;
+            break 'root_settlement;
         }
         let selected = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
@@ -920,7 +711,7 @@ pub(super) unsafe fn maintain(
             ) {
                 // Only the matching START ticket was resumed. The AddDevice batch still
                 // waits on its original lane epoch; take a new root selection shot.
-                Ok(true) => continue 'queued_callback_settlement,
+                Ok(true) => continue 'root_settlement,
                 Ok(false) => {}
                 // Nothing selectable yet: the batch keeps the refusal for its next drive.
                 Err(refusal) => retain_root_add_device_refusal(
@@ -932,46 +723,8 @@ pub(super) unsafe fn maintain(
         // park receives the next event: a guard alive across a receive writes the old message
         // back over the new one (#783).
         let still_parked = {
-            match crate::ipc_message::preserving_received(|| settle_queued_callbacks()) {
-                ConnectPumpSettlement::Settled => {}
-                ConnectPumpSettlement::AwaitingLocalChild => {
-                    awaiting_connect_child = true;
-                }
-                ConnectPumpSettlement::RetryableRestore => {
-                    match park_queued_callback_root_receive(
-                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                    ) {
-                        QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                        QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                            lp, native_ingress_request, turn),
-                    };
-                }
-                // Retained waits for the next root event; only Blocked exits.
-                ConnectPumpSettlement::Retained => {
-                    match wait_retained_settlement(
-                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                    ) {
-                        QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                        QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                            lp, native_ingress_request, turn),
-                    };
-                }
-                ConnectPumpSettlement::Blocked => {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"add-device-connect-blocked");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-                ConnectPumpSettlement::Fault(fault) => return settlement_fault(&mut lp.exit, fault),
-            }
-            match if awaiting_connect_child {
-                ConnectPumpSettlement::AwaitingLocalChild
-            } else {
-                // This exclusive root path skips the ordinary redrives.
-                crate::ipc_message::preserving_received(|| settle_parked_add_device_children())
-            } {
+            // This exclusive root path skips the ordinary redrives.
+            match crate::ipc_message::preserving_received(|| settle_parked_add_device_children()) {
                 ConnectPumpSettlement::Settled => {
                     crate::ipc_message::preserving_received(||
                         redrive_flat_root_add_device_selected(&mut nt_handler, reservation));
@@ -984,25 +737,14 @@ pub(super) unsafe fn maintain(
                     awaiting_connect_child = true;
                     true
                 }
-                ConnectPumpSettlement::RetryableRestore => {
-                    match park_queued_callback_root_receive(
-                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
-                    ) {
-                        QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                        QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                            lp, native_ingress_request, turn),
-                    };
-                }
                 // Retained waits for the next root event; only Blocked exits.
                 ConnectPumpSettlement::Retained => {
                     match wait_retained_settlement(
-                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed, true,
+                        &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit, &mut root_event_consumed,
                     ) {
-                        QueuedCallbackPark::Retry => continue 'queued_callback_settlement,
-                        QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                        QueuedCallbackPark::Admit(turn) => return admit_parked_turn_call(
-                            lp, native_ingress_request, turn),
+                        ParkOutcome::Turn(turn) => return ControlFlow::Break(turn),
+                        ParkOutcome::Admit => return admit_parked_turn_call(
+                            lp, native_ingress_request),
                     };
                 }
                 ConnectPumpSettlement::Blocked => {
@@ -1034,14 +776,14 @@ pub(super) unsafe fn maintain(
                 let provider_progress = sample.is_some()
                     && crate::spawn_hosts::service_parked_provider_progress();
                 let worked = provider_progress || sample.is_some_and(|sample| !sample.is_empty());
-                let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
-                    sample.is_some(), false, worked, !add_device_scheduler_attempted,
+                let advanced = nt_component_suspension::root_service_epoch_advances(
+                    sample.is_some(), worked, !add_device_scheduler_attempted,
                 );
                 add_device_scheduler_attempted = true;
                 add_device_service_steps += 1;
                 if advanced {
                     crate::driver_launch::note_root_scheduler_service();
-                    continue 'queued_callback_settlement;
+                    continue 'root_settlement;
                 }
             }
         }
@@ -1059,7 +801,7 @@ pub(super) unsafe fn maintain(
                 // Only the independently authenticated reserve holder may progress.
                 // This pass does not pay a member's scheduler debt or replay its parent.
                 if crate::spawn_hosts::service_parked_background_holder(holder_scope) {
-                    continue 'queued_callback_settlement;
+                    continue 'root_settlement;
                 }
             }
         }
@@ -1166,7 +908,7 @@ pub(super) unsafe fn maintain(
             // Reply, banks and lane. Only the root's ordinary Call deferrals apply.
             match parked_turn_call(&lp.msg, nt_driver_start::ParkedTurn::AddDevice) {
                 nt_driver_start::ParkedTurnCall::Admit => return admit_parked_turn_call(
-                    lp, native_ingress_request, nt_driver_start::ParkedTurn::AddDevice),
+                    lp, native_ingress_request),
                 // Its ingress row delivers it again once that gate clears.
                 nt_driver_start::ParkedTurnCall::Defer =>
                     return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
@@ -1191,7 +933,6 @@ pub(super) unsafe fn maintain(
     // Import that exact child before any ordinary provider redrive in this event.
     if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if root_event_consumed && !parked_turn_snapshot().add_device_exclusive
-            && !parked_turn_snapshot().queued_callback_exclusive
             && !delay_timer_rearm(&nt_handler).owner_available()
         {
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -1201,12 +942,7 @@ pub(super) unsafe fn maintain(
         }
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
             if !root_event_consumed {
-                let notification = if parked_turn_snapshot().queued_callback_exclusive {
-                    service_parked_queued_callback_notification(lp.msg.badge)
-                } else {
-                    service_parked_add_device_notification(lp.msg.badge)
-                };
-                if let Err(status) = notification {
+                if let Err(status) = service_parked_add_device_notification(lp.msg.badge) {
                     lp.exit.stop = status.raw() as u32 as u64;
                     lp.exit.stop_ssn = 0;
                     lp.exit.record(b"receive-child-notification");
@@ -1214,30 +950,8 @@ pub(super) unsafe fn maintain(
                 }
             }
         } else if !root_event_consumed {
-            let reply = local().reply_main_slot.load(Ordering::Relaxed);
-            let selected_callback_child = parked_turn_snapshot().queued_callback_exclusive
-                && hosted_ingress_binding(lp.msg.badge).is_some_and(|binding|
-                    crate::spawn_hosts::shared_ingress::owner::runtime::
-                        receive_child_is_current(binding, reply));
-            if selected_callback_child {
-                let Some(permit) = ParkedRootQueuedCallbackPermit::retained() else {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"queued-callback-child-owner");
-                    return ControlFlow::Break(Turn::Exit);
-                };
-                if crate::spawn_hosts::shared_ingress::owner::runtime::
-                    defer_hosted_delivery_for_queued_callback(reply, lp.msg.badge, &permit).is_err()
-                {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"queued-callback-child-defer");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            } else {
-                return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                    b"receive-child-current-defer", None)?;
-            }
+            return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                b"receive-child-current-defer", None)?;
         }
         let received = receive(
             &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
@@ -1245,7 +959,7 @@ pub(super) unsafe fn maintain(
         (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
         return ControlFlow::Break(Turn::Next);
     }
-    // A deferred START is due once the turn that held it has ended (#658, #850). Redrive it
+    // A deferred START is due once the turn that held it has ended (#658). Redrive it
     // now: the event that ended the turn may be the last one before an idle receive.
     if take_deferred_start_wake(&lp.ingress.parked_turns) {
         let _ = pump_hosted_io_and_redrive_driver_starts(
@@ -1354,23 +1068,6 @@ pub(super) unsafe fn maintain(
             ConnectPumpSettlement::Settled => {}
             other => break 'provider_redrives Some((
                 other, nt_driver_start::ParkedTurn::ConnectPump,
-            )),
-        }
-        // A work-queue callback can outlive its invoking provider frame. Reconcile
-        // its exact Reply before a fresh Hook source may enter native code.
-        let queue_settlement = settle_queued_callbacks();
-        trace_connect_root_checkpoint(3, Some(&queue_settlement));
-        match queue_settlement {
-            ConnectPumpSettlement::Settled => {
-                if !settle_parked_queued_callback_turn(&mut lp.ingress.parked_turns) {
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"queued-callback-settle");
-                    return ControlFlow::Break(Turn::Exit);
-                }
-            }
-            other => break 'provider_redrives Some((
-                other, nt_driver_start::ParkedTurn::QueuedCallback,
             )),
         }
         trace_connect_root_checkpoint(4, None);
@@ -1841,13 +1538,10 @@ pub(super) unsafe fn maintain(
                 let mut root_event_consumed = call;
                 match wait_retained_settlement(
                     &mut lp.msg, &mut lp.ingress, nt_handler, &mut lp.exit,
-                    &mut root_event_consumed, false,
+                    &mut root_event_consumed,
                 ) {
-                    QueuedCallbackPark::Retry | QueuedCallbackPark::Turn(Turn::Next) => {
-                        return ControlFlow::Break(Turn::Next);
-                    }
-                    QueuedCallbackPark::Turn(turn) => return ControlFlow::Break(turn),
-                    QueuedCallbackPark::Admit(_) => unreachable!("the returned Call was consumed"),
+                    ParkOutcome::Turn(turn) => return ControlFlow::Break(turn),
+                    ParkOutcome::Admit => unreachable!("the returned Call was consumed"),
                 }
             }
             Action::SettleFirst => unreachable!("receive_child_root_action settles first"),

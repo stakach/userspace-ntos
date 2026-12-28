@@ -27,7 +27,7 @@ fn every_turn_runs_the_add_device_pass_before_its_event() {
 
 #[test]
 fn the_add_device_pass_redrives_its_parent_before_the_parked_receive() {
-    let pass = MAINTENANCE.split_once("'queued_callback_settlement: loop {")
+    let pass = MAINTENANCE.split_once("'root_settlement: loop {")
         .expect("AddDevice pass").1;
     let redrive = pass.find("redrive_flat_root_add_device_selected(&mut nt_handler, reservation)")
         .expect("the selected parent is retried in the pass");

@@ -9,7 +9,7 @@ const MAINT: &str = include_str!("../../../components/ntos-executive/src/executo
 const BLOCK: &str = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
 const PROGRESS: &str = include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
 const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
-const EPOCH: &str = include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs");
+const EPOCH: &str = include_str!("../../nt-component-suspension/src/root_service.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     let start = source.find(start).unwrap_or_else(|| panic!("missing {start}"));
@@ -40,7 +40,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
     let holder = between(PROGRESS,
         "if crate::driver_launch::mounted_native_background_holder_ready(scope) {",
         "\n    NestedRootProgress::Idle");
-    let epoch = block(EPOCH, "pub const fn queued_callback_service_epoch_advances(");
+    let epoch = block(EPOCH, "pub const fn root_service_epoch_advances(");
     let wrapper = block(SPAWN, "pub(crate) unsafe fn service_parked_background_holder(");
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let policy = crates.join("nt-driver-start/src/add_device_root_policy.rs");
@@ -52,9 +52,9 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
          unsafe fn run_pass(nt_handler: Handler, awaiting_connect_child: bool,\n\
             mut add_device_service_steps: usize) -> bool {{\n\
          let reservation = 7; let mut lp = LoopState::default(); let still_parked = nt_handler.exact;\n\
-         let ran_child = false; let mut add_device_scheduler_attempted = false;\n'queued_callback_settlement: loop {{\n{branch}\n\
+         let ran_child = false; let mut add_device_scheduler_attempted = false;\n'root_settlement: loop {{\n{branch}\n\
          return false;\n}}\n}}\n{CASES}"
-    ).replace("continue 'queued_callback_settlement;", "return true;")
+    ).replace("continue 'root_settlement;", "return true;")
         .replace("// ROOT_HOLDER_WRAPPER", wrapper);
     let dir = std::env::temp_dir().join(format!("nt-add-device-batch-holder-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

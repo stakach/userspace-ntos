@@ -13,23 +13,10 @@
 pub enum ParkedTurn {
     /// A devnode's AddDevice awaits a nested child.
     AddDevice,
-    /// A queued work-item callback awaits a nested child or a restore.
-    QueuedCallback,
     /// A port CONNECT pump holds its provider parent and Reply (#382 S2).
     ConnectPump,
     /// A Hook or generic File pump holds its File owner's physical command (#382 S2).
     FilePump,
-}
-
-impl ParkedTurn {
-    /// Whether this owner's own awaited local child or retryable restore parks the root as a
-    /// held owner (#382 S3d). A File or CONNECT pump holds only its own row, and the root's
-    /// receive compares its child decision's inputs while it is held. A queued callback parks
-    /// its own only under its exact selector permit: without one its identity is lost, which
-    /// is its queue owner's to contain (#382 S3a). An AddDevice turn parks through its own turn.
-    pub const fn parks_own_child(self) -> bool {
-        matches!(self, Self::FilePump | Self::ConnectPump)
-    }
 }
 
 /// What a parked turn does with an unexecuted Call it received.
@@ -49,7 +36,7 @@ pub enum ParkedTurnCall {
 /// than the root does for every Call. A Call aimed at the held provider is refused by that
 /// provider's own lane admission (`LaneNotIdle`) with no effect, not by this policy.
 ///
-/// A held queued callback, CONNECT pump or File pump returns its selected Receive child to
+/// A held CONNECT pump or File pump returns its selected Receive child to
 /// its row as a handback: no settlement runs that child. The root's very next receive
 /// re-imports it, and the next pass, which skips every settlement while a Receive child is
 /// pending, admits it alone. An AddDevice turn admits its child directly (#420).

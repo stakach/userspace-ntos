@@ -45,10 +45,12 @@ fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
     &source[start..end]
 }
 
-fn last_pattern_name(pattern: &syn::Pat) -> Option<String> {
+/// Whether the arm's pattern names this settlement, alone or beside another.
+fn pattern_names(pattern: &syn::Pat, name: &str) -> bool {
     match pattern {
-        syn::Pat::Path(path) => path.path.segments.last().map(|name| name.ident.to_string()),
-        _ => None,
+        syn::Pat::Path(path) => path.path.segments.last().is_some_and(|last| last.ident == name),
+        syn::Pat::Or(either) => either.cases.iter().any(|case| pattern_names(case, name)),
+        _ => false,
     }
 }
 
@@ -89,11 +91,11 @@ impl<'ast> Visit<'ast> for RootLoop<'ast> {
         if loop_expr
             .label
             .as_ref()
-            .is_some_and(|label| label.name.ident == "queued_callback_settlement")
+            .is_some_and(|label| label.name.ident == "root_settlement")
         {
             assert!(
                 self.0.is_none(),
-                "one callback/AddDevice root ordering boundary"
+                "one root ordering boundary"
             );
             self.0 = Some(loop_expr);
         }
@@ -104,7 +106,7 @@ impl<'ast> Visit<'ast> for RootLoop<'ast> {
 fn root_loop<'ast>(maintenance: &'ast syn::ItemFn) -> &'ast syn::ExprLoop {
     let mut finder = RootLoop(None);
     finder.visit_item_fn(maintenance);
-    finder.0.expect("callback/AddDevice root settlement loop")
+    finder.0.expect("root settlement loop")
 }
 
 struct RootLoopParent<'ast>(Option<(&'ast syn::Block, usize)>);
@@ -114,9 +116,9 @@ impl<'ast> Visit<'ast> for RootLoopParent<'ast> {
         for (index, statement) in block.stmts.iter().enumerate() {
             if matches!(statement, syn::Stmt::Expr(syn::Expr::Loop(loop_expr), _)
                 if loop_expr.label.as_ref().is_some_and(|label|
-                    label.name.ident == "queued_callback_settlement"))
+                    label.name.ident == "root_settlement"))
             {
-                assert!(self.0.is_none(), "one callback settlement root loop");
+                assert!(self.0.is_none(), "one root settlement loop");
                 self.0 = Some((block, index));
             }
         }
@@ -207,7 +209,7 @@ impl<'ast> Visit<'ast> for LabelledContinues {
         if expression
             .label
             .as_ref()
-            .is_some_and(|label| label.ident == "queued_callback_settlement")
+            .is_some_and(|label| label.ident == "root_settlement")
         {
             self.0 += 1;
         }
@@ -216,7 +218,7 @@ impl<'ast> Visit<'ast> for LabelledContinues {
 }
 
 #[test]
-fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admission() {
+fn ready_start_child_runs_before_new_add_device_admission() {
     let maintenance = native_function(MAINTENANCE, "pub(super) unsafe fn maintain(");
     let root = root_loop(&maintenance);
     let positions = |name: &str| {
@@ -233,27 +235,25 @@ fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admiss
             .collect::<Vec<_>>()
     };
 
-    let callback = positions("settle_queued_callbacks")[0];
     let start = positions("run_one_pending_start_child_step");
     let add_device_child = positions("run_one_pending_add_device_child_step")[0];
     let fresh_add_device = positions("ready_flat_root_add_device")[0];
     assert_eq!(
         start.len(),
         1,
-        "one root child step per callback settlement pass"
+        "one root child step per settlement pass"
     );
-    assert!(callback < start[0] && start[0] < add_device_child
+    assert!(start[0] < add_device_child
         && add_device_child < fresh_add_device,
-        "a ready retained START must run after callback settlement and before the root can park on a new AddDevice turn");
+        "a ready retained START must run before the root can park on a new AddDevice turn");
 
-    // The child may create a younger callback or File owner. Those must settle before this
-    // loop admits a new AddDevice row or allows the START parent to resume.
+    // The child may create a younger File owner. It must settle before this loop
+    // admits a new AddDevice row or allows the START parent to resume.
     let child_statement = calls_in_stmt(&root.body.stmts[start[0]]);
-    assert!(child_statement.contains(&"settle_queued_callbacks".to_string()));
     assert!(child_statement.contains(&"settle_suspended_file_pumps".to_string()));
     let earlier_calls = root.body.stmts[..start[0]]
         .iter().flat_map(calls_in_stmt).collect::<Vec<_>>();
-    assert!(earlier_calls.contains(&"generic_file_pump_unsettled_after".to_string()));
+    assert!(earlier_calls.contains(&"generic_file_pump_unsettled".to_string()));
     assert!(earlier_calls.contains(&"hook_source_unsettled".to_string()));
     let mut selector_paths = Paths::default();
     selector_paths.visit_stmt(&root.body.stmts[start[0]]);
@@ -269,7 +269,7 @@ fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admiss
             .filter(|name| *name == "run_one_pending_start_child_step")
             .count(),
         1,
-        "moving the START selector to the callback boundary must not leave a second late step"
+        "the START selector at the settlement boundary must not leave a second late step"
     );
 
     let mut file_matches = FileSettlementMatches::default();
@@ -282,7 +282,7 @@ fn ready_start_child_runs_after_callback_settlement_before_new_add_device_admiss
     let retained = file_matches.0[0]
         .arms
         .iter()
-        .find(|arm| last_pattern_name(&arm.pat).as_deref() == Some("Retained"))
+        .find(|arm| pattern_names(&arm.pat, "Retained"))
         .expect("Retained File settlement must have an explicit branch");
     let mut retained_calls = Calls::default();
     retained_calls.visit_expr(&retained.body);
@@ -367,7 +367,7 @@ fn additional_ready_start_children_are_drained_with_a_finite_budget_before_add_d
             settlement
                 .arms
                 .iter()
-                .find(|arm| last_pattern_name(&arm.pat).as_deref() == Some("Settled"))
+                .find(|arm| pattern_names(&arm.pat, "Settled"))
         })
         .expect("selected START child File settlement needs a Settled branch");
     let mut retry = LabelledContinues(0);
@@ -434,7 +434,7 @@ fn retryable_start_parent_yields_root_even_when_redrive_returns_zero() {
     let yield_root = parent.then_branch.stmts.iter().position(|statement| {
         matches!(statement, syn::Stmt::Expr(syn::Expr::Break(exit), _)
             if exit.label.as_ref().is_some_and(|label|
-                label.ident == "queued_callback_settlement"))
+                label.ident == "root_settlement"))
     }).expect("yield the root turn after redrive, including a zero-progress attempt");
     assert!(drive < yield_root,
         "the bounded redrive must run before yielding without admitting AddDevice");

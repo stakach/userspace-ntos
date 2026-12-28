@@ -18,8 +18,6 @@ pub(crate) enum ReceiveScope {
     /// An executor receive that holds a parked turn or a pending child.
     HeldExecutor,
     FileEntryZwWait(u64),
-    QueuedZwWait(u64),
-    QueuedFileEntryZwWait { claim: u64, file: u64, queued: Option<u64> },
 }
 
 impl ReceiveScope {
@@ -30,7 +28,7 @@ impl ReceiveScope {
     }
 
     /// Whether this receive's caller answers an outcome without a message with a selection
-    /// pass. The scoped waits do too, but only for their own exact wait.
+    /// pass. The scoped wait does too, but only for its own exact wait.
     fn runs_selection_pass(self) -> bool {
         matches!(self, Self::OrdinaryExecutor | Self::HeldExecutor)
     }
@@ -461,8 +459,7 @@ pub(crate) unsafe fn receive_waiting(
                 }
             }
         }
-        if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
-                | ReceiveScope::QueuedFileEntryZwWait { .. }) {
+        if matches!(scope, ReceiveScope::FileEntryZwWait(_)) {
             // A selected Receive child carries independent exact root custody.
             // A refused quarantine does not release it, even if this wait is ready.
             if runtime::receive_child_pending() {
@@ -535,8 +532,7 @@ pub(crate) unsafe fn receive_waiting(
         // Autonomous Calls stay retained and unadmitted while that ownership is live and while a
         // held Receive parent awaits its child. A parked turn or a held settlement owner does not
         // stop them: it may be waiting for that very thread (#1316).
-        let turns = crate::service_sec_image::parked_turn_snapshot();
-        let root_held = turns.add_device_exclusive || turns.queued_callback_exclusive
+        let root_held = crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
             || crate::service_sec_image::held_settlement_owner().is_some();
         if !runtime::receive_child_pending()
             && !crate::writable_fs::volume_owner::owns_volume()
@@ -636,7 +632,6 @@ pub(crate) unsafe fn receive_waiting(
 /// Gate both ordinary root containment and its later finite retirement retry. A parked
 /// parent or another executor must retain its own continuation and cannot use this path.
 pub(crate) unsafe fn ordinary_autonomous_retirement_scope() -> bool {
-    let parked = crate::service_sec_image::parked_turn_snapshot();
     crate::executor::root_scheduling_witness().is_some()
         && (&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work()
         && !crate::service_sec_image::component_execution_is_busy()
@@ -644,8 +639,7 @@ pub(crate) unsafe fn ordinary_autonomous_retirement_scope() -> bool {
         && runtime::autonomous_root_execution_clear()
         && !crate::spawn_hosts::autonomous_root_chain_fenced()
         && !crate::writable_fs::volume_owner::owns_volume()
-        && !parked.add_device_exclusive
-        && !parked.queued_callback_exclusive
+        && !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
         && crate::service_sec_image::held_settlement_owner().is_none()
 }
 
@@ -718,8 +712,7 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool, 
                 print_str(b"\n");
             }
             let retry_scope = match scope {
-                ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
-                | ReceiveScope::QueuedFileEntryZwWait { .. } => scope,
+                ReceiveScope::FileEntryZwWait(_) => scope,
                 // Still an executor receive, but not one that may contain an autonomous exit.
                 ReceiveScope::OrdinaryExecutor | ReceiveScope::HeldExecutor =>
                     ReceiveScope::HeldExecutor,

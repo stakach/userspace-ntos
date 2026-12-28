@@ -267,10 +267,8 @@ pub(crate) unsafe fn refresh_completed_wake() {
         .filter_map(|transfer| transfer.row.pending_irp())
         .peekable();
     // A foreign frame may still own the manager; do not look at it then.
-    let parked = parked_turn_snapshot();
     let foreign = pending.peek().is_some()
-        && (parked.add_device_exclusive
-            || parked.queued_callback_exclusive
+        && (parked_turn_snapshot().add_device_exclusive
             || held_settlement_owner().is_some()
             || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending());
     let completed = !foreign

@@ -1,9 +1,6 @@
 //! Component receive-boundary policy and cumulative dispatch-depth bookkeeping.
 //! Demand snapshots select a scheduling boundary without owning a Reply, DPC, or endpoint.
 
-use core::ops::ControlFlow;
-use nt_component_suspension::{ComponentSuspensionLanes, LaneDispatchIdentity};
-
 use crate::pump_pause::PumpPause;
 
 /// Which typed receive boundary a resumed Win32k pump may yield through.
@@ -126,41 +123,6 @@ pub const fn callback_return_yield_is_owned(
     }
 }
 
-/// A refused root receive has either a certified pre-native owner conflict or an
-/// uncertain native effect. Only the former may give the exact child another turn.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RootReceiveRefusal {
-    IdleExecutionBusyBeforeNativeReceive,
-    NativeReceiveEffectUncertain,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RootReceiveDisposition {
-    ResumeRetainedDispatch,
-    RetainFailure,
-}
-
-/// Decide whether a yielded child still owns the precise running lane and Reply.
-/// This is a read-only policy; the native owner retains the continuation and does
-/// the next scheduler step. No Reply or receive is transferred here.
-pub fn root_receive_disposition_after_yield<C, R, T>(
-    lanes: &ComponentSuspensionLanes<C, R, T>,
-    dispatch: LaneDispatchIdentity,
-    physical_reply: u64,
-    refusal: RootReceiveRefusal,
-) -> RootReceiveDisposition {
-    if refusal == RootReceiveRefusal::IdleExecutionBusyBeforeNativeReceive
-        && lanes.running() == Some(dispatch.lane())
-        && lanes.active_dispatch_identity(dispatch.lane()) == Ok(Some(dispatch))
-        && lanes.binding(dispatch.lane()).ok().is_some_and(|binding|
-            binding.reply_object == physical_reply)
-    {
-        RootReceiveDisposition::ResumeRetainedDispatch
-    } else {
-        RootReceiveDisposition::RetainFailure
-    }
-}
-
 /// The verdict of the root's running-lane gate before an idle receive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunningLaneGate {
@@ -174,21 +136,20 @@ pub enum RunningLaneGate {
 /// message belongs to the pump continuation that resumed it, so whatever resume path handed
 /// the root back control, the root first drives the retained owners. Each pass must run a
 /// lane-owned receive (`lane_receives` advances) or retire the running lane; a pass that
-/// does neither has no owner for that lane and is reported, never waited on. A pass that
-/// proves a stop breaks with it at once, whatever the lane did: a stop is never discarded.
-pub fn drive_running_lane_before_idle_receive<L, B>(
+/// does neither has no owner for that lane and is reported, never waited on.
+pub fn drive_running_lane_before_idle_receive<L>(
     mut running: impl FnMut() -> Option<L>,
     mut lane_receives: impl FnMut() -> u64,
-    mut drive_owners: impl FnMut(&L) -> ControlFlow<B>,
-) -> ControlFlow<B, RunningLaneGate> {
+    mut drive_owners: impl FnMut(&L),
+) -> RunningLaneGate {
     while let Some(lane) = running() {
         let before = lane_receives();
-        drive_owners(&lane)?;
+        drive_owners(&lane);
         if running().is_some() && lane_receives() == before {
-            return ControlFlow::Continue(RunningLaneGate::Undriven);
+            return RunningLaneGate::Undriven;
         }
     }
-    ControlFlow::Continue(RunningLaneGate::Idle)
+    RunningLaneGate::Idle
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

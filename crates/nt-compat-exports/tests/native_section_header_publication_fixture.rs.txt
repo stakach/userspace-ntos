@@ -78,7 +78,6 @@ static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 static CLOCK: AtomicU64 = AtomicU64::new(EARLY);
 static HELD_OWNER: AtomicBool = AtomicBool::new(false);
 static ADD_DEVICE: AtomicBool = AtomicBool::new(false);
-static QUEUED_CALLBACK: AtomicBool = AtomicBool::new(false);
 static RECEIVE_CHILD: AtomicBool = AtomicBool::new(false);
 static CONTEXT_ALLOWED: AtomicBool = AtomicBool::new(true);
 static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
@@ -132,11 +131,10 @@ fn work(tid: u64, irp: IrpId) -> Work {
 mod service_sec_image {
     use super::*;
     pub struct ParkedTurns {
-        pub add_device_exclusive: bool, pub queued_callback_exclusive: bool,
+        pub add_device_exclusive: bool,
     }
     pub fn parked_turn_snapshot() -> ParkedTurns {
-        ParkedTurns { add_device_exclusive: ADD_DEVICE.load(Ordering::Acquire),
-            queued_callback_exclusive: QUEUED_CALLBACK.load(Ordering::Acquire) }
+        ParkedTurns { add_device_exclusive: ADD_DEVICE.load(Ordering::Acquire) }
     }
     pub fn held_settlement_owner() -> Option<()> { HELD_OWNER.load(Ordering::Acquire).then_some(()) }
     pub fn with_section_metadata_context(
@@ -199,7 +197,7 @@ unsafe fn reset() {
     ARMED_DEADLINE.store(u64::MAX, Ordering::Release);
     EXECUTING_PI.store(u64::MAX, Ordering::Release);
     EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
-    for flag in [&ACTIVE, &HELD_OWNER, &ADD_DEVICE, &QUEUED_CALLBACK, &RECEIVE_CHILD,
+    for flag in [&ACTIVE, &HELD_OWNER, &ADD_DEVICE, &RECEIVE_CHILD,
         &EXECUTING_ADMISSION_RELEASED] { flag.store(false, Ordering::Release); }
     CONTEXT_ALLOWED.store(true, Ordering::Release);
 }

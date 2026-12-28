@@ -101,7 +101,7 @@ enum GenericFileEntryReceiveScope{Absent,Exact(GenericFileEntryWaitSelector),Fen
 static SCOPE:std::sync::Mutex<GenericFileEntryReceiveScope>=std::sync::Mutex::new(GenericFileEntryReceiveScope::Absent);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum FileEntryReceiveState{Armed(GenericFileEntryWaitSelector),Fenced(GenericFileEntryWaitSelector)}
-struct ParkedTurns{file_entry_receive:Option<FileEntryReceiveState>,add_device:Option<()>,queued_callbacks:Vec<()>}
+struct ParkedTurns{file_entry_receive:Option<FileEntryReceiveState>,add_device:Option<()>}
 mod nt_status{
     #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct NtStatus(pub u32);
     impl NtStatus{pub const DEVICE_BUSY:Self=Self(1);}
@@ -133,7 +133,7 @@ fn init()->ParkedTurns{
     ACK_FAIL.store(false,Ordering::Relaxed);CHANGE_ON_IRQ.store(false,Ordering::Relaxed);
     EVENTS.lock().unwrap().clear();
     *SCOPE.lock().unwrap()=GenericFileEntryReceiveScope::Exact(EXACT);
-    ParkedTurns{file_entry_receive:Some(FileEntryReceiveState::Armed(EXACT)),add_device:None,queued_callbacks:Vec::new()}
+    ParkedTurns{file_entry_receive:Some(FileEntryReceiveState::Armed(EXACT)),add_device:None}
 }
 fn events()->Vec<&'static str>{EVENTS.lock().unwrap().clone()}
 "#;

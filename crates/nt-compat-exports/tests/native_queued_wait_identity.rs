@@ -1,4 +1,4 @@
-//! #714: a queued callback's retained service wait has a selectable physical identity.
+//! #714: a retained service wait has a selectable physical identity.
 //! Compile the production identity method against move-only wait stand-ins. The wake token is
 //! checked by the scheduler's readiness predicate, while this selector binds the saved receive.
 //! #895 additionally requires a live parked token before scoped wake selection.

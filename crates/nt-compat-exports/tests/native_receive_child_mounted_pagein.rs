@@ -12,28 +12,22 @@ fn between<'a>(source: &'a str, from: &str, until: &str) -> &'a str {
 }
 
 #[test]
-fn mounted_fault_under_a_parked_callback_uses_its_own_read() {
+fn a_mounted_receive_child_fault_uses_its_own_read() {
     let gate = between(
         PAGEIN,
         "#[derive(Clone, Copy)]",
         "/// Evidence from the decision",
     );
-    let permit = between(
-        SERVICE,
-        "unsafe fn permits_receive_child(",
-        "unsafe fn retained() -> Option<Self>",
-    );
     let arm = between(
         SERVICE,
-        "let queued_child_permitted =",
+        "let deferral_refusal =",
         "\n        }\n    }",
     );
     let fixture = SUPPORT
         .replace("/* gate */", gate)
-        .replace("/* permit */", permit)
         .replace("/* arm */", arm);
     let dir =
-        std::env::temp_dir().join(format!("nt-receive-child-callback-{}", std::process::id()));
+        std::env::temp_dir().join(format!("nt-receive-child-mounted-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture");
@@ -65,39 +59,21 @@ fn mounted_fault_under_a_parked_callback_uses_its_own_read() {
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
-static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 static OWNERS: AtomicUsize = AtomicUsize::new(0);
 static SYNC_MOUNTED_READS: AtomicUsize = AtomicUsize::new(0);
 static ADD_DEVICE: AtomicBool = AtomicBool::new(false);
 static JOURNAL: AtomicBool = AtomicBool::new(false);
-static UNSETTLED: AtomicBool = AtomicBool::new(false);
-static EXACT: AtomicBool = AtomicBool::new(true);
 
 mod service_sec_image {
     use super::*;
-    pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+    pub struct Snapshot { pub add_device_exclusive: bool }
     pub fn parked_turn_snapshot() -> Snapshot {
-        Snapshot { add_device_exclusive: ADD_DEVICE.load(SeqCst),
-            queued_callback_exclusive: EXCLUSIVE.load(SeqCst) }
+        Snapshot { add_device_exclusive: ADD_DEVICE.load(SeqCst) }
     }
-}
-mod driver_launch {
-    pub fn unsettled_queued_callback() -> bool { super::UNSETTLED.load(super::SeqCst) }
 }
 mod writable_fs { pub mod volume_owner {
     pub fn owns_volume() -> bool { crate::JOURNAL.load(crate::SeqCst) }
 }}
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct QueuedCallbackSelector(u64, u64);
-impl QueuedCallbackSelector {
-    fn refreshes(self, old: Self) -> bool { self.0 == old.0 && self.1 != old.1 }
-}
-struct ParkedRootQueuedCallbackPermit(QueuedCallbackSelector);
-impl ParkedRootQueuedCallbackPermit {
-    fn retained() -> Option<Self> { Some(Self(QueuedCallbackSelector(9, 2))) }
-    fn is_exact(&self) -> bool { EXACT.load(SeqCst) }
-    /* permit */
-}
 fn print_str(_: &[u8]) {}
 fn print_hex_u64(_: u64) {}
 mod receive_child_pagein {
@@ -136,11 +112,7 @@ fn service_legacy_image_page_residency(_: &mut Handler, _: usize, _: u64, _: (),
 #[derive(Debug, PartialEq, Eq)]
 enum ReceiveChildFaultOutcome { Serviced, PageInOwned }
 enum Capture { NativeImage }
-fn drive(ready: bool, callback_turn: Option<QueuedCallbackSelector>)
-    -> Result<ReceiveChildFaultOutcome, u32>
-{
-    EXCLUSIVE.store(callback_turn.is_some(), SeqCst);
-    UNSETTLED.store(callback_turn.is_some(), SeqCst);
+fn drive(ready: bool) -> Result<ReceiveChildFaultOutcome, u32> {
     let handler = &mut Handler { ready };
     let binding = Binding { pi: 11, badge: 855 };
     let observed = Observed { child: Child, parent: () };
@@ -154,28 +126,22 @@ fn drive(ready: bool, callback_turn: Option<QueuedCallbackSelector>)
 fn cold_mounted_page_is_owned_before_read_and_other_fences_still_apply() {
     use receive_child_pagein::{deferral_refusal, DeferralRefusal::*};
     use ReceiveChildFaultOutcome::*;
-    let held = QueuedCallbackSelector(9, 2);
-    assert_eq!(drive(false, None), Ok(PageInOwned));
-    assert_eq!(drive(true, Some(held)), Ok(Serviced));
-    assert_eq!(drive(false, Some(held)), Ok(PageInOwned));
-    assert_eq!(drive(false, Some(QueuedCallbackSelector(9, 1))), Ok(PageInOwned));
+    assert_eq!(drive(false), Ok(PageInOwned));
+    assert_eq!(drive(true), Ok(Serviced));
     assert_eq!(SYNC_MOUNTED_READS.load(SeqCst), 0);
-    assert_eq!(OWNERS.load(SeqCst), 3);
+    assert_eq!(OWNERS.load(SeqCst), 1);
     unsafe {
-        let permits = |turn| ParkedRootQueuedCallbackPermit::permits_receive_child(turn);
-        assert!(matches!(deferral_refusal(permits(QueuedCallbackSelector(8, 2))),
-            Some(QueuedCallbackExclusive)));
-        EXACT.store(false, SeqCst);
-        assert!(matches!(deferral_refusal(permits(held)), Some(QueuedCallbackExclusive)));
-        EXACT.store(true, SeqCst);
+        assert!(deferral_refusal().is_none());
         JOURNAL.store(true, SeqCst);
-        assert!(matches!(deferral_refusal(permits(held)), Some(RegistryVolumeOwned)));
+        assert!(matches!(deferral_refusal(), Some(RegistryVolumeOwned)));
         ADD_DEVICE.store(true, SeqCst);
-        assert!(matches!(deferral_refusal(permits(held)), Some(AddDeviceExclusive)));
+        assert!(matches!(deferral_refusal(), Some(AddDeviceExclusive)));
+        // Under either fence the cold page takes no read of its own.
+        assert!(drive(false).is_err());
         ADD_DEVICE.store(false, SeqCst);
+        assert!(drive(false).is_err());
+        assert_eq!(OWNERS.load(SeqCst), 1);
         JOURNAL.store(false, SeqCst);
-        EXCLUSIVE.store(false, SeqCst);
-        assert!(matches!(deferral_refusal(false), Some(QueuedCallbackUnsettled)));
     }
 }
 "#;

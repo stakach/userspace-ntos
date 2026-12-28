@@ -1073,8 +1073,7 @@ unsafe fn exact_pending_read_ready(work: &Work, allow_native_hint: bool) -> Opti
     }
     // As for the retained data fault owner, a foreign File or CONNECT frame may
     // still own the manager when ordinary Receive preparation is reached.
-    let parked = service_sec_image::parked_turn_snapshot();
-    if parked.add_device_exclusive || parked.queued_callback_exclusive
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive
         || service_sec_image::held_settlement_owner().is_some()
         || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
     {

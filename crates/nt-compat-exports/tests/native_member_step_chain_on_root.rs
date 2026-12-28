@@ -3,7 +3,6 @@
 //! over. On a member the attempt would do nothing but move its own deadline on, for ever.
 
 const SCHEDULER: &str = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
-const QUEUE: &str = include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const ADD_DEVICE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_add_device_continuation.rs");
 const CHAIN: &str = include_str!("../../../components/ntos-executive/src/autonomous_continuation.rs");
@@ -24,21 +23,6 @@ fn ordered(body: &str, steps: &[&str]) {
 fn only_root_resumes_a_chain() {
     let leaf = body(CHAIN, "unsafe fn redrive_leaf(", "\n}\n");
     ordered(leaf, &["root_scheduling_witness().is_none()", "defer(leaf, phase)", "redrive_inner("]);
-}
-
-#[test]
-fn root_settles_the_chain_before_a_queued_step_goes_to_a_member() {
-    let resume = body(QUEUE, "unsafe fn resume_queued_callback_after_file_settlement(", "\n}\n");
-    ordered(resume, &[
-        "same_selector(row, selector)",
-        "component_scheduler::HostedPumpRestore::chain_parent",
-        "component_scheduler::settle_chain_on_root(chain)",
-        "return QueuedCallbackProgress::AwaitingRootService;",
-        // The chain ran on root's stack. The row must still be the selected one.
-        "same_selector(row, selector)",
-        "begin_resume()",
-        "run_queued_callback_step_turn(",
-    ]);
 }
 
 #[test]

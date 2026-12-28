@@ -17,7 +17,7 @@ const WORLD: &str = r#"
 use std::cell::{Cell, RefCell};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectPumpSettlement {
-    Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked, Fault(u32),
+    Settled, AwaitingLocalChild, Retained, Blocked, Fault(u32),
 }
 use ConnectPumpSettlement::*;
 thread_local! {
@@ -61,7 +61,7 @@ fn the_hook_a_driver_thread_sent_is_settled_before_its_connect() {
 }
 #[test]
 fn a_waiting_file_pump_keeps_its_row_and_does_not_stop_the_add_device() {
-    for files in [Retained, AwaitingLocalChild, RetryableRestore] {
+    for files in [Retained, AwaitingLocalChild] {
         let (settlement, steps) = run(files);
         assert_eq!(settlement, Settled, "{files:?}");
         assert_eq!(steps.last(), Some(&"connects"), "{files:?}");
