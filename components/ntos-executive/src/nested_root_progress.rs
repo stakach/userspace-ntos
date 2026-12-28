@@ -4,7 +4,7 @@
 //! snapshot holder each progress only from the root's outer loop unless a receive that retains
 //! a parent drives them in its own frame. This pass is the one ordered list of those steps,
 //! with their readiness predicates. It runs in a pump receive off a driver-turn member, and on
-//! root's own queued-callback park (#382 C'); only the pump has step diagnostics.
+//! root beside a parked AddDevice turn (#382 C'); only the pump has step diagnostics.
 
 use super::file_pump_diagnostic::{note_nested_progress, Stage, StageScope};
 use super::shared_ingress::owner::runtime;
@@ -32,7 +32,7 @@ pub(super) enum NestedRootStop {
 }
 
 /// Who runs a pass: a pump receive, with its channel and route for the step diagnostics, or
-/// root's own queued-callback park (#382 C'), which has neither. Both bracket a step's global
+/// root beside a parked AddDevice turn (#382 C'), which has neither. Both bracket a step's global
 /// service call the same way.
 #[derive(Clone, Copy)]
 pub(super) struct NestedProgressHost<'a> {

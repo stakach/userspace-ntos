@@ -9,7 +9,6 @@
 //! prepare step, and that step may run retained work.
 
 use super::*;
-use super::loop_flow::queued_child_yield_owns_dispatch;
 use crate::executive_ingress::ReceiveScope;
 
 /// The badge and message registers of one received event.
@@ -185,20 +184,15 @@ pub(super) unsafe fn drive_running_lane(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
 ) -> ControlFlow<Turn, ()> {
-    let reason: &'static [u8] = match running_lane_gate(
+    let gate = running_lane_gate(
         nt_handler, &mut ingress.parked_turns, &mut ingress.root_start_prerequisite,
-    ) {
-        ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Idle) => {
-            return ControlFlow::Continue(());
-        }
-        ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Undriven) => {
-            b"idle-receive-running-lane"
-        }
-        ControlFlow::Break(reason) => reason,
-    };
+    );
+    if gate == nt_user_host::component_pump::RunningLaneGate::Idle {
+        return ControlFlow::Continue(());
+    }
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = 0;
-    exit.record(reason);
+    exit.record(b"idle-receive-running-lane");
     ControlFlow::Break(Turn::Exit)
 }
 
@@ -253,106 +247,6 @@ pub(super) unsafe fn reply_receive_observed(
         reply, len, r0, r1, r2, r3, on_send, blocking, scope))
 }
 
-/// What the root's next receive does under a raised queued-callback fence.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum QueuedFenceReceive {
-    /// No fence remains: the ordinary receive preparation applies.
-    Ordinary,
-    /// The newest turn is parked on its own parkable action.
-    Parked,
-    /// A retained owner waits on its own native completion, as in a retained settlement wait.
-    /// Only a real completion qualifies: a refused terminal ACK quarantines its row (#652).
-    Retained,
-}
-
-/// What settling the queued callbacks leaves the root's next receive. `Blocked` is none of
-/// these: it is the root's exit.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum QueuedSettlement {
-    /// Every retained callback settled.
-    Settled,
-    /// The newest callback needs a local child or may retry its restore: its turn can park.
-    Parkable,
-    /// An owner waits on its own native completion.
-    Retained,
-}
-
-/// Settle the queued callbacks before a receive. The running-lane gate and the queued fence's
-/// receive preparation both settle through this one helper, so they classify every result the
-/// same way: a `Blocked` settlement is the exit `queued-callback-blocked` on either path and is
-/// never discarded. A retried restore whose child yielded with its lane running gets that
-/// child's next turn here, as maintenance's settlement loop gives it: the receive never runs
-/// beside a running lane.
-pub(super) unsafe fn settle_queued_callbacks_before_receive()
-    -> Result<QueuedSettlement, &'static [u8]>
-{
-    loop {
-        let settlement = {
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            settle_queued_callbacks()
-        };
-        return match settlement {
-            ConnectPumpSettlement::Settled => Ok(QueuedSettlement::Settled),
-            ConnectPumpSettlement::Retained => Ok(QueuedSettlement::Retained),
-            ConnectPumpSettlement::AwaitingLocalChild => Ok(QueuedSettlement::Parkable),
-            ConnectPumpSettlement::RetryableRestore => {
-                if ParkedRootQueuedCallbackPermit::retained()
-                    .is_some_and(|permit| queued_child_yield_owns_dispatch(&permit))
-                {
-                    continue;
-                }
-                Ok(QueuedSettlement::Parkable)
-            }
-            ConnectPumpSettlement::Blocked => Err(b"queued-callback-blocked"),
-            ConnectPumpSettlement::Fault(fault) => Err(fault.reason()),
-        };
-    }
-}
-
-/// A queued-callback turn parks the root only on a parkable action: a child it needs or a
-/// restore it may retry. The running-lane gate, or a Call the turn admitted, may already have
-/// advanced its callback: a recorded child step, a retired or quarantined claim, a newer claim.
-/// That is root work, not a receive failure: settle it once here, as maintenance does, before
-/// the receive (#382). Only a proven `Blocked` settlement or a changed owner exits.
-///
-/// A turn parked on a restore retry is settled here too, once per root event. What refused
-/// the retry (another lane's execution, a projection hold, a newer nested ticket, a service
-/// wait not yet ready) is root state, released only while the root handles an event, so the
-/// event that may have released it is the turn's wake. No timer, and no spin: an unchanged
-/// refusal parks the turn again until the next event.
-pub(super) unsafe fn settle_queued_fence_before_receive(
-    ingress: &mut Ingress,
-) -> Result<QueuedFenceReceive, &'static [u8]> {
-    if queued_callback_turn_wait(&ingress.parked_turns)
-        != Some(nt_driver_start::ParkedWait::ChildCall)
-    {
-        match settle_queued_callbacks_before_receive()? {
-            QueuedSettlement::Parkable => {
-                let Some(permit) = ParkedRootQueuedCallbackPermit::retained() else {
-                    return Err(b"queued-callback-owner");
-                };
-                if !ensure_queued_callback_root_turn(&mut ingress.parked_turns, &permit) {
-                    return Err(b"queued-callback-owner-changed");
-                }
-            }
-            QueuedSettlement::Settled | QueuedSettlement::Retained => {
-                if !settle_parked_queued_callback_turn(&mut ingress.parked_turns) {
-                    return Err(b"queued-callback-settle");
-                }
-            }
-        }
-        // The turn parks after its owner's own progress: only later progress wakes it.
-        ingress.parked_turns.observe_park();
-    }
-    Ok(if !parked_turn_snapshot().queued_callback_exclusive {
-        QueuedFenceReceive::Ordinary
-    } else if queued_callback_turn_can_park(&ingress.parked_turns) {
-        QueuedFenceReceive::Parked
-    } else {
-        QueuedFenceReceive::Retained
-    })
-}
-
 /// Ready the root's next receive and say whether it may block. A parked turn's receive polls
 /// when its wake record says progress it has not seen was made (#382). `reply` selects the
 /// exit receipts of the reply paths.
@@ -387,27 +281,9 @@ unsafe fn prepare_receive(
         return ControlFlow::Continue((true, ReceiveScope::Isolated));
     }
     let mut scope = ReceiveScope::HeldExecutor;
-    let add_device = parked_turn_snapshot().add_device_exclusive;
-    let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
-        QueuedFenceReceive::Ordinary
-    } else {
-        match settle_queued_fence_before_receive(ingress) {
-            Ok(queued_fence) => queued_fence,
-            Err(reason) => return fail(exit, reason),
-        }
-    };
-    if add_device {
+    if parked_turn_snapshot().add_device_exclusive {
         if !prepare_parked_add_device_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"add-device-receive", b"add-device-reply-receive"));
-        }
-    } else if queued_fence == QueuedFenceReceive::Parked {
-        if !prepare_parked_queued_callback_receive(&mut ingress.parked_turns, nt_handler) {
-            return fail(exit, receipt(b"queued-callback-receive", b"queued-callback-reply-receive"));
-        }
-    } else if queued_fence == QueuedFenceReceive::Retained {
-        // Its native completion is the event; no queued-work poll may enter a provider.
-        if !prepare_parked_retained_receive(&mut ingress.parked_turns, nt_handler) {
-            return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if let Some(prepared) = prepare_parked_file_entry_receive(&mut ingress.parked_turns, nt_handler) {
@@ -423,13 +299,6 @@ unsafe fn prepare_receive(
                 return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
             }
             scope = ReceiveScope::OrdinaryExecutor;
-        }
-    }
-    if scope == ReceiveScope::HeldExecutor && !add_device {
-        match ingress.parked_turns.queued_zw_wait_receive_scope() {
-            Ok(Some(selected)) => scope = selected,
-            Ok(None) => {}
-            Err(()) => return fail(exit, b"queued-zw-wait-receive-scope"),
         }
     }
     // With nothing held, a due component pass runs in the no-message turn after an empty poll.

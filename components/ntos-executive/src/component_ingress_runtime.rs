@@ -75,7 +75,7 @@ pub(crate) use hosted::{
     defer_hosted_win32k_delivery,
     current_unexecuted_hosted_delivery, CurrentUnexecutedHostedDelivery,
     with_delivered_call_message,
-    defer_hosted_delivery_for_queued_callback, defer_hosted_delivery_for_held_owner,
+    defer_hosted_delivery_for_held_owner,
     mint_hosted_win32k_preentry_ticket, revalidate_hosted_win32k_preentry_ticket,
     trace_win32k_preentry_refusal,
     is_win32k_native_call,
@@ -310,18 +310,6 @@ pub(crate) unsafe fn hold_snapshot() -> HoldSnapshot {
         }
     });
     HoldSnapshot { running, oldest: hosted::oldest_pending_snapshot() }
-}
-
-/// A queued child's scheduler yield retains the exact running dispatch and Reply.
-/// The root may give that child another turn without entering an Idle receive.
-pub(crate) unsafe fn root_idle_receive_after_child_yield(
-    dispatch: LaneDispatchIdentity,
-    reply: u64,
-) -> bool {
-    nt_user_host::component_pump::root_receive_disposition_after_yield(
-        &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS), dispatch, reply,
-        nt_user_host::component_pump::RootReceiveRefusal::IdleExecutionBusyBeforeNativeReceive,
-    ) == nt_user_host::component_pump::RootReceiveDisposition::ResumeRetainedDispatch
 }
 
 /// Advanced each time a hosted lane becomes admissible again (#427).

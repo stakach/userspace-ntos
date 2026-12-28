@@ -96,50 +96,11 @@ fn busy_idle_receive_after_child_scheduler_yield_keeps_the_running_reply_and_con
     assert_eq!(preflight, Err(ReservedReceiveError::Ingress(IngressError::ExecutionBusy)));
     assert_eq!(root_receive.phase(), None); // No native receive was authorized.
 
-    let decision = root_receive_disposition_after_yield(
-        &lanes,
-        dispatch,
-        73489,
-        RootReceiveRefusal::IdleExecutionBusyBeforeNativeReceive,
-    );
-    assert_eq!(decision, RootReceiveDisposition::ResumeRetainedDispatch);
     assert_eq!(lanes.running(), Some(lane));
     assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
     assert_eq!(lanes.binding(lane).unwrap().reply_object, 73489);
     assert!(continuation.owns_depth());
     assert_eq!(root_receive.phase(), None);
-}
-
-#[test]
-fn uncertain_receive_after_child_scheduler_yield_cannot_be_recast_as_a_busy_preflight() {
-    let mut lanes = ComponentSuspensionLanes::<(), (), ()>::new(1, 1);
-    let lane = lanes.allocate(LaneBinding {
-        executor_id: 210390,
-        receive_endpoint: 20,
-        reply_object: 73489,
-    }).unwrap();
-    lanes.begin_dispatch(lane, 73489).unwrap();
-    let dispatch = lanes.active_dispatch_identity(lane).unwrap().unwrap();
-
-    assert_eq!(
-        root_receive_disposition_after_yield(
-            &lanes,
-            dispatch,
-            73489,
-            RootReceiveRefusal::NativeReceiveEffectUncertain,
-        ),
-        RootReceiveDisposition::RetainFailure,
-    );
-    assert_eq!(
-        root_receive_disposition_after_yield(
-            &lanes,
-            dispatch,
-            73461, // Stale Reply from before the child scheduler yield.
-            RootReceiveRefusal::IdleExecutionBusyBeforeNativeReceive,
-        ),
-        RootReceiveDisposition::RetainFailure,
-    );
-    assert_eq!(lanes.binding(lane).unwrap().reply_object, 73489);
 }
 
 #[test]
@@ -404,15 +365,13 @@ impl ResumedLane {
             || state.borrow().lane_receives,
             |_| {
                 let mut lane = state.borrow_mut();
-                if !lane.owned { return ControlFlow::<()>::Continue(()); }
+                if !lane.owned { return; }
                 // The owner's continuation services the scheduler work and runs the lane's
                 // own receive; the last one collects the message that parks the lane.
                 lane.lane_receives += 1;
                 if lane.yields_left == 0 { lane.running = None } else { lane.yields_left -= 1 }
-                ControlFlow::Continue(())
             },
         );
-        let ControlFlow::Continue(gate) = gate else { unreachable!("no pass stops") };
         let lane = state.into_inner();
         if gate == RunningLaneGate::Idle && lane.running.is_some() {
             lane.idle_receives_while_running += 1;
@@ -455,29 +414,9 @@ fn an_idle_root_receives_without_driving_any_owner() {
     let mut driven = 0;
     let gate = drive_running_lane_before_idle_receive(|| None::<u64>, || 0, |_| {
         driven += 1;
-        ControlFlow::<()>::Continue(())
     });
-    assert_eq!(gate, ControlFlow::Continue(RunningLaneGate::Idle));
+    assert_eq!(gate, RunningLaneGate::Idle);
     assert_eq!(driven, 0);
-}
-
-/// A pass that proves a stop ends the gate with it, even when that pass retired the lane.
-#[test]
-fn a_stop_proven_by_a_pass_is_never_discarded() {
-    let mut running = Some(37u64);
-    let mut receives = 0u64;
-    let state = core::cell::RefCell::new((&mut running, &mut receives));
-    let gate = drive_running_lane_before_idle_receive(
-        || *state.borrow().0,
-        || *state.borrow().1,
-        |_| {
-            let mut lane = state.borrow_mut();
-            *lane.0 = None;
-            *lane.1 += 1;
-            ControlFlow::Break("stop")
-        },
-    );
-    assert_eq!(gate, ControlFlow::Break("stop"));
 }
 
 #[test]

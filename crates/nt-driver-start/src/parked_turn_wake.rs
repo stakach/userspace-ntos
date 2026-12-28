@@ -2,9 +2,8 @@
 //!
 //! A parked turn blocks the root in Receive. The root wakes from an endpoint message (Call,
 //! Reply or fault) or its bound notification (timer, IRQ). Progress the root itself makes
-//! while serving a turn's admitted Calls raises no such message: a lane going idle, a queued
-//! callback retiring or being quarantined, a provider completing an IRP. Each of those
-//! advances an exact epoch. A turn snapshots the epochs at the point its pass parks it, after
+//! while serving a turn's admitted Calls raises no such message: a lane going idle, a
+//! provider completing an IRP. Each of those advances an exact epoch. A turn snapshots the epochs at the point its pass parks it, after
 //! the pass's own work, and compares them before it blocks: if one advanced, or its finite START budget left work, the
 //! receive does not block, and an empty receive runs another selection pass with no message.
 //!
@@ -18,10 +17,6 @@
 pub struct WakeEpochs {
     /// Hosted lanes that became admissible again.
     pub lane_idle: u64,
-    /// Queued callbacks whose return retired their queue row.
-    pub callback_retired: u64,
-    /// Queued callbacks whose uncertain child quarantined their row.
-    pub callback_quarantined: u64,
     /// IRPs a provider completed.
     pub completion: u64,
     /// File rows that blocked: a blocked Hook pump row is quarantined and stops owning the
@@ -77,8 +72,6 @@ pub const fn local_child_identity(inputs: LocalChildInputs) -> u64 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeSource {
     LaneIdle,
-    CallbackRetire,
-    Quarantine,
     Completion,
     /// A File row blocked.
     FileBlock,
@@ -100,8 +93,8 @@ pub enum WakeSource {
     DeferredStart,
     /// An input of a CONNECT pump's empty child decision changed.
     LocalChild,
-    /// The queued-callback settlement spent its budget on progress with work left (#700).
-    QueuedSettlement,
+    /// Storage moved while a held settlement owner waits for it (#1229).
+    SettlementWork,
     /// A typed pre-entry Ps PROCESS_EXIT refusal whose shared page is free.
     PsExitRetry,
     /// A driver-turn pool member was released back to idle (#382 T3).
@@ -113,8 +106,6 @@ impl WakeSource {
     pub const fn name(self) -> &'static [u8] {
         match self {
             Self::LaneIdle => b"lane-idle",
-            Self::CallbackRetire => b"callback-retire",
-            Self::Quarantine => b"quarantine",
             Self::Completion => b"completion",
             Self::FileBlock => b"file-block",
             Self::ConnectQuarantine => b"connect-quarantine",
@@ -126,7 +117,7 @@ impl WakeSource {
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
-            Self::QueuedSettlement => b"queued-settlement",
+            Self::SettlementWork => b"settlement-work",
             Self::PsExitRetry => b"ps-exit-retry",
             Self::MemberRelease => b"member-release",
         }
@@ -146,9 +137,9 @@ pub struct ReadyNow {
     pub add_device_child: Option<u64>,
     /// A START deferred behind a released AddDevice turn.
     pub deferred_start: Option<u64>,
-    /// The queued-callback settlement spent its budget with work left: the count of spent
-    /// budgets. Each needs a full budget of progress, so a refusal never changes it (#700).
-    pub queued_settlement: Option<u64>,
+    /// Storage moved while a held settlement owner waits for it: the count of such moves
+    /// (#1229).
+    pub settlement_work: Option<u64>,
     /// One exact no-effect Ps exit retry. Its sequence is stable across refusals.
     pub ps_exit_retry: Option<u64>,
     /// The live ordinary File rows with exact ready scheduler restore tickets.
@@ -164,7 +155,7 @@ impl ReadyNow {
         nested_runner: None,
         add_device_child: None,
         deferred_start: None,
-        queued_settlement: None,
+        settlement_work: None,
         ps_exit_retry: None,
         plain_file_restore: None,
         kept_receive: None,
@@ -180,8 +171,8 @@ impl ReadyNow {
             Some(WakeSource::AddDeviceChild)
         } else if self.deferred_start.is_some() {
             Some(WakeSource::DeferredStart)
-        } else if self.queued_settlement.is_some() {
-            Some(WakeSource::QueuedSettlement)
+        } else if self.settlement_work.is_some() {
+            Some(WakeSource::SettlementWork)
         } else if self.ps_exit_retry.is_some() {
             Some(WakeSource::PsExitRetry)
         } else if self.plain_file_restore.is_some() {
@@ -279,14 +270,6 @@ fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
     [
         (seen.lane_idle != current.lane_idle, WakeSource::LaneIdle),
         (
-            seen.callback_retired != current.callback_retired,
-            WakeSource::CallbackRetire,
-        ),
-        (
-            seen.callback_quarantined != current.callback_quarantined,
-            WakeSource::Quarantine,
-        ),
-        (
             seen.completion != current.completion,
             WakeSource::Completion,
         ),
@@ -320,10 +303,6 @@ pub enum ParkedWait {
     Irq,
     /// A lane busy with another dispatch becomes admissible.
     LaneIdle,
-    /// A queued callback the turn fenced on retires.
-    CallbackRetire,
-    /// A queued callback the turn fenced on is quarantined.
-    CallbackQuarantine,
     /// A provider completes the IRP the parent waits for.
     ProviderCompletion,
     /// The pass spent its START budget with ready work left.
@@ -335,20 +314,12 @@ pub enum ParkedWait {
     /// A Call the turn admitted was refused by its busy provider lane and waits, retained, in
     /// its own ingress row until that lane is released.
     BusyLaneCall,
-    /// The queued fence's owner settled to `Retained` at the receive boundary: a File pump newer
-    /// than its claim waits on its own native completion, which arrives on the root's endpoint.
-    /// A refused terminal ACK is never such an owner: the ACK is a local CAS on the provider
-    /// ring that no completion follows, so its row quarantines instead (#652).
+    /// A held owner settled to `Retained`: it waits on its own native completion, which arrives
+    /// on the root's endpoint.
     RetainedOwner,
-    /// A queued callback's child yielded and the root's retry of its restore was refused (by
-    /// another lane's execution, a projection hold, a newer nested ticket or a service wait not
-    /// yet ready). Each refusal is root state, released only while the root handles an event:
-    /// the turn's pass retries once after every root event, so that event is its wake.
-    RestoreRetry,
     /// A parked AddDevice's parent restore (`ParkedAddDeviceDisposition::RetryParent`) was
-    /// refused with no effect. Like a queued callback's restore retry, every refusal is root
-    /// state released only while the root handles an event; the root's maintenance runs the
-    /// AddDevice pass, which redrives the selected parent, at the start of every turn.
+    /// refused with no effect. Every refusal is root state released only while the root handles
+    /// an event; the root's maintenance runs the AddDevice pass, which redrives the selected parent, at the start of every turn.
     ParentRetry,
     /// The turn's child step waits on a root-polled owner: the directory broker's poll of an
     /// Object Manager ring request, a capture retry, a native directory open, the WAL fold.
@@ -372,8 +343,6 @@ pub enum ParkedTurnState {
     /// The turn is claimed and its own selection pass is running.
     Claimed,
     Parked(ParkedWait),
-    /// Its claim was quarantined: the turn ends while the row stays retained.
-    Quarantined,
     Released,
     /// The parent's outcome is indeterminate: its devnode fails and the turn is released.
     Uncertain,
@@ -397,7 +366,7 @@ pub enum TurnWake {
 /// What holds the root while it receives (#382 S3d).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootHold {
-    /// A parked AddDevice or queued-callback turn.
+    /// A parked AddDevice turn.
     Turn,
     /// A settlement owner that holds a physical parent and its Reply with no turn parked on it.
     Owner(super::ParkedTurn),
@@ -409,7 +378,7 @@ pub enum RootHold {
 /// nothing held, root-owned settlement work may still poll: that work belongs to no turn.
 pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
     hold.is_some()
-        || ready.queued_settlement.is_some()
+        || ready.settlement_work.is_some()
         || ready.ps_exit_retry.is_some()
         || ready.plain_file_restore.is_some()
         || ready.kept_receive.is_some()
@@ -435,7 +404,6 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             ParkedWait::ChildCall
             | ParkedWait::Irq
             | ParkedWait::RetainedOwner
-            | ParkedWait::RestoreRetry
             | ParkedWait::ParentRetry
             | ParkedWait::DeferredChild,
         ) => Some(TurnWake::Endpoint),
@@ -449,21 +417,13 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
         ParkedTurnState::Parked(ParkedWait::LaneIdle | ParkedWait::BusyLaneCall) => {
             Some(TurnWake::Epoch(WakeSource::LaneIdle))
         }
-        ParkedTurnState::Parked(ParkedWait::CallbackRetire) => {
-            Some(TurnWake::Epoch(WakeSource::CallbackRetire))
-        }
-        ParkedTurnState::Parked(ParkedWait::CallbackQuarantine) => {
-            Some(TurnWake::Epoch(WakeSource::Quarantine))
-        }
         ParkedTurnState::Parked(ParkedWait::ProviderCompletion) => {
             Some(TurnWake::Epoch(WakeSource::Completion))
         }
         ParkedTurnState::Parked(ParkedWait::StartBudget) => {
             Some(TurnWake::Epoch(WakeSource::Budget))
         }
-        ParkedTurnState::Quarantined | ParkedTurnState::Released | ParkedTurnState::Uncertain => {
-            Some(TurnWake::Terminal)
-        }
+        ParkedTurnState::Released | ParkedTurnState::Uncertain => Some(TurnWake::Terminal),
     }
 }
 

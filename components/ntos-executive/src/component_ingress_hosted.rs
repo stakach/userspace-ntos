@@ -850,8 +850,7 @@ pub(crate) unsafe fn take_hosted_with(
         return Ok(None);
     }
     let pending_receive = receive_child_pending();
-    // A parked AddDevice serialises only its own devnode (#420), and a parked queued callback
-    // only its own lane (#382); both turns admit these Calls.
+    // A parked AddDevice serialises only its own devnode (#420): its turn admits these Calls.
     let Some(index) = nt_component_suspension::oldest_external_ingress(
         (&*core::ptr::addr_of!(CALLS))
             .iter()
@@ -1039,20 +1038,6 @@ struct Win32kBusyHandback<'a> {
     current_service_number: u64,
 }
 
-enum ParkedRootParentProof<'a> {
-    QueuedCallback(&'a crate::service_sec_image::ParkedRootQueuedCallbackPermit),
-    HeldOwner(&'a crate::service_sec_image::ParkedRootHeldOwnerPermit),
-}
-
-impl ParkedRootParentProof<'_> {
-    unsafe fn is_exact(&self) -> bool {
-        match self {
-            Self::QueuedCallback(permit) => permit.is_exact(),
-            Self::HeldOwner(permit) => permit.is_exact(),
-        }
-    }
-}
-
 /// The root can be waiting on a retained AddDevice hook File owner while an unrelated
 /// hosted Call has already been delivered. Distinguish a stale Reply from no current Call
 /// before entering another receive, which would otherwise replace that physical delivery.
@@ -1142,16 +1127,6 @@ pub(crate) unsafe fn trace_query_value_admission_rows(reply: u64, badge: u64) {
     print_str(b"\n");
 }
 
-/// A queued callback may hold an exact physical provider parent while a different, unexecuted
-/// root Call arrives. The permit is issued and checked against the newest retained queue row.
-pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
-    reply: u64,
-    badge: u64,
-    permit: &crate::service_sec_image::ParkedRootQueuedCallbackPermit,
-) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::QueuedCallback(permit)), None)
-}
-
 /// A held settlement owner (#382 S2) returns a Call it did not admit to its exact row. The
 /// permit is checked again here, against the owner that still holds the root.
 pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
@@ -1159,13 +1134,13 @@ pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
     badge: u64,
     permit: &crate::service_sec_image::ParkedRootHeldOwnerPermit,
 ) -> Result<(), Error> {
-    defer_hosted_delivery_inner(reply, badge, Some(ParkedRootParentProof::HeldOwner(permit)), None)
+    defer_hosted_delivery_inner(reply, badge, Some(permit), None)
 }
 
 unsafe fn defer_hosted_delivery_inner(
     reply: u64,
     badge: u64,
-    parked_parent: Option<ParkedRootParentProof<'_>>,
+    parked_parent: Option<&crate::service_sec_image::ParkedRootHeldOwnerPermit>,
     win32k: Option<Win32kBusyHandback<'_>>,
 ) -> Result<(), Error> {
     if parked_parent.as_ref().is_some_and(|proof| !proof.is_exact()) {

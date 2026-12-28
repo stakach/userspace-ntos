@@ -43,8 +43,6 @@ pub(super) const PUMP_TURN_DONE_INFO: u64 = 8;
 pub(crate) enum PumpTurnSelector {
     /// The recorded CONNECT pump step (#382 step 2c).
     ConnectPump(PortConnectPumpSelector),
-    /// One queued callback's provider step, with the pump it owns (#382 T3).
-    QueuedCallback(ProviderPumpStep),
     /// One resumed AddDevice provider step. Root owns the AddDevice transaction.
     AddDevice(ProviderPumpStep),
 }
@@ -53,7 +51,6 @@ impl PumpTurnSelector {
     pub(crate) fn turn(&self) -> RootTurn {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
-            Self::QueuedCallback(_) => RootTurn::QueuedCallback,
             Self::AddDevice(_) => RootTurn::AddDevice,
         }
     }
@@ -62,7 +59,6 @@ impl PumpTurnSelector {
 /// The result of the pump step a turn ran, of the selector's own kind.
 pub(crate) enum PumpTurnProgress {
     ConnectPump(PortConnectPumpProgress),
-    QueuedCallback(ProviderPumpStepResult),
     AddDevice(ProviderPumpStepResult),
 }
 
@@ -70,7 +66,6 @@ impl PumpTurnProgress {
     pub(crate) fn turn(&self) -> RootTurn {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
-            Self::QueuedCallback(_) => RootTurn::QueuedCallback,
             Self::AddDevice(_) => RootTurn::AddDevice,
         }
     }
@@ -110,7 +105,6 @@ pub(crate) fn on_turn_member() -> bool {
 fn turn_name(turn: RootTurn) -> &'static [u8] {
     match turn {
         RootTurn::ConnectPump => b"connect",
-        RootTurn::QueuedCallback => b"queued-callback",
         RootTurn::AddDevice => b"add-device",
         RootTurn::StateCensus => b"census",
     }
@@ -269,9 +263,6 @@ pub(super) unsafe fn run_member_pump_turn(args: &WorkerEntryArgs, nonce: u64) {
         PumpTurnSelector::ConnectPump(selector) => PumpTurnProgress::ConnectPump(unsafe {
             crate::driver_launch::redrive_recorded_connect_pump(selector)
         }),
-        PumpTurnSelector::QueuedCallback(step) => PumpTurnProgress::QueuedCallback(unsafe {
-            crate::driver_launch::run_provider_pump_step(step)
-        }),
         PumpTurnSelector::AddDevice(step) => PumpTurnProgress::AddDevice(unsafe {
             crate::driver_launch::run_provider_pump_step(step)
         }),
@@ -396,23 +387,6 @@ impl NativeWorkerProbe {
             Ok(PumpTurnProgress::ConnectPump(progress)) => Ok(progress),
             Ok(_) => Err(ProbeFailure::at(b"turn-progress-kind", 0)),
             Err(error) => Err(error.failure()),
-        }
-    }
-
-    /// Run one queued callback's provider step as a root turn on an admitted pool member
-    /// (#382 T3). An unrun step comes back whole in the error, with the pump it owns.
-    ///
-    /// # Safety
-    /// Root is the sole accessor of this published owner and holds the run token.
-    pub(crate) unsafe fn run_queued_callback_turn(
-        &mut self,
-        step: ProviderPumpStep,
-    ) -> Result<ProviderPumpStepResult, PumpTurnError> {
-        let _root = crate::service_sec_image::require_root(b"queued-callback-turn");
-        match unsafe { self.run_pump_turn(PumpTurnSelector::QueuedCallback(step)) }? {
-            PumpTurnProgress::QueuedCallback(result) => Ok(result),
-            // `settle_pump_terminal` checked the kind against the posted selector.
-            _ => Err(PumpTurnError::Lost(ProbeFailure::at(b"turn-progress-kind", 0))),
         }
     }
 

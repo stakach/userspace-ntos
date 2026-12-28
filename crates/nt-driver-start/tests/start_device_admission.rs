@@ -13,7 +13,7 @@ use nt_driver_start::{start_device_admission, StartDeviceAdmission};
 #[test]
 fn another_batch_start_waits_for_the_parked_add_device_turn() {
     assert_eq!(
-        start_device_admission(true, false, false),
+        start_device_admission(true, false),
         StartDeviceAdmission::AfterParkedTurn,
         "an unselected redrive started another devnode while an AddDevice turn was parked"
     );
@@ -24,7 +24,7 @@ fn another_batch_start_waits_for_the_parked_add_device_turn() {
 #[test]
 fn the_turn_owner_drive_starts_its_own_devnode() {
     assert_eq!(
-        start_device_admission(true, true, false),
+        start_device_admission(true, true),
         StartDeviceAdmission::Admit
     );
 }
@@ -33,20 +33,9 @@ fn the_turn_owner_drive_starts_its_own_devnode() {
 fn every_start_is_admitted_once_no_add_device_turn_is_parked() {
     for owner_drive in [false, true] {
         assert_eq!(
-            start_device_admission(false, owner_drive, false),
+            start_device_admission(false, owner_drive),
             StartDeviceAdmission::Admit,
             "the fence outlived the AddDevice turn"
-        );
-    }
-}
-
-/// Not even the turn owner's drive: its START child would be fenced behind the callback too.
-#[test]
-fn every_start_waits_for_a_held_queued_callback() {
-    for (parked, owner_drive) in [(false, false), (true, false), (true, true)] {
-        assert_eq!(
-            start_device_admission(parked, owner_drive, true),
-            StartDeviceAdmission::AfterParkedTurn
         );
     }
 }

@@ -13,21 +13,14 @@ use crate::*;
 #[derive(Clone, Copy)]
 pub(crate) enum DeferralRefusal {
     AddDeviceExclusive,
-    QueuedCallbackExclusive,
-    QueuedCallbackUnsettled,
     RegistryVolumeOwned,
 }
 
-/// The selected child can suspend below its exact parked callback turn. Its page-in temporarily
-/// owns receive preparation and notification delivery while the callback remains parked.
-pub(crate) unsafe fn deferral_refusal(queued_child_permitted: bool) -> Option<DeferralRefusal> {
-    let turns = service_sec_image::parked_turn_snapshot();
-    if turns.add_device_exclusive {
+/// An owned page-in takes receive preparation and notification delivery for itself, so a parked
+/// AddDevice turn or the registry's hold on the volume keeps the fault inline.
+pub(crate) unsafe fn deferral_refusal() -> Option<DeferralRefusal> {
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive {
         Some(DeferralRefusal::AddDeviceExclusive)
-    } else if turns.queued_callback_exclusive && !queued_child_permitted {
-        Some(DeferralRefusal::QueuedCallbackExclusive)
-    } else if !turns.queued_callback_exclusive && driver_launch::unsettled_queued_callback() {
-        Some(DeferralRefusal::QueuedCallbackUnsettled)
     } else if writable_fs::volume_owner::owns_volume() {
         Some(DeferralRefusal::RegistryVolumeOwned)
     } else {
@@ -49,8 +42,6 @@ pub(crate) fn trace_inline_fault_failure(
     if sample > 16 && !sample.is_power_of_two() { return; }
     let reason: &[u8] = match refusal {
         Some(DeferralRefusal::AddDeviceExclusive) => b"add-device-exclusive",
-        Some(DeferralRefusal::QueuedCallbackExclusive) => b"queued-callback-exclusive",
-        Some(DeferralRefusal::QueuedCallbackUnsettled) => b"queued-callback-unsettled",
         Some(DeferralRefusal::RegistryVolumeOwned) => b"registry-volume-owned",
         None => b"submission-inline",
     };

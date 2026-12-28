@@ -668,8 +668,7 @@ unsafe fn published_header_read(work: &Work) -> Option<IrpId> {
         return None;
     }
     let capture = work.capture.as_ref()?;
-    let parked = service_sec_image::parked_turn_snapshot();
-    if parked.add_device_exclusive || parked.queued_callback_exclusive
+    if service_sec_image::parked_turn_snapshot().add_device_exclusive
         || service_sec_image::held_settlement_owner().is_some()
         || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
     {

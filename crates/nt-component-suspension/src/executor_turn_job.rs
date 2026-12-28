@@ -21,9 +21,6 @@ pub enum RootTurn {
     /// Run the recorded CONNECT pump step: the member parks at its provider's receive and
     /// root performs each arrival for it (#382 step 2c).
     ConnectPump,
-    /// Run one queued callback's provider step: resume its recorded child step or retry its
-    /// restore. Root keeps the queue row; the member parks like CONNECT (#382 T3).
-    QueuedCallback,
     /// Run one AddDevice provider step while root retains the batch, leases and rollback.
     AddDevice,
 }

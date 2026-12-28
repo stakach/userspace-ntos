@@ -126,7 +126,7 @@ pub(super) struct Ingress {
     /// A held child must retry its settlement before the old event reaches maintenance again.
     pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
     /// The exact root-origin autonomous continuation while no ordinary event is admitted.
-    /// The parked AddDevice and queued-callback turns, deleted by the later turn conversion.
+    /// The parked AddDevice turn, deleted by the later turn conversion.
     pub(super) parked_turns: ParkedTurns,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is
     /// selection metadata; the kept START row still owns its physical Reply.

@@ -134,9 +134,7 @@ pub(crate) unsafe fn trace_source_selected_resume_snapshot(
     let gates = u64::from(handler.is_null() || !runtime_ready(handler))
         | (u64::from(is_running()) << 1)
         | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
-        | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
-        | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
-        | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5);
+        | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 3);
     print_str(b"[source-selected-resume] lane/gen/key/owner/kind/reply/client/eligible/busy/oldest-lane/oldest-key/exact-candidate/gates/now/deadline=");
     for value in [lane.index as u64, lane.generation, key.id, owner.dispatch_id,
         pending_kind, u64::from(reply_ready), u64::from(client_ready), u64::from(eligible),
@@ -607,10 +605,10 @@ pub(super) fn trace_hook_root_receive(blocks: bool, ready: nt_driver_start::Read
     if n > 16 && !n.is_power_of_two() { return; }
     crate::driver_launch::trace_hook_file_root_receive();
     unsafe { crate::driver_launch::trace_hook_class_root_receive(); }
-    print_str(b"[hook-root-receive] n/block/kept/nested/add/start/queued=");
+    print_str(b"[hook-root-receive] n/block/kept/nested/add/start/settlement=");
     for value in [n, u64::from(blocks), ready.kept_pumps.unwrap_or(0),
         ready.nested_runner.unwrap_or(0), ready.add_device_child.unwrap_or(0),
-        ready.deferred_start.unwrap_or(0), ready.queued_settlement.unwrap_or(0)] {
+        ready.deferred_start.unwrap_or(0), ready.settlement_work.unwrap_or(0)] {
         print_str(b"/"); print_u64(value);
     }
     print_str(b"\n");
@@ -984,12 +982,9 @@ pub(super) unsafe fn redrive_exact_running_root_maintenance(
 
 /// Another owner holds the root's next receive, so no retained continuation may run.
 unsafe fn outer_entry_gated(handler: *mut ExecNtHandler) -> bool {
-    let parked = super::parked_turn_snapshot();
     !runtime_ready(handler)
         || is_running()
-        || parked.add_device_exclusive
-        || parked.queued_callback_exclusive
-        || crate::driver_launch::unsettled_queued_callback()
+        || super::parked_turn_snapshot().add_device_exclusive
         || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
 }
 
@@ -1097,9 +1092,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
             u64::from(!runtime_ready(handler))
                 | (u64::from(is_running()) << 1)
                 | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
-                | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
-                | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
-                | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5));
+                | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 3));
         return;
     }
     // A hosted terminal may own the shared execution fence while awaiting the separately

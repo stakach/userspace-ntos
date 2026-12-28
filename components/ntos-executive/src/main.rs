@@ -17992,10 +17992,9 @@ unsafe fn ack_held_receive_timer() -> Result<(), nt_status::NtStatus> {
     delay_timer_ack_irq()
 }
 
-/// ACK a one-shot delivered while the callback root's physical provider bank is retained. The
-/// turn arms no shot of its own (#382); general timer delivery can enter unrelated providers
-/// and must wait for this parent.
-unsafe fn ack_parked_queued_callback_timer(badge: u64) -> Result<(), nt_status::NtStatus> {
+/// ACK a one-shot delivered while a settlement owner holds the root. General timer delivery can
+/// enter unrelated providers and must wait for that owner.
+unsafe fn ack_held_owner_timer(badge: u64) -> Result<(), nt_status::NtStatus> {
     static TRACED: AtomicU64 = AtomicU64::new(0);
     let _delivery = TIMER_DELIVERY_GATE.try_enter()
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
@@ -18010,7 +18009,7 @@ unsafe fn ack_parked_queued_callback_timer(badge: u64) -> Result<(), nt_status::
     drop(_delivery);
     let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
-        print_str(b"[queued-callback-timer-ack] n/badge/shot-armed/shot-wake/shot-source/ticks/irq/acked=");
+        print_str(b"[held-owner-timer-ack] n/badge/shot-armed/shot-wake/shot-source/ticks/irq/acked=");
         for value in [n, badge, u64::from(shot_armed), shot_wake, shot_source,
             ticks, irq, u64::from(ack.is_ok())] {
             print_str(b"/"); print_u64(value);

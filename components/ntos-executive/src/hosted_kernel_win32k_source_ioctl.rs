@@ -2501,7 +2501,7 @@ pub(super) unsafe fn nested_probe_bits() -> u64 {
         | ((executing.len().min(255) as u64) << 24)
 }
 
-/// Read only the exact source rows when an unrelated queued callback is about to be
+/// Read only the exact source rows when an unrelated parked parent is about to be
 /// quarantined for a nested child with no progress. A ready row may be held by its own
 /// Ps page or kernel job; the aggregate ready bit alone cannot certify uncertainty.
 pub(super) unsafe fn trace_nested_work_at_child_quarantine() {
