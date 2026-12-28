@@ -12,12 +12,12 @@ fn slot() -> *mut u64 {
 }
 
 /// `PIRP IoGetTopLevelIrp(VOID)`.
-extern "win64" fn get() -> u64 {
+pub(super) extern "win64" fn get() -> u64 {
     unsafe { read_volatile(slot()) }
 }
 
 /// `VOID IoSetTopLevelIrp(PIRP)`.
-extern "win64" fn set(irp: u64) {
+pub(super) extern "win64" fn set(irp: u64) {
     unsafe { write_volatile(slot(), irp) }
 }
 

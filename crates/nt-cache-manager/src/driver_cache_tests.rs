@@ -1,0 +1,533 @@
+#![allow(clippy::undocumented_unsafe_blocks)] // every buffer is a local of the test
+
+extern crate std;
+
+use super::*;
+use std::collections::BTreeMap as Map;
+use std::sync::{Condvar, Mutex};
+use std::vec;
+
+const STREAM: u64 = 0x1000;
+const FILE: u64 = 0x2000;
+const PAGE: usize = PAGE_BYTES as usize;
+const VIEW: usize = VIEW_BYTES as usize;
+const FAILED: i32 = 0xC000_0185_u32 as i32;
+
+#[derive(Default)]
+struct Disk {
+    files: Map<u64, Vec<u8>>,
+    reads: Vec<(u64, u32)>,
+    writes: Vec<(u64, u32)>,
+    fail_reads: bool,
+    fail_writes: bool,
+    valid_data: Vec<i64>,
+    attached: Vec<u64>,
+    closed: Vec<(u64, Vec<u64>)>,
+    lost: Vec<i32>,
+    views: usize,
+    most_views: usize,
+    lazy: i32,
+    urgent: bool,
+    refuse_lazy: bool,
+}
+
+#[derive(Default)]
+struct Host {
+    held: Mutex<bool>,
+    changed: Condvar,
+    disk: Mutex<Disk>,
+    threads: bool,
+}
+
+impl Host {
+    fn disk(&self) -> std::sync::MutexGuard<'_, Disk> {
+        self.disk.lock().unwrap()
+    }
+
+    fn assert_free(&self) {
+        // Another thread may own the lock at this moment, so only one thread can tell.
+        assert!(
+            self.threads || !*self.held.lock().unwrap(),
+            "the lock is held across a call out"
+        );
+    }
+}
+
+fn layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(VIEW, PAGE).unwrap()
+}
+
+impl CacheHost for Host {
+    fn lock(&self) {
+        let mut held = self.held.lock().unwrap();
+        while *held {
+            assert!(self.threads, "one thread takes the lock twice");
+            held = self.changed.wait(held).unwrap();
+        }
+        *held = true;
+    }
+    fn unlock(&self) {
+        assert!(core::mem::take(&mut *self.held.lock().unwrap()));
+        self.changed.notify_all();
+    }
+    fn wait(&self) {
+        assert!(self.threads, "one thread waits for itself");
+        let mut held = self.held.lock().unwrap();
+        *held = false;
+        self.changed.notify_all();
+        held = self.changed.wait(held).unwrap();
+        while *held {
+            held = self.changed.wait(held).unwrap();
+        }
+        *held = true;
+    }
+    fn notify(&self) {
+        self.changed.notify_all();
+    }
+    fn allocate_view(&self) -> *mut u8 {
+        let mut disk = self.disk();
+        disk.views += 1;
+        disk.most_views = disk.most_views.max(disk.views);
+        let view = unsafe { std::alloc::alloc(layout()) };
+        // Memory from the pool holds what was there before.
+        unsafe { view.write_bytes(0xEE, VIEW) };
+        view
+    }
+    unsafe fn free_view(&self, view: *mut u8) {
+        self.disk().views -= 1;
+        std::alloc::dealloc(view, layout());
+    }
+    fn schedule(&self, soon: bool) {
+        self.disk().urgent |= soon;
+    }
+    fn attach(&self, stream: u64) {
+        self.disk().attached.push(stream);
+    }
+    fn detach(&self, stream: u64) {
+        self.disk().attached.retain(|attached| *attached != stream);
+    }
+    fn read(&self, file: u64, offset: u64, buffer: *mut u8, length: u32) -> Result<u32, i32> {
+        self.assert_free();
+        let mut disk = self.disk();
+        disk.reads.push((offset, length));
+        if disk.fail_reads {
+            return Err(FAILED);
+        }
+        let bytes = &disk.files[&file];
+        let from = (offset as usize).min(bytes.len());
+        let count = (length as usize).min(bytes.len() - from);
+        if count == 0 {
+            return Err(STATUS_END_OF_FILE);
+        }
+        unsafe { bytes[from..].as_ptr().copy_to_nonoverlapping(buffer, count) };
+        Ok(count as u32)
+    }
+    fn write(&self, file: u64, offset: u64, buffer: *const u8, length: u32) -> Result<(), i32> {
+        self.assert_free();
+        assert!(offset.is_multiple_of(PAGE_BYTES) && u64::from(length).is_multiple_of(PAGE_BYTES));
+        let mut disk = self.disk();
+        disk.writes.push((offset, length));
+        if disk.fail_writes {
+            return Err(FAILED);
+        }
+        let end = offset as usize + length as usize;
+        let bytes = disk.files.entry(file).or_default();
+        if bytes.len() < end {
+            bytes.resize(end, 0);
+        }
+        let target = bytes[offset as usize..].as_mut_ptr();
+        unsafe { buffer.copy_to_nonoverlapping(target, length as usize) };
+        Ok(())
+    }
+    fn advance_valid_data(&self, _: u64, valid_data_length: i64) -> Result<(), i32> {
+        self.assert_free();
+        self.disk().valid_data.push(valid_data_length);
+        Ok(())
+    }
+    fn acquire_for_lazy_write(&self, owner: LazyWriteOwner) -> bool {
+        self.assert_free();
+        assert_eq!(owner.callbacks, 7);
+        let mut disk = self.disk();
+        disk.lazy += i32::from(!disk.refuse_lazy);
+        !disk.refuse_lazy
+    }
+    fn release_from_lazy_write(&self, _: LazyWriteOwner) {
+        self.assert_free();
+        self.disk().lazy -= 1;
+    }
+    fn lost_write(&self, _: u64, status: i32) {
+        self.disk().lost.push(status);
+    }
+    fn closed(&self, file: u64, events: Vec<u64>) {
+        self.assert_free();
+        self.disk().closed.push((file, events));
+    }
+}
+
+fn sizes(file_size: usize) -> CcFileSizes {
+    let file_size = file_size as i64;
+    CcFileSizes {
+        allocation_size: file_size,
+        file_size,
+        valid_data_length: i64::MAX,
+    }
+}
+
+fn contents(length: usize) -> Vec<u8> {
+    (0..length).map(|at| (at % 251) as u8).collect()
+}
+
+fn cache(file: Vec<u8>, views: usize) -> DriverCache<Host> {
+    let cache = DriverCache::new(Host::default(), views);
+    let length = file.len();
+    cache.host.disk().files.insert(FILE, file);
+    let owner = LazyWriteOwner {
+        callbacks: 7,
+        context: 8,
+    };
+    assert_eq!(cache.open(STREAM, FILE, sizes(length), owner), Ok(true));
+    cache
+}
+
+fn read(cache: &DriverCache<Host>, offset: usize, length: usize) -> Vec<u8> {
+    let mut bytes = vec![0xAA; length];
+    let count = unsafe { cache.read(STREAM, offset as u64, bytes.as_mut_ptr(), length, true) };
+    bytes.truncate(count.unwrap().unwrap());
+    bytes
+}
+
+fn write(cache: &DriverCache<Host>, offset: usize, bytes: &[u8]) -> Result<bool, i32> {
+    unsafe {
+        cache.write(
+            STREAM,
+            offset as u64,
+            bytes.as_ptr(),
+            bytes.len(),
+            true,
+            false,
+        )
+    }
+}
+
+#[test]
+fn a_read_fills_the_view_once_and_stops_at_the_end_of_the_file() {
+    let file = contents(VIEW + 5000);
+    let cache = cache(file.clone(), 8);
+    assert_eq!(read(&cache, 10, 100), file[10..110]);
+    assert_eq!(read(&cache, 5000, 9000), file[5000..14000]);
+    assert_eq!(cache.host.disk().reads, [(0, VIEW as u32)]);
+    assert_eq!(read(&cache, VIEW - 3, 9999), file[VIEW - 3..]);
+    // The last transfer covers the pages of the file, not the whole view.
+    assert_eq!(
+        cache.host.disk().reads[1..],
+        [(VIEW as u64, 2 * PAGE as u32)]
+    );
+    assert_eq!(read(&cache, file.len(), 5), []);
+}
+
+#[test]
+fn a_caller_that_cannot_wait_gets_only_what_is_there() {
+    let cache = cache(contents(PAGE), 8);
+    let mut bytes = [0u8; 8];
+    let mut poll = || unsafe { cache.read(STREAM, 0, bytes.as_mut_ptr(), 8, false) };
+    assert_eq!(poll(), Ok(None));
+    read(&cache, 0, 1);
+    assert_eq!(poll(), Ok(Some(8)));
+}
+
+#[test]
+fn a_failed_read_is_reported_and_can_be_repeated() {
+    let cache = cache(contents(PAGE), 8);
+    cache.host.disk().fail_reads = true;
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { cache.read(STREAM, 0, &mut byte, 1, true) },
+        Err(FAILED)
+    );
+    cache.host.disk().fail_reads = false;
+    assert_eq!(read(&cache, 7, 1), [7]);
+}
+
+#[test]
+fn a_write_keeps_the_rest_of_its_pages_and_reaches_the_file_when_flushed() {
+    let mut file = contents(3 * PAGE);
+    let cache = cache(file.clone(), 8);
+    assert_eq!(write(&cache, PAGE - 10, &[1; 20]), Ok(true));
+    file[PAGE - 10..PAGE + 10].fill(1);
+    assert_eq!(read(&cache, 0, 3 * PAGE), file);
+    assert!(cache.host.disk().writes.is_empty());
+    assert_eq!(cache.flush(STREAM, None), (Ok(()), 2 * PAGE_BYTES));
+    assert_eq!(cache.host.disk().files[&FILE], file);
+    // Nothing is left to write.
+    assert_eq!(cache.flush(STREAM, None), (Ok(()), 0));
+}
+
+#[test]
+fn whole_pages_and_the_end_of_the_file_are_written_without_a_read() {
+    let cache = cache(Vec::new(), 8);
+    cache.set_sizes(STREAM, sizes(PAGE + 100));
+    assert_eq!(write(&cache, 0, &[3; PAGE + 100]), Ok(true));
+    assert!(cache.host.disk().reads.is_empty());
+    // The page behind the end of the file is clean, not what the pool held.
+    cache.flush(STREAM, None).0.unwrap();
+    let disk = cache.host.disk();
+    assert_eq!(disk.files[&FILE][..PAGE + 100], [3; PAGE + 100]);
+    assert_eq!(disk.files[&FILE][PAGE + 100..], [0; PAGE - 100]);
+}
+
+#[test]
+fn a_write_outside_the_file_or_an_unknown_stream_is_refused() {
+    let cache = cache(contents(10), 8);
+    assert_eq!(write(&cache, 5, &[0; 6]), Err(STATUS_INVALID_PARAMETER));
+    let mut byte = 0u8;
+    assert_eq!(
+        unsafe { cache.read(1, 0, &mut byte, 1, true) },
+        Err(STATUS_INVALID_PARAMETER)
+    );
+}
+
+#[test]
+fn a_write_through_is_on_disk_when_it_returns() {
+    let cache = cache(contents(PAGE), 8);
+    let bytes = [9u8; 4];
+    assert_eq!(
+        unsafe { cache.write(STREAM, 0, bytes.as_ptr(), 4, true, true) },
+        Ok(true)
+    );
+    assert_eq!(cache.host.disk().files[&FILE][..5], [9, 9, 9, 9, 4]);
+}
+
+#[test]
+fn a_flush_of_a_range_leaves_the_rest_unwritten() {
+    let cache = cache(contents(VIEW * 2), 8);
+    write(&cache, 0, &[1]).unwrap();
+    write(&cache, VIEW + PAGE, &[1]).unwrap();
+    assert_eq!(
+        cache.flush(STREAM, Some((VIEW_BYTES, VIEW_BYTES))),
+        (Ok(()), PAGE_BYTES)
+    );
+    assert_eq!(
+        cache.host.disk().writes,
+        [(VIEW_BYTES + PAGE_BYTES, PAGE as u32)]
+    );
+}
+
+#[test]
+fn a_failed_write_keeps_the_data_for_the_next_flush() {
+    let cache = cache(contents(PAGE), 8);
+    write(&cache, 0, &[1]).unwrap();
+    cache.host.disk().fail_writes = true;
+    assert_eq!(cache.flush(STREAM, None), (Err(FAILED), 0));
+    cache.host.disk().fail_writes = false;
+    assert_eq!(cache.flush(STREAM, None), (Ok(()), PAGE_BYTES));
+    assert_eq!(cache.host.disk().files[&FILE][0], 1);
+}
+
+#[test]
+fn a_shorter_file_forgets_its_end_and_a_longer_one_starts_empty() {
+    let cache = cache(contents(3 * PAGE), 8);
+    write(&cache, 2 * PAGE, &[5; PAGE]).unwrap();
+    read(&cache, 0, 3 * PAGE);
+    cache
+        .host
+        .disk()
+        .files
+        .get_mut(&FILE)
+        .unwrap()
+        .truncate(100);
+    cache.set_sizes(STREAM, sizes(100));
+    cache.set_sizes(STREAM, sizes(3 * PAGE));
+    let bytes = read(&cache, 0, 3 * PAGE);
+    assert_eq!(bytes[..100], contents(100));
+    assert!(bytes[100..].iter().all(|byte| *byte == 0));
+    // The cut pages were never written.
+    assert_eq!(cache.flush(STREAM, None), (Ok(()), 0));
+}
+
+#[test]
+fn a_purge_forgets_a_range_and_can_take_the_cache_maps_away() {
+    let cache = cache(contents(2 * PAGE), 8);
+    write(&cache, 0, &[1]).unwrap();
+    assert!(cache.purge(STREAM, Some((0, 1)), false).is_empty());
+    assert_eq!(read(&cache, 0, 2), [0, 1]);
+    assert_eq!(cache.purge(STREAM, None, true), [FILE]);
+    let disk = cache.host.disk();
+    assert_eq!(disk.closed, [(FILE, vec![])]);
+    assert_eq!((disk.views, disk.attached.len()), (0, 0));
+}
+
+#[test]
+fn the_last_close_writes_the_data_before_the_file_is_let_go() {
+    let cache = cache(contents(PAGE), 8);
+    let owner = LazyWriteOwner {
+        callbacks: 7,
+        context: 8,
+    };
+    assert_eq!(cache.open(STREAM, FILE + 1, sizes(PAGE), owner), Ok(false));
+    write(&cache, 0, &[1]).unwrap();
+    assert!(cache.close(STREAM, FILE, None, Some(1)));
+    assert!(!cache.host.disk().urgent);
+    assert!(cache.close(STREAM, FILE + 1, None, Some(2)));
+    assert!(cache.host.disk().urgent && cache.host.disk().closed.is_empty());
+    assert!(!cache.lazy_write());
+    let disk = cache.host.disk();
+    assert_eq!(disk.closed, [(FILE, vec![1, 2])]);
+    assert_eq!((disk.files[&FILE][0], disk.lazy, disk.views), (1, 0, 0));
+}
+
+#[test]
+fn a_close_without_a_cache_map_signals_at_once() {
+    let cache = cache(contents(PAGE), 8);
+    assert!(!cache.close(STREAM + 1, FILE, None, Some(3)));
+    assert_eq!(cache.host.disk().closed, [(0, vec![3])]);
+    // A file object that never opened the stream does not close it for the others.
+    assert!(!cache.close(STREAM, FILE + 9, None, None));
+    assert_eq!(read(&cache, 0, 1), [0]);
+}
+
+#[test]
+fn a_deleted_file_is_closed_without_writing() {
+    let cache = cache(contents(PAGE), 8);
+    write(&cache, 0, &[1]).unwrap();
+    assert!(cache.close(STREAM, FILE, Some(0), None));
+    let disk = cache.host.disk();
+    assert_eq!(
+        (disk.closed.len(), disk.writes.len(), disk.views),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn a_closed_file_that_cannot_be_written_is_let_go_and_reported() {
+    let cache = cache(contents(PAGE), 8);
+    write(&cache, 0, &[1]).unwrap();
+    cache.close(STREAM, FILE, None, None);
+    cache.host.disk().fail_writes = true;
+    assert!(cache.lazy_write());
+    assert!(cache.lazy_write());
+    assert!(cache.host.disk().lost.is_empty());
+    assert!(!cache.lazy_write());
+    let disk = cache.host.disk();
+    assert_eq!(
+        (disk.lost.as_slice(), disk.closed.len(), disk.views),
+        (&[FAILED][..], 1, 0)
+    );
+}
+
+#[test]
+fn the_lazy_writer_reports_how_far_the_file_is_valid() {
+    let cache = cache(contents(2 * PAGE), 8);
+    let known = CcFileSizes {
+        valid_data_length: 10,
+        ..sizes(2 * PAGE)
+    };
+    cache.set_sizes(STREAM, known);
+    write(&cache, 0, &[1; PAGE + 5]).unwrap();
+    cache.host.disk().refuse_lazy = true;
+    assert!(cache.lazy_write());
+    cache.host.disk().refuse_lazy = false;
+    assert!(!cache.lazy_write());
+    assert!(!cache.lazy_write());
+    assert_eq!(cache.host.disk().valid_data, [PAGE as i64 + 5]);
+}
+
+#[test]
+fn memory_stays_bounded_and_unwritten_data_is_never_dropped_for_it() {
+    let length = VIEW * 12;
+    let cache = cache(vec![0; length], 4);
+    for view in 0..12 {
+        assert_eq!(write(&cache, view * VIEW + 1, &[view as u8 + 1]), Ok(true));
+    }
+    for view in 0..12 {
+        assert_eq!(read(&cache, view * VIEW, 2), [0, view as u8 + 1]);
+    }
+    assert!(cache.host.disk().most_views <= 4);
+    cache.flush(STREAM, None).0.unwrap();
+    assert!((0..12).all(|view| cache.host.disk().files[&FILE][view * VIEW + 1] == view as u8 + 1));
+}
+
+#[test]
+fn a_writer_is_held_back_until_data_is_written() {
+    let cache = cache(vec![0; VIEW * 4], 4);
+    assert!(
+        cache.can_write(VIEW_BYTES * 100, false),
+        "an empty cache takes any write"
+    );
+    write(&cache, 0, &[1]).unwrap();
+    write(&cache, VIEW, &[1]).unwrap();
+    assert!(!cache.can_write(1, false));
+    assert!(cache.can_write(1, true));
+    assert_eq!(cache.host.disk().writes.len(), 2);
+}
+
+#[test]
+fn threads_share_a_small_cache_without_losing_a_byte() {
+    const THREADS: usize = 6;
+    const BLOCK: usize = 3000;
+    let host = Host {
+        threads: true,
+        ..Host::default()
+    };
+    let cache = DriverCache::new(host, 4);
+    let length = THREADS * BLOCK * 40;
+    let owner = LazyWriteOwner {
+        callbacks: 7,
+        context: 8,
+    };
+    for stream in 0..2u64 {
+        cache
+            .host
+            .disk()
+            .files
+            .insert(FILE + stream, vec![0; length]);
+        cache
+            .open(STREAM + stream, FILE + stream, sizes(length), owner)
+            .unwrap();
+    }
+    let value = |round: usize, thread: usize, stream: u64| {
+        (round * 7 + thread * 31 + stream as usize * 101) as u8 | 1
+    };
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let cache = &cache;
+            scope.spawn(move || {
+                for round in 0..40 {
+                    for stream in 0..2 {
+                        let key = STREAM + stream;
+                        let at = ((round * THREADS + thread) * BLOCK) as u64;
+                        let bytes = [value(round, thread, stream); BLOCK];
+                        let through = round % 5 == 0;
+                        let wrote =
+                            unsafe { cache.write(key, at, bytes.as_ptr(), BLOCK, true, through) };
+                        assert_eq!(wrote, Ok(true));
+                        let mut back = [0u8; BLOCK];
+                        let count = unsafe { cache.read(key, at, back.as_mut_ptr(), BLOCK, true) };
+                        assert_eq!(count, Ok(Some(BLOCK)));
+                        assert!(back == bytes, "round {round} thread {thread}");
+                    }
+                    if round % 7 == thread {
+                        cache.lazy_write();
+                    }
+                }
+            });
+        }
+    });
+    for stream in 0..2 {
+        cache.flush(STREAM + stream, None).0.unwrap();
+        cache.close(STREAM + stream, FILE + stream, None, None);
+        let disk = cache.host.disk();
+        let blocks = disk.files[&(FILE + stream)][..length]
+            .chunks(BLOCK)
+            .enumerate();
+        for (block, bytes) in blocks {
+            let expected = value(block / THREADS, block % THREADS, stream);
+            assert!(
+                bytes.iter().all(|byte| *byte == expected),
+                "stream {stream} block {block}"
+            );
+        }
+    }
+    let disk = cache.host.disk();
+    assert!(disk.most_views <= 4);
+    assert_eq!((disk.views, disk.closed.len()), (0, 2));
+}

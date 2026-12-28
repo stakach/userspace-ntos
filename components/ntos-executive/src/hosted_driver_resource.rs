@@ -142,7 +142,7 @@ extern "win64" fn acquire_exclusive(resource: u64, wait: u8) -> u8 {
 }
 
 /// `BOOLEAN ExAcquireResourceSharedLite(PERESOURCE, BOOLEAN Wait)`.
-extern "win64" fn acquire_shared(resource: u64, wait: u8) -> u8 {
+pub(super) extern "win64" fn acquire_shared(resource: u64, wait: u8) -> u8 {
     acquire(resource, Request::Shared, wait)
 }
 
@@ -157,7 +157,7 @@ extern "win64" fn acquire_shared_wait_for_exclusive(resource: u64, wait: u8) -> 
 }
 
 /// `VOID ExReleaseResourceLite(PERESOURCE)`.
-extern "win64" fn release(resource: u64) {
+pub(super) extern "win64" fn release(resource: u64) {
     release_for_thread(resource, s_current_thread());
 }
 

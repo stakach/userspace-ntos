@@ -494,8 +494,7 @@ pub(super) unsafe fn reference_handle(
                 .map_err(|status| status.raw())?;
             return Ok((pointer, grant, attributes));
         }
-        // The owning driver already has its own FILE_OBJECT. Only a binding outside
-        // these consumer rows may use the driver's own handle and IRP_MJ_CLOSE lifetime.
+        // The owning driver already has its own FILE_OBJECT, which is never in these rows.
         if let Some(address) = io_manager_mut()
             .owned_hosted_file_address(domain, file_id)
             .map_err(|status| status.raw())?
@@ -503,6 +502,7 @@ pub(super) unsafe fn reference_handle(
             if row_for_pointer(domain, address).is_some() {
                 return Err(STATUS_INVALID_HANDLE);
             }
+            super::hosted_own_file_references::retain(domain, address)?;
             return Ok((address, grant, attributes));
         }
         let id = NEXT_ROW_ID;
@@ -557,7 +557,10 @@ pub(super) unsafe fn reference_pointer(
 ) -> (i32, u64) {
     let result = (|| -> Result<u64, i32> {
         let (_, domain) = authenticate(ch, reply_cap)?;
-        let id = row_for_pointer(domain, address).ok_or(STATUS_INVALID_PARAMETER)?;
+        let Some(id) = row_for_pointer(domain, address) else {
+            super::hosted_own_file_references::retain(domain, address)?;
+            return Ok(address);
+        };
         if row(id).phase == Phase::Building {
             return Err(STATUS_INVALID_HANDLE);
         }
@@ -687,7 +690,10 @@ pub(super) unsafe fn dereference_pointer_deferred(
 /// Release one canonical File pointer reference. Returns the row when its handle has already
 /// closed, so its final retirement is now due.
 unsafe fn release_pointer(domain: HostedDomainIdentity, address: u64) -> Result<Option<u64>, i32> {
-    let id = row_for_pointer(domain, address).ok_or(STATUS_INVALID_PARAMETER)?;
+    let Some(id) = row_for_pointer(domain, address) else {
+        super::hosted_own_file_references::release(domain, address)?;
+        return Ok(None);
+    };
     let identity = row(id).file.ok_or(STATUS_INVALID_HANDLE)?;
     row(id)
         .projection

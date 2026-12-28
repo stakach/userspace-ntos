@@ -823,6 +823,14 @@ pub(crate) use hosted_driver_uuid::service_hosted_driver_uuid_create;
 mod hosted_driver_device_enumeration;
 #[path = "hosted_driver_fs_support.rs"]
 mod hosted_driver_fs_support;
+#[path = "hosted_driver_cache.rs"]
+mod hosted_driver_cache;
+#[path = "hosted_driver_file_request.rs"]
+mod hosted_driver_file_request;
+#[path = "hosted_driver_stream_file.rs"]
+mod hosted_driver_stream_file;
+#[path = "hosted_own_file_references.rs"]
+mod hosted_own_file_references;
 #[path = "hosted_driver_push_lock.rs"]
 mod hosted_driver_push_lock;
 #[path = "hosted_driver_device_stack.rs"]
@@ -1375,6 +1383,7 @@ const FSD_DATA_KE_NUMBER_PROCESSORS_OFF: u64 = 0x220;
 const FSD_DATA_KD_COM_PORT_IN_USE_OFF: u64 = 0x228;
 const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
 const FSD_DATA_LEGAL_CHARACTERS_OFF: u64 = 0xA48;
+const FSD_DATA_FILE_CACHE_OFF: u64 = 0xA50;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -10289,8 +10298,8 @@ extern "win64" fn s_io_get_related_device_object(file_object: u64) -> u64 {
     if file_object == 0 {
         return 0;
     }
-    let device = unsafe { read_unaligned((file_object + 0x08) as *const u64) };
-    device
+    // A filter above the file system is in another domain, which this one has no device for.
+    unsafe { hosted_driver_device_stack::base_file_system(file_object) }
 }
 
 /// `PVOID MmPageEntireDriver(PVOID AddressWithinSection)`.
@@ -11403,7 +11412,47 @@ unsafe fn trace_refused_forward(device: u64, stack: u64, status: i32) {
     print_str(b"\n");
 }
 
-/// The caller retains the IRP after the completion routine stops its unwind.
+/// Send an IRP whose next stack location is ready, and wait until the drivers below are done with
+/// it. The caller keeps the IRP: the completion routine stops its unwind. An error means that no
+/// driver saw it.
+unsafe fn send_irp_and_wait(device: u64, irp: u64) -> Result<(), i32> {
+    let mut context = HostedSyncForwardContext {
+        event: [0; 3],
+        completed: AtomicBool::new(false),
+    };
+    let event_ptr = context.event.as_mut_ptr() as u64;
+    s_ke_initialize_event(event_ptr, 0, 0);
+    let next = irp_next_stack_location(irp);
+    write_unaligned(
+        (next + WDM_X64_IO_STACK_COMPLETION_ROUTINE_OFFSET) as *mut u64,
+        s_io_forward_sync_completion as *const () as usize as u64,
+    );
+    write_unaligned((next + WDM_X64_IO_STACK_CONTEXT_OFFSET) as *mut u64, event_ptr);
+    write_unaligned((next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8, 0xe0);
+    let mut entry = ForwardEntry::Entered;
+    let status = s_iof_call_driver_with_entry(device, irp, &mut entry);
+    let completed = context.completed.load(Ordering::Acquire);
+    if entry == ForwardEntry::RejectedBeforeDispatch && !completed {
+        return Err(status);
+    }
+    if entry == ForwardEntry::RejectedBeforeDispatch
+        || (status != nt_status::NtStatus::PENDING.raw() && !completed)
+    {
+        crate::provider_bugcheck::report(0xc4, [device, irp, event_ptr, status as u32 as u64]);
+    }
+    if status == nt_status::NtStatus::PENDING.raw() {
+        let wait_status = s_ke_wait_for_single_object(event_ptr, 5, 0, 0, 0);
+        if wait_status != nt_status::NtStatus::SUCCESS.raw() {
+            crate::provider_bugcheck::report(
+                0xc4,
+                [device, irp, event_ptr, wait_status as u32 as u64],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `BOOLEAN IoForwardIrpSynchronously(PDEVICE_OBJECT, PIRP)`.
 extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
     unsafe {
         let Some((stack_count, current_location, _)) = validate_hosted_irp_packet(irp) else {
@@ -11412,10 +11461,6 @@ extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
         if device == 0 || current_location > stack_count || current_location <= 1 {
             return 0;
         }
-        let mut context = HostedSyncForwardContext {
-            event: [0; 3],
-            completed: AtomicBool::new(false),
-        };
         let original_stack = read_unaligned((irp + 0xb8) as *const u64);
         let original_location =
             read_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *const u8);
@@ -11423,8 +11468,6 @@ extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
             read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32);
         let original_information =
             read_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *const u64);
-        let event_ptr = context.event.as_mut_ptr() as u64;
-        s_ke_initialize_event(event_ptr, 0, 0);
         let next = irp_next_stack_location(irp);
         let mut original_next = [0u8; WDM_X64_IO_STACK_LOCATION_SIZE];
         core::ptr::copy_nonoverlapping(
@@ -11433,68 +11476,28 @@ extern "win64" fn s_io_forward_irp_synchronously(device: u64, irp: u64) -> u8 {
             WDM_X64_IO_STACK_LOCATION_SIZE,
         );
         s_io_copy_current_irp_stack_location_to_next(irp);
-        write_unaligned(
-            (next + WDM_X64_IO_STACK_COMPLETION_ROUTINE_OFFSET) as *mut u64,
-            s_io_forward_sync_completion as *const () as usize as u64,
-        );
-        write_unaligned(
-            (next + WDM_X64_IO_STACK_CONTEXT_OFFSET) as *mut u64,
-            event_ptr,
-        );
-        write_unaligned((next + WDM_X64_IO_STACK_CONTROL_OFFSET) as *mut u8, 0xe0);
-        let mut entry = ForwardEntry::Entered;
-        let status = s_iof_call_driver_with_entry(device, irp, &mut entry);
-        if entry == ForwardEntry::RejectedBeforeDispatch {
-            if context.completed.load(Ordering::Acquire)
-                || read_unaligned((irp + 0xb8) as *const u64) != original_stack
-                || read_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *const u8)
-                    != original_location
-                || read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32)
-                    != original_status
-                || read_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *const u64)
-                    != original_information
-            {
-                crate::provider_bugcheck::report(
-                    0xc4,
-                    [device, irp, event_ptr, status as u32 as u64],
-                );
-            }
-            core::ptr::copy_nonoverlapping(
-                original_next.as_ptr(),
-                next as *mut u8,
-                WDM_X64_IO_STACK_LOCATION_SIZE,
-            );
-            write_unaligned((irp + 0xb8) as *mut u64, original_stack);
-            write_unaligned(
-                (irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
-                original_location,
-            );
-            write_unaligned(
-                (irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32,
-                original_status,
-            );
-            write_unaligned(
-                (irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
-                original_information,
-            );
-            trace_refused_forward(device, original_stack, status);
-            return 0;
+        let Err(status) = send_irp_and_wait(device, irp) else {
+            return 1;
+        };
+        if read_unaligned((irp + 0xb8) as *const u64) != original_stack
+            || read_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *const u8)
+                != original_location
+            || read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32)
+                != original_status
+            || read_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *const u64)
+                != original_information
+        {
+            crate::provider_bugcheck::report(0xc4, [device, irp, 0, status as u32 as u64]);
         }
-        if status == nt_status::NtStatus::PENDING.raw() {
-            let wait_status = s_ke_wait_for_single_object(event_ptr, 5, 0, 0, 0);
-            if wait_status != nt_status::NtStatus::SUCCESS.raw() {
-                crate::provider_bugcheck::report(
-                    0xc4,
-                    [device, irp, event_ptr, wait_status as u32 as u64],
-                );
-            }
-        } else if !context.completed.load(Ordering::Acquire) {
-            crate::provider_bugcheck::report(0xc4, [device, irp, event_ptr, status as u32 as u64]);
-        }
-        1
+        core::ptr::copy_nonoverlapping(
+            original_next.as_ptr(),
+            next as *mut u8,
+            WDM_X64_IO_STACK_LOCATION_SIZE,
+        );
+        trace_refused_forward(device, original_stack, status);
+        0
     }
 }
-
 
 unsafe fn trace_wdm_forward_call(
     device: u64,
@@ -19903,11 +19906,27 @@ extern "win64" fn s_se_query_authentication_id_token(token: u64, logon_id: u64) 
     status as u32 as i32
 }
 
-unsafe fn consumer_file_object_in_local_pool(object: u64) -> bool {
+unsafe fn file_object_in_local_pool(object: u64) -> bool {
     component_pool_allocation_capacity(object)
         .is_some_and(|capacity| capacity >= WDM_X64_FILE_OBJECT_SIZE as u64)
         && read_unaligned(object as *const i16) == nt_io_manager::WDM_X64_IO_TYPE_FILE
-        && !hosted_file_objects::fo_is_registered(object)
+}
+
+/// `ObReferenceObject` for a file object, with root's answer.
+unsafe fn reference_file_object(object: u64) -> Result<(), i32> {
+    if hosted_driver_stream_file::retain_if_stream(object) {
+        return Ok(());
+    }
+    let (info, status, reference, _, _) =
+        call_on4_raw((FSD_SERVICE_FILE_LABEL << 12) | 4, 6, object, 0, 0);
+    let status = status as u32 as i32;
+    if info != 4 || (status == STATUS_SUCCESS) != (reference == object) {
+        crate::provider_bugcheck::report(
+            0xc4,
+            [FSD_SERVICE_FILE_LABEL, 6, object, status as u32 as u64],
+        );
+    }
+    if status == STATUS_SUCCESS { Ok(()) } else { Err(status) }
 }
 
 unsafe fn consumer_device_object_in_local_pool(object: u64) -> bool {
@@ -19966,7 +19985,7 @@ extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
                 HOSTED_DEVICE_OP_REFERENCE_POINTER,
             );
         }
-        if !consumer_file_object_in_local_pool(object) {
+        if !file_object_in_local_pool(object) {
             if let Some(reference) = hosted_driver_event_reference::retain_if_owned(object) {
                 return reference;
             }
@@ -19975,10 +19994,11 @@ extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
             }
             return object;
         }
-        let (info, status, reference, _, _) =
-            call_on4_raw((FSD_SERVICE_FILE_LABEL << 12) | 4, 6, object, 0, 0);
-        if info != 4 || status as u32 as i32 != STATUS_SUCCESS || reference != object {
-            crate::provider_bugcheck::report(0xc4, [FSD_SERVICE_FILE_LABEL, 6, object, status]);
+        if let Err(status) = reference_file_object(object) {
+            crate::provider_bugcheck::report(
+                0xc4,
+                [FSD_SERVICE_FILE_LABEL, 6, object, status as u32 as u64],
+            );
         }
     }
     object
@@ -19988,7 +20008,10 @@ extern "win64" fn s_obf_dereference_object(object: u64) -> u64 {
     unsafe {
         let kind = if consumer_device_object_in_local_pool(object) {
             nt_hosted_runtime::HostedDereferenceObjectKind::Device
-        } else if consumer_file_object_in_local_pool(object) {
+        } else if file_object_in_local_pool(object) {
+            if hosted_driver_stream_file::release_if_stream(object) {
+                return 0;
+            }
             nt_hosted_runtime::HostedDereferenceObjectKind::File
         } else if hosted_driver_event_reference::contains(object) {
             nt_hosted_runtime::HostedDereferenceObjectKind::Event
@@ -40058,6 +40081,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_fsrtl_context::bind(reg);
     hosted_driver_file_lock::bind(reg);
     hosted_driver_fs_support::bind(reg);
+    hosted_driver_cache::bind(reg);
     reg.bind(
         "IoBuildAsynchronousFsdRequest",
         hosted_synchronous_fsd_request::build_asynchronous as *const () as usize as u64,
@@ -45836,6 +45860,14 @@ unsafe fn load_hosted_auxiliary_image(
     write_volatile(
         lock_slot_exec_va as *mut u64,
         s_mm_lock_pages_step as *const () as usize as u64,
+    );
+    let step_slot_exec_va = exec_va.checked_add(u64::from(linkage.raising_call_step_slot_rva))?;
+    if read_volatile(step_slot_exec_va as *const u64) != 0 {
+        return None;
+    }
+    write_volatile(
+        step_slot_exec_va as *mut u64,
+        hosted_driver_cache::raising_call_step as *const () as usize as u64,
     );
     let image = hosted_exception_images::capture(
         instance,

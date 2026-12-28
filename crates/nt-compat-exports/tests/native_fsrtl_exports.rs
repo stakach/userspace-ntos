@@ -21,6 +21,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_fs_support.rs"),
     ),
     (
+        "hosted_driver_cache",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_cache.rs"),
+    ),
+    (
         "hosted_driver_fsrtl_name",
         include_str!("../../../components/ntos-executive/src/hosted_driver_fsrtl_name.rs"),
     ),
@@ -64,6 +68,12 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "CcCanIWrite",
+    "CcFlushCache",
+    "CcPurgeCacheSection",
+    "CcSetFileSizes",
+    "CcSetReadAheadGranularity",
+    "CcUninitializeCacheMap",
     "ExInitializePushLock",
     "FsRtlAcknowledgeEcp",
     "FsRtlAddToTunnelCache",
@@ -78,6 +88,7 @@ const IMPORTED: &[&str] = &[
     "FsRtlCheckLockForOplockRequest",
     "FsRtlCheckLockForReadAccess",
     "FsRtlCheckLockForWriteAccess",
+    "FsRtlCopyRead",
     "FsRtlCreateSectionForDataScan",
     "FsRtlDeleteExtraCreateParameterLookasideList",
     "FsRtlDeleteKeyFromTunnelCache",
@@ -146,6 +157,8 @@ const IMPORTED: &[&str] = &[
     "IoRegisterFsRegistrationChange",
     "IoReleaseVpbSpinLock",
     "IoUnregisterFsRegistrationChange",
+    "MmCanFileBeTruncated",
+    "MmFlushImageSection",
     "MmGetSystemRoutineAddress",
     "MmHighestUserAddress",
     "ObCloseHandle",
