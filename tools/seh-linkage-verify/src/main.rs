@@ -40,9 +40,11 @@ const RAISE_PROLOGUE: [u8; 13] = [
 const RAISE_CAPTURED_OFFSET: u32 = 5;
 const RAISE_UNWIND_CODES: [u8; 6] = [13, 1, 0x9e, 0, 6, 2];
 const RAISE_FUNCTION_LEN: u32 = 0x137;
-const ACCESS_VIOLATION_FUNCTION_LEN: u32 = 10;
-// mov rdx, rcx; mov ecx, [rcx]; jmp into SehRaiseStatus after its first instruction.
-const RAISE_EXCEPTION_FUNCTION_LEN: u32 = 10;
+const TAIL_ENTRY_LEN: u32 = 10;
+/// mov ecx, STATUS_ACCESS_VIOLATION; then jmp SehRaiseStatus.
+const ACCESS_VIOLATION_PREFIX: [u8; 5] = [0xb9, 5, 0, 0, 0xc0];
+/// mov rdx, rcx; mov ecx, [rcx]; then jmp into SehRaiseStatus after its first instruction.
+const RAISE_EXCEPTION_PREFIX: [u8; 5] = [0x48, 0x89, 0xca, 0x8b, 0x09];
 const RESUME_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x08];
 const RESUME_UNWIND_CODES: [u8; 2] = [4, 2];
 const RESUME_TRANSFER: [u8; 11] = [
@@ -399,48 +401,46 @@ fn verify_raise_entry(
     Ok(())
 }
 
-fn verify_access_violation_entry(
+/// An entry without a frame: `prefix` prepares registers, then a jump enters `target_rva`.
+fn verify_tail_entry(
     pe: &PeFile<'_>,
     mapped: &nt_pe_loader::MappedImage,
     image: &BorrowedExceptionImage<'_>,
     export: &ExportedSymbol,
-    raise_rva: u32,
+    prefix: [u8; 5],
+    target_rva: u32,
 ) -> Result<(), String> {
+    let name = &export.name;
     let pc = mapped
         .load_base
         .checked_add(u64::from(export.rva))
-        .ok_or("access-violation entry VA overflow")?;
+        .ok_or_else(|| format!("{name} VA overflow"))?;
     let function = match image.lookup_exception_function(pc) {
         Ok(ExceptionFunction::Function {
             image_base,
             function,
         }) if image_base == mapped.load_base && function.begin == export.rva => function,
-        other => {
-            return Err(format!(
-                "access-violation entry lacks exact runtime function: {other:?}"
-            ))
-        }
+        other => return Err(format!("{name} lacks exact runtime function: {other:?}")),
     };
-    let header: [u8; 4] = mapped
+    let header = mapped
         .bytes
         .get(function.unwind_info as usize..function.unwind_info as usize + 4)
-        .ok_or("access-violation unwind header outside image")?
-        .try_into()
-        .map_err(|_| "access-violation unwind header malformed")?;
+        .ok_or_else(|| format!("{name} unwind header outside image"))?;
     let code = mapped
         .bytes
         .get(function.begin as usize..function.end as usize)
-        .ok_or("access-violation body outside image")?;
+        .ok_or_else(|| format!("{name} body outside image"))?;
     let branch_delta = code
         .get(6..10)
         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
         .map(i32::from_le_bytes)
-        .ok_or("access-violation branch is missing")?;
+        .ok_or_else(|| format!("{name} branch is missing"))?;
     let target = i64::from(function.end) + i64::from(branch_delta);
-    if function.end - function.begin != ACCESS_VIOLATION_FUNCTION_LEN
+    if function.end - function.begin != TAIL_ENTRY_LEN
         || header != [1, 0, 0, 0]
-        || code.get(..6) != Some(&[0xb9, 5, 0, 0, 0xc0, 0xe9][..])
-        || target != i64::from(raise_rva)
+        || code[..5] != prefix
+        || code[5] != 0xe9
+        || target != i64::from(target_rva)
         || !pe.sections().iter().any(|section| {
             section.name_str() == ".text"
                 && section_contains(section, export.rva, code.len())
@@ -455,76 +455,11 @@ fn verify_access_violation_entry(
                 && !section.is_executable()
         })
     {
-        return Err("access-violation entry code or unwind metadata invalid".into());
+        return Err(format!("{name} code or unwind metadata invalid"));
     }
     println!(
-        "{} RVA=0x{:x} unwind=0x{:x}",
-        export.name, export.rva, function.unwind_info
-    );
-    Ok(())
-}
-
-fn verify_raise_exception_entry(
-    pe: &PeFile<'_>,
-    mapped: &nt_pe_loader::MappedImage,
-    image: &BorrowedExceptionImage<'_>,
-    export: &ExportedSymbol,
-    raise_rva: u32,
-) -> Result<(), String> {
-    let pc = mapped
-        .load_base
-        .checked_add(u64::from(export.rva))
-        .ok_or("raise-exception entry VA overflow")?;
-    let function = match image.lookup_exception_function(pc) {
-        Ok(ExceptionFunction::Function {
-            image_base,
-            function,
-        }) if image_base == mapped.load_base && function.begin == export.rva => function,
-        other => {
-            return Err(format!(
-                "raise-exception entry lacks exact runtime function: {other:?}"
-            ))
-        }
-    };
-    let header: [u8; 4] = mapped
-        .bytes
-        .get(function.unwind_info as usize..function.unwind_info as usize + 4)
-        .ok_or("raise-exception unwind header outside image")?
-        .try_into()
-        .map_err(|_| "raise-exception unwind header malformed")?;
-    let code = mapped
-        .bytes
-        .get(function.begin as usize..function.end as usize)
-        .ok_or("raise-exception body outside image")?;
-    let branch_delta = code
-        .get(6..10)
-        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-        .map(i32::from_le_bytes)
-        .ok_or("raise-exception branch is missing")?;
-    let target = i64::from(function.end) + i64::from(branch_delta);
-    if function.end - function.begin != RAISE_EXCEPTION_FUNCTION_LEN
-        || header != [1, 0, 0, 0]
-        || code.get(..6) != Some(&[0x48, 0x89, 0xca, 0x8b, 0x09, 0xe9][..])
-        || target != i64::from(raise_rva) + i64::from(RAISE_CAPTURED_OFFSET)
-        || !pe.sections().iter().any(|section| {
-            section.name_str() == ".text"
-                && section_contains(section, export.rva, code.len())
-                && section.is_readable()
-                && section.is_executable()
-                && !section.is_writable()
-        })
-        || !pe.sections().iter().any(|section| {
-            section_contains(section, function.unwind_info, 4)
-                && section.is_readable()
-                && !section.is_writable()
-                && !section.is_executable()
-        })
-    {
-        return Err("raise-exception entry code or unwind metadata invalid".into());
-    }
-    println!(
-        "{} RVA=0x{:x} unwind=0x{:x}",
-        export.name, export.rva, function.unwind_info
+        "{name} RVA=0x{:x} unwind=0x{:x}",
+        export.rva, function.unwind_info
     );
     Ok(())
 }
@@ -1260,11 +1195,25 @@ fn verify(path: &str) -> Result<(), String> {
             continue;
         }
         if export.name == "SehRaiseAccessViolation" {
-            verify_access_violation_entry(&pe, &mapped, &image, &export, raise_rva)?;
+            verify_tail_entry(
+                &pe,
+                &mapped,
+                &image,
+                &export,
+                ACCESS_VIOLATION_PREFIX,
+                raise_rva,
+            )?;
             continue;
         }
         if export.name == "SehRaiseException" {
-            verify_raise_exception_entry(&pe, &mapped, &image, &export, raise_rva)?;
+            verify_tail_entry(
+                &pe,
+                &mapped,
+                &image,
+                &export,
+                RAISE_EXCEPTION_PREFIX,
+                raise_rva + RAISE_CAPTURED_OFFSET,
+            )?;
             continue;
         }
         if export.name == "SehUnwindEx" {
