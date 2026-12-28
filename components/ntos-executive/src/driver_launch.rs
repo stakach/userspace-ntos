@@ -821,6 +821,8 @@ mod hosted_driver_uuid;
 pub(crate) use hosted_driver_uuid::service_hosted_driver_uuid_create;
 #[path = "hosted_driver_device_enumeration.rs"]
 mod hosted_driver_device_enumeration;
+#[path = "hosted_driver_fs_support.rs"]
+mod hosted_driver_fs_support;
 #[path = "hosted_driver_push_lock.rs"]
 mod hosted_driver_push_lock;
 #[path = "hosted_driver_device_stack.rs"]
@@ -40055,6 +40057,11 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_fsrtl_ecp::bind(reg);
     hosted_driver_fsrtl_context::bind(reg);
     hosted_driver_file_lock::bind(reg);
+    hosted_driver_fs_support::bind(reg);
+    reg.bind(
+        "IoBuildAsynchronousFsdRequest",
+        hosted_synchronous_fsd_request::build_asynchronous as *const () as usize as u64,
+    );
     hosted_driver_fsrtl_name::bind(reg);
     hosted_driver_fsrtl_notify::bind(reg);
     hosted_driver_fsrtl_tunnel::bind(reg);
@@ -40356,6 +40363,10 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "InbvNotifyDisplayOwnershipLost",
         hosted_driver_gop::s_inbv_notify_display_ownership_lost as *const () as usize as u64,
+    );
+    reg.bind(
+        "ExInitializePushLock",
+        hosted_driver_push_lock::initialize as *const () as usize as u64,
     );
     reg.bind(
         "ExfAcquirePushLockExclusive",
@@ -41087,6 +41098,22 @@ fn register_fsd_trampolines() -> bool {
         hosted_driver_object_security::se_assign_security as *const () as usize as u64,
     );
     reg.bind(
+        "SeAssignSecurityEx",
+        hosted_driver_object_security::se_assign_security_ex as *const () as usize as u64,
+    );
+    reg.bind(
+        "SeDeassignSecurity",
+        hosted_driver_object_security::se_deassign_security as *const () as usize as u64,
+    );
+    reg.bind(
+        "SeCaptureSubjectContext",
+        hosted_driver_client_security::se_capture_subject_context as *const () as usize as u64,
+    );
+    reg.bind(
+        "SeReleaseSubjectContext",
+        hosted_driver_client_security::se_release_subject_context as *const () as usize as u64,
+    );
+    reg.bind(
         "SeAccessCheck",
         hosted_driver_object_security::se_access_check as *const () as usize as u64,
     );
@@ -41170,6 +41197,11 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "ObfDereferenceObject",
+        s_obf_dereference_object as *const () as usize as u64,
+    );
+    // Root owns the last release and never runs the driver inside it, so none is ever nested.
+    reg.bind(
+        "ObDereferenceObjectDeferDelete",
         s_obf_dereference_object as *const () as usize as u64,
     );
     // Ps/Io current-object identity

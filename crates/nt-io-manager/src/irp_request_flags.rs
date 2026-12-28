@@ -20,6 +20,16 @@ use crate::kernel_irp_builder::{IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPU
 const IRP_MN_MOUNT_VOLUME: u8 = 0x01;
 const IRP_MN_VERIFY_VOLUME: u8 = 0x02;
 
+/// `IoIsOperationSynchronous`, from the request's flags and its file object's. Paging I/O is only
+/// what its own flag says; the flag's bit means something else on any other request.
+pub const fn is_operation_synchronous(irp_flags: u32, file_flags: u32) -> bool {
+    if irp_flags & IRP_PAGING_IO != 0 {
+        irp_flags & IRP_SYNCHRONOUS_PAGING_IO != 0
+    } else {
+        irp_flags & IRP_SYNCHRONOUS_API != 0 || file_flags & crate::wdm_x64::FO_SYNCHRONOUS_IO != 0
+    }
+}
+
 /// The Memory Manager transfer that issued a paging IRP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagingTransfer {

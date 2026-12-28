@@ -5697,40 +5697,16 @@ pub unsafe extern "system" fn rtl_get_dacl_security_descriptor(
     dacl: *mut *mut c_void,
     dacl_defaulted: *mut u8,
 ) -> NtStatus {
-    if sd.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: every descriptor form starts with Revision, Sbz1 and Control.
-    let prefix = unsafe { core::slice::from_raw_parts(sd as *const u8, 4) };
-    let length = match nt_security::raw_rtl::descriptor_header_length(prefix) {
-        Ok(length) => length,
-        Err(status) => return status,
-    };
-    // SAFETY: the caller's descriptor is at least the header its own Control word selects.
-    let header = unsafe { core::slice::from_raw_parts(sd as *const u8, length) };
-    let view = match nt_security::raw_rtl::descriptor_acl(
-        header,
-        sd as u64,
-        nt_security::raw_rtl::DescriptorAcl::Dacl,
-    ) {
-        Ok(view) => view,
-        Err(status) => return status,
-    };
-    // SAFETY: the out-pointers are writable per the contract.
+    // SAFETY: the descriptor is valid and the outputs are null or writable per the contract.
     unsafe {
-        if !dacl_present.is_null() {
-            *dacl_present = view.present as u8;
-        }
-        if view.present {
-            if !dacl.is_null() {
-                *dacl = view.address as *mut c_void;
-            }
-            if !dacl_defaulted.is_null() {
-                *dacl_defaulted = view.defaulted as u8;
-            }
-        }
+        nt_security::descriptor_memory::get_acl(
+            sd.cast(),
+            nt_security::raw_rtl::DescriptorAcl::Dacl,
+            dacl_present,
+            dacl.cast(),
+            dacl_defaulted,
+        )
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlCharToInteger(PCSZ, ULONG base, PULONG value) -> NTSTATUS`. Ported from
