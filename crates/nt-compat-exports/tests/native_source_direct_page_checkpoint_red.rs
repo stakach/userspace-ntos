@@ -28,7 +28,7 @@ fn direct_redrive_moves_the_validated_terminal_receipt_before_discarding_work() 
         "unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,\n        hold_inline_terminal: bool) -> bool {",
         "/// Read-only progress of the exact retained inline terminal.",
     );
-    assert!(work.find("if direct && self.terminal_ack_receipt.is_some()").unwrap()
+    assert!(work.find("if direct && !self.pending && self.terminal_ack_receipt.is_some()").unwrap()
         < work.rfind("self.retire()").unwrap(),
         "the direct service owner must not retire before its parent page handoff");
     let direct = between(
