@@ -8,14 +8,6 @@ pub struct SharedImageMappingIdentity {
 }
 
 impl SharedImageMappingIdentity {
-    pub const fn empty() -> Self {
-        Self {
-            pi: 0,
-            process: ProcessIdentity::empty(),
-            page: 0,
-        }
-    }
-
     pub fn new(pi: u64, process: ProcessIdentity, page: u64) -> Result<Self, u32> {
         if !process.is_valid() {
             return Err(STATUS_INVALID_HANDLE);

@@ -8433,12 +8433,6 @@ enum SharedImageMappingCap {
     Bank { cnode: u64, slot: u16 },
 }
 
-impl SharedImageMappingCap {
-    const fn empty() -> Self {
-        SharedImageMappingCap::Root(0)
-    }
-}
-
 #[derive(Clone, Copy)]
 struct SharedImageMapping {
     identity: nt_memory_manager::SharedImageMappingIdentity,
@@ -8446,34 +8440,14 @@ struct SharedImageMapping {
     cap: SharedImageMappingCap,
 }
 
-impl SharedImageMapping {
-    const fn empty() -> Self {
-        Self {
-            identity: nt_memory_manager::SharedImageMappingIdentity::empty(),
-            age: 0,
-            cap: SharedImageMappingCap::empty(),
-        }
+impl nt_memory_manager::PageRow for SharedImageMapping {
+    fn page_key(&self) -> (u64, u64) {
+        (self.identity.pi, self.identity.page)
     }
 }
 
-const SHARED_IMAGE_MAPPING_CHUNK_CAP: usize = 512;
-
-struct SharedImageMappingChunk {
-    len: usize,
-    entries: [SharedImageMapping; SHARED_IMAGE_MAPPING_CHUNK_CAP],
-}
-
-impl SharedImageMappingChunk {
-    const fn empty() -> Self {
-        Self {
-            len: 0,
-            entries: [SharedImageMapping::empty(); SHARED_IMAGE_MAPPING_CHUNK_CAP],
-        }
-    }
-}
-
-static mut SHARED_IMAGE_MAPPING_CHUNKS: Option<Vec<*mut SharedImageMappingChunk>> = None;
-static SHARED_IMAGE_MAPPING_LIVE: AtomicU64 = AtomicU64::new(0);
+static mut SHARED_IMAGE_MAPPINGS: nt_memory_manager::PageRows<SharedImageMapping> =
+    nt_memory_manager::PageRows::new();
 const IMAGE_MAP_CAP_BANK_RADIX: u32 = 12;
 const IMAGE_MAP_CAP_BANK_SEGMENT_SLOTS: u64 = 1u64 << IMAGE_MAP_CAP_BANK_RADIX;
 const IMAGE_MAP_CAP_BANK_GUARD_BADGE: u64 = 64 - IMAGE_MAP_CAP_BANK_RADIX as u64;
@@ -8522,12 +8496,8 @@ fn image_map_cap_bank_row_stats() -> (usize, usize, u64) {
     }
 }
 
-unsafe fn shared_image_mapping_chunks_mut() -> &'static mut Vec<*mut SharedImageMappingChunk> {
-    let slot = &mut *core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPING_CHUNKS);
-    if slot.is_none() {
-        *slot = Some(Vec::new());
-    }
-    slot.as_mut().unwrap()
+unsafe fn shared_image_mappings() -> &'static nt_memory_manager::PageRows<SharedImageMapping> {
+    &*core::ptr::addr_of!(SHARED_IMAGE_MAPPINGS)
 }
 
 unsafe fn image_map_cap_bank_ensure_segment(segment: usize) -> Option<u64> {
@@ -8653,94 +8623,24 @@ unsafe fn image_map_cap_bank_delete(pi: u8, cnode: u64, slot: u16) -> bool {
     }
 }
 
-unsafe fn shared_image_mapping_alloc_chunk() -> Option<*mut SharedImageMappingChunk> {
-    let layout = core::alloc::Layout::new::<SharedImageMappingChunk>();
-    let ptr = alloc(layout) as *mut SharedImageMappingChunk;
-    if ptr.is_null() {
-        SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    core::ptr::write(ptr, SharedImageMappingChunk::empty());
-    Some(ptr)
-}
-
-unsafe fn shared_image_mapping_chunk_len(chunk: *mut SharedImageMappingChunk) -> usize {
-    if chunk.is_null() {
-        return 0;
-    }
-    (*chunk).len.min(SHARED_IMAGE_MAPPING_CHUNK_CAP)
-}
-
-unsafe fn shared_image_mapping_last_nonempty_chunk(
-    chunks: &[*mut SharedImageMappingChunk],
-) -> Option<(usize, usize)> {
-    let mut index = chunks.len();
-    while index != 0 {
-        index -= 1;
-        let len = shared_image_mapping_chunk_len(chunks[index]);
-        if len != 0 {
-            return Some((index, len));
-        }
-    }
-    None
-}
-
-unsafe fn shared_image_mapping_find(pi: u64, page: u64) -> Option<(usize, usize)> {
-    let chunks = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref()?;
-    for (chunk_index, chunk) in chunks.iter().copied().enumerate() {
-        let len = shared_image_mapping_chunk_len(chunk);
-        let chunk = &*chunk;
-        let mut entry_index = 0usize;
-        while entry_index < len {
-            let mapping = chunk.entries[entry_index];
-            if mapping.identity.pi == pi && mapping.identity.page == page {
-                return Some((chunk_index, entry_index));
-            }
-            entry_index += 1;
-        }
-    }
-    None
-}
-
 unsafe fn shared_image_mapping_find_for(
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
     page: u64,
-) -> Result<Option<(usize, usize)>, u32> {
-    let Some((chunk, index)) = shared_image_mapping_find(pi, page) else {
+) -> Result<Option<usize>, u32> {
+    let Some(index) = shared_image_mappings().find(pi, page) else {
         return Ok(None);
     };
-    let chunks = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref().unwrap();
-    let identity = (*chunks[chunk]).entries[index].identity;
-    identity.admit(pi, process, page)?;
-    Ok(Some((chunk, index)))
+    shared_image_mappings()[index].identity.admit(pi, process, page)?;
+    Ok(Some(index))
 }
 
-unsafe fn shared_image_mapping_remove_at(
-    chunks: &mut Vec<*mut SharedImageMappingChunk>,
-    chunk_index: usize,
-    entry_index: usize,
-) -> Option<SharedImageMapping> {
-    if chunk_index >= chunks.len()
-        || entry_index >= shared_image_mapping_chunk_len(chunks[chunk_index])
-    {
+unsafe fn shared_image_mapping_remove_at(index: usize) -> Option<SharedImageMapping> {
+    let removed = (&mut *core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPINGS)).swap_remove(index);
+    if removed.is_none() {
         SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
-        return None;
     }
-    let removed = (*chunks[chunk_index]).entries[entry_index];
-    let Some((last_chunk_index, last_len)) = shared_image_mapping_last_nonempty_chunk(chunks)
-    else {
-        SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let last_entry_index = last_len - 1;
-    let last = (*chunks[last_chunk_index]).entries[last_entry_index];
-    (*chunks[last_chunk_index]).len = last_entry_index;
-    if chunk_index != last_chunk_index || entry_index != last_entry_index {
-        (*chunks[chunk_index]).entries[entry_index] = last;
-    }
-    SHARED_IMAGE_MAPPING_LIVE.fetch_sub(1, Ordering::Relaxed);
-    Some(removed)
+    removed
 }
 
 fn image_map_cap_bank_live_next_totals() -> (u64, u64) {
@@ -8812,7 +8712,7 @@ unsafe fn shared_image_mapping_prepare_insert(
         SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    if shared_image_mapping_find(identity.pi, identity.page).is_some() {
+    if shared_image_mappings().find(identity.pi, identity.page).is_some() {
         SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -8823,35 +8723,13 @@ unsafe fn shared_image_mapping_push_prepared(
     identity: nt_memory_manager::SharedImageMappingIdentity,
     cap: SharedImageMappingCap,
 ) -> bool {
-    let chunks = shared_image_mapping_chunks_mut();
-    let needs_chunk = chunks
-        .last()
-        .is_none_or(|chunk| chunk.is_null() || (**chunk).len >= SHARED_IMAGE_MAPPING_CHUNK_CAP);
-    if needs_chunk {
-        if chunks.try_reserve(1).is_err() {
-            SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let Some(chunk) = shared_image_mapping_alloc_chunk() else {
-            return false;
-        };
-        chunks.push(chunk);
-    }
-    let chunk = chunks.last_mut().unwrap();
-    let chunk = &mut **chunk;
-    let index = chunk.len;
-    if index >= SHARED_IMAGE_MAPPING_CHUNK_CAP {
+    let _durable = allocator::enter_durable();
+    let mapping = SharedImageMapping { identity, age: next_working_set_age(), cap };
+    if (&mut *core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPINGS)).insert(mapping).is_err() {
         SHARED_IMAGE_MAPPING_FAILS.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    chunk.entries[index] = SharedImageMapping {
-        identity,
-        age: next_working_set_age(),
-        cap,
-    };
-    chunk.len += 1;
-    let live = SHARED_IMAGE_MAPPING_LIVE.fetch_add(1, Ordering::Relaxed) + 1;
-    note_high_water(&SHARED_IMAGE_MAPPING_HW, live);
+    note_high_water(&SHARED_IMAGE_MAPPING_HW, shared_image_mappings().len() as u64);
     true
 }
 
@@ -8913,22 +8791,18 @@ pub(crate) unsafe fn shared_image_source(
 }
 
 unsafe fn shared_image_mapping_contains_pi_unchecked(pi: u64, page: u64) -> bool {
-    shared_image_mapping_find(pi, page).is_some()
+    shared_image_mappings().find(pi, page).is_some()
 }
 
 unsafe fn shared_image_mapping_identity(
     pi: u64,
     page: u64,
 ) -> Option<nt_memory_manager::SharedImageMappingIdentity> {
-    let (chunk, index) = shared_image_mapping_find(pi, page)?;
-    let chunks = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref()?;
-    Some((*chunks[chunk]).entries[index].identity)
+    shared_image_mappings().find(pi, page).map(|index| shared_image_mappings()[index].identity)
 }
 
 unsafe fn shared_image_mapping_debug(pi: u64, page: u64) -> Option<SharedImageMappingCap> {
-    let (chunk, index) = shared_image_mapping_find(pi, page)?;
-    let chunks = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref()?;
-    Some((*chunks[chunk]).entries[index].cap)
+    shared_image_mappings().find(pi, page).map(|index| shared_image_mappings()[index].cap)
 }
 
 unsafe fn shared_image_mapping_take_for(
@@ -8936,14 +8810,13 @@ unsafe fn shared_image_mapping_take_for(
     process: nt_memory_manager::ProcessIdentity,
     page: u64,
 ) -> Result<Option<u64>, u32> {
-    let Some((chunk, index)) = shared_image_mapping_find_for(pi, process, page)? else {
+    let Some(index) = shared_image_mapping_find_for(pi, process, page)? else {
         return Ok(None);
     };
-    let chunks = (*core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPING_CHUNKS)).as_mut().unwrap();
-    let mapping = (*chunks[chunk]).entries[index];
+    let mapping = shared_image_mappings()[index];
     match mapping.cap {
         SharedImageMappingCap::Root(map_cap) => {
-            if shared_image_mapping_remove_at(chunks, chunk, index).is_none() {
+            if shared_image_mapping_remove_at(index).is_none() {
                 return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
             }
             Ok(Some(map_cap))
@@ -8951,7 +8824,7 @@ unsafe fn shared_image_mapping_take_for(
         SharedImageMappingCap::Bank { cnode, slot } => {
             let map_cap = image_map_cap_bank_take_root(mapping.identity.pi as u8, cnode, slot)
                 .map_err(|_| nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
-            if shared_image_mapping_remove_at(chunks, chunk, index).is_none() {
+            if shared_image_mapping_remove_at(index).is_none() {
                 let _ = cnode_delete_recycle_r(map_cap);
                 return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -8980,15 +8853,9 @@ unsafe fn shared_image_mapping_validate_range_for(
     base: u64,
     end: u64,
 ) -> Result<(), u32> {
-    let Some(chunks) = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref() else {
-        return Ok(());
-    };
-    for chunk in chunks.iter().copied() {
-        let len = shared_image_mapping_chunk_len(chunk);
-        for mapping in &(&(*chunk).entries)[..len] {
-            if mapping.identity.pi == pi && mapping.identity.page >= base && mapping.identity.page < end {
-                mapping.identity.admit(pi, process, mapping.identity.page)?;
-            }
+    for mapping in shared_image_mappings().iter() {
+        if mapping.identity.pi == pi && mapping.identity.page >= base && mapping.identity.page < end {
+            mapping.identity.admit(pi, process, mapping.identity.page)?;
         }
     }
     Ok(())
@@ -9001,35 +8868,24 @@ unsafe fn shared_image_mapping_unmap_range(
     end: u64,
 ) -> Result<(), u32> {
     shared_image_mapping_validate_range_for(pi, process, base, end)?;
-    let Some(chunks) = (*core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPING_CHUNKS)).as_mut() else {
-        return Ok(());
-    };
-    let mut chunk_index = 0usize;
-    while chunk_index < chunks.len() {
-        let mut entry_index = 0usize;
-        while chunk_index < chunks.len()
-            && entry_index < shared_image_mapping_chunk_len(chunks[chunk_index])
-        {
-            let mapping = (*chunks[chunk_index]).entries[entry_index];
-            if mapping.identity.pi == pi && mapping.identity.page >= base && mapping.identity.page < end {
-                if win32k_glue::w32_attach_mapped(mapping.identity.page) {
-                    win32k_glue::detach_attached_client_page(pi, mapping.identity.page)?;
-                }
-                if shared_image_mapping_delete_cap(mapping.identity.pi as u8, mapping.cap) {
-                    let removed =
-                        shared_image_mapping_remove_at(chunks, chunk_index, entry_index);
-                    assert!(removed.is_some_and(|removed| {
-                        removed.identity == mapping.identity
-                            && removed.cap == mapping.cap
-                    }));
-                } else {
-                    return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
-                }
-            } else {
-                entry_index += 1;
+    let mut index = 0usize;
+    while index < shared_image_mappings().len() {
+        let mapping = shared_image_mappings()[index];
+        if mapping.identity.pi == pi && mapping.identity.page >= base && mapping.identity.page < end {
+            if win32k_glue::w32_attach_mapped(mapping.identity.page) {
+                win32k_glue::detach_attached_client_page(pi, mapping.identity.page)?;
             }
+            if shared_image_mapping_delete_cap(mapping.identity.pi as u8, mapping.cap) {
+                let removed = shared_image_mapping_remove_at(index);
+                assert!(removed.is_some_and(|removed| {
+                    removed.identity == mapping.identity && removed.cap == mapping.cap
+                }));
+            } else {
+                return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
+            }
+        } else {
+            index += 1;
         }
-        chunk_index += 1;
     }
     Ok(())
 }
@@ -9038,36 +8894,23 @@ unsafe fn shared_image_mapping_unmap_process(
     pi: u64,
     process: nt_memory_manager::ProcessIdentity,
 ) -> (u64, u64) {
-    let Some(chunks) = (*core::ptr::addr_of_mut!(SHARED_IMAGE_MAPPING_CHUNKS)).as_mut() else {
-        return (0, 0);
-    };
     let mut removed = 0u64;
     let mut failures = 0u64;
-    let mut chunk_index = 0usize;
-    while chunk_index < chunks.len() {
-        let mut entry_index = 0usize;
-        while chunk_index < chunks.len()
-            && entry_index < shared_image_mapping_chunk_len(chunks[chunk_index])
-        {
-            let mapping = (*chunks[chunk_index]).entries[entry_index];
-            if mapping.identity.pi == pi && mapping.identity.process == process {
-                if shared_image_mapping_delete_cap(mapping.identity.pi as u8, mapping.cap) {
-                    let removed_mapping =
-                        shared_image_mapping_remove_at(chunks, chunk_index, entry_index);
-                    assert!(removed_mapping.is_some_and(|removed| {
-                        removed.identity == mapping.identity
-                            && removed.cap == mapping.cap
-                    }));
-                    removed = removed.saturating_add(1);
-                } else {
-                    failures = failures.saturating_add(1);
-                    entry_index += 1;
-                }
-            } else {
-                entry_index += 1;
-            }
+    let mut index = 0usize;
+    while index < shared_image_mappings().len() {
+        let mapping = shared_image_mappings()[index];
+        if mapping.identity.pi != pi || mapping.identity.process != process {
+            index += 1;
+        } else if shared_image_mapping_delete_cap(mapping.identity.pi as u8, mapping.cap) {
+            let removed_mapping = shared_image_mapping_remove_at(index);
+            assert!(removed_mapping.is_some_and(|removed| {
+                removed.identity == mapping.identity && removed.cap == mapping.cap
+            }));
+            removed = removed.saturating_add(1);
+        } else {
+            failures = failures.saturating_add(1);
+            index += 1;
         }
-        chunk_index += 1;
     }
     if IMAGE_MAP_CAP_BANK_LIVE_TOTAL.load(Ordering::Relaxed) == 0 {
         IMAGE_MAP_CAP_BANK_NEXT.store(0, Ordering::Relaxed);
@@ -9078,11 +8921,7 @@ unsafe fn shared_image_mapping_unmap_process(
 unsafe fn shared_image_mapping_process_is_empty(pi: usize) -> bool {
     let bank_empty = (&*core::ptr::addr_of!(IMAGE_MAP_CAP_BANK_LIVE_BY_PI))
         .get(pi).is_none_or(|row| row.load(Ordering::Acquire) == 0);
-    bank_empty && (&*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref()
-        .is_none_or(|chunks| chunks.iter().all(|&chunk| {
-            let len = shared_image_mapping_chunk_len(chunk);
-            !(&(*chunk).entries)[..len].iter().any(|mapping| mapping.identity.pi as usize == pi)
-        }))
+    bank_empty && !shared_image_mappings().iter().any(|mapping| mapping.identity.pi as usize == pi)
 }
 
 unsafe fn process_working_set_register(pi: usize) -> Result<(), u32> {
@@ -9122,25 +8961,20 @@ unsafe fn process_working_set_resident_pages(
             evictable: record.alias == 0 || demand_aliases.contains(&record.alias),
         });
     }
-    if let Some(chunks) = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref() {
-        for chunk in chunks.iter().copied() {
-            let len = shared_image_mapping_chunk_len(chunk);
-            for mapping in (&(*chunk).entries)[..len]
-                .iter()
-                .filter(|mapping| mapping.identity.pi as usize == pi)
-            {
-                mapping.identity.admit(pi as u64, process, mapping.identity.page)?;
-                pages
-                    .try_reserve(1)
-                    .map_err(|_| nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
-                pages.push(nt_memory_manager::WorkingSetPage {
-                    page: mapping.identity.page,
-                    age: mapping.age,
-                    locked: vm_page_lock_is_locked(pi as u64, mapping.identity.page),
-                    evictable: true,
-                });
-            }
-        }
+    for mapping in shared_image_mappings()
+        .iter()
+        .filter(|mapping| mapping.identity.pi as usize == pi)
+    {
+        mapping.identity.admit(pi as u64, process, mapping.identity.page)?;
+        pages
+            .try_reserve(1)
+            .map_err(|_| nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
+        pages.push(nt_memory_manager::WorkingSetPage {
+            page: mapping.identity.page,
+            age: mapping.age,
+            locked: vm_page_lock_is_locked(pi as u64, mapping.identity.page),
+            evictable: true,
+        });
     }
     if kuser_page_alias_get(pi) != 0 {
         pages

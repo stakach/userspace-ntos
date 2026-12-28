@@ -89,31 +89,31 @@ fn impossible_storage_reservation_preserves_exact_reclaim_and_transfer_owners() 
 
 #[test]
 fn chunk_boundary_swap_remove_preserves_exact_held_record_identities() {
-    let mut registry = populated(storage::RECORDS_PER_CHUNK + 2);
+    let mut registry = populated(crate::page_rows::RECORDS_PER_CHUNK + 2);
     let first = registry.record_at(0).unwrap();
     let transfer = registry.prepare_transfer_exact(&[first]).unwrap();
     let held = transfer.records()[0];
-    let boundary = registry.record_at(storage::RECORDS_PER_CHUNK - 1).unwrap();
+    let boundary = registry.record_at(crate::page_rows::RECORDS_PER_CHUNK - 1).unwrap();
     let reclaim = registry
         .begin_reclaim_exact(boundary, ClientFrameReclaimIntent::Release)
         .unwrap();
-    let moved = registry.record_at(storage::RECORDS_PER_CHUNK + 1).unwrap();
-    let removed = registry.record_at(storage::RECORDS_PER_CHUNK).unwrap();
+    let moved = registry.record_at(crate::page_rows::RECORDS_PER_CHUNK + 1).unwrap();
+    let removed = registry.record_at(crate::page_rows::RECORDS_PER_CHUNK).unwrap();
     assert_eq!(registry.take_exact(removed), Some(removed));
-    assert_eq!(registry.record_at(storage::RECORDS_PER_CHUNK), Some(moved));
+    assert_eq!(registry.record_at(crate::page_rows::RECORDS_PER_CHUNK), Some(moved));
     assert_eq!(registry.get(3, held.page), Some(held));
     assert_eq!(registry.get(3, reclaim.page), Some(reclaim));
     registry.finish_transfer(transfer).unwrap();
     assert_eq!(registry.record_at(0), Some(moved));
     assert_eq!(registry.get(3, reclaim.page), Some(reclaim));
     assert_eq!(registry.reclaiming_count(), 1);
-    assert_eq!(registry.records().count(), storage::RECORDS_PER_CHUNK);
+    assert_eq!(registry.records().count(), crate::page_rows::RECORDS_PER_CHUNK);
     assert_eq!(registry.record_at(registry.len()), None);
 }
 
 #[test]
 fn refused_chunk_growth_retains_owners_and_reuses_only_empty_reserved_storage() {
-    let mut registry = populated(storage::RECORDS_PER_CHUNK);
+    let mut registry = populated(crate::page_rows::RECORDS_PER_CHUNK);
     let reclaim = registry.record_at(0).unwrap();
     let reclaim = registry
         .begin_reclaim_exact(reclaim, ClientFrameReclaimIntent::Release)
@@ -125,14 +125,14 @@ fn refused_chunk_growth_retains_owners_and_reuses_only_empty_reserved_storage() 
     let mut allocations = 0;
     let result = registry
         .records
-        .try_reserve_with(storage::RECORDS_PER_CHUNK * 2, || {
+        .try_reserve_with(crate::page_rows::RECORDS_PER_CHUNK * 2, || {
             allocations += 1;
             if allocations == 2 {
                 return Err(());
             }
             let mut chunk = Vec::new();
             chunk
-                .try_reserve_exact(storage::RECORDS_PER_CHUNK)
+                .try_reserve_exact(crate::page_rows::RECORDS_PER_CHUNK)
                 .map_err(|_| ())?;
             Ok(chunk)
         });
@@ -140,13 +140,13 @@ fn refused_chunk_growth_retains_owners_and_reuses_only_empty_reserved_storage() 
     assert_eq!(allocations, 2);
     assert_eq!(registry.records().copied().collect::<Vec<_>>(), before);
     assert_eq!(registry.reclaiming_count(), 2);
-    assert_eq!(registry.stats().capacity, storage::RECORDS_PER_CHUNK * 2);
+    assert_eq!(registry.stats().capacity, crate::page_rows::RECORDS_PER_CHUNK * 2);
     assert_eq!(registry.get(3, reclaim.page), Some(reclaim));
     assert_eq!(registry.get(3, held.page), Some(held));
     registry
         .insert(3, LIFETIME, 0x500000, 0x9000, 0, 0, 0, true)
         .unwrap();
-    assert_eq!(registry.len(), storage::RECORDS_PER_CHUNK + 1);
+    assert_eq!(registry.len(), crate::page_rows::RECORDS_PER_CHUNK + 1);
     assert_eq!(registry.get(3, reclaim.page), Some(reclaim));
     assert_eq!(registry.get(3, held.page), Some(held));
     registry.finish_transfer(transfer).unwrap();
