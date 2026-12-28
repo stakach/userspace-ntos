@@ -241,3 +241,41 @@ fn mixed_requests_never_overlap_and_leave_one_free_block_at_the_end() {
     let usage = pool.usage().unwrap();
     assert_eq!((usage.free_blocks, usage.free), (1, usage.used - DATA - 16));
 }
+
+#[test]
+fn a_driver_frees_only_a_block_the_root_never_looked_at() {
+    let mut pool = pool(BYTES);
+    let private = pool.allocate(40).unwrap();
+    let known = pool.allocate(40).unwrap();
+    assert_eq!(pool.look_at(known), Some(HostedPoolBlockState::Live));
+    assert_eq!(pool.capacity(known), Some(40), "the mark is not part of the capacity");
+    assert!(!pool.free_private(known));
+    assert_eq!(pool.state(known), Some(HostedPoolBlockState::Live));
+    assert!(pool.free_private(private));
+    assert_eq!(pool.state(private), Some(HostedPoolBlockState::Free));
+    // What is not a live block is for the root to report.
+    assert!(!pool.free_private(private));
+    assert!(!pool.free_private(known + 16));
+    pool.free(known).unwrap();
+}
+
+#[test]
+fn a_new_block_carries_no_mark_from_its_space() {
+    let mut pool = pool(BYTES);
+    let first = pool.allocate(40).unwrap();
+    pool.allocate(16).unwrap();
+    pool.look_at(first);
+    pool.free(first).unwrap();
+    assert_eq!(pool.look_at(first), Some(HostedPoolBlockState::Free));
+    assert_eq!(pool.allocate(40), Ok(first));
+    assert!(pool.free_private(first));
+}
+
+#[test]
+fn a_block_the_root_allocates_is_known_to_it() {
+    let mut pool = pool(BYTES);
+    let block = pool.allocate_known(40).unwrap();
+    assert_eq!(pool.capacity(block), Some(40));
+    assert!(!pool.free_private(block));
+    pool.free(block).unwrap();
+}

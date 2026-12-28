@@ -1557,6 +1557,7 @@ pub(crate) unsafe fn note_autonomous_attempt(route: PeerRoute) {
 
 pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
     let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
+    let receiver = owner().receiver.as_ref().ok_or(Error::Initialization)?;
     let start = LAST_AUTONOMOUS_ATTEMPT
         .and_then(|route| peers.iter().position(|row| row.route == Some(route)))
         .map_or(0, |index| index + 1);
@@ -1571,8 +1572,12 @@ pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
         let Some(route) = row.route else {
             continue;
         };
-        if next_message(route)?.is_none() {
+        // Most threads have nothing waiting. Prove the physical identity of the others only.
+        if receiver.next_unadmitted(route).is_none() {
             continue;
+        }
+        if resolve(route, false).is_none() {
+            return Err(Error::PhysicalIdentity);
         }
         match local_admission_readiness(route)? {
             Ok(()) => return Ok(Some(route)),

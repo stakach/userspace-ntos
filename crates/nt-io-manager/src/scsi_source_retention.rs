@@ -352,20 +352,28 @@ impl ScsiSourceRetentionLedger {
         Ok(())
     }
 
+    /// Whether a use still owns `block`. A block that got the address of a freed one is not owned.
     pub fn protects_pool(
         &self,
         owner: SourceIrpOwner,
         domain: HostedDomainIdentity,
-        address: u64,
+        block: SourcePoolAllocationIdentity,
     ) -> bool {
-        self.rows.iter().any(|row| row.children.source.owner == owner
-            && row.children.source.domain == domain
-            && (matches!(row.children.srb, ScsiSrbSource::Pool(srb) if srb.component_address == address)
-                || matches!(row.children.sense, Some(SourceMemoryIdentity::Pool { allocation, .. })
-                    if allocation.component_address == address)
-                || row.children.mdl.is_some_and(|mdl| mdl.pool.component_address == address)
-                || matches!(row.children.data, Some(SourceMemoryIdentity::Pool { allocation, .. })
-                    if allocation.component_address == address)))
+        self.rows.iter().any(|row| {
+            let children = &row.children;
+            let pool = |memory| match memory {
+                Some(SourceMemoryIdentity::Pool { allocation, .. }) => Some(allocation),
+                _ => None,
+            };
+            let srb = match children.srb {
+                ScsiSrbSource::Pool(srb) => Some(srb),
+                ScsiSrbSource::Stack { .. } => None,
+            };
+            children.source.owner == owner
+                && children.source.domain == domain
+                && [srb, pool(children.sense), children.mdl.map(|mdl| mdl.pool), pool(children.data)]
+                    .contains(&Some(block))
+        })
     }
 
     pub fn protects_mdl(
@@ -628,6 +636,36 @@ mod tests {
         }
     }
 
+    /// The pool block of `children` that starts at `address`.
+    fn block(children: ScsiSourceChildren, address: u64) -> SourcePoolAllocationIdentity {
+        let mut blocks = Vec::new();
+        if let ScsiSrbSource::Pool(srb) = children.srb { blocks.push(srb); }
+        for memory in [children.sense, children.data] {
+            if let Some(SourceMemoryIdentity::Pool { allocation, .. }) = memory {
+                blocks.push(allocation);
+            }
+        }
+        blocks.extend(children.mdl.map(|mdl| mdl.pool));
+        blocks.into_iter().find(|block| block.component_address == address).unwrap()
+    }
+
+    /// Run 52281287820: 16 times per boot the disk driver got the address of a finished
+    /// request's block for something else. Its free was put off and never happened.
+    #[test]
+    fn a_new_block_at_a_recorded_address_is_not_owned() {
+        let children = fixture();
+        let mut ledger = ScsiSourceRetentionLedger::new();
+        ledger.retain(children).unwrap();
+        for address in [0x2000, 0x3000, 0x4000, 0x5000] {
+            let recorded = block(children, address);
+            assert!(ledger.protects_pool(children.source.owner, children.source.domain, recorded));
+            let later = SourcePoolAllocationIdentity {
+                pool_generation: recorded.pool_generation + 28, ..recorded
+            };
+            assert!(!ledger.protects_pool(children.source.owner, children.source.domain, later));
+        }
+    }
+
     #[test]
     fn stack_local_claim_srb_is_retained_until_source_completion_and_provider_ack() {
         let mut children = fixture();
@@ -651,7 +689,9 @@ mod tests {
         assert!(!ledger.protects_pool(
             children.source.owner,
             children.source.domain,
-            0x8100,
+            SourcePoolAllocationIdentity {
+                component_address: 0x8100, capacity: 0x58, pool_generation: 5,
+            },
         ));
         let irp = IrpId::new(3, 8);
         ledger.enter(children, irp).unwrap();
@@ -715,9 +755,9 @@ mod tests {
         let children = fixture();
         let irp = IrpId::new(3, 7);
         ledger.retain(children).unwrap();
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x2000));
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x3000));
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x4000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x2000)));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x3000)));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x4000)));
         assert!(ledger.protects_mdl(children.source.owner, children.source.domain, 0x3000));
         ledger.enter(children, irp).unwrap();
         ledger.pending(children, irp).unwrap();
@@ -743,14 +783,14 @@ mod tests {
             "provider ACK without source publication cannot authorize reuse");
         ledger.publish_source(children, irp).unwrap();
         assert!(ledger.source_published(children.use_ticket));
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x2000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x2000)));
         assert_eq!(
             ledger.release(children),
             Err(ScsiSourceRetentionError::WrongPhase)
         );
         ledger.source_completed(children, irp).unwrap();
         ledger.release(children).unwrap();
-        assert!(!ledger.protects_pool(children.source.owner, children.source.domain, 0x2000));
+        assert!(!ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x2000)));
     }
 
     #[test]
@@ -787,7 +827,7 @@ mod tests {
         assert!(ledger.contains_exact(next));
         assert_eq!(ledger.phase(next.use_ticket), Some(ScsiSourcePhase::Pending));
         for address in [0x2000, 0x3000, 0x4000, 0x5000] {
-            assert!(ledger.protects_pool(next.source.owner, next.source.domain, address),
+            assert!(ledger.protects_pool(next.source.owner, next.source.domain, block(next, address)),
                 "new use still owns each physical child after old ACK");
         }
         assert!(ledger.protects_mdl(next.source.owner, next.source.domain, 0x3000));
@@ -796,7 +836,7 @@ mod tests {
         ledger.source_completed(next, next_provider).unwrap();
         ledger.acknowledge(next, next_provider).unwrap();
         ledger.release(next).unwrap();
-        assert!(!ledger.protects_pool(next.source.owner, next.source.domain, 0x2000));
+        assert!(!ledger.protects_pool(next.source.owner, next.source.domain, block(next, 0x2000)));
     }
 
     #[test]
@@ -923,7 +963,7 @@ mod tests {
             ledger.abandon_prepared(children),
             Err(ScsiSourceRetentionError::WrongPhase)
         );
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x2000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x2000)));
     }
 
     #[test]
@@ -951,7 +991,7 @@ mod tests {
             ledger.terminal(children, IrpId::new(3, 8)),
             Err(ScsiSourceRetentionError::WrongIdentity)
         );
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x2000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x2000)));
     }
 
     #[test]
@@ -1060,7 +1100,7 @@ mod tests {
         let mut ledger = ScsiSourceRetentionLedger::new();
         let children = fixture();
         ledger.retain(children).unwrap();
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x5000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x5000)));
         let mut stale = children;
         if let Some(SourceMemoryIdentity::Pool { allocation, .. }) = &mut stale.sense {
             allocation.pool_generation += 1;
@@ -1097,7 +1137,7 @@ mod tests {
         let mut ledger = ScsiSourceRetentionLedger::new();
         ledger.retain(children)
             .expect("ClassPnP embeds its sense buffer inside a live transfer-packet allocation");
-        assert!(ledger.protects_pool(children.source.owner, children.source.domain, 0x5000));
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, block(children, 0x5000)));
 
         let mut escaped = children;
         escaped.sense = Some(SourceMemoryIdentity::Pool {

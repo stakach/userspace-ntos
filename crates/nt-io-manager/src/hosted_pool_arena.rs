@@ -5,12 +5,15 @@
 //! block with free neighbours, so space cut up by small requests becomes whole again, and a
 //! request can take any part of a free block. Callers hold the pool lock for every operation.
 //!
+//! The capacity word also says whether the root has records of the block (`ROOT_KNOWS`). The root
+//! sets the mark when it looks at a live block or allocates one. A free clears it.
+//!
 //! Some readers walk the header chain without the lock. For them the chain stays valid after
 //! every single store: new headers are written before the store that makes them reachable, and
 //! joining is one store that skips headers without changing them. `generation` moves before any
 //! freed space is handed out again, so an unchanged value proves a walk read no reused header.
 
-use super::hosted_pool_range::HostedPoolAllocation;
+use super::hosted_pool_range::{header_capacity, HostedPoolAllocation, ROOT_KNOWS};
 
 /// Offset of the end of the used part. It never decreases.
 pub const USED_OFFSET: u64 = 0;
@@ -173,8 +176,44 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
         payload.map(|payload| self.address + payload).ok_or(HostedPoolAllocateError::NoRoom)
     }
 
+    /// Allocate for the root, which keeps records of the block.
+    pub fn allocate_known(&mut self, size: u64) -> Result<u64, HostedPoolAllocateError> {
+        let address = self.allocate(size)?;
+        self.mark(address - self.address);
+        Ok(address)
+    }
+
+    /// What `address` names, for the root. A live block is marked, since the root may record it.
+    pub fn look_at(&mut self, address: u64) -> Option<HostedPoolBlockState> {
+        let state = self.state(address)?;
+        if state == HostedPoolBlockState::Live {
+            self.mark(address - self.address);
+        }
+        Some(state)
+    }
+
+    /// Free a live block the root has never looked at. False changes nothing: the root must
+    /// decide about the block, or report what is wrong with the address.
+    pub fn free_private(&mut self, address: u64) -> bool {
+        self.free_admitted(address, |header| header & ROOT_KNOWS == 0) == Ok(true)
+    }
+
+    fn mark(&mut self, base: u64) {
+        let header = self.memory.read(base - 16);
+        self.memory.write(base - 16, header | ROOT_KNOWS);
+    }
+
     /// Return a block to the pool and join it with the free blocks beside it.
     pub fn free(&mut self, address: u64) -> Result<(), HostedPoolFreeError> {
+        self.free_admitted(address, |_| true).map(|_| ())
+    }
+
+    /// Free a live block if `admit` accepts its capacity word.
+    fn free_admitted(
+        &mut self,
+        address: u64,
+        admit: impl Fn(u64) -> bool,
+    ) -> Result<bool, HostedPoolFreeError> {
         let offset = address.checked_sub(self.address).ok_or(HostedPoolFreeError::NotABlock)?;
         let scan = self.scan(Some(offset), None).ok_or(HostedPoolFreeError::Corrupt)?;
         let Some(Target { state, block, previous }) = scan.target else {
@@ -184,6 +223,9 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
             HostedPoolBlockState::Live => {}
             HostedPoolBlockState::Free => return Err(HostedPoolFreeError::AlreadyFree),
             HostedPoolBlockState::NotABlock => return Err(HostedPoolFreeError::NotABlock),
+        }
+        if !admit(self.memory.read(block.base - 16)) {
+            return Ok(false);
         }
         let mut end = block.base + block.capacity;
         let mut next = scan.after_target.map_or(0, |after| after.block.base);
@@ -204,7 +246,7 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
                 self.link_from(previous.map(|prior| prior.block.base), block.base);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What `address` names, or `None` if the pool's records contradict each other.
@@ -318,7 +360,7 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
             if base > used {
                 return None;
             }
-            let block = HostedPoolAllocation { base, capacity: self.memory.read(base - 16) };
+            let block = HostedPoolAllocation { base, capacity: header_capacity(self.memory.read(base - 16)) };
             end = base.checked_add(block.capacity).filter(|end| *end <= used)?;
             if block.capacity == 0 || (next_free != 0 && next_free < end && next_free != base) {
                 return None;

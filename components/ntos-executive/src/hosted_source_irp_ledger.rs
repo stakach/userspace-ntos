@@ -1575,7 +1575,7 @@ unsafe fn create_name_source_allocation_unowned(
         && !caller_graph_protects_current_member_unlocked(inst, domain, address)
         && [SourceIrpOwner::HostedDriver(instance_index), SourceIrpOwner::HostedCaller(instance_index)]
             .iter().all(|owner| !auxiliary().protected_pool_child(*owner, domain, address)
-                && !scsi_children().protects_pool(*owner, domain, address))
+                && !scsi_children().protects_pool(*owner, domain, identity))
         && !hosted_driver_dynamic_type::owns_type_allocation(instance_index, address)
         && !hosted_driver_dynamic_type::owns_object_allocation(instance_index, address)
         && !hosted_mmio_broker::hosted_pool_owned_mmio::has_source_rows(inst, address)
@@ -1677,9 +1677,9 @@ fn retire_allocation_inner(
             domain,
             component_address,
         )
-        || op == 3 && scsi_children().protects_pool(
-            SourceIrpOwner::HostedDriver(instance_index), domain, component_address,
-        )
+        || pool_identity.is_some_and(|block| scsi_children().protects_pool(
+            SourceIrpOwner::HostedDriver(instance_index), domain, block,
+        ))
     {
         let status = if selected_name { nt_status::NtStatus::DEVICE_BUSY }
             else { nt_status::NtStatus::PENDING };

@@ -3952,7 +3952,7 @@ pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
         print_u64(size);
         print_str(b"\n");
     }
-    let Some(block) = hosted_pool_alloc_locked(FSD_POOL_VADDR, size) else {
+    let Some(block) = hosted_pool_allocated(hosted_pool_arena(FSD_POOL_VADDR).allocate(size)) else {
         print_str(b"[fsd-host] POOL EXHAUSTED size=0x");
         print_hex(size as u32);
         if let Some(usage) = hosted_pool_arena(FSD_POOL_VADDR).usage() {
@@ -3973,6 +3973,15 @@ pub(crate) unsafe fn pool_alloc(size: u64) -> u64 {
 unsafe fn pool_free(p: u64) {
     let _guard = component_pool_lock();
     let _ = pool_free_locked(p);
+}
+
+/// Free a block the root has no records of. False changes nothing: only the root can decide.
+#[track_caller]
+unsafe fn pool_free_private(p: u64) -> bool {
+    let _guard = component_pool_lock();
+    let freed = hosted_pool_arena(FSD_POOL_VADDR).free_private(p);
+    if freed { record_hosted_pool_free(FSD_POOL_VADDR, p); }
+    freed
 }
 
 /// The constructor owner uses this only after root proves publication never acquired the block.
@@ -4895,12 +4904,17 @@ unsafe fn hosted_pool_free_locked(
     address: u64,
 ) -> Result<(), nt_io_manager::hosted_pool_arena::HostedPoolFreeError> {
     hosted_pool_arena(pool_view_base).free(address)?;
+    record_hosted_pool_free(pool_view_base, address);
+    Ok(())
+}
+
+#[track_caller]
+unsafe fn record_hosted_pool_free(pool_view_base: u64, address: u64) {
     nt_io_manager::hosted_pool_history::record_free(
         &mut HostedPoolView(pool_view_base),
         address,
         core::ptr::from_ref(core::panic::Location::caller()) as u64,
     );
-    Ok(())
 }
 
 /// A driver freed what is not allocated. Say who freed it before. The pool lock is held.
@@ -4929,6 +4943,17 @@ fn component_pool_end() -> u64 {
 
 unsafe fn component_pool_allocation_capacity(component_va: u64) -> Option<u64> {
     pool_allocation_range_in_view(FSD_POOL_VADDR, component_va).map(|(_, capacity)| capacity)
+}
+
+/// Whether `bytes` at `component_va` lie inside one block that is not free. The lock is held.
+unsafe fn component_pool_live_range_locked(component_va: u64, bytes: u64) -> bool {
+    use nt_io_manager::hosted_pool_arena::HostedPoolBlockState;
+    // Every block starts at a multiple of 16.
+    let start = component_va & !15;
+    pool_allocation_in_view(FSD_POOL_VADDR, start, component_va - start + bytes).is_some_and(
+        |block| hosted_pool_arena(FSD_POOL_VADDR).state(FSD_POOL_VADDR + block.base)
+            == Some(HostedPoolBlockState::Live),
+    )
 }
 
 /// Whether `bytes` at `component_va` lie inside one allocation, which may start before them.
@@ -5136,19 +5161,20 @@ unsafe fn hosted_instance_pool_alloc(inst: DriverInstance, size: u64) -> Option<
         return None;
     }
     let _guard = hosted_instance_pool_lock(inst.exec_pool_va)?;
-    hosted_pool_alloc_locked(inst.exec_pool_va, size)
+    hosted_instance_pool_alloc_unlocked(inst, size)
 }
 
 /// The allocation catalog already holds this pool's lock while publishing physical rows.
 unsafe fn hosted_instance_pool_alloc_unlocked(inst: DriverInstance, size: u64) -> Option<u64> {
-    hosted_pool_alloc_locked(inst.exec_pool_va, size)
+    if inst.exec_pool_va == 0 { return None; }
+    hosted_pool_allocated(hosted_pool_arena(inst.exec_pool_va).allocate_known(size))
 }
 
-/// Both address-space views use the same allocator.
-unsafe fn hosted_pool_alloc_locked(pool_view_base: u64, size: u64) -> Option<u64> {
+fn hosted_pool_allocated(
+    result: Result<u64, nt_io_manager::hosted_pool_arena::HostedPoolAllocateError>,
+) -> Option<u64> {
     use nt_io_manager::hosted_pool_arena::HostedPoolAllocateError;
-    if pool_view_base == 0 { return None; }
-    match hosted_pool_arena(pool_view_base).allocate(size) {
+    match result {
         Ok(address) => Some(address),
         Err(HostedPoolAllocateError::NoRoom) => None,
         Err(HostedPoolAllocateError::Corrupt) => {
@@ -5192,12 +5218,14 @@ unsafe fn hosted_instance_pool_free(inst: DriverInstance, p: u64) -> bool {
     hosted_instance_pool_free_unlocked(inst, p)
 }
 
+/// Every record the root makes of a driver's block starts here. The driver must then ask the root
+/// to free the block; see `pool_free_private`.
 unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
     inst: DriverInstance,
     p: u64,
 ) -> Option<bool> {
     use nt_io_manager::hosted_pool_arena::HostedPoolBlockState;
-    match hosted_pool_arena(inst.exec_pool_va).state(p)? {
+    match hosted_pool_arena(inst.exec_pool_va).look_at(p)? {
         HostedPoolBlockState::Live => Some(false),
         HostedPoolBlockState::Free => Some(true),
         HostedPoolBlockState::NotABlock => None,
@@ -8249,6 +8277,9 @@ extern "win64" fn s_ex_free_pool(p: u64) {
     if hosted_driver_contiguous_memory::in_aperture(p) {
         unsafe { crate::provider_bugcheck::report(0xc4, [0x434f_4e54, p, 3, 0]); }
     }
+    if unsafe { pool_free_private(p) } {
+        return;
+    }
     let status = unsafe { hosted_source_retirement::retire(3, p) };
     if status != STATUS_SUCCESS && status as u32 != STATUS_PENDING {
         unsafe {
@@ -9635,46 +9666,9 @@ unsafe fn publish_safe_attach_output(output: u64, device: u64) -> Result<(), i32
     }
     if output >= FSD_POOL_VADDR + POOL_DATA_OFF && end <= component_pool_end() {
         let _pool_guard = component_pool_lock();
-        let used_end = FSD_POOL_VADDR
-            .checked_add(hosted_pool_used(FSD_POOL_VADDR))
-            .filter(|used_end| *used_end <= component_pool_end())
-            .ok_or(STATUS_INVALID_PARAMETER)?;
-        let mut header = FSD_POOL_VADDR + POOL_DATA_OFF;
-        let mut steps = 0u64;
-        while header.checked_add(16).is_some_and(|next| next <= used_end)
-            && steps < POOL_FREE_LIST_MAX
-        {
-            let block = header + 16;
-            let size = read_volatile(header as *const u64);
-            let block_end = block
-                .checked_add(size)
-                .filter(|block_end| *block_end <= used_end && size != 0)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
-            if output >= block && end <= block_end {
-                let mut free = read_volatile((FSD_POOL_VADDR + 8) as *const u64);
-                let mut free_steps = 0u64;
-                while free != 0 {
-                    if free_steps >= POOL_FREE_LIST_MAX
-                        || free < FSD_POOL_VADDR + POOL_DATA_OFF + 16
-                        || free >= used_end
-                    {
-                        return Err(STATUS_INVALID_PARAMETER);
-                    }
-                    if free == block {
-                        return Err(STATUS_INVALID_PARAMETER);
-                    }
-                    free = read_volatile((free - 8) as *const u64);
-                    free_steps += 1;
-                }
-                write_unaligned(output as *mut u64, device);
-                return Ok(());
-            }
-            header = block_end
-                .checked_add(15)
-                .map(|next| next & !15)
-                .filter(|next| *next > header)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
-            steps += 1;
+        if component_pool_live_range_locked(output, end - output) {
+            write_unaligned(output as *mut u64, device);
+            return Ok(());
         }
         return Err(STATUS_INVALID_PARAMETER);
     }

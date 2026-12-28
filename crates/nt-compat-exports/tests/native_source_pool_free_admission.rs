@@ -80,6 +80,12 @@ fn ordinary_and_irq_retirement_share_the_same_admission_bridge() {
         "hosted_instance_pool_free_unlocked"
     ));
     assert!(contains(&facts(function(&driver, "s_ex_free_pool")).calls, "retire"));
+    assert!(contains(&facts(function(&driver, "s_ex_free_pool")).calls, "pool_free_private"),
+        "a block without root records costs no message");
+    assert!(contains(
+        &facts(function(&driver, "hosted_instance_pool_allocation_is_free_unlocked")).methods,
+        "look_at"
+    ), "the root marks what it may record");
     assert!(contains(&facts(function(&driver, "s_io_free_irp")).calls,
         "free_irp_with_disposition"));
     assert!(contains(&facts(function(&driver, "free_irp_with_disposition")).calls,
