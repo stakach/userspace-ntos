@@ -345,81 +345,8 @@ pub mod thread_alert;
 pub mod reserve_object;
 pub use user_apc::UserApcClaim;
 
-struct IdTable<T> {
-    entries: Vec<(u32, T)>,
-}
-
-impl<T> Default for IdTable<T> {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-}
-
-impl<T> IdTable<T> {
-    fn reserve_capacity(&mut self, capacity: usize) {
-        if capacity > self.entries.capacity() {
-            self.entries
-                .reserve_exact(capacity - self.entries.capacity());
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        self.entries.capacity()
-    }
-
-    fn position(&self, key: u32) -> Result<usize, usize> {
-        self.entries
-            .binary_search_by_key(&key, |(candidate, _)| *candidate)
-    }
-
-    fn insert(&mut self, key: u32, value: T) -> Option<T> {
-        match self.position(key) {
-            Ok(index) => Some(core::mem::replace(&mut self.entries[index].1, value)),
-            Err(index) => {
-                self.entries.insert(index, (key, value));
-                None
-            }
-        }
-    }
-
-    fn get(&self, key: &u32) -> Option<&T> {
-        self.position(*key).ok().map(|index| &self.entries[index].1)
-    }
-
-    fn get_mut(&mut self, key: &u32) -> Option<&mut T> {
-        self.position(*key)
-            .ok()
-            .map(|index| &mut self.entries[index].1)
-    }
-
-    fn contains_key(&self, key: &u32) -> bool {
-        self.position(*key).is_ok()
-    }
-
-    fn remove(&mut self, key: &u32) -> Option<T> {
-        self.position(*key)
-            .ok()
-            .map(|index| self.entries.remove(index).1)
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn iter(&self) -> impl DoubleEndedIterator<Item = (&u32, &T)> {
-        self.entries.iter().map(|(key, value)| (key, value))
-    }
-
-    fn values(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter().map(|(_, value)| value)
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.entries.iter_mut().map(|(_, value)| value)
-    }
-}
+mod id_table;
+use id_table::IdTable;
 
 pub struct ThreadIdSet {
     entries: Vec<ThreadId>,
