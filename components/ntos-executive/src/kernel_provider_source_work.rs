@@ -163,13 +163,16 @@ pub(super) unsafe fn own_service_wait(
     Some(win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
 }
 
-/// Whether a Ps retirement job awaits a source IOCTL that has no result yet. Only root work can
-/// finish it; a receive on the job's lane would keep that work out.
+/// Whether a Ps retirement job awaits a source IOCTL that has no result yet, or the answer to
+/// its announcement of a pending one. Only root work can finish either; a receive on the job's
+/// lane would keep that work out.
 pub(super) unsafe fn own_source_unfinished(caller: KernelProviderCaller) -> bool {
     (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(caller)
         .is_ok_and(|recipient| recipient.ps_retirement().is_some())
         && own_service_wait(caller).is_some_and(|wait|
             driver_launch::hosted_kernel_win32k_source_ioctl::inline_source_unfinished(
+                wait.route, wait.dispatch, wait.reply, wait.token)
+            || crate::hosted_kernel_win32k_source_armed::unanswered(
                 wait.route, wait.dispatch, wait.reply, wait.token))
 }
 

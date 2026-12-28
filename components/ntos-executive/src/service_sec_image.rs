@@ -9317,7 +9317,7 @@ unsafe fn redrive_nested_hosted_input_pass(
 
 /// Every time-gated nested runner's retry deadline, the identity of ready nested runners. Each
 /// is also an owner in the registry the parked receive arms from (#656).
-unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
+unsafe fn nested_runner_deadlines() -> [Option<u64>; 8] {
     [
         crate::driver_launch::hosted_win32k_create_capture_next_deadline(),
         crate::driver_launch::win32k_file_query_capture_next_deadline(),
@@ -9326,6 +9326,7 @@ unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] {
         crate::provider_section_map_broker::next_deadline(),
         win32k_file_object_device_name_next_deadline(),
         crate::provider_directory_broker::next_deadline(),
+        crate::hosted_kernel_win32k_source_armed::next_deadline(),
     ]
 }
 
@@ -9391,6 +9392,7 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
         || crate::provider_section_map_broker::nested_work_ready()
         || provider_file_objects::device_name_nested_ready()
         || crate::provider_directory_broker::nested_work_ready()
+        || crate::hosted_kernel_win32k_source_armed::nested_work_ready()
 }
 
 // Read-only readiness census for an indeterminate nested child under a Pending CONNECT.
@@ -9425,6 +9427,7 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(19, crate::provider_section_map_broker::nested_work_ready())
         | bit!(21, provider_file_objects::device_name_nested_ready())
         | bit!(20, crate::provider_directory_broker::nested_work_ready())
+        | bit!(25, crate::hosted_kernel_win32k_source_armed::nested_work_ready())
         | bit!(22, crate::spawn_hosts::shared_ingress::owner::runtime::nested::source_ioctl_parent_ready())
 }
 
@@ -9644,6 +9647,8 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         || unsafe { provider_file_objects::redrive_device_name() }) { return (pass, true); }
     if nested_runner(&mut pass, crate::provider_directory_broker::nested_work_ready(),
         || unsafe { crate::provider_directory_broker::redrive_nested_ready_outcome(handler) }) { return (pass, true); }
+    if nested_runner(&mut pass, crate::hosted_kernel_win32k_source_armed::nested_work_ready(),
+        || unsafe { crate::hosted_kernel_win32k_source_armed::redrive_nested() }) { return (pass, true); }
     crate::provider_mm_section_objects::redrive(handler);
     (pass, false)
 }
