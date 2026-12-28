@@ -13,7 +13,7 @@ fn published_data_read_runs_before_its_retry_deadline() {
         .unwrap()
         .0;
     let probe = source
-        .split_once("unsafe fn published_fault_read(")
+        .split_once("unsafe fn published_irp(")
         .unwrap()
         .1
         .split_once("\npub(crate) unsafe fn redrive(")
@@ -39,7 +39,7 @@ fn published_data_read_runs_before_its_retry_deadline() {
         .unwrap()
         .0;
     let fixture = format!(
-        "{SUPPORT}\npub(crate) fn next_deadline({deadline}\nunsafe fn published_fault_read({probe}\n\
+        "{SUPPORT}\npub(crate) fn next_deadline({deadline}\nunsafe fn published_irp({probe}\n\
         pub(crate) unsafe fn redrive({redrive}\n{DRIVE}\n    let now = monotonic_time_100ns();{schedule}\n\
         unsafe fn prepare_service_receive({prepare}\n{CASE}"
     );
@@ -70,6 +70,18 @@ fn published_data_read_runs_before_its_retry_deadline() {
     );
 }
 
+/// A page of a mapped file takes about seven steps. A system call or win32k that needs the page
+/// waited for the 100 ms fallback before each of them; only a page fault ran through (#620).
+#[test]
+fn every_purpose_runs_on_while_its_steps_make_progress() {
+    let source = include_str!("../../../components/ntos-executive/src/section_pagein_work.rs");
+    let redrive = source.split_once("pub(crate) unsafe fn redrive(").unwrap().1;
+    let drive = redrive.split_once("|handler| {").unwrap().1
+        .split_once(".unwrap_or_else(").unwrap().0;
+    assert!(drive.contains("LocalDriveBudget::new(LOCAL_STEPS).drive_while_local("));
+    assert!(!drive.contains("Purpose::") && !drive.contains("is_fault"), "{drive}");
+}
+
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -94,7 +106,7 @@ type PendingSectionPageReadId = u64;
 enum Phase { Pending(IrpId), QueryPending(IrpId) }
 struct ExecNtHandler;
 struct Work {
-    phase: Phase, purpose: Purpose, tid: u64, read_id: Option<u64>, ready_probe: Option<u64>,
+    phase: Phase, purpose: Purpose, tid: u64, read_id: Option<u64>, ready_probe: Option<IrpId>,
     section: u64, lease: u64, page_index: u64,
 }
 struct Reads;
@@ -210,10 +222,11 @@ fn main() {
         assert!((&*core::ptr::addr_of!(DRIVEN)).is_empty());
         PUBLISHED = Some(IrpId(7));
         redrive(&mut handler);
-        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9], "exact terminal must wake before fallback");
+        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 50, 51],
+            "the exact terminal wakes a fault, a size query and a system call's page alike");
         assert_eq!(NEXT.load(Ordering::Acquire), 1_000_000, "early work preserves fallback");
         redrive(&mut handler);
-        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9], "a refused probe must not spin");
+        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 50, 51], "a refused probe must not spin");
 
         // A different completion publishes between maintenance and ordinary Receive.
         PUBLISHED = Some(IrpId(8));
@@ -231,18 +244,18 @@ fn main() {
         assert!(prepare_service_receive(&mut handler));
         assert_eq!(PUMP_TIMER_TICKS_DRAINED.load(Ordering::Relaxed), 1);
         assert_eq!(ARMED_DEADLINE.load(Ordering::Acquire), 0, "arm the exact late wake");
-        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9], "Receive prep does not run the worker");
+        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 50, 51], "Receive prep does not run the worker");
         assert_eq!(wake_due(50_000), 1);
 
         NESTED_SUBMISSION.store(60_000, Ordering::Release);
         redrive(&mut handler);
-        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 10]);
+        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 50, 51, 10]);
         assert_eq!(next_deadline(), Some(60_000), "keep a nested submission's earlier deadline");
         assert!(prepare_service_receive(&mut handler));
         assert_eq!(ARMED_DEADLINE.load(Ordering::Acquire), 60_000, "a consumed wake does not rearm");
         CLOCK.store(60_000, Ordering::Relaxed);
         redrive(&mut handler);
-        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 10, 9, 10, 106, 50, 51, 52],
+        assert_eq!(&*core::ptr::addr_of!(DRIVEN), &[9, 50, 51, 10, 9, 10, 106, 50, 51, 52],
             "timer fallback still drives all retained rows");
     }
 }
