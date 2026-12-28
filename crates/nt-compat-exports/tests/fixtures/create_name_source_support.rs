@@ -542,7 +542,7 @@ impl Aux {
     fn protected_pool_child(&self, _: SourceIrpOwner, _: HostedDomainIdentity, _: u64) -> bool {
         GATE.load(Ordering::Relaxed) == 3
     }
-    fn protects_pool(&self, _: SourceIrpOwner, _: HostedDomainIdentity, _: u64) -> bool {
+    fn protects_pool(&self, _: SourceIrpOwner, _: HostedDomainIdentity, _: SourcePoolAllocationIdentity) -> bool {
         false
     }
 }
