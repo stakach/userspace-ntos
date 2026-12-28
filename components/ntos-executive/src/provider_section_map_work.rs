@@ -13,7 +13,8 @@ use nt_io_manager::{
     DeviceId, ExternalDispatchResult, FileId, InformationParameters, IoParameters, IrpId,
 };
 use nt_memory_manager::data_section::{
-    plan_data_section_read_window, DataSectionReadWindow, DATA_PAGE_SIZE, STATUS_IO_DEVICE_ERROR,
+    plan_data_section_read_window, DataSectionReadWindow, DATA_PAGE_SIZE,
+    MAX_DATA_READ_WINDOW_PAGES, STATUS_IO_DEVICE_ERROR,
 };
 use nt_memory_manager::pending_section_pagein::{
     PendingSectionPageReadId, PendingSectionPageReads,
@@ -26,6 +27,9 @@ const INVALID: u32 = nt_process::STATUS_INVALID_HANDLE;
 const NO_MEMORY: u32 = nt_process::STATUS_INSUFFICIENT_RESOURCES;
 const CANCELLED: u32 = 0xc000_0120;
 const MAP_SAMPLE_LIMIT: u64 = 64;
+/// The most steps of one map in one turn of the service loop. A page is one step of about
+/// 50 us, and the next turn may be more than a millisecond away.
+const STEPS_PER_TURN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -584,7 +588,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     work.page as u64,
                     prepared.backing.size,
                     work.file_size,
-                    (prepared.pages - work.page).min(8),
+                    (prepared.pages - work.page).min(MAX_DATA_READ_WINDOW_PAGES),
                 ) {
                     Ok(plan) => plan,
                     Err(status) => {
@@ -1132,7 +1136,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         }
         // Bound inline page progress per owner so a large font never monopolizes
         // the service loop. Pending IRPs and uncertain effects wait for evidence.
-        for _ in 0..8 {
+        for _ in 0..STEPS_PER_TURN {
             let (phase, page) = (work.phase, work.page);
             advance(handler, &mut work);
             if work.phase == phase && work.page == page {

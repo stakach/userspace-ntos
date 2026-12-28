@@ -212,6 +212,9 @@ impl DataSectionReadWindow {
     }
 }
 
+/// The most pages of one window: 128 KB, which a disk takes in one request.
+pub const MAX_DATA_READ_WINDOW_PAGES: usize = 32;
+
 pub fn plan_data_section_read_window(
     page_index: u64,
     section_size: u64,
@@ -219,7 +222,7 @@ pub fn plan_data_section_read_window(
     max_pages: usize,
 ) -> Result<DataSectionReadWindow, u32> {
     let first = plan_data_section_page_read(page_index, section_size, file_size)?;
-    if max_pages == 0 || max_pages > 8 {
+    if max_pages == 0 || max_pages > MAX_DATA_READ_WINDOW_PAGES {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let section_pages = section_size.div_ceil(DATA_PAGE_SIZE as u64);
