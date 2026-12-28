@@ -142,6 +142,9 @@ enum Slot<M> {
 pub struct RetainedWork<M> {
     endpoint: u64,
     slots: Vec<Slot<M>>,
+    /// One past the last slot in use. A reservation takes the first vacant slot, so this stays
+    /// near the number of Calls held, and a search need not read all of the capacity.
+    used_end: usize,
 }
 
 impl<M> RetainedWork<M> {
@@ -154,22 +157,35 @@ impl<M> RetainedWork<M> {
             .try_reserve_exact(capacity)
             .map_err(|_| RetainedWorkError::NoCapacity)?;
         slots.resize_with(capacity, || Slot::Vacant);
-        Ok(Self { endpoint, slots })
+        Ok(Self { endpoint, slots, used_end: 0 })
     }
 
     pub fn endpoint(&self) -> u64 {
         self.endpoint
     }
 
+    fn used(&self) -> &[Slot<M>] {
+        &self.slots[..self.used_end]
+    }
+
+    fn vacate(&mut self, slot: usize) {
+        self.slots[slot] = Slot::Vacant;
+        self.trim_used();
+    }
+
+    fn trim_used(&mut self) {
+        while self.used_end > 0 && matches!(self.slots[self.used_end - 1], Slot::Vacant) {
+            self.used_end -= 1;
+        }
+    }
+
     pub fn available(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Vacant))
-            .count()
+        let taken = self.used().iter().filter(|slot| !matches!(slot, Slot::Vacant)).count();
+        self.slots.len() - taken
     }
 
     pub fn excludes_reply(&self, reply: u64) -> bool {
-        self.slots.iter().any(|slot| match slot {
+        self.used().iter().any(|slot| match slot {
             Slot::Stored { call, .. } => call.reply() == reply,
             Slot::CheckedOut { reply: owned, .. } => *owned == reply,
             Slot::Reserved { reply: owned, .. } => *owned == reply,
@@ -180,7 +196,7 @@ impl<M> RetainedWork<M> {
 
     /// Inspect exact in-memory ownership without changing a reservation or native Reply binding.
     pub fn reply_owner(&self, reply: u64) -> Option<RetainedReplyOwner> {
-        self.slots.iter().find_map(|slot| match slot {
+        self.used().iter().find_map(|slot| match slot {
             Slot::External { reply: owned, .. } if *owned == reply => Some(RetainedReplyOwner {
                 kind: RetainedReplyKind::External, route: None, admitted: false,
             }),
@@ -201,7 +217,7 @@ impl<M> RetainedWork<M> {
     /// A checked-out Call's admitted marker is temporarily outside this store. Conservatively
     /// exclude its lane until restoration rather than treating absent payload as no admission.
     pub(crate) fn excludes_bootstrap_dispatch(&self, dispatch: crate::LaneDispatchIdentity) -> bool {
-        self.slots.iter().any(|slot| match slot {
+        self.used().iter().any(|slot| match slot {
             Slot::Stored { call, .. } => call.admitted == Some(dispatch),
             Slot::CheckedOut { route, .. } => route.identity().lane == dispatch.lane(),
             _ => false,
@@ -238,6 +254,7 @@ impl<M> RetainedWork<M> {
             })
             .map_err(|_| RetainedWorkError::IdentityExhausted)?;
         self.slots[slot] = Slot::Reserved { identity, reply };
+        self.used_end = self.used_end.max(slot + 1);
         Ok(RetainedWorkReservation {
             slot,
             identity,
@@ -260,7 +277,7 @@ impl<M> RetainedWork<M> {
         if !self.owns_reservation(reservation) {
             return Err(RetainedWorkError::WrongOwner);
         }
-        self.slots[reservation.slot] = Slot::Vacant;
+        self.vacate(reservation.slot);
         reservation.identity = 0;
         Ok(())
     }
@@ -317,7 +334,7 @@ impl<M> RetainedWork<M> {
         reply: Option<u64>,
     ) -> Result<RetainedWorkCheckout<M>, RetainedWorkError> {
         let index = self
-            .slots
+            .used()
             .iter()
             .position(|slot| {
                 matches!(slot,
@@ -345,7 +362,7 @@ impl<M> RetainedWork<M> {
         &mut self,
         route: PeerRoute,
     ) -> Result<&mut RetainedIngress<M>, RetainedWorkError> {
-        self.slots
+        self.slots[..self.used_end]
             .iter_mut()
             .find_map(|slot| match slot {
                 Slot::Stored { call, .. } if call.route() == route => Some(call),
@@ -355,7 +372,7 @@ impl<M> RetainedWork<M> {
     }
 
     pub(crate) fn next_unadmitted(&self, route: PeerRoute) -> Option<&RetainedIngress<M>> {
-        self.slots.iter().find_map(|slot| match slot {
+        self.used().iter().find_map(|slot| match slot {
             Slot::Stored { call, .. }
                 if call.route() == route && call.admitted.is_none() && call.is_held() => Some(call),
             _ => None,
@@ -367,7 +384,7 @@ impl<M> RetainedWork<M> {
         route: PeerRoute,
         dispatch: crate::LaneDispatchIdentity,
     ) -> Result<&mut RetainedIngress<M>, RetainedWorkError> {
-        self.slots
+        self.slots[..self.used_end]
             .iter_mut()
             .find_map(|slot| match slot {
                 Slot::Stored { call, .. }
@@ -385,7 +402,7 @@ impl<M> RetainedWork<M> {
         route: PeerRoute,
         reply: u64,
     ) -> Result<&RetainedIngress<M>, RetainedWorkError> {
-        self.slots
+        self.used()
             .iter()
             .find_map(|slot| match slot {
                 Slot::Stored { call, .. } if call.route() == route && call.reply() == reply => {
@@ -401,7 +418,7 @@ impl<M> RetainedWork<M> {
         route: PeerRoute,
         reply: u64,
     ) -> Result<&mut RetainedIngress<M>, RetainedWorkError> {
-        self.slots
+        self.slots[..self.used_end]
             .iter_mut()
             .find_map(|slot| match slot {
                 Slot::Stored { call, .. } if call.route() == route && call.reply() == reply => {
@@ -449,7 +466,7 @@ impl<M> RetainedWork<M> {
         } = checkout;
         match call.finish(peers) {
             Ok(completed) => {
-                self.slots[slot] = Slot::Vacant;
+                self.vacate(slot);
                 Ok(completed)
             }
             Err((error, call)) => Err((

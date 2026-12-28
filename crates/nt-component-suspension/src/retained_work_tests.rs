@@ -358,3 +358,24 @@ fn nested_arrival_cannot_steal_checked_out_restore_capacity() {
     assert_eq!(store.available(), 2);
     assert_eq!(store.slots.as_ptr(), backing);
 }
+
+#[test]
+fn a_search_reads_only_as_far_as_the_last_slot_in_use() {
+    let mut store = RetainedWork::<u64>::new(20, 256).unwrap();
+    assert_eq!(store.used().len(), 0);
+    let mut first = store.reserve(40).unwrap();
+    let mut second = store.reserve(41).unwrap();
+    let mut third = store.reserve(42).unwrap();
+    assert_eq!(store.used().len(), 3);
+    store.release_reservation(&mut second).unwrap();
+    assert_eq!(store.used().len(), 3, "a later slot is in use");
+    assert!(store.excludes_reply(42));
+    store.release_reservation(&mut third).unwrap();
+    assert_eq!(store.used().len(), 1);
+    let mut again = store.reserve(43).unwrap();
+    assert_eq!(store.used().len(), 2, "the first vacant slot is taken again");
+    store.release_reservation(&mut first).unwrap();
+    store.release_reservation(&mut again).unwrap();
+    assert_eq!(store.used().len(), 0);
+    assert_eq!(store.available(), 256);
+}

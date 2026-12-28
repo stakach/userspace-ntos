@@ -9,7 +9,7 @@ impl<M> RetainedWork<M> {
         route: PeerRoute,
     ) -> Result<usize, StoppedRouteError<E>> {
         let mut count = 0;
-        for slot in &self.slots {
+        for slot in self.used() {
             match slot {
                 Slot::Stored { call, .. } if call.route() == route => count += 1,
                 Slot::CheckedOut { route: owner, .. } if *owner == route => {
@@ -23,7 +23,7 @@ impl<M> RetainedWork<M> {
     }
 
     pub(crate) fn stopped_route_replies(&self, route: PeerRoute) -> impl Iterator<Item = u64> + '_ {
-        self.slots.iter().filter_map(move |slot| match slot {
+        self.used().iter().filter_map(move |slot| match slot {
             Slot::Stored { call, .. } if call.route() == route => Some(call.reply()),
             _ => None,
         })
@@ -36,7 +36,7 @@ impl<M> RetainedWork<M> {
         peers: &mut PeerRegistry,
         output: &mut Vec<CancelledStoppedCall<M>>,
     ) {
-        for slot in &mut self.slots {
+        for slot in &mut self.slots[..self.used_end] {
             if !matches!(slot, Slot::Stored { call, .. } if call.route() == route) {
                 continue;
             }
@@ -52,5 +52,6 @@ impl<M> RetainedWork<M> {
             };
             output.push(CancelledStoppedCall { reply, message });
         }
+        self.trim_used();
     }
 }

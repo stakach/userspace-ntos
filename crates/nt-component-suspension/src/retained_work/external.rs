@@ -21,7 +21,7 @@ impl<M> RetainedWork<M> {
             self.owns_external(reservation),
             "preflight external release"
         );
-        self.slots[reservation.slot] = Slot::Vacant;
+        self.vacate(reservation.slot);
         reservation.identity = 0;
     }
 }
