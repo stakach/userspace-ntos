@@ -77421,6 +77421,86 @@ pub(crate) unsafe fn retire_confirmed_system_thread_publications(
     hosted_thread_resources::retire_confirmed_publications(route, physical);
 }
 
+/// Build a stopped system thread in a driver's domain. Its runtime row owns every part of it.
+unsafe fn build_hosted_driver_thread(
+    instance: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    start_routine: u64,
+    start_context: u64,
+    target: nt_process::InitialSystemIdentity,
+) -> Result<HostedDriverThreadRuntime, i32> {
+    let (component_slot, handle) = {
+        let _durable = crate::allocator::enter_durable();
+        hosted_driver_thread_runtimes_mut().try_reserve(1)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let table = hosted_driver_thread_table_mut(instance).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let component_slot = allocate_hosted_driver_component_slot(instance)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let handle = table.create(start_routine, start_context)
+            .map_err(hosted_driver_thread_error_status)?;
+        (component_slot, handle)
+    };
+    let Some(spawn) = spawn_hosted_driver_worker_thread(
+        instance, inst, handle, component_slot, start_routine, start_context, target,
+    ) else {
+        hosted_thread_resources::retire_unpublished(instance);
+        if !hosted_thread_resources::retained(instance, handle) {
+            if let Some(table) = hosted_driver_thread_table_mut(instance) { let _ = table.remove(handle); }
+        }
+        HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let attach = hosted_driver_thread_table_mut(instance)
+        .ok_or(HostedDriverThreadError::InvalidHandle)
+        .and_then(|table| table.attach_tcb(handle, spawn.tcb));
+    if let Err(error) = attach {
+        if hosted_thread_resources::retire(spawn.construction, false) {
+            if let Some(table) = hosted_driver_thread_table_mut(instance) { let _ = table.remove(handle); }
+        }
+        return Err(hosted_driver_thread_error_status(error));
+    }
+    let runtime = HostedDriverThreadRuntime {
+        instance,
+        domain,
+        handle,
+        tcb: spawn.tcb,
+        pml4: inst.pml4,
+        reply_cap: spawn.reply_cap,
+        ingress_route: None,
+        construction: spawn.construction,
+        component_slot: spawn.component_slot,
+        exec_alias_slot: spawn.exec_alias_slot,
+        component_scratch_va: spawn.component_scratch_va,
+        exec_scratch_va: spawn.exec_scratch_va,
+        shared_bank: spawn.shared_bank,
+        raw_cnode: spawn.raw_cnode,
+        cnode: spawn.cnode,
+        sched_context: spawn.sched_context,
+    };
+    hosted_driver_thread_runtimes_mut().push(runtime);
+    Ok(runtime)
+}
+
+/// Give a built thread its route. It stays stopped. After a refusal its partial aliases, Reply
+/// and physical thread stay with their retained owners.
+unsafe fn enroll_hosted_driver_thread(
+    runtime: HostedDriverThreadRuntime,
+) -> Result<nt_component_suspension::peer_registry::PeerRoute, i32> {
+    hosted_thread_resources::enter_shared(runtime.construction, runtime.reply_cap);
+    let route = hosted_ingress_sources::enroll_system_thread(
+        runtime.instance, runtime.handle, runtime.reply_cap,
+    ).map_err(|_| {
+        HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
+        STATUS_INSUFFICIENT_RESOURCES
+    })?;
+    hosted_driver_thread_runtimes_mut().iter_mut()
+        .find(|row| row.instance == runtime.instance && row.handle == runtime.handle
+            && row.tcb == runtime.tcb)
+        .expect("retained system thread disappeared before startup").ingress_route = Some(route);
+    Ok(route)
+}
+
 pub(crate) fn service_hosted_driver_ps_create_system_thread(
     ch: &crate::spawn_hosts::PumpChannel,
     start_routine: u64,
@@ -77497,98 +77577,23 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         }
     };
 
-    let (component_slot, handle) = unsafe {
-        let _durable = crate::allocator::enter_durable();
-        if hosted_driver_thread_runtimes_mut().try_reserve(1).is_err() {
+    let runtime = match unsafe {
+        build_hosted_driver_thread(instance, inst, domain, start_routine, start_context, target)
+    } {
+        Ok(runtime) => runtime,
+        Err(status) => {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
+            return (status, 0, 0, 0);
         }
-        let Some(table) = hosted_driver_thread_table_mut(instance) else {
-            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-        };
-        let Some(component_slot) = allocate_hosted_driver_component_slot(instance) else {
-            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-        };
-        let handle = match table.create(start_routine, start_context) {
-            Ok(handle) => handle,
-            Err(error) => {
-                HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-                return (hosted_driver_thread_error_status(error), 0, 0, 0);
-            }
-        };
-        (component_slot, handle)
     };
-
-    let Some(spawn) = (unsafe {
-        spawn_hosted_driver_worker_thread(
-            instance,
-            inst,
-            handle,
-            component_slot,
-            start_routine,
-            start_context,
-            target,
-        )
-    }) else {
-        unsafe {
-            hosted_thread_resources::retire_unpublished(instance);
-            if !hosted_thread_resources::retained(instance, handle) {
-                if let Some(table) = hosted_driver_thread_table_mut(instance) { let _ = table.remove(handle); }
-            }
-        }
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-    };
-
-    let attach = unsafe {
-        hosted_driver_thread_table_mut(instance)
-            .ok_or(HostedDriverThreadError::InvalidHandle)
-            .and_then(|table| table.attach_tcb(handle, spawn.tcb))
-    };
-    if let Err(error) = attach {
-        unsafe {
-            if hosted_thread_resources::retire(spawn.construction, false) {
-                if let Some(table) = hosted_driver_thread_table_mut(instance) { let _ = table.remove(handle); }
-            }
-        }
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (hosted_driver_thread_error_status(error), 0, 0, 0);
-    }
-
-    unsafe {
-        hosted_driver_thread_runtimes_mut().push(HostedDriverThreadRuntime {
-            instance,
-            domain,
-            handle,
-            tcb: spawn.tcb,
-            pml4: inst.pml4,
-            reply_cap: spawn.reply_cap,
-            ingress_route: None,
-            construction: spawn.construction,
-            component_slot: spawn.component_slot,
-            exec_alias_slot: spawn.exec_alias_slot,
-            component_scratch_va: spawn.component_scratch_va,
-            exec_scratch_va: spawn.exec_scratch_va,
-            shared_bank: spawn.shared_bank,
-            raw_cnode: spawn.raw_cnode,
-            cnode: spawn.cnode,
-            sched_context: spawn.sched_context,
-        });
-    }
-    let runtime = unsafe {
-        *hosted_driver_thread_runtimes_mut().last()
-            .expect("newly retained system thread runtime")
-    };
+    let handle = runtime.handle;
     let (public_handle, selector) = match unsafe {
         hosted_thread_resources::publish_object(runtime, origin, granted_access, handle_attributes, client_id == 1)
     } {
         Ok(prepared) => prepared,
         Err(status) => {
             unsafe {
-                if hosted_thread_resources::retire(spawn.construction, false) {
+                if hosted_thread_resources::retire(runtime.construction, false) {
                     hosted_driver_thread_runtimes_mut().pop();
                     if let Some(table) = hosted_driver_thread_table_mut(instance) {
                         let _ = table.remove(handle);
@@ -77599,10 +77604,9 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             return (status as i32, 0, 0, 0);
         }
     };
-    unsafe { hosted_thread_resources::enter_shared(spawn.construction, spawn.reply_cap); }
-    let route = match unsafe { hosted_ingress_sources::enroll_system_thread(instance, handle, spawn.reply_cap) } {
+    let route = match unsafe { enroll_hosted_driver_thread(runtime) } {
         Ok(route) => route,
-        Err(_) => {
+        Err(status) => {
             // Partial aliases, Reply and physical worker stay with their retained owners.
             if let Err(status) = unsafe {
                 hosted_thread_resources::withdraw_unreturned_public_handle(runtime, origin, public_handle)
@@ -77612,22 +77616,16 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
                 print_str(b"\n");
             }
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
+            return (status, 0, 0, 0);
         }
     };
-    unsafe {
-        hosted_driver_thread_runtimes_mut().iter_mut()
-            .find(|rt| rt.instance == instance && rt.handle == handle && rt.tcb == spawn.tcb)
-            .expect("retained system thread disappeared before startup").ingress_route = Some(route);
-    }
     // Enrollment keeps the worker stopped. The authenticated PUBLISH call
     // commits the bound handle and resumes the worker only after local copyout.
     if request <= 8 {
         let caller_thread = creator.original_thread();
         crate::serial_records::print_exact_line(format_args!(
             "[driver-thread] PsCreateSystemThread request inst={} badge={} start=0x{:x} ctx=0x{:x} handle=0x{:x} tcb=0x{:x} worker-badge={} requested-access=0x{:x} granted-access=0x{:x} creator-pid={} creator-thread-pid={} creator-tid={} creator-tgen={} public-handle=0x{:x} prepared=1 selector={} origin={}",
-            instance, caller_badge, start_routine, start_context, handle, spawn.tcb,
+            instance, caller_badge, start_routine, start_context, handle, runtime.tcb,
             route.badge(), desired_access, granted_access, creator.effective_process(),
             caller_thread.process_id(), caller_thread.thread_id(), caller_thread.generation(),
             public_handle, selector, origin.dispatch.epoch(),
