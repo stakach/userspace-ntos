@@ -8,7 +8,6 @@ neither file names it.
 """
 
 import argparse
-from array import array
 from bisect import bisect_right
 from collections import Counter
 import json
@@ -16,8 +15,12 @@ from pathlib import Path
 import re
 import socket
 import sys
-import tempfile
 import time
+
+try:
+    from .ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
+except ImportError:
+    from ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
 
 BOOT = "# boot"
 REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
@@ -74,9 +77,27 @@ def call_chain(pointer, frame, stack, code):
     return chain
 
 
-def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
-    """Record samples until QEMU closes the stream."""
-    saved = Path(tempfile.mkdtemp()) / "stack"
+class Stacks:
+    """Reads the stack of a sample from the memory file of the QEMU that is running."""
+
+    def __init__(self, path):
+        self.path, self.memory = path, None
+
+    def __call__(self, space, pointer):
+        if self.memory is None:
+            try:
+                self.memory = GuestMemory.open(self.path)
+            except (OSError, ValueError):  # not there yet
+                return []
+        return self.memory.words(space, pointer, STACK_BYTES)
+
+
+def sample_boot(stream, output, hz, stack, clock=time.monotonic, sleep=time.sleep):
+    """Record samples until QEMU closes the stream.
+
+    `stack` gives the words from a stack pointer up. It takes the address space from the sample,
+    because another program can be running by then.
+    """
     def command(name, **arguments):
         stream.write(json.dumps({"execute": name, "arguments": arguments}).encode() + b"\n")
         stream.flush()
@@ -85,12 +106,6 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             if "return" in reply or "error" in reply:
                 return reply
         raise EOFError
-    def stack(pointer):
-        # QEMU writes what is mapped, and reports an error where the stack ends.
-        saved.unlink(missing_ok=True)
-        command("memsave", **{"val": pointer, "size": STACK_BYTES, "filename": str(saved)})
-        data = saved.read_bytes() if saved.exists() else b""
-        return array("Q", data[:len(data) & ~7])
     stream.readline()  # the greeting
     command("qmp_capabilities")
     started = clock()
@@ -102,7 +117,8 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             rip, pointer, frame, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
             if not halted and rip < KERNEL_START:
-                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer), rip))
+                chain = call_chain(pointer, frame, stack(space, pointer), rip)
+                line += " " + ",".join(f"{at:x}" for at in chain)
             print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 
@@ -115,7 +131,7 @@ def sample(path, output, hz):
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(str(path))
                     with connection.makefile("rwb") as stream:
-                        sample_boot(stream, lines, hz)
+                        sample_boot(stream, lines, hz, Stacks(GUEST_MEMORY))
             except (OSError, EOFError, ValueError):
                 time.sleep(0.5)
 

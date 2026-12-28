@@ -6,7 +6,7 @@ import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from ci_kvm_guest_memory import interaction_failed, save_guest_memory
+from ci_kvm_guest_memory import GuestMemory, file_offset, interaction_failed, save_guest_memory
 
 
 class GuestMemoryTests(unittest.TestCase):
@@ -51,6 +51,50 @@ class GuestMemoryTests(unittest.TestCase):
             "mv native-kvm-guest-memory.zst native-kvm-guest-memory-boot1.zst")
         self.assertLess(kept_apart, workflow.index("boot2_args=()"))
         self.assertIn("path: native-kvm-guest-memory*.zst", workflow)
+
+
+class GuestPageTests(unittest.TestCase):
+    """A stack is found through the page tables that the guest keeps in its own memory."""
+
+    def setUp(self):
+        self.memory = bytearray(16 * 4096)
+        self.space = 0x1000
+        # One table per level for the pages at 0x10006ffd000 and up, and one 2 MiB page.
+        for table, entry in ((0x1000, 0x2003), (0x2000, 0x3003), (0x3000, 0x4003)):
+            level = {0x1000: 39, 0x2000: 30, 0x3000: 21}[table]
+            self.entry(table, 0x10006ffd000 >> level, entry)
+        self.entry(0x4000, 0x10006ffd000 >> 12, 0x7003)
+        self.entry(0x4000, 0x10006ffe000 >> 12, 0x5003)
+        self.entry(0x3000, 0x10006a00000 >> 21, 0x83)
+        self.memory[0x7ff8:0x8000] = (11).to_bytes(8, "little")
+        self.memory[0x5000:0x5008] = (12).to_bytes(8, "little")
+
+    def entry(self, table, index, value):
+        at = table + 8 * (index & 511)
+        self.memory[at:at + 8] = value.to_bytes(8, "little")
+
+    def test_a_stack_crosses_pages_and_ends_where_nothing_is_mapped(self):
+        words = GuestMemory(self.memory).words(self.space, 0x10006ffdff8, 1 << 20)
+        self.assertEqual(list(words[:3]), [11, 12, 0])
+        self.assertEqual(len(words), 1 + 512)
+
+    def test_a_stack_is_read_only_up_to_the_limit(self):
+        words = GuestMemory(self.memory).words(self.space, 0x10006ffdff8, 16)
+        self.assertEqual(list(words), [11, 12])
+
+    def test_a_large_page_is_followed(self):
+        words = GuestMemory(self.memory).words(self.space, 0x10006a05000, 8)
+        self.assertEqual(list(words), [12])
+
+    def test_nothing_is_read_from_another_address_space_or_a_missing_table(self):
+        for space, address in ((0x6000, 0x10006ffe000), (0x7ff000000, 0x10006ffe000), (0x1000, 0x8)):
+            self.assertEqual(list(GuestMemory(self.memory).words(space, address, 64)), [])
+
+    def test_memory_above_the_device_hole_follows_low_memory_in_the_file(self):
+        self.assertEqual(file_offset(0x1234, 3 << 30), 0x1234)
+        self.assertEqual(file_offset(1 << 32, 3 << 30), 2 << 30)
+        self.assertIsNone(file_offset(2 << 30, 3 << 30))
+        self.assertIsNone(file_offset(5 << 30, 3 << 30))
 
 
 if __name__ == "__main__":

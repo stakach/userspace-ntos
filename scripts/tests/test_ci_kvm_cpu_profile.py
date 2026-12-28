@@ -1,9 +1,7 @@
 """The KVM CPU profile records exact registers and names the code they point into."""
 
-from array import array
 import io
 import json
-from pathlib import Path
 import unittest
 
 from scripts.ci_kvm_cpu_profile import Symbols, call_chain, parse_registers, report, sample_boot
@@ -17,24 +15,17 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
 
 class FakeQemu:
     """Answers `samples` register queries, with an event between them, then closes.
-
-    Each query is followed by one that saves the words of `stack` to the given file.
     """
 
-    def __init__(self, samples, stack=()):
-        self.stack = stack
+    def __init__(self, samples):
         self.answers = [b'{"QMP": {}}\n', b'{"return": {}}\n']
         for _ in range(samples):
             self.answers += [b'{"event": "RTC_CHANGE"}\n',
                              json.dumps({"return": REGISTERS}).encode() + b"\n"]
-            self.answers.append(b'{"error": {"desc": "Invalid addr"}}\n')
         self.commands = []
 
     def write(self, line):
-        request = json.loads(line)
-        self.commands.append(request["execute"])
-        if request["execute"] == "memsave":
-            Path(request["arguments"]["filename"]).write_bytes(array("Q", self.stack).tobytes())
+        self.commands.append(json.loads(line)["execute"])
 
     def flush(self):
         pass
@@ -58,11 +49,10 @@ class CpuProfileTests(unittest.TestCase):
     def test_a_boot_is_sampled_until_qemu_ends(self):
         output, qemu = io.StringIO(), FakeQemu(2)
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, clock=lambda: 7.0, sleep=lambda _: None)
+            sample_boot(qemu, output, 50, lambda _space, _pointer: [], clock=lambda: 7.0, sleep=lambda _: None)
         self.assertEqual(output.getvalue(),
                          "# boot\n" + "0.000 100005bf100 7db73000 0\n" * 2)
-        self.assertEqual(qemu.commands, ["qmp_capabilities"] + ["human-monitor-command", "memsave"] * 2
-                         + ["human-monitor-command"])
+        self.assertEqual(qemu.commands, ["qmp_capabilities"] + ["human-monitor-command"] * 3)
 
     def test_a_call_chain_follows_the_frame_pointers_up_the_stack(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer frame.
@@ -85,11 +75,14 @@ class CpuProfileTests(unittest.TestCase):
         self.assertEqual(call_chain(0x1000, 0, [5, 6, 7, 8], code + 0x99), [])
 
     def test_the_calls_are_sampled_and_counted_with_their_callers(self):
-        output, qemu = io.StringIO(), FakeQemu(1, stack=[0x10006ffe010, 0x100005b2005, 0, 0x100005b1016])
+        # The stack is read in the address space of the sample, whatever runs by then.
+        stacks = {(0x7db73000, 0x10006ffe000): [0x10006ffe010, 0x100005b2005, 0, 0x100005b1016]}
+        output, qemu = io.StringIO(), FakeQemu(1)
         qemu.answers = [answer.replace(b"RBP=0000000000000000", b"RBP=0000010006ffe000")
                         for answer in qemu.answers]
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, clock=lambda: 7.0, sleep=lambda _: None)
+            sample_boot(qemu, output, 50, lambda space, pointer: stacks[space, pointer],
+                        clock=lambda: 7.0, sleep=lambda _: None)
         self.assertEqual(output.getvalue(), "# boot\n0.000 100005bf100 7db73000 0 100005b2005,100005b1016\n")
         executive = Symbols("100005b1000 T outer\n100005b2000 T middle\n100005bf000 T leaf\n")
         text = "\n".join(report(output.getvalue().splitlines(), Symbols(""), executive))
