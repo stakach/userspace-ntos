@@ -64,6 +64,9 @@ impl Sources {
 static mut COMPONENT_SUSPENSIONS: Lanes = Lanes::new(4, 4);
 static mut OWNER: Option<Owner> = None;
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
+unsafe fn peer_index(route: PeerRoute) -> Option<usize> {
+    (&*core::ptr::addr_of!(NATIVE_PEERS)).iter().position(|peer| peer.route == Some(route))
+}
 static mut SOURCES: Sources = Sources::new();
 static mut SOURCE_FINISHED: bool = false;
 static mut SOURCE_FINISH_ATTEMPTS: usize = 0;

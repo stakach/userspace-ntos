@@ -87,6 +87,8 @@ mod resume_refusal;
 pub use resume_refusal::RefusedClientDelivery;
 pub use service_wait::{retire_finished_rows, ServiceWaitOccupancy, ServiceWaitTokenIssuer};
 mod receive_probe;
+mod keyed_rows;
+pub use keyed_rows::KeyedRows;
 pub mod peer_registry;
 mod lane_peer;
 mod peer_installation;

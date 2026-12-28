@@ -71,7 +71,8 @@ struct SourceRecord<S> {
 
 pub struct IngressSourceRegistry<S: IngressSource> {
     domains: Vec<DomainRecord<S::Domain>>,
-    sources: Vec<SourceRecord<S>>,
+    /// By the source number of their identity.
+    sources: crate::KeyedRows<SourceRecord<S>>,
 }
 
 fn fresh_identity() -> Result<u64, SourceError> {
@@ -90,7 +91,7 @@ impl<S: IngressSource> IngressSourceRegistry<S> {
     pub const fn new() -> Self {
         Self {
             domains: Vec::new(),
-            sources: Vec::new(),
+            sources: crate::KeyedRows::new(),
         }
     }
 
@@ -157,7 +158,7 @@ impl<S: IngressSource> IngressSourceRegistry<S> {
             generation,
             source,
         };
-        self.sources.push(SourceRecord {
+        self.sources.push(source, SourceRecord {
             identity,
             physical,
             phase: SourcePhase::Active,
@@ -167,8 +168,8 @@ impl<S: IngressSource> IngressSourceRegistry<S> {
 
     fn index(&self, identity: IngressSourceIdentity) -> Result<usize, SourceError> {
         self.sources
-            .iter()
-            .position(|row| row.identity == identity)
+            .positions(identity.source)
+            .find(|index| self.sources[*index].identity == identity)
             .ok_or(SourceError::InvalidIdentity)
     }
 

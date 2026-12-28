@@ -7,7 +7,7 @@ use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime::{
     self, PhysicalDomain, PhysicalSource, PhysicalSourceKind,
 };
-use nt_component_suspension::peer_registry::PeerRoute;
+use nt_component_suspension::{peer_registry::PeerRoute, KeyedRows};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EnrollmentPhase {
@@ -36,7 +36,8 @@ pub(crate) enum Error {
     Registration(runtime::Error),
 }
 
-static mut ENROLLMENTS: Vec<Enrollment> = Vec::new();
+/// By the TCB of the physical source.
+static mut ENROLLMENTS: KeyedRows<Enrollment> = KeyedRows::new();
 
 fn physical(instance_index: usize, kind: PhysicalSourceKind) -> Option<(PhysicalSource, u64)> {
     unsafe { crate::spawn_hosts::trace_root_stack_rsp(
@@ -131,7 +132,7 @@ pub(super) unsafe fn dispatch_worker(
 /// execution admission is separately controlled by the shared ingress installation lifecycle.
 pub(crate) unsafe fn verify(source: PhysicalSource) -> bool {
     let mut matching = (&*core::ptr::addr_of!(ENROLLMENTS))
-        .iter()
+        .with_key(source.tcb)
         .filter(|row| row.physical == source && row.phase != EnrollmentPhase::Retired);
     let Some(row) = matching.next() else {
         return false;
@@ -144,7 +145,7 @@ pub(crate) unsafe fn verify(source: PhysicalSource) -> bool {
 pub(crate) fn enrollment(source: PhysicalSource) -> Option<Enrollment> {
     unsafe {
         (&*core::ptr::addr_of!(ENROLLMENTS))
-            .iter()
+            .with_key(source.tcb)
             .find(|row| row.physical == source)
             .copied()
     }
@@ -230,13 +231,12 @@ pub(super) fn primary_route(instance_index: usize) -> Option<PeerRoute> {
 /// Called only after shared retirement and all physical cleanup ACKs. Keep the source tombstone;
 /// only its exhausted physical resource ownership ends, never its globally fresh attribution.
 pub(super) unsafe fn finish_physical_retirement(source: PhysicalSource) -> bool {
-    let Some(row) = (&mut *core::ptr::addr_of_mut!(ENROLLMENTS))
-        .iter_mut()
-        .find(|row| row.physical == source)
+    let rows = &mut *core::ptr::addr_of_mut!(ENROLLMENTS);
+    let Some(index) = rows.positions(source.tcb).find(|index| rows[*index].physical == source)
     else {
         return false;
     };
-    row.phase = EnrollmentPhase::Retired;
+    rows[index].phase = EnrollmentPhase::Retired;
     true
 }
 
@@ -263,7 +263,7 @@ unsafe fn enroll(
         let _durable = crate::allocator::enter_durable();
         rows.try_reserve(1).map_err(|_| Error::Capacity)?;
         let index = rows.len();
-        rows.push(Enrollment {
+        rows.push(physical.tcb, Enrollment {
             physical,
             cnode,
             first_reply: reply,

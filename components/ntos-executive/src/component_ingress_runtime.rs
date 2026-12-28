@@ -272,7 +272,9 @@ static LANE_RECEIVES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 pub(crate) fn lane_receives() -> u64 {
     LANE_RECEIVES.load(core::sync::atomic::Ordering::Relaxed)
 }
-static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
+/// By the peer's TCB, which is also the executor of its route.
+static mut NATIVE_PEERS: nt_component_suspension::KeyedRows<NativePeer> =
+    nt_component_suspension::KeyedRows::new();
 // Root-serialized scheduling cursor only; the exact route includes its generation.
 static mut LAST_AUTONOMOUS_ATTEMPT: Option<PeerRoute> = None;
 static mut INITIAL_REPLIES: Vec<Option<ComponentIngress<ReceivedMessage>>> = Vec::new();
@@ -299,7 +301,7 @@ pub(crate) unsafe fn hold_snapshot() -> HoldSnapshot {
     let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
     let running = lanes.running().map(|lane| {
         let route = lanes.peer_route(lane).ok().flatten();
-        let peer = route.and_then(|route| peers.iter().find(|peer| peer.route == Some(route)));
+        let peer = route.and_then(|route| peer_index(route)).map(|index| &peers[index]);
         RunningSnapshot {
             lane,
             binding: lanes.binding(lane).ok(),
@@ -332,10 +334,13 @@ unsafe fn owner() -> &'static mut NativeSharedIngress {
 }
 
 /// These callbacks inspect retained physical owners only, with no scheduling or IPC effects.
+unsafe fn peer_index(route: PeerRoute) -> Option<usize> {
+    let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
+    peers.positions(route.identity().executor).find(|index| peers[*index].route == Some(route))
+}
+
 unsafe fn resolve(route: PeerRoute, allow_retiring: bool) -> Option<u64> {
-    let record = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .find(|peer| peer.route == Some(route))?;
+    let record = &(&*core::ptr::addr_of!(NATIVE_PEERS))[peer_index(route)?];
     if record.source.domain() != route.identity().domain
         || record.source.generation() != route.identity().domain_generation
         || record.physical.tcb != route.identity().executor
@@ -462,7 +467,7 @@ pub(crate) unsafe fn register(
     }
     crate::component_heap::bind_source(physical, verify).map_err(|_| Error::PhysicalIdentity)?;
     let index = peers.len();
-    peers.push(NativePeer {
+    peers.push(physical.tcb, NativePeer {
         source,
         physical,
         verify,
@@ -564,10 +569,8 @@ unsafe fn start_bootstrap_inner(
         return Err(BootstrapStartFailure::Other(Error::PhysicalIdentity));
     }
     let reply_before = current_reply(route).unwrap_or(0);
-    let row = (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS))
-        .iter_mut()
-        .find(|row| row.route == Some(route))
-        .ok_or(BootstrapStartFailure::Other(Error::UnknownPeer))?;
+    let index = peer_index(route).ok_or(BootstrapStartFailure::Other(Error::UnknownPeer))?;
+    let row = &mut (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS))[index];
     if row.bootstrap {
         return Err(BootstrapStartFailure::Other(Error::Startup));
     }
@@ -783,16 +786,14 @@ pub(crate) unsafe fn physical_source(route: PeerRoute) -> Result<PhysicalSource,
     if resolve(route, false).is_none() {
         return Err(Error::PhysicalIdentity);
     }
-    (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .find(|row| row.route == Some(route))
-        .map(|row| row.physical)
+    peer_index(route)
+        .map(|index| (&*core::ptr::addr_of!(NATIVE_PEERS))[index].physical)
         .ok_or(Error::UnknownPeer)
 }
 
 pub(crate) unsafe fn retained_route(physical: PhysicalSource) -> Option<PeerRoute> {
     (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
+        .with_key(physical.tcb)
         .find(|row| row.physical == physical)?
         .route
 }
@@ -1383,10 +1384,8 @@ pub(crate) unsafe fn channel_route(
         return Err(Error::PhysicalIdentity);
     }
     let route = channel.ingress_route.ok_or(Error::PhysicalIdentity)?;
-    let row = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .find(|row| row.route == Some(route))
-        .ok_or(Error::PhysicalIdentity)?;
+    let index = peer_index(route).ok_or(Error::PhysicalIdentity)?;
+    let row = &(&*core::ptr::addr_of!(NATIVE_PEERS))[index];
     if route.endpoint() != channel.fault_ep
         || row.physical.tcb != channel.tcb
         || row.physical.pml4 != channel.pml4
@@ -1559,7 +1558,7 @@ pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
     let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
     let receiver = owner().receiver.as_ref().ok_or(Error::Initialization)?;
     let start = LAST_AUTONOMOUS_ATTEMPT
-        .and_then(|route| peers.iter().position(|row| row.route == Some(route)))
+        .and_then(|route| peer_index(route))
         .map_or(0, |index| index + 1);
     // Keep this observation read-only. A retired route falls back to the start, and a
     // surviving sole peer is still eligible on its next service turn.
@@ -1596,7 +1595,7 @@ pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
 /// Read-only route census at the autonomous selection boundary. It never admits or consumes a
 /// Call; the subsequent `next_autonomous` still makes the scheduling decision.
 pub(crate) unsafe fn trace_autonomous_candidates() {
-    for row in &*core::ptr::addr_of!(NATIVE_PEERS) {
+    for row in (&*core::ptr::addr_of!(NATIVE_PEERS)).iter() {
         if !matches!(row.physical.kind, PhysicalSourceKind::SystemThread { .. }) {
             continue;
         }
@@ -1704,10 +1703,7 @@ pub(crate) unsafe fn select_interim_call(
 
 pub(crate) unsafe fn adopt(route: PeerRoute, incoming: u64) -> Result<(), Error> {
     let dispatch = dispatch(route)?;
-    let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .position(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+    let index = peer_index(route).ok_or(Error::UnknownPeer)?;
     let bootstrap = (&*core::ptr::addr_of!(NATIVE_PEERS))[index].bootstrap;
     if bootstrap {
         let owner = owner();
@@ -1867,10 +1863,7 @@ pub(crate) unsafe fn complete(
         return Err(Error::Admission);
     }
     let incoming = completion_reply(route, label)?;
-    let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .position(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+    let index = peer_index(route).ok_or(Error::UnknownPeer)?;
     if (&*core::ptr::addr_of!(NATIVE_PEERS))[index].bootstrap {
         let owner = owner();
         let _saved = crate::ipc_message::SavedMessageBuffer::capture();
@@ -1937,10 +1930,7 @@ pub(crate) unsafe fn complete_protocol(
         return Err(Error::Admission);
     }
     let (incoming, _) = next_message(route)?.ok_or(Error::Protocol)?;
-    let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .position(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+    let index = peer_index(route).ok_or(Error::UnknownPeer)?;
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     if (&*core::ptr::addr_of!(NATIVE_PEERS))[index].bootstrap {
@@ -2013,10 +2003,7 @@ pub(crate) unsafe fn quarantine_wall_dispatch(
 /// Stop once and retain all remaining cancellation, Reply and alias obligations. This is not
 /// deletion or a successful drain proof; uncertain stop remains entered in PeerInstallation.
 pub(crate) unsafe fn quarantine(route: PeerRoute) -> Result<(), Error> {
-    let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
-        .iter()
-        .position(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+    let index = peer_index(route).ok_or(Error::UnknownPeer)?;
     if (&*core::ptr::addr_of!(NATIVE_PEERS))[index].quarantined {
         return Err(Error::Retirement);
     }
