@@ -3314,11 +3314,20 @@ unsafe fn free_pre_entry_created_file_storage(
 }
 
 unsafe fn release_pending_irp_graph_component(entry: PendingIrp) {
-    if entry.source_ticket_id != 0 && entry.major as u64 == IRP_MJ_PNP
-        && entry.minor as u64 == IRP_MN_START_DEVICE
-    {
-    }
     if entry.source_ticket_id != 0 {
+        // An IRQ lane's grant covers the single steps only.
+        if hosted_irq_lane_context().is_none() {
+            let (words, status, _, _, _) = projected_graph_control_request(
+                nt_io_manager::pending_irp_graph_retirement::RETIRE_WHOLE_GRAPH,
+                entry.source_ticket_id,
+                entry.source_ticket_generation,
+                entry.irp,
+            );
+            if words == 3 && status as u32 as i32 == STATUS_SUCCESS {
+                return;
+            }
+            // The root keeps a receipt for each step that it did. The single steps read them.
+        }
         let (words, status, mut member_count, mut replacement_address, _) = projected_graph_control_request(7,
             entry.source_ticket_id,
             entry.source_ticket_generation,

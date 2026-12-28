@@ -178,6 +178,7 @@ pub mod owned_file_lifecycle;
 mod pending_basic_prepared;
 mod pending_io;
 pub mod pending_irp_graph;
+pub mod pending_irp_graph_retirement;
 mod pending_set_file_name;
 mod pipe;
 mod projection;
