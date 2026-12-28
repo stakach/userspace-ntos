@@ -539,6 +539,8 @@ pub(super) unsafe fn service_unload(
                     RetainedZwUnload { outcome: pending, source, _reservation }));
             return None;
         }
+        DriverUnload::Stopping(finish) =>
+            return park_stopping_unload(slot, PendingZwUnload { finish, _reservation }),
     };
     // DriverUnload is still running: this lane stays parked, and the stop's finish replies
     // with the true status. The reservation stays held until then.
@@ -560,19 +562,61 @@ pub(super) unsafe fn service_unload(
     }
 }
 
-/// The rest of a `ZwUnloadDriver` whose `DriverUnload` had not finished (#420).
+/// `DriverUnload` returned, and the driver's work item workers still end. This lane stays parked;
+/// root's pass over the service tails replies the true status.
+unsafe fn park_stopping_unload(
+    slot: crate::driver_launch::component_scheduler::service_continuation::ServiceSlot,
+    step: PendingZwUnload,
+) -> Option<i32> {
+    use crate::driver_launch::component_scheduler::service_continuation;
+    use crate::spawn_hosts::shared_ingress::owner::runtime::nested::{self, ServiceParkOutcome};
+    let parent = match nested::park_current_service() {
+        ServiceParkOutcome::Parked(parent) => parent,
+        // Nothing waits for the workers; another request finishes the unload.
+        ServiceParkOutcome::NoRunningLane | ServiceParkOutcome::RefusedNoEffect(_) =>
+            return Some(nt_status::NtStatus::DEVICE_BUSY.raw()),
+        ServiceParkOutcome::Retained(_) => return None,
+    };
+    match service_continuation::register_parked_tail(
+        slot, parent, crate::driver_launch::ServiceStep::ZwUnloadDriver(step),
+    ) {
+        Ok(()) => Some(nt_status::NtStatus::PENDING.raw()),
+        Err((parent, step)) => {
+            service_continuation::fence_unregistered_tail(parent, step);
+            None
+        }
+    }
+}
+
+/// The rest of a `ZwUnloadDriver` whose `DriverUnload` or workers had not finished (#420, #1316).
 pub(crate) struct PendingZwUnload {
     finish: DriverUnloadFinish,
     _reservation: DriverTransitionReservation,
 }
 
 impl PendingZwUnload {
-    /// The stop's true status once `DriverUnload` has returned. The reservation drops here.
-    pub(crate) unsafe fn finish(self, pr: crate::spawn_hosts::PumpResult) -> i32 {
+    /// The stop's true status once `DriverUnload` has returned and the workers have ended; until
+    /// then the step comes back. The reservation drops with the status.
+    pub(crate) unsafe fn finish(self, pr: crate::spawn_hosts::PumpResult) -> Result<i32, Self> {
         let _durable = crate::allocator::enter_durable();
-        match self.finish.after_callback(pr) {
-            Ok(()) => 0,
-            Err(status) => status.raw(),
+        let unload = self.finish.after_callback(pr);
+        self.settle(unload)
+    }
+
+    /// Ask again whether the workers have ended.
+    pub(crate) unsafe fn stop(self) -> Result<i32, Self> {
+        let _durable = crate::allocator::enter_durable();
+        let unload = self.finish.stop();
+        self.settle(unload)
+    }
+
+    fn settle(self, unload: DriverUnload) -> Result<i32, Self> {
+        match unload {
+            DriverUnload::Done(Ok(())) => Ok(0),
+            DriverUnload::Done(Err(status)) => Ok(status.raw()),
+            DriverUnload::Stopping(finish) => Err(Self { finish, ..self }),
+            DriverUnload::Kept(_) | DriverUnload::RootTurn(_) =>
+                unreachable!("a finished DriverUnload has no pump"),
         }
     }
 }

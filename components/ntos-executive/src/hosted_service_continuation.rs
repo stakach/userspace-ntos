@@ -223,7 +223,9 @@ impl ServiceStep {
                     None => ServiceReply::status(nt_status::NtStatus::PENDING.raw()),
                 }),
             },
-            Self::ZwUnloadDriver(pending) => Some(ServiceReply::status(pending.finish(result))),
+            // Runs where the service runs, on an uncertain result: no row can wait for workers.
+            Self::ZwUnloadDriver(pending) => Some(ServiceReply::status(
+                pending.finish(result).unwrap_or(nt_status::NtStatus::DEVICE_BUSY.raw()))),
             Self::ZwLoadTerminal(_) => None,
             // Runs where the service runs: a further kept pump has no row of its own here, so
             // it is answered on the uncertain result through `answer`.
@@ -1356,6 +1358,10 @@ unsafe fn finish_kept_service_step(
     match step {
         ServiceStep::ProviderCallback(step) => finish_provider_callback_step(key, step, result),
         ServiceStep::WddmBridge(step) => finish_wddm_bridge_step(key, step, result),
+        ServiceStep::ZwUnloadDriver(step) => match step.finish(result) {
+            Ok(status) => Completion::Reply(ServiceAnswer::Reply(ServiceReply::status(status))),
+            Err(step) => Completion::RetryTail(ServiceStep::ZwUnloadDriver(step)),
+        },
         step => finish_other_kept_step(key, step, result),
     }
 }
@@ -1469,6 +1475,11 @@ unsafe fn drive_tail_step(
             Ok(status) => TailCompletion::Reply(ServiceAnswer::Reply(
                 ServiceReply::status(status))),
             Err(step) => TailCompletion::Fence(ServiceStep::ZwLoadTerminal(step)),
+        },
+        ServiceStep::ZwUnloadDriver(step) => match step.stop() {
+            Ok(status) => TailCompletion::Reply(ServiceAnswer::Reply(
+                ServiceReply::status(status))),
+            Err(step) => TailCompletion::Retry(ServiceStep::ZwUnloadDriver(step)),
         },
         ServiceStep::ProviderExport(step) => drive_provider_export_tail(key, step),
         ServiceStep::WddmBridge(step) => drive_wddm_bridge_tail(key, step),

@@ -146,7 +146,10 @@ mod hosted_thread_resources {
 }
 mod hosted_ingress_sources { pub fn primary_route(_: usize) -> Option<()> { Some(()) } }
 struct Table;
-impl Table { fn get(&self, _: u64) -> Option<Thread> { Some(Thread { exit_status: None }) } }
+impl Table { fn get(&self, thread: u64) -> Option<Thread> {
+    (!ENDED.lock().unwrap().contains(&thread)).then_some(Thread { exit_status: None })
+} }
+static ENDED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 struct Thread { exit_status: Option<i32> }
 static mut HOSTED_DRIVER_THREAD_TABLES: Option<[Table; 1]> = Some([Table]);
 static HOSTED_DRIVER_SYSTEM_THREAD_SPAWNS: AtomicU64 = AtomicU64::new(0);
@@ -163,6 +166,7 @@ mod spawn_hosts {
             std::thread::spawn(move || {
                 crate::THREAD.set(route.badge());
                 entry(0);
+                crate::ENDED.lock().unwrap().push(route.badge());
             });
             Ok(())
         }
@@ -296,6 +300,37 @@ fn only_a_worker_is_given_an_item() {
     assert_eq!(status, STATUS_ACCESS_DENIED);
     let (status, _) = unsafe { workers::service(&spawn_hosts::PumpChannel, 0, 4000, 2) };
     assert_eq!(status, STATUS_ACCESS_DENIED);
+}
+
+/// Root asks until the workers have ended, as it does for a pending unload.
+fn unload() -> bool {
+    for _ in 0..2000 {
+        let ended = { let _root = ROOT.lock().unwrap();
+            unsafe { workers::stop(0, HostedDomainIdentity) } };
+        if ended { return true; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn y_an_unload_ends_every_worker_after_the_items() {
+    let (done, ran) = mpsc::channel();
+    *GATE.0.lock().unwrap() = false;
+    queue(HOSTED_WORK_QUEUE_KIND_IO, 1, wait_for_the_gate, sender(&done), 1);
+    INTERRUPT.set(true);
+    queue(HOSTED_WORK_QUEUE_KIND_IO, 2, tell, sender(&done), 2);
+    INTERRUPT.set(false);
+    { let _root = ROOT.lock().unwrap();
+        assert!(!unsafe { workers::stop(0, HostedDomainIdentity) }, "an item still runs"); }
+    assert_eq!(ran.recv_timeout(LONG), Ok(2), "an item queued before the unload runs");
+    open_the_gate(sender(&done), 3);
+    assert!(unload());
+    let mut last = [ran.recv().unwrap(), ran.recv().unwrap()];
+    last.sort();
+    assert_eq!(last, [1, 3]);
+    assert_eq!(ENDED.lock().unwrap().len(), STARTED.load(Ordering::SeqCst));
+    assert!(unload(), "a driver without workers has nothing to end");
 }
 
 #[test]
