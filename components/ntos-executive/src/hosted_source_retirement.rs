@@ -7,6 +7,12 @@ pub(super) unsafe fn retire(op: u64, address: u64) -> i32 {
     nt_hosted_runtime::request_past_pool_holder(|| request(op, address), crate::yield_now)
 }
 
+/// Ask root for one turn of the thread on whose stack `address` lies, which holds a lock this
+/// thread waits for. The caller looks at the lock again whatever the answer is.
+pub(super) unsafe fn let_holder_run(address: u64) {
+    let _ = request(nt_hosted_runtime::LET_HOLDER_RUN, address);
+}
+
 unsafe fn request(op: u64, address: u64) -> i32 {
     if let Some((_, identity, _, _, grant)) = hosted_irq_lane_context() {
         let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];

@@ -72964,7 +72964,7 @@ pub(crate) unsafe fn service_hosted_irq_lane_pool_retirement(
     if caller_domain_id == 0 || caller_domain_cookie == 0 {
         return STATUS_ACCESS_DENIED;
     }
-    if !matches!(operation, 2 | 3) || address == 0 {
+    if !matches!(operation, 2 | 3 | nt_hosted_runtime::LET_HOLDER_RUN) || address == 0 {
         return STATUS_INVALID_PARAMETER;
     }
     let domain = HostedDomainIdentity {
@@ -72978,6 +72978,10 @@ pub(crate) unsafe fn service_hosted_irq_lane_pool_retirement(
     else {
         return STATUS_INVALID_HANDLE;
     };
+    if operation == nt_hosted_runtime::LET_HOLDER_RUN {
+        hosted_pool_lock::let_holder_run(inst, address);
+        return STATUS_SUCCESS;
+    }
     hosted_source_irp_ledger::retire_allocation(instance_index, inst, domain, operation, address, None).0
 }
 

@@ -219,8 +219,8 @@ pub use registry_create::{
     registry_create_status, request_registry_create, REGISTRY_CREATE_AGAIN,
 };
 pub use hosted_pool_lock::{
-    admit_root_pool_lock, release_hosted_pool_lock, request_past_pool_holder,
-    try_acquire_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
+    acquire_as_component, admit_root_pool_lock, release_hosted_pool_lock, request_past_pool_holder,
+    try_acquire_hosted_pool_lock, LET_HOLDER_RUN, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
     RootPoolRefusalReason, HOSTED_POOL_BUSY, HOSTED_POOL_LOCK_FREE, ROOT_POOL_HANDOFF_ROUNDS,
 };
 

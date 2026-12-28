@@ -19,7 +19,7 @@ impl HostedIrqServiceCommand {
             && self.target_domain_id == identity.domain_id
             && self.target_domain_cookie == identity.domain_cookie
             && self.grant == grant
-            && current_irql <= 2)
+            && (current_irql <= 2 || self.arguments[0] == crate::LET_HOLDER_RUN))
             .then_some((self.arguments[0], self.arguments[1]))
     }
 }
@@ -64,6 +64,18 @@ mod tests {
             }
         }
         assert!(!HostedIrqServiceKind::PoolRetirement.may_request_nested_dispatch());
+    }
+
+    /// A lock's waiter can run at any IRQL, and giving the holder a turn retires nothing.
+    #[test]
+    fn a_waiting_lane_may_ask_for_the_holders_turn_at_any_irql() {
+        let (command, identity) = command(crate::LET_HOLDER_RUN);
+        for irql in 0..=31 {
+            assert_eq!(
+                command.pool_retirement_arguments(identity, command.grant, 29, irql),
+                Some((crate::LET_HOLDER_RUN, 0x1000)),
+            );
+        }
     }
 
     #[test]
