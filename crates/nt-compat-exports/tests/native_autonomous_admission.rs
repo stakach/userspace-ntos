@@ -553,6 +553,7 @@ mod spawn_hosts {
 const RUNTIME_SUPPORT: &str = r#"
     pub fn receive_child_pending() -> bool { false }
     pub unsafe fn running_lane_holds_short_lock() -> bool { false }
+    pub unsafe fn running_lane_may_not_pause() -> bool { false }
     pub fn channel_route(channel:&PumpChannel)->Result<Option<PeerRoute>,Error>{Ok(Some(channel.route))}
     // The actual pool determines typed refusal; only binding queries are simulated.
     pub unsafe fn admit_named(route: PeerRoute) -> Result<LaneDispatchIdentity, Option<AdmissionRefusal>> {

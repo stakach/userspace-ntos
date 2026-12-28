@@ -9014,7 +9014,11 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             }
         }
     } else { None };
+    // A source result has no owner for a pause: only its completion is certain (#1306).
+    let unpaused = source_claim.is_some().then(||
+        crate::spawn_hosts::shared_ingress::owner::runtime::UnpausedLane::enter(lane));
     let mut pr = crate::spawn_hosts::component_pump(&ch);
+    drop(unpaused);
     if let Some((ticket, context, slot)) = standard_claim {
         pr = match transfer_initial_standard_pump(ticket, context, displaced_parent, pr) {
             Ok(returned) => returned,

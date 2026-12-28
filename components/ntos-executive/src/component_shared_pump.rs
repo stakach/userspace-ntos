@@ -1995,6 +1995,11 @@ unsafe fn service_autonomous_scoped(
     if runtime::running_lane_holds_short_lock() {
         return Ok(Progress::Idle);
     }
+    // Served now, the call might have to be kept, and then the running lane needs an owner that
+    // takes it back later.
+    if runtime::running_lane_may_not_pause() {
+        return Ok(Progress::Idle);
+    }
     let Ok(owner) = retained::reserve(route) else { return Ok(Progress::Idle); };
     runtime::note_autonomous_attempt(route);
     use runtime::nested::ServiceParkOutcome;
