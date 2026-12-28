@@ -198,6 +198,15 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
         self.free_admitted(address, |header| header & ROOT_KNOWS == 0) == Ok(true)
     }
 
+    /// The capacity of a live block the root has never looked at.
+    pub fn private_capacity(&self, address: u64) -> Option<u64> {
+        if self.state(address)? != HostedPoolBlockState::Live {
+            return None;
+        }
+        let header = self.memory.read(address - self.address - 16);
+        (header & ROOT_KNOWS == 0).then_some(header_capacity(header))
+    }
+
     fn mark(&mut self, base: u64) {
         let header = self.memory.read(base - 16);
         self.memory.write(base - 16, header | ROOT_KNOWS);

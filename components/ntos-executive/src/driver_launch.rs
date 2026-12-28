@@ -956,6 +956,8 @@ pub(crate) mod hosted_driver_ps_handle_reference;
 mod hosted_driver_create_mdl;
 #[path = "hosted_caller_pins.rs"]
 mod hosted_caller_pins;
+#[path = "hosted_mdl_pool_pages.rs"]
+mod hosted_mdl_pool_pages;
 #[path = "hosted_mdl_registration.rs"]
 mod hosted_mdl_registration;
 #[path = "hosted_mdl_pfn.rs"]
@@ -1381,6 +1383,8 @@ const FSD_DATA_FILE_CACHE_OFF: u64 = 0xA50;
 const FSD_DATA_WORK_ITEM_EVENT_OFF: u64 = 0xA58;
 /// See `hosted_caller_pins`.
 const FSD_DATA_CALLER_PINS_OFF: u64 = 0xA70;
+/// See `hosted_mdl_pool_pages`.
+const FSD_DATA_POOL_PAGES_OFF: u64 = 0xA78;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -4002,6 +4006,12 @@ unsafe fn pool_free_private(p: u64) -> bool {
     let freed = hosted_pool_arena(FSD_POOL_VADDR).free_private(p);
     if freed { record_hosted_pool_free(FSD_POOL_VADDR, p); }
     freed
+}
+
+/// The capacity of a live block the root has no records of.
+unsafe fn pool_private_capacity(p: u64) -> Option<u64> {
+    let _guard = component_pool_lock();
+    hosted_pool_arena(FSD_POOL_VADDR).private_capacity(p)
 }
 
 /// The constructor owner uses this only after root proves publication never acquired the block.
@@ -12009,7 +12019,11 @@ extern "win64" fn s_mm_build_mdl_for_nonpaged_pool(mdl: u64) {
             (mdl + nt_mdl::MDL_OFF_MAPPED_SYSTEM_VA) as *mut u64,
             start + offset as u64,
         );
-        require_hosted_mdl_service(HOSTED_MDL_OP_BUILD_NONPAGED, mdl, 0, 0);
+        let known = &*((FSD_DATA_VADDR + FSD_DATA_POOL_PAGES_OFF) as *const AtomicU64);
+        if !hosted_mdl_pool_pages::build(known, mdl) {
+            require_hosted_mdl_service(HOSTED_MDL_OP_BUILD_NONPAGED, mdl, 0, 0);
+            hosted_mdl_pool_pages::learn(known, mdl);
+        }
     }
 }
 
@@ -29453,7 +29467,13 @@ unsafe fn complete_provider_ndis_buffer_allocation(
         provider_inst,
         provider_buffer,
         nt_mdl::MDL_SIZE as u64,
-    ) else {
+    )
+    .filter(|_| {
+        // The shadow owns the provider's MDL from here on, so root needs its row.
+        hosted_provider_mdl_key(owner, provider_buffer).is_some_and(|key| unsafe {
+            hosted_mdl_registration::adopt_built(provider_inst, key).is_ok()
+        })
+    }) else {
         if state.ndis_buffer_out_provider_data_owned_by_bridge {
             hosted_instance_pool_free(
                 provider_inst,
@@ -72687,11 +72707,7 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             else {
                 return STATUS_INVALID_PARAMETER;
             };
-            if read_unaligned((mdl_exec + nt_mdl::MDL_OFF_START_VA) as *const u64) != address & !0xfff
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32)
-                    != (address & 0xfff) as u32
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != length
-            {
+            if !hosted_mdl_registration::describes(mdl_exec, address, length) {
                 return STATUS_INVALID_PARAMETER;
             }
             let mut mapped = address;
@@ -72736,6 +72752,9 @@ unsafe fn service_hosted_driver_mdl_for_instance(
             let Some(source_key) = hosted_mdl_key(caller_domain, source_mdl) else {
                 return STATUS_INVALID_PARAMETER;
             };
+            if let Err(status) = hosted_mdl_registration::adopt_built(inst, source_key) {
+                return status;
+            }
             let registry = hosted_mdl_registry_mut();
             let Some(target_allocated) = registry.allocated_bytes_for_key(key) else {
                 return STATUS_INVALID_PARAMETER;
@@ -72829,6 +72848,9 @@ unsafe fn service_hosted_driver_mdl_for_instance(
                 instance_index, caller_domain, mdl,
             ) {
                 return nt_status::NtStatus::PENDING.raw();
+            }
+            if let Err(status) = hosted_mdl_registration::adopt_built(inst, key) {
+                return status;
             }
             let registry = hosted_mdl_registry_mut();
             if let Err(error) = registry.unlock_key(key) {

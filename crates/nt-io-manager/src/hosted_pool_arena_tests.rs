@@ -249,10 +249,14 @@ fn a_driver_frees_only_a_block_the_root_never_looked_at() {
     let known = pool.allocate(40).unwrap();
     assert_eq!(pool.look_at(known), Some(HostedPoolBlockState::Live));
     assert_eq!(pool.capacity(known), Some(40), "the mark is not part of the capacity");
+    assert_eq!(pool.private_capacity(private), Some(40));
+    assert_eq!(pool.private_capacity(known), None);
+    assert_eq!(pool.private_capacity(private + 16), None);
     assert!(!pool.free_private(known));
     assert_eq!(pool.state(known), Some(HostedPoolBlockState::Live));
     assert!(pool.free_private(private));
     assert_eq!(pool.state(private), Some(HostedPoolBlockState::Free));
+    assert_eq!(pool.private_capacity(private), None);
     // What is not a live block is for the root to report.
     assert!(!pool.free_private(private));
     assert!(!pool.free_private(known + 16));

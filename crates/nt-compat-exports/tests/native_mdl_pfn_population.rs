@@ -25,7 +25,7 @@ fn arm(operation: &str) -> &'static str {
 #[test]
 fn locked_and_nonpaged_mdls_record_pfns_before_registry_publication() {
     let build = arm("HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES");
-    let header = build.find("!= address & !0xfff").unwrap();
+    let header = build.find("hosted_mdl_registration::describes(mdl_exec, address, length)").unwrap();
     let populate = build
         .find("hosted_mdl_pfn::populate(instance_index, inst, mdl_exec, allocated)")
         .unwrap();
@@ -61,10 +61,12 @@ fn pfns_come_from_owned_frame_capabilities_not_driver_metadata() {
 #[test]
 fn every_mdl_registration_names_the_pool_block_that_holds_it() {
     // A driver's own MDL is registered at its first use, a projected one when it is made.
-    for (source, call) in [(REGISTRATION, ".adopt(key, storage, "), (LAUNCH, ".register(key, storage, ")] {
-        let name = &call[..call.find(" storage").unwrap()];
+    for (source, call, name, generation) in [
+        (REGISTRATION, ".adopt(key, block.pool_generation, ", ".adopt(key,", "exact_pool_identity_unlocked("),
+        (LAUNCH, ".register(key, storage, ", ".register(key,", "hosted_mdl_storage_generation(inst, "),
+    ] {
         assert_eq!(source.matches(name).count(), 1, "{name}");
         let at = source.find(call).expect("the storage generation is named");
-        assert!(source[at.saturating_sub(400)..at].contains("hosted_mdl_storage_generation(inst, "));
+        assert!(source[at.saturating_sub(400)..at].contains(generation));
     }
 }

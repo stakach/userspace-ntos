@@ -8,15 +8,26 @@
 
 use super::*;
 
+/// The physical address of one page of this instance's pool.
+unsafe fn pool_page_physical(inst: DriverInstance, page: u64) -> Option<u64> {
+    let index = page.checked_sub(FSD_POOL_VADDR)? / 0x1000;
+    if index >= FSD_POOL_FRAMES || inst.pool_frame_base == 0 {
+        return None;
+    }
+    get_frame_paddr_checked(inst.pool_frame_base.checked_add(index)?).ok()
+}
+
 /// The physical address of one page-aligned component VA of this live instance.
 unsafe fn owned_page_physical(instance: usize, inst: DriverInstance, page: u64) -> Option<u64> {
     if page & 0xfff != 0 {
         return None;
     }
+    if (FSD_POOL_VADDR..FSD_POOL_VADDR + FSD_POOL_FRAMES * 0x1000).contains(&page) {
+        return pool_page_physical(inst, page);
+    }
     let image_frames = if inst.image_frames == 0 { FSD_IMAGE_FRAMES } else { inst.image_frames };
     for (base, cap_base, frames) in [
         (FSD_CODE_VA, inst.image_frame_base, image_frames),
-        (FSD_POOL_VADDR, inst.pool_frame_base, FSD_POOL_FRAMES),
         (FSD_DATA_VADDR, inst.data_frame_base, FSD_DATA_FRAMES),
         (FSD_SHARED_VADDR, inst.shared_frame_base, FSD_SHARED_FRAMES),
         (FSD_ARG_VADDR, inst.arg_frame_base, FSD_ARG_FRAMES),
@@ -105,6 +116,23 @@ pub(super) unsafe fn populate(
     mdl_exec: u64,
     allocated: u16,
 ) -> Result<u64, nt_mdl::pfn::PfnError> {
+    populate_from(mdl_exec, allocated, |page| unsafe { owned_page_physical(instance, inst, page) })
+}
+
+/// As `populate`, for an MDL that may only describe the instance's own pool.
+pub(super) unsafe fn populate_pool(
+    inst: DriverInstance,
+    mdl_exec: u64,
+    allocated: u16,
+) -> Result<u64, nt_mdl::pfn::PfnError> {
+    populate_from(mdl_exec, allocated, |page| unsafe { pool_page_physical(inst, page) })
+}
+
+unsafe fn populate_from(
+    mdl_exec: u64,
+    allocated: u16,
+    physical: impl Fn(u64) -> Option<u64>,
+) -> Result<u64, nt_mdl::pfn::PfnError> {
     let size = read_unaligned((mdl_exec + nt_mdl::MDL_OFF_SIZE) as *const i16);
     if size as i32 != i32::from(allocated) {
         return Err(nt_mdl::pfn::PfnError::Capacity);
@@ -116,7 +144,7 @@ pub(super) unsafe fn populate(
         read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32),
         read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32),
         capacity,
-        |page| unsafe { owned_page_physical(instance, inst, page) },
+        physical,
         |index, pfn| unsafe { write_unaligned((pfns + index * 8) as *mut u64, pfn) },
     )
 }
