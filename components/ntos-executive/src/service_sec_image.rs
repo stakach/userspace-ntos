@@ -16921,6 +16921,23 @@ unsafe fn settle_suspended_connect_pumps_inner(
     }
 }
 
+/// Move on what a parked AddDevice may be waiting for, before its own parent resumes. Its CONNECT
+/// can be answered by a driver's thread, whose HOOK request leaves a File pump here (#1316). A
+/// File pump that has to wait keeps its row and does not hold up the AddDevice.
+unsafe fn settle_parked_add_device_children() -> ConnectPumpSettlement {
+    crate::driver_launch::redrive_hosted_hook_forward();
+    match settle_suspended_file_pumps() {
+        stopped @ (ConnectPumpSettlement::Blocked | ConnectPumpSettlement::Fault(_)) =>
+            return stopped,
+        ConnectPumpSettlement::Settled | ConnectPumpSettlement::Retained
+        | ConnectPumpSettlement::AwaitingLocalChild
+        | ConnectPumpSettlement::RetryableRestore => {}
+    }
+    // The provider may have completed the detached CONNECT meanwhile. Import that completion.
+    crate::driver_launch::redrive_entered_hosted_connect_completions();
+    settle_suspended_connect_pumps()
+}
+
 /// Run every nested Hook File child after its caller's stack has unwound. A claimed parent
 /// retains its one-use child observation while a newer Hook pump settles; retry resumes only
 /// that recorded parent and never redispatches its original IRP.

@@ -1239,37 +1239,6 @@ unsafe fn redrive_inner(mode: RedriveMode) -> bool {
                 (*work_ptr).reverse_owner_id,
             );
         }
-        if (*work_ptr).provider_entered
-            && (*work_ptr).source.origin_mut().armed()
-            && matches!((*work_ptr).port.phase(),
-                hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(_))
-        {
-            let pending_irp = match (*work_ptr).port.phase() {
-                hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(irp) => irp,
-                _ => unreachable!(),
-            };
-            if mode != RedriveMode::EnteredCompletion
-                && io_manager_mut().completed_irp(pending_irp).is_none()
-            {
-                let queue_progress = drain_hosted_connect_io_work_item(
-                    (*work_ptr).port_instance,
-                    (*work_ptr).port_domain,
-                    (*work_ptr).port_storage_instance,
-                    (*work_ptr).port_storage_domain,
-                    (*work_ptr).source.payload().forward.target.device_id(),
-                    pending_irp,
-                );
-                trace_connect_live(11, (*work_ptr).source.source_irp_address(),
-                    u64::from(matches!(queue_progress, Ok(HostedWorkQueueDrainProgress::Suspended))),
-                    u64::from(queue_progress.is_err()));
-                if matches!(queue_progress, Ok(HostedWorkQueueDrainProgress::Drained(count)) if count != 0) {
-                    advanced = true;
-                }
-                if matches!(queue_progress, Ok(HostedWorkQueueDrainProgress::Suspended)) {
-                    return advanced;
-                }
-            }
-        }
         if !(*work_ptr).provider_entered {
             let work = &mut *work_ptr;
             let Ok(command) = work.source.completion_command() else {
@@ -1439,19 +1408,7 @@ impl Work {
         }
         match self.port.phase() {
             hosted_input_connect_dispatch::PortConnectPhase::AwaitingCompletion(irp) => {
-                unsafe {
-                    if io_manager_mut().completed_irp(irp).is_some() {
-                        return true;
-                    }
-                    if hosted_work_queue_owner::unsettled_queued_callback()
-                        || hosted_work_queue_owner::pending(self.port_storage_instance)
-                    { return false; }
-                    hosted_connect_io_work_candidate(
-                                self.port_instance, self.port_domain,
-                                self.port_storage_instance, self.port_storage_domain,
-                                self.source.payload().forward.target.device_id(), irp,
-                            ).ok().flatten().is_some()
-                }
+                unsafe { io_manager_mut().completed_irp(irp).is_some() }
             }
             hosted_input_connect_dispatch::PortConnectPhase::Terminal(_) =>
                 matches!(self.sequence.phase(), HookForwardPhase::Terminal(_, _)),

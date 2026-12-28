@@ -6085,6 +6085,18 @@ unsafe fn component_pump_loop(
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 2, status as u32 as u64, value, 0, 0);
             continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_WORK_ITEM_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, words) = if msg.mi == ((crate::driver_launch::FSD_SERVICE_WORK_ITEM_LABEL << 12) | 4) {
+                crate::driver_launch::service_hosted_work_item(ch, *reply_cap, msg.badge, msg.m0)
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, [0; 3])
+            };
+            pump_reply_recv4_into!(
+                ch, *reply_cap, msg, 4, status as u32 as u64, words[0], words[1], words[2]
+            );
+            continue;
         } else if label == crate::driver_launch::FSD_SERVICE_POFX_LABEL
             && ch.caps.kind == ReqKind::Irp
         {

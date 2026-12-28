@@ -174,19 +174,6 @@ fn serviced_notification_refreshes_the_owned_turn_before_credit_or_scheduler_ser
 }
 
 #[test]
-fn outer_io_pump_cannot_discard_a_suspended_callback_owner() {
-    let pump = function_body(
-        DRIVER,
-        "pub(crate) fn pump_hosted_io_completions() -> usize {",
-    );
-    assert!(
-        !pump.contains("drain_hosted_work_queues_at_passive_level")
-            && !pump.contains("drain_hosted_queued_callbacks_at_root"),
-        "ordinary I/O pumping may be ignored only when callback admission and its physical Reply are reserved for the root"
-    );
-}
-
-#[test]
 fn post_syscall_redrive_cannot_hide_a_suspended_callback_from_its_caller() {
     let post = function_body(
         SERVICE,
@@ -215,26 +202,6 @@ fn root_receive_has_a_physical_queue_wake_after_an_empty_scan() {
         TIMER.contains("queued_work_receive_poll_deadline(), DELAY_TIMER_SOURCE_QUEUED_WORK_RECEIVE_POLL")
             && MAIN.contains("timer_deadline::queued_work_receive_poll_wake_due(now_100ns)"),
         "the poll needs one canonical timer selector and a due transition before root rescans the queue"
-    );
-}
-
-#[test]
-fn productive_queue_budget_yields_without_disabling_its_provider() {
-    let outer = function_body(
-        DRIVER,
-        "unsafe fn drain_hosted_work_queues_at_passive_level(",
-    );
-    assert!(
-        outer.trim_end().ends_with("Ok(HostedWorkQueueDrainProgress::Drained(total))"),
-        "a bounded productive sweep must yield to root, retaining later queue entries for the next turn"
-    );
-    let instance = function_body(
-        DRIVER,
-        "unsafe fn drain_hosted_work_queue_for_instance(",
-    );
-    assert!(
-        !instance.contains("drops != 0 || (!io_only && hosted_work_queue_admission(shared).peek_ready().is_some())"),
-        "a ready next item after a productive per-instance budget is not proof of an overflow or failed provider"
     );
 }
 

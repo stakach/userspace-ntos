@@ -136,7 +136,7 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
 fn unfinished_file_invocation_has_a_distinct_retention_path() {
     // This source guard is complementary to the executable parent/pump fixture
     // and the manager's pump_suspension_tests. The retained owner must originate
-    // at these callers, not from the generic parked-yield bit on queued targets.
+    // at these callers, not from the generic parked-yield bit.
     let file_entry = block(FILE, "    let pump = match (mode, scsi_srb_pump_owner.as_ref())", "\n    drop(scsi_srb_pump_owner);");
     assert!(file_entry.contains("Some(FilePumpMode::ChildWork)") && file_entry.contains("Some(FilePumpMode::Retained)"));
     assert!(file_entry.contains("hosted_component_pump_with_caller_child_work") && file_entry.contains("settle_for_retained_file_owner"));
@@ -148,9 +148,6 @@ fn unfinished_file_invocation_has_a_distinct_retention_path() {
     assert!(backend.find("kept().reserve()").unwrap() < backend.find("dispatch_irp_for_instance_exact_suspend_aware(").unwrap());
     let row = block(FILE_OWNERS, "pub(super) fn suspend_dispatch_for_pump(", "\npub(super) fn resume_dispatch_from_pump(");
     assert!(row.contains("suspend_for_pump(key)") && row.contains("Payload::PumpSuspended"));
-    let queue = block(FILE, "unsafe fn dispatch_queued_component_target(", "\nunsafe fn dispatch_dependent_provider_callback(");
-    assert!(queue.contains("parked_dispatch_yield: true"), "generic capability also serves a different owner");
-    assert!(!queue.contains("EntryFileWait::capture"), "generic target cannot mint a File selector");
 }
 
 /// The generic File selector must use the exact move-only retained continuation,

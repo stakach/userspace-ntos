@@ -28,6 +28,7 @@ mod timer_deadline_census;
 mod untyped_handle;
 pub use untyped_handle::reference_by_first_owner;
 mod work_deadline;
+pub mod work_item_workers;
 mod dll_initialize;
 pub use dll_initialize::dll_initialize_registry_path;
 pub use work_deadline::WorkDeadline;

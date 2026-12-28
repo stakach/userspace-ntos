@@ -598,33 +598,9 @@ pub(super) unsafe fn maintain(
         }
         // A callback reached by the preceding AddDevice child owns a nested physical
         // Reply. Settle it before running another AddDevice child or resuming the batch.
-        // Passive work may enter a provider and retain a physical callback Reply. Only
-        // this root boundary can hand that owner to the callback settlement below.
-        // The drain claims no entry on a lane whose callback row still owns the root, and
-        // yields entirely while any callback is unsettled (#382): the queued turn needs no
-        // gate of its own here.
-        crate::driver_launch::trace_queued_callback_drain_gate(
-            lp.ingress.parked_turns.add_device().is_some(),
-        );
-        if lp.ingress.parked_turns.add_device().is_none() {
-            let queued_admission = {
-                let _message = crate::ipc_message::SavedMessageBuffer::capture();
-                crate::driver_launch::drain_hosted_queued_callbacks_at_root()
-            };
-            if let Err(refusal) = queued_admission {
-                match refusal.kind {
-                    crate::driver_launch::QueuedDrainRefusalKind::Capacity => {
-                        lp.exit.stop = refusal.status as u32 as u64;
-                        lp.exit.stop_ssn = 0;
-                        lp.exit.record(b"queued-callback-admission");
-                        return ControlFlow::Break(Turn::Exit);
-                    }
-                    // The refused entry failed its instance; its queue row stays retained
-                    // and every other instance keeps draining.
-                    crate::driver_launch::QueuedDrainRefusalKind::InstanceFaulted =>
-                        refusal.trace_instance_faulted(),
-                }
-            }
+        {
+            let _message = crate::ipc_message::SavedMessageBuffer::capture();
+            crate::driver_launch::hosted_work_item_workers::provide_workers();
         }
         let callback_settlement = {
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
@@ -993,13 +969,8 @@ pub(super) unsafe fn maintain(
             match if awaiting_connect_child {
                 ConnectPumpSettlement::AwaitingLocalChild
             } else {
-                // The selected AddDevice may be waiting for a detached CONNECT whose
-                // provider has just completed. Import that exact completion before
-                // resuming the parent; this exclusive root path skips ordinary redrives.
-                crate::ipc_message::preserving_received(|| {
-                    crate::driver_launch::redrive_entered_hosted_connect_completions();
-                    settle_suspended_connect_pumps()
-                })
+                // This exclusive root path skips the ordinary redrives.
+                crate::ipc_message::preserving_received(|| settle_parked_add_device_children())
             } {
                 ConnectPumpSettlement::Settled => {
                     crate::ipc_message::preserving_received(||
