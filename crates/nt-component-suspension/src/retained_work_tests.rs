@@ -416,6 +416,10 @@ fn a_waiting_call_is_noticed_whenever_it_begins_to_wait() {
     };
     store.stored_reply_mut(route, 40).unwrap().admitted = Some(dispatch);
     assert!(!waits(&store) && !waits(&store));
+    assert!(store.slots.may_wait_for(route), "the last change is not looked at yet");
+    let mut other = store.reserve(41).unwrap();
+    assert!(!store.slots.may_wait_for(route), "an admitted Call needs no search");
+    store.release_reservation(&mut other).unwrap();
     store.stored_reply_mut(route, 40).unwrap().admitted = None;
     assert!(waits(&store), "an admission taken back lets the Call wait again");
     let taken = store.checkout_reply(route, 40).unwrap();

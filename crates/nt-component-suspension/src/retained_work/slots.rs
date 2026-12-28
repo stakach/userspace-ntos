@@ -27,14 +27,46 @@ impl Key {
     }
 }
 
+/// How many slots of each peer can hold a Call that waits for its admission. An idle driver
+/// worker waits all the time for its next dispatch, so there are many such Calls. But most
+/// questions are about a peer that has none, and need no search.
+struct MayWait {
+    /// By the low bits of the badge, which count the peers up.
+    peers: [u16; Self::PEERS],
+    counted: Vec<bool>,
+    /// The Call in this slot can have changed since it was counted.
+    changed: Option<usize>,
+}
+
+impl MayWait {
+    const PEERS: usize = 256;
+
+    fn new(capacity: usize) -> Result<Self, RetainedWorkError> {
+        let mut counted = Vec::new();
+        counted.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
+        counted.resize(capacity, false);
+        Ok(Self { peers: [0; Self::PEERS], counted, changed: None })
+    }
+
+    fn any(&self, badge: u64) -> bool {
+        self.peers[badge as usize % Self::PEERS] != 0
+    }
+
+    fn set(&mut self, slot: usize, badge: u64, waits: bool) {
+        if self.counted[slot] != waits {
+            self.counted[slot] = waits;
+            let peer = &mut self.peers[badge as usize % Self::PEERS];
+            *peer = if waits { *peer + 1 } else { *peer - 1 };
+        }
+    }
+}
+
 pub(super) struct Slots<M> {
     slots: Vec<Slot<M>>,
     /// `keys[i]` belongs to `slots[i]`. Only [`Self::put`] changes a slot's key: a held Call
     /// keeps its Reply and its route for as long as it is stored.
     keys: Vec<Key>,
-    /// The slots whose Call can be one that waits for its admission: those that did at the last
-    /// change, and the one changed then. Few Calls ever wait, while many are held.
-    may_wait: Vec<usize>,
+    may_wait: MayWait,
     /// One past the last slot in use. A reservation takes the first vacant slot, so this stays
     /// near the number of Calls held, and a search need not read all of the capacity.
     used_end: usize,
@@ -42,13 +74,12 @@ pub(super) struct Slots<M> {
 
 impl<M> Slots<M> {
     pub(super) fn new(capacity: usize) -> Result<Self, RetainedWorkError> {
-        let (mut slots, mut keys, mut may_wait) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut slots, mut keys) = (Vec::new(), Vec::new());
         slots.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
         keys.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
-        may_wait.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
         slots.resize_with(capacity, || Slot::Vacant);
         keys.resize(capacity, Key::default());
-        Ok(Self { slots, keys, may_wait, used_end: 0 })
+        Ok(Self { slots, keys, may_wait: MayWait::new(capacity)?, used_end: 0 })
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -71,6 +102,7 @@ impl<M> Slots<M> {
 
     /// Replace a slot, and give what it held.
     pub(super) fn put(&mut self, index: usize, slot: Slot<M>) -> Slot<M> {
+        self.may_wait.set(index, self.keys[index].badge, false);
         self.keys[index] = Key::of(&slot);
         let vacated = matches!(slot, Slot::Vacant);
         let old = core::mem::replace(&mut self.slots[index], slot);
@@ -131,23 +163,28 @@ impl<M> Slots<M> {
 
     /// The first Call of this route that waits for its admission.
     pub(super) fn waiting(&self, route: PeerRoute) -> Option<&crate::RetainedIngress<M>> {
-        let waits = |index: &usize| match &self.slots[*index] {
-            Slot::Stored { call, .. } if call.route() == route && call.is_held() => Some(call),
-            _ => None,
-        };
-        let first = self.may_wait.iter().filter(|index| waits(index).is_some()).min()
-            .and_then(waits);
-        debug_assert_eq!(first.map(|call| call.reply()),
-            self.stored(route, crate::RetainedIngress::is_held).map(|(_, call)| call.reply()));
-        first
+        let search = || self.stored(route, crate::RetainedIngress::is_held).map(|(_, call)| call);
+        if self.may_wait.any(route.badge()) {
+            return search();
+        }
+        debug_assert!(search().is_none());
+        None
     }
 
-    /// Note that the Call in this slot may begin to wait, and forget those that do not.
-    fn note_change(&mut self, changed: usize) {
-        let slots = &self.slots;
-        self.may_wait.retain(|index| *index != changed
-            && matches!(&slots[*index], Slot::Stored { call, .. } if call.is_held()));
-        self.may_wait.push(changed);
+    /// The Call in this slot can wait from now on. Whether the one changed before still does is
+    /// settled only here, because its change was made through a borrow that has ended by now.
+    fn note_change(&mut self, index: usize) {
+        for slot in self.may_wait.changed.replace(index).into_iter().filter(|slot| *slot != index) {
+            let waits = matches!(&self.slots[slot], Slot::Stored { call, .. } if call.is_held());
+            self.may_wait.set(slot, self.keys[slot].badge, waits);
+        }
+        let stored = matches!(self.slots[index], Slot::Stored { .. });
+        self.may_wait.set(index, self.keys[index].badge, stored);
+    }
+
+    #[cfg(test)]
+    pub(super) fn may_wait_for(&self, route: PeerRoute) -> bool {
+        self.may_wait.any(route.badge())
     }
 
     #[cfg(test)]
