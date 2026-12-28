@@ -7,7 +7,8 @@
 
 use alloc::vec::Vec;
 
-pub const MAX_IMAGE_READ_WINDOW: usize = 32 * 1024;
+/// Two of the largest disk commands. Every window costs its reader a turn of root's loop.
+pub const MAX_IMAGE_READ_WINDOW: usize = 256 * 1024;
 pub const STATUS_IO_DEVICE_ERROR: u32 = 0xc000_0185;
 pub const STATUS_PENDING: u32 = 0x0000_0103;
 
@@ -155,13 +156,29 @@ impl<S: Copy, K: Copy + Eq, R> RoutedImageRead<S, K, R> {
 
     /// `offset` is relative to this window; fragments must be contiguous and nonempty.
     pub fn copy_fragment(&mut self, key: K, offset: usize, fragment: &[u8]) -> bool {
-        let Phase::Copying(window, expected, copied) = self.phase else { return false; };
-        if expected != key || offset != copied || fragment.is_empty()
-            || fragment.len() > window.length - copied
-        { return false; }
+        let Some((expected, at, target)) = self.copy_target() else { return false; };
+        if expected != key || offset != at || fragment.len() > target.len() { return false; }
+        target[..fragment.len()].copy_from_slice(fragment);
+        self.copied(key, offset, fragment.len())
+    }
+
+    /// Where the bytes of the finished read belong: the exact IRP key, the offset relative to
+    /// this window, and the rest of the window in the image itself. Nothing is published before
+    /// the provider's ACK.
+    pub fn copy_target(&mut self) -> Option<(K, usize, &mut [u8])> {
+        let Phase::Copying(window, key, copied) = self.phase else { return None; };
         let start = self.next_offset + copied;
-        self.bytes[start..start + fragment.len()].copy_from_slice(fragment);
-        let next = copied + fragment.len();
+        let end = self.next_offset + window.length;
+        Some((key, copied, &mut self.bytes[start..end]))
+    }
+
+    /// The first `count` bytes of the target at `offset` were written.
+    pub fn copied(&mut self, key: K, offset: usize, count: usize) -> bool {
+        let Phase::Copying(window, expected, copied) = self.phase else { return false; };
+        if expected != key || offset != copied || count == 0 || count > window.length - copied {
+            return false;
+        }
+        let next = copied + count;
         self.phase = if next == window.length {
             Phase::AwaitAck(window, key, Ok(()))
         } else {

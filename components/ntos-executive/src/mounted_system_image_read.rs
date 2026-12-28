@@ -443,17 +443,12 @@ impl MountedSystemImageRead {
                 result
             });
         }
-        if let Some((irp, offset, remaining)) =
-            self.read.as_ref().and_then(RoutedImageRead::copy_position)
+        if let Some((irp, offset, target)) =
+            self.read.as_mut().and_then(RoutedImageRead::copy_target)
         {
-            let mut output = Vec::new();
-            if output.try_reserve_exact(remaining).is_err() {
-                self.read.as_mut().unwrap().fail_copy(irp, RESOURCES);
-                return SnapshotStep::Progress;
-            }
-            output.resize(remaining, 0);
+            let remaining = target.len();
             let copied = match crate::completion_retry::step(
-                driver_launch::copy_completed_irp_output_exact(irp, offset as u64, &mut output),
+                driver_launch::copy_completed_irp_output_exact(irp, offset as u64, target),
             ) {
                 CompletionStep::Done(n) if n != 0 && n <= remaining => n,
                 CompletionStep::Done(_) => {
@@ -466,12 +461,7 @@ impl MountedSystemImageRead {
                     return SnapshotStep::Progress;
                 }
             };
-            if !self
-                .read
-                .as_mut()
-                .unwrap()
-                .copy_fragment(irp, offset, &output[..copied])
-            {
+            if !self.read.as_mut().unwrap().copied(irp, offset, copied) {
                 self.read.as_mut().unwrap().quarantine();
                 self.phase = Phase::Indeterminate;
                 return SnapshotStep::Indeterminate;
