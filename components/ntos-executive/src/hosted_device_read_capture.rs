@@ -7,8 +7,7 @@ use nt_io_manager::{
     kernel_irp_builder::{validate_kernel_irp_dispatch_cursor, KernelIrpDispatchHeader},
     retained_query_path_forward::SourceIrpTicket,
     source_device_read::{admit_source_device_read, SourceDeviceRead, SourceDeviceReadRequest},
-    source_irp_auxiliary::SourceIrpAuxiliaryPhase,
-    source_irp_ledger::{SourceIrpAllocation, SourceIrpForwardIdentity, SourceIrpOwner},
+    source_irp_ledger::{SourceIrpAllocation, SourceIrpForwardIdentity},
     HostedDomainIdentity,
 };
 use nt_kernel_abi::{IoStackLocation, Irp};
@@ -43,7 +42,7 @@ impl CapturedDeviceRead {
     }
     pub(super) fn request(&self) -> SourceDeviceRead { self.read }
     pub(super) fn completion_finished(&self) -> bool {
-        hosted_source_irp_ledger::deferred_free_requested(self.ticket)
+        hosted_file_forward_source::completion_finished(self.ticket, self.allocation)
     }
     pub(super) fn validate(&self) -> Result<(), CaptureError> {
         if !self.pinned
@@ -66,8 +65,8 @@ impl CapturedDeviceRead {
     /// auxiliary and source pin authorize output publication.
     pub(super) unsafe fn validate_before_entry(&self) -> Result<(), CaptureError> {
         self.validate()?;
-        let auxiliary = hosted_source_irp_ledger::protected_auxiliary(
-            self.instance_index, self.allocation, self.ticket,
+        let buffers = hosted_source_irp_ledger::device_read_buffers(
+            self.instance_index, self.allocation, self.ticket, self.read.length,
         ).ok_or(CaptureError::InvalidSource)?;
         let memory = SourcePoolMemory::new(self.instance).ok_or(CaptureError::InvalidSource)?;
         let irp = memory.read_value::<Irp>(self.address()).ok_or(CaptureError::InvalidSource)?;
@@ -77,7 +76,7 @@ impl CapturedDeviceRead {
             .ok_or(CaptureError::InvalidSource)?;
         let current = admit_source_device_read(request_from_packet(
             self.allocation, self.ticket, &irp, &stack, self.read.device_object,
-        ), auxiliary).ok_or(CaptureError::InvalidSource)?;
+        ), buffers).ok_or(CaptureError::InvalidSource)?;
         (current == self.read).then_some(()).ok_or(CaptureError::InvalidSource)
     }
 
@@ -143,7 +142,6 @@ fn request_from_packet(
     SourceDeviceReadRequest {
         source: allocation,
         ticket,
-        phase: SourceIrpAuxiliaryPhase::Protected,
         major: stack.major_function,
         minor: stack.minor_function,
         device_object: stack.device_object.0,
@@ -175,23 +173,20 @@ pub(super) unsafe fn capture(
         .ok_or(CaptureError::InvalidCaller)?;
     let (ticket, allocation) = hosted_source_irp_ledger::pin(index, domain, source_address)
         .ok_or(CaptureError::InvalidSource)?;
-    if allocation.owner != SourceIrpOwner::HostedDriver(index) {
-        assert!(hosted_source_irp_ledger::unpin(ticket), "wrong-owner READ rollback");
-        return Err(CaptureError::InvalidSource);
-    }
     let result = (|| {
-        let auxiliary = hosted_source_irp_ledger::protected_auxiliary(index, allocation, ticket)
-            .ok_or(CaptureError::InvalidSource)?;
         let memory = SourcePoolMemory::new(inst).ok_or(CaptureError::InvalidSource)?;
         let irp = memory.read_value::<Irp>(source_address).ok_or(CaptureError::InvalidSource)?;
         let stack_address = source_stack_address(allocation, &irp)
             .ok_or(CaptureError::InvalidSource)?;
         let stack = memory.read_value::<IoStackLocation>(stack_address)
             .ok_or(CaptureError::InvalidSource)?;
+        drop(memory);
+        let buffers = hosted_source_irp_ledger::device_read_buffers(
+            index, allocation, ticket, stack.read_write().length,
+        ).ok_or(CaptureError::InvalidSource)?;
         let read = admit_source_device_read(request_from_packet(
             allocation, ticket, &irp, &stack, target_address,
-        ), auxiliary).ok_or(CaptureError::Unsupported)?;
-        drop(memory);
+        ), buffers).ok_or(CaptureError::Unsupported)?;
         let target = HostedForwardTarget::capture(io_manager_mut(), domain, target_address)
             .map_err(|_| CaptureError::InvalidTarget)?;
         Ok(CapturedDeviceRead {

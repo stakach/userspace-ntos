@@ -1,7 +1,7 @@
 //! Admission of a retained, fileless kernel READ at an exact device.
 //!
-//! The native adapter obtains `auxiliary` from the protected source ledger and
-//! revalidates its physical allocations before copying provider output. This
+//! The native adapter obtains the buffers from the protected source ledger and
+//! revalidates their physical allocations before copying provider output. This
 //! contract binds the source packet, output mode, and completion owner before
 //! any provider effect can occur.
 
@@ -13,7 +13,7 @@ use crate::kernel_irp_builder::{
 };
 use crate::retained_query_path_forward::SourceIrpTicket;
 use crate::source_irp_auxiliary::{
-    SourceIrpAuxiliary, SourceIrpAuxiliaryPhase, SourceIrpCompletionOwner,
+    SourceIrpAuxiliary, SourceIrpCompletionOwner,
     SourceMdlAllocationIdentity, SourceMemoryIdentity, SourcePoolAllocationIdentity,
 };
 use crate::source_irp_ledger::SourceIrpAllocation;
@@ -22,7 +22,6 @@ use crate::source_irp_ledger::SourceIrpAllocation;
 pub struct SourceDeviceReadRequest {
     pub source: SourceIrpAllocation,
     pub ticket: SourceIrpTicket,
-    pub phase: SourceIrpAuxiliaryPhase,
     pub major: u8,
     pub minor: u8,
     pub device_object: u64,
@@ -48,19 +47,45 @@ pub struct SourceDeviceRead {
     pub stack_flags: u8,
     /// The request-wide part of the source `Irp->Flags`, carried to the forwarded IRP.
     pub request_flags: crate::irp_request_flags::IrpRequestFlags,
+    pub buffers: SourceDeviceReadBuffers,
+}
+
+/// The memory a fileless READ fills, held live by its exact source packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceDeviceReadBuffers {
+    pub source: SourceIrpAllocation,
+    pub ticket: SourceIrpTicket,
     pub output: SourceMemoryIdentity,
     pub system_buffer: Option<SourcePoolAllocationIdentity>,
     pub mdl: Option<SourceMdlAllocationIdentity>,
-    pub completion: SourceIrpCompletionOwner,
+    /// Who waits for a packet that this driver built. A packet the driver was sent completes to
+    /// the dispatch that sent it.
+    pub completion: Option<SourceIrpCompletionOwner>,
+}
+
+impl SourceDeviceReadBuffers {
+    /// What the driver that built the packet published with it.
+    pub fn built(auxiliary: SourceIrpAuxiliary) -> Option<Self> {
+        if auxiliary.buffered_control.is_some() {
+            return None;
+        }
+        Some(Self {
+            source: auxiliary.source,
+            ticket: auxiliary.ticket,
+            output: auxiliary.transfer_buffer?,
+            system_buffer: auxiliary.system_buffer,
+            mdl: auxiliary.mdl,
+            completion: Some(auxiliary.completion),
+        })
+    }
 }
 
 pub fn admit_source_device_read(
     request: SourceDeviceReadRequest,
-    auxiliary: SourceIrpAuxiliary,
+    buffers: SourceDeviceReadBuffers,
 ) -> Option<SourceDeviceRead> {
-    if request.source != auxiliary.source
-        || request.ticket != auxiliary.ticket
-        || request.phase != SourceIrpAuxiliaryPhase::Protected
+    if request.source != buffers.source
+        || request.ticket != buffers.ticket
         || request.major != major::IRP_MJ_READ
         || request.minor != 0
         || request.device_object == 0
@@ -70,12 +95,10 @@ pub fn admit_source_device_read(
         || request.key != 0
         || request.byte_offset.checked_add(u64::from(request.length)).is_none()
         || request.stack_flags & !SL_OVERRIDE_VERIFY_VOLUME != 0
-        || auxiliary.buffered_control.is_some()
     {
         return None;
     }
-    let output = auxiliary.transfer_buffer?;
-    let (output_address, output_bytes) = match output {
+    let (output_address, output_bytes) = match buffers.output {
         SourceMemoryIdentity::Pool { component_address, bytes, .. }
         | SourceMemoryIdentity::MappedRange { component_address, bytes, .. } => {
             (component_address, bytes)
@@ -90,7 +113,7 @@ pub fn admit_source_device_read(
         request.major, request.minor, request.irp_flags,
     )?;
     let expected_buffered = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-    let valid_mode = match (auxiliary.system_buffer, auxiliary.mdl) {
+    let valid_mode = match (buffers.system_buffer, buffers.mdl) {
         (Some(system), None) => {
             flags.buffer_method == expected_buffered
                 && request.system_buffer == system.component_address
@@ -123,9 +146,6 @@ pub fn admit_source_device_read(
         byte_offset: request.byte_offset,
         stack_flags: request.stack_flags,
         request_flags: flags.request,
-        output,
-        system_buffer: auxiliary.system_buffer,
-        mdl: auxiliary.mdl,
-        completion: auxiliary.completion,
+        buffers,
     })
 }

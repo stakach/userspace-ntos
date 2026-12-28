@@ -3,9 +3,11 @@ use nt_io_manager::kernel_irp_builder::{
     SL_OVERRIDE_VERIFY_VOLUME,
 };
 use nt_io_manager::retained_query_path_forward::SourceIrpTicket;
-use nt_io_manager::source_device_read::{admit_source_device_read, SourceDeviceReadRequest};
+use nt_io_manager::source_device_read::{
+    admit_source_device_read, SourceDeviceRead, SourceDeviceReadBuffers, SourceDeviceReadRequest,
+};
 use nt_io_manager::source_irp_auxiliary::{
-    SourceIrpAuxiliary, SourceIrpAuxiliaryPhase, SourceIrpCompletionOwner,
+    SourceIrpAuxiliary, SourceIrpCompletionOwner,
     SourceMdlAllocationIdentity, SourceMemoryIdentity, SourcePoolAllocationIdentity,
 };
 use nt_io_manager::source_irp_ledger::{SourceIrpAllocation, SourceIrpOwner};
@@ -45,11 +47,17 @@ fn auxiliary() -> SourceIrpAuxiliary {
     }
 }
 
+fn admit(
+    request: SourceDeviceReadRequest,
+    auxiliary: SourceIrpAuxiliary,
+) -> Option<SourceDeviceRead> {
+    admit_source_device_read(request, SourceDeviceReadBuffers::built(auxiliary)?)
+}
+
 fn request(auxiliary: SourceIrpAuxiliary) -> SourceDeviceReadRequest {
     SourceDeviceReadRequest {
         source: auxiliary.source,
         ticket: auxiliary.ticket,
-        phase: SourceIrpAuxiliaryPhase::Protected,
         major: nt_io_abi::major::IRP_MJ_READ,
         minor: 0,
         device_object: DEVICE,
@@ -69,9 +77,9 @@ fn request(auxiliary: SourceIrpAuxiliary) -> SourceDeviceReadRequest {
 #[test]
 fn fileless_read_retains_exact_neither_and_buffered_output_through_completion() {
     let neither = auxiliary();
-    let admitted = admit_source_device_read(request(neither), neither).unwrap();
-    assert_eq!(admitted.output, neither.transfer_buffer.unwrap());
-    assert_eq!(admitted.completion, neither.completion);
+    let admitted = admit(request(neither), neither).unwrap();
+    assert_eq!(admitted.buffers.output, neither.transfer_buffer.unwrap());
+    assert_eq!(admitted.buffers.completion, Some(neither.completion));
     assert_eq!(admitted.byte_offset, 0);
 
     let mut buffered = auxiliary();
@@ -83,9 +91,9 @@ fn fileless_read_retains_exact_neither_and_buffered_output_through_completion() 
         system_buffer: SYSTEM,
         ..request(buffered)
     };
-    let admitted = admit_source_device_read(buffered_request, buffered).unwrap();
-    assert_eq!(admitted.output, buffered.transfer_buffer.unwrap());
-    assert_eq!(admitted.system_buffer, buffered.system_buffer);
+    let admitted = admit(buffered_request, buffered).unwrap();
+    assert_eq!(admitted.buffers.output, buffered.transfer_buffer.unwrap());
+    assert_eq!(admitted.buffers.system_buffer, buffered.system_buffer);
 }
 
 #[test]
@@ -101,13 +109,13 @@ fn direct_read_requires_the_pinned_mdl_and_output_mapping() {
         mdl: MDL, user_buffer: 0,
         ..request(direct)
     };
-    let admitted = admit_source_device_read(direct_request, direct).unwrap();
-    assert_eq!(admitted.mdl, direct.mdl);
-    assert_eq!(admitted.output, direct.transfer_buffer.unwrap());
-    assert!(admit_source_device_read(SourceDeviceReadRequest {
+    let admitted = admit(direct_request, direct).unwrap();
+    assert_eq!(admitted.buffers.mdl, direct.mdl);
+    assert_eq!(admitted.buffers.output, direct.transfer_buffer.unwrap());
+    assert!(admit(SourceDeviceReadRequest {
         mdl: MDL + 1, ..direct_request
     }, direct).is_none());
-    assert!(admit_source_device_read(SourceDeviceReadRequest {
+    assert!(admit(SourceDeviceReadRequest {
         user_buffer: OUTPUT, ..direct_request
     }, direct).is_none());
 }
@@ -124,7 +132,6 @@ fn read_rejects_wrong_device_source_generation_and_mutated_shape() {
         SourceDeviceReadRequest { irp_flags: IRP_INPUT_OPERATION, ..valid },
         SourceDeviceReadRequest { system_buffer: SYSTEM, ..valid },
         SourceDeviceReadRequest { stack_flags: 0x80, ..valid },
-        SourceDeviceReadRequest { phase: SourceIrpAuxiliaryPhase::Completing, ..valid },
         SourceDeviceReadRequest {
             source: SourceIrpAllocation {
                 pool_generation: auxiliary.source.pool_generation + 1,
@@ -135,7 +142,7 @@ fn read_rejects_wrong_device_source_generation_and_mutated_shape() {
             ticket: SourceIrpTicket::new(auxiliary.source.domain, 5, 7).unwrap(), ..valid
         },
     ] {
-        assert!(admit_source_device_read(wrong, auxiliary).is_none(), "{wrong:?}");
+        assert!(admit(wrong, auxiliary).is_none(), "{wrong:?}");
     }
 }
 
@@ -149,7 +156,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
             nt_io_manager::irp_request_flags::PagingTransfer::Read)),
         (0x01, nt_io_manager::irp_request_flags::IrpRequestFlags::api(false, true)),
     ] {
-        let admitted = admit_source_device_read(
+        let admitted = admit(
             SourceDeviceReadRequest { irp_flags: raw, ..request(neither) }, neither,
         )
         .unwrap_or_else(|| panic!("driver word {raw:#x}"));
@@ -159,7 +166,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
     buffered.system_buffer = Some(SourcePoolAllocationIdentity {
         component_address: SYSTEM, capacity: 512, pool_generation: 8,
     });
-    let admitted = admit_source_device_read(SourceDeviceReadRequest {
+    let admitted = admit(SourceDeviceReadRequest {
         irp_flags: IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION | 0x03,
         system_buffer: SYSTEM,
         ..request(buffered)
@@ -167,8 +174,28 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
     assert!(admitted.request_flags.is_paging_io());
     // Words NT never issues for READ, or I/O Manager completion state, are refused.
     for raw in [0x02, 0x03, 0x08, 0x80, 0x800] {
-        assert!(admit_source_device_read(
+        assert!(admit(
             SourceDeviceReadRequest { irp_flags: raw, ..request(neither) }, neither,
         ).is_none(), "{raw:#x}");
     }
+}
+
+/// #1300: a partition driver adds its offset to a file system's READ and passes the packet on to
+/// the disk. Nobody in that driver waits for it.
+#[test]
+fn a_read_the_driver_was_sent_is_passed_on_without_a_waiter() {
+    let built = auxiliary();
+    let source = SourceIrpAllocation { owner: SourceIrpOwner::HostedCaller(3), ..built.source };
+    let sent = SourceDeviceReadBuffers {
+        source,
+        ticket: built.ticket,
+        output: built.transfer_buffer.unwrap(),
+        system_buffer: None,
+        mdl: None,
+        completion: None,
+    };
+    let passed_on = SourceDeviceReadRequest { source, byte_offset: 0x10_0000, ..request(built) };
+    let admitted = admit_source_device_read(passed_on, sent).unwrap();
+    assert_eq!((admitted.byte_offset, admitted.buffers), (0x10_0000, sent));
+    assert!(admit_source_device_read(request(built), sent).is_none(), "another packet's memory");
 }

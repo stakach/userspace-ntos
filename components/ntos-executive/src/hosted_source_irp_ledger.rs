@@ -8,6 +8,7 @@ use nt_io_manager::scsi_source_retention::{
     ScsiSourceChildren, ScsiSourceRetentionLedger,
 };
 use nt_io_manager::scsi_srb_transport::{ScsiSrbRoute, WDM_X64_LEGACY_SRB_SIZE};
+use nt_io_manager::source_device_read::SourceDeviceReadBuffers;
 use nt_io_manager::source_irp_auxiliary::{
     SourceIrpAuxiliary, SourceIrpAuxiliaryError, SourceIrpAuxiliaryLedger, SourceIrpAuxiliaryPhase,
     SourceIrpCompletionOwner, SourceMdlAllocationIdentity, SourceMemoryIdentity,
@@ -4088,35 +4089,83 @@ pub(super) fn pin(
 /// The caller retains the pin and must recheck this receipt before source
 /// copyback; neither an address nor the packet's current pointers confer
 /// authority after the provider has entered.
-pub(super) fn protected_auxiliary(
+/// The memory a fileless READ of this pinned source fills.
+pub(super) fn device_read_buffers(
     instance_index: usize,
     owner: SourceIrpAllocation,
     ticket: SourceIrpTicket,
-) -> Option<SourceIrpAuxiliary> {
+    length: u32,
+) -> Option<SourceDeviceReadBuffers> {
     let _guard = lock();
-    if owner.owner != SourceIrpOwner::HostedDriver(instance_index)
+    let inst = instance(instance_index)?;
+    let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
+    unsafe { device_read_buffers_unlocked(instance_index, inst, owner, ticket, length) }
+}
+
+/// A packet the driver built has the memory it was published with. One the driver was sent has
+/// what root projected with it: its buffer is in the driver's pool until root's dispatch ends.
+unsafe fn device_read_buffers_unlocked(
+    instance_index: usize,
+    inst: DriverInstance,
+    owner: SourceIrpAllocation,
+    ticket: SourceIrpTicket,
+    length: u32,
+) -> Option<SourceDeviceReadBuffers> {
+    if instance_domain_identity(inst) != Some(owner.domain)
         || !ledger().matches(owner.owner, owner, ticket)
         || !ledger().admits_forward(ticket, owner)
     {
         return None;
     }
-    let inst = instance(instance_index)?;
-    if instance_domain_identity(inst) != Some(owner.domain) {
-        return None;
-    }
-    let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
     let mut current = allocation_unlocked(
         instance_index, inst, owner.component_address, owner.bytes, owner.stack_count,
     );
     if let Some(current) = current.as_mut() { current.owner = owner.owner; }
     if current != Some(owner) { return None; }
-    let (auxiliary, phase) = auxiliary().snapshot(ticket, owner).ok()?;
-    if phase != SourceIrpAuxiliaryPhase::Protected
-        || !unsafe { auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase) }
-    {
-        return None;
+    match owner.owner {
+        SourceIrpOwner::HostedDriver(index) if index == instance_index => {
+            let (auxiliary, phase) = auxiliary().snapshot(ticket, owner).ok()?;
+            if phase != SourceIrpAuxiliaryPhase::Protected
+                || !auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase)
+            {
+                return None;
+            }
+            SourceDeviceReadBuffers::built(auxiliary)
+        }
+        SourceIrpOwner::HostedCaller(index) if index == instance_index => {
+            let irp = hosted_pool_allocation_exec_va(
+                inst.exec_pool_va, owner.component_address, owner.bytes,
+            )?;
+            let system_address = read_unaligned((irp + 0x18) as *const u64);
+            let mdl_address = read_unaligned((irp + 0x08) as *const u64);
+            let bytes = u64::from(length);
+            let system_buffer = if system_address != 0 {
+                Some(exact_pool_identity_unlocked(inst, system_address, bytes)?)
+            } else {
+                None
+            };
+            let (mdl, output_address) = if mdl_address != 0 {
+                let (mdl, virtual_address) =
+                    mdl_identity_unlocked(inst, owner.domain, mdl_address, length)?;
+                (Some(mdl), virtual_address)
+            } else {
+                (None, read_unaligned((irp + 0x70) as *const u64))
+            };
+            Some(SourceDeviceReadBuffers {
+                source: owner,
+                ticket,
+                output: SourceMemoryIdentity::Pool {
+                    allocation: pool_range_identity_unlocked(inst, output_address, bytes)?,
+                    component_address: output_address,
+                    bytes,
+                },
+                system_buffer,
+                mdl,
+                completion: None,
+            })
+        }
+        _ => None,
     }
-    Some(auxiliary)
 }
 
 /// Publish a terminal fileless READ into the source's retained buffer graph.
@@ -4137,33 +4186,22 @@ pub(super) fn publish_device_read_result(
     let published = (|| {
         let _guard = lock();
         let inst = instance(instance_index)?;
-        if instance_domain_identity(inst) != Some(captured.source.domain)
-            || captured.source.owner != SourceIrpOwner::HostedDriver(instance_index)
-            || !ledger().matches(captured.source.owner, captured.source, captured.ticket)
-            || !ledger().admits_forward(captured.ticket, captured.source)
-        {
-            return None;
-        }
         let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
-        let (auxiliary, phase) = auxiliary().snapshot(captured.ticket, captured.source).ok()?;
-        if phase != SourceIrpAuxiliaryPhase::Protected
-            || auxiliary.transfer_buffer != Some(captured.output)
-            || auxiliary.system_buffer != captured.system_buffer
-            || auxiliary.mdl != captured.mdl
-            || auxiliary.completion != captured.completion
-            || !unsafe { auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase) }
-        {
+        let buffers = unsafe { device_read_buffers_unlocked(
+            instance_index, inst, captured.source, captured.ticket, captured.length,
+        )? };
+        if buffers != captured.buffers {
             return None;
         }
-        if let Some(mdl) = captured.mdl {
+        if let Some(mdl) = buffers.mdl {
             let (current, virtual_address) = unsafe { mdl_identity_unlocked(
                 inst, captured.source.domain, mdl.pool.component_address, captured.length,
             )? };
-            if current != mdl || virtual_address != memory_component_address(captured.output) {
+            if current != mdl || virtual_address != memory_component_address(buffers.output) {
                 return None;
             }
         }
-        let destination = if let Some(system) = captured.system_buffer {
+        let destination = if let Some(system) = buffers.system_buffer {
             if unsafe { pool_range_identity_unlocked(inst, system.component_address,
                 u64::from(captured.length)) } != Some(system)
             {
@@ -4171,7 +4209,7 @@ pub(super) fn publish_device_read_result(
             }
             inst.exec_pool_va.checked_add(system.component_address.checked_sub(FSD_POOL_VADDR)?)?
         } else {
-            match captured.output {
+            match buffers.output {
                 SourceMemoryIdentity::Pool { component_address, .. } =>
                     inst.exec_pool_va.checked_add(component_address.checked_sub(FSD_POOL_VADDR)?)?,
                 SourceMemoryIdentity::MappedRange { exec_address, .. } => exec_address,
