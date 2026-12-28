@@ -59,14 +59,19 @@ class GuestMemory:
         inside = (1 << shift) - 1
         return file_offset(table & ~inside | address & inside, len(self.memory))
 
-    def words(self, space, address, limit):
-        """The words from `address` up, at most `limit` bytes, to the first page not mapped."""
+    def read(self, space, address, limit):
+        """The bytes from `address` up, at most `limit`, to the first page not mapped."""
         data, end = bytearray(), address + limit
         while address < end and (at := self._translate(space, address)) is not None:
             count = min(PAGE - address % PAGE, end - address)
             data += self.memory[at:at + count]
             address += count
-        return array("Q", bytes(data[:len(data) & ~7]))
+        return bytes(data)
+
+    def words(self, space, address, limit):
+        """The same in words of eight bytes."""
+        data = self.read(space, address, limit)
+        return array("Q", data[:len(data) & ~7])
 
 
 def interaction_failed(interaction, steps):
