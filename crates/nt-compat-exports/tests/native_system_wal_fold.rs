@@ -161,7 +161,7 @@ fn completed_native_fold_can_advance_inside_the_active_irp_pump() {
     let loop_start = body.find("loop {").expect("retained Receive loop");
     let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("nested root progress under held parent");
-    let next_message = body.find("runtime::next_message(route)")
+    let next_message = body.find("take_own_call(ch, route)")
         .expect("blocking Receive frontier");
     assert!(loop_start < pass_call && pass_call < next_message);
     let pass = source("nested_root_progress.rs");
@@ -188,7 +188,7 @@ fn overdue_wal_fold_progresses_at_nested_receive_boundary_without_timer_storm() 
     let body = &pump[pump.find("pub(super) unsafe fn receive(").unwrap()..];
     let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("nested receiver must run the nested root progress pass");
-    let next_message = body.find("runtime::next_message(route)")
+    let next_message = body.find("take_own_call(ch, route)")
         .expect("next blocking receive");
     assert!(pass_call < next_message,
         "a retained IRP pump must advance the fold before it blocks for another message");

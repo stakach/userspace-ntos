@@ -16,7 +16,7 @@ fn serviced_with_receive_parent_parked(owner: &str, service: &str) {
         receive.find("unsafe fn autonomous_failure_diag(").unwrap()];
     let call = receive_body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("Receive must run the nested root progress pass");
-    let next_message = receive_body.find("runtime::next_message(route)")
+    let next_message = receive_body.find("take_own_call(ch, route)")
         .expect("blocking Receive frontier");
     assert!(call < next_message);
 
