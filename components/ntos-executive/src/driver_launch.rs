@@ -70723,7 +70723,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             unsafe { driver_instances_mut()[i] = EMPTY_INSTANCE; }
             return Ok(());
         }
-        if unsafe { hosted_primary_retirement::started(i, inst) } {
+        if unsafe { hosted_primary_retirement::started(i, &inst) } {
             return finish_instance_physical_release(i, inst);
         }
     }

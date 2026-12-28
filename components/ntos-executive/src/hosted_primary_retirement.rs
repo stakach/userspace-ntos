@@ -369,14 +369,12 @@ pub(super) unsafe fn release_unenrolled(instance_index: usize, inst: DriverInsta
     true
 }
 
-pub(super) unsafe fn started(instance_index: usize, inst: DriverInstance) -> bool {
-    instance_domain_identity(inst).is_some_and(|domain| {
-        (&*core::ptr::addr_of!(RELEASES)).iter().any(|row| {
-            row.instance == instance_index
-                && row.domain == domain
-                && row.tcb == inst.tcb
-                && row.pml4 == inst.pml4
-        })
+pub(super) unsafe fn started(instance_index: usize, inst: &DriverInstance) -> bool {
+    (&*core::ptr::addr_of!(RELEASES)).iter().any(|row| {
+        row.instance == instance_index
+            && Some(row.domain) == instance_domain_identity(*inst)
+            && row.tcb == inst.tcb
+            && row.pml4 == inst.pml4
     })
 }
 
@@ -402,7 +400,7 @@ pub(super) unsafe fn release(instance_index: usize, inst: DriverInstance) -> boo
     };
     // Do not transfer resource catalogs until all other semantic owners have retired. A journal
     // switches subsequent clear_instance attempts directly to physical cleanup.
-    if !started(instance_index, inst)
+    if !started(instance_index, &inst)
         && (!hosted_thread_resources::quiescent(instance_index)
             || (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES))
                 .as_ref()
