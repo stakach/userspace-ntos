@@ -322,12 +322,7 @@ impl<M> RetainedWork<M> {
     }
 
     pub(crate) fn next_unadmitted(&self, route: PeerRoute) -> Option<&RetainedIngress<M>> {
-        self.slots.stored(route, RetainedIngress::is_held).map(|(_, call)| call)
-    }
-
-    /// Whether any route has a Call that [`Self::next_unadmitted`] would give.
-    pub(crate) fn any_unadmitted(&self) -> bool {
-        self.slots.any_waiting(RetainedIngress::is_held)
+        self.slots.waiting(route)
     }
 
     pub(crate) fn stored_dispatch_mut(

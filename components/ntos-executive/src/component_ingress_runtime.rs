@@ -1557,9 +1557,6 @@ pub(crate) unsafe fn note_autonomous_attempt(route: PeerRoute) {
 pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
     let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
     let receiver = owner().receiver.as_ref().ok_or(Error::Initialization)?;
-    if !receiver.any_unadmitted() {
-        return Ok(None);
-    }
     let start = LAST_AUTONOMOUS_ATTEMPT
         .and_then(|route| peer_index(route))
         .map_or(0, |index| index + 1);
