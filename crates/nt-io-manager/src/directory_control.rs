@@ -1,5 +1,7 @@
 //! Typed `IRP_MJ_DIRECTORY_CONTROL` query and notification parameters.
 
+use alloc::vec::Vec;
+
 use nt_status::NtStatus;
 use nt_types::{AccessMask, UnicodeString};
 
@@ -24,6 +26,43 @@ pub struct DirectoryQueryParameters {
     pub information_class: u32,
     pub file_index: u32,
     pub pattern: Option<UnicodeString>,
+}
+
+/// `UNICODE_STRING` on x64: Length, MaximumLength, Buffer at 8.
+const UNICODE_STRING_SIZE: usize = 16;
+
+impl DirectoryQueryParameters {
+    /// The pattern as NT hands it to a driver: a `UNICODE_STRING` with its characters behind it
+    /// (`NtQueryDirectoryFile`). The receiver binds the pointer with [`bind_query_pattern`].
+    pub fn pattern_image(&self) -> Option<Vec<u8>> {
+        let units = self.pattern.as_ref()?.as_units();
+        let bytes = u16::try_from(units.len() * 2)
+            .expect("an admitted pattern is at most MAX_DIRECTORY_NAME characters");
+        let mut image = alloc::vec![0; UNICODE_STRING_SIZE];
+        image[..2].copy_from_slice(&bytes.to_le_bytes());
+        image[2..4].copy_from_slice(&bytes.to_le_bytes());
+        image.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        Some(image)
+    }
+}
+
+/// Let a received pattern's `Buffer` name the characters behind it, now that the image is at
+/// `address`. False when the image is not one whole pattern.
+#[must_use]
+pub fn bind_query_pattern(image: &mut [u8], address: u64) -> bool {
+    let Some(characters) = image.len().checked_sub(UNICODE_STRING_SIZE) else {
+        return false;
+    };
+    let length = u16::from_le_bytes([image[0], image[1]]);
+    let maximum = u16::from_le_bytes([image[2], image[3]]);
+    let Some(buffer) = address.checked_add(UNICODE_STRING_SIZE as u64) else {
+        return false;
+    };
+    if usize::from(length) != characters || length % 2 != 0 || maximum != length {
+        return false;
+    }
+    image[8..16].copy_from_slice(&buffer.to_le_bytes());
+    true
 }
 
 pub fn valid_directory_query_parameters(parameters: &DirectoryQueryParameters) -> bool {
@@ -115,6 +154,34 @@ impl DirectoryQueryRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_gets_its_pattern_as_one_unicode_string() {
+        let query = |pattern: Option<&str>| DirectoryQueryParameters {
+            length: 128,
+            information_class: nt_fs::FILE_BOTH_DIRECTORY_INFORMATION,
+            file_index: 0,
+            pattern: pattern.map(UnicodeString::from_str),
+        };
+        assert_eq!(query(None).pattern_image(), None);
+        let mut image = query(Some("*.txt")).pattern_image().unwrap();
+        assert_eq!(image.len(), 16 + 10);
+        assert_eq!(image[8..16], [0; 8], "a pointer means nothing before it is bound");
+        assert!(bind_query_pattern(&mut image, 0x1_0000));
+        assert_eq!(image[..4], [10, 0, 10, 0], "Length and MaximumLength");
+        assert_eq!(image[8..16], 0x1_0010u64.to_le_bytes());
+        assert_eq!(image[16..20], [b'*', 0, b'.', 0]);
+
+        let mut empty = query(Some("")).pattern_image().unwrap();
+        assert_eq!(empty.len(), 16);
+        assert!(bind_query_pattern(&mut empty, 0x1_0000));
+
+        let mut short = query(Some("*")).pattern_image().unwrap();
+        short.pop();
+        assert!(!bind_query_pattern(&mut short, 0x1_0000), "Length must match what was sent");
+        assert!(!bind_query_pattern(&mut [0; 15], 0x1_0000));
+        assert!(!bind_query_pattern(&mut query(Some("*")).pattern_image().unwrap(), u64::MAX));
+    }
 
     #[test]
     fn validates_filter_and_directory_access() {

@@ -26,7 +26,7 @@ fn a_nonbuffered_control_returns_what_its_driver_wrote() {
     assert!(service.contains("completed_output_len(\n                major::IRP_MJ_DEVICE_CONTROL, ioctl, status, information"));
     assert!(DELIVERY.contains("completed_output_len(\n                pending.major, pending.control_code, terminal_status"));
     let dispatch = DISPATCH
-        .split_once("fn dispatch_external_irp_to_device_record_result_exact_with_origin(").unwrap().1;
+        .split_once("fn dispatch_external_irp_parameters_exact(").unwrap().1;
     let dispatch = &dispatch[..dispatch.find("\n}\n").unwrap()];
     assert_eq!(dispatch.matches("output_len_for_caller(status, information)").count(), 2);
     assert!(dispatch.contains("caller_output_transfer_len("));

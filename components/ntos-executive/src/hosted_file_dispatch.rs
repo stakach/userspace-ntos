@@ -1102,6 +1102,8 @@ pub(super) fn execute_kept(
     output: &mut [u8],
 ) -> hosted_backend_pumps::BackendDispatch {
     use hosted_backend_pumps::BackendDispatch;
+    let pattern = query_pattern(projection);
+    let input = pattern.as_deref().unwrap_or(input);
     let (request, route_instance, route_inst, device_object) =
         match prepare_dispatch_request(
             instance_index, projection, input.len(), output.len(),
@@ -1135,6 +1137,14 @@ pub(super) fn execute_kept(
         )
     }
     .expect("an execute tail always yields a result")
+}
+
+/// A directory query's pattern lives in its typed parameters; it is the input a driver gets.
+fn query_pattern(projection: &IrpProjection) -> Option<Vec<u8>> {
+    match &projection.parameters {
+        IoParameters::QueryDirectory(query) => query.pattern_image(),
+        _ => None,
+    }
 }
 
 fn prepare_dispatch_request(
@@ -1234,6 +1244,8 @@ fn execute_retaining(
     output: &mut [u8],
     capture: ExternalFileIrpOutputCapture,
 ) -> FileExecuteProgress {
+    let pattern = query_pattern(projection);
+    let input = pattern.as_deref().unwrap_or(input);
     let (request, route_instance, route_inst, device_object) =
         match prepare_dispatch_request(
             instance_index, projection, input.len(), output.len(), capture,

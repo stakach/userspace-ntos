@@ -165,8 +165,15 @@ def contains_daytime(text, address):
 def contains_file_text(text, name, content):
     """Require `content` below the command that types the file `name`."""
     command = re.search(rf"(?i)type\s+[a-z]:\s*\S?\s*{re.escape(name)}", text)
-    words = r"\s+".join(map(re.escape, content.split()))
+    words = r"(?i)" + r"\s+".join(map(re.escape, content.split()))
     return command is not None and re.search(words, text[command.end():]) is not None
+
+
+def contains_listed_file(text, drive, name, size):
+    """Require the file `name` with its size in the listing of `drive`'s root directory."""
+    command = re.search(rf"(?i)Directory\s+of\s+{drive}:", text)
+    entry = rf"(?i)\b{size}\s+{re.escape(name)}"
+    return command is not None and re.search(entry, text[command.end():]) is not None
 
 
 def contains_ver_input(text):
@@ -1697,6 +1704,12 @@ def prove_daytime(image, address):
     """Require the time that telnet received from `address`."""
     return _prove_console_text(image, lambda text: contains_daytime(text, address), "daytime",
                                f"time from {address} not visible")
+
+
+def prove_listed_file(image, drive, name, size):
+    """Require one file in a drive's directory listing, in the window or its own crop."""
+    return _prove_console_text(image, lambda text: contains_listed_file(text, drive, name, size),
+                               "listing", f"{name} not in the listing of {drive}:")
 
 
 def prove_file_text(image, name, content):

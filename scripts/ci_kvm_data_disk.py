@@ -14,6 +14,7 @@ DISK_SIGNATURE = 0x4E54_4653
 NTFS_PARTITION_TYPE = 0x07
 PROOF_FILE = "proof.txt"
 PROOF_TEXT = "This line was read from an NTFS volume"
+PROOF_FILE_SIZE = len(PROOF_TEXT) + len("\r\n")
 
 
 def partition_table(start, sectors):

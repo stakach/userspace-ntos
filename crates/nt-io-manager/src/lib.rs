@@ -227,7 +227,7 @@ pub use device_property_transfer::{
     HostedDevicePropertyTransferTable,
 };
 pub use directory_control::{
-    directory_notify_access_granted, valid_directory_notify_parameters,
+    bind_query_pattern, directory_notify_access_granted, valid_directory_notify_parameters,
     valid_directory_query_parameters, DirectoryNotifyParameters, DirectoryQueryParameters,
     DirectoryQueryRequest,
     IRP_MN_NOTIFY_CHANGE_DIRECTORY, IRP_MN_QUERY_DIRECTORY, SL_WATCH_TREE,
@@ -8735,6 +8735,29 @@ mod tests {
         assert_eq!(stack[0x02], SL_WATCH_TREE);
         assert_eq!(le_u32(&stack, 0x08), 0x240);
         assert_eq!(le_u32(&stack, 0x10), 0x53);
+
+        write_wdm_io_stack_location(
+            &mut stack,
+            WdmIoStackLocationInit {
+                major: major::IRP_MJ_DIRECTORY_CONTROL,
+                minor: IRP_MN_QUERY_DIRECTORY,
+                flags: StackFlags::RESTART_SCAN.bits(),
+                control: 0,
+                device_object: 0x4444,
+                file_object: 0x5555,
+                parameters: WdmIoStackParameters::QueryDirectory {
+                    length: 0x240,
+                    file_name: 0x6666_7777_8888,
+                    information_class: 3,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(stack[0x01], IRP_MN_QUERY_DIRECTORY);
+        assert_eq!(le_u32(&stack, 0x08), 0x240);
+        assert_eq!(u64::from_le_bytes(stack[0x10..0x18].try_into().unwrap()), 0x6666_7777_8888);
+        assert_eq!(le_u32(&stack, 0x18), 3);
+        assert_eq!(le_u32(&stack, 0x20), 0, "FileIndex");
 
         write_wdm_io_stack_location(
             &mut stack,

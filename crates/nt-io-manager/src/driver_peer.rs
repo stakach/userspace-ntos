@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use nt_io_abi::{
-    ioctl, major, valid_create_case_sensitive, valid_directory_notify_parameters,
+    ioctl, major, valid_create_case_sensitive, valid_directory_parameters,
     valid_ea_parameters, valid_initial_information, valid_lock_control_parameters,
     valid_quota_parameters, valid_read_write_parameters, valid_set_information_control,
     valid_volume_information_parameters, IrpDispatchRequest, IO_ABI_VERSION,
@@ -81,7 +81,7 @@ fn build_dispatch_request(
     target: HostedDomainIdentity,
     provider: Option<HostedProviderIdentity>,
 ) -> Result<IrpDispatchRequest, NtStatus> {
-    // A hosted WDM query needs a driver-domain UNICODE_STRING/FileName allocation. The kernel
+    // This wire has no place for the pattern (the executive sends it as the input). The kernel
     // backend owns the captured pattern directly; do not drop it from a peer wire request.
     if matches!(&irp.parameters, crate::irp::IoParameters::QueryDirectory(_)) {
         return Err(NtStatus::NOT_SUPPORTED);
@@ -650,7 +650,7 @@ impl DriverPeerTransport for MockDriverPeer {
                 request.input_len,
                 request.output_len,
             )
-            || !valid_directory_notify_parameters(
+            || !valid_directory_parameters(
                 request.major,
                 request.minor,
                 request.flags as u8,

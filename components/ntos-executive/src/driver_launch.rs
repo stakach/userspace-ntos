@@ -1192,7 +1192,7 @@ use nt_hosted_runtime::{
     NDIS_PROTOCOL_CHARACTERISTICS_NAME_OFFSET_X64,
 };
 use nt_io_abi::{
-    ioctl, major, valid_directory_notify_parameters, valid_ea_parameters,
+    ioctl, major, valid_ea_parameters,
     valid_lock_control_parameters, valid_quota_parameters, valid_read_write_parameters,
     valid_set_information_control, valid_volume_information_parameters, IrpDispatchRequest,
     IO_ABI_VERSION,
@@ -42402,7 +42402,7 @@ unsafe fn run_irp_with_bank(
     ) {
         return (STATUS_INVALID_PARAMETER, 0);
     }
-    if !valid_directory_notify_parameters(
+    if !nt_io_abi::valid_directory_parameters(
         major as u8,
         request.minor,
         request.flags as u8,
@@ -42534,7 +42534,8 @@ unsafe fn run_irp_with_bank(
     // - METHOD_NEITHER: Type3InputBuffer carries input; Irp->UserBuffer carries output.
     let control_method =
         if is_scsi || is_tdi { None } else { control_transfer_method(major, fsctl) };
-    let output_is_separate = (matches!(
+    let has_query_pattern = major as u8 == major::IRP_MJ_DIRECTORY_CONTROL && inlen != 0;
+    let output_is_separate = (has_query_pattern || matches!(
         major as u8,
         major::IRP_MJ_QUERY_EA | major::IRP_MJ_QUERY_QUOTA
     ) || matches!(
@@ -42587,6 +42588,14 @@ unsafe fn run_irp_with_bank(
             );
         }
         return (0xC000_0001u32 as i32, 0); // STATUS_UNSUCCESSFUL
+    }
+    if has_query_pattern
+        && (aux_data == 0 || !nt_io_manager::bind_query_pattern(
+            core::slice::from_raw_parts_mut(aux_data as *mut u8, inlen as usize), aux_data,
+        ))
+    {
+        pool_free_request_buffers(data, aux_data, 0);
+        return (STATUS_INVALID_PARAMETER, 0);
     }
     // CREATE's transfer payload is `[FILE_OBJECT name][EA chain]`, but WDM exposes only the EA
     // chain through AssociatedIrp.SystemBuffer. Give that field its own allocation base so
@@ -43049,6 +43058,15 @@ unsafe fn run_irp_with_bank(
             security_information: fsctl as u32,
             security_descriptor: input_data,
         },
+        value if value as u8 == major::IRP_MJ_DIRECTORY_CONTROL
+            && request.minor == nt_io_manager::IRP_MN_QUERY_DIRECTORY =>
+        {
+            WdmIoStackParameters::QueryDirectory {
+                length: outlen as u32,
+                file_name: aux_data,
+                information_class: fsctl as u32,
+            }
+        }
         value if value as u8 == major::IRP_MJ_DIRECTORY_CONTROL => {
             WdmIoStackParameters::NotifyDirectory {
                 length: outlen as u32,
@@ -43353,7 +43371,7 @@ unsafe fn run_irp_with_bank(
             // The root publishes the authenticated requestor in op6 before MajorFunction.
             // The provider's worker thread is never the canonical requestor of this IRP.
             thread: 0,
-            auxiliary_buffer: if major as u8 == major::IRP_MJ_LOCK_CONTROL {
+            auxiliary_buffer: if major as u8 == major::IRP_MJ_LOCK_CONTROL || has_query_pattern {
                 aux_data
             } else if matches!(
                 major as u8,
@@ -54076,6 +54094,8 @@ fn projection_fsctl(irp: &IrpProjection) -> u64 {
         IoParameters::SetVolumeInformation(p) => p.information_class as u64,
         IoParameters::QuerySecurity(p) => p.security_information as u64,
         IoParameters::SetSecurity(p) => p.security_information as u64,
+        IoParameters::QueryDirectory(p) => p.information_class as u64,
+        IoParameters::NotifyDirectory(p) => p.completion_filter as u64,
         IoParameters::Pnp(p) => p.wire_argument().unwrap_or(0) as u64,
         _ => 0,
     }
@@ -54099,7 +54119,7 @@ fn projection_buffer_extents(irp: &IrpProjection, cap: usize) -> (usize, usize) 
 fn projection_uses_separate_output(irp: &IrpProjection) -> bool {
     if matches!(
         irp.parameters,
-        IoParameters::QueryEa(_) | IoParameters::QueryQuota(_)
+        IoParameters::QueryEa(_) | IoParameters::QueryQuota(_) | IoParameters::QueryDirectory(_)
     ) {
         return true;
     }
@@ -54120,6 +54140,10 @@ fn hosted_irp_dispatch_request(
 ) -> Result<IrpDispatchRequest, nt_status::NtStatus> {
     if !nt_io_abi::valid_file_create_options(irp.major, irp.file_create_options) {
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    }
+    // No caller names a start index, and the wire has no field for one.
+    if matches!(&irp.parameters, IoParameters::QueryDirectory(query) if query.file_index != 0) {
+        return Err(nt_status::NtStatus::NOT_SUPPORTED);
     }
     // PnP Information may be a domain-local pointer; its provider override is separate.
     let initial_information = if irp.major == major::IRP_MJ_PNP {
@@ -55000,6 +55024,28 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
     if let IoParameters::DeviceControl(control) = &mut params {
         control.output_address = output_address;
     }
+    dispatch_external_irp_parameters_exact(
+        device_id, canonical_file_id, major, file_id, caller, params, in_data, out,
+        stack_flags, initial_information, origin,
+    )
+}
+
+/// Send a request with its typed parameters to the top of the exact device stack.
+fn dispatch_external_irp_parameters_exact(
+    device_id: u64,
+    canonical_file_id: Option<FileId>,
+    major: u8,
+    file_id: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    params: IoParameters,
+    in_data: &[u8],
+    out: &mut [u8],
+    stack_flags: StackFlags,
+    initial_information: u64,
+    origin: Option<FileRpcOrigin>,
+) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
+    let (input_len, output_len, _) =
+        external_dispatch_buffer_lengths(in_data.len(), out.len())?;
     let control_code = match &params {
         IoParameters::DeviceControl(parameters)
         | IoParameters::InternalDeviceControl(parameters) => parameters.ioctl_code,
@@ -83642,46 +83688,22 @@ pub(crate) unsafe fn dispatch_hosted_file_directory_query_result_exact(
         .map(|file| file.device_id.raw())
         .ok_or(STATUS_INVALID_HANDLE as u32)?;
     require_file_device_ready_for_dispatch(device_id)?;
-    if registered_file_target(device_id, major::IRP_MJ_DIRECTORY_CONTROL)?
-        != RegisteredFileTarget::Kernel
-    {
-        return Err(nt_status::NtStatus::NOT_SUPPORTED.raw() as u32);
-    }
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(out.len())
-        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32)?;
-    buffer.resize(out.len(), 0);
-    let result = io_manager_mut()
-        .build_and_dispatch_external_to_device_with_stack_flags(
-            ClientId(IO_MANAGER_COMPONENT_ID),
-            nt_io_manager::DeviceId(device_id),
-            Some(canonical_file_id),
-            0,
-            u64::from(caller.original_thread().thread_id()),
-            major::IRP_MJ_DIRECTORY_CONTROL,
-            IoParameters::QueryDirectory(parameters),
-            flags,
-            0,
-            out.len() as u32,
-            &mut buffer,
-        )
-        .map_err(|status| status.raw() as u32)?;
-    Ok(match result {
-        nt_io_manager::ExternalDispatchResult::Completed {
-            status,
-            information,
-            ..
-        } => {
-            let copied = nt_io_manager::completion_output_transfer_len(information, out.len() as u64)
-                as usize;
-            out[..copied].copy_from_slice(&buffer[..copied]);
-            (status.raw(), information, None)
-        }
-        nt_io_manager::ExternalDispatchResult::Pending { irp_id } => {
-            (STATUS_PENDING as i32, 0, Some(irp_id))
-        }
-    })
+    // The pattern stays in the typed parameters. A hosted driver's transport turns it into the
+    // driver's own UNICODE_STRING.
+    let (status, information, irp, _) = dispatch_external_irp_parameters_exact(
+        device_id,
+        Some(canonical_file_id),
+        major::IRP_MJ_DIRECTORY_CONTROL,
+        0,
+        caller,
+        IoParameters::QueryDirectory(parameters),
+        &[],
+        out,
+        flags,
+        0,
+        None,
+    )?;
+    Ok((status, information, irp))
 }
 
 /// Dispatch READ/WRITE with the captured byte offset and lock key preserved in the canonical IRP.

@@ -4,15 +4,13 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import (NTFS_PARTITION_TYPE, PROOF_FILE, PROOF_TEXT,
-                                      partition_table, qemu_arguments)
+from scripts.ci_kvm_data_disk import (NTFS_PARTITION_TYPE, PROOF_FILE, PROOF_FILE_SIZE,
+                                      PROOF_TEXT, partition_table, qemu_arguments)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
-from scripts.ci_kvm_visual_proof import contains_file_text
+from scripts.ci_kvm_visual_proof import contains_file_text, contains_listed_file
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_ntfs_volume_interaction_steps.json")
-# The mount manager gives letters in the order in which the volumes arrive, and the boot disk has
-# a second small partition. The new volume is D: or E:.
-TYPED = f"type d:\\{PROOF_FILE} e:\\{PROOF_FILE}\n"
+TYPED = f"type d:\\{PROOF_FILE}\n"
 COMMAND = f"C:\\Users\\User>{TYPED}"
 
 
@@ -31,6 +29,9 @@ class NtfsVolumeTests(unittest.TestCase):
 
     def test_only_the_text_after_its_command_passes(self):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
+        # Run 52265636320: OCR read the small "l" of the console font as a capital one.
+        self.assertTrue(contains_file_text(
+            COMMAND + PROOF_TEXT.replace("line", "Line") + "\n", PROOF_FILE, PROOF_TEXT))
         for text in (COMMAND, PROOF_TEXT + COMMAND, PROOF_TEXT,
                      COMMAND + "The system cannot find the path specified.",
                      COMMAND + f"d:\\{PROOF_FILE} - The system cannot find the path specified.",
@@ -38,12 +39,26 @@ class NtfsVolumeTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(contains_file_text(text, PROOF_FILE, PROOF_TEXT))
 
+    def test_a_listing_must_name_the_file_with_its_size(self):
+        heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"
+        line = f"12/28/2026  02:01 AM                {PROOF_FILE_SIZE} {PROOF_FILE}\n"
+        listed = lambda text: contains_listed_file(text, "d", PROOF_FILE, PROOF_FILE_SIZE)
+        self.assertTrue(listed(heading + line))
+        for text in (heading + "File not found\n", line + heading, line,
+                     heading + line.replace(f" {PROOF_FILE_SIZE} ", " 0 "),
+                     heading.replace("of d:", "of c:") + line):
+            with self.subTest(text=text):
+                self.assertFalse(listed(text))
+
     def test_the_profile_ends_the_desktop_steps_with_a_polled_read(self):
         desktop = json.loads(DEFAULT_SCRIPT.read_text())["steps"]
         steps = json.loads(SCRIPT.read_text())["steps"]
         self.assertEqual(steps[:len(desktop)], desktop)
         self.assertEqual(steps[-1]["name"], "ntfs-file")
         self.assertEqual(steps[-1]["actions"], [{"type": TYPED}])
+        self.assertEqual(steps[-2]["name"], "ntfs-directory")
+        self.assertEqual(steps[-2]["actions"], [{"type": "dir d:\\\n"}])
+        self.assertGreater(steps[-2]["wait_seconds"], steps[-2]["readiness_poll_seconds"])
         self.assertGreater(steps[-1]["wait_seconds"], steps[-1]["readiness_poll_seconds"])
 
     def test_the_workflow_makes_and_attaches_the_disk(self):
