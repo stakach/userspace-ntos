@@ -181,7 +181,10 @@ impl VolumeMounts {
             match search.refused.try_reserve(1) {
                 Ok(()) => {
                     search.refused.push(question.file_system.device_id());
-                    search.last_refusal = status;
+                    search.last_refusal = match status {
+                        NtStatus::FS_DRIVER_REQUIRED => NtStatus::UNRECOGNIZED_VOLUME,
+                        status => status,
+                    };
                     State::Ready
                 }
                 Err(_) => State::Settled(Err(NtStatus::INSUFFICIENT_RESOURCES)),

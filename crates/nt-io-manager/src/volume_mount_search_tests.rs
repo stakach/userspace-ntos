@@ -137,6 +137,18 @@ fn a_failed_device_ends_the_search_and_a_failed_block_does_not() {
 }
 
 #[test]
+fn a_recognizer_whose_driver_does_not_mount_leaves_the_volume_unrecognized() {
+    let mut f = Fixture::new();
+    let volume = f.device(DeviceType::DISK);
+    f.file_system(0x1000, DeviceType::DISK_FILE_SYSTEM);
+    let waiter = f.mounts.join(volume).unwrap();
+    let question = f.ask().unwrap();
+    f.mounts.answered(&question, NtStatus::FS_DRIVER_REQUIRED);
+    assert_eq!(f.ask(), None);
+    assert_eq!(f.mounts.answer(&waiter), Some(Err(REFUSED)));
+}
+
+#[test]
 fn opens_during_a_search_share_its_answer_and_later_ones_do_not() {
     let mut f = Fixture::new();
     let volume = f.device(DeviceType::DISK);
