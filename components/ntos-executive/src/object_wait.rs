@@ -333,9 +333,9 @@ pub(super) fn object_waiter_next_after_sequence(
     object_waiter_next_after_sequence_matching(sequence, |_| true)
 }
 
-/// Copy the next exact Event candidate before probing readiness. Mixed wait sets can
+/// Copy the next wait that names `target` before probing readiness. Mixed wait sets can
 /// invoke other object owners, so readiness must run outside the table borrow.
-pub(super) fn object_waiter_next_event_candidate_after_sequence(
+pub(super) fn object_waiter_next_naming_after_sequence(
     sequence: u64,
     target: WaitObject,
 ) -> Option<(ObjectWaiterIdentity, ObjectWaiterRecord)> {

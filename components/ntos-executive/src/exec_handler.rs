@@ -12423,7 +12423,7 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         if file_signaled {
-            unsafe { wait_wake_dispatcher_set(self) };
+            unsafe { wait_wake_object(self, WaitObject::file(file_id)) };
             unsafe {
                 let mut objects = self.dispatcher_objects(None);
                 crate::service_sec_image::provider_wait_select_ready(&mut objects);
@@ -12445,7 +12445,7 @@ impl ExecNtHandler {
         }
         if signaled {
             unsafe {
-                wait_wake_dispatcher_set(self);
+                wait_wake_object(self, WaitObject::file(file_id));
                 let mut objects = self.dispatcher_objects(None);
                 crate::service_sec_image::provider_wait_select_ready(&mut objects);
             }

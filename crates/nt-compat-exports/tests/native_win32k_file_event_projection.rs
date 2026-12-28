@@ -108,15 +108,15 @@ fn native_win32k_file_event_projection_tracks_canonical_completion() {
     let _remove = Remove(directory.clone());
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
 
-    // Build the actual completion library, with its real time types and the exact
-    // process-identity and APC-continuation modules it imports. No completion or generation policy is mocked.
+    // Build the actual completion library, with its real time types and the exact identity
+    // index, process-identity and APC-continuation modules it imports. No completion or generation policy is mocked.
     let types = directory.join("libnt_types.rlib");
     let types_root = directory.join("nt_types.rs");
-    let modules = ["process_identity", "user_apc"].map(|module| {
+    let modules = ["identity_index", "process_identity", "user_apc"].map(|module| {
         let path = crates.join("nt-types/src").join(module).with_extension("rs");
         format!("#[path = {path:?}] mod {module}; pub use {module}::*;\n")
     });
-    std::fs::write(&types_root, modules.concat()).unwrap();
+    std::fs::write(&types_root, format!("extern crate alloc;\n{}", modules.concat())).unwrap();
     rustc(&types_root, &[
         "--crate-type=rlib", "--crate-name=nt_types", "-o", types.to_str().unwrap()]);
     let time = directory.join("libnt_time.rlib");

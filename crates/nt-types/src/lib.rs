@@ -14,12 +14,16 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
+mod identity_index;
 mod object;
 #[cfg(feature = "alloc")]
 mod path;
 mod process_identity;
 mod user_apc;
 
+#[cfg(feature = "alloc")]
+pub use identity_index::IdentityIndex;
 #[cfg(feature = "alloc")]
 pub use object::ObjectAttributes;
 pub use object::{

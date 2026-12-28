@@ -88,6 +88,7 @@ impl Event {
 /// The Driver Host's event store (spec §6.5).
 #[derive(Default)]
 pub struct EventStore {
+    /// In the order of `ptr`: every wait probe looks its object up here.
     events: Vec<Event>,
     deferred_signals: DeferredEventSignals,
     issued_generation: u64,
@@ -108,24 +109,41 @@ impl EventStore {
         }
     }
 
+    fn position(&self, ptr: u64) -> Result<usize, usize> {
+        self.events.binary_search_by_key(&ptr, |event| event.ptr)
+    }
+
+    fn event(&self, ptr: u64) -> Option<&Event> {
+        self.position(ptr).ok().map(|index| &self.events[index])
+    }
+
+    fn event_mut(&mut self, ptr: u64) -> Option<&mut Event> {
+        let index = self.position(ptr).ok()?;
+        Some(&mut self.events[index])
+    }
+
     fn slot(&mut self, ptr: u64) -> &mut Event {
-        if let Some(i) = self.events.iter().position(|e| e.ptr == ptr) {
-            return &mut self.events[i];
-        }
+        let index = match self.position(ptr) {
+            Ok(index) => return &mut self.events[index],
+            Err(index) => index,
+        };
         let generation = self
             .issued_generation
             .checked_add(1)
             .expect("Event lifetime generation exhausted");
-        self.events.push(Event {
-            ptr,
-            kind: EventKind::Notification,
-            signaled: false,
-            generation,
-            state_sequence: 0,
-            issued_sequence: 0,
-        });
+        self.events.insert(
+            index,
+            Event {
+                ptr,
+                kind: EventKind::Notification,
+                signaled: false,
+                generation,
+                state_sequence: 0,
+                issued_sequence: 0,
+            },
+        );
         self.issued_generation = generation;
-        self.events.last_mut().unwrap()
+        &mut self.events[index]
     }
 
     /// `KeInitializeEvent(Event, Type, State)`.
@@ -145,35 +163,41 @@ impl EventStore {
         if self.deferred_signals.contains(ptr) {
             return false;
         }
-        if let Some(i) = self.events.iter().position(|e| e.ptr == ptr) {
-            let e = &mut self.events[i];
-            if e.mutate(signaled).is_none() {
-                return false;
+        let index = match self.position(ptr) {
+            Ok(index) => {
+                let e = &mut self.events[index];
+                if e.mutate(signaled).is_none() {
+                    return false;
+                }
+                e.kind = kind;
+                return true;
             }
-            e.kind = kind;
-            return true;
-        }
+            Err(index) => index,
+        };
         if self.events.len() == self.events.capacity() && self.events.try_reserve(16).is_err() {
             return false;
         }
         let Some(generation) = self.issued_generation.checked_add(1) else {
             return false;
         };
-        self.events.push(Event {
-            ptr,
-            kind,
-            signaled,
-            generation,
-            state_sequence: 1,
-            issued_sequence: 1,
-        });
+        self.events.insert(
+            index,
+            Event {
+                ptr,
+                kind,
+                signaled,
+                generation,
+                state_sequence: 1,
+                issued_sequence: 1,
+            },
+        );
         self.issued_generation = generation;
         true
     }
 
     /// Whether an event identity has been initialized.
     pub fn contains(&self, ptr: u64) -> bool {
-        self.events.iter().any(|event| event.ptr == ptr)
+        self.position(ptr).is_ok()
     }
 
     /// Remove an initialized event identity. The executive uses this to roll back an object whose
@@ -182,7 +206,7 @@ impl EventStore {
         if self.deferred_signals.contains(ptr) {
             return false;
         }
-        let Some(index) = self.events.iter().position(|event| event.ptr == ptr) else {
+        let Ok(index) = self.position(ptr) else {
             return false;
         };
         self.events.remove(index);
@@ -192,11 +216,8 @@ impl EventStore {
     /// Prepare an operation's completion Set without altering independently observable state.
     /// The executive must also retain the canonical Event object and its backing lease.
     pub fn begin_deferred_signal(&mut self, ptr: u64) -> Result<DeferredEventSignal, ()> {
-        let event = self
-            .events
-            .iter_mut()
-            .find(|event| event.ptr == ptr)
-            .ok_or(())?;
+        let index = self.position(ptr).map_err(|_| ())?;
+        let event = &mut self.events[index];
         let sequence = event.issued_sequence.checked_add(1).ok_or(())?;
         let token = self
             .deferred_signals
@@ -209,13 +230,10 @@ impl EventStore {
     /// A newer visible mutation supersedes it without replaying or undoing that mutation.
     /// The adapter must arbitrate ready dispatcher waits after this returns.
     pub fn commit_deferred_signal(&mut self, token: DeferredEventSignal) -> Result<bool, ()> {
-        let index = self
-            .events
-            .iter()
-            .position(|event| {
-                event.ptr == token.native_identity() && event.generation == token.generation()
-            })
-            .ok_or(())?;
+        let index = self.position(token.native_identity()).map_err(|_| ())?;
+        if self.events[index].generation != token.generation() {
+            return Err(());
+        }
         self.deferred_signals.retire(token)?;
         let event = &mut self.events[index];
         let previous = event.signaled;
@@ -233,36 +251,31 @@ impl EventStore {
 
     /// Return the dispatcher type and signal state for an initialized event.
     pub fn query_existing(&self, ptr: u64) -> Option<(EventKind, bool)> {
-        self.events
-            .iter()
-            .find(|event| event.ptr == ptr)
-            .map(|event| (event.kind, event.signaled))
+        self.event(ptr).map(|event| (event.kind, event.signaled))
     }
 
     /// Current visible mutation version, excluding unpublished completion reservations.
     pub fn query_with_sequence(&self, ptr: u64) -> Option<(EventKind, bool, u64)> {
-        self.events
-            .iter()
-            .find(|event| event.ptr == ptr)
+        self.event(ptr)
             .map(|event| (event.kind, event.signaled, event.state_sequence))
     }
 
     /// Strict `NtSetEvent` state transition. Unlike [`Self::set`], this never
     /// manufactures an event for an invalid handle.
     pub fn set_existing(&mut self, ptr: u64) -> Option<bool> {
-        let event = self.events.iter_mut().find(|event| event.ptr == ptr)?;
+        let event = self.event_mut(ptr)?;
         event.mutate(true)
     }
 
     /// Strict `NtResetEvent` state transition.
     pub fn reset_existing(&mut self, ptr: u64) -> Option<bool> {
-        let event = self.events.iter_mut().find(|event| event.ptr == ptr)?;
+        let event = self.event_mut(ptr)?;
         event.mutate(false)
     }
 
     /// Strict `NtClearEvent` state transition.
     pub fn clear_existing(&mut self, ptr: u64) -> bool {
-        let Some(event) = self.events.iter_mut().find(|event| event.ptr == ptr) else {
+        let Some(event) = self.event_mut(ptr) else {
             return false;
         };
         event.mutate(false).is_some()
@@ -270,7 +283,7 @@ impl EventStore {
 
     /// Consume a signaled synchronization event, leaving notification events set.
     pub fn consume_existing(&mut self, ptr: u64) -> bool {
-        let Some(event) = self.events.iter_mut().find(|event| event.ptr == ptr) else {
+        let Some(event) = self.event_mut(ptr) else {
             return false;
         };
         if !event.signaled {
@@ -283,9 +296,8 @@ impl EventStore {
 
     /// Wait readiness includes admission for the consuming state mutation.
     pub fn wait_ready(&self, ptr: u64) -> bool {
-        self.events
-            .iter()
-            .any(|event| event.ptr == ptr && event.signaled && event.issued_sequence != u64::MAX)
+        self.event(ptr)
+            .is_some_and(|event| event.signaled && event.issued_sequence != u64::MAX)
     }
 
     /// Poll `WaitAny`/`WaitAll` over existing event identities and apply NT
@@ -295,11 +307,7 @@ impl EventStore {
         if !irql.can_poll() {
             return WaitManyResult::BadIrql;
         }
-        if ptrs.is_empty()
-            || ptrs
-                .iter()
-                .any(|ptr| !self.events.iter().any(|event| event.ptr == *ptr))
-        {
+        if ptrs.is_empty() || ptrs.iter().any(|ptr| !self.contains(*ptr)) {
             return WaitManyResult::InvalidEvent;
         }
         if wait_all {
@@ -339,7 +347,7 @@ impl EventStore {
 
     /// `KeReadStateEvent` — the signaled state.
     pub fn read_state(&self, ptr: u64) -> bool {
-        self.events.iter().any(|e| e.ptr == ptr && e.signaled)
+        self.event(ptr).is_some_and(|event| event.signaled)
     }
 
     /// Attempt a non-blocking wait / poll on the event: if signaled, succeed
@@ -369,6 +377,25 @@ mod tests {
 
     use super::*;
     use crate::irql::{IrqlState, DISPATCH_LEVEL};
+
+    #[test]
+    fn each_event_keeps_its_own_state_in_any_order_of_creation_and_removal() {
+        let mut ev = EventStore::new();
+        // 37 is a generator of the numbers below 101, so every key appears once, out of order.
+        let keys: std::vec::Vec<u64> = (1..101).map(|n| n * 37 % 101).collect();
+        for &key in &keys {
+            assert!(ev.try_initialize(key, EventKind::Notification, key % 3 == 0));
+        }
+        for &key in keys.iter().step_by(2) {
+            assert!(ev.remove_existing(key));
+            assert!(!ev.remove_existing(key));
+        }
+        for (index, &key) in keys.iter().enumerate() {
+            let expected = (index % 2 != 0).then_some((EventKind::Notification, key % 3 == 0));
+            assert_eq!(ev.query_existing(key), expected);
+        }
+        assert!(ev.events.windows(2).all(|pair| pair[0].ptr < pair[1].ptr));
+    }
 
     #[test]
     fn notification_stays_signaled_until_reset() {

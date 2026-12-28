@@ -7,6 +7,8 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use nt_types::IdentityIndex;
+
 mod file_io_serialization;
 pub use file_io_serialization::FileIoSerialization;
 mod file_create_output;
@@ -194,17 +196,23 @@ pub enum DriverEventMirror {
 /// NT keeps this state in the FILE_OBJECT itself, so only memory bounds the number of entries.
 pub struct FileCompletionTable {
     entries: Vec<FileCompletionEntry>,
+    /// The entry each File was given last; its references decide whether it is in use.
+    files: IdentityIndex<FileCompletionId>,
 }
 
 impl FileCompletionTable {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            files: IdentityIndex::new(),
         }
     }
 
-    /// An unused entry, growing the table when every entry holds a File.
-    fn free_entry(&mut self) -> Result<&mut FileCompletionEntry, u32> {
+    /// Give a File that has no entry an unused one, growing the table when none is left.
+    fn publish(&mut self, file: FileCompletionEntry) -> Result<(), u32> {
+        self.files
+            .try_reserve()
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let index = match self.entries.iter().position(|entry| entry.references == 0) {
             Some(index) => index,
             None => {
@@ -215,11 +223,15 @@ impl FileCompletionTable {
                 self.entries.len() - 1
             }
         };
-        Ok(&mut self.entries[index])
+        let previous = self.entries[index].id();
+        self.files.assign(Some(previous), file.id(), index);
+        self.entries[index] = file;
+        Ok(())
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.files.clear();
     }
 
     pub fn insert_file(
@@ -266,8 +278,7 @@ impl FileCompletionTable {
                 .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             return Ok(());
         }
-        let entry = self.free_entry()?;
-        *entry = FileCompletionEntry {
+        self.publish(FileCompletionEntry {
             domain: FileCompletionDomain::Hosted,
             file_id,
             device_id,
@@ -283,8 +294,7 @@ impl FileCompletionTable {
             notification_modes: 0,
             driver_event: false,
             binding: None,
-        };
-        Ok(())
+        })
     }
 
     /// Claim one File-completion entry before dispatching CREATE. The reservation owns the
@@ -319,8 +329,7 @@ impl FileCompletionTable {
         if self.entry(file_id).is_some() {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let entry = self.free_entry()?;
-        *entry = FileCompletionEntry {
+        self.publish(FileCompletionEntry {
             domain: FileCompletionDomain::Hosted,
             file_id,
             device_id,
@@ -336,8 +345,7 @@ impl FileCompletionTable {
             notification_modes: 0,
             driver_event: false,
             binding: None,
-        };
-        Ok(())
+        })
     }
 
     /// Convert an exact pre-CREATE reservation into the first real handle reference.
@@ -780,17 +788,13 @@ impl FileCompletionTable {
     }
 
     fn entry(&self, id: impl Into<FileCompletionId>) -> Option<&FileCompletionEntry> {
-        let id = id.into();
-        self.entries
-            .iter()
-            .find(|entry| entry.references != 0 && entry.id() == id)
+        let entry = &self.entries[self.files.slot(id.into())?];
+        (entry.references != 0).then_some(entry)
     }
 
     fn entry_mut(&mut self, id: impl Into<FileCompletionId>) -> Option<&mut FileCompletionEntry> {
-        let id = id.into();
-        self.entries
-            .iter_mut()
-            .find(|entry| entry.references != 0 && entry.id() == id)
+        let entry = &mut self.entries[self.files.slot(id.into())?];
+        (entry.references != 0).then_some(entry)
     }
 
     fn finish_release(
