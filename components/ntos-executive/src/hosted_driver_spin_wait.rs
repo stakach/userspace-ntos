@@ -68,12 +68,14 @@ fn trace(lock: u64, observed: u64, holder: u64) {
 }
 
 /// Park the calling lane until the lock word at `lock` no longer equals `observed`. An IRQ lane
-/// has no provider wait owner; it can only retry after yielding its processor.
+/// has no provider wait owner; it retries after root gave the holder a turn, because the holder's
+/// priority is lower and a yield does not reach it. `holder` is a lane token, 0 when unknown.
 pub(super) fn park(lock: u64, observed: u64, wide: bool, holder: u64) {
     trace(lock, observed, holder);
     if unsafe { hosted_irq_lane_context() }.is_some() {
         core::hint::spin_loop();
         crate::yield_now();
+        if holder != 0 { unsafe { hosted_source_retirement::let_holder_run(holder); } }
         return;
     }
     let op = if wide { WAIT64 } else { WAIT32 };
