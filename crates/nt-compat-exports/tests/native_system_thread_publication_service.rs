@@ -58,7 +58,7 @@ fn actual_root_system_thread_publication_requires_the_exact_current_call_and_pre
 fn a_duplicate_create_is_rejected_before_any_new_worker_or_binding() {
     let body = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
     let guard = body.find("capture_new_system_thread_create_call(").unwrap();
-    assert!(guard < body.find("spawn_hosted_driver_worker_thread(").unwrap());
+    assert!(guard < body.find("build_hosted_driver_thread(").unwrap());
     assert!(guard < body.find("hosted_thread_resources::publish_object(").unwrap());
 }
 
@@ -514,6 +514,9 @@ fn empty_prepared_lookup_has_no_creator_resolution_and_wrong_original_call_refus
 #[test]
 fn create_only_stages_the_worker() {
     let create = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
-    assert!(create.contains("enroll_system_thread("));
-    assert!(!create.contains("start_autonomous("), "worker may run before handle and ClientId copyout");
+    assert!(create.contains("enroll_hosted_driver_thread("));
+    let enroll = item(DRIVER, "unsafe fn enroll_hosted_driver_thread(");
+    assert!(enroll.contains("enroll_system_thread("));
+    let build = item(DRIVER, "unsafe fn build_hosted_driver_thread(");
+    assert!([create, enroll, build].iter().all(|part| !part.contains("start_autonomous(")), "worker may run before handle and ClientId copyout");
 }
