@@ -15780,21 +15780,33 @@ pub(crate) unsafe fn config_manager_exchange_retained_snapshot(
     }
 }
 
-pub(crate) unsafe fn config_manager_query_driver_launch_plan(
-    plan_kind: u16,
-) -> Result<nt_config_client::DriverLaunchPlanSnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
+/// Read SYSTEM state from CM. `generation` names the mounted generation that the answer describes,
+/// if it describes one. CM may answer at a COMMIT that is entered but not published here yet: that
+/// is state NT would show too, and a write of somebody else never makes a read fail (#400, #1322).
+unsafe fn config_manager_read_system<T>(
+    read: impl FnOnce(&mut ConfigClient<CmChan<'static>>) -> Result<T, i32>,
+    generation: impl FnOnce(&T) -> Option<u64>,
+) -> Result<T, i32> {
+    if LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire) == 0 {
         return Err(CONFIG_STATUS_DEVICE_NOT_READY);
     }
     let client = CONFIG_CLIENT_PTR
         .as_mut()
         .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_driver_launch_plan(plan_kind)?;
-    if snapshot.mount_generation != expected_generation {
+    let answer = read(client)?;
+    if generation(&answer).is_some_and(|observed| !config_manager_system_read_admitted(observed)) {
         return Err(CONFIG_STATUS_DEVICE_NOT_READY);
     }
-    Ok(snapshot)
+    Ok(answer)
+}
+
+pub(crate) unsafe fn config_manager_query_driver_launch_plan(
+    plan_kind: u16,
+) -> Result<nt_config_client::DriverLaunchPlanSnapshot, i32> {
+    config_manager_read_system(
+        |client| client.query_driver_launch_plan(plan_kind),
+        |snapshot| Some(snapshot.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_query_driver_service(
@@ -15812,35 +15824,20 @@ pub(crate) unsafe fn config_manager_query_driver_service(
 pub(crate) unsafe fn config_manager_query_upper_filter_launch_plan(
     instance_id: &str,
 ) -> Result<Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let plan = client.query_upper_filter_launch_plan(instance_id)?;
-    if LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire) != expected_generation
-        || plan.as_ref().is_some_and(|plan| plan.mount_generation != expected_generation)
-    {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(plan)
+    config_manager_read_system(
+        |client| client.query_upper_filter_launch_plan(instance_id),
+        |plan| plan.as_ref().map(|plan| plan.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_query_critical_device_binding(
     bus_id: &str,
 ) -> Result<Option<nt_config_client::CriticalDeviceBinding>, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    match client.query_critical_device_binding(bus_id) {
-        Ok(binding) if binding.mount_generation == expected_generation => Ok(Some(binding)),
-        Ok(_) => Err(CONFIG_STATUS_DEVICE_NOT_READY),
+    match config_manager_read_system(
+        |client| client.query_critical_device_binding(bus_id),
+        |binding| Some(binding.mount_generation),
+    ) {
+        Ok(binding) => Ok(Some(binding)),
         Err(CONFIG_STATUS_OBJECT_NAME_NOT_FOUND) => Ok(None),
         Err(status) => Err(status),
     }
@@ -15849,11 +15846,7 @@ pub(crate) unsafe fn config_manager_query_critical_device_binding(
 pub(crate) unsafe fn config_manager_query_driver_database_binding(
     bus_id: &str,
 ) -> Result<Option<nt_config_client::CriticalDeviceBinding>, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    nt_config_client::resolve_driver_database_binding(bus_id, expected_generation, |path| {
+    nt_config_client::resolve_driver_database_binding(bus_id, |path| {
         config_manager_query_system_hive_key(path)
     })
 }
@@ -15916,18 +15909,10 @@ pub(crate) unsafe fn config_manager_acknowledge_device_action(
 unsafe fn config_manager_query_win32_service_launch_plan(
     plan_kind: u16,
 ) -> Result<nt_config_client::Win32ServiceLaunchPlanSnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_win32_service_launch_plan(plan_kind)?;
-    if snapshot.mount_generation != expected_generation {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(snapshot)
+    config_manager_read_system(
+        |client| client.query_win32_service_launch_plan(plan_kind),
+        |snapshot| Some(snapshot.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_query_pnp(
@@ -15936,35 +15921,19 @@ pub(crate) unsafe fn config_manager_query_pnp(
     instance: &str,
     auxiliary: &[u8],
 ) -> Result<nt_config_client::PnpQuerySnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_pnp(query_kind, selector, instance, auxiliary)?;
-    if snapshot.mount_generation != expected_generation {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(snapshot)
+    config_manager_read_system(
+        |client| client.query_pnp(query_kind, selector, instance, auxiliary),
+        |snapshot| Some(snapshot.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_query_system_hive_key(
     path: &str,
 ) -> Result<nt_config_client::HiveKeySnapshot, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let snapshot = client.query_system_hive_key(path)?;
-    if !config_manager_system_read_admitted(snapshot.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(snapshot)
+    config_manager_read_system(
+        |client| client.query_system_hive_key(path),
+        |snapshot| Some(snapshot.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_open_system_hive_key(
@@ -15994,18 +15963,10 @@ pub(crate) unsafe fn config_manager_exchange_system_hive_key_open(
 pub(crate) unsafe fn config_manager_resolve_system_hive_path(
     path: &str,
 ) -> Result<nt_config_client::ResolvedSystemHivePath, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let resolved = client.resolve_system_hive_path(path)?;
-    if !config_manager_system_read_admitted(resolved.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(resolved)
+    config_manager_read_system(
+        |client| client.resolve_system_hive_path(path),
+        |resolved| Some(resolved.mount_generation),
+    )
 }
 
 /// Relinquish a retired target's lease. Errors describe the first cleanup attempt, not returned
@@ -16037,89 +15998,49 @@ pub(crate) unsafe fn config_manager_acknowledge_system_hive_key_close(
 pub(crate) unsafe fn config_manager_query_leased_system_hive_key_information(
     lease: nt_config_client::SystemHiveKeyLease,
 ) -> Result<nt_config_client::LeasedHiveKeyInformation, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let information = client.query_leased_system_hive_key_information(lease)?;
-    if !config_manager_system_read_admitted(information.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(information)
+    config_manager_read_system(
+        |client| client.query_leased_system_hive_key_information(lease),
+        |information| Some(information.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_export_leased_system_hive(
     lease: nt_config_client::SystemHiveKeyLease,
 ) -> Result<nt_config_client::ExportedSystemHive, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let exported = client.export_leased_system_hive(lease)?;
-    if !config_manager_system_read_admitted(exported.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(exported)
+    config_manager_read_system(
+        |client| client.export_leased_system_hive(lease),
+        |exported| Some(exported.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_query_leased_system_hive_value(
     lease: nt_config_client::SystemHiveKeyLease,
     name: &str,
 ) -> Result<nt_config_client::LeasedHiveValue, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let value = client.query_leased_system_hive_value(lease, name)?;
-    if !config_manager_system_read_admitted(value.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(value)
+    config_manager_read_system(
+        |client| client.query_leased_system_hive_value(lease, name),
+        |value| Some(value.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_enumerate_leased_system_hive_subkey(
     lease: nt_config_client::SystemHiveKeyLease,
     index: u32,
 ) -> Result<nt_config_client::LeasedHiveSubkey, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let subkey = client.enumerate_leased_system_hive_subkey(lease, index)?;
-    if !config_manager_system_read_admitted(subkey.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(subkey)
+    config_manager_read_system(
+        |client| client.enumerate_leased_system_hive_subkey(lease, index),
+        |subkey| Some(subkey.mount_generation),
+    )
 }
 
 pub(crate) unsafe fn config_manager_enumerate_leased_system_hive_value(
     lease: nt_config_client::SystemHiveKeyLease,
     index: u32,
 ) -> Result<nt_config_client::LeasedHiveValue, i32> {
-    let expected_generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-    if expected_generation == 0 {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    let client = CONFIG_CLIENT_PTR
-        .as_mut()
-        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?;
-    let value = client.enumerate_leased_system_hive_value(lease, index)?;
-    if !config_manager_system_read_admitted(value.mount_generation) {
-        return Err(CONFIG_STATUS_DEVICE_NOT_READY);
-    }
-    Ok(value)
+    config_manager_read_system(
+        |client| client.enumerate_leased_system_hive_value(lease, index),
+        |value| Some(value.mount_generation),
+    )
 }
 
 /// Use the generation captured with the caller's registry decisions. Never substitute the live

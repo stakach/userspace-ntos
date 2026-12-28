@@ -2963,7 +2963,8 @@ unsafe fn resolve_upper_filter_drivers(instance_id: &str)
 impl UpperFilterDriverResolution {
     unsafe fn current(&self, instance_id: &str) -> Result<(), nt_status::NtStatus> {
         if config_manager_query_upper_filter_launch_plan(instance_id)
-            .map_err(nt_status::NtStatus)?.as_ref() == Some(&self.plan) {
+            .map_err(nt_status::NtStatus)?
+            .is_some_and(|current| current.selects_same_filters(&self.plan)) {
             Ok(())
         } else {
             Err(nt_status::NtStatus::DEVICE_NOT_READY)
@@ -3385,7 +3386,12 @@ unsafe fn finish_upper_filter_driver_resolution(
     // ordered snapshot at the actual attachment boundary, including the no-filter case.
     let current_plan = config_manager_query_upper_filter_launch_plan(instance_id)
         .map_err(nt_status::NtStatus);
-    if current_plan.as_ref().ok() != Some(&filter_plan) {
+    let unchanged = match (&current_plan, &filter_plan) {
+        (Ok(Some(current)), Some(plan)) => current.selects_same_filters(plan),
+        (Ok(None), None) => true,
+        _ => false,
+    };
+    if !unchanged {
         return finish_filter_failure(
             device_id, resource_plan, service_name, instance_id, options,
             current_plan.err().unwrap_or(nt_status::NtStatus::DEVICE_NOT_READY), report,

@@ -71,6 +71,8 @@ thread_local! {
     static LANE_BUSY: Cell<Option<usize>> = Cell::new(None);
     static PAGE_HELD: Cell<Option<u64>> = Cell::new(None);
     static ATTACHES: Cell<u32> = Cell::new(0);
+    // What the hive says when the filters are attached: its generation and its filter list.
+    static HIVE: Cell<(u64, u32)> = Cell::new((47, 1));
 }
 mod nt_status {
     #[derive(Clone, Copy, Debug, PartialEq)] pub struct NtStatus(pub i32);
@@ -83,7 +85,10 @@ mod nt_driver_start {
     }
 }
 mod nt_config_client {
-    #[derive(Clone, PartialEq)] pub struct UpperFilterLaunchPlanSnapshot { pub mount_generation: u64 }
+    #[derive(Clone)] pub struct UpperFilterLaunchPlanSnapshot { pub mount_generation: u64, pub filters: u32 }
+    impl UpperFilterLaunchPlanSnapshot {
+        pub fn selects_same_filters(&self, other: &Self) -> bool { self.filters == other.filters }
+    }
 }
 type LoadedUpperFilters = (Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, Vec<u64>);
 struct UpperFilterDriverResolution { fenced_result: Option<()> }
@@ -102,10 +107,13 @@ enum HostedPnpDevnodeProgress {
 fn print_str(_: &[u8]) {}
 fn print_hex(_: u32) {}
 fn plan() -> nt_config_client::UpperFilterLaunchPlanSnapshot {
-    nt_config_client::UpperFilterLaunchPlanSnapshot { mount_generation: 47 }
+    nt_config_client::UpperFilterLaunchPlanSnapshot { mount_generation: 47, filters: 1 }
 }
 fn config_manager_query_upper_filter_launch_plan(_: &str)
-    -> Result<Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, i32> { Ok(Some(plan())) }
+    -> Result<Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, i32> {
+    let (mount_generation, filters) = HIVE.get();
+    Ok(Some(nt_config_client::UpperFilterLaunchPlanSnapshot { mount_generation, filters }))
+}
 fn finish_filter_failure(_: u64, _: PreparedHostedResourcePlan, _: &str, _: &str,
     _: HostedPnpStartOptions, status: nt_status::NtStatus, _: &mut HostedPnpStartReport)
     -> HostedPnpDevnodeProgress { HostedPnpDevnodeProgress::Failed(status) }
@@ -158,6 +166,15 @@ fn waits(drivers: &[u64]) {
     LANE_BUSY.set(Some(7));
     assert!(matches!(finish(&[5, 6]), HostedPnpDevnodeProgress::Attached));
     assert_eq!(ATTACHES.get(), 1);
+}
+// #1322: the plan waited for its filter, and something else wrote to the registry meanwhile.
+#[test] fn an_unrelated_registry_write_changes_no_plan() {
+    HIVE.set((49, 1));
+    assert!(matches!(finish(&[5]), HostedPnpDevnodeProgress::Attached));
+}
+#[test] fn another_filter_list_is_a_change() {
+    HIVE.set((49, 2));
+    assert!(matches!(finish(&[5]), HostedPnpDevnodeProgress::Failed(_)));
 }
 #[test] fn a_missing_driver_is_not_busy() {
     assert!(matches!(finish(&[99]), HostedPnpDevnodeProgress::Attached));

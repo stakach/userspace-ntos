@@ -134,7 +134,6 @@ impl PackageRank {
 /// an error rather than a reason to guess a service.
 pub fn resolve_driver_database_binding<F>(
     id: &str,
-    expected_generation: u64,
     mut lookup: F,
 ) -> Result<Option<CriticalDeviceBinding>, i32>
 where
@@ -145,12 +144,15 @@ where
     }
     let device_path = format!(r"{}\DeviceIds\{}", ROOT, id);
     let device = match lookup(&device_path) {
-        Ok(snapshot) => checked_snapshot(snapshot, &device_path, expected_generation)?,
+        Ok(snapshot) => snapshot,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => return Ok(None),
         Err(status) => return Err(status),
     };
+    // `lookup` decides which generations it admits. Every key has to come from the same one.
+    let generation = device.mount_generation;
+    let device = checked_snapshot(device, &device_path, generation)?;
     let packages_path = format!(r"{}\DriverPackages", ROOT);
-    let packages = checked_snapshot(lookup(&packages_path)?, &packages_path, expected_generation)?;
+    let packages = checked_snapshot(lookup(&packages_path)?, &packages_path, generation)?;
     let mut selected: Option<(PackageRank, CriticalDeviceBinding)> = None;
     for inf in &device.values {
         if inf.value_type != 3 || inf.data.is_empty() || !valid_component(&inf.name) {
@@ -172,7 +174,7 @@ where
             let package_path = format!(r"{}\{}", packages_path, name);
             let descriptor_path = format!(r"{}\Descriptors\{}", package_path, id);
             let descriptor = match lookup(&descriptor_path) {
-                Ok(snapshot) => checked_snapshot(snapshot, &descriptor_path, expected_generation)?,
+                Ok(snapshot) => checked_snapshot(snapshot, &descriptor_path, generation)?,
                 Err(STATUS_OBJECT_NAME_NOT_FOUND) => continue,
                 Err(status) => return Err(status),
             };
@@ -182,12 +184,12 @@ where
             }
             let config_path = format!(r"{}\Configurations\{}", package_path, configuration);
             let config =
-                checked_snapshot(lookup(&config_path)?, &config_path, expected_generation)?;
+                checked_snapshot(lookup(&config_path)?, &config_path, generation)?;
             let package =
-                checked_snapshot(lookup(&package_path)?, &package_path, expected_generation)?;
+                checked_snapshot(lookup(&package_path)?, &package_path, generation)?;
             let rank = PackageRank::new(feature_score, &package);
             let binding = CriticalDeviceBinding {
-                mount_generation: expected_generation,
+                mount_generation: generation,
                 matched_id: String::from(id),
                 class_guid: class_guid(&package)?,
                 service_name: optional_string(&config, "Service")?,
