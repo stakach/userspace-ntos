@@ -11,6 +11,7 @@ authors.workspace = true
 nt-config-store = { workspace = true }
 nt-hive-core = { workspace = true }
 nt-cache-manager = { workspace = true }
+nt-fsrtl = { path = "../nt-fsrtl" }
 nt-io-completion = { workspace = true }
 nt-status = { workspace = true }
 

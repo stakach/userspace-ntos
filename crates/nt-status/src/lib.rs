@@ -79,6 +79,17 @@ statuses! {
     TIMEOUT = 0x0000_0102u32;
     /// The operation is pending / asynchronous.
     PENDING = 0x0000_0103u32;
+    /// The watched directory was closed.
+    NOTIFY_CLEANUP = 0x0000_010Bu32;
+    /// Another byte-range lock is in the way.
+    LOCK_NOT_GRANTED = 0xC000_0055u32;
+    /// No such byte range is locked.
+    RANGE_NOT_LOCKED = 0xC000_007Eu32;
+    DATATYPE_MISALIGNMENT = 0x8000_0002u32;
+    ILLEGAL_INSTRUCTION = 0xC000_001Du32;
+    INSTRUCTION_MISALIGNMENT = 0xC000_00AAu32;
+    CRC_ERROR = 0xC000_003Fu32;
+    DEVICE_DATA_ERROR = 0xC000_009Cu32;
     /// The I/O manager must restart name resolution using the driver's reparse target.
     REPARSE = 0x0000_0104u32;
     /// A completion routine retained ownership of the IRP and stopped unwinding.

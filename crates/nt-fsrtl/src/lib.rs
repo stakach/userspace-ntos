@@ -9,10 +9,17 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod byte_range;
 pub mod ecp;
+pub mod file_lock;
+pub mod file_name;
 pub mod filter_context;
 mod list;
 mod locked_slot;
+pub mod name_expression;
+pub mod notify;
+pub mod tunnel;
+pub mod volume_event;
 pub use locked_slot::with_locked_slot;
 
 pub const STATUS_SUCCESS: i32 = 0;

@@ -840,6 +840,14 @@ mod hosted_driver_fsrtl_filter;
 mod hosted_driver_requestor_session;
 #[path = "hosted_driver_fsrtl_ecp.rs"]
 mod hosted_driver_fsrtl_ecp;
+#[path = "hosted_driver_file_lock.rs"]
+mod hosted_driver_file_lock;
+#[path = "hosted_driver_fsrtl_name.rs"]
+mod hosted_driver_fsrtl_name;
+#[path = "hosted_driver_fsrtl_notify.rs"]
+mod hosted_driver_fsrtl_notify;
+#[path = "hosted_driver_fsrtl_tunnel.rs"]
+mod hosted_driver_fsrtl_tunnel;
 #[path = "hosted_driver_fsrtl_context.rs"]
 mod hosted_driver_fsrtl_context;
 #[path = "hosted_driver_gop.rs"]
@@ -1364,6 +1372,7 @@ const FSD_DATA_KD_DEBUGGER_NOT_PRESENT_OFF: u64 = 0x218;
 const FSD_DATA_KE_NUMBER_PROCESSORS_OFF: u64 = 0x220;
 const FSD_DATA_KD_COM_PORT_IN_USE_OFF: u64 = 0x228;
 const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
+const FSD_DATA_LEGAL_CHARACTERS_OFF: u64 = 0xA48;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -6340,6 +6349,10 @@ unsafe fn initialize_hosted_driver_data_exports(exec_data_va: u64) {
         (exec_data_va + FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF) as *mut u64,
         nt_syscall::system_information::HIGHEST_USER_ADDRESS,
     );
+    write_volatile(
+        (exec_data_va + FSD_DATA_LEGAL_CHARACTERS_OFF) as *mut u64,
+        hosted_driver_fsrtl_name::legal_characters(),
+    );
 
     let io_file_object_type_cell = exec_data_va + FSD_DATA_IO_FILE_OBJECT_TYPE_CELL_OFF;
     let io_file_object_type_body = exec_data_va + FSD_DATA_IO_FILE_OBJECT_TYPE_BODY_OFF;
@@ -6399,6 +6412,7 @@ fn fsd_data_export_addr(name: &str) -> Option<u64> {
         "HalPrivateDispatchTable" => FSD_DATA_HAL_PRIVATE_DISPATCH_VA,
         "MmSystemRangeStart" => FSD_DATA_MM_SYSTEM_RANGE_START_VA,
         "MmHighestUserAddress" => FSD_DATA_VADDR + FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF,
+        "FsRtlLegalAnsiCharacterArray" => FSD_DATA_VADDR + FSD_DATA_LEGAL_CHARACTERS_OFF,
         "KdDebuggerNotPresent" => FSD_DATA_KD_DEBUGGER_NOT_PRESENT_VA,
         "KdComPortInUse" => FSD_DATA_KD_COM_PORT_IN_USE_VA,
         "InitSafeBootMode" => hosted_driver_safe_boot::SAFE_BOOT_MODE_VA,
@@ -40040,6 +40054,10 @@ fn register_fsd_trampolines() -> bool {
     );
     hosted_driver_fsrtl_ecp::bind(reg);
     hosted_driver_fsrtl_context::bind(reg);
+    hosted_driver_file_lock::bind(reg);
+    hosted_driver_fsrtl_name::bind(reg);
+    hosted_driver_fsrtl_notify::bind(reg);
+    hosted_driver_fsrtl_tunnel::bind(reg);
     hosted_partition_table::bind(reg);
     hosted_disk_signature::bind(reg);
     reg.bind("IoCancelIrp", s_io_cancel_irp as *const () as usize as u64);

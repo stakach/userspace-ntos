@@ -141,6 +141,20 @@ pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
     token
 }
 
+/// `VOID SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT)`: gives back both token references.
+pub(super) unsafe extern "win64" fn se_release_subject_context(context: u64) {
+    const CLIENT_TOKEN: u64 = 0x00;
+    const PRIMARY_TOKEN: u64 = 0x10;
+    for slot in [CLIENT_TOKEN, PRIMARY_TOKEN] {
+        let slot = (context + slot) as *mut u64;
+        let token = read_unaligned(slot);
+        if token != 0 {
+            write_unaligned(slot, 0);
+            s_ps_dereference_primary_token(token);
+        }
+    }
+}
+
 // ---- Root side ----
 
 pub(super) fn service(
