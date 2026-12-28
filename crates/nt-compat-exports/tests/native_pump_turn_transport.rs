@@ -1,6 +1,6 @@
 //! #382 T1: one generic pump-turn transport. Root lends any pump turn to a pool member through
 //! the same cell, park protocol and terminal; the CONNECT step is its first turn and runs
-//! unchanged. Later turns (queued callback, AddDevice) add a selector variant, not a transport.
+//! unchanged. A later turn (AddDevice) adds a selector variant, not a transport.
 
 const TURN: &str =
     include_str!("../../../components/ntos-executive/src/executor/native_pump_turn.rs");

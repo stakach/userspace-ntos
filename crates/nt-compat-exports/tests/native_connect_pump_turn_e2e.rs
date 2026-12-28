@@ -140,7 +140,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 15 passed"),
+        stdout.contains("test result: ok. 13 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -303,8 +303,8 @@ pub mod driver_launch {
     #[derive(Debug, PartialEq, Eq)]
     pub struct ProviderPumpStep(pub u64);
     pub type ProviderPumpStepResult = Result<u64, (u64, u64)>;
-    /// A step whose pump receives with no lane executing (an idle receive), as a queued
-    /// callback's restore did (#382 T3, KVM 48257714558): a nested non-child-work Syscall pump
+    /// A step whose pump receives with no lane executing (an idle receive), as a restore
+    /// did (#382 T3, KVM 48257714558): a nested non-child-work Syscall pump
     /// that has no yield returning the receive to its owner.
     pub const IDLE_RECEIVE_STEP: u64 = 9;
     pub const DISPATCH_RECEIVE_STEP: u64 = 63;
@@ -426,7 +426,6 @@ pub enum TurnNesting {
 pub enum RootTurn {
     StateCensus,
     ConnectPump,
-    QueuedCallback,
     AddDevice,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1045,9 +1044,7 @@ pub fn require_root(site: &'static [u8]) -> RootSchedulingWitness {
     RootSchedulingWitness
 }
 
-fn settle_queued_callbacks() -> ConnectPumpSettlement {
-    ConnectPumpSettlement::Settled
-}
+fn begin_settlement_pass() {}
 fn settle_suspended_file_pumps() -> ConnectPumpSettlement {
     ConnectPumpSettlement::Settled
 }
@@ -1292,30 +1289,10 @@ mod cases {
         assert!(probe.retained_driver_turn_run.is_none());
     }
 
-    /// #382 T3: a queued callback's provider step runs on the member, never on root, and its
-    /// exact terminal releases the member, which advances the release epoch.
+    /// #382 T3, KVM 48257714558: a provider step's pump receives with no lane executing (an
+    /// idle receive).
     #[test]
-    fn a_queued_callback_step_runs_on_the_member() {
-        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
-        let released = crate::executor::member_release_epoch();
-        let step = crate::driver_launch::ProviderPumpStep(5);
-        let result = unsafe { (*owner).run_queued_callback_turn(step) };
-        assert!(matches!(result, Ok(Ok(6))));
-        let world = crate::world();
-        assert!(!world.member_panicked, "{}", world.out);
-        assert_eq!(world.pump_steps, ["member"], "the step ran once, on the member");
-        drop(world);
-        let probe = unsafe { &*owner };
-        assert_eq!(probe.table.phase, Phase::Root);
-        assert!(probe.root.is_some());
-        assert!(crate::executor::member_release_epoch() > released);
-    }
-
-    /// #382 T3, KVM 48257714558: a queued callback's pump receives with no lane executing (an
-    /// idle receive). On the member it parks like a dispatch receive: root receives for it and
-    /// resumes it with the arrival whole, never a receive failure the pump turns into a wall.
-    #[test]
-    fn a_queued_callback_steps_idle_receive_never_parks_and_root_never_receives_for_it() {
+    fn a_provider_steps_idle_receive_never_parks_and_root_never_receives_for_it() {
         // #382 T3 C': a driver-turn member never serves root traffic. Its idle receive is
         // refused at the park, before any post or Reply: root receives nothing for it, the
         // turn never parks, and the step sees a receive failure (its pump walls).
@@ -1323,7 +1300,7 @@ mod cases {
         crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x41 }));
         let before = crate::world().out.len();
         let step = crate::driver_launch::ProviderPumpStep(crate::driver_launch::IDLE_RECEIVE_STEP);
-        let result = unsafe { (*owner).run_queued_callback_turn(step) };
+        let result = unsafe { (*owner).run_add_device_turn(step) };
         assert!(matches!(result, Ok(Ok(10))));
         let world = crate::world();
         let out = &world.out[before..];
@@ -1339,25 +1316,6 @@ mod cases {
         assert_eq!(probe.table.phase, Phase::Root);
         assert!(probe.root.is_some());
         crate::world().arrivals.clear();
-    }
-
-    /// #382 T3: with no admissible member the step never runs and comes back whole, named as
-    /// the one refusal a member's release lifts; the run token stays with root.
-    #[test]
-    fn with_no_admissible_member_the_unrun_step_comes_back_whole() {
-        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
-        unsafe { (*owner).table.phase = Phase::Admitted };
-        let step = crate::driver_launch::ProviderPumpStep(5);
-        match unsafe { (*owner).run_queued_callback_turn(step) } {
-            Err(crate::executor::PumpTurnError::Unrun {
-                selector: crate::executor::PumpTurnSelector::QueuedCallback(step),
-                no_member: true,
-                ..
-            }) => assert_eq!(step, crate::driver_launch::ProviderPumpStep(5)),
-            _ => panic!("the unrun step must come back whole"),
-        }
-        assert!(crate::world().pump_steps.is_empty(), "the step never ran");
-        assert!(unsafe { &*owner }.root.is_some());
     }
 
     #[test]

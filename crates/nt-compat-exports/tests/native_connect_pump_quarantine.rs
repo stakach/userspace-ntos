@@ -655,14 +655,6 @@ fn a_quarantined_connect_row_is_progress_and_fences_only_its_port_lane() {
         .find("connect_port_lane_quarantined(instance_index, domain)")
         .expect("a NewIrp into a quarantined CONNECT's exact port lane is refused");
     assert!(decision[fence..].contains("WorkerLaneDecision::Busy"));
-    const QUEUE: &str =
-        include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
-    let admission = between(QUEUE, "pub(super) unsafe fn lane_admission(", "\n}\n");
-    assert!(
-        admission.contains("connect_port_lane_quarantined(")
-            && admission.contains("QueuedCallbackLaneAdmission::Fenced"),
-        "a quarantined CONNECT fences its exact port lane's work queue"
-    );
 }
 
 /// Stub class IRP lanes for the production `worker_decision` and the real worker selector.

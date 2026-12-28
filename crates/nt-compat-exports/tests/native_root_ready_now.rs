@@ -49,7 +49,7 @@ fn the_ready_now_predicate_reports_each_kind_from_its_owner() {
         ("nested_runner", "nested_hosted_file_work_ready()"),
         ("add_device_child", "ParkedAddDeviceDisposition::RunChild"),
         ("deferred_start", "parked_turns::deferred_start_ready()"),
-        ("queued_settlement", "queued_settlement_ready()"),
+        ("settlement_work", "settlement_work_ready()"),
         ("kept_receive", "kept_receive_ready_identity()"),
     ] {
         assert!(predicate.contains(field), "{field} is never reported");

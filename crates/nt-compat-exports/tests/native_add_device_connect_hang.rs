@@ -29,9 +29,7 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 /// The callback-return drain's gate, as maintenance writes it.
 fn drain_gate() -> String {
     let callback = between(MAINTENANCE, "    if file_entry_event.is_none() && lp.ingress.receive_boundary.is_none()\n",
-        "    {\n        // A parked queued-callback turn admits the NtCallbackReturn Call itself");
-    assert!(MAINTENANCE.contains(&format!("{callback}    {{\n        // A parked queued-callback turn admits the NtCallbackReturn Call itself (#382), so it\n        // no longer holds back the same return deferred earlier.\n        let _message = crate::ipc_message::SavedMessageBuffer::capture();\n        drain_deferred_user_callback_returns(")),
-        "the gate guards the deferred callback-return drain");
+        "    {\n        let _message = crate::ipc_message::SavedMessageBuffer::capture();\n        drain_deferred_user_callback_returns(");
     format!("file_entry_event.is_none() && lp.ingress.receive_boundary.is_none()\n{callback}")
 }
 
@@ -144,7 +142,7 @@ fn a_frozen_pnp_queue_runs_no_device_action() {
     assert!(raw.contains("return RawPdoStartProgress::Awaiting;"));
     let phase = between(MAINTENANCE, "if nt_handler.pnp_freeze.is_some() {",
         "run_one_pending_add_device_child_step(nt_handler as *mut _)");
-    assert!(phase.starts_with("\n            break 'queued_callback_settlement;\n        }"),
+    assert!(phase.starts_with("\n            break 'root_settlement;\n        }"),
         "no AddDevice child step or new AddDevice while frozen");
 }
 

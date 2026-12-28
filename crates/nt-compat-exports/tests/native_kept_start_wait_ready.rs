@@ -226,8 +226,8 @@ fn pending_scsi_proof_slot()->Option<u64>{(FENCE.load(Ordering::SeqCst)==1).then
 mod service_sec_image {
     use super::*;
     pub static FILE_IO_DELIVERY_RETRY_PENDING:AtomicBool=AtomicBool::new(false);
-    pub struct Turns {pub queued_callback_exclusive:bool,pub add_device_exclusive:bool}
-    pub fn parked_turn_snapshot()->Turns{let f=FENCE.load(Ordering::SeqCst);Turns{queued_callback_exclusive:f==3,add_device_exclusive:f==5}}
+    pub struct Turns {pub add_device_exclusive:bool}
+    pub fn parked_turn_snapshot()->Turns{Turns{add_device_exclusive:FENCE.load(Ordering::SeqCst)==3}}
 }
 mod hosted_backend_pumps {pub(crate) use crate::ready_receive_identity;}
 mod hosted_driver_reinitialization {pub unsafe fn ready_identity()->Option<u64>{None}}
@@ -236,8 +236,7 @@ mod hosted_driver_fs_change {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod driver_launch {
     use super::*;
     pub(crate) use crate::kept_receive_ready_identity;
-    pub fn unsettled_queued_callback()->bool{FENCE.load(Ordering::SeqCst)==2}
-    pub fn generic_file_pump_unsettled_after(_:u64)->bool{FENCE.load(Ordering::SeqCst)==4}
+    pub fn generic_file_pump_unsettled()->bool{FENCE.load(Ordering::SeqCst)==2}
     pub fn nested_hosted_hook_class_startup_retry_identity()->Option<u64>{None}
     pub fn plain_file_restore_ready_identity()->Option<u64>{None}
     pub struct Services;
@@ -245,8 +244,8 @@ mod driver_launch {
     pub fn with_service_continuations<T>(f:impl FnOnce(&Services)->T)->T{f(&Services)}
 }
 struct ExecNtHandler;
-struct ParkedTurns {add_device:Option<u64>,queued_callbacks:Vec<()>,wake:ParkedTurnWake,wakes:u64}
-impl ParkedTurns {fn new()->Self{Self{add_device:None,queued_callbacks:Vec::new(),wake:ParkedTurnWake::new(),wakes:0}}
+struct ParkedTurns {add_device:Option<u64>,wake:ParkedTurnWake,wakes:u64}
+impl ParkedTurns {fn new()->Self{Self{add_device:None,wake:ParkedTurnWake::new(),wakes:0}}
     fn add_device(&self)->Option<u64>{self.add_device}}
 fn held_settlement_owner()->Option<ParkedTurn>{None}
 fn wake_epochs()->WakeEpochs{WakeEpochs::default()}
@@ -255,7 +254,7 @@ fn root_add_device_disposition(_: &ExecNtHandler,_:u64)->Option<(nt_driver_start
 fn nested_hosted_file_work_ready()->bool{false}
 fn nested_runner_deadlines()->Vec<Option<u64>>{Vec::new()}
 mod parked_turns{pub fn deferred_start_ready()->bool{false}}
-fn queued_settlement_ready()->Option<u64>{None}
+fn settlement_work_ready()->Option<u64>{None}
 mod kernel_provider_activation{pub fn process_exit_retry_ready_identity()->Option<u64>{None}}
 "#;
 
@@ -281,8 +280,8 @@ unsafe fn install_other(pump:HostedPumpRestore,irp:u64)->BackendTicket{
 }
 #[test]
 fn a_dispatch_other_than_start_also_polls_for_the_message_already_held(){unsafe{
-    // The START fences (2..=5) do not hold back this row's resume, so they hide no message.
-    for fence in [0,2,3,4,5] {
+    // The START fences (2 and 3) do not hold back this row's resume, so they hide no message.
+    for fence in [0,2,3] {
         let _=reset(true);KEPT=KeptBackendPumps::new();FENCE.store(fence,Ordering::SeqCst);
         let ticket=install_other(parked(WAIT,true),OTHER_IRP);let mut turns=ParkedTurns::new();
         assert_eq!(redrive(),0);assert!(turns.receive_blocks(ready(&turns)));
@@ -345,14 +344,14 @@ fn unchanged_no_effect_refusal_requests_only_one_poll(){unsafe{
 }}
 #[test]
 fn stale_uncertain_foreign_held_call_and_scope_fences_do_not_poll_or_enter(){unsafe{
-    for case in 0..13 {
+    for case in 0..11 {
         let ticket=reset(case!=0);let mut turns=ParkedTurns::new();PHYSICAL.successor=Some(ROUTE);
         match case {
             0=>{},1=>PHYSICAL.route.owner.domain_generation+=1,2=>PHYSICAL.dispatch.epoch+=1,
             3=>PHYSICAL.reply+=1,4=>PHYSICAL.token+=1,5=>PHYSICAL.running=true,
             6=>PHYSICAL.successor=Some(PeerRoute{badge:ROUTE.badge+1,..ROUTE}),
             7=>WAITS[0].phase=WaitPhase::Parked,
-            8..=12=>FENCE.store(case-7,Ordering::SeqCst),_=>unreachable!(),
+            8..=10=>FENCE.store(case-7,Ordering::SeqCst),_=>unreachable!(),
         }
         assert!(turns.receive_blocks(ready(&turns)),"case {case} must remain blocked");
         assert_eq!(redrive(),0,"case {case} must not enter");

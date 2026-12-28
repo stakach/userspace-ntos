@@ -86,7 +86,6 @@ mod cases {
             request: Some(&request),
             arguments: &[0x18, 0xf000f, oa, target],
             add_device_turn: true,
-            queued_turn: false,
         });
     }
 
@@ -143,7 +142,7 @@ mod cases {
         take_console();
         record_dispatch(DispatchWitness {
             source: ArgumentSource::Registers, tid: 7, badge: 0, message: [0; 5],
-            request: None, arguments: &[1, 2], add_device_turn: false, queued_turn: false,
+            request: None, arguments: &[1, 2], add_device_turn: false,
         });
         named_object_capture_refused(Refusal::new(b"oa-length", 0xC000_000D, 3));
         let line = take_console();

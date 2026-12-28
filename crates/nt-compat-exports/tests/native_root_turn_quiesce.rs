@@ -8,16 +8,17 @@ const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor
 #[derive(Default)]
 struct RetainedTurnFences {
     add_device: bool,
-    queued_callback: bool,
 }
 
 impl<'ast> Visit<'ast> for RetainedTurnFences {
     fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
-        if matches!(field.base.as_ref(), syn::Expr::Path(path) if path.path.is_ident("turns")) {
+        // The fence must be read from the root's published owner snapshot.
+        if matches!(field.base.as_ref(), syn::Expr::Call(call)
+            if matches!(call.func.as_ref(), syn::Expr::Path(path)
+                if path.path.is_ident("parked_turn_snapshot")))
+        {
             self.add_device |= matches!(&field.member, syn::Member::Named(name)
                 if name == "add_device_exclusive");
-            self.queued_callback |= matches!(&field.member, syn::Member::Named(name)
-                if name == "queued_callback_exclusive");
         }
         visit::visit_expr_field(self, field);
     }
@@ -46,7 +47,7 @@ impl<'ast> Visit<'ast> for ReturningTurnFences {
 }
 
 #[test]
-fn all_waiting_quiesce_requires_both_root_turns_to_be_released() {
+fn all_waiting_quiesce_requires_the_root_turn_to_be_released() {
     let service = syn::parse_file(SERVICE).expect("service source parses");
     let defer = service
         .items
@@ -60,30 +61,14 @@ fn all_waiting_quiesce_requires_both_root_turns_to_be_released() {
             _ => None,
         })
         .expect("shared root continuation quiesce gate");
-    assert!(
-        defer.block.stmts.iter().any(|statement| matches!(statement,
-            syn::Stmt::Local(local) if matches!(&local.pat, syn::Pat::Ident(name)
-                if name.ident == "turns") && matches!(&local.init, Some(init)
-                    if matches!(init.expr.as_ref(), syn::Expr::Call(call)
-                        if matches!(call.func.as_ref(), syn::Expr::Path(path)
-                            if path.path.is_ident("parked_turn_snapshot"))))
-        )),
-        "turns must be the root's published owner snapshot"
-    );
-
-    // The common gate is used by both a normal wait-park and a contained fault. A
-    // retained AddDevice or callback turn therefore stays alive regardless of which
-    // process becomes the last waiter. The no-turn case still reaches the existing
-    // continuation and callback checks.
+    // The common gate is used by both a normal wait-park and a contained fault. A retained
+    // AddDevice turn therefore stays alive regardless of which process becomes the last
+    // waiter. The no-turn case still reaches the existing continuation and callback checks.
     let mut fences = ReturningTurnFences::default();
     fences.visit_block(&defer.block);
     assert!(
         fences.0.add_device,
         "a retained AddDevice turn must reject quiesce"
-    );
-    assert!(
-        fences.0.queued_callback,
-        "a retained callback turn must reject quiesce"
     );
 
     let flow = syn::parse_file(FLOW).expect("executor flow parses");

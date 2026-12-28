@@ -58,7 +58,6 @@ static LOOKUPS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 static HELD_OWNER: AtomicBool = AtomicBool::new(false);
 static ADD_DEVICE: AtomicBool = AtomicBool::new(false);
-static QUEUED_CALLBACK: AtomicBool = AtomicBool::new(false);
 static RECEIVE_CHILD: AtomicBool = AtomicBool::new(false);
 static CONSUME: AtomicBool = AtomicBool::new(false);
 static mut WORK: Vec<Option<Work>> = Vec::new();
@@ -167,11 +166,10 @@ fn arm_root_receive(_: &mut ExecNtHandler, _: ReceiveArm) -> bool {
 mod service_sec_image {
     use super::*;
     pub struct ParkedTurns {
-        pub add_device_exclusive: bool, pub queued_callback_exclusive: bool,
+        pub add_device_exclusive: bool,
     }
     pub fn parked_turn_snapshot() -> ParkedTurns {
-        ParkedTurns { add_device_exclusive: ADD_DEVICE.load(Ordering::Acquire),
-            queued_callback_exclusive: QUEUED_CALLBACK.load(Ordering::Acquire) }
+        ParkedTurns { add_device_exclusive: ADD_DEVICE.load(Ordering::Acquire) }
     }
     pub fn held_settlement_owner() -> Option<()> { HELD_OWNER.load(Ordering::Acquire).then_some(()) }
 }
@@ -201,7 +199,7 @@ unsafe fn reset(rows: Vec<Option<Work>>) {
     PUMP_TIMER_TICKS_DRAINED.store(0, Ordering::Release);
     ARMED_DEADLINE.store(u64::MAX, Ordering::Release);
     for flag in [&EXECUTING, &PUBLISHED_READ_WAKE, &HELD_OWNER, &ADD_DEVICE,
-        &QUEUED_CALLBACK, &RECEIVE_CHILD, &CONSUME] { flag.store(false, Ordering::Release); }
+        &RECEIVE_CHILD, &CONSUME] { flag.store(false, Ordering::Release); }
 }
 unsafe fn driven() -> Vec<u64> { (&*core::ptr::addr_of!(DRIVEN)).clone() }
 fn lookups() -> (u64, u64) {
@@ -309,7 +307,7 @@ fn root_receive_never_borrows_manager_while_foreign_owner_holds_it() {
         reset(vec![Some(work(1, READ_A, IRP_A))]);
         PUBLISHED = Some(IRP_A);
         let mut handler = ExecNtHandler;
-        for held in [&HELD_OWNER, &ADD_DEVICE, &QUEUED_CALLBACK, &RECEIVE_CHILD, &EXECUTING] {
+        for held in [&HELD_OWNER, &ADD_DEVICE, &RECEIVE_CHILD, &EXECUTING] {
             held.store(true, Ordering::Release);
             let before = lookups();
             assert!(prepare_service_receive(&mut handler));

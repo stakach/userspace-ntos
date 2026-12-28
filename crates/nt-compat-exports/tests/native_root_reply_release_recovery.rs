@@ -38,8 +38,7 @@ fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
     // An executor receive stays one (#727 7e), but may no longer contain an autonomous exit.
     assert!(refusal[..fresh_receive].contains("ReceiveScope::Isolated => ReceiveScope::Isolated"));
     assert!(!refusal[..fresh_receive].contains("=> ReceiveScope::OrdinaryExecutor"));
-    assert!(refusal[..fresh_receive].contains("ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)"));
-    assert!(refusal[..fresh_receive].contains("ReceiveScope::QueuedFileEntryZwWait { .. } => scope"));
+    assert!(refusal[..fresh_receive].contains("ReceiveScope::FileEntryZwWait(_) => scope"));
     for guard in ["runtime::owns_hosted_reply(reply_cptr)",
         "REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr",
         "quarantine_current_hosted_reply()"] {

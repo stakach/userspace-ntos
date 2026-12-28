@@ -99,9 +99,9 @@ fn finished(key: u64) -> bool {
 }
 mod service_sec_image {
     use super::*;
-    pub struct ParkedTurns { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+    pub struct ParkedTurns { pub add_device_exclusive: bool }
     pub fn parked_turn_snapshot() -> ParkedTurns {
-        ParkedTurns { add_device_exclusive: FOREIGN.load(Ordering::Relaxed), queued_callback_exclusive: false }
+        ParkedTurns { add_device_exclusive: FOREIGN.load(Ordering::Relaxed) }
     }
     pub fn held_settlement_owner() -> Option<()> { None }
     pub fn with_pagein_caller_target_context<T>(

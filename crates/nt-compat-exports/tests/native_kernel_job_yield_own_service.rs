@@ -37,7 +37,7 @@ fn the_retry_waits_for_the_source_result_before_it_takes_the_yield() {
 fn a_finished_terminal_is_left_to_the_job_that_awaits_it() {
     let ready = body(IOCTL, "unsafe fn generic_nested_work_ready(");
     let held = ready.find("work.held_for_kernel_job()")
-        .expect("RED: a queued callback is quarantined for a ready row it may not move");
+        .expect("RED: a parked parent is quarantined for a ready row it may not move");
     assert!(held < ready.find("work.kernel_job_owner").unwrap());
     let redrive = body(IOCTL, "unsafe fn redrive_one(");
     assert!(redrive.contains("work.held_for_kernel_job()"));

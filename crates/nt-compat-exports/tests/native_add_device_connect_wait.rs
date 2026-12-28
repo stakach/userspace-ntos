@@ -31,15 +31,13 @@ fn every_retained_settlement_arm_waits_and_records_no_exit() {
     for (file, source) in EXECUTOR {
         assert!(!source.contains("ConnectPumpSettlement::Retained | ConnectPumpSettlement::Blocked"),
             "{file} folds Retained into an exit");
-        assert!(!source.contains("ConnectPumpSettlement::RetryableRestore | ConnectPumpSettlement::Retained"),
-            "{file} routes Retained through a queued-callback-only park");
         for arm in arms(source, "ConnectPumpSettlement::Retained =>") {
             retained_arms += 1;
             assert!(arm.contains("wait_retained_settlement("), "{file}: {arm}");
             assert!(!arm.contains("exit.record("), "{file} exits on Retained: {arm}");
         }
     }
-    assert_eq!(retained_arms, 6, "every root settlement site has an explicit Retained arm");
+    assert_eq!(retained_arms, 2, "every root settlement site has an explicit Retained arm");
 }
 
 #[test]
@@ -55,9 +53,8 @@ fn retained_settlement_wait_has_no_exit_and_add_device_owns_it() {
         .split("\nfn trace_retained_settlement_wait(")
         .next()
         .unwrap();
-    // The add-device turn owns the root while it is present: never the queued-callback park.
+    // The add-device turn owns the root while it is present: its own preparation comes first.
     let add_device = wait.find("prepare_parked_add_device_receive(").unwrap();
-    let queued = wait.find("queued_callback_turn_can_park(").unwrap();
-    assert!(queued < add_device);
-    assert!(wait.contains("receive("), "the root waits for its next event");
+    let receive = wait.find("match receive(").expect("the root waits for its next event");
+    assert!(add_device < receive);
 }
