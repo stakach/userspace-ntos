@@ -272,22 +272,29 @@ pub const fn initial_output_required(major: u8, control_code: u32, output_len: u
                 && ioctl::method(control_code) == ioctl::METHOD_IN_DIRECT))
 }
 
-/// Validate the major/minor/filter/flag shape of a directory notification IRP.
-pub const fn valid_directory_notify_parameters(
+/// Validate the shape of a directory query or notification IRP. `code` is the query's information
+/// class, which its file system judges, or the notification's completion filter. A query's input
+/// is its pattern: nothing, or a `UNICODE_STRING` with its characters behind it.
+pub const fn valid_directory_parameters(
     major_function: u8,
     minor_function: u8,
     stack_flags: u8,
-    completion_filter: u32,
+    code: u32,
     input_length: u32,
 ) -> bool {
+    const UNICODE_STRING_SIZE: u32 = 16;
     if major_function != major::IRP_MJ_DIRECTORY_CONTROL {
         return true;
     }
-    minor_function == 0x02
-        && stack_flags & !0x01 == 0
-        && completion_filter != 0
-        && completion_filter & !0x0fff == 0
-        && input_length == 0
+    match minor_function {
+        0x01 => {
+            stack_flags & !0x03 == 0
+                && (input_length == 0
+                    || input_length >= UNICODE_STRING_SIZE && input_length % 2 == 0)
+        }
+        0x02 => stack_flags & !0x01 == 0 && code != 0 && code & !0x0fff == 0 && input_length == 0,
+        _ => false,
+    }
 }
 
 /// Validate native byte-range lock parameters. Other major functions must not carry lock state.
@@ -667,36 +674,46 @@ mod tests {
     }
 
     #[test]
+    fn directory_query_parameters_are_minor_flag_and_pattern_specific() {
+        let valid = |minor, flags, class, input| {
+            valid_directory_parameters(major::IRP_MJ_DIRECTORY_CONTROL, minor, flags, class, input)
+        };
+        assert!(valid(0x01, 0x03, 3, 0), "a query without a pattern");
+        assert!(
+            valid(0x01, 0x00, 37, 16),
+            "an empty pattern is still a UNICODE_STRING"
+        );
+        assert!(valid(0x01, 0x01, 3, 18));
+        assert!(!valid(0x01, 0x00, 3, 2), "less than a UNICODE_STRING");
+        assert!(!valid(0x01, 0x00, 3, 19), "half a character");
+        assert!(!valid(0x01, 0x04, 3, 0), "a start index has no wire field");
+        assert!(!valid(0x03, 0x00, 3, 0));
+    }
+
+    #[test]
     fn directory_notify_parameters_are_minor_filter_and_flag_specific() {
-        assert!(valid_directory_notify_parameters(
+        assert!(valid_directory_parameters(
             major::IRP_MJ_DIRECTORY_CONTROL,
             0x02,
             0x01,
             0x53,
             0,
         ));
-        assert!(!valid_directory_notify_parameters(
-            major::IRP_MJ_DIRECTORY_CONTROL,
-            0x01,
-            0,
-            1,
-            0,
-        ));
-        assert!(!valid_directory_notify_parameters(
+        assert!(!valid_directory_parameters(
             major::IRP_MJ_DIRECTORY_CONTROL,
             0x02,
             0x02,
             1,
             0,
         ));
-        assert!(!valid_directory_notify_parameters(
+        assert!(!valid_directory_parameters(
             major::IRP_MJ_DIRECTORY_CONTROL,
             0x02,
             0,
             0,
             0,
         ));
-        assert!(valid_directory_notify_parameters(
+        assert!(valid_directory_parameters(
             major::IRP_MJ_QUERY_INFORMATION,
             0,
             0,

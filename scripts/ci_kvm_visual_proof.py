@@ -169,6 +169,13 @@ def contains_file_text(text, name, content):
     return command is not None and re.search(words, text[command.end():]) is not None
 
 
+def contains_listed_file(text, drive, name, size):
+    """Require the file `name` with its size in the listing of `drive`'s root directory."""
+    command = re.search(rf"(?i)Directory\s+of\s+{drive}:", text)
+    entry = rf"(?i)\b{size}\s+{re.escape(name)}"
+    return command is not None and re.search(entry, text[command.end():]) is not None
+
+
 def contains_ver_input(text):
     """Require the last console input line to be an exact, unreturned `ver`."""
     title = READY_TITLE.search(text)
@@ -1697,6 +1704,12 @@ def prove_daytime(image, address):
     """Require the time that telnet received from `address`."""
     return _prove_console_text(image, lambda text: contains_daytime(text, address), "daytime",
                                f"time from {address} not visible")
+
+
+def prove_listed_file(image, drive, name, size):
+    """Require one file in a drive's directory listing, in the window or its own crop."""
+    return _prove_console_text(image, lambda text: contains_listed_file(text, drive, name, size),
+                               "listing", f"{name} not in the listing of {drive}:")
 
 
 def prove_file_text(image, name, content):

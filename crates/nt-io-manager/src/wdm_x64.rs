@@ -242,6 +242,12 @@ pub enum WdmIoStackParameters {
         security_information: u32,
         security_descriptor: u64,
     },
+    QueryDirectory {
+        length: u32,
+        /// The `UNICODE_STRING` to match, or zero.
+        file_name: u64,
+        information_class: u32,
+    },
     NotifyDirectory {
         length: u32,
         completion_filter: u32,
@@ -784,6 +790,15 @@ pub fn write_wdm_io_stack_location(
         WdmIoStackParameters::SetSecurity { security_information, security_descriptor } => {
             put_u32(bytes, 0x08, security_information);
             put_u64(bytes, 0x10, security_descriptor);
+        }
+        WdmIoStackParameters::QueryDirectory {
+            length,
+            file_name,
+            information_class,
+        } => {
+            put_u32(bytes, 0x08, length);
+            put_u64(bytes, 0x10, file_name);
+            put_u32(bytes, 0x18, information_class);
         }
         WdmIoStackParameters::NotifyDirectory {
             length,
