@@ -98,7 +98,7 @@ impl RetainedCallbackWait {
             CallbackWait::Service(pending) => service_wait_admit_with_transfer(
                 pending, self.reply_cap, transfer, self.destination,
             ),
-            CallbackWait::NestedRestore(pending) => nested_restore_owner::admit_callback_return(
+            CallbackWait::NestedRestore(pending) => nested_restore_owner::admit_finished_callback(
                 pending, self.reply_cap, transfer, self.destination,
             ),
         }
@@ -158,6 +158,9 @@ pub(crate) unsafe fn retain_dead_client_wait(
         wait: match wait {
             win32k_glue::DispatcherWait::Provider(pending) => CallbackWait::Provider(pending),
             win32k_glue::DispatcherWait::Lpc(pending) => CallbackWait::Lpc(pending),
+            win32k_glue::DispatcherWait::Service(pending) => CallbackWait::Service(pending),
+            win32k_glue::DispatcherWait::NestedRestore(pending) =>
+                CallbackWait::NestedRestore(pending),
         },
         reply_cap: 0,
         transfer: NestedWaitTransfer::DeadClient { token: callback_token },

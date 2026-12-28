@@ -28,9 +28,9 @@ impl NestedRestoreKey {
         }
     }
 
-    /// The key of a resumed frame's continuation. That frame keeps its own return target, so
-    /// no root Reply is parked behind this restore and `root_reply` names none.
-    pub const fn resumed(
+    /// The key of a continuation without a parked root Reply. A resumed frame keeps its own
+    /// return target, and a client that died has none.
+    pub const fn without_root_reply(
         scope: NestedExecutionIdentity,
         parent_reply: u64,
         owner: SuspensionOwner,
@@ -44,8 +44,11 @@ impl NestedRestoreKey {
 
     pub const fn scope(self) -> NestedExecutionIdentity { self.scope }
     pub const fn parent_reply(self) -> u64 { self.parent_reply }
-    /// The parked root Reply, or zero when a resumed frame receives the result.
+    /// The parked root Reply, or zero when there is none.
     pub const fn root_reply(self) -> u64 { self.root_reply }
+    pub const fn parked_root_reply(self) -> Option<u64> {
+        if self.root_reply == 0 { None } else { Some(self.root_reply) }
+    }
     pub const fn owner(self) -> SuspensionOwner { self.owner }
 }
 

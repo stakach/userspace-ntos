@@ -4129,6 +4129,7 @@ pub(crate) unsafe fn client_has_vm_continuations(pi: u32) -> bool {
         || (&*core::ptr::addr_of!(DEFERRED_CALLBACK_RETURNS)).iter()
             .any(|entry| entry.used && entry.pi == pi)
         || callback_wait_retention::has_wait_for_pi(pi)
+        || nested_restore_owner::has_row_for_pi(pi)
         || (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_waiter_for_pi(pi)
     {
         return true;
