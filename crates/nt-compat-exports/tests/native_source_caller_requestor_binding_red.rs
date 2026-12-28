@@ -18,6 +18,19 @@ fn caller_packet_transport_binding_precedes_major_function() {
 
 }
 
+/// ntfs answers `IRP_MJ_QUERY_INFORMATION` through `Irp->UserIosb` without checking it.
+#[test]
+fn caller_packet_has_a_status_block_before_major_function() {
+    let dispatch = DRIVER.split_once("unsafe fn run_irp_with_bank(")
+        .expect("hosted IRP dispatch").1;
+    let packet = dispatch.find("if write_wdm_irp(").expect("provider packet constructor");
+    let status_block = dispatch.find("write_wdm_irp_own_status_block(irp_bytes, irp)")
+        .expect("the packet names its own IO_STATUS_BLOCK");
+    let major = dispatch.find("fsd_guarded_call(handler, devobj, irp")
+        .expect("MajorFunction entry");
+    assert!(packet < status_block && status_block < major);
+}
+
 #[test]
 fn checked_query_accepts_the_same_caller_projection_owner() {
     let query = ROOT.split_once("pub(super) fn query_checked_requestor_process(")

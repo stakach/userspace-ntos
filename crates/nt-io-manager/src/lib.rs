@@ -379,7 +379,7 @@ pub use wdm_x64::{
     write_wdm_irp_requestor,
     write_wdm_device_object, write_wdm_driver_object, DispatchStack,
     write_wdm_file_object, write_wdm_io_stack_location, write_wdm_irp,
-    write_wdm_irp_completion_targets,
+    write_wdm_irp_completion_targets, write_wdm_irp_own_status_block,
     write_wdm_open_device_projection, wdm_file_object_transfer_offset,
     WdmDeviceObjectInit, WdmDeviceObjectAllocationLayout, WDM_X64_DEVICE_OBJECT_EXTENSION_SIZE,
     WdmDriverObjectInit, WdmFileObjectInit, WdmIoStackLocationInit,
@@ -387,7 +387,7 @@ pub use wdm_x64::{
     WDM_X64_DEVICE_OBJECT_SIZE, WDM_X64_DRIVER_EXTENSION_OFFSET, WDM_X64_DRIVER_EXTENSION_SIZE,
     WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET, WDM_X64_DRIVER_OBJECT_SIZE, WDM_X64_DRIVER_UNLOAD_OFFSET,
     WDM_X64_FILE_OBJECT_EVENT_OFFSET, WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET,
-    WDM_X64_FILE_OBJECT_SIZE, WDM_X64_IO_STACK_LOCATION_SIZE, WDM_X64_IO_TYPE_DEVICE,
+    WDM_X64_FILE_OBJECT_SIZE, WDM_X64_IRP_IO_STATUS_OFFSET, WDM_X64_IO_STACK_LOCATION_SIZE, WDM_X64_IO_TYPE_DEVICE,
     WDM_X64_IO_TYPE_DRIVER, WDM_X64_IO_TYPE_FILE, WDM_X64_IRP_SIZE,
     WDM_X64_IRP_REQUESTOR_MODE_OFFSET,
 };

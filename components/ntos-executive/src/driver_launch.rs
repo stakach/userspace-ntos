@@ -1199,6 +1199,7 @@ use nt_io_abi::{
 };
 use nt_io_manager::{
     write_wdm_driver_object, write_wdm_file_object, write_wdm_io_stack_location, write_wdm_irp,
+    write_wdm_irp_own_status_block,
     BankedTransferCursor, CreateOptions, CreateParameters, DeviceCharacteristics,
     DeviceControlParameters, DeviceFlags, DeviceType, DispatchContext, DispatchOutcome,
     DispatchTarget, DriverDispatchBackend, DriverId, DriverPeerId, ExternalDispatchResult,
@@ -9790,7 +9791,7 @@ unsafe fn irp_next_stack_location(irp: u64) -> u64 {
 
 const WDM_X64_IRP_CURRENT_LOCATION_OFFSET: u64 = 0x43;
 const WDM_X64_IRP_STACK_COUNT_OFFSET: u64 = 0x42;
-const WDM_X64_IRP_IO_STATUS_STATUS_OFFSET: u64 = 0x30;
+const WDM_X64_IRP_IO_STATUS_STATUS_OFFSET: u64 = nt_io_manager::WDM_X64_IRP_IO_STATUS_OFFSET as u64;
 const WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET: u64 = 0x38;
 const WDM_X64_IRP_PENDING_RETURNED_OFFSET: u64 = 0x41;
 const WDM_X64_IRP_CANCEL_OFFSET: u64 = 0x44;
@@ -43369,6 +43370,7 @@ unsafe fn run_irp_with_bank(
             initial_information: request.initial_information,
         },
     )
+    .and_then(|()| write_wdm_irp_own_status_block(irp_bytes, irp))
     .is_err()
     {
         pool_free(irp);
