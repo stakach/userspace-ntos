@@ -1008,11 +1008,14 @@ class InteractionRunner:
         self._require_exact_target_frame(menu_proof, frame, "search-focus foreground")
         if menu_proof.image_sha256 != proof.image_sha256:
             raise RuntimeError("search-focus foreground changed captured frame")
-        if START_CONSOLE_TITLE.search(menu_proof.ocr_text) is None:
+        # A console can cover Start for longer than this step waits before its title is
+        # painted. Its measured frame and black client name it just as well.
+        untitled = START_CONSOLE_TITLE.search(menu_proof.ocr_text) is None
+        if untitled and not self._console_surface_present(frame, proof.image_sha256):
             return False
-        if self._begin_foreground_transient(frame, proof.image_sha256):
+        if self._begin_foreground_transient(frame, proof.image_sha256, untitled=untitled):
             return True
-        raise RuntimeError("titled foreground console lacks exact wait proof")
+        raise RuntimeError("foreground console lacks exact wait proof")
 
     def _probe_pending_foreground_transient(self, step):
         """Poll exact fresh frames; do not send input while startup owns foreground."""
@@ -1137,9 +1140,23 @@ class InteractionRunner:
             self.halted = True
         return frame
 
+    def _console_surface_present(self, frame, expected_sha):
+        """Whether the exact frame shows a console window, by its pixels."""
+        check = self.checks.get("foreground-console-present")
+        if check is None:
+            return False
+        present = check(frame)
+        self._require_exact_target_frame(present, frame, "console surface")
+        if present.image_sha256 != expected_sha:
+            raise RuntimeError("console surface proof changed captured frame")
+        return present.passed and not present.fatal
+
     def _begin_foreground_transient(self, frame, expected_sha, *, allow_visible_edit=False,
-                                    original_deadline=None):
-        """Admit one exact titled frame to a bounded, input-free startup wait."""
+                                    original_deadline=None, untitled=False):
+        """Admit one exact console frame to a bounded, input-free startup wait.
+
+        `untitled` says that the caller proved the console by its pixels, not its title.
+        """
         check = self.checks.get("start-menu")
         if check is None:
             return False
@@ -1147,19 +1164,13 @@ class InteractionRunner:
         self._require_exact_target_frame(menu, frame, "foreground-console")
         if menu.image_sha256 != expected_sha:
             raise RuntimeError("foreground-console proof changed captured frame")
-        if menu.fatal or START_CONSOLE_TITLE.search(menu.ocr_text) is None:
+        if menu.fatal or (not untitled
+                          and START_CONSOLE_TITLE.search(menu.ocr_text) is None):
             return False
         if menu.passed and menu.search_rect is not None and allow_visible_edit:
             # The result proof failed, but Start can still be painted over part
             # of a startup console. Confirm that window before waiting.
-            check = self.checks.get("foreground-console-present")
-            if check is None:
-                return False
-            present = check(frame)
-            self._require_exact_target_frame(present, frame, "console surface")
-            if present.image_sha256 != expected_sha:
-                raise RuntimeError("console surface proof changed captured frame")
-            if not present.passed or present.fatal:
+            if not self._console_surface_present(frame, expected_sha):
                 return False
         elif (menu.passed or menu.search_rect is not None
               or menu.error not in ("Start search click point covered",
