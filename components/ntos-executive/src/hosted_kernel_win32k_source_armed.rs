@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
+use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity, NestedChildRedrive};
 use nt_io_manager::source_pending_armed::{self as wire, PendingArmedIdentity};
 
 use crate::{allocator, spawn_hosts, win32k_subsystem};
@@ -73,6 +73,23 @@ pub(crate) fn has_outstanding() -> bool {
 
 pub(crate) fn wake_due(now: u64) -> u64 {
     u64::from(next_deadline().is_some_and(|deadline| now >= deadline))
+}
+
+/// Whether the root still owes this exact Call its answer. A receive on the caller's lane would
+/// wait for a component that waits for the root.
+pub(crate) unsafe fn unanswered(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+) -> bool {
+    (&*core::ptr::addr_of!(WORK)).iter().any(|work| {
+        work.route == route && work.dispatch == dispatch && work.reply == reply
+            && work.token == token && !matches!(work.phase, Phase::ReplyEntered)
+    })
+}
+
+/// Whether a nested wait should drive an announcement now.
+pub(crate) unsafe fn nested_work_ready() -> bool {
+    !ACTIVE.load(Ordering::Acquire)
+        && next_deadline().is_some_and(|deadline| deadline <= crate::monotonic_time_100ns())
 }
 
 enum Step { Progress, Wait, Finished }
@@ -198,15 +215,24 @@ impl Work {
 }
 
 pub(crate) unsafe fn redrive() -> bool {
-    if ACTIVE.swap(true, Ordering::AcqRel) { return false; }
+    matches!(redrive_one(), Some(NestedChildRedrive::Progressed))
+}
+
+pub(crate) unsafe fn redrive_nested() -> NestedChildRedrive {
+    redrive_one().unwrap_or(NestedChildRedrive::Uncertain)
+}
+
+/// Drive the oldest announcement that is not uncertain. None when there is none to drive.
+unsafe fn redrive_one() -> Option<NestedChildRedrive> {
+    if ACTIVE.swap(true, Ordering::AcqRel) { return None; }
     let _durable = allocator::enter_durable();
     let mut work = {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
-        if rows.is_empty() {
+        let Some(index) = rows.iter().position(|work| !work.indeterminate) else {
             ACTIVE.store(false, Ordering::Release);
-            return false;
-        }
-        rows.remove(0)
+            return None;
+        };
+        rows.remove(index)
     };
     let mut progressed = false;
     let mut finished = false;
@@ -217,8 +243,12 @@ pub(crate) unsafe fn redrive() -> bool {
             Step::Finished => { progressed = true; finished = true; break; }
         }
     }
+    // Every other wait in here is a refusal without effect, or an answer on its way.
+    let outcome = if progressed { NestedChildRedrive::Progressed }
+        else if work.indeterminate { NestedChildRedrive::Uncertain }
+        else { NestedChildRedrive::Waiting };
     if !finished { (&mut *core::ptr::addr_of_mut!(WORK)).push(work); }
     NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(RETRY_100NS), Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    progressed
+    Some(outcome)
 }
