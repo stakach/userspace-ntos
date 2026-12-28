@@ -515,6 +515,19 @@ fn forged_aligned_interior_header_cannot_establish_component_capacity() {
 }
 
 #[test]
+fn an_object_behind_another_in_one_allocation_is_held_whole_or_not_at_all() {
+    let used = POOL_DATA_OFF + 16 + 0x100;
+    reset(used, 0x100, 7, false);
+    mirror_component_pool(used, 0x100);
+    let base = FSD_POOL_VADDR + POOL_DATA_OFF + 16;
+    assert!(unsafe { component_pool_holds(base, 0x100) });
+    assert!(unsafe { component_pool_holds(base + 0x40, 0xc0) });
+    assert!(!unsafe { component_pool_holds(base + 0x40, 0xd0) }, "it ends in the next block");
+    assert!(!unsafe { component_pool_holds(base + 0x40, 0) });
+    assert!(!unsafe { component_pool_holds(0, 0x40) });
+}
+
+#[test]
 fn forged_aligned_interior_header_cannot_establish_exec_capacity() {
     let used = POOL_DATA_OFF + 16 + 0x100;
     reset(used, 0x100, 7, false);

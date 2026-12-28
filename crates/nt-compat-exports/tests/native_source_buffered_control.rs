@@ -37,6 +37,21 @@ fn foreign_lower_buffered_control_has_retained_source_route() {
         "origin must decode typed three-word reply before sending held token");
 }
 
+/// #1300: the copy of a foreign device keeps its DRIVER_OBJECT behind the device in one
+/// allocation. The dispatcher must accept it there, or no request ever leaves the domain.
+#[test]
+fn a_device_copy_with_its_driver_object_behind_it_is_dispatched() {
+    let projection = include_str!("../../../components/ntos-executive/src/hosted_driver_projection.rs");
+    let copy = projection.split_once("unsafe fn create_foreign_device_projection(").unwrap().1;
+    assert!(copy[..copy.find("\n}\n").unwrap()].contains("WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *const u64"),
+        "the driver object lies in the device's own extension");
+    let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let call = source.split_once("unsafe fn s_iof_call_driver_with_entry(").unwrap().1;
+    let call = &call[..call.find("let handler = read_unaligned(").unwrap()];
+    assert!(call.contains("!component_pool_holds(driver_object, WDM_X64_DRIVER_OBJECT_SIZE as u64)"));
+    assert!(!call.contains("component_pool_allocation_capacity(driver_object)"));
+}
+
 /// #1300: a partition driver passes a file system's control on to its disk. The root built that
 /// packet, so its storage is the caller's; the driver may still forward it.
 #[test]

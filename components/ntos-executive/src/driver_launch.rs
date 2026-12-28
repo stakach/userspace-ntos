@@ -4954,10 +4954,29 @@ unsafe fn component_pool_allocation_capacity(component_va: u64) -> Option<u64> {
     pool_allocation_range_in_view(FSD_POOL_VADDR, component_va).map(|(_, capacity)| capacity)
 }
 
+/// Whether `bytes` at `component_va` lie inside one allocation, which may start before them.
+unsafe fn component_pool_holds(component_va: u64, bytes: u64) -> bool {
+    pool_allocation_in_view(FSD_POOL_VADDR, component_va, bytes).is_some()
+}
+
+/// The allocation that starts at `component_va`.
 unsafe fn pool_allocation_range_in_view(
     pool_view_base: u64,
     component_va: u64,
 ) -> Option<(u64, u64)> {
+    let allocation = pool_allocation_in_view(pool_view_base, component_va, 1)?;
+    let offset = component_va.checked_sub(FSD_POOL_VADDR)?;
+    if allocation.base != offset {
+        return None;
+    }
+    Some((pool_view_base.checked_add(offset)?, allocation.capacity))
+}
+
+unsafe fn pool_allocation_in_view(
+    pool_view_base: u64,
+    component_va: u64,
+    bytes: u64,
+) -> Option<nt_io_manager::hosted_pool_range::HostedPoolAllocation> {
     if pool_view_base == 0
         || component_va < FSD_POOL_VADDR + POOL_DATA_OFF + 16
         || component_va & 15 != 0
@@ -4973,27 +4992,23 @@ unsafe fn pool_allocation_range_in_view(
     // Callers need not hold the lock. Another thread may join free blocks and hand their space
     // out again during the walk, but only after it advances the allocation generation.
     let generation_slot = pool_view_base.checked_add(COMPONENT_POOL_GENERATION_OFF)? as *const u64;
-    let allocation = loop {
+    loop {
         let generation = read_volatile(generation_slot);
         let allocation = nt_io_manager::hosted_pool_range::walk_hosted_pool_allocation(
             FSD_POOL_FRAMES * 0x1000,
             used,
             POOL_DATA_OFF,
             offset,
-            1,
+            bytes,
             |header| {
                 let address = pool_view_base.checked_add(header)?;
                 Some(read_volatile(address as *const u64))
             },
         );
         if read_volatile(generation_slot) == generation {
-            break allocation?;
+            break allocation;
         }
-    };
-    if allocation.base != offset {
-        return None;
     }
-    Some((pool_view_base.checked_add(offset)?, allocation.capacity))
 }
 
 unsafe fn hosted_pool_allocation_exec_range(
@@ -10825,9 +10840,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             .map(|_| read_unaligned((device + 0x08) as *const u64))
             .unwrap_or(0);
         if driver_object != 0 {
+            // The copy of a foreign device has its driver object behind it, in one allocation.
             if !major::is_valid_major(major as u8)
-                || component_pool_allocation_capacity(driver_object)
-                    .is_none_or(|capacity| capacity < WDM_X64_DRIVER_OBJECT_SIZE as u64)
+                || !component_pool_holds(driver_object, WDM_X64_DRIVER_OBJECT_SIZE as u64)
             {
                 return entry.refuse(0xC000_0010u32 as i32);
             }
