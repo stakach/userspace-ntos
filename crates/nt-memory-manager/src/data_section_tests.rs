@@ -359,15 +359,19 @@ fn sequential_window_is_bounded_by_section_and_eof() {
     let plan = plan_data_section_read_window(1, 0x2100, 0x8000, 8).unwrap();
     assert_eq!((plan.offset(), plan.length(), plan.pages()), (0x1000, 0x2000, 2));
     assert_eq!(plan_data_section_read_window(0, 0x1000, 0x1000, 0), Err(STATUS_INVALID_PARAMETER));
-    assert_eq!(plan_data_section_read_window(0, 0x1000, 0x1000, 9), Err(STATUS_INVALID_PARAMETER));
+    let over = MAX_DATA_READ_WINDOW_PAGES + 1;
+    assert_eq!(plan_data_section_read_window(0, 0x1000, 0x1000, over), Err(STATUS_INVALID_PARAMETER));
 }
 
 #[test]
-fn eight_page_window_copies_through_one_page_scratch_without_overflow() {
-    let plan = plan_data_section_read_window(0, 8 * DATA_PAGE_SIZE as u64,
-        8 * DATA_PAGE_SIZE as u64, 8).unwrap();
-    assert_eq!(plan.length(), 8 * DATA_PAGE_SIZE);
-    for page in 0..8 {
+fn largest_window_copies_through_one_page_scratch_without_overflow() {
+    // One request of the size that the disk takes at once.
+    let pages = MAX_DATA_READ_WINDOW_PAGES;
+    assert_eq!(pages * DATA_PAGE_SIZE, 128 * 1024);
+    let size = (pages * DATA_PAGE_SIZE) as u64;
+    let plan = plan_data_section_read_window(0, size, size, pages).unwrap();
+    assert_eq!(plan.length(), pages * DATA_PAGE_SIZE);
+    for page in 0..pages {
         assert_eq!(plan.next_copy_len(page * DATA_PAGE_SIZE, DATA_PAGE_SIZE),
             Some(DATA_PAGE_SIZE));
     }

@@ -13,15 +13,33 @@ fn provider_map_dispatches_a_window_and_selects_each_acknowledged_page() {
 
     let body: String = source.chars().filter(|character| !character.is_whitespace()).collect();
 
-    // Native wiring must use the crate's eight-page limit. The previous
-    // one-page request made a font map wait for one completion per page.
+    // Native wiring must use the crate's window. A smaller request makes a font map wait for
+    // more completions.
     assert!(
-        body.contains("work.file_size,(prepared.pages-work.page).min(8),"),
-        "provider MAP must batch up to eight pages without reading beyond the prepared view"
+        body.contains("work.file_size,(prepared.pages-work.page).min(MAX_DATA_READ_WINDOW_PAGES),"),
+        "provider MAP must batch a window without reading beyond the prepared view"
     );
     // The completed window remains staged until strict ACK, and each page
     // selects its own 4 KiB slice before publication.
     assert!(body.contains("acknowledge_completed_irp_strict"));
     assert!(body.contains("take_acknowledged_if"));
     assert!(body.contains("plan.page_bytes(work.pageasu64,bytes)"));
+}
+
+/// A page is one step. A 1500-page bitmap at eight steps a turn waited for 187 turns of the
+/// service loop, which took three quarters of the call (#620).
+#[test]
+fn a_turn_maps_enough_pages_for_a_window_bitmap() {
+    let source =
+        include_str!("../../../components/ntos-executive/src/provider_section_map_work.rs");
+    let steps: usize = source
+        .split("const STEPS_PER_TURN: usize = ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the bound of one turn")
+        .parse()
+        .unwrap();
+    assert!((64..=128).contains(&steps), "enough for a bitmap, and root still gets around");
+    let redrive = &source[source.find("pub(crate) unsafe fn redrive(").unwrap()..];
+    assert!(redrive.contains("for _ in 0..STEPS_PER_TURN {"));
 }

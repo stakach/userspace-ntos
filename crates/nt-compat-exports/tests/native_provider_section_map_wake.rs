@@ -51,6 +51,7 @@ static EXECUTING: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(FALLBACK);
 static PUBLISHED_READ_WAKE: AtomicBool = AtomicBool::new(false);
 const RETRY_DELAY: u64 = 1_000_000;
+const STEPS_PER_TURN: usize = 64;
 const FALLBACK: u64 = 1_000_000;
 const EARLY: u64 = 50_000;
 static CLOCK: AtomicU64 = AtomicU64::new(EARLY);
