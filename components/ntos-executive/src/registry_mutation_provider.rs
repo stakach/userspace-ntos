@@ -235,7 +235,7 @@ unsafe fn submit_provider_inner(
     let work = Some(Work {
         id: next_work_id(),
         caller: Caller::Provider(caller), phase: Phase::ProviderAdmit,
-        prepared: None, persistence: MutationPersistence::new(), receipt: None, opening: None, status: 0,
+        prepared: None, persistence: MutationPersistence::new(), receipt: None, opening: None, opened: None, status: 0,
         cancelled: false, commit_entered: false, published: false,
         last_refusal: None, refusal_count: 0, retry_at: 0,
     });
