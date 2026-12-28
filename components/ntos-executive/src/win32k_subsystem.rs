@@ -5177,6 +5177,7 @@ extern "win64" fn s_ob_dereference_object(object: u64) -> u64 {
         print_str(b"[win32k-deref-file-enter] object=");
         print_hex_u64(object);
         print_str(b"\n");
+        unsafe { give_up_named_wait_file(object) };
         let deref_started_tsc = crate::driver_launch::read_ordered_tsc();
         let (file_status, file_count, _, _) = unsafe {
             win32k_file_object_broker_call(W32_FILE_OBJECT_DEREFERENCE_POINTER, object, 0, 0)
@@ -6627,12 +6628,35 @@ fn next_provider_wait_id() -> Option<u64> {
         .filter(|id| *id != 0)
 }
 
+/// The keyboard and mouse Files of the raw input thread, and room for a few more.
+static mut NAMED_WAIT_FILES: nt_provider_wait::NamedFiles<8> = nt_provider_wait::NamedFiles::new();
+
+fn named_wait_files(
+    _metadata: &mut ProviderMetadataGuard,
+) -> &mut nt_provider_wait::NamedFiles<8> {
+    unsafe { &mut *core::ptr::addr_of_mut!(NAMED_WAIT_FILES) }
+}
+
+unsafe fn release_file_wait_lease(token: u64) -> bool {
+    win32k_file_object_broker_call(W32_FILE_OBJECT_RELEASE_WAIT, token, 0, 0).0 == 0
+}
+
+/// Give up the wait name of a File before a reference to it is dropped.
+unsafe fn give_up_named_wait_file(file_object: u64) {
+    let header = file_object + nt_io_manager::WDM_X64_FILE_OBJECT_EVENT_OFFSET as u64;
+    let token = named_wait_files(&mut ProviderMetadataGuard::acquire()).give_up(header);
+    if token.is_some_and(|token| !release_file_wait_lease(token)) {
+        park();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ProviderWaitLease {
     Event(nt_provider_wait::ProviderLocalEventLease),
     Timer(nt_provider_wait::ProviderLocalTimerOperationLease),
     ProjectedEvent(nt_kernel_exec::ProviderEventProjectionWaitLease),
     File(u64),
+    NamedFile(nt_provider_wait::NamedFileUse),
     Thread(u64),
     Sync(nt_provider_wait::ProviderLocalSyncLease),
 }
@@ -6705,7 +6729,7 @@ impl ProviderWaitAdmission {
     unsafe fn release(&mut self) -> bool {
         let mut projected_released = false;
         {
-            let _metadata = ProviderMetadataGuard::acquire();
+            let mut metadata = ProviderMetadataGuard::acquire();
             for index in 0..self.count {
                 let released = match self.leases[index] {
                     None => true,
@@ -6720,6 +6744,16 @@ impl ProviderWaitAdmission {
                             .is_ok()
                     }
                     Some(ProviderWaitLease::File(_) | ProviderWaitLease::Thread(_)) => continue,
+                    Some(ProviderWaitLease::NamedFile(used)) => {
+                        match named_wait_files(&mut metadata).release(used) {
+                            Ok(None) => true,
+                            Ok(Some(token)) => {
+                                self.leases[index] = Some(ProviderWaitLease::File(token));
+                                continue;
+                            }
+                            Err(()) => false,
+                        }
+                    }
                     Some(ProviderWaitLease::Sync(lease)) => local_sync::release_wait_under_metadata(lease),
                 };
                 if !released {
@@ -6732,13 +6766,7 @@ impl ProviderWaitAdmission {
             let Some(ProviderWaitLease::File(token)) = self.leases[index] else {
                 continue;
             };
-            let (status, _, _, _) = win32k_file_object_broker_call(
-                W32_FILE_OBJECT_RELEASE_WAIT,
-                token,
-                0,
-                0,
-            );
-            if status != 0 {
+            if !release_file_wait_lease(token) {
                 return false;
             }
             self.leases[index] = None;
@@ -6875,6 +6903,11 @@ unsafe fn provider_wait_object_for_dispatcher(
     if !provider_pool_contains(object_body) {
         return Err(ProviderWaitResolutionFailure { kind: b"outside-provider-pool", status: STATUS_INVALID_HANDLE_I32 });
     }
+    if let Some((canonical, used)) =
+        named_wait_files(&mut ProviderMetadataGuard::acquire()).acquire(object_body)
+    {
+        return Ok((canonical, Some(ProviderWaitLease::NamedFile(used))));
+    }
     let (status, file_id, generation, token) = win32k_file_object_broker_call(
         W32_FILE_OBJECT_WAIT_IDENTITY,
         object_body,
@@ -6895,7 +6928,9 @@ unsafe fn provider_wait_object_for_dispatcher(
         file_id,
         generation,
     );
-    Ok((canonical, Some(ProviderWaitLease::File(token))))
+    let kept = named_wait_files(&mut ProviderMetadataGuard::acquire())
+        .keep(object_body, canonical, token);
+    Ok((canonical, Some(kept.map_or(ProviderWaitLease::File(token), ProviderWaitLease::NamedFile))))
 }
 
 fn trace_sync_refresh_failure(wait_id: u64, body: u64, failure: local_sync::RefreshFailure) {
