@@ -335,6 +335,24 @@ fn a_driver_frees_alone_only_what_the_root_never_looked_at() {
     assert!(unsafe { hosted_instance_pool_free_unlocked(inst, known) });
 }
 
+/// storport passes a field of its device extension. The root has looked at every device object.
+#[test]
+fn an_output_inside_a_known_block_is_live_until_it_is_freed() {
+    let mut inst = instance();
+    inst.exec_pool_va = FSD_POOL_VADDR;
+    reset(0, 0, 0, false);
+    let block = unsafe { pool_alloc(0x40) };
+    let later = unsafe { pool_alloc(0x40) };
+    for known in [block, later] {
+        assert!(unsafe { pool_range_identity_unlocked(inst, known, 8) }.is_some());
+    }
+    assert!(unsafe { component_pool_live_range_locked(block + 8, 8) });
+    assert!(unsafe { component_pool_live_range_locked(later + 0x38, 8) });
+    assert!(!unsafe { component_pool_live_range_locked(later + 0x40, 8) }, "past the block");
+    assert!(unsafe { hosted_instance_pool_free_unlocked(inst, block) });
+    assert!(!unsafe { component_pool_live_range_locked(block + 8, 8) });
+}
+
 #[test]
 fn cyclic_exec_free_list_cannot_admit_another_free() {
     let first = FSD_POOL_VADDR + POOL_DATA_OFF + 16;

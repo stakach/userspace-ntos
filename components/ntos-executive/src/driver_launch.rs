@@ -4945,6 +4945,17 @@ unsafe fn component_pool_allocation_capacity(component_va: u64) -> Option<u64> {
     pool_allocation_range_in_view(FSD_POOL_VADDR, component_va).map(|(_, capacity)| capacity)
 }
 
+/// Whether `bytes` at `component_va` lie inside one block that is not free. The lock is held.
+unsafe fn component_pool_live_range_locked(component_va: u64, bytes: u64) -> bool {
+    use nt_io_manager::hosted_pool_arena::HostedPoolBlockState;
+    // Every block starts at a multiple of 16.
+    let start = component_va & !15;
+    pool_allocation_in_view(FSD_POOL_VADDR, start, component_va - start + bytes).is_some_and(
+        |block| hosted_pool_arena(FSD_POOL_VADDR).state(FSD_POOL_VADDR + block.base)
+            == Some(HostedPoolBlockState::Live),
+    )
+}
+
 /// Whether `bytes` at `component_va` lie inside one allocation, which may start before them.
 unsafe fn component_pool_holds(component_va: u64, bytes: u64) -> bool {
     pool_allocation_in_view(FSD_POOL_VADDR, component_va, bytes).is_some()
@@ -9655,46 +9666,9 @@ unsafe fn publish_safe_attach_output(output: u64, device: u64) -> Result<(), i32
     }
     if output >= FSD_POOL_VADDR + POOL_DATA_OFF && end <= component_pool_end() {
         let _pool_guard = component_pool_lock();
-        let used_end = FSD_POOL_VADDR
-            .checked_add(hosted_pool_used(FSD_POOL_VADDR))
-            .filter(|used_end| *used_end <= component_pool_end())
-            .ok_or(STATUS_INVALID_PARAMETER)?;
-        let mut header = FSD_POOL_VADDR + POOL_DATA_OFF;
-        let mut steps = 0u64;
-        while header.checked_add(16).is_some_and(|next| next <= used_end)
-            && steps < POOL_FREE_LIST_MAX
-        {
-            let block = header + 16;
-            let size = read_volatile(header as *const u64);
-            let block_end = block
-                .checked_add(size)
-                .filter(|block_end| *block_end <= used_end && size != 0)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
-            if output >= block && end <= block_end {
-                let mut free = read_volatile((FSD_POOL_VADDR + 8) as *const u64);
-                let mut free_steps = 0u64;
-                while free != 0 {
-                    if free_steps >= POOL_FREE_LIST_MAX
-                        || free < FSD_POOL_VADDR + POOL_DATA_OFF + 16
-                        || free >= used_end
-                    {
-                        return Err(STATUS_INVALID_PARAMETER);
-                    }
-                    if free == block {
-                        return Err(STATUS_INVALID_PARAMETER);
-                    }
-                    free = read_volatile((free - 8) as *const u64);
-                    free_steps += 1;
-                }
-                write_unaligned(output as *mut u64, device);
-                return Ok(());
-            }
-            header = block_end
-                .checked_add(15)
-                .map(|next| next & !15)
-                .filter(|next| *next > header)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
-            steps += 1;
+        if component_pool_live_range_locked(output, end - output) {
+            write_unaligned(output as *mut u64, device);
+            return Ok(());
         }
         return Err(STATUS_INVALID_PARAMETER);
     }
