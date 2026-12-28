@@ -64,6 +64,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtQueryDirectoryObject",
     "NtOpenSymbolicLinkObject",
     "NtQuerySymbolicLinkObject",
+    "NtSetInformationProcess",
+    "NtQueryInformationThread",
 ];
 
 const PROCESSOR_IMPORTS: &[&str] = &[

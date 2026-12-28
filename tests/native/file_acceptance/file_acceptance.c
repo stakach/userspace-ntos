@@ -15,6 +15,10 @@ typedef struct {
     NTSTATUS ExitStatus; void *PebBaseAddress; uintptr_t AffinityMask;
     int32_t BasePriority; uintptr_t UniqueProcessId, InheritedFromUniqueProcessId;
 } PROCESS_BASIC_INFORMATION;
+typedef struct {
+    NTSTATUS ExitStatus; void *TebBaseAddress; CLIENT_ID ClientId; uintptr_t AffinityMask;
+    int32_t Priority, BasePriority;
+} THREAD_BASIC_INFORMATION;
 typedef NTSTATUS (*THREAD_START)(void *);
 #define IMPORT __declspec(dllimport)
 IMPORT NTSTATUS NtCreateFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
@@ -67,6 +71,8 @@ IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, s
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
 IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
@@ -78,6 +84,7 @@ _Static_assert(offsetof(IO_STATUS_BLOCK, Information) == 8, "IOSB Information");
 _Static_assert(sizeof(UNICODE_STRING) == 16, "AMD64 string");
 _Static_assert(sizeof(CLIENT_ID) == 16, "AMD64 CLIENT_ID");
 _Static_assert(sizeof(PROCESS_BASIC_INFORMATION) == 48, "AMD64 process basic information");
+_Static_assert(sizeof(THREAD_BASIC_INFORMATION) == 48, "AMD64 thread basic information");
 _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD64 process PID");
 #define CURRENT_PROCESS ((HANDLE)(intptr_t)-1)
 #define CURRENT_THREAD ((HANDLE)(intptr_t)-2)
@@ -1113,6 +1120,40 @@ static void drive_letter_case(void)
     ++completed;
 }
 
+/* A thread's base priority is asked for and reported as an increment over its process's base,
+   and a priority class moves the process and its threads. */
+static void priority_state(const char *name, int32_t process_base, int32_t increment, int32_t priority)
+{
+    PROCESS_BASIC_INFORMATION process = {0}; THREAD_BASIC_INFORMATION thread = {0}; uint32_t used = 0;
+    status(name, NtQueryInformationProcess(CURRENT_PROCESS, 0, &process, sizeof(process), &used), SUCCESS);
+    eq(name, "process-base", (uint32_t)process.BasePriority, (uint32_t)process_base);
+    status(name, NtQueryInformationThread(CURRENT_THREAD, 0, &thread, sizeof(thread), &used), SUCCESS);
+    eq(name, "increment", (uint32_t)thread.BasePriority, (uint32_t)increment);
+    eq(name, "priority", (uint32_t)thread.Priority, (uint32_t)priority);
+}
+static void thread_base(const char *name, int32_t increment, NTSTATUS expected)
+{ status(name, NtSetInformationThread(CURRENT_THREAD, 3, &increment, sizeof(increment)), expected); }
+static void process_class(const char *name, uint8_t priority_class)
+{
+    uint8_t value[2] = {0, priority_class}; /* Foreground, PriorityClass */
+    status(name, NtSetInformationProcess(CURRENT_PROCESS, 18, value, sizeof(value)), SUCCESS);
+}
+static void priority_case(void)
+{
+    uint32_t no_boost = 1;
+    status("priority-boost-off", NtSetInformationThread(CURRENT_THREAD, 14, &no_boost,
+           sizeof(no_boost)), SUCCESS);
+    process_class("priority-normal", 2); thread_base("priority-zero", 0, SUCCESS);
+    priority_state("priority-start", 8, 0, 8);
+    thread_base("priority-raise", 2, SUCCESS); priority_state("priority-raised", 8, 2, 10);
+    thread_base("priority-refuse", 3, (NTSTATUS)0xc000000du);
+    thread_base("priority-critical", 16, SUCCESS); priority_state("priority-saturated", 8, 16, 15);
+    thread_base("priority-reset", 0, SUCCESS); priority_state("priority-plain", 8, 0, 8);
+    process_class("priority-high", 3); priority_state("priority-high-class", 13, 0, 13);
+    process_class("priority-back", 2); priority_state("priority-end", 8, 0, 8);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1202,7 +1243,8 @@ void NtProcessStartup(void *peb)
     icmp_echo_case();
     directory_watch_case();
     drive_letter_case();
-    eq("PASS", "cases", completed, 29);
+    priority_case();
+    eq("PASS", "cases", completed, 30);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

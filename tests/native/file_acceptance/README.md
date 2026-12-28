@@ -82,6 +82,8 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Every group b
 - A folder handle on the system volume leads to a drive letter, as `GetFinalPathNameByHandle` asks
   for it: `NtQueryObject` names the volume's device and the mount manager answers `X:` for it. The
   mount manager's `Volume{...}` link is listed in `\??` and leads to the same device.
+- A thread's base priority is set and reported as an increment over its process's base, up to the
+  saturated +16, and a priority class moves the process and its thread.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without
