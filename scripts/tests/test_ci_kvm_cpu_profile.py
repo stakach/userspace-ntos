@@ -1,12 +1,11 @@
 """The KVM CPU profile records exact registers and names the code they point into."""
 
-from array import array
 import io
 import json
-from pathlib import Path
 import unittest
 
-from scripts.ci_kvm_cpu_profile import Symbols, call_chain, parse_registers, report, sample_boot
+from scripts.ci_kvm_cpu_profile import (
+    Guest, Symbols, call_chain, follows_call, parse_registers, report, sample_boot)
 from scripts.ci_kvm_smoke import profile_socket_arguments
 
 REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
@@ -17,30 +16,36 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
 
 class FakeQemu:
     """Answers `samples` register queries, with an event between them, then closes.
-
-    Each query is followed by one that saves the words of `stack` to the given file.
     """
 
-    def __init__(self, samples, stack=()):
-        self.stack = stack
+    def __init__(self, samples):
         self.answers = [b'{"QMP": {}}\n', b'{"return": {}}\n']
         for _ in range(samples):
             self.answers += [b'{"event": "RTC_CHANGE"}\n',
                              json.dumps({"return": REGISTERS}).encode() + b"\n"]
-            self.answers.append(b'{"error": {"desc": "Invalid addr"}}\n')
         self.commands = []
 
     def write(self, line):
-        request = json.loads(line)
-        self.commands.append(request["execute"])
-        if request["execute"] == "memsave":
-            Path(request["arguments"]["filename"]).write_bytes(array("Q", self.stack).tobytes())
+        self.commands.append(json.loads(line)["execute"])
 
     def flush(self):
         pass
 
     def readline(self):
         return self.answers.pop(0) if self.answers else b""
+
+
+class FakeGuest:
+    """Stacks by address space. The return addresses in them are real."""
+
+    def __init__(self, stacks):
+        self.stacks = stacks
+
+    def stack(self, space, _pointer):
+        return self.stacks.get(space, [])
+
+    def is_return(self, space, address):
+        return space == 0x7db73000 and address in (0x100005b2005, 0x100005b1016)
 
 
 class CpuProfileTests(unittest.TestCase):
@@ -58,27 +63,74 @@ class CpuProfileTests(unittest.TestCase):
     def test_a_boot_is_sampled_until_qemu_ends(self):
         output, qemu = io.StringIO(), FakeQemu(2)
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, clock=lambda: 7.0, sleep=lambda _: None)
+            sample_boot(qemu, output, 50, FakeGuest({}), clock=lambda: 7.0, sleep=lambda _: None)
         self.assertEqual(output.getvalue(),
                          "# boot\n" + "0.000 100005bf100 7db73000 0\n" * 2)
-        self.assertEqual(qemu.commands, ["qmp_capabilities"] + ["human-monitor-command", "memsave"] * 2
-                         + ["human-monitor-command"])
+        self.assertEqual(qemu.commands, ["qmp_capabilities"] + ["human-monitor-command"] * 3)
+
+    def test_a_return_address_follows_a_call(self):
+        calls = (b"\xe8\x01\x02\x03\x04", b"\xff\xd0", b"\x41\xff\xd3", b"\xff\x50\x08", b"\xff\x54\x24\x60",
+                 b"\xff\x15\x01\x02\x03\x04", b"\xff\x94\x24\x01\x02\x03\x04")
+        for call in calls:
+            self.assertTrue(follows_call((b"\x90" * 7 + call)[-7:]), call.hex())
+        for other in (b"\x90" * 7, b"\x90" * 5 + b"\xff\xe0", b"\0" * 7, b"", b"\xd0"):
+            self.assertFalse(follows_call(other), other.hex())
 
     def test_a_call_chain_follows_the_frame_pointers_up_the_stack(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer frame.
         stack = [7, 8, 0x1028, 0x2005, 9, 0, 0x1016]
-        self.assertEqual(call_chain(0x1000, 0x1010, stack), [0x2005, 0x1016])
-        self.assertEqual(call_chain(0x1000, 0, stack), [])  # no frame
-        self.assertEqual(call_chain(0x1000, 0x1010, [7, 8, 0x1010, 0x2005]), [0x2005])  # a loop
+        returns = {0x2005, 0x1016}.__contains__
+        self.assertEqual(call_chain(0x1000, 0x1010, stack, returns), [0x2005, 0x1016])
+        self.assertEqual(call_chain(0x1000, 0, stack[:2], returns), [])  # no frame
+        self.assertEqual(call_chain(0x1000, 0x1010, [7, 8, 0x1010, 0x2005], returns),
+                         [0x2005])  # a loop
+        # The entry point was not called, so what is behind its frame is no return address.
+        self.assertEqual(call_chain(0x1000, 0x1010, stack[:6] + [14], returns),
+                         [0x2005])
+
+    def test_a_stack_is_copied_once(self):
+        class Memory:
+            reads = []
+
+            def read(self, *asked):
+                self.reads.append(asked)
+                return bytes([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3])
+
+        guest = Guest(None)
+        guest.memory = Memory()
+        self.assertEqual(list(guest.stack(0x7000, 0x1000)), [1, 2])
+        self.assertEqual(guest.memory.reads, [(0x7000, 0x1000, 1 << 20)])
+
+    def test_a_stale_frame_pointer_does_not_lose_the_outer_calls(self):
+        # The guest runs on between the registers and the stack. The innermost function has
+        # returned by then, and its frame holds other data. The outer frames are still there.
+        # A zero in front of a pointer to data is not a last frame.
+        stack = [0, 0x3000, 0x7777, 9, 0x1040, 0x2020, 3, 4, 0x1060, 0x2010, 1, 2, 0, 0x2005]
+        chain = [0x2020, 0x2010, 0x2005]
+        returns = set(chain).__contains__
+        for frame in (0x1000, 0x1010, 0x9000, 0x1003, 0):
+            self.assertEqual(call_chain(0x1000, frame, stack, returns), chain, hex(frame))
+        self.assertEqual(call_chain(0x1000, 0x1040, stack, returns), chain[1:])
+        self.assertEqual(call_chain(0x1000, 0, [5, 6, 7, 8], returns), [])
+
+    def test_a_leftover_frame_that_ends_in_a_zero_is_not_the_outermost_one(self):
+        # Two old frames lie below the live ones. The first ends in a zero, the second leads on.
+        stack = [0x1010, 0x2030, 0, 0x2040, 0x1050, 0x2020, 3, 4, 5, 6, 0, 0x2005]
+        returns = {0x2005, 0x2020, 0x2030, 0x2040}.__contains__
+        for frame in (0x1000, 0x1010, 0x1020, 0):
+            self.assertEqual(call_chain(0x1000, frame, stack, returns), [0x2020, 0x2005])
 
     def test_the_calls_are_sampled_and_counted_with_their_callers(self):
-        output, qemu = io.StringIO(), FakeQemu(1, stack=[0x10006ffe010, 0x2005, 0, 0x1016])
+        # The stack is read in the address space of the sample, whatever runs by then.
+        stacks = {0x7db73000: [0x10006ffe010, 0x100005b2005, 0, 0x100005b1016]}
+        output, qemu = io.StringIO(), FakeQemu(1)
         qemu.answers = [answer.replace(b"RBP=0000000000000000", b"RBP=0000010006ffe000")
                         for answer in qemu.answers]
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, clock=lambda: 7.0, sleep=lambda _: None)
-        self.assertEqual(output.getvalue(), "# boot\n0.000 100005bf100 7db73000 0 2005,1016\n")
-        executive = Symbols("1000 T outer\n2000 T middle\n100005bf000 T leaf\n")
+            sample_boot(qemu, output, 50, FakeGuest(stacks),
+                        clock=lambda: 7.0, sleep=lambda _: None)
+        self.assertEqual(output.getvalue(), "# boot\n0.000 100005bf100 7db73000 0 100005b2005,100005b1016\n")
+        executive = Symbols("100005b1000 T outer\n100005b2000 T middle\n100005bf000 T leaf\n")
         text = "\n".join(report(output.getvalue().splitlines(), Symbols(""), executive))
         called = text.split("with everything they called:")[1]
         for name in ("outer", "middle", "leaf"):
