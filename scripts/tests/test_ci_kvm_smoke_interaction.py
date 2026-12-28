@@ -1014,6 +1014,55 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
                                  for entry in map(json.loads,
                                                   (root / "interaction.jsonl").read_text().splitlines())))
 
+    def _untitled_window_at_search_focus(self, root, *, console):
+        """Run 52279381730: the window over Start had no title for a whole minute."""
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 2},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 1.5}]})
+        emitted, clock = [], [1.5]
+
+        def seen(name):
+            return "clear-sha" if "foreground-wait-probe" in name else "window-sha"
+
+        runner = InteractionRunner(
+            script, emitted.append, lambda _name: None, root / "interaction.jsonl",
+            clock=lambda: clock[0],
+            checks={"start-menu": lambda name: VisualProof(
+                        False, "11:06 AM", "Start menu search box not visible", name, seen(name)),
+                    "search-focus": lambda name: VisualProof(
+                        False, "", "search insertion caret absent", name, seen(name)),
+                    "foreground-console-present": lambda name: VisualProof(
+                        console, image_name=name, image_sha256=seen(name)),
+                    "foreground-console-cleared": lambda _before, _digest, name: VisualProof(
+                        True, image_name=name, image_sha256=seen(name))})
+        runner.arm(0)
+        runner.index, runner.acted = 1, True
+        runner.step_started_at, runner.step_deadline = 0, 60
+        runner.next_at = clock[0]
+        for _ in range(2):
+            runner.advance(clock[0])
+            clock[0] = runner.next_at
+        self.assertFalse(runner.halted)
+        self.assertEqual(emitted, [])
+        return runner
+
+    def test_untitled_console_stealing_search_focus_rearms_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = self._untitled_window_at_search_focus(Path(directory), console=True)
+            self.assertEqual(runner.index, 0)
+            self.assertEqual(runner.search_result_rearms, 1)
+
+    def test_menu_lost_without_a_console_does_not_rearm_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = self._untitled_window_at_search_focus(Path(directory), console=False)
+            self.assertEqual(runner.index, 1)
+            self.assertEqual(runner.search_result_rearms, 0)
+
     def test_foreground_wait_requires_exact_title_frame_and_single_budget(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [{"name": "start-menu", "actions": [],
