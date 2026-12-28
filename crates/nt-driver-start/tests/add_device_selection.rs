@@ -188,3 +188,20 @@ fn evidence_is_bounded() {
     assert!(!evidence.report(selected_past("display", "child")));
     assert!(!evidence.report(awaiting_bus_relations("other")));
 }
+
+#[test]
+fn a_busy_upper_filter_delays_its_row_without_failing_or_hiding_another() {
+    let busy = AddDeviceReadiness::for_loaded_filters(true);
+    assert_eq!(busy, AddDeviceReadiness::NotReady);
+    assert_eq!(
+        AddDeviceReadiness::for_loaded_filters(false),
+        AddDeviceReadiness::Ready
+    );
+    assert_eq!(
+        select_add_device_row([(1, busy), (2, AddDeviceReadiness::Ready)]),
+        AddDeviceSelection::Selected {
+            owner: 2,
+            passed_over: None
+        }
+    );
+}

@@ -659,7 +659,7 @@ mod hosted_reverse_class_projection;
 #[path = "hosted_upper_filter_add_device.rs"]
 mod hosted_upper_filter_add_device;
 pub(crate) use hosted_upper_filter_add_device::{
-    UpperFilterAttachContinuation, UpperFilterAttachProgress,
+    upper_filter_busy, UpperFilterAttachContinuation, UpperFilterAttachProgress,
 };
 use hosted_device_retirement::{retire_hosted_device_projection, CanonicalRetirement};
 #[path = "hosted_file_lifecycle_owners.rs"]
