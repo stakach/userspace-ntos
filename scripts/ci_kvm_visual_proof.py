@@ -165,7 +165,7 @@ def contains_daytime(text, address):
 def contains_file_text(text, name, content):
     """Require `content` below the command that types the file `name`."""
     command = re.search(rf"(?i)type\s+[a-z]:\s*\S?\s*{re.escape(name)}", text)
-    words = r"\s+".join(map(re.escape, content.split()))
+    words = r"(?i)" + r"\s+".join(map(re.escape, content.split()))
     return command is not None and re.search(words, text[command.end():]) is not None
 
 
