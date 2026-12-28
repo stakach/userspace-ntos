@@ -235,13 +235,14 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
 /// dispatch and an unfinished reinitialization callback once, deliver PnP notifications,
-/// identify volumes that arrived, and tell the mount manager the boot volume's letter.
+/// identify volumes that arrived, offer opened ones to the file systems, and tell the mount manager the boot volume's letter.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
         .saturating_add(hosted_driver_fs_change::redrive())
         .saturating_add(hosted_volume_mount::redrive())
+        .saturating_add(hosted_volume_mount_request::redrive())
         .saturating_add(hosted_drive_letter::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
@@ -252,6 +253,7 @@ pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
         hosted_driver_pnp_notification::ready_identity(),
         hosted_driver_fs_change::ready_identity(),
+        hosted_volume_mount_request::ready_identity(),
         hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
@@ -727,6 +729,12 @@ mod hosted_lane_window;
 mod root_device_control;
 #[path = "hosted_volume_mount.rs"]
 mod hosted_volume_mount;
+#[path = "hosted_foreign_device.rs"]
+mod hosted_foreign_device;
+#[path = "hosted_volume_mount_request.rs"]
+mod hosted_volume_mount_request;
+pub(crate) use hosted_volume_mount_request::VolumeNameWait;
+pub(crate) use hosted_volume_mount_request::service as service_hosted_volume_mount;
 #[path = "hosted_drive_letter.rs"]
 mod hosted_drive_letter;
 #[path = "native_storage_transfer_limit.rs"]
@@ -1191,6 +1199,7 @@ use nt_io_abi::{
 };
 use nt_io_manager::{
     write_wdm_driver_object, write_wdm_file_object, write_wdm_io_stack_location, write_wdm_irp,
+    write_wdm_irp_own_status_block,
     BankedTransferCursor, CreateOptions, CreateParameters, DeviceCharacteristics,
     DeviceControlParameters, DeviceFlags, DeviceType, DispatchContext, DispatchOutcome,
     DispatchTarget, DriverDispatchBackend, DriverId, DriverPeerId, ExternalDispatchResult,
@@ -1959,6 +1968,7 @@ pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
 pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
+pub const FSD_SERVICE_VOLUME_MOUNT_LABEL: u64 = 0x7FA;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2036,6 +2046,7 @@ const _: () = {
         FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL,
         FSD_SERVICE_PNP_NOTIFICATION_LABEL,
         FSD_SERVICE_FS_CHANGE_LABEL,
+        FSD_SERVICE_VOLUME_MOUNT_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -2104,6 +2115,7 @@ pub const FSD_DISPATCH_DRIVER_REINIT: u64 = u64::MAX - 0x782;
 pub const FSD_DISPATCH_BOOT_DRIVER_REINIT: u64 = u64::MAX - 0x787;
 pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
 pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
+pub const FSD_DISPATCH_VOLUME_MOUNT: u64 = u64::MAX - 0x78A;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -4919,10 +4931,29 @@ unsafe fn component_pool_allocation_capacity(component_va: u64) -> Option<u64> {
     pool_allocation_range_in_view(FSD_POOL_VADDR, component_va).map(|(_, capacity)| capacity)
 }
 
+/// Whether `bytes` at `component_va` lie inside one allocation, which may start before them.
+unsafe fn component_pool_holds(component_va: u64, bytes: u64) -> bool {
+    pool_allocation_in_view(FSD_POOL_VADDR, component_va, bytes).is_some()
+}
+
+/// The allocation that starts at `component_va`.
 unsafe fn pool_allocation_range_in_view(
     pool_view_base: u64,
     component_va: u64,
 ) -> Option<(u64, u64)> {
+    let allocation = pool_allocation_in_view(pool_view_base, component_va, 1)?;
+    let offset = component_va.checked_sub(FSD_POOL_VADDR)?;
+    if allocation.base != offset {
+        return None;
+    }
+    Some((pool_view_base.checked_add(offset)?, allocation.capacity))
+}
+
+unsafe fn pool_allocation_in_view(
+    pool_view_base: u64,
+    component_va: u64,
+    bytes: u64,
+) -> Option<nt_io_manager::hosted_pool_range::HostedPoolAllocation> {
     if pool_view_base == 0
         || component_va < FSD_POOL_VADDR + POOL_DATA_OFF + 16
         || component_va & 15 != 0
@@ -4938,27 +4969,23 @@ unsafe fn pool_allocation_range_in_view(
     // Callers need not hold the lock. Another thread may join free blocks and hand their space
     // out again during the walk, but only after it advances the allocation generation.
     let generation_slot = pool_view_base.checked_add(COMPONENT_POOL_GENERATION_OFF)? as *const u64;
-    let allocation = loop {
+    loop {
         let generation = read_volatile(generation_slot);
         let allocation = nt_io_manager::hosted_pool_range::walk_hosted_pool_allocation(
             FSD_POOL_FRAMES * 0x1000,
             used,
             POOL_DATA_OFF,
             offset,
-            1,
+            bytes,
             |header| {
                 let address = pool_view_base.checked_add(header)?;
                 Some(read_volatile(address as *const u64))
             },
         );
         if read_volatile(generation_slot) == generation {
-            break allocation?;
+            break allocation;
         }
-    };
-    if allocation.base != offset {
-        return None;
     }
-    Some((pool_view_base.checked_add(offset)?, allocation.capacity))
 }
 
 unsafe fn hosted_pool_allocation_exec_range(
@@ -9764,7 +9791,7 @@ unsafe fn irp_next_stack_location(irp: u64) -> u64 {
 
 const WDM_X64_IRP_CURRENT_LOCATION_OFFSET: u64 = 0x43;
 const WDM_X64_IRP_STACK_COUNT_OFFSET: u64 = 0x42;
-const WDM_X64_IRP_IO_STATUS_STATUS_OFFSET: u64 = 0x30;
+const WDM_X64_IRP_IO_STATUS_STATUS_OFFSET: u64 = nt_io_manager::WDM_X64_IRP_IO_STATUS_OFFSET as u64;
 const WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET: u64 = 0x38;
 const WDM_X64_IRP_PENDING_RETURNED_OFFSET: u64 = 0x41;
 const WDM_X64_IRP_CANCEL_OFFSET: u64 = 0x44;
@@ -10790,9 +10817,9 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             .map(|_| read_unaligned((device + 0x08) as *const u64))
             .unwrap_or(0);
         if driver_object != 0 {
+            // The copy of a foreign device has its driver object behind it, in one allocation.
             if !major::is_valid_major(major as u8)
-                || component_pool_allocation_capacity(driver_object)
-                    .is_none_or(|capacity| capacity < WDM_X64_DRIVER_OBJECT_SIZE as u64)
+                || !component_pool_holds(driver_object, WDM_X64_DRIVER_OBJECT_SIZE as u64)
             {
                 return entry.refuse(0xC000_0010u32 as i32);
             }
@@ -20060,10 +20087,10 @@ extern "win64" fn s_ps_get_current_process_id() -> u64 {
 }
 
 fn primary_token_request(op: u64, value: u64) -> u64 {
-    let (info, status, result, unused0, unused1) = unsafe {
+    let (info, status, result, _, _) = unsafe {
         call_on4_raw((FSD_SERVICE_PRIMARY_TOKEN_LABEL << 12) | 2, op, value, 0, 0)
     };
-    if info != 2 || status as u32 as i32 != STATUS_SUCCESS || unused0 != 0 || unused1 != 0 {
+    if info != 2 || status as u32 as i32 != STATUS_SUCCESS {
         unsafe {
             crate::provider_bugcheck::report(0xc4, [FSD_SERVICE_PRIMARY_TOKEN_LABEL, op, status, info]);
         }
@@ -41448,6 +41475,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_FS_CHANGE {
         return hosted_driver_fs_change::component_dispatch();
     }
+    if major == FSD_DISPATCH_VOLUME_MOUNT {
+        return hosted_volume_mount_request::component_dispatch();
+    }
     let request_drv = match read_volatile((FSD_SHARED_VADDR + SH_DRVOBJ) as *const u64) {
         0 => req.drv,
         drv => drv,
@@ -43340,6 +43370,7 @@ unsafe fn run_irp_with_bank(
             initial_information: request.initial_information,
         },
     )
+    .and_then(|()| write_wdm_irp_own_status_block(irp_bytes, irp))
     .is_err()
     {
         pool_free(irp);
@@ -47220,8 +47251,10 @@ pub(crate) fn registered_dos_drive_type(target: &[u8]) -> Option<u8> {
 
 pub(crate) use nt_io_manager::volume_mount::DeviceNameUse;
 
+pub(crate) use hosted_io_create_file_ingress::NamedFile;
+
 /// Resolve a native file name through the Object Manager to its exact published device, or to
-/// the file system mounted on it.
+/// the file system mounted on it. DEVICE_BUSY asks for an owner that can wait.
 /// Dispatch policy belongs to the caller; this does not imply a filesystem device.
 pub(crate) fn resolve_hosted_device_file_name(
     name: &[u16],
@@ -47234,7 +47267,7 @@ pub(crate) fn resolve_hosted_device_file_name(
 pub(crate) fn registered_device_for_file_target(
     target: nt_object_client::FilePathTarget,
     name_use: DeviceNameUse,
-) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
+) -> Result<NamedFile, u32> {
     hosted_io_create_file_ingress::from_resolved_file_target(target, name_use)
 }
 

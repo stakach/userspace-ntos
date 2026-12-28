@@ -158,11 +158,11 @@ pub(super) extern "win64" fn report_target_async(
         let _guard = component_device_reply_lock();
         write_volatile((hosted_lane_window::component_arg() + ARG_CALLBACK) as *mut u64, callback);
         write_volatile((hosted_lane_window::component_arg() + ARG_CONTEXT) as *mut u64, context);
-        let (info, status, reserved0, reserved1, reserved2) = call_on4_raw(
+        let (info, status, value, _, _) = call_on4_raw(
             (FSD_SERVICE_PNP_NOTIFICATION_LABEL << 12) | 4,
             OP_REPORT_TARGET, pdo, notification, 0,
         );
-        if info != 2 || reserved0 != 0 || reserved1 != 0 || reserved2 != 0 {
+        if info != 2 || value != 0 {
             crate::provider_bugcheck::report(0xc4,
                 [FSD_SERVICE_PNP_NOTIFICATION_LABEL, OP_REPORT_TARGET, info, status]);
         }

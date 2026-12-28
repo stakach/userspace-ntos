@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, tcp-exchange, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, tcp-exchange, ntfs-volume, restart, power-off]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice
@@ -227,7 +227,7 @@ jobs:
           sudo install -d -m 0755 -o _apt -g root "$archive_dir"
           sudo apt-get update
           # The headless QMP/PPM runner does not need QEMU's GUI and multimedia recommends.
-          sudo apt-get -o Dir::Cache::archives="$archive_dir" -o APT::Keep-Downloaded-Packages=true install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools tesseract-ocr tesseract-ocr-eng
+          sudo apt-get -o Dir::Cache::archives="$archive_dir" -o APT::Keep-Downloaded-Packages=true install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools ntfs-3g tesseract-ocr tesseract-ocr-eng
           # Only complete package archives belong in the cross-run cache.
           sudo rm -rf -- "$archive_dir/partial"
           sudo rm -f -- "$archive_dir/lock"
@@ -445,10 +445,16 @@ jobs:
               loopback-ping) interact_args=(--interact scripts/kvm_loopback_ping_interaction_steps.json) ;;
               gateway-ping) interact_args=(--interact scripts/kvm_gateway_ping_interaction_steps.json) ;;
               tcp-exchange) interact_args=(--interact scripts/kvm_tcp_exchange_interaction_steps.json) ;;
+              ntfs-volume) interact_args=(--interact scripts/kvm_ntfs_volume_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
               power-off) interact_args=(--interact scripts/kvm_power_off_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac
+          fi
+          data_disk_args=()
+          if [ "$INTERACTION_PROFILE" = ntfs-volume ]; then
+            python3 scripts/ci_kvm_data_disk.py native-kvm-data-disk.img
+            data_disk_args=(--data-disk native-kvm-data-disk.img)
           fi
           boot1_args=()
           if [ "$INTERACTION_PROFILE" = filebasic ] && [ "$FILEBASIC_DISK_STATE" = persisted ]; then
@@ -456,7 +462,7 @@ jobs:
           fi
           boot_status=0
           rm -f native-kvm-qemu-stopped
-          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot1_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
+          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot1_args[@]}" "${data_disk_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
           if [ "${#probe_args[@]}" -ne 0 ] \
             && ! python3 scripts/ci_kvm_probe_markers.py native-kvm-smoke.log "${probe_args[@]}"; then
             boot_status=1
@@ -499,7 +505,7 @@ jobs:
               boot2_args=(--expect-persisted-basicproof)
             fi
             rm -f native-kvm-qemu-stopped
-            python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot2_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
+            python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot2_args[@]}" "${data_disk_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
             if [ "${#probe_args[@]}" -ne 0 ] \
               && ! python3 scripts/ci_kvm_probe_markers.py native-kvm-smoke.log "${probe_args[@]}"; then
               boot_status=1

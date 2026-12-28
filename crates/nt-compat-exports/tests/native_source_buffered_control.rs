@@ -37,6 +37,62 @@ fn foreign_lower_buffered_control_has_retained_source_route() {
         "origin must decode typed three-word reply before sending held token");
 }
 
+/// #1300: the copy of a foreign device keeps its DRIVER_OBJECT behind the device in one
+/// allocation. The dispatcher must accept it there, or no request ever leaves the domain.
+#[test]
+fn a_device_copy_with_its_driver_object_behind_it_is_dispatched() {
+    let projection = include_str!("../../../components/ntos-executive/src/hosted_driver_projection.rs");
+    let copy = projection.split_once("unsafe fn create_foreign_device_projection(").unwrap().1;
+    assert!(copy[..copy.find("\n}\n").unwrap()].contains("WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *const u64"),
+        "the driver object lies in the device's own extension");
+    let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let call = source.split_once("unsafe fn s_iof_call_driver_with_entry(").unwrap().1;
+    let call = &call[..call.find("let handler = read_unaligned(").unwrap()];
+    assert!(call.contains("!component_pool_holds(driver_object, WDM_X64_DRIVER_OBJECT_SIZE as u64)"));
+    assert!(!call.contains("component_pool_allocation_capacity(driver_object)"));
+}
+
+/// #1300: a partition driver passes a file system's control on to its disk. The root built that
+/// packet, so its storage is the caller's; the driver may still forward it.
+#[test]
+fn a_driver_forwards_a_control_it_was_sent() {
+    let capture = include_str!("../../../components/ntos-executive/src/hosted_buffered_control_capture.rs");
+    assert!(!capture.contains("SourceIrpOwner::HostedDriver("),
+        "the ledger's pin already admits both owners of this instance");
+    let finished = capture.split_once("fn completion_finished(").unwrap().1;
+    assert!(finished[..finished.find("\n    }\n").unwrap()]
+        .contains("hosted_file_forward_source::completion_finished(self.source, self.allocation)"),
+        "a caller's packet is finished by its own terminal, not by a free request");
+}
+
+/// The READ of the same file system takes the same way, at the partition's offset.
+#[test]
+fn a_driver_forwards_a_read_it_was_sent() {
+    let capture = include_str!("../../../components/ntos-executive/src/hosted_device_read_capture.rs");
+    assert!(!capture.contains("SourceIrpOwner::HostedDriver("));
+    assert!(capture.contains(
+        "hosted_file_forward_source::completion_finished(self.ticket, self.allocation)"));
+    let ledger = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
+    let publish = ledger.split_once("fn publish_device_read_result(").unwrap().1;
+    let publish = &publish[..publish.find("\n}\n").unwrap()];
+    assert!(publish.contains("device_read_buffers_unlocked("),
+        "the answer goes to the memory the capture found, checked again");
+    assert!(publish.contains("buffers != captured.buffers"));
+}
+
+/// A refused or failed forward is only a status to the driver above, which often hides it.
+#[test]
+fn an_unsuccessful_device_forward_is_reported() {
+    let worker = include_str!("../../../components/ntos-executive/src/hosted_device_forward_work.rs");
+    for owner in ["unsafe fn submit(", "unsafe fn submit_read(", "unsafe fn refuse_unentered(",
+        "fn fail(&mut self", "unsafe fn observe_terminal("]
+    {
+        let body = worker.split_once(owner).unwrap_or_else(|| panic!("missing {owner}")).1;
+        let end = body.find("\n}\n").unwrap().min(body.find("\n    }\n").unwrap());
+        assert!(body[..end].contains("trace_unsuccessful("), "{owner}");
+    }
+}
+
 #[test]
 fn actual_native_source_stack_capture_rejects_stale_cursor() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_buffered_control_capture.rs");

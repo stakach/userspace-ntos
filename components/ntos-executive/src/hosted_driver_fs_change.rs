@@ -8,6 +8,7 @@
 
 use super::*;
 use component_scheduler::service_continuation::RootRow;
+use hosted_foreign_device::ForeignDevice;
 
 const OP_SUBSCRIBE: u64 = 1;
 const OP_UNSUBSCRIBE: u64 = 2;
@@ -15,23 +16,13 @@ const OP_UNSUBSCRIBE: u64 = 2;
 const OP_NEXT: u64 = 3;
 const OP_BIND: u64 = 4;
 
-const FILE_SYSTEM_NAME_MAX: usize = 260;
-
 /// One change, as root writes it to the lane's argument page.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Change {
     routine: u64,
-    /// This driver's pointer to the device; zero while it has none.
-    device: u64,
     active: u32,
-    device_type: u32,
-    flags: u32,
-    characteristics: u32,
-    stack_size: u32,
-    name_units: u32,
-    /// The path of the file system's driver object.
-    name: [u16; FILE_SYSTEM_NAME_MAX],
+    device: ForeignDevice,
 }
 
 const _: () = assert!(core::mem::size_of::<Change>() as u64 <= FSD_ARG_BYTES);
@@ -80,37 +71,14 @@ unsafe fn tell_driver() {
             (ticket, core::ptr::read_volatile(hosted_lane_window::component_arg() as *const Change))
         };
         told = ticket;
-        let device = if change.device != 0 {
-            change.device
-        } else if change.active != 0 {
-            project(ticket, &change)
+        let device = if change.active != 0 {
+            change.device.address_or_copy(|copy| call(OP_BIND, ticket, copy).0 == STATUS_SUCCESS)
         } else {
-            0 // The driver never saw this file system come.
+            change.device.address // Zero where the driver never saw this file system come.
         };
         if device != 0 {
             call_hosted_pe(change.routine, &[device, u64::from(change.active != 0)]);
         }
-    }
-}
-
-unsafe fn project(ticket: u64, change: &Change) -> u64 {
-    let units = (change.name_units as usize).min(FILE_SYSTEM_NAME_MAX);
-    let device = match crate::hosted_driver_projection::create_foreign_device_projection(
-        change.device_type,
-        change.flags,
-        change.characteristics,
-        change.stack_size as u8,
-        &change.name[..units],
-        pool_alloc,
-        pool_free,
-    ) {
-        Ok(device) => device,
-        Err(_) => return 0,
-    };
-    // Root may own the storage also after a refusal, so a refused copy is not freed here.
-    match call(OP_BIND, ticket, device) {
-        (STATUS_SUCCESS, _) => device,
-        _ => 0,
     }
 }
 
@@ -198,29 +166,14 @@ unsafe fn serve(
     }
 }
 
-fn describe(
+unsafe fn describe(
     domain: HostedDomainIdentity,
     event: nt_io_manager::FileSystemNotification,
 ) -> Result<Change, nt_status::NtStatus> {
-    let io = io_manager_mut();
-    let device = io.device(event.device).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
-    let driver = io.driver(device.driver_id).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
-    let path = driver.name.to_units();
-    let mut name = [0; FILE_SYSTEM_NAME_MAX];
-    let units = path.len();
-    name.get_mut(..units)
-        .ok_or(nt_status::NtStatus::OBJECT_NAME_INVALID)?
-        .copy_from_slice(&path);
     Ok(Change {
         routine: event.routine,
-        device: io.hosted_device_address_by_identity(domain, event.device).unwrap_or(0),
         active: u32::from(event.active),
-        device_type: device.device_type.0,
-        flags: device.flags.bits(),
-        characteristics: device.characteristics.bits(),
-        stack_size: u32::from(device.stack_size),
-        name_units: units as u32,
-        name,
+        device: ForeignDevice::describe(domain, event.device)?,
     })
 }
 

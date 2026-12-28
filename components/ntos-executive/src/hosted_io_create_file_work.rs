@@ -475,6 +475,7 @@ impl Work {
                 self.route, self.dispatch, self.reply, self.token,
             ).unwrap_or(false);
         }
+        if let Some(mounting) = self.captured.mounting.as_ref() { return mounting.answered(); }
         if self.reply_completion.is_some() || self.delivery.is_none() { return true; }
         match self.delivery.as_ref().unwrap().phase() {
             Phase::Prepared | Phase::Terminal | Phase::Aborted => true,
@@ -483,6 +484,15 @@ impl Work {
                 .is_some_and(|irp| completed_irp_exact(irp.raw()).is_some()),
             _ => false,
         }
+    }
+
+    /// The volume this file is on was offered to the file systems: go on with their answer.
+    unsafe fn name_target(&mut self) -> Result<(), u32> {
+        let Some(mounting) = self.captured.mounting.take() else { return Ok(()) };
+        let (device_id, relative_name) = mounting.resolve().expect("the search has ended")?;
+        self.captured.device_id = device_id;
+        self.captured.relative_name = relative_name;
+        Ok(())
     }
 
     unsafe fn prepare(&mut self) -> Result<(), u32> {
@@ -895,7 +905,10 @@ impl Work {
                 self.reply_completion = Some(IoCreateFileReply::Rejected { status });
                 return Ok(false);
             }
-            if let Err(status) = self.prepare() {
+            if self.captured.mounting.as_ref().is_some_and(|mounting| !mounting.answered()) {
+                return Ok(false);
+            }
+            if let Err(status) = self.name_target().and_then(|()| self.prepare()) {
                 self.preentry_failure = Some(status);
                 self.rollback_unpublished()?;
                 self.reply_completion = Some(IoCreateFileReply::Rejected { status });

@@ -46,6 +46,21 @@ mod requestor_header_tests {
         assert_eq!(read_wdm_irp_requestor(&packet), Ok((0x6000, 1)));
     }
 
+    /// A driver may write its result through `UserIosb`: NT never sends it a packet without one.
+    #[test]
+    fn a_packet_can_receive_its_own_result() {
+        let address = 0x1_0000u64;
+        let mut packet = [0u8; WDM_X64_IRP_SIZE];
+        packet[0x50..0x58].copy_from_slice(&0x7000u64.to_le_bytes());
+        write_wdm_irp_own_status_block(&mut packet, address).unwrap();
+        let word = |offset: usize| u64::from_le_bytes(packet[offset..offset + 8].try_into().unwrap());
+        assert_eq!(word(0x48), address + WDM_X64_IRP_IO_STATUS_OFFSET as u64);
+        assert_eq!(word(0x50), 0x7000, "the completion event is not touched");
+        assert!(write_wdm_irp_own_status_block(&mut packet, 0).is_err());
+        assert!(write_wdm_irp_own_status_block(&mut packet, u64::MAX).is_err());
+        assert!(write_wdm_irp_own_status_block(&mut packet[..0x40], address).is_err());
+    }
+
     #[test]
     fn newly_built_caller_packet_publishes_authenticated_attached_apc_environment() {
         let mut packet = alloc::vec![0u8; WDM_X64_IRP_SIZE + WDM_X64_IO_STACK_LOCATION_SIZE];
@@ -68,6 +83,8 @@ mod requestor_header_tests {
     }
 }
 pub const WDM_X64_IO_STACK_LOCATION_SIZE: usize = 0x48;
+/// `IRP.IoStatus`, an `IO_STATUS_BLOCK`.
+pub const WDM_X64_IRP_IO_STATUS_OFFSET: usize = 0x30;
 
 pub const WDM_X64_IO_TYPE_DRIVER: i16 = 4;
 pub const WDM_X64_IO_TYPE_DEVICE: i16 = 3;
@@ -626,6 +643,22 @@ pub fn initialize_wdm_irp_thread_list(
         .ok_or(WdmLayoutError::InvalidField)?;
     put_u64(bytes, 0x20, entry);
     put_u64(bytes, 0x28, entry);
+    Ok(())
+}
+
+/// Let `UserIosb` name the packet's own `IoStatus`, as NT does for a request whose sender waits
+/// for it and then reads the result from the packet (`NtQueryInformationFile`,
+/// `NtQueryVolumeInformationFile`). A driver may then write through either.
+pub fn write_wdm_irp_own_status_block(
+    bytes: &mut [u8],
+    irp_address: u64,
+) -> Result<(), WdmLayoutError> {
+    require(bytes, WDM_X64_IRP_SIZE)?;
+    let status_block = irp_address
+        .checked_add(WDM_X64_IRP_IO_STATUS_OFFSET as u64)
+        .filter(|_| irp_address != 0)
+        .ok_or(WdmLayoutError::InvalidField)?;
+    put_u64(bytes, 0x48, status_block);
     Ok(())
 }
 

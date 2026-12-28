@@ -19,14 +19,31 @@ pub(super) fn resolve_absolute_name(
     case_insensitive: bool,
     name_use: DeviceNameUse,
 ) -> Result<(u64, Vec<u16>), u32> {
-    let (object_id, relative_name) = unsafe {
+    match resolve_named_file(name, case_insensitive, name_use)? {
+        NamedFile::Device(device_id, relative_name) => Ok((device_id, relative_name)),
+        // This caller cannot wait: the open goes to an owner that can.
+        NamedFile::Mounting(_) => Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32),
+    }
+}
+
+fn resolve_named_file(
+    name: &[u16],
+    case_insensitive: bool,
+    name_use: DeviceNameUse,
+) -> Result<NamedFile, u32> {
+    let (device_object, remaining_name) = unsafe {
         crate::object_manager_resolve_file_target_owned(name, case_insensitive)
     }
     .map_err(|status| status.raw() as u32)?;
-    from_resolved_file_target(nt_object_client::FilePathTarget {
-        device_object: object_id,
-        remaining_name: relative_name,
-    }, name_use)
+    from_resolved_file_target(
+        nt_object_client::FilePathTarget { device_object, remaining_name }, name_use)
+}
+
+/// Where a name leads.
+pub(crate) enum NamedFile {
+    Device(u64, Vec<u16>),
+    /// To a volume that is being offered to the file systems.
+    Mounting(VolumeNameWait),
 }
 
 /// Map a terminal Object Manager target to the live registered Device without repeating its
@@ -34,19 +51,25 @@ pub(super) fn resolve_absolute_name(
 pub(super) fn from_resolved_file_target(
     target: nt_object_client::FilePathTarget,
     name_use: DeviceNameUse,
-) -> Result<(u64, Vec<u16>), u32> {
+) -> Result<NamedFile, u32> {
     let io = unsafe { io_manager_mut() };
     let named = io.device_id_by_object_id(target.device_object)
         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND as u32)?;
+    if io.needs_mount(named, &target.remaining_name, name_use) {
+        return unsafe { VolumeNameWait::begin(named, target.remaining_name, name_use) }
+            .map(NamedFile::Mounting);
+    }
     let device_id = io.named_device_target(named, &target.remaining_name, name_use);
-    Ok((device_id.raw(), target.remaining_name))
+    Ok(NamedFile::Device(device_id.raw(), target.remaining_name))
 }
 
 pub(super) struct CapturedCreate {
     pub origin: crate::mounted_provider_open_trace::CreateOrigin,
     pub caller: nt_process::native_handle::NativeHandleCaller,
     pub request: nt_io_manager::io_create_file::OwnedIoCreateFileRequest,
+    /// The volume itself while `mounting` waits for its file system.
     pub device_id: u64,
+    pub mounting: Option<VolumeNameWait>,
     pub related_file_id: Option<u64>,
     pub related_file: Option<crate::driver_launch::hosted_file_capture::Capture>,
     pub relative_name: Vec<u16>,
@@ -109,11 +132,17 @@ fn resolve_request(
     request: nt_io_manager::io_create_file::OwnedIoCreateFileRequest,
 ) -> Result<CapturedCreate, u32> {
     let case_insensitive = request.object_attributes & 0x40 != 0;
+    let mut mounting = None;
     let (device_id, related_file_id, related_file, relative_name) = if request.root_directory == 0 {
-        let (device_id, relative_name) = resolve_absolute_name(
-            &request.name, case_insensitive,
-            DeviceNameUse::Open { desired_access: request.desired_access })?;
-        (device_id, None, None, relative_name)
+        let name_use = DeviceNameUse::Open { desired_access: request.desired_access };
+        match resolve_named_file(&request.name, case_insensitive, name_use)? {
+            NamedFile::Device(device_id, relative_name) => (device_id, None, None, relative_name),
+            NamedFile::Mounting(wait) => {
+                let volume = wait.volume();
+                mounting = Some(wait);
+                (volume, None, None, Vec::new())
+            }
+        }
     } else {
         let (file_id, device_id) = unsafe {
             crate::service_sec_image::with_provider_process_manager(|pm| {
@@ -131,6 +160,7 @@ fn resolve_request(
         caller,
         request,
         device_id,
+        mounting,
         related_file_id,
         related_file,
         relative_name,

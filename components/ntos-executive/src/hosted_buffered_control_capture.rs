@@ -1,7 +1,7 @@
 //! Exact source ownership for a buffered lower device-control IRP.
 //!
 //! Class drivers can allocate their own IRP and SystemBuffer, then send it to a
-//! foreign PDO. Neither source pointer is meaningful in the provider domain. The IRP may name
+//! foreign PDO; a filter or partition driver passes on the IRP it was sent. Neither source pointer is meaningful in the provider domain. The IRP may name
 //! a File the source opened; the provider gets its own FILE_OBJECT for it.
 
 use super::*;
@@ -70,7 +70,7 @@ impl CapturedBufferedControl {
     pub(super) fn request(&self) -> BufferedControlRequest { self.request }
     pub(super) fn input(&self) -> &[u8] { &self.input }
     pub(super) fn completion_finished(&self) -> bool {
-        hosted_source_irp_ledger::deferred_free_requested(self.source)
+        hosted_file_forward_source::completion_finished(self.source, self.allocation)
     }
     pub(super) fn validate(&self) -> Result<(), CaptureError> {
         if !self.pinned
@@ -213,10 +213,6 @@ pub(super) unsafe fn capture(
     let domain: HostedDomainIdentity = instance_domain_identity(inst).ok_or(CaptureError::InvalidCaller)?;
     let (ticket, allocation) = hosted_source_irp_ledger::pin(index, domain, source_address)
         .ok_or(CaptureError::InvalidSource)?;
-    if allocation.owner != nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedDriver(index) {
-        assert!(hosted_source_irp_ledger::unpin(ticket), "wrong-owner buffered control rollback");
-        return Err(CaptureError::InvalidSource);
-    }
     let result = (|| {
         let memory = SourcePoolMemory::new(inst).ok_or(CaptureError::InvalidSource)?;
         let irp = memory.read_value::<Irp>(source_address).ok_or(CaptureError::InvalidSource)?;

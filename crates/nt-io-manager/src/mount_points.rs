@@ -8,6 +8,11 @@ pub const MOUNT_MANAGER_DEVICE: &str = r"\Device\MountPointManager";
 /// `CTL_CODE(MOUNTMGRCONTROLTYPE, 0, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)`.
 pub const IOCTL_MOUNTMGR_CREATE_POINT: u32 = 0x006D_C000;
 
+/// `CTL_CODE(MOUNTMGRCONTROLTYPE, 5, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)`.
+/// From then on the mount manager gives every volume without a drive letter one. It takes no
+/// input and has no output.
+pub const IOCTL_MOUNTMGR_AUTO_DL_ASSIGNMENTS: u32 = 0x006D_C014;
+
 const HEADER_LEN: usize = 8;
 
 /// A `MOUNTMGR_CREATE_POINT_INPUT` that gives `device` the drive letter `letter`. `None` for

@@ -166,6 +166,18 @@ impl<P> IoManager<P> {
             .map(|row| (row.pointer.device_id(), row.low_priority))
     }
 
+    /// The file systems of a class in the order in which a volume is offered to them.
+    pub fn registered_file_system_pointers(
+        &self,
+        class: FileSystemClass,
+    ) -> impl Iterator<Item = HostedDevicePointerRegistration> + '_ {
+        self.hosted_file_systems
+            .rows
+            .iter()
+            .filter(move |row| row.class == class)
+            .map(|row| row.pointer)
+    }
+
     pub fn file_system_registration_operations(&self) -> u64 {
         self.hosted_file_systems.operations
     }
