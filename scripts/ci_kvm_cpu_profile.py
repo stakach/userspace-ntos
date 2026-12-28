@@ -25,6 +25,8 @@ REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
 KERNEL_START = 1 << 63
 # No stack holds more than this many bytes.
 STACK_BYTES = 1 << 20
+# A return address lies this close to the sampled instruction, in the same program.
+PROGRAM_BYTES = 1 << 25
 
 
 def parse_registers(text):
@@ -35,13 +37,37 @@ def parse_registers(text):
     return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "RBP", "CR3")), found["HLT"][1] == "1")
 
 
-def call_chain(pointer, frame, stack):
-    """The return addresses outwards from the frame at `frame`, given the words from `pointer` up.
+def innermost_frame(pointer, frame, stack, code):
+    """The first intact frame, from `frame` up, or from `pointer` up if `frame` holds none.
+
+    The guest runs on between the registers and the stack, so the innermost functions can have
+    returned. The frames further out are still there. A frame is intact when it holds a return
+    address into the program and leads to another such frame, or is the last one.
+    """
+    def intact(index):
+        return (0 <= index and index + 1 < len(stack)
+                and abs(stack[index + 1] - code) < PROGRAM_BYTES)
+
+    def linked(index):
+        if not intact(index):
+            return False
+        outer = stack[index]
+        return outer == 0 or (outer % 8 == 0 and outer >= pointer + 8 * index + 16
+                              and intact((outer - pointer) // 8))
+
+    if frame % 8 == 0 and linked((frame - pointer) // 8):
+        return frame
+    return next((pointer + 8 * index for index in range(len(stack)) if linked(index)), 0)
+
+
+def call_chain(pointer, frame, stack, code):
+    """The return addresses outwards from `frame`, given the words from `pointer` up.
 
     The executive and its drivers keep frame pointers: each frame holds the caller's, then the
-    return address.
+    return address. `code` is the sampled instruction.
     """
     chain, floor = [], pointer
+    frame = innermost_frame(pointer, frame, stack, code)
     while frame >= floor and frame % 8 == 0 and (index := (frame - pointer) // 8) + 1 < len(stack):
         chain.append(stack[index + 1])
         floor, frame = frame + 16, stack[index]
@@ -76,7 +102,7 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             rip, pointer, frame, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
             if not halted and rip < KERNEL_START:
-                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer)))
+                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer), rip))
             print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 

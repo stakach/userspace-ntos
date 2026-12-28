@@ -67,18 +67,31 @@ class CpuProfileTests(unittest.TestCase):
     def test_a_call_chain_follows_the_frame_pointers_up_the_stack(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer frame.
         stack = [7, 8, 0x1028, 0x2005, 9, 0, 0x1016]
-        self.assertEqual(call_chain(0x1000, 0x1010, stack), [0x2005, 0x1016])
-        self.assertEqual(call_chain(0x1000, 0, stack), [])  # no frame
-        self.assertEqual(call_chain(0x1000, 0x1010, [7, 8, 0x1010, 0x2005]), [0x2005])  # a loop
+        self.assertEqual(call_chain(0x1000, 0x1010, stack, 0x2000), [0x2005, 0x1016])
+        self.assertEqual(call_chain(0x1000, 0, stack[:2], 0x2000), [])  # no frame
+        self.assertEqual(call_chain(0x1000, 0x1010, [1 << 40, 1 << 40, 0x1010, 0x2005], 0x2000),
+                         [])  # a loop
+
+    def test_a_stale_frame_pointer_does_not_lose_the_outer_calls(self):
+        # The guest runs on between the registers and the stack. The innermost function has
+        # returned by then, and its frame holds other data. The outer frames are still there.
+        code = 0x10000400000
+        stack = [5, 0xbad, 0x7777, 9, 0x1040, code + 0x20, 3, 4, 0x1060, code + 0x10,
+                 1, 2, 0, code + 0x5]
+        chain = [code + 0x20, code + 0x10, code + 0x5]
+        for frame in (0x1000, 0x1010, 0x9000, 0x1003):
+            self.assertEqual(call_chain(0x1000, frame, stack, code + 0x99), chain, hex(frame))
+        self.assertEqual(call_chain(0x1000, 0x1040, stack, code + 0x99), chain[1:])
+        self.assertEqual(call_chain(0x1000, 0, [5, 6, 7, 8], code + 0x99), [])
 
     def test_the_calls_are_sampled_and_counted_with_their_callers(self):
-        output, qemu = io.StringIO(), FakeQemu(1, stack=[0x10006ffe010, 0x2005, 0, 0x1016])
+        output, qemu = io.StringIO(), FakeQemu(1, stack=[0x10006ffe010, 0x100005b2005, 0, 0x100005b1016])
         qemu.answers = [answer.replace(b"RBP=0000000000000000", b"RBP=0000010006ffe000")
                         for answer in qemu.answers]
         with self.assertRaises(EOFError):
             sample_boot(qemu, output, 50, clock=lambda: 7.0, sleep=lambda _: None)
-        self.assertEqual(output.getvalue(), "# boot\n0.000 100005bf100 7db73000 0 2005,1016\n")
-        executive = Symbols("1000 T outer\n2000 T middle\n100005bf000 T leaf\n")
+        self.assertEqual(output.getvalue(), "# boot\n0.000 100005bf100 7db73000 0 100005b2005,100005b1016\n")
+        executive = Symbols("100005b1000 T outer\n100005b2000 T middle\n100005bf000 T leaf\n")
         text = "\n".join(report(output.getvalue().splitlines(), Symbols(""), executive))
         called = text.split("with everything they called:")[1]
         for name in ("outer", "middle", "leaf"):
