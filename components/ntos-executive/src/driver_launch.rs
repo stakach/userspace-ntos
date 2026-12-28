@@ -725,6 +725,8 @@ mod native_disk_relation;
 pub(crate) mod system_shutdown;
 #[path = "hosted_lane_window.rs"]
 mod hosted_lane_window;
+#[path = "hosted_small_payloads.rs"]
+mod hosted_small_payloads;
 #[path = "root_device_control.rs"]
 mod root_device_control;
 #[path = "hosted_volume_mount.rs"]
@@ -1744,8 +1746,12 @@ pub const SH_WORK_QUEUE_ARENA_BYTES: u64 = 0x20 + SH_WORK_QUEUE_CAPACITY * SH_WO
 type SharedWorkQueueAdmission =
     nt_component_suspension::HostedWorkQueueAdmission<{ SH_WORK_QUEUE_CAPACITY as usize }>;
 pub const SH_WORK_QUEUE_ADMISSION: u64 = SH_WORK_QUEUE_BASE + SH_WORK_QUEUE_ARENA_BYTES;
-pub const SH_DMA_ALLOC_RECORDS: u64 =
-    SH_WORK_QUEUE_ADMISSION + core::mem::size_of::<SharedWorkQueueAdmission>() as u64; // out: [logical,len,va] allocation records
+/// in/out: the running request's small input and output, see [`hosted_small_payloads`].
+pub const SH_SMALL_PAYLOADS: u64 = align_up_u64(
+    SH_WORK_QUEUE_ADMISSION + core::mem::size_of::<SharedWorkQueueAdmission>() as u64,
+    16,
+);
+pub const SH_DMA_ALLOC_RECORDS: u64 = SH_SMALL_PAYLOADS + hosted_small_payloads::BYTES; // out: [logical,len,va] allocation records
 pub const SH_DMA_ALLOC_RECORD_LIMIT: u64 = SH_HANDOFF_ARENA_LIMIT;
 const _: () = assert!(SH_DMA_ALLOC_RECORDS > SH_HOSTED_CURRENT_IRQL);
 const _: () = assert!(SH_VIDEO_HW_START_IO_CALLS + 8 <= SH_HANDOFF_ARENA_BASE);
@@ -2767,27 +2773,26 @@ unsafe fn trace_hosted_hal_translate_bus_address(
     print_str(b"\n");
 }
 
-unsafe fn pool_push_request_bytes(
-    transfer_id: u64,
-    src: u64,
-    source_offset: u64,
-    destination_offset: u64,
-    len: u64,
-) -> bool {
+/// Publish a request's visible output, once for each dispatch: with the answer if it is small,
+/// otherwise in parts through the argument page.
+unsafe fn pool_push_request_bytes(transfer_id: u64, src: u64, len: u64) -> bool {
+    if hosted_small_payloads::leave_output(hosted_lane_window::component_window(), src, len) {
+        return true;
+    }
     let arg = hosted_lane_window::component_arg();
     let mut copied = 0u64;
     while copied < len {
         let chunk = (len - copied).min(FSD_ARG_BYTES);
         let mut index = 0u64;
         while index < chunk {
-            let byte = read_volatile((src + source_offset + copied + index) as *const u8);
+            let byte = read_volatile((src + copied + index) as *const u8);
             write_volatile((arg + index) as *mut u8, byte);
             index += 1;
         }
         let (_, status, _, _, _) = call_on4(
             (FSD_SERVICE_PUSH_IRP_OUTPUT_LABEL << 12) | 3,
             transfer_id,
-            destination_offset + copied,
+            copied,
             chunk,
             0,
         );
@@ -3676,7 +3681,7 @@ unsafe fn copy_pending_irp_completion(
                 return (0xC000_000Du32 as i32, 0);
             }
             if let Some(source) = source {
-                if !pool_push_request_bytes(canonical_irp_id, source, 0, 0, capacity) {
+                if !pool_push_request_bytes(canonical_irp_id, source, capacity) {
                     pending_irp_owner_state(node).store(state, Ordering::Release);
                     return (0xC000_0001u32 as i32, 0); // STATUS_UNSUCCESSFUL
                 }
@@ -69352,6 +69357,49 @@ unsafe fn active_hosted_irp_transfer_mut(
 }
 
 
+/// Let the small payloads of the bound transfer travel with its request. What travels counts as
+/// transferred, so the driver cannot ask for it again.
+unsafe fn stage_small_payloads(
+    shared_va: u64,
+    transfer_id: u64,
+    request: Option<&IrpDispatchRequest>,
+) -> Result<(), nt_status::NtStatus> {
+    let active = active_hosted_irp_transfer_mut(shared_va, transfer_id)
+        .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
+    let (input, seed) = match request {
+        Some(request) => (active.banks.input(), nt_io_abi::initial_output_required(
+            request.major, request.ioctl_code, request.output_len,
+        ).then(|| active.banks.output())),
+        // A control has no payload of its own, but its answer can carry an output.
+        None => (&[][..], None),
+    };
+    let staged = hosted_small_payloads::stage(shared_va, input, seed);
+    for (staged, cursor) in [
+        (staged.input, &mut active.input_cursor),
+        (staged.seed, &mut active.output_seed_cursor),
+    ] {
+        if staged {
+            cursor.claim(0, cursor.total(), hosted_small_payloads::CAPACITY as u64)
+                .map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take the small output that came with a completed answer. False means that the driver left
+/// one that this request cannot have.
+unsafe fn collect_small_output(shared_va: u64, transfer_id: u64) -> bool {
+    let Some(active) = active_hosted_irp_transfer_mut(shared_va, transfer_id) else {
+        return false;
+    };
+    match hosted_small_payloads::collect_output(shared_va, active.banks.output_mut()) {
+        Ok(0) => true,
+        Ok(bytes) => active.output_cursor
+            .claim(0, bytes as u64, hosted_small_payloads::CAPACITY as u64).is_ok(),
+        Err(()) => false,
+    }
+}
+
 /// The thread whose request the lane is running, with the process it is attached to.
 pub(crate) unsafe fn lane_requestor(
     ch: &crate::spawn_hosts::PumpChannel,
@@ -82745,6 +82793,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             status: nt_status::NtStatus(STATUS_INVALID_PARAMETER),
         });
     }
+    if let Err(status) = stage_small_payloads(sh, canonical_irp_id, dispatch_request.as_ref()) {
+        return Some(HostedIrpTransportResult::NotDispatched { status });
+    }
     write_volatile((sh + SH_ACTIVE_IRP) as *mut u64, 0);
     write_volatile((sh + SH_ACTIVE_IOSL) as *mut u64, 0);
     write_volatile((sh + SH_ACTIVE_DATA) as *mut u64, 0);
@@ -83040,7 +83091,7 @@ impl FileIrpPumpContinuation {
             class_hook_control, connect_ack_control, ordinary_worker, measure_rpc, pump_started,
             trace_dispatch, ready_for_child: _, child_step: _,
         } = self;
-        let pr = match pump {
+        let mut pr = match pump {
             Some(component_scheduler::HostedPumpRestore::Restored(pr)) => pr,
             _ => panic!("native File finish requires restored pump"),
         };
@@ -83062,6 +83113,12 @@ impl FileIrpPumpContinuation {
             ((u64::from(pr.completed)) << 32) | (pr.status as u32 as u64));
     }
     let guarded_abort = FSD_BUGCHECKS.load(Ordering::Relaxed) != bugchecks_before;
+    if pr.completed && !guarded_abort
+        && !collect_small_output(sh, canonical_irp_id)
+    {
+        pr.status = nt_status::NtStatus::UNSUCCESSFUL.raw();
+        write_volatile((sh + SH_REQ_INFO) as *mut u64, 0);
+    }
     if let Some(selection) = class_selection.as_ref() {
         hosted_class_irp_lane::finish(dispatch_index, selection, pr.completed && !guarded_abort);
         if (class_hook_control || connect_ack_control) && major == FSD_DISPATCH_ACK_COMPLETION
