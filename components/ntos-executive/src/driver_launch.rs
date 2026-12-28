@@ -45456,6 +45456,7 @@ impl PendingDriverOperation {
             Self::Load(DriverLoad::RootTurn(pending)) => Self::settle_load(pending.resume()),
             Self::Load(DriverLoad::Pending(pending)) => Self::settle_load(pending.resume()),
             Self::Unload(DriverUnload::RootTurn(pending)) => Self::settle_unload(pending.resume()),
+            Self::Unload(DriverUnload::Stopping(finish)) => Self::settle_unload(finish.stop()),
             Self::Load(DriverLoad::Kept(pending)) if !pending.kept.is_wall() =>
                 Self::settle_load(pending.fence_once()),
             Self::Unload(DriverUnload::Kept(pending)) if !pending.kept.is_wall() =>
@@ -80791,6 +80792,8 @@ pub(crate) enum DriverUnload {
     /// Manager stays `UnloadRequested`; the caller's service keeps [`PendingDriverUnload`].
     Kept(PendingDriverUnload),
     RootTurn(PendingDriverUnloadRoot),
+    /// `DriverUnload` returned; the driver's work item workers have not all ended.
+    Stopping(DriverUnloadFinish),
 }
 
 #[must_use = "retain the entered DriverUnload pump until it returns"]
@@ -80805,7 +80808,7 @@ impl PendingDriverUnloadRoot {
         let Self { turn, finish } = self;
         match turn.resume() {
             RootTurnProgress::Finished(pr) | RootTurnProgress::Fenced(pr) =>
-                DriverUnload::Done(finish.after_callback(pr)),
+                finish.after_callback(pr),
             RootTurnProgress::Pending(turn) => DriverUnload::RootTurn(Self { turn, finish }),
         }
     }
@@ -80822,7 +80825,7 @@ impl PendingDriverUnload {
         let Self { kept, finish } = self;
         match kept.fence() {
             component_scheduler::service_continuation::KeptFence::Result(pr) =>
-                DriverUnload::Done(finish.after_callback(pr)),
+                finish.after_callback(pr),
             component_scheduler::service_continuation::KeptFence::Walled(kept) =>
                 DriverUnload::Kept(Self { kept, finish }),
         }
@@ -80841,6 +80844,15 @@ impl DriverUnloadFinish {
     /// Finish the stop once `DriverUnload` has really returned (or walled).
     pub(crate) unsafe fn after_callback(
         self, pr: crate::spawn_hosts::PumpResult,
+    ) -> DriverUnload {
+        match self.callback_returned(pr) {
+            Ok(()) => self.stop(),
+            Err(status) => DriverUnload::Done(Err(status)),
+        }
+    }
+
+    unsafe fn callback_returned(
+        self, pr: crate::spawn_hosts::PumpResult,
     ) -> Result<(), nt_status::NtStatus> {
         let returned = if pr.completed {
             nt_status::NtStatus(pr.status).to_result()
@@ -80851,18 +80863,25 @@ impl DriverUnloadFinish {
             register_instance_ready(self.index, false);
             return Err(status);
         }
-        io_manager_mut().complete_driver_unload_callback(DriverId(self.driver_id))?;
-        self.records()
+        io_manager_mut().complete_driver_unload_callback(DriverId(self.driver_id))
     }
 
-    unsafe fn records(self) -> Result<(), nt_status::NtStatus> {
-        io_manager_mut().can_finish_driver_unload(DriverId(self.driver_id))?;
-        if !hosted_driver_device_lifetime_quiesced(self.index, self.driver_id, self.domain)
-            || !hosted_driver_runtime_quiesced(self.index)
-        {
-            return Err(nt_status::NtStatus::DEVICE_BUSY);
+    /// Give up the driver. One that still has devices stays, and so do its workers.
+    pub(crate) unsafe fn stop(self) -> DriverUnload {
+        if let Err(status) = io_manager_mut().can_finish_driver_unload(DriverId(self.driver_id)) {
+            return DriverUnload::Done(Err(status));
         }
-        clear_instance(self.index)
+        if !hosted_driver_device_lifetime_quiesced(self.index, self.driver_id, self.domain) {
+            return DriverUnload::Done(Err(nt_status::NtStatus::DEVICE_BUSY));
+        }
+        if !hosted_work_item_workers::stop(self.index, self.domain) {
+            return DriverUnload::Stopping(self);
+        }
+        DriverUnload::Done(if hosted_driver_runtime_quiesced(self.index) {
+            clear_instance(self.index)
+        } else {
+            Err(nt_status::NtStatus::DEVICE_BUSY)
+        })
     }
 }
 
@@ -80921,7 +80940,7 @@ unsafe fn begin_driver_unload_inner(
                 }
                 Ok(component_scheduler::service_continuation::ServicePump::Finished(pr)
                     | component_scheduler::service_continuation::ServicePump::Fenced(pr)) =>
-                    Ok(DriverUnload::Done(finish.after_callback(pr))),
+                    Ok(finish.after_callback(pr)),
                 Ok(component_scheduler::service_continuation::ServicePump::Kept(kept)) =>
                     Ok(DriverUnload::Kept(PendingDriverUnload { kept, finish })),
                 // NtUnloadDriver has no retained guest-reply owner for a root turn yet.
@@ -80934,7 +80953,7 @@ unsafe fn begin_driver_unload_inner(
             // routine ran partially. Keep the exact canonical unload owner as a barrier.
             Err(nt_status::NtStatus::DEVICE_BUSY)
         }
-        nt_io_manager::DriverUnloadState::UnloadCallbackReturned => Ok(DriverUnload::Done(finish.records())),
+        nt_io_manager::DriverUnloadState::UnloadCallbackReturned => Ok(finish.stop()),
         nt_io_manager::DriverUnloadState::Unloaded => {
             Err(nt_status::NtStatus::OBJECT_NAME_NOT_FOUND)
         }

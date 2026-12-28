@@ -20,6 +20,17 @@ pub enum WorkItemWorkerStep {
     Wait,
 }
 
+/// How far the end of a domain's workers is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkItemWorkerStop {
+    /// No worker is left.
+    Ended,
+    /// A worker without an item must be woken, so that it asks again and is told to end.
+    Wake,
+    /// Every worker that is left runs a routine.
+    Wait,
+}
+
 struct Worker<T> {
     thread: u64,
     item: Option<T>,
@@ -28,6 +39,7 @@ struct Worker<T> {
 /// `T` is what root owes when the routine returns.
 pub struct WorkItemWorkers<T> {
     workers: Vec<Worker<T>>,
+    stopping: bool,
 }
 
 impl<T> Default for WorkItemWorkers<T> {
@@ -38,7 +50,23 @@ impl<T> Default for WorkItemWorkers<T> {
 
 impl<T> WorkItemWorkers<T> {
     pub const fn new() -> Self {
-        Self { workers: Vec::new() }
+        Self { workers: Vec::new(), stopping: false }
+    }
+
+    /// The driver is unloaded. Its items still run; a worker that finds none ends.
+    pub fn stop(&mut self) -> WorkItemWorkerStop {
+        self.stopping = true;
+        if self.workers.is_empty() {
+            WorkItemWorkerStop::Ended
+        } else if self.workers.iter().any(|worker| worker.item.is_none()) {
+            WorkItemWorkerStop::Wake
+        } else {
+            WorkItemWorkerStop::Wait
+        }
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping
     }
 
     pub fn step(&self) -> WorkItemWorkerStep {
@@ -145,6 +173,22 @@ mod tests {
         assert_eq!(workers.begin(1, 'b'), Err('b'));
         assert_eq!(workers.finish(1), Some('a'));
         assert_eq!(workers.finish(1), None);
+    }
+
+    #[test]
+    fn a_stop_waits_for_running_routines_and_ends_free_workers() {
+        let mut workers = WorkItemWorkers::new();
+        assert!(!workers.stopping());
+        assert!(workers.add(1) && workers.add(2));
+        workers.begin(1, 'a').unwrap();
+        assert_eq!(workers.stop(), WorkItemWorkerStop::Wake);
+        assert!(workers.stopping());
+        workers.retain_live(|thread| thread != 2);
+        assert_eq!(workers.stop(), WorkItemWorkerStop::Wait);
+        assert_eq!(workers.finish(1), Some('a'));
+        assert_eq!(workers.stop(), WorkItemWorkerStop::Wake);
+        workers.retain_live(|_| false);
+        assert_eq!(workers.stop(), WorkItemWorkerStop::Ended);
     }
 
     #[test]
