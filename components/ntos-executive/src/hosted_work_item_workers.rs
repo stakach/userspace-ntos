@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
-use nt_hosted_runtime::work_item_workers::{WorkItemWorkerStep, WorkItemWorkers};
+use nt_hosted_runtime::work_item_workers::{
+    WorkItemWorkerStep, WorkItemWorkerStop, WorkItemWorkers,
+};
 
 pub(super) const LABEL: u64 = 0x7FB;
 /// An item was published.
@@ -18,6 +20,8 @@ const NEXT: u64 = 2;
 const EVENT_VA: u64 = FSD_DATA_VADDR + FSD_DATA_WORK_ITEM_EVENT_OFF;
 const EVENT_BYTES: u64 = 24;
 const WORKER_THREAD_RETURNED_AT_BAD_IRQL: u32 = 0xE1;
+/// The answer that ends a worker of an unloaded driver.
+const STATUS_THREAD_IS_TERMINATING: i32 = 0xC000_004Bu32 as i32;
 
 unsafe fn request(operation: u64) -> (i32, u64, u64, u64) {
     let (_, status, routine, arg0, arg1) = call_on4_raw((LABEL << 12) | 4, operation, 0, 0, 0);
@@ -118,6 +122,42 @@ unsafe fn ensure_pool(
     Some(pool)
 }
 
+/// Wake one free worker. The event stays set for a worker that does not wait yet.
+unsafe fn wake_worker(instance: usize, inst: DriverInstance) {
+    if let Some(event) = component_to_exec_va_for_instance(instance, inst, EVENT_VA, EVENT_BYTES) {
+        kevent::kevent_set(event as *mut u8);
+        let _ = wake_hosted_driver_waiters_for_instance(instance, b"work-item");
+    }
+}
+
+/// `DriverUnload` returned and the driver has no device left: end its workers after the items it
+/// queued. True when none is left. Each worker that ends brings root back to ask again.
+pub(super) unsafe fn stop(instance_index: usize, domain: HostedDomainIdentity) -> bool {
+    let Some(inst) = instance(instance_index).filter(|inst| inst.exec_shared_va != 0) else {
+        return true;
+    };
+    let items = !inst.faulted
+        && hosted_work_queue_admission(inst.exec_shared_va).peek_ready().is_some();
+    let Some(pool) = pool(instance_index, domain) else {
+        if items { provide_worker(instance_index); }
+        return !items;
+    };
+    if pool.workers.retain_live(|thread| worker_is_live(instance_index, thread)) {
+        fail_driver(instance_index, STATUS_UNSUCCESSFUL, b"routine");
+    }
+    let step = pool.workers.stop();
+    if items {
+        provide_worker(instance_index);
+        return false;
+    }
+    match step {
+        WorkItemWorkerStop::Ended => pools().retain(|pool| pool.instance != instance_index),
+        WorkItemWorkerStop::Wake => wake_worker(instance_index, inst),
+        WorkItemWorkerStop::Wait => {}
+    }
+    step == WorkItemWorkerStop::Ended
+}
+
 /// See that a worker comes for the oldest waiting item of one driver.
 unsafe fn provide_worker(instance_index: usize) {
     let Some(inst) = instance(instance_index) else { return; };
@@ -130,14 +170,7 @@ unsafe fn provide_worker(instance_index: usize) {
     let Some(domain) = instance_domain_identity(inst) else { return; };
     let Some(pool) = ensure_pool(instance_index, inst, domain) else { return; };
     match pool.workers.step() {
-        WorkItemWorkerStep::Wake => {
-            if let Some(event) =
-                component_to_exec_va_for_instance(instance_index, inst, EVENT_VA, EVENT_BYTES)
-            {
-                kevent::kevent_set(event as *mut u8);
-                let _ = wake_hosted_driver_waiters_for_instance(instance_index, b"work-item");
-            }
-        }
+        WorkItemWorkerStep::Wake => wake_worker(instance_index, inst),
         WorkItemWorkerStep::Start => {
             if let Err(status) = start_worker(instance_index, inst, domain) {
                 static FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -248,6 +281,7 @@ unsafe fn next(
     }
     let item = match take_item(index, inst.exec_shared_va) {
         Ok(Some(item)) => item,
+        Ok(None) if workers.stopping() => return Err(STATUS_THREAD_IS_TERMINATING),
         Ok(None) => return Ok([0; 3]),
         Err(stage) => {
             fail_driver(index, STATUS_UNSUCCESSFUL, stage);
