@@ -260,7 +260,7 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
     let position = |name: &str| loop_body.stmts.iter().position(|statement|
         calls(statement).iter().any(|call| call == name))
         .unwrap_or_else(|| panic!("receive loop lacks {name}"));
-    let target = position("next_message");
+    let target = position("take_own_call");
     let timer = position("timer_work_pending");
     let yield_guard = position("scheduler_yield");
     let owner = position("receive_owner_for_retry");

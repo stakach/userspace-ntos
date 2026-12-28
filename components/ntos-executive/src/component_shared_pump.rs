@@ -1300,6 +1300,79 @@ unsafe fn own_call_takeable(ch: &PumpChannel, route: PeerRoute) -> bool {
         Ok(nt_component_suspension::InterimCallSelection::Adopt))
 }
 
+/// Take this pump's own next Call if one is held: resume the route's acknowledged service wait,
+/// then adopt an interim Call or hand over the completion. A refusal is a wall; None means that
+/// no Call of this route is held.
+#[inline(never)]
+unsafe fn take_own_call(ch: &PumpChannel, route: PeerRoute) -> Option<PumpMessage> {
+    trace_ps_create_receive(ch, b"resume-service", Some(route));
+    let resumed = {
+        let _stage = StageScope::enter(ch, Stage::RouteResume);
+        runtime::resume_service(route)
+    };
+    let resumed = match resumed {
+        Ok(resumed) => resumed,
+        Err(_) => {
+            crate::print_str(b"[pump-ingress] route resume failed\n");
+            return Some(PumpMessage::transport_wall());
+        }
+    };
+    trace_ps_create_receive(ch, b"route-next", Some(route));
+    let next_result = {
+        let _stage = StageScope::enter(ch, Stage::NextMessage);
+        runtime::next_message(route)
+    };
+    let next = match next_result {
+        Ok(next) => next,
+        Err(_) => {
+            crate::print_str(b"[pump-ingress] next-message failed\n");
+            return Some(PumpMessage::transport_wall());
+        }
+    };
+    if let Some((reply, message)) = next {
+        if PS_CREATE_RECEIVE_TRACE.load(Ordering::Relaxed) != 0 {
+            PS_CREATE_LAST_PARENT_INFO.store(message.info(), Ordering::Relaxed);
+            PS_CREATE_LAST_PARENT_OP.store(message.word(0).unwrap_or(0), Ordering::Relaxed);
+            PS_CREATE_PARENT_MESSAGES.fetch_add(1, Ordering::Relaxed);
+        }
+        trace_ps_create_event(b"parent-message", route, reply, message.info());
+        let completion = message.info() >> 12 == ch.dispatch_label;
+        if !completion && !resumed
+            && matches!(runtime::select_interim_call(route, reply),
+                Ok(nt_component_suspension::InterimCallSelection::Defer))
+        {
+            // The old service Call is ACKed, but an enclosing lane still owns execution.
+            // Keep both Calls and transfer this exact receive half to the File owner.
+            let wait = runtime::dispatch(route).ok().and_then(|dispatch| {
+                runtime::acknowledged_service_wait_identity(route, dispatch)
+                    .ok().flatten().map(|(old_reply, token)|
+                        crate::win32k_glue::ServiceWaitYield {
+                            route, dispatch, reply: old_reply, token,
+                        })
+            });
+            let Some(wait) = wait.filter(|_| ch.caps.nested_acknowledged_wait_yield)
+            else {
+                crate::print_str(b"[pump-ingress] nested ACKed wait has no retained owner\n");
+                return Some(PumpMessage::transport_wall());
+            };
+            return Some(PumpMessage::hosted_nested_acknowledged_wait_yield(wait));
+        }
+        {
+            let _stage = StageScope::enter(ch, Stage::CallAdoption);
+            if !completion && runtime::adopt(route, reply).is_err() {
+                crate::print_str(b"[pump-ingress] Call adoption failed\n");
+                return Some(PumpMessage::transport_wall());
+            }
+        }
+        let mut message = PumpMessage::from_received(message);
+        if !completion {
+            message.shared_reply = Some(reply);
+        }
+        return Some(message);
+    }
+    None
+}
+
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
     retain_busy: bool,
@@ -1503,72 +1576,10 @@ pub(super) unsafe fn receive(
                 return PumpMessage::transport_wall();
             }
         }
-        trace_ps_create_receive(ch, b"resume-service", Some(route));
-        let resumed = {
-            let _stage = StageScope::enter(ch, Stage::RouteResume);
-            runtime::resume_service(route)
-        };
-        let resumed = match resumed {
-            Ok(resumed) => resumed,
-            Err(_) => {
-                crate::print_str(b"[pump-ingress] route resume failed\n");
-                return PumpMessage::transport_wall();
-            }
-        };
-        trace_ps_create_receive(ch, b"route-next", Some(route));
         if observed_nested_file {
             trace_hook_nested_receive(50, ch, 1);
         }
-        let next_result = {
-            let _stage = StageScope::enter(ch, Stage::NextMessage);
-            runtime::next_message(route)
-        };
-        let next = match next_result {
-            Ok(next) => next,
-            Err(_) => {
-                crate::print_str(b"[pump-ingress] next-message failed\n");
-                return PumpMessage::transport_wall();
-            }
-        };
-        if let Some((reply, message)) = next {
-            if PS_CREATE_RECEIVE_TRACE.load(Ordering::Relaxed) != 0 {
-                PS_CREATE_LAST_PARENT_INFO.store(message.info(), Ordering::Relaxed);
-                PS_CREATE_LAST_PARENT_OP.store(message.word(0).unwrap_or(0), Ordering::Relaxed);
-                PS_CREATE_PARENT_MESSAGES.fetch_add(1, Ordering::Relaxed);
-            }
-            trace_ps_create_event(b"parent-message", route, reply, message.info());
-            let completion = message.info() >> 12 == ch.dispatch_label;
-            if !completion && !resumed
-                && matches!(runtime::select_interim_call(route, reply),
-                    Ok(nt_component_suspension::InterimCallSelection::Defer))
-            {
-                // The old service Call is ACKed, but an enclosing lane still owns execution.
-                // Keep both Calls and transfer this exact receive half to the File owner.
-                let wait = runtime::dispatch(route).ok().and_then(|dispatch| {
-                    runtime::acknowledged_service_wait_identity(route, dispatch)
-                        .ok().flatten().map(|(old_reply, token)|
-                            crate::win32k_glue::ServiceWaitYield {
-                                route, dispatch, reply: old_reply, token,
-                            })
-                });
-                let Some(wait) = wait.filter(|_| ch.caps.nested_acknowledged_wait_yield)
-                else {
-                    crate::print_str(b"[pump-ingress] nested ACKed wait has no retained owner\n");
-                    return PumpMessage::transport_wall();
-                };
-                return PumpMessage::hosted_nested_acknowledged_wait_yield(wait);
-            }
-            {
-                let _stage = StageScope::enter(ch, Stage::CallAdoption);
-                if !completion && runtime::adopt(route, reply).is_err() {
-                    crate::print_str(b"[pump-ingress] Call adoption failed\n");
-                    return PumpMessage::transport_wall();
-                }
-            }
-            let mut message = PumpMessage::from_received(message);
-            if !completion {
-                message.shared_reply = Some(reply);
-            }
+        if let Some(message) = take_own_call(ch, route) {
             return message;
         }
         trace_enclosed_ack_checkpoint(2, ch, route);
@@ -1787,6 +1798,13 @@ pub(super) unsafe fn receive(
                 );
                 trace_ps_create_receive(ch, b"call-arrival", Some(sender));
                 trace_ps_create_event(b"call-arrival", sender, reply, 0);
+                // This pass's root-wide work ran just before the Receive and runs again before
+                // the next one. The driver that called waits for nothing but its answer.
+                if sender == route && enclosed_wait.is_none() {
+                    if let Some(message) = take_own_call(ch, route) {
+                        return message;
+                    }
+                }
                 // The coordinator retains unrelated Calls for their exact source. Inspect only
                 // this invocation's stored arrival on the next pass.
             }

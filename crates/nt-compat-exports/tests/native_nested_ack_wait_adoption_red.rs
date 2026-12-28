@@ -27,8 +27,8 @@ const BACKEND_OWNER: &str = include_str!(
 #[test]
 fn held_nested_call_defers_before_interim_adoption() {
     let receive = PUMP
-        .split_once("unsafe fn receive(")
-        .expect("native shared receive")
+        .split_once("unsafe fn take_own_call(")
+        .expect("the pump's take of its own Call")
         .1;
     let next = receive
         .split_once("let next = match next_result")
