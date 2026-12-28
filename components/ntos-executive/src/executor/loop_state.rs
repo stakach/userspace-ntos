@@ -125,6 +125,8 @@ pub(super) struct Ingress {
     pub(super) receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate,
     /// A held child must retry its settlement before the old event reaches maintenance again.
     pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
+    /// The call of the current turn, until its answer is charged to the caller's quantum.
+    pub(super) served_call: Option<super::service_quantum::ServedCall>,
     /// The exact root-origin autonomous continuation while no ordinary event is admitted.
     /// The parked AddDevice turn, deleted by the later turn conversion.
     pub(super) parked_turns: ParkedTurns,

@@ -43,6 +43,7 @@ mod native_object_handle_flags;
 mod native_peb_state;
 mod native_priority_class;
 mod native_priority_by_class;
+mod thread_quantum;
 mod native_thread_priority;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
@@ -1087,6 +1088,8 @@ pub struct NtThread {
     quantum_reset: u8,
     /// Signed `KTHREAD.Quantum`, replenished from QuantumReset on a priority transition.
     quantum: i8,
+    /// Charged time that does not fill a clock interval yet.
+    quantum_charge_100ns: u64,
     /// Signed dynamic boost still outstanding in `KTHREAD.PriorityDecrement`.
     priority_decrement: i8,
     /// Signed `KTHREAD.Saturation`: zero, positive ceiling, or negative floor.

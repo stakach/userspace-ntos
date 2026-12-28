@@ -75,6 +75,7 @@ impl NtThread {
             base_priority,
             quantum_reset: 0,
             quantum: 0,
+            quantum_charge_100ns: 0,
             priority_decrement: 0,
             saturation: 0,
             ideal_processor: 0,

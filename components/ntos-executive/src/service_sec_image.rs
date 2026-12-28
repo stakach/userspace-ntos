@@ -63,6 +63,8 @@ mod loop_process_termination;
 mod loop_user_exception;
 #[path = "executor/maintenance.rs"]
 mod loop_maintenance;
+#[path = "executor/service_quantum.rs"]
+mod service_quantum;
 #[path = "executor/body.rs"]
 mod loop_body;
 #[path = "diag/post_loop.rs"]
@@ -12910,6 +12912,7 @@ pub(crate) unsafe fn service_sec_image(
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
+            served_call: None,
             parked_turns: ParkedTurns::new(executor::ParkedTurnPublisher::for_root(
                 &require_root(b"service-loop"),
             )),

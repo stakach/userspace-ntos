@@ -651,10 +651,10 @@ pub(crate) unsafe fn reply_receive(
     r2: u64,
     r3: u64,
 ) -> ReceiveOutcome {
-    reply_receive_waiting(reply_cptr, info, r0, r1, r2, r3, true, ReceiveScope::Isolated)
+    reply_receive_waiting(reply_cptr, info, r0, r1, r2, r3, || {}, true, ReceiveScope::Isolated)
 }
 
-/// `reply_receive`, then `receive_waiting`.
+/// `reply_receive`, then `receive_waiting`. `after_delivery` runs once the caller has its answer.
 pub(crate) unsafe fn reply_receive_waiting(
     reply_cptr: u64,
     info: u64,
@@ -662,10 +662,12 @@ pub(crate) unsafe fn reply_receive_waiting(
     r1: u64,
     r2: u64,
     r3: u64,
+    after_delivery: impl FnOnce(),
     blocking: bool,
     scope: ReceiveScope,
 ) -> ReceiveOutcome {
     let delivered = client_reply_on(reply_cptr, info, r0, r1, r2, r3);
+    if delivered { after_delivery(); }
     receive_after_reply(reply_cptr, delivered, blocking, scope)
 }
 
