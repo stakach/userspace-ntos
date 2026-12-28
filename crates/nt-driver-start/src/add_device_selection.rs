@@ -28,6 +28,16 @@ impl AddDeviceReadiness {
             Self::Ready
         }
     }
+
+    /// Classify a row whose function device is attached and whose upper filters are loaded. A
+    /// filter still inside an earlier call only delays the row (#1314).
+    pub fn for_loaded_filters(filter_busy: bool) -> Self {
+        if filter_busy {
+            Self::NotReady
+        } else {
+            Self::Ready
+        }
+    }
 }
 
 /// Rows whose next devnode waits for a bus driver to report its PDO.

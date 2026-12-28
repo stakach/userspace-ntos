@@ -67,7 +67,7 @@ static BANK_RETIRES:AtomicU64=AtomicU64::new(0);
 mod allocator { pub fn enter_durable()->(){} }
 mod nt_status {
     #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub struct NtStatus(pub u32);
-    impl NtStatus { pub const INSUFFICIENT_RESOURCES:Self=Self(0xc000009a); }
+    impl NtStatus { pub const INSUFFICIENT_RESOURCES:Self=Self(0xc000009a); pub fn raw(self)->u32 { self.0 } }
 }
 use nt_status::NtStatus;
 mod nt_pnp_manager {
@@ -142,6 +142,8 @@ mod hosted_add_device_rollback {
     }
 }
 fn initial_system_driver_caller()->(){}
+fn print_str(_:&[u8]){}
+fn print_hex(_:u32){}
 fn register_instance_ready(index:usize,value:bool){assert_eq!(index,2);assert!(value);inc(&READY);}
 struct AddDevicePumpContinuation { token:u64, child:bool, retry:bool, result:u64, owned:[u8;6544] }
 impl AddDevicePumpContinuation {
