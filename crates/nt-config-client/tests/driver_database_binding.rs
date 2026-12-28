@@ -105,7 +105,7 @@ fn released_ps2_ids_resolve_exact_driver_packages() {
         ("*PNP0F13", "{4D36E96F-E325-11CE-BFC1-08002BE10318}"),
     ] {
         let binding =
-            resolve_driver_database_binding(id, 7, |path| keys.get(path).cloned().ok_or(MISSING))
+            resolve_driver_database_binding(id, |path| keys.get(path).cloned().ok_or(MISSING))
                 .unwrap()
                 .unwrap();
         assert_eq!(binding.matched_id, id);
@@ -113,14 +113,14 @@ fn released_ps2_ids_resolve_exact_driver_packages() {
         assert_eq!(binding.class_guid, class);
     }
     assert_eq!(
-        resolve_driver_database_binding("*PNP9999", 7, |path| {
+        resolve_driver_database_binding("*PNP9999", |path| {
             keys.get(path).cloned().ok_or(MISSING)
         })
         .unwrap(),
         None
     );
     assert_eq!(
-        resolve_driver_database_binding(r"ACPI\PNP0303", 7, |path| {
+        resolve_driver_database_binding(r"ACPI\PNP0303", |path| {
             keys.get(path).cloned().ok_or(MISSING)
         })
         .unwrap(),
@@ -159,7 +159,7 @@ fn installed_driverless_configuration_is_a_valid_binding() {
     let configuration = format!(r"{}\Configurations\NO_DRV", package_path);
     keys.insert(configuration.clone(), key(&configuration, &[], &[]));
     let binding =
-        resolve_driver_database_binding(id, 7, |path| keys.get(path).cloned().ok_or(MISSING))
+        resolve_driver_database_binding(id, |path| keys.get(path).cloned().ok_or(MISSING))
             .unwrap()
             .unwrap();
     assert_eq!(binding.matched_id, id);
@@ -239,7 +239,7 @@ fn bound_service(packages: &[Package]) -> Option<String> {
     ] {
         keys.insert(snapshot.path.clone(), snapshot);
     }
-    resolve_driver_database_binding(id, 7, |path| keys.get(path).cloned().ok_or(MISSING))
+    resolve_driver_database_binding(id, |path| keys.get(path).cloned().ok_or(MISSING))
         .expect("competing packages are an ordinary choice")
         .and_then(|binding| binding.service_name)
 }
@@ -291,4 +291,21 @@ fn competing_packages_rank_by_score_then_date_then_version() {
         bound_service(&[unsigned, E1000E]).as_deref(),
         Some("e1000e")
     );
+}
+
+/// #1322: the caller decides which generations it admits, and all keys must share one.
+#[test]
+fn a_binding_is_read_from_one_generation() {
+    let id = "*PNP0303";
+    let read = |keys: &std::collections::BTreeMap<String, _>, moved: fn(&str) -> bool| {
+        resolve_driver_database_binding(id, |path| {
+            let mut key: nt_config_client::HiveKeySnapshot =
+                keys.get(path).cloned().ok_or(MISSING)?;
+            key.mount_generation = if moved(path) { 9 } else { 8 };
+            Ok(key)
+        })
+    };
+    let keys = fixture().into_iter().collect();
+    assert_eq!(read(&keys, |_| true).unwrap().unwrap().mount_generation, 9);
+    assert!(read(&keys, |path| path.ends_with("DriverPackages")).is_err());
 }

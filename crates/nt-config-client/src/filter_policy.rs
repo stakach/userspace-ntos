@@ -35,6 +35,23 @@ pub struct UpperFilterLaunchPlanSnapshot {
     pub bindings: Vec<DriverServiceBinding>,
 }
 
+impl UpperFilterLaunchPlanSnapshot {
+    /// Whether both plans attach the same filters. Another write to the SYSTEM hive gives a plan
+    /// a new generation without changing it.
+    pub fn selects_same_filters(&self, other: &Self) -> bool {
+        let Self { mount_generation: _, policy, bindings } = self;
+        let DeviceFilterPolicySnapshot {
+            mount_generation: _, class_guid, device_lower, class_lower, device_upper, class_upper,
+        } = policy;
+        *bindings == other.bindings
+            && *class_guid == other.policy.class_guid
+            && *device_lower == other.policy.device_lower
+            && *class_lower == other.policy.class_lower
+            && *device_upper == other.policy.device_upper
+            && *class_upper == other.policy.class_upper
+    }
+}
+
 fn value<'a>(key: &'a HiveKeySnapshot, name: &str) -> Option<&'a HiveValueSnapshot> {
     key.values
         .iter()
@@ -367,6 +384,24 @@ mod tests {
         assert_eq!(plan.policy.device_upper, ["DeviceUpper"]);
         assert_eq!(plan.policy.class_upper, ["ClassUpper"]);
         assert_eq!(plan.bindings.iter().map(|binding| binding.service_name.as_str()).collect::<Vec<_>>(), ["DeviceUpper", "ClassUpper"]);
+
+        // #1322: any other write to the hive moves the generation of the same plan.
+        let mut later = plan.clone();
+        later.mount_generation += 2;
+        later.policy.mount_generation += 2;
+        assert!(later.selects_same_filters(&plan));
+        for change in [
+            (|plan| plan.bindings.reverse()) as fn(&mut UpperFilterLaunchPlanSnapshot),
+            |plan| plan.policy.class_guid = None,
+            |plan| plan.policy.device_lower.push("More".into()),
+            |plan| plan.policy.class_lower.push("More".into()),
+            |plan| plan.policy.device_upper.clear(),
+            |plan| plan.policy.class_upper.clear(),
+        ] {
+            let mut changed = plan.clone();
+            change(&mut changed);
+            assert!(!changed.selects_same_filters(&plan));
+        }
     }
 
     #[test]
