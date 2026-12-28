@@ -109,7 +109,7 @@ fn routed_process_snapshot_retains_pending_file_reads_before_process_publication
     let worker_source = source("process_image_snapshot_work.rs");
     let mut worker = Audit::default();
     worker.visit_file(&worker_source);
-    for required in ["bind_pending", "terminal", "copy_fragment",
+    for required in ["bind_pending", "terminal", "copy_target", "copied",
         "acknowledge_completed_irp_strict", "acknowledge", "into_terminal"] {
         assert!(has(&worker, required),
             "routed process image snapshot must retain exact pending bytes through provider ACK: {required}");
