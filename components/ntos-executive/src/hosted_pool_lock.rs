@@ -6,11 +6,11 @@
 //! cannot release until root returns or hands it the processor. Root never yields or spins for
 //! it: a runnable holder gets a bounded number of exact one-shot dispatches, and any other holder
 //! is a no-effects refusal returned to the caller. Component threads may still wait: a root
-//! holder is running and never blocks while holding.
+//! holder is running and never blocks while holding, and for another thread's turn they ask root,
+//! because a yield does not reach a holder of lower priority.
 
 use super::*;
-use nt_hosted_runtime::{admit_root_pool_lock, release_hosted_pool_lock,
-    try_acquire_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
+use nt_hosted_runtime::{admit_root_pool_lock, release_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
     HOSTED_POOL_LOCK_FREE};
 
 static ROOT_BUSY: AtomicU64 = AtomicU64::new(0);
@@ -32,11 +32,11 @@ pub(super) unsafe fn component_pool_lock() -> ComponentPoolLockGuard {
     let stack_pointer: u64;
     core::arch::asm!("mov {}, rsp", out(reg) stack_pointer, options(nostack, nomem, preserves_flags));
     let holder = HostedPoolLockHolder::Component { stack_pointer };
-    while try_acquire_hosted_pool_lock(lock, holder).is_err() {
-        // Another hosted thread of this component, or root, owns the bounded allocator
-        // mutation. Yielding lets an equal-priority owner finish; a root owner is running.
-        crate::yield_now();
-    }
+    // Another hosted thread of this component, or root, owns the bounded allocator mutation.
+    // A root owner is running.
+    nt_hosted_runtime::acquire_as_component(lock, holder, crate::yield_now, |stack_pointer| unsafe {
+        super::hosted_source_retirement::let_holder_run(stack_pointer)
+    });
     ComponentPoolLockGuard(holder)
 }
 
@@ -87,6 +87,11 @@ pub(crate) unsafe fn domain_pool_locked(domain: HostedDomainIdentity) -> bool {
             && unsafe { &*((inst.exec_pool_va + COMPONENT_POOL_LOCK_OFF) as *const AtomicU64) }
                 .load(Ordering::Acquire) != HOSTED_POOL_LOCK_FREE
     }))
+}
+
+/// A thread of this driver waits for a lock held by the thread on this stack.
+pub(super) unsafe fn let_holder_run(inst: DriverInstance, stack_pointer: u64) {
+    let _ = hand_off_to_pool_holder(inst.exec_pool_va, stack_pointer);
 }
 
 /// Name the holder from root's own thread registry and give that exact TCB one dispatch on root's
