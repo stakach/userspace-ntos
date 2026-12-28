@@ -1,4 +1,4 @@
-//! Exact native TCB priority effects for win32k Ps/Ke requests.
+//! Exact native TCB priority effects for the priority services and win32k Ps/Ke requests.
 
 use super::*;
 use nt_user_host::thread_priority_transition::{
@@ -67,6 +67,19 @@ unsafe fn live_quantum_policy() -> Result<nt_process::ProcessPriorityQuantumPoli
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     };
     Ok(nt_process::ProcessPriorityQuantumPolicy::from_priority_separation(raw, nt_as_system))
+}
+
+/// The policy that NT reads once at boot (`PsRawPrioritySeparation`). A read that fails is tried
+/// again with the next request.
+fn quantum_policy(
+    handler: &mut ExecNtHandler,
+) -> Result<nt_process::ProcessPriorityQuantumPolicy, u32> {
+    if let Some(policy) = handler.pm.quantum_policy() {
+        return Ok(policy);
+    }
+    let policy = unsafe { live_quantum_policy() }?;
+    handler.pm.set_quantum_policy(policy)?;
+    Ok(policy)
 }
 
 fn exact_runtime(
@@ -164,6 +177,68 @@ fn run(
     Ok(previous)
 }
 
+fn run_thread(
+    handler: &mut ExecNtHandler, plan: nt_process::KernelThreadPriorityPlan,
+) -> Result<u64, u32> {
+    let mut effects = alloc::vec::Vec::new();
+    if plan.needs_scheduler_effect() {
+        let runtime = exact_runtime(handler, plan.lifetime())?;
+        let previous = nt_user_host::hosted_priority::hosted_tcb_priority(plan.previous())?;
+        let next = nt_user_host::hosted_priority::hosted_tcb_priority(plan.next())?;
+        if previous != next {
+            effects.try_reserve_exact(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
+            effects.push(PriorityEffect::new(runtime.binding(), plan.lifetime(), previous, next));
+        }
+    }
+    run(handler, PendingPlan::Thread(plan), effects)
+}
+
+fn run_process(
+    handler: &mut ExecNtHandler, plan: nt_process::ProcessPriorityByClassPlan,
+) -> Result<u64, u32> {
+    let effects = build_by_class_effects(handler, &plan)?;
+    run(handler, PendingPlan::ByClass(plan), effects)
+}
+
+/// `NtSetInformationThread(ThreadPriority)`.
+pub(super) fn set_thread(
+    handler: &mut ExecNtHandler, tid: nt_process::ThreadId, priority: i32,
+) -> Result<(), u32> {
+    let plan = handler.pm.prepare_thread_priority(tid, priority)?;
+    run_thread(handler, plan).map(|_| ())
+}
+
+/// `NtSetInformationThread(ThreadBasePriority)`, asked by a thread of process `caller`.
+pub(super) fn set_thread_base(
+    handler: &mut ExecNtHandler, caller: nt_process::ProcessId, tid: nt_process::ThreadId,
+    increment: i32,
+) -> Result<(), u32> {
+    let class = handler.pm.process(caller).ok_or(nt_process::STATUS_INVALID_HANDLE)?.priority_class();
+    let plan = handler.pm.prepare_thread_base_priority(tid, increment, class)?;
+    run_thread(handler, plan).map(|_| ())
+}
+
+/// `NtSetInformationProcess` for `ProcessPriorityClass` and, without a new class, for
+/// `ProcessForegroundInformation`.
+pub(super) fn set_process_class(
+    handler: &mut ExecNtHandler, pid: nt_process::ProcessId, class: Option<u8>, foreground: bool,
+) -> Result<(), u32> {
+    let current = handler.pm.process(pid).ok_or(nt_process::STATUS_INVALID_HANDLE)?.priority_class();
+    let policy = quantum_policy(handler)?;
+    let plan = handler.pm.prepare_process_priority_class(
+        pid, class.unwrap_or(current), u32::from(!foreground), policy,
+    )?;
+    run_process(handler, plan).map(|_| ())
+}
+
+/// `NtSetInformationProcess(ProcessBasePriority)`.
+pub(super) fn set_process_base(
+    handler: &mut ExecNtHandler, pid: nt_process::ProcessId, base_priority: i32, foreground: bool,
+) -> Result<(), u32> {
+    let plan = handler.pm.prepare_process_base_priority(pid, base_priority, foreground)?;
+    run_process(handler, plan).map(|_| ())
+}
+
 pub(super) fn dispatch(
     handler: &mut ExecNtHandler, op: u64, object: u64, value: u64,
 ) -> (i32, u64, u64, u64) {
@@ -171,28 +246,14 @@ pub(super) fn dispatch(
         win32k_subsystem::W32_PS_OP_SET_PROCESS_PRIORITY_BY_CLASS => {
             u32::try_from(value).map_err(|_| nt_process::STATUS_INVALID_PARAMETER)
                 .and_then(|mode| {
-                    let policy = unsafe { live_quantum_policy() }?;
+                    let policy = quantum_policy(handler)?;
                     let plan = handler.pm.prepare_process_priority_by_class_for_kernel_object(object, mode, policy)?;
-                    let effects = build_by_class_effects(handler, &plan)?;
-                    run(handler, PendingPlan::ByClass(plan), effects)
+                    run_process(handler, plan)
                 })
         }
         win32k_subsystem::W32_PS_OP_SET_THREAD_PRIORITY => {
-            let plan = handler.pm.prepare_kernel_thread_priority(object, value as u32 as i32);
-            plan.and_then(|plan| {
-                let mut effects = alloc::vec::Vec::new();
-                if !plan.needs_scheduler_effect() {
-                    return run(handler, PendingPlan::Thread(plan), effects);
-                }
-                let runtime = exact_runtime(handler, plan.lifetime())?;
-                let previous = nt_user_host::hosted_priority::hosted_tcb_priority(plan.previous())?;
-                let next = nt_user_host::hosted_priority::hosted_tcb_priority(plan.next())?;
-                if previous != next {
-                    effects.try_reserve_exact(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-                    effects.push(PriorityEffect::new(runtime.binding(), plan.lifetime(), previous, next));
-                }
-                run(handler, PendingPlan::Thread(plan), effects)
-            })
+            handler.pm.prepare_kernel_thread_priority(object, value as u32 as i32)
+                .and_then(|plan| run_thread(handler, plan))
         }
         _ => Err(nt_process::STATUS_INVALID_PARAMETER),
     };

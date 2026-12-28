@@ -1342,22 +1342,26 @@ fn thread_query_classes_use_access_checked_state_and_real_times() {
             .priority,
         DEFAULT_PROCESS_BASE_PRIORITY
     );
-    pm.set_thread_priority(target, 10).unwrap();
-    pm.set_thread_base_priority(target, 2).unwrap();
+    let class = PROCESS_PRIORITY_CLASS_NORMAL;
+    let plan = pm.prepare_thread_base_priority(target, 2, class).unwrap();
+    pm.commit_kernel_thread_priority(plan).unwrap();
+    let plan = pm.prepare_thread_priority(target, 12).unwrap();
+    pm.commit_kernel_thread_priority(plan).unwrap();
     pm.set_thread_affinity_mask(target, 1).unwrap();
     pm.set_thread_ideal_processor(target, 1).unwrap();
     let basic = pm.query_thread_basic(pid, current, handle as u64).unwrap();
-    assert_eq!(basic.priority, 10);
+    assert_eq!(basic.priority, 12);
+    // `THREAD_BASIC_INFORMATION.BasePriority` is the increment, as the caller set it.
     assert_eq!(basic.base_priority, 2);
     assert_eq!(basic.affinity_mask, 1);
     assert_eq!(pm.thread_ideal_processor(target), Some(1));
     assert_eq!(
-        pm.set_thread_priority(target, HIGH_PRIORITY + 1),
-        Err(STATUS_INVALID_PARAMETER)
+        pm.prepare_thread_priority(target, HIGH_PRIORITY + 1).err(),
+        Some(STATUS_INVALID_PARAMETER)
     );
     assert_eq!(
-        pm.set_thread_base_priority(target, THREAD_BASE_PRIORITY_MAX + 1),
-        Err(STATUS_INVALID_PARAMETER)
+        pm.prepare_thread_base_priority(target, THREAD_BASE_PRIORITY_MAX + 1, class).err(),
+        Some(STATUS_INVALID_PARAMETER)
     );
     assert_eq!(
         pm.set_thread_affinity_mask(target, 0),
@@ -1497,7 +1501,8 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
     );
     pm.set_process_session_id(target, 3).unwrap();
     assert_eq!(pm.query_process_session_id(caller, handle as u64), Ok(3));
-    pm.set_process_base_priority(target, 11).unwrap();
+    let plan = pm.prepare_process_base_priority(target, 11, false).unwrap();
+    pm.commit_process_priority_by_class(plan).unwrap();
     assert_eq!(
         pm.query_process_basic(caller, handle as u64)
             .unwrap()
@@ -1505,8 +1510,8 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
         11
     );
     assert_eq!(
-        pm.set_process_base_priority(target, HIGH_PRIORITY + 1),
-        Err(STATUS_INVALID_PARAMETER)
+        pm.prepare_process_base_priority(target, HIGH_PRIORITY + 1, false).err(),
+        Some(STATUS_INVALID_PARAMETER)
     );
     let session_child = pm.create_process("session-child.exe", Some(target), None);
     let session_child_handle = pm
@@ -1524,7 +1529,8 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
         pm.query_process_basic(caller, session_child_handle as u64)
             .unwrap()
             .base_priority,
-        11
+        DEFAULT_PROCESS_BASE_PRIORITY,
+        "a child's base priority follows from its class"
     );
     assert_eq!(
         pm.set_process_session_id(0xffff_ffff, 1),
@@ -1532,7 +1538,8 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
     );
     pm.set_process_priority_class(target, PROCESS_PRIORITY_CLASS_ABOVE_NORMAL)
         .unwrap();
-    pm.set_process_foreground(target, true).unwrap();
+    let plan = pm.prepare_process_base_priority(target, 10, true).unwrap();
+    pm.commit_process_priority_by_class(plan).unwrap();
     assert_eq!(
         pm.query_process_priority_class(caller, handle as u64),
         Ok(PROCESS_PRIORITY_CLASS_ABOVE_NORMAL)
@@ -1540,7 +1547,8 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
     assert_eq!(pm.query_process_foreground(caller, handle as u64), Ok(true));
     pm.set_process_priority_class(target, PROCESS_PRIORITY_CLASS_INVALID)
         .unwrap();
-    pm.set_process_foreground(target, false).unwrap();
+    let plan = pm.prepare_process_base_priority(target, 8, false).unwrap();
+    pm.commit_process_priority_by_class(plan).unwrap();
     assert_eq!(
         pm.query_process_priority_class(caller, handle as u64),
         Ok(PROCESS_PRIORITY_CLASS_INVALID)

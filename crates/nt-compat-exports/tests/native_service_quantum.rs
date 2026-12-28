@@ -55,7 +55,6 @@ const TCB: u64 = 0x77;
 fn fixture() -> (ExecNtHandler, HostedThreadRuntime) {
     let mut pm = nt_process::ProcessManager::new();
     let pid = pm.create_process("busy.exe", None, None);
-    pm.set_process_base_priority(pid, 8).unwrap();
     let tid = u64::from(pm.create_thread(pid, 0, 0, false).unwrap());
     let runtime = HostedThreadRuntime { tid, tcb: TCB };
     (ExecNtHandler { pm, thread_runtime: Runtimes(vec![runtime]), priority_transition_owner: None }, runtime)

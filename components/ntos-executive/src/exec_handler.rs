@@ -15041,9 +15041,9 @@ impl ExecNtHandler {
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                self.pm.set_thread_priority(tid, priority)
+                native_thread_priority::set_thread(self, tid, priority)
             }
-            3 => self.pm.set_thread_base_priority(tid, value as u32 as i32),
+            3 => native_thread_priority::set_thread_base(self, caller, tid, value as u32 as i32),
             4 => self.validate_thread_physical_affinity(tid, value)
                 .and_then(|()| self.pm.set_thread_affinity_mask(tid, value)),
             9 => self.pm.set_thread_win32_start_address(tid, value),
@@ -20311,18 +20311,17 @@ impl ExecNtHandler {
                 }
                 let raw = u32::from_le_bytes(value);
                 let base_priority = (raw & !0x8000_0000) as i32;
-                let current = self
-                    .pm
-                    .process(pid)
-                    .map(|process| process.base_priority())
-                    .unwrap_or(nt_process::DEFAULT_PROCESS_BASE_PRIORITY);
+                if !(nt_process::LOW_PRIORITY + 1..=nt_process::HIGH_PRIORITY).contains(&base_priority) {
+                    return nt_process::STATUS_INVALID_PARAMETER;
+                }
+                let Some(current) = self.pm.process(pid).map(|process| process.base_priority())
+                else { return STATUS_INVALID_HANDLE; };
                 if base_priority > current
                     && !self.current_token_has_privilege(nt_security::SE_INCREASE_BASE_PRIORITY)
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                self.pm
-                    .set_process_base_priority(pid, base_priority)
+                native_thread_priority::set_process_base(self, pid, base_priority, raw >> 31 != 0)
                     .map_or_else(|status| status, |()| 0)
             }
             8 => {
@@ -20432,18 +20431,19 @@ impl ExecNtHandler {
                     return status;
                 }
                 let priority_class = value[1];
+                if priority_class > nt_process::PROCESS_PRIORITY_CLASS_ABOVE_NORMAL {
+                    return nt_process::STATUS_INVALID_PARAMETER;
+                }
+                let current = self.pm.process(pid).map(|process| process.priority_class());
                 if priority_class == nt_process::PROCESS_PRIORITY_CLASS_REALTIME
+                    && current != Some(priority_class)
                     && !self.current_token_has_privilege(nt_security::SE_INCREASE_BASE_PRIORITY)
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                match self.pm.set_process_priority_class(pid, priority_class) {
-                    Ok(()) => self
-                        .pm
-                        .set_process_foreground(pid, value[0] != 0)
-                        .map_or_else(|status| status, |()| 0),
-                    Err(status) => status,
-                }
+                native_thread_priority::set_process_class(
+                    self, pid, Some(priority_class), value[0] != 0,
+                ).map_or_else(|status| status, |()| 0)
             }
             24 => {
                 if information_length != 4 {
@@ -20477,8 +20477,7 @@ impl ExecNtHandler {
                 if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
                     return status;
                 }
-                self.pm
-                    .set_process_foreground(pid, value[0] != 0)
+                native_thread_priority::set_process_class(self, pid, None, value[0] != 0)
                     .map_or_else(|status| status, |()| 0)
             }
             29 => {
