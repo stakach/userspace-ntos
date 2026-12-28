@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod commit_release;
 pub mod named_token;
 pub mod object_wait;
+pub mod slot_hint;
 pub mod startup_wait_observation;
 pub mod service_wait_trace;
 #[cfg(test)]
