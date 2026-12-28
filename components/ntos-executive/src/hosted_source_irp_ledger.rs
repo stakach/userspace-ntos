@@ -4102,8 +4102,10 @@ pub(super) fn device_read_buffers(
     unsafe { device_read_buffers_unlocked(instance_index, inst, owner, ticket, length) }
 }
 
-/// A packet the driver built has the memory it was published with. One the driver was sent has
-/// what root projected with it: its buffer is in the driver's pool until root's dispatch ends.
+/// A packet from `IoBuildSynchronousFsdRequest` has the memory it was published with. The I/O
+/// manager does not track one from `IoBuildAsynchronousFsdRequest`: it names its own buffers, which
+/// its driver keeps until its completion routine ran. One the driver was sent has what root
+/// projected with it: its buffer is in the driver's pool until root's dispatch ends.
 unsafe fn device_read_buffers_unlocked(
     instance_index: usize,
     inst: DriverInstance,
@@ -4124,48 +4126,58 @@ unsafe fn device_read_buffers_unlocked(
     if current != Some(owner) { return None; }
     match owner.owner {
         SourceIrpOwner::HostedDriver(index) if index == instance_index => {
-            let (auxiliary, phase) = auxiliary().snapshot(ticket, owner).ok()?;
-            if phase != SourceIrpAuxiliaryPhase::Protected
-                || !auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase)
-            {
-                return None;
+            match auxiliary().snapshot(ticket, owner) {
+                Ok((auxiliary, phase)) => (phase == SourceIrpAuxiliaryPhase::Protected
+                    && auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase))
+                    .then(|| SourceDeviceReadBuffers::built(auxiliary)).flatten(),
+                Err(SourceIrpAuxiliaryError::NotFound) =>
+                    packet_read_buffers_unlocked(inst, owner, ticket, length),
+                Err(_) => None,
             }
-            SourceDeviceReadBuffers::built(auxiliary)
         }
-        SourceIrpOwner::HostedCaller(index) if index == instance_index => {
-            let irp = hosted_pool_allocation_exec_va(
-                inst.exec_pool_va, owner.component_address, owner.bytes,
-            )?;
-            let system_address = read_unaligned((irp + 0x18) as *const u64);
-            let mdl_address = read_unaligned((irp + 0x08) as *const u64);
-            let bytes = u64::from(length);
-            let system_buffer = if system_address != 0 {
-                Some(exact_pool_identity_unlocked(inst, system_address, bytes)?)
-            } else {
-                None
-            };
-            let (mdl, output_address) = if mdl_address != 0 {
-                let (mdl, virtual_address) =
-                    mdl_identity_unlocked(inst, owner.domain, mdl_address, length)?;
-                (Some(mdl), virtual_address)
-            } else {
-                (None, read_unaligned((irp + 0x70) as *const u64))
-            };
-            Some(SourceDeviceReadBuffers {
-                source: owner,
-                ticket,
-                output: SourceMemoryIdentity::Pool {
-                    allocation: pool_range_identity_unlocked(inst, output_address, bytes)?,
-                    component_address: output_address,
-                    bytes,
-                },
-                system_buffer,
-                mdl,
-                completion: None,
-            })
-        }
+        SourceIrpOwner::HostedCaller(index) if index == instance_index =>
+            packet_read_buffers_unlocked(inst, owner, ticket, length),
         _ => None,
     }
+}
+
+/// The buffers that the packet itself names, in the driver's pool.
+unsafe fn packet_read_buffers_unlocked(
+    inst: DriverInstance,
+    owner: SourceIrpAllocation,
+    ticket: SourceIrpTicket,
+    length: u32,
+) -> Option<SourceDeviceReadBuffers> {
+    let irp = hosted_pool_allocation_exec_va(
+        inst.exec_pool_va, owner.component_address, owner.bytes,
+    )?;
+    let system_address = read_unaligned((irp + 0x18) as *const u64);
+    let mdl_address = read_unaligned((irp + 0x08) as *const u64);
+    let bytes = u64::from(length);
+    let system_buffer = if system_address != 0 {
+        Some(exact_pool_identity_unlocked(inst, system_address, bytes)?)
+    } else {
+        None
+    };
+    let (mdl, output_address) = if mdl_address != 0 {
+        let (mdl, virtual_address) =
+            mdl_identity_unlocked(inst, owner.domain, mdl_address, length)?;
+        (Some(mdl), virtual_address)
+    } else {
+        (None, read_unaligned((irp + 0x70) as *const u64))
+    };
+    Some(SourceDeviceReadBuffers {
+        source: owner,
+        ticket,
+        output: SourceMemoryIdentity::Pool {
+            allocation: pool_range_identity_unlocked(inst, output_address, bytes)?,
+            component_address: output_address,
+            bytes,
+        },
+        system_buffer,
+        mdl,
+        completion: None,
+    })
 }
 
 /// Publish a terminal fileless READ into the source's retained buffer graph.

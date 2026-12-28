@@ -58,8 +58,8 @@ pub struct SourceDeviceReadBuffers {
     pub output: SourceMemoryIdentity,
     pub system_buffer: Option<SourcePoolAllocationIdentity>,
     pub mdl: Option<SourceMdlAllocationIdentity>,
-    /// Who waits for a packet that this driver built. A packet the driver was sent completes to
-    /// the dispatch that sent it.
+    /// Who waits for a tracked packet that this driver built. An untracked one ends in its
+    /// completion routine, and one the driver was sent completes to the dispatch that sent it.
     pub completion: Option<SourceIrpCompletionOwner>,
 }
 

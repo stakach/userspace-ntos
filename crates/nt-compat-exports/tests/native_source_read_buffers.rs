@@ -1,0 +1,125 @@
+//! #1300: ntfs.sys reads its volume with requests from `IoBuildAsynchronousFsdRequest`. The I/O
+//! manager does not track those, so nothing is published with them and the READ was refused with
+//! STATUS_INVALID_HANDLE. Runs the production lookup of the memory a forwarded READ fills.
+
+const LEDGER: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
+
+#[test]
+fn a_forwarded_read_finds_its_buffers() {
+    let lookup = LEDGER.split_once("unsafe fn device_read_buffers_unlocked(").unwrap().1
+        .split_once("/// Publish a terminal fileless READ").unwrap().0;
+    let source = format!("{SUPPORT}\nunsafe fn device_read_buffers_unlocked({lookup}\n{CASES}");
+    let directory = std::env::temp_dir().join(format!("nt-read-buffers-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (input, binary) = (directory.join("fixture.rs"), directory.join("fixture"));
+    std::fs::write(&input, source).unwrap();
+    let compiled = std::process::Command::new(std::env::var("RUSTC").unwrap_or("rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"]).arg(&input).arg("-o").arg(&binary)
+        .output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let ran = std::process::Command::new(&binary).output().unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr));
+}
+
+const SUPPORT: &str = r##"
+use core::ptr::read_unaligned;
+#[derive(Clone, Copy, PartialEq, Debug)] struct Domain;
+#[derive(Clone, Copy, PartialEq, Debug)] enum SourceIrpOwner { HostedDriver(usize), HostedCaller(usize), Win32k }
+#[derive(Clone, Copy, PartialEq, Debug)] struct SourceIrpTicket;
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct SourceIrpAllocation { owner: SourceIrpOwner, domain: Domain, component_address: u64, bytes: u64, stack_count: u8 }
+#[derive(Clone, Copy)] struct DriverInstance { exec_pool_va: u64 }
+fn instance_domain_identity(_: DriverInstance) -> Option<Domain> { Some(Domain) }
+struct Ledger;
+impl Ledger {
+    fn matches(&self, _: SourceIrpOwner, _: SourceIrpAllocation, _: SourceIrpTicket) -> bool { true }
+    fn admits_forward(&self, _: SourceIrpTicket, _: SourceIrpAllocation) -> bool { true }
+}
+fn ledger() -> Ledger { Ledger }
+fn allocation_unlocked(index: usize, inst: DriverInstance, component_address: u64, bytes: u64,
+    stack_count: u8) -> Option<SourceIrpAllocation> {
+    Some(SourceIrpAllocation { owner: SourceIrpOwner::HostedDriver(index), domain: Domain,
+        component_address, bytes, stack_count })
+}
+#[derive(Clone, Copy, PartialEq)] enum SourceIrpAuxiliaryPhase { Protected, Completing }
+#[derive(Clone, Copy)] struct SourceIrpAuxiliary { intact: bool }
+#[derive(Clone, Copy)] enum SourceIrpAuxiliaryError { NotFound, WrongIdentity }
+type Record = Result<(SourceIrpAuxiliary, SourceIrpAuxiliaryPhase), SourceIrpAuxiliaryError>;
+thread_local! { static RECORD: std::cell::Cell<Record> =
+    const { std::cell::Cell::new(Err(SourceIrpAuxiliaryError::NotFound)) }; }
+struct Auxiliaries;
+impl Auxiliaries { fn snapshot(&self, _: SourceIrpTicket, _: SourceIrpAllocation) -> Record { RECORD.get() } }
+fn auxiliary() -> Auxiliaries { Auxiliaries }
+unsafe fn auxiliary_matches_unlocked(_: usize, _: DriverInstance, record: SourceIrpAuxiliary,
+    _: SourceIrpAuxiliaryPhase) -> bool { record.intact }
+#[derive(Clone, Copy, PartialEq, Debug)] struct Pool { component_address: u64, bytes: u64 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SourceMemoryIdentity { Pool { allocation: Pool, component_address: u64, bytes: u64 } }
+#[derive(Clone, Copy, PartialEq, Debug)] struct SourceDeviceReadBuffers {
+    source: SourceIrpAllocation, ticket: SourceIrpTicket, output: SourceMemoryIdentity,
+    system_buffer: Option<Pool>, mdl: Option<Pool>, completion: Option<u8> }
+const PUBLISHED: SourceMemoryIdentity = SourceMemoryIdentity::Pool {
+    allocation: Pool { component_address: 1, bytes: 1 }, component_address: 1, bytes: 1 };
+impl SourceDeviceReadBuffers { fn built(_: SourceIrpAuxiliary) -> Option<Self> {
+    Some(Self { source: PACKET, ticket: SourceIrpTicket, output: PUBLISHED, system_buffer: None,
+        mdl: None, completion: Some(1) }) } }
+unsafe fn hosted_pool_allocation_exec_va(pool: u64, _: u64, _: u64) -> Option<u64> { Some(pool) }
+unsafe fn exact_pool_identity_unlocked(_: DriverInstance, address: u64, bytes: u64) -> Option<Pool> {
+    pool_range_identity_unlocked(DriverInstance { exec_pool_va: 0 }, address, bytes) }
+/// Addresses from 0x9000 are not pool memory.
+unsafe fn pool_range_identity_unlocked(_: DriverInstance, address: u64, bytes: u64) -> Option<Pool> {
+    (address != 0 && address < 0x9000).then_some(Pool { component_address: address, bytes }) }
+unsafe fn mdl_identity_unlocked(_: DriverInstance, _: Domain, mdl: u64, _: u32) -> Option<(Pool, u64)> {
+    Some((Pool { component_address: mdl, bytes: 0x30 }, 0x5000)) }
+"##;
+
+const CASES: &str = r##"
+const PACKET: SourceIrpAllocation = SourceIrpAllocation { owner: SourceIrpOwner::HostedDriver(3),
+    domain: Domain, component_address: 0x1000, bytes: 0x118, stack_count: 1 };
+fn buffers(owner: SourceIrpOwner, mdl: u64, system: u64, user: u64) -> Option<SourceDeviceReadBuffers> {
+    let mut irp = [0u64; 32];
+    (irp[1], irp[3], irp[14]) = (mdl, system, user);
+    let inst = DriverInstance { exec_pool_va: irp.as_ptr() as u64 };
+    unsafe { device_read_buffers_unlocked(3, inst, SourceIrpAllocation { owner, ..PACKET },
+        SourceIrpTicket, 0x200) }
+}
+fn at(component_address: u64) -> SourceMemoryIdentity { SourceMemoryIdentity::Pool {
+    allocation: Pool { component_address, bytes: 0x200 }, component_address, bytes: 0x200 } }
+const BUILT: SourceIrpOwner = SourceIrpOwner::HostedDriver(3);
+
+#[test]
+fn an_untracked_request_names_its_own_buffers() {
+    let direct = buffers(BUILT, 0x2000, 0, 0).expect("a locked MDL");
+    assert_eq!((direct.output, direct.mdl.unwrap().component_address), (at(0x5000), 0x2000));
+    assert_eq!(direct.completion, None, "its completion routine ends it");
+    let buffered = buffers(BUILT, 0, 0x3000, 0x4000).expect("a system buffer");
+    assert_eq!((buffered.output, buffered.system_buffer.unwrap().component_address),
+        (at(0x4000), 0x3000));
+    assert_eq!(buffers(BUILT, 0, 0, 0x4000).expect("neither").output, at(0x4000));
+    assert_eq!(buffers(BUILT, 0, 0, 0xa000), None, "memory outside the driver's pool");
+}
+
+#[test]
+fn a_tracked_request_has_what_was_published() {
+    let record = |intact, phase| RECORD.set(Ok((SourceIrpAuxiliary { intact }, phase)));
+    record(true, SourceIrpAuxiliaryPhase::Protected);
+    assert_eq!(buffers(BUILT, 0x2000, 0, 0).unwrap().output, PUBLISHED);
+    record(false, SourceIrpAuxiliaryPhase::Protected);
+    assert_eq!(buffers(BUILT, 0x2000, 0, 0), None, "a changed packet");
+    record(true, SourceIrpAuxiliaryPhase::Completing);
+    assert_eq!(buffers(BUILT, 0x2000, 0, 0), None, "a completed packet");
+    RECORD.set(Err(SourceIrpAuxiliaryError::WrongIdentity));
+    assert_eq!(buffers(BUILT, 0x2000, 0, 0), None, "another packet's record");
+}
+
+#[test]
+fn only_the_owner_is_answered() {
+    assert!(buffers(SourceIrpOwner::HostedCaller(3), 0x2000, 0, 0).is_some());
+    for other in [SourceIrpOwner::HostedDriver(4), SourceIrpOwner::HostedCaller(4), SourceIrpOwner::Win32k] {
+        assert_eq!(buffers(other, 0x2000, 0, 0), None);
+    }
+}
+"##;
