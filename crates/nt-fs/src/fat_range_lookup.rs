@@ -50,8 +50,6 @@ impl FatVerifiedChain {
     pub fn geometry(&self) -> FatPathGeometry { self.geometry }
     pub fn first_cluster(&self) -> u32 { self.first_cluster }
     pub fn len(&self) -> usize { self.clusters.len() }
-    /// What the chain costs in memory.
-    pub fn runs(&self) -> usize { self.clusters.runs() }
 }
 
 /// Resolves every cluster of the range first, then asks for its data. All of the data is then
@@ -138,6 +136,34 @@ impl FatRangeLookup {
         Some(count.min(limit))
     }
 
+    /// Number of FAT sectors the walk needs from here if the file goes on without a gap. Where
+    /// it does not, the walk uses what it can and asks again.
+    pub fn fat_walk_sectors(&self, max: u32) -> Option<u32> {
+        let request = self.request()?;
+        if max == 0 || request.kind != FatRangeRequestKind::Fat { return None; }
+        let from = self.visited.last()?;
+        let links = u32::try_from(self.needed_clusters - self.visited.len()).unwrap_or(u32::MAX);
+        let sectors = from.saturating_add(links - 1) / 128 - from / 128 + 1;
+        Some(sectors.min(max).min(self.geometry.data_start_sector - request.sector))
+    }
+
+    /// Follow the chain through consecutive FAT sectors, of which `request` names the first.
+    pub fn feed_fat_walk(&mut self, request: FatRangeRequest, sectors: &[[u8; 512]])
+        -> Result<FatRangeProgress, FatPathError>
+    {
+        if sectors.is_empty() || request.kind != FatRangeRequestKind::Fat
+            || self.request() != Some(request)
+        { return Err(FatPathError::WrongRequest); }
+        while self.visited.len() < self.needed_clusters {
+            let Some(held) = self.next_fat_sector()
+                .and_then(|sector| sector.checked_sub(request.sector))
+                .and_then(|index| sectors.get(index as usize))
+            else { break };
+            self.follow_fat_entry(held)?;
+        }
+        Ok(FatRangeProgress::Pending)
+    }
+
     /// Feed an exact contiguous data read. Validate the whole transfer before changing the
     /// cursor or caller-owned output, so a malformed completion cannot publish a prefix.
     pub fn feed_contiguous_data(&mut self, request: FatRangeRequest, bytes: &[u8],
@@ -165,15 +191,8 @@ impl FatRangeLookup {
         if request.kind == FatRangeRequestKind::Data {
             return self.feed_contiguous_data(request, bytes, output);
         }
-        if self.request() != Some(request) || output.len() < self.written + self.remaining {
-            return Err(FatPathError::WrongRequest);
-        }
-        while self.visited.len() < self.needed_clusters
-            && self.next_fat_sector() == Some(request.sector)
-        {
-            self.follow_fat_entry(bytes)?;
-        }
-        Ok(FatRangeProgress::Pending)
+        if output.len() < self.written + self.remaining { return Err(FatPathError::WrongRequest); }
+        self.feed_fat_walk(request, core::slice::from_ref(bytes))
     }
 
     /// Prove the successor of the last proven cluster from the FAT sector that holds it.
@@ -195,6 +214,7 @@ impl FatRangeLookup {
         self.visited.get(0).expect("a cursor starts at a cluster")
     }
     pub fn verified_len(&self) -> usize { self.visited.len() }
+    pub fn verified_runs(&self) -> usize { self.visited.runs() }
     pub fn is_complete(&self) -> bool { self.remaining == 0 }
 }
 
