@@ -5,6 +5,7 @@
 //! fits. The caller still compares the slot exactly.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use super::{RetainedWorkError, Slot};
 use crate::peer_registry::PeerRoute;
@@ -32,6 +33,9 @@ pub(super) struct Slots<M> {
     /// `keys[i]` belongs to `slots[i]`. Only [`Self::put`] changes a slot's key: a held Call
     /// keeps its Reply and its route for as long as it is stored.
     keys: Vec<Key>,
+    /// Whether the Call in `slots[i]` can be one that waits for its admission. Set whenever a slot
+    /// or its Call may have changed, and cleared by the next look that finds it not waiting.
+    may_wait: Vec<Cell<bool>>,
     /// One past the last slot in use. A reservation takes the first vacant slot, so this stays
     /// near the number of Calls held, and a search need not read all of the capacity.
     used_end: usize,
@@ -39,12 +43,14 @@ pub(super) struct Slots<M> {
 
 impl<M> Slots<M> {
     pub(super) fn new(capacity: usize) -> Result<Self, RetainedWorkError> {
-        let (mut slots, mut keys) = (Vec::new(), Vec::new());
+        let (mut slots, mut keys, mut may_wait) = (Vec::new(), Vec::new(), Vec::new());
         slots.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
         keys.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
+        may_wait.try_reserve_exact(capacity).map_err(|_| RetainedWorkError::NoCapacity)?;
         slots.resize_with(capacity, || Slot::Vacant);
         keys.resize(capacity, Key::default());
-        Ok(Self { slots, keys, used_end: 0 })
+        may_wait.resize(capacity, Cell::new(false));
+        Ok(Self { slots, keys, may_wait, used_end: 0 })
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -68,6 +74,7 @@ impl<M> Slots<M> {
     /// Replace a slot, and give what it held.
     pub(super) fn put(&mut self, index: usize, slot: Slot<M>) -> Slot<M> {
         self.keys[index] = Key::of(&slot);
+        self.may_wait[index].set(matches!(slot, Slot::Stored { .. }));
         let vacated = matches!(slot, Slot::Vacant);
         let old = core::mem::replace(&mut self.slots[index], slot);
         if !vacated {
@@ -117,10 +124,24 @@ impl<M> Slots<M> {
         fits: impl Fn(&crate::RetainedIngress<M>) -> bool,
     ) -> Option<&mut crate::RetainedIngress<M>> {
         let (index, _) = self.stored(route, fits)?;
+        self.may_wait[index].set(true);
         match &mut self.slots[index] {
             Slot::Stored { call, .. } => Some(call),
             _ => unreachable!("selected stored Call"),
         }
+    }
+
+    /// Whether any Call `waits`. A Call found not to wait is not read again until it changes.
+    pub(super) fn any_waiting(&self, waits: impl Fn(&crate::RetainedIngress<M>) -> bool) -> bool {
+        let any = self.may_wait[..self.used_end].iter().zip(&self.slots).any(|(may_wait, slot)| {
+            if may_wait.get() {
+                may_wait.set(matches!(slot, Slot::Stored { call, .. } if waits(call)));
+            }
+            may_wait.get()
+        });
+        debug_assert_eq!(any, self.used().iter()
+            .any(|slot| matches!(slot, Slot::Stored { call, .. } if waits(call))));
+        any
     }
 
     #[cfg(test)]

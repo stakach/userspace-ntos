@@ -340,6 +340,11 @@ impl<M> IngressReceiver<M> {
             .map(|call| (call.reply(), call.message()))
     }
 
+    /// Whether any route has a held arrival. Cheap when nothing waits, which is nearly always.
+    pub fn any_unadmitted(&self) -> bool {
+        self.store.any_unadmitted()
+    }
+
     /// Includes the currently owned receive Reply even before its next reservation begins.
     pub fn excludes_reply(&self, reply: u64) -> bool {
         self.ingress.reply() == reply || self.store.excludes_reply(reply)
