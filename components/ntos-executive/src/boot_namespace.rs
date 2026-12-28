@@ -1,6 +1,6 @@
 //! Boot-volume aliases shared by the canonical Object Manager and native query mirror.
 //!
-//! The canonical drive links (`\??\<drive>`, `\Global??\<drive>`) and `\SystemRoot` are derived
+//! The canonical drive link (`\Global??\<drive>`) and `\SystemRoot` are derived
 //! by `nt_fs::boot_volume_links` from the name of the Device that files on the mounted volume are
 //! opened on and the validated installation root. They are published only while that exact mount generation is
 //! live, read back from the Object Manager, and only then mirrored for native queries.
@@ -65,12 +65,13 @@ pub(crate) unsafe fn publish(
                 .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
             let mut parents = Vec::new();
             parents.try_reserve(links.len()).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
-            if !entries.iter().any(|entry| {
+            let aliased = |name: &[u8], target: &[u8]| entries.iter().any(|entry| {
                 entry.kind == OBJ_KIND_SYMBOLIC_LINK
                     && entry.parent == 0
-                    && entry.name().eq_ignore_ascii_case(b"dosdevices")
-                    && entry.target() == b"\\??"
-            }) {
+                    && entry.name().eq_ignore_ascii_case(name)
+                    && entry.target() == target
+            });
+            if !aliased(b"dosdevices", b"\\??") || !aliased(b"??", b"\\Global??") {
                 return Err(NtStatus::OBJECT_PATH_NOT_FOUND);
             }
             for link in links {

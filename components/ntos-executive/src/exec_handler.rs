@@ -3297,8 +3297,7 @@ pub(super) fn build_initial_object_namespace() -> ObjectNamespace {
     let mut v = ObjectNamespace::with_capacity(192);
     v.push_dir(b"", OBJ_PARENT_ROOT, true).expect("object namespace root"); // 0 = root "\"
     for d in [
-        b"??".as_slice(),
-        b"Device",
+        b"Device".as_slice(),
         b"Global??",
         b"ObjectTypes",
         b"Driver",
@@ -3312,8 +3311,9 @@ pub(super) fn build_initial_object_namespace() -> ObjectNamespace {
         .expect("initial Windows directory");
     v.push_dir(b"WindowStations", windows, true)
         .expect("initial WindowStations directory");
-    v.push_symlink(b"DosDevices", 0, b"\\??", true)
-        .expect("initial DosDevices alias");
+    for (name, target) in [(b"??".as_slice(), b"\\Global??".as_slice()), (b"DosDevices", b"\\??")] {
+        v.push_symlink(name, 0, target, true).expect("initial DOS device directory alias");
+    }
     let kernel_objects = v.iter().position(|entry| entry.name() == b"KernelObjects")
         .expect("initial KernelObjects directory");
     v.push_kind(nt_user_host::keyed_event::DEFAULT_KEYED_EVENT_LEAF,
@@ -15866,7 +15866,7 @@ impl ExecNtHandler {
                     .position(|entry| {
                         entry.kind == OBJ_KIND_DIRECTORY
                             && entry.parent == 0
-                            && entry.name() == b"??"
+                            && entry.name().eq_ignore_ascii_case(b"global??")
                     })
                     .ok_or(nt_fs::STATUS_OBJECT_PATH_NOT_FOUND)?;
                 let (drive_map, drive_type) = nt_fs::process_device_map_from_links(

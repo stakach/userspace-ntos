@@ -12,9 +12,7 @@ use crate::BootPaths;
 pub enum LinkDirectory {
     /// The namespace root `\`.
     Root,
-    /// The global DOS device directory `\??`, which `\DosDevices` aliases.
-    DosDevices,
-    /// `\GLOBAL??`, the global DOS device directory spelled for per-session callers.
+    /// The global DOS device directory `\GLOBAL??`, which `\??` and `\DosDevices` lead to.
     GlobalDosDevices,
 }
 
@@ -22,7 +20,6 @@ impl LinkDirectory {
     pub fn name(self) -> &'static str {
         match self {
             Self::Root => "",
-            Self::DosDevices => "??",
             Self::GlobalDosDevices => "Global??",
         }
     }
@@ -74,12 +71,12 @@ pub fn boot_volume_links(
     let drive = core::str::from_utf8(paths.drive()).map_err(|_| BootVolumeLinkError::InvalidDevice)?;
     let root_suffix = core::str::from_utf8(&paths.system_root()[2..])
         .map_err(|_| BootVolumeLinkError::InvalidDevice)?;
-    let drive_link = |directory| VolumeLink {
-        directory, leaf: String::from(drive), target: String::from(device_name),
-    };
     let links = alloc::vec![
-        drive_link(LinkDirectory::DosDevices),
-        drive_link(LinkDirectory::GlobalDosDevices),
+        VolumeLink {
+            directory: LinkDirectory::GlobalDosDevices,
+            leaf: String::from(drive),
+            target: String::from(device_name),
+        },
         VolumeLink {
             directory: LinkDirectory::Root,
             leaf: String::from("SystemRoot"),
@@ -90,7 +87,9 @@ pub fn boot_volume_links(
         LinkDirectory::Root => format!("{}\\System32", link.path()),
         _ => format!("{}{root_suffix}\\System32", link.path()),
     }).collect();
-    probes.push(format!("\\DosDevices\\{drive}{root_suffix}\\System32"));
+    for alias in ["??", "DosDevices"] {
+        probes.push(format!("\\{alias}\\{drive}{root_suffix}\\System32"));
+    }
     Ok(BootVolumeLinks { links, probes, system32_suffix: format!("{root_suffix}\\System32") })
 }
 
@@ -110,18 +109,17 @@ mod tests {
         let device = r"\Device\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}";
         let links = boot_volume_links(device, &paths(b'C', "LiberNT")).unwrap();
         assert_eq!(links.links, vec![
-            VolumeLink { directory: LinkDirectory::DosDevices, leaf: "C:".into(), target: device.into() },
             VolumeLink { directory: LinkDirectory::GlobalDosDevices, leaf: "C:".into(), target: device.into() },
             VolumeLink { directory: LinkDirectory::Root, leaf: "SystemRoot".into(),
                 target: format!("{device}\\LiberNT") },
         ]);
         assert_eq!(links.links.iter().map(VolumeLink::path).collect::<Vec<_>>(),
-            vec![r"\??\C:", r"\Global??\C:", r"\SystemRoot"]);
+            vec![r"\Global??\C:", r"\SystemRoot"]);
         assert_eq!(links.system32_suffix, r"\LiberNT\System32");
         assert_eq!(links.probes, vec![
-            r"\??\C:\LiberNT\System32", r"\Global??\C:\LiberNT\System32",
-            r"\SystemRoot\System32", r"\DosDevices\C:\LiberNT\System32",
-        ], "every published spelling, and the DosDevices alias, must reach the same Device");
+            r"\Global??\C:\LiberNT\System32", r"\SystemRoot\System32",
+            r"\??\C:\LiberNT\System32", r"\DosDevices\C:\LiberNT\System32",
+        ], "every spelling of the DOS device directory must reach the same Device");
     }
 
     #[test]
@@ -129,7 +127,7 @@ mod tests {
         let device = r"\Device\HarddiskVolume7";
         let links = boot_volume_links(device, &paths(b'e', "w")).unwrap();
         assert_eq!(links.links[0].leaf, "E:");
-        assert_eq!(links.links[2].target, r"\Device\HarddiskVolume7\w");
+        assert_eq!(links.links[1].target, r"\Device\HarddiskVolume7\w");
         assert!(links.links.iter().all(|link| !link.target.contains("reactos")
             && !link.target.contains("Windows")));
         assert_eq!(links.system32_suffix, r"\w\System32");
