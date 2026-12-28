@@ -4,10 +4,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Visit the pending File rows after a system call.
 ///
-/// `progress_pass` runs when I/O moved or an earlier visit left `retry` set. It returns how much
-/// it did. `pipe_pass` visits the rows again only when there can be something new for them:
+/// `progress_pass` runs when I/O moved or somebody set `retry`, and takes that request. It returns
+/// how much it did. `pipe_pass` visits the rows again only when there can be something new for them:
 /// `pipe_moved` reports that a pipe end changed state, or the first visit after I/O moved a row or
-/// left `retry` set because a row needs another one. That request stays for the loop's finalizer.
+/// set `retry` again because a row needs another one. That request stays for the loop's finalizer.
 pub fn redrive_files_after_call<C>(
     context: &mut C,
     io_moved: bool,
@@ -17,7 +17,9 @@ pub fn redrive_files_after_call<C>(
     pipe_pass: impl FnOnce(&mut C),
 ) {
     let mut row_owed = false;
-    if io_moved || retry.swap(false, Ordering::AcqRel) {
+    // The visit answers every request made before it, also when moved I/O alone causes it.
+    let asked = retry.swap(false, Ordering::AcqRel);
+    if io_moved || asked {
         let moved = progress_pass(context);
         row_owed |= io_moved && (moved != 0 || retry.load(Ordering::Acquire));
     }
@@ -68,6 +70,12 @@ mod tests {
     #[test]
     fn a_visit_that_found_nothing_is_not_repeated() {
         assert_eq!(run(true, false, false, (0, false, false)), (1, 0, false));
+    }
+
+    #[test]
+    fn a_visit_answers_the_request_that_came_with_the_io() {
+        // The I/O Manager pump asks for a visit whenever it moves anything.
+        assert_eq!(run(true, true, false, (0, false, false)), (1, 0, false));
     }
 
     #[test]
