@@ -6,19 +6,20 @@
 
 use super::*;
 
-/// The KPCR page, in root's address space, of the system thread this channel names. Dispatch,
-/// provider-export and completion workers bring their own bank and are not system threads.
+/// The KPCR page of the system thread this channel names, in the driver's and in root's address
+/// space. Dispatch, provider-export and completion workers bring their own bank and are not
+/// system threads.
 fn system_thread_kpcr(
     inst: DriverInstance,
     caller: &HostedDriverCaller,
     channel: &crate::spawn_hosts::PumpChannel,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let runtime = caller.runtime.filter(|runtime| {
         runtime.shared_bank.is_none()
             && runtime.tcb == channel.tcb
             && channel.shared_va == inst.exec_shared_va
     })?;
-    hosted_worker_kpcr(runtime).map(|(_, executive)| executive)
+    hosted_worker_kpcr(runtime)
 }
 
 /// The IRQL byte of the exact physical lane: the primary, a provider-export worker, an ordinary
@@ -47,8 +48,27 @@ pub(super) unsafe fn address(
         inst.exec_shared_va,
         channel.shared_va,
         SH_HOSTED_CURRENT_IRQL,
-        thread_kpcr,
+        thread_kpcr.map(|(_, executive)| executive),
     )
+}
+
+/// Where the driver itself finds the byte that `address` returned for the same lane.
+pub(super) unsafe fn component_address(
+    inst: DriverInstance,
+    caller: &HostedDriverCaller,
+    channel: &crate::spawn_hosts::PumpChannel,
+) -> Option<u64> {
+    if let Some((component, _)) = system_thread_kpcr(inst, caller, channel) {
+        return component.checked_add(nt_hosted_runtime::KPCR_IRQL);
+    }
+    let bank = match caller.runtime {
+        None => FSD_SHARED_VADDR,
+        Some(runtime) => runtime
+            .shared_bank
+            .filter(|bank| bank.executive == channel.shared_va)?
+            .component,
+    };
+    bank.checked_add(SH_HOSTED_CURRENT_IRQL)
 }
 
 /// The IRQL a provider's lane calls back at. Its channel's bank holds it, except for a system
@@ -63,7 +83,7 @@ pub(super) unsafe fn provider_callback_irql(
         .and_then(|route| hosted_driver_caller(index, inst, route.badge()))
         .and_then(|caller| system_thread_kpcr(inst, &caller, channel));
     let address = match kpcr {
-        Some(kpcr) => kpcr + nt_hosted_runtime::KPCR_IRQL,
+        Some((_, kpcr)) => kpcr + nt_hosted_runtime::KPCR_IRQL,
         None => channel.shared_va + SH_HOSTED_CURRENT_IRQL,
     };
     read_volatile(address as *const u8)

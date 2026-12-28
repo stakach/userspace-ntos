@@ -229,5 +229,10 @@ pub(crate) unsafe fn service(
     if let Some(next) = effect.irql {
         write_volatile(irql_address as *mut u8, next);
     }
+    // Root has now proved whose byte this is. From here on the kernel serves the lane's CR8
+    // accesses on it; the lane comes back only with what the kernel leaves to root.
+    if let Some(byte) = hosted_lane_irql::component_address(inst, &caller, channel) {
+        hosted_task_priority::name_byte(channel.tcb, byte);
+    }
     Cr8FaultOutcome::Applied
 }

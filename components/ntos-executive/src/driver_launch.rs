@@ -981,6 +981,8 @@ mod hosted_driver_contiguous_memory;
 pub(crate) mod hosted_contiguous_ram_broker;
 #[path = "hosted_driver_physical_ranges.rs"]
 mod hosted_driver_physical_ranges;
+#[path = "hosted_task_priority.rs"]
+mod hosted_task_priority;
 #[path = "hosted_lane_irql.rs"]
 mod hosted_lane_irql;
 #[path = "hosted_driver_cr8_fault.rs"]
