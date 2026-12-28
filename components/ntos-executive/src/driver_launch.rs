@@ -981,6 +981,8 @@ mod hosted_driver_contiguous_memory;
 pub(crate) mod hosted_contiguous_ram_broker;
 #[path = "hosted_driver_physical_ranges.rs"]
 mod hosted_driver_physical_ranges;
+#[path = "hosted_task_priority.rs"]
+mod hosted_task_priority;
 #[path = "hosted_lane_irql.rs"]
 mod hosted_lane_irql;
 #[path = "hosted_driver_cr8_fault.rs"]
@@ -20424,6 +20426,10 @@ extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
     hosted_driver_requestor_process::requestor_process(irp)
 }
 
+extern "win64" fn s_io_is_32bit_process(irp: u64) -> u8 {
+    hosted_driver_process_bitness::is_32bit_process(irp) as u8
+}
+
 fn attached_requestor_process(irp: u64) -> u64 {
     query_requestor(irp, IrpRequestorQuery::Process)
 }
@@ -39438,7 +39444,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "IoIs32bitProcess",
-        hosted_driver_process_bitness::io_is_32bit_process as *const () as usize as u64,
+        s_io_is_32bit_process as *const () as usize as u64,
     );
     reg.bind(
         "IoWMIOpenBlock",
@@ -77129,13 +77135,10 @@ pub(crate) fn service_hosted_driver_ps_get_current_thread_id(
         };
     }
     let result = unsafe { crate::provider_registry_caller::resolve(ch).and_then(|caller| {
-        if matches!(selector, 1 | 2 | 5 | 6) {
+        if matches!(selector, 1 | 2 | 5) {
             crate::service_sec_image::with_provider_process_manager(|pm| {
                 pm.validate_native_handle_caller(caller)?;
                 let thread = caller.original_thread();
-                let process = if selector == 6 {
-                    u64::from(pm.process_wow64_pointer(thread.process_id())? != 0)
-                } else { 0 };
                 let teb = if selector == 5 {
                     pm.thread(thread.thread_id())
                             .ok_or(nt_process::STATUS_INVALID_HANDLE)?
@@ -77144,7 +77147,7 @@ pub(crate) fn service_hosted_driver_ps_get_current_thread_id(
                 Ok((
                     u64::from(thread.process_id()),
                     u64::from(thread.thread_id()),
-                    process,
+                    0,
                     0,
                     teb,
                 ))
@@ -77155,7 +77158,7 @@ pub(crate) fn service_hosted_driver_ps_get_current_thread_id(
         Ok((pid, tid, process, thread, teb)) => match selector {
             1 => (STATUS_SUCCESS, tid), 2 => (STATUS_SUCCESS, pid),
             3 => (STATUS_SUCCESS, thread), 4 => (STATUS_SUCCESS, process),
-            5 => (STATUS_SUCCESS, teb), 6 => (STATUS_SUCCESS, process),
+            5 => (STATUS_SUCCESS, teb),
             _ => (STATUS_INVALID_PARAMETER, 0),
         },
         Err(status) => (status as i32, 0),

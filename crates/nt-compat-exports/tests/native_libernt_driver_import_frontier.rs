@@ -270,9 +270,7 @@ fn pinned_dxgkrnl_wow64_check_uses_exact_process_architecture_proof() {
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     assert!(launch.contains("reg.bind(\n        \"IoIs32bitProcess\","));
     let adapter = include_str!("../../../components/ntos-executive/src/hosted_driver_process_bitness.rs");
-    assert!(launch.contains("process_wow64_pointer")
-        && launch.contains("original_thread")
-        && adapter.contains("query_requestor("),
+    assert!(adapter.contains("requestor_process(irp)") && adapter.contains("current_process()"),
         "the NULL form must use the actual caller process and an IRP its own requestor");
 }
 

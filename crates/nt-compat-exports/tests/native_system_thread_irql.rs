@@ -23,8 +23,10 @@ mod lanes { /* NATIVE_LANES */ }
 use spawn_hosts::{PumpChannel, Route};
 #[derive(Clone, Copy)] pub struct DriverInstance { tcb: u64, exec_shared_va: u64 }
 #[derive(Clone, Copy)] pub struct HostedDriverThreadRuntime {
-    tcb: u64, exec_alias_slot: u64, shared_bank: Option<u64>,
+    tcb: u64, exec_alias_slot: u64, shared_bank: Option<Bank>,
 }
+#[derive(Clone, Copy)] pub struct Bank { component: u64, executive: u64 }
+const FSD_SHARED_VADDR: u64 = 0x5000;
 pub struct HostedDriverCaller { runtime: Option<HostedDriverThreadRuntime> }
 const SH_HOSTED_CURRENT_IRQL: u64 = 0x990;
 const FSD_WORKER_KPCR_OFFSET: u64 = 0x1000;
@@ -35,13 +37,15 @@ fn hosted_worker_kpcr(runtime: HostedDriverThreadRuntime) -> Option<(u64, u64)> 
 }
 const THREAD: HostedDriverThreadRuntime =
     HostedDriverThreadRuntime { tcb: 20, exec_alias_slot: 7, shared_bank: None };
-const WORKER: HostedDriverThreadRuntime =
-    HostedDriverThreadRuntime { tcb: 30, exec_alias_slot: 8, shared_bank: Some(1) };
+fn worker() -> HostedDriverThreadRuntime {
+    let shared_bank = Some(Bank { component: 0x9000, executive: page(1) });
+    HostedDriverThreadRuntime { tcb: 30, exec_alias_slot: 8, shared_bank }
+}
 fn hosted_driver_caller(_: usize, _: DriverInstance, badge: u64) -> Option<HostedDriverCaller> {
     match badge {
         10 => Some(HostedDriverCaller { runtime: None }),
         20 => Some(HostedDriverCaller { runtime: Some(THREAD) }),
-        30 => Some(HostedDriverCaller { runtime: Some(WORKER) }),
+        30 => Some(HostedDriverCaller { runtime: Some(worker()) }),
         _ => None,
     }
 }
@@ -74,6 +78,14 @@ fn main() {
         assert_eq!(at(20, &primary), None);
         assert_eq!(at(10, &thread), None);
         assert_eq!(at(20, &worker), None);
+
+        // The driver sees the same byte at its own address.
+        let seen = |badge, channel: &PumpChannel| hosted_lane_irql::component_address(
+            inst, &hosted_driver_caller(0, inst, badge).unwrap(), channel);
+        assert_eq!(seen(10, &primary), Some(0x5000 + 0x990));
+        assert_eq!(seen(30, &worker), Some(0x9000 + 0x990));
+        assert_eq!(seen(20, &thread), Some(0x7000 + 0x50));
+        assert_eq!(seen(30, &channel(30, page(0))), None, "another bank than the worker's own");
 
         // The thread calls back at its own IRQL, whatever the primary is doing.
         *((page(0) + 0x990) as *mut u8) = 2;
@@ -148,6 +160,12 @@ fn a_system_threads_irql_is_its_own() {
 #[test]
 fn every_irql_user_asks_the_calling_lane() {
     assert!(CR8.contains("hosted_lane_irql::address(index, inst, &caller, channel)"));
+    // The kernel is told the byte only once root has served an access on it. An interrupt lane's
+    // IRQL belongs to a transaction that root alone may change.
+    let named = CR8.find("hosted_task_priority::name_byte(").unwrap();
+    assert_eq!(CR8.matches("name_byte(").count(), 1);
+    assert!(CR8.find("pub(crate) unsafe fn service(").unwrap() < named);
+    assert!(CR8.rfind("write_volatile(irql_address").unwrap() < named);
     let interrupt = slice(
         LAUNCH,
         "pub(crate) fn service_hosted_driver_interrupt(",
