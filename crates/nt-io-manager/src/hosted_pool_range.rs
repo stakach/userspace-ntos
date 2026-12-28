@@ -12,6 +12,15 @@ pub struct HostedPoolAllocation {
     pub capacity: u64,
 }
 
+/// Set in the capacity word of a block's header when the root has records of the block. A driver
+/// that frees a block without this mark needs no answer from the root.
+pub const ROOT_KNOWS: u64 = 1 << 63;
+
+/// The capacity in the first word of a block's header.
+pub fn header_capacity(word: u64) -> u64 {
+    word & !ROOT_KNOWS
+}
+
 /// Locate the one bump allocation containing `[target_offset, target_offset + length)`.
 ///
 /// `arena_bytes` is the immutable mapped extent. `used` is the provider-writable high-water
@@ -43,7 +52,7 @@ pub fn walk_hosted_pool_allocation(
         if payload > used {
             return None;
         }
-        let capacity = read_capacity(header)?;
+        let capacity = header_capacity(read_capacity(header)?);
         if capacity == 0 {
             return None;
         }
