@@ -21,7 +21,7 @@ if __package__:
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
-    from .ci_kvm_guest_memory import interaction_failed, save_guest_memory
+    from .ci_kvm_guest_memory import GUEST_MEMORY, interaction_failed, save_guest_memory
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -54,7 +54,7 @@ else:
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
-    from ci_kvm_guest_memory import interaction_failed, save_guest_memory
+    from ci_kvm_guest_memory import GUEST_MEMORY, interaction_failed, save_guest_memory
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -103,7 +103,6 @@ INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
 # When each part of the serial log arrived: seconds since launch, and the log's size then.
 LOG_TIMES = ROOT / "native-kvm-log-times.txt"
 # Guest memory as a file in RAM, for the reader of the kernel's debug ring.
-GUEST_MEMORY = Path("/dev/shm/native-kvm-guest-memory")
 KEPT_GUEST_MEMORY = ROOT / "native-kvm-guest-memory.zst"
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"

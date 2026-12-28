@@ -16,8 +16,12 @@ from pathlib import Path
 import re
 import socket
 import sys
-import tempfile
 import time
+
+try:
+    from .ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
+except ImportError:
+    from ci_kvm_guest_memory import GUEST_MEMORY, GuestMemory
 
 BOOT = "# boot"
 REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
@@ -35,22 +39,94 @@ def parse_registers(text):
     return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "RBP", "CR3")), found["HLT"][1] == "1")
 
 
-def call_chain(pointer, frame, stack):
-    """The return addresses outwards from the frame at `frame`, given the words from `pointer` up.
+def follows_call(code):
+    """Whether the bytes in front of an address, at least seven, end in a call instruction."""
+    if len(code) < 7:
+        return False
+    # FF /2: the operand is a register, or memory at a register with or without displacement.
+    def indirect(length):
+        modrm = code[1 - length]
+        plain = {0xc0: 2, 0x00: 2, 0x40: 3, 0x80: 6}[modrm & 0xc0]
+        if modrm & 0xc7 == 5:  # relative to the next instruction
+            plain = 6
+        elif modrm & 0xc0 != 0xc0 and modrm & 7 == 4:  # with an index byte
+            plain += 1
+        return code[-length] == 0xff and modrm & 0x38 == 0x10 and plain == length
+    return code[-5] == 0xe8 or any(indirect(length) for length in (2, 3, 4, 6, 7))
 
-    The executive and its drivers keep frame pointers: each frame holds the caller's, then the
-    return address.
+
+def call_chain(pointer, frame, stack, is_return):
+    """The return addresses outwards from the frame at `frame`.
+
+    `stack` is a copy of the words from `pointer` up. The executive and its drivers keep frame
+    pointers: each frame holds the caller's, then the return address. The guest runs on between
+    the reading of its registers and of its stack, so the innermost functions can have returned.
+    The stack then holds older frames too, and some of those end in a zero like the outermost
+    one. The outermost frame lies above all others: the chain is the longest of those that lead
+    to the highest end.
     """
-    chain, floor = [], pointer
-    while frame >= floor and frame % 8 == 0 and (index := (frame - pointer) // 8) + 1 < len(stack):
-        chain.append(stack[index + 1])
-        floor, frame = frame + 16, stack[index]
-    return chain
+    def walk(at, known=()):
+        """The frames up from the word `at`, and whether they reach an end not in `known`."""
+        frames = []
+        while 0 <= at < len(stack) - 1 and at not in known:
+            outer = stack[at]
+            if not is_return(stack[at + 1]):
+                # Nothing called the outermost function.
+                return frames, bool(frames) and outer == 0
+            frames.append(at)
+            if outer == 0:
+                return frames, True
+            if outer % 8 or outer < pointer + 8 * at + 16:
+                break
+            at = (outer - pointer) // 8
+        return frames, False
+
+    known, longest, end = set(), [], pointer + 8 * len(stack)
+    for at, outer in enumerate(stack):
+        if (outer == 0 or pointer + 8 * at < outer < end) and at not in known:
+            frames, complete = walk(at, known)
+            known.update(frames)
+            if complete and (not longest or frames[-1] > longest[-1]):
+                longest = frames
+    frames, complete = walk((frame - pointer) // 8) if frame % 8 == 0 else ([], False)
+    if longest and not (complete and frames[-1] == longest[-1]):
+        frames = longest
+    return [stack[at + 1] for at in frames]
 
 
-def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
-    """Record samples until QEMU closes the stream."""
-    saved = Path(tempfile.mkdtemp()) / "stack"
+class Guest:
+    """What a sample needs of the memory of the QEMU that is running."""
+
+    def __init__(self, path):
+        self.path, self.memory, self.returns = path, None, {}
+
+    def stack(self, space, pointer):
+        """The words from `pointer` up, as they are now."""
+        data = self.read(space, pointer, STACK_BYTES)
+        return array("Q", data[:len(data) & ~7])
+
+    def read(self, space, address, count):
+        if self.memory is None:
+            try:
+                self.memory = GuestMemory.open(self.path)
+            except (OSError, ValueError):  # not there yet
+                return b""
+        return self.memory.read(space, address, count)
+
+    def is_return(self, space, address):
+        """Whether the instruction in front of `address` is a call."""
+        key = space, address
+        if key not in self.returns:
+            self.returns[key] = follows_call(self.read(space, address - 7, 7))
+        return self.returns[key]
+
+
+def sample_boot(stream, output, hz, guest, clock=time.monotonic, sleep=time.sleep):
+    """Record samples until QEMU closes the stream.
+
+    `guest` reads memory in the address space of the sample, because another program can be
+    running by then.
+    """
     def command(name, **arguments):
         stream.write(json.dumps({"execute": name, "arguments": arguments}).encode() + b"\n")
         stream.flush()
@@ -59,12 +135,6 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             if "return" in reply or "error" in reply:
                 return reply
         raise EOFError
-    def stack(pointer):
-        # QEMU writes what is mapped, and reports an error where the stack ends.
-        saved.unlink(missing_ok=True)
-        command("memsave", **{"val": pointer, "size": STACK_BYTES, "filename": str(saved)})
-        data = saved.read_bytes() if saved.exists() else b""
-        return array("Q", data[:len(data) & ~7])
     stream.readline()  # the greeting
     command("qmp_capabilities")
     started = clock()
@@ -76,7 +146,9 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             rip, pointer, frame, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
             if not halted and rip < KERNEL_START:
-                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer)))
+                chain = call_chain(pointer, frame, guest.stack(space, pointer),
+                                   lambda address: guest.is_return(space, address))
+                line += " " + ",".join(f"{at:x}" for at in chain)
             print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 
@@ -89,7 +161,7 @@ def sample(path, output, hz):
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(str(path))
                     with connection.makefile("rwb") as stream:
-                        sample_boot(stream, lines, hz)
+                        sample_boot(stream, lines, hz, Guest(GUEST_MEMORY))
             except (OSError, EOFError, ValueError):
                 time.sleep(0.5)
 
