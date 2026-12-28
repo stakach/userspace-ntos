@@ -2870,7 +2870,9 @@ pub(super) fn pin_admitted_forward(
     let _guard = lock();
     nt_io_manager::forward_projection::HostedForwardSourcePin::acquire_admitted(
         ledger(), source.index(), admission.allocation,
-    ).map_err(|_| nt_io_manager::forward_projection::CallDriverRefusal::ForeignIrp)
+    )
+    .inspect(|_| unsafe { hosted_caller_pins::note(admission.allocation.owner) })
+    .map_err(|_| nt_io_manager::forward_projection::CallDriverRefusal::ForeignIrp)
 }
 
 /// The target was never published. Reconcile the exact source pin under its ledger lock;
@@ -3783,6 +3785,7 @@ pub(super) fn admit_projected_start_io_packet(
         observed,
         dispatch_device,
     )
+    .inspect(|_| unsafe { hosted_caller_pins::note(source.owner) })
     .map_err(|_| STATUS_INVALID_HANDLE)
 }
 
@@ -4091,6 +4094,7 @@ pub(super) fn pin(
             return None;
         }
     }
+    unsafe { hosted_caller_pins::note(owner.owner) };
     Some((ticket, owner))
 }
 

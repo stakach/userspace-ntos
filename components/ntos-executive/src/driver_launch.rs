@@ -954,6 +954,8 @@ mod hosted_driver_process_state;
 pub(crate) mod hosted_driver_ps_handle_reference;
 #[path = "hosted_driver_create_mdl.rs"]
 mod hosted_driver_create_mdl;
+#[path = "hosted_caller_pins.rs"]
+mod hosted_caller_pins;
 #[path = "hosted_mdl_registration.rs"]
 mod hosted_mdl_registration;
 #[path = "hosted_mdl_pfn.rs"]
@@ -1375,6 +1377,8 @@ const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
 const FSD_DATA_LEGAL_CHARACTERS_OFF: u64 = 0xA48;
 const FSD_DATA_FILE_CACHE_OFF: u64 = 0xA50;
 const FSD_DATA_WORK_ITEM_EVENT_OFF: u64 = 0xA58;
+/// See `hosted_caller_pins`.
+const FSD_DATA_CALLER_PINS_OFF: u64 = 0xA70;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -43583,6 +43587,7 @@ unsafe fn run_irp_with_bank(
 
     // The broker binds this caller-owned packet to the active canonical dispatch and exact
     // pending-node generation before any driver code can forward it to a lower provider.
+    let caller_pins = hosted_caller_pins::count(FSD_DATA_VADDR);
     let binding = match transport.bind_packet(owner_node, canonical_irp_id, irp) {
         Ok(binding) => binding,
         Err(registration_status) => {
@@ -43786,7 +43791,8 @@ unsafe fn run_irp_with_bank(
             HOSTED_IRP_COMPLETED_DISPATCH => {
                 // The source ticket exists for every projected IRP. Only an exact live pin
                 // transfers this completed graph to its deferred publication owner.
-                let retained_source = retained_caller_source_pin(owner_node, canonical_irp_id, irp);
+                let retained_source = hosted_caller_pins::count(FSD_DATA_VADDR) != caller_pins
+                    && retained_caller_source_pin(owner_node, canonical_irp_id, irp);
                 if let Some(phase) = nt_io_manager::CompletionOwnerPhase::CompletedDispatch
                     .dispatch_return_with_retained_source(
                         ret as u32 == STATUS_PENDING,
