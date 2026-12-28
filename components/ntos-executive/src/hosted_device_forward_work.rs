@@ -102,6 +102,12 @@ impl Source {
             Self::Read(_) => FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
         }
     }
+    fn control_code(&self) -> u32 {
+        match self {
+            Self::Control(source) => source.request().code,
+            Self::Read(_) => 0,
+        }
+    }
     fn completion_finished(&self) -> bool {
         match self {
             Self::Control(source) => source.completion_finished(),
@@ -182,17 +188,26 @@ static CURSOR: AtomicU64 = AtomicU64::new(0);
 static HOLD_REFUSAL_TRACE: AtomicU64 = AtomicU64::new(0);
 
 /// An unsuccessful forward reaches the driver above as a status it often hides, so the device,
-/// the status and the place in this file that decided it are recorded here.
+/// the control code (0 for a READ), the status and the place in this file that decided it are
+/// recorded here, once for each distinct case.
 #[track_caller]
-fn trace_unsuccessful(device: u64, status: i32) {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    if status >= 0 || COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
-    print_str(b"[device-forward] unsuccessful device/status/line=");
+fn trace_unsuccessful(device: u64, code: u32, status: i32) {
+    static mut SEEN: [(u64, u32, i32, u32); 96] = [(0, 0, 0, 0); 96];
+    if status >= 0 { return; }
+    let line = core::panic::Location::caller().line();
+    let case = (device, code, status, line);
+    let seen = unsafe { &mut *core::ptr::addr_of_mut!(SEEN) };
+    let Some(free) = seen.iter().position(|row| *row == case || row.3 == 0) else { return; };
+    if seen[free] == case { return; }
+    seen[free] = case;
+    print_str(b"[device-forward] unsuccessful device/code/status/line=");
     print_hex_u64(device);
+    print_str(b"/");
+    print_hex(code);
     print_str(b"/");
     print_hex(status as u32);
     print_str(b"/");
-    print_u64(u64::from(core::panic::Location::caller().line()));
+    print_u64(u64::from(line));
     print_str(b"\n");
 }
 
@@ -223,7 +238,7 @@ unsafe fn refuse_unentered(
     mut source: Source,
     status: i32,
 ) -> Option<i32> {
-    trace_unsuccessful(source.device_id().raw(), status);
+    trace_unsuccessful(source.device_id().raw(), source.control_code(), status);
     if !source.write_refusal(status) {
         // A captured source changed while this exact Call was parked. Releasing
         // its pin or returning a value would let classpnp observe stale SUCCESS.
@@ -284,7 +299,7 @@ pub(super) unsafe fn submit(
         Ok(source) => Source::Control(source),
         Err(error) => {
             let status = capture_status(error);
-            trace_unsuccessful(target_device, status);
+            trace_unsuccessful(target_device, 0, status);
             return Some(status);
         }
     };
@@ -309,7 +324,7 @@ pub(super) unsafe fn submit_read(
                 hosted_device_read_capture::CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
                 hosted_device_read_capture::CaptureError::Unsupported => NOT_SUPPORTED,
             };
-            trace_unsuccessful(target_device, status);
+            trace_unsuccessful(target_device, 0, status);
             return Some(status);
         }
     };
@@ -484,7 +499,7 @@ impl Work {
     /// The request ends without an answer of the lower driver.
     #[track_caller]
     fn fail(&mut self, status: i32) {
-        trace_unsuccessful(self.source.device_id().raw(), status);
+        trace_unsuccessful(self.source.device_id().raw(), self.source.control_code(), status);
         self.terminal_status = Some(status);
     }
 
@@ -605,7 +620,7 @@ impl Work {
             self.fail(INVALID_DEVICE_REQUEST);
             return;
         }
-        trace_unsuccessful(self.source.device_id().raw(), status);
+        trace_unsuccessful(self.source.device_id().raw(), self.source.control_code(), status);
         self.terminal_status = Some(status);
         self.terminal_information = information;
         self.terminal_output = output;
@@ -652,7 +667,7 @@ impl Work {
         {
             return;
         }
-        trace_unsuccessful(self.source.device_id().raw(), completion.status as i32);
+        trace_unsuccessful(self.source.device_id().raw(), self.source.control_code(), completion.status as i32);
         self.terminal_status = Some(completion.status as i32);
         self.terminal_information = completion.information;
     }
