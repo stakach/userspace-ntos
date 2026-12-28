@@ -16,6 +16,7 @@ mod lane_stamp;
 mod local_event;
 mod local_sync;
 mod local_timer;
+mod named_files;
 mod stack_activation;
 mod stack_publication;
 mod stack_ready;
@@ -32,6 +33,7 @@ pub use lane_stamp::*;
 pub use local_event::*;
 pub use local_sync::*;
 pub use local_timer::*;
+pub use named_files::*;
 pub use nt_component_suspension::{
     LaneHandle, SuspensionCaller, SuspensionHostedClient, SuspensionOwner as ProviderWaitOwner,
 };
