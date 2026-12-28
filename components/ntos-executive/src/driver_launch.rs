@@ -902,6 +902,8 @@ pub(crate) mod hosted_driver_thread_priority;
 mod hosted_driver_worker_priority;
 #[path = "hosted_driver_hal_idt_irql.rs"]
 mod hosted_driver_hal_idt_irql;
+#[path = "hosted_driver_current_identity.rs"]
+mod hosted_driver_current_identity;
 #[path = "hosted_driver_process_attach.rs"]
 pub(crate) mod hosted_driver_process_attach;
 #[path = "hosted_driver_spin_lock.rs"]
@@ -20086,7 +20088,7 @@ extern "win64" fn s_ob_open_object_by_pointer(
 
 /// `HANDLE PsGetCurrentProcessId()`.
 extern "win64" fn s_ps_get_current_process_id() -> u64 {
-    current_ps_value(2)
+    hosted_driver_current_identity::current_process_id()
 }
 
 fn primary_token_request(op: u64, value: u64) -> u64 {
@@ -20118,7 +20120,7 @@ extern "win64" fn s_ps_dereference_primary_token(token: u64) {
 
 /// Public NT identifiers never expose scheduler-private hosted handles.
 extern "win64" fn s_ps_get_current_thread_id() -> u64 {
-    current_ps_value(1)
+    hosted_driver_current_identity::current_thread_id()
 }
 
 fn hosted_thread_correlation() -> u64 { current_ps_value(0) }
@@ -20333,7 +20335,7 @@ extern "win64" fn s_ps_terminate_system_thread(status: i32) {
 
 /// Canonical published objects, mapped under the authenticated execution actor.
 extern "win64" fn s_current_process() -> u64 {
-    current_ps_value(4)
+    hosted_driver_current_identity::current_process()
 }
 
 /// The current ETHREAD is a driver-visible value in the hosted KPCR. Root service calls still
@@ -20422,7 +20424,7 @@ extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
 
 /// `PVOID IoGetCurrentProcess()` — same as above.
 extern "win64" fn s_io_get_current_process() -> u64 {
-    current_ps_value(4)
+    hosted_driver_current_identity::current_process()
 }
 
 /// `NTSTATUS ZwClose(HANDLE)`.
