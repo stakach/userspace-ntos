@@ -818,7 +818,7 @@ impl HostedIrqServiceCommand {
                 HostedIrqServiceKind::PoolRetirement => {
                     self.authority_cookie == 0
                         && self.argument_count == 2
-                        && matches!(self.arguments[0], 2 | 3)
+                        && matches!(self.arguments[0], 2 | 3 | crate::LET_HOLDER_RUN)
                         && self.arguments[1] != 0
                         && self.arguments[2..].iter().all(|argument| *argument == 0)
                 }
