@@ -23,6 +23,8 @@ pub(crate) enum Kind {
 enum Phase {
     Lookup,
     Submitted(PendingFileTargetCall),
+    /// The volume the name is on is being offered to the file systems.
+    Mounting(crate::driver_launch::VolumeNameWait),
     Resolved(Result<(u64, Vec<u16>), u32>),
     ReplyReady(u32),
     ReplyIndeterminate,
@@ -185,9 +187,16 @@ unsafe fn terminal(
     desired_access: u32,
 ) -> Phase {
     match terminal {
-        FileTargetOwnedTerminal::Success(target) => Phase::Resolved(
-            crate::driver_launch::registered_device_for_file_target(
-                target, crate::driver_launch::DeviceNameUse::Open { desired_access })),
+        FileTargetOwnedTerminal::Success(target) => {
+            use crate::driver_launch::NamedFile;
+            match crate::driver_launch::registered_device_for_file_target(
+                target, crate::driver_launch::DeviceNameUse::Open { desired_access })
+            {
+                Ok(NamedFile::Device(device, remaining)) => Phase::Resolved(Ok((device, remaining))),
+                Ok(NamedFile::Mounting(wait)) => Phase::Mounting(wait),
+                Err(status) => Phase::Resolved(Err(status)),
+            }
+        }
         FileTargetOwnedTerminal::Failure(status) => Phase::Resolved(Err(status.raw() as u32)),
         FileTargetOwnedTerminal::Incoherent(_) => Phase::Quarantined,
     }
@@ -254,6 +263,16 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                 }
             }
         }
+        Phase::Mounting(wait) => match wait.resolve() {
+            Some(resolved) => {
+                work.phase = Phase::Resolved(resolved);
+                true
+            }
+            None => {
+                work.phase = Phase::Mounting(wait);
+                false
+            }
+        },
         Phase::Resolved(resolved) => {
             if work.abandoned || work.reference.validate(&handler.pm).is_err()
                 || handler.pm.validate_native_handle_caller(work.caller).is_err()

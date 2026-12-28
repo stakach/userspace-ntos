@@ -59,6 +59,13 @@ impl PartitionIdentity {
     }
 }
 
+/// Whether the name is opened without a file system, mounted or not.
+pub(crate) fn names_device_itself(remaining: &[u16], name_use: DeviceNameUse) -> bool {
+    remaining.is_empty()
+        && matches!(name_use, DeviceNameUse::Open { desired_access }
+            if desired_access & !DEVICE_ONLY_ACCESS == 0)
+}
+
 fn unique_id(answer: &[u8], information: u64) -> Option<&[u8]> {
     let answer = answer.get(..usize::try_from(information).ok()?)?;
     let length = u16::from_le_bytes(answer.get(..2)?.try_into().ok()?) as usize;
@@ -124,10 +131,7 @@ impl<P> IoManager<P> {
         remaining: &[u16],
         name_use: DeviceNameUse,
     ) -> DeviceId {
-        let device_itself = remaining.is_empty()
-            && matches!(name_use, DeviceNameUse::Open { desired_access }
-                if desired_access & !DEVICE_ONLY_ACCESS == 0);
-        if device_itself {
+        if names_device_itself(remaining, name_use) {
             return device;
         }
         self.mounted_file_system(device).unwrap_or(device)

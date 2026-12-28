@@ -123,8 +123,7 @@ extern "win64" fn normalize_status(status: i32, otherwise: i32) -> i32 {
 
 /// `BOOLEAN FsRtlIsTotalDeviceFailure(NTSTATUS)`: false when the device lost only this block.
 extern "win64" fn is_total_device_failure(status: i32) -> u8 {
-    let partial = [NtStatus::CRC_ERROR.raw(), NtStatus::DEVICE_DATA_ERROR.raw()];
-    u8::from(status < 0 && !partial.contains(&status))
+    u8::from(NtStatus(status).is_total_device_failure())
 }
 
 /// `FsRtlLegalAnsiCharacterArray` is a pointer to the table.

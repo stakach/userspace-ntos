@@ -30,6 +30,12 @@ impl NtStatus {
         self.0 >= 0
     }
 
+    /// `FsRtlIsTotalDeviceFailure`: an error that is about more than one block of the device.
+    #[inline]
+    pub const fn is_total_device_failure(self) -> bool {
+        self.0 < 0 && self.0 != Self::CRC_ERROR.0 && self.0 != Self::DEVICE_DATA_ERROR.0
+    }
+
     /// Severity error or warning (top bit set / negative).
     #[inline]
     pub const fn is_error(self) -> bool {
@@ -90,6 +96,9 @@ statuses! {
     INSTRUCTION_MISALIGNMENT = 0xC000_00AAu32;
     CRC_ERROR = 0xC000_003Fu32;
     DEVICE_DATA_ERROR = 0xC000_009Cu32;
+    NO_SUCH_DEVICE = 0xC000_000Eu32;
+    UNRECOGNIZED_VOLUME = 0xC000_014Fu32;
+    FS_DRIVER_REQUIRED = 0xC000_019Cu32;
     /// The I/O manager must restart name resolution using the driver's reparse target.
     REPARSE = 0x0000_0104u32;
     /// A completion routine retained ownership of the IRP and stopped unwinding.

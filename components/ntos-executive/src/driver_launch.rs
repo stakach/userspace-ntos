@@ -235,13 +235,14 @@ pub(crate) fn plain_file_pump_fault() -> Option<hosted_file_owners::FilePumpFaul
 
 /// Root boundary (#420): continue each ordinary File row's kept pump, each kept backend
 /// dispatch and an unfinished reinitialization callback once, deliver PnP notifications,
-/// identify volumes that arrived, and tell the mount manager the boot volume's letter.
+/// identify volumes that arrived, offer opened ones to the file systems, and tell the mount manager the boot volume's letter.
 pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
     hosted_file_owners::redrive_plain_suspended_pumps()
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
         .saturating_add(hosted_driver_fs_change::redrive())
         .saturating_add(hosted_volume_mount::redrive())
+        .saturating_add(hosted_volume_mount_request::redrive())
         .saturating_add(hosted_drive_letter::redrive())
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
@@ -252,6 +253,7 @@ pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
         hosted_driver_pnp_notification::ready_identity(),
         hosted_driver_fs_change::ready_identity(),
+        hosted_volume_mount_request::ready_identity(),
         hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
 }
@@ -752,6 +754,12 @@ mod hosted_lane_window;
 mod root_device_control;
 #[path = "hosted_volume_mount.rs"]
 mod hosted_volume_mount;
+#[path = "hosted_foreign_device.rs"]
+mod hosted_foreign_device;
+#[path = "hosted_volume_mount_request.rs"]
+mod hosted_volume_mount_request;
+pub(crate) use hosted_volume_mount_request::VolumeNameWait;
+pub(crate) use hosted_volume_mount_request::service as service_hosted_volume_mount;
 #[path = "hosted_drive_letter.rs"]
 mod hosted_drive_letter;
 #[path = "native_storage_transfer_limit.rs"]
@@ -1983,6 +1991,7 @@ pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
 pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
+pub const FSD_SERVICE_VOLUME_MOUNT_LABEL: u64 = 0x7FA;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2060,6 +2069,7 @@ const _: () = {
         FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL,
         FSD_SERVICE_PNP_NOTIFICATION_LABEL,
         FSD_SERVICE_FS_CHANGE_LABEL,
+        FSD_SERVICE_VOLUME_MOUNT_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -2128,6 +2138,7 @@ pub const FSD_DISPATCH_DRIVER_REINIT: u64 = u64::MAX - 0x782;
 pub const FSD_DISPATCH_BOOT_DRIVER_REINIT: u64 = u64::MAX - 0x787;
 pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
 pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
+pub const FSD_DISPATCH_VOLUME_MOUNT: u64 = u64::MAX - 0x78A;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -42029,6 +42040,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_FS_CHANGE {
         return hosted_driver_fs_change::component_dispatch();
     }
+    if major == FSD_DISPATCH_VOLUME_MOUNT {
+        return hosted_volume_mount_request::component_dispatch();
+    }
     let request_drv = match read_volatile((FSD_SHARED_VADDR + SH_DRVOBJ) as *const u64) {
         0 => req.drv,
         drv => drv,
@@ -47800,8 +47814,10 @@ pub(crate) fn registered_dos_drive_type(target: &[u8]) -> Option<u8> {
 
 pub(crate) use nt_io_manager::volume_mount::DeviceNameUse;
 
+pub(crate) use hosted_io_create_file_ingress::NamedFile;
+
 /// Resolve a native file name through the Object Manager to its exact published device, or to
-/// the file system mounted on it.
+/// the file system mounted on it. DEVICE_BUSY asks for an owner that can wait.
 /// Dispatch policy belongs to the caller; this does not imply a filesystem device.
 pub(crate) fn resolve_hosted_device_file_name(
     name: &[u16],
@@ -47814,7 +47830,7 @@ pub(crate) fn resolve_hosted_device_file_name(
 pub(crate) fn registered_device_for_file_target(
     target: nt_object_client::FilePathTarget,
     name_use: DeviceNameUse,
-) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
+) -> Result<NamedFile, u32> {
     hosted_io_create_file_ingress::from_resolved_file_target(target, name_use)
 }
 
