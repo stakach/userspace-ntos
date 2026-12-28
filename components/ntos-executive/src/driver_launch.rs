@@ -20086,10 +20086,10 @@ extern "win64" fn s_ps_get_current_process_id() -> u64 {
 }
 
 fn primary_token_request(op: u64, value: u64) -> u64 {
-    let (info, status, result, unused0, unused1) = unsafe {
+    let (info, status, result, _, _) = unsafe {
         call_on4_raw((FSD_SERVICE_PRIMARY_TOKEN_LABEL << 12) | 2, op, value, 0, 0)
     };
-    if info != 2 || status as u32 as i32 != STATUS_SUCCESS || unused0 != 0 || unused1 != 0 {
+    if info != 2 || status as u32 as i32 != STATUS_SUCCESS {
         unsafe {
             crate::provider_bugcheck::report(0xc4, [FSD_SERVICE_PRIMARY_TOKEN_LABEL, op, status, info]);
         }
