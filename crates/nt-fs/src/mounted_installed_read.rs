@@ -9,8 +9,8 @@ use crate::{checked_partition_lba, BlockOperation, FatPathError, FatPathGeometry
 
 // The installed layer is immutable for this mount generation. A larger file remains readable
 // when a bounded chain index stops growing; the cursor resumes from its longest proven prefix.
-const CHAIN_INDEX_CAP: usize = 16;
-const CHAIN_CLUSTER_CAP: usize = 65_536;
+const CHAIN_INDEX_CAP: usize = 256;
+const CHAIN_RUN_CAP: usize = 1024;
 
 struct IndexedChain {
     mount: u64,
@@ -73,11 +73,7 @@ impl ReadSectorClaim {
     /// Translate the exact claimed range to a physical read. The route owner checks disk bounds
     /// before entry; this also rejects relative-sector and LBA arithmetic overflow.
     pub fn block_read_operation(self, partition_start: u64) -> Option<BlockOperation> {
-        if self.sectors == 0
-            || (self.sectors > 1 && self.request.kind != FatRangeRequestKind::Data)
-        {
-            return None;
-        }
+        if self.sectors == 0 { return None; }
         let first = self.request.sector.checked_sub(self.fetch.lead)?;
         let last = first.checked_add(self.fetch.sectors.checked_sub(1)?)?;
         let lba = checked_partition_lba(partition_start, first)?;
@@ -227,7 +223,10 @@ impl ReadCompletions {
         let entry = &mut self.entries[index];
         let cursor = entry.cursor.as_ref()?;
         let request = cursor.request()?;
-        let sectors = cursor.contiguous_data_sectors(max_sectors).unwrap_or(1);
+        let sectors = match request.kind {
+            FatRangeRequestKind::Data => cursor.contiguous_data_sectors(max_sectors),
+            FatRangeRequestKind::Fat => cursor.fat_walk_sectors(max_sectors),
+        }.unwrap_or(1);
         let claim = ReadSectorClaim { irp: entry.irp, mount: entry.mount, file: entry.file,
             request, sectors, fetch: fetch(sectors), generation };
         self.next_generation = generation;
@@ -291,13 +290,12 @@ impl ReadCompletions {
             Ok(bytes) if bytes.len() == claim.fetch.sectors as usize * 512 => {
                 let bytes = &bytes[claim.fetch.lead as usize * 512..][..claim.sectors as usize * 512];
                 let cursor = entry.cursor.as_mut().ok_or(ReadError::WrongClaim)?;
-                if claim.sectors == 1 {
-                    cursor.feed(claim.request, bytes.try_into().expect("exact sector length"),
-                        &mut entry.output).map_err(MountedSectorError::Fat)
-                } else {
-                    cursor.feed_contiguous_data(claim.request, bytes, &mut entry.output)
-                        .map_err(MountedSectorError::Fat)
-                }
+                match claim.request.kind {
+                    FatRangeRequestKind::Fat =>
+                        cursor.feed_fat_walk(claim.request, bytes.as_chunks::<512>().0),
+                    FatRangeRequestKind::Data =>
+                        cursor.feed_contiguous_data(claim.request, bytes, &mut entry.output),
+                }.map_err(MountedSectorError::Fat)
             }
             Ok(_) => Err(MountedSectorError::Fat(FatPathError::WrongRequest)),
             Err(error) => Err(error),
@@ -337,7 +335,7 @@ impl ReadCompletions {
     fn retain_chain(chains: &mut Vec<IndexedChain>, next_eviction: &mut usize,
         mount: u64, cursor: &FatRangeLookup) -> Result<(), FatPathError>
     {
-        if cursor.verified_len() > CHAIN_CLUSTER_CAP { return Ok(()); }
+        if cursor.verified_runs() > CHAIN_RUN_CAP { return Ok(()); }
         if let Some(index) = chains.iter_mut().find(|index| index.mount == mount
             && index.chain.geometry() == cursor.geometry()
             && index.chain.first_cluster() == cursor.first_cluster()) {
@@ -687,7 +685,7 @@ mod tests {
         }, ..claim }.block_read_operation(100), None);
         assert_eq!(ReadSectorClaim { sectors: 2, fetch: SectorFetch::exact(2), request: FatRangeRequest {
             sector: 1, kind: FatRangeRequestKind::Fat,
-        }, ..claim }.block_read_operation(100), None);
+        }, ..claim }.block_read_operation(100), Some(BlockOperation::Read { lba: 101, sectors: 2 }));
     }
 
     #[test]
@@ -992,5 +990,91 @@ mod tests {
         assert!(!reads.chains.iter().any(|entry| entry.chain.first_cluster() == 2));
         reads.capture_range(200, 7, 200, geometry, 2, 512, 512, None).unwrap();
         assert_eq!(reads.claim_next().unwrap().request.kind, FatRangeRequestKind::Fat);
+    }
+
+    /// A FAT of `clusters` entries in which each file cluster is followed by the next one.
+    fn fat_of_adjacent_clusters(clusters: u32) -> Vec<u8> {
+        (0..clusters).flat_map(|cluster| (cluster + 1).to_le_bytes()).collect()
+    }
+
+    /// The first fault deep inside a DLL on a volume with one-sector clusters: one FAT sector
+    /// says where 64 KB are, and each used to be a disk request of its own (#620).
+    #[test]
+    fn a_walk_to_a_far_page_reads_its_fat_sectors_in_one_request() {
+        let geometry = FatPathGeometry { fat_start_sector: 8, data_start_sector: 208,
+            total_sectors: 20_000, sectors_per_cluster: 1 };
+        let fat = fat_of_adjacent_clusters(200 * 128);
+        let page = 3 * 1024 * 1024;
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(1, 7, 9, geometry, 2, page, 4096, None).unwrap();
+        let walk = reads.claim_next_bounded(128).unwrap();
+        // The page ends at cluster 2 + 6151, whose predecessor is in the 49th FAT sector.
+        assert_eq!((walk.request.kind, walk.request.sector, walk.sectors),
+            (FatRangeRequestKind::Fat, 8, 49));
+        assert_eq!(walk.block_read_operation(100), Some(BlockOperation::Read {
+            lba: 108, sectors: 49 }));
+        assert_eq!(walk.shared_data_block(), None);
+        assert_eq!(reads.complete_sectors(walk, Ok(&fat[..49 * 512])),
+            Ok(FatRangeProgress::Pending));
+        let data = reads.claim_next_bounded(128).unwrap();
+        assert_eq!((data.request.kind, data.request.sector, data.sectors),
+            (FatRangeRequestKind::Data, 208 + 6144, 8));
+    }
+
+    #[test]
+    fn a_walk_is_bounded_by_the_transfer_and_the_fat_area() {
+        let geometry = FatPathGeometry { fat_start_sector: 8, data_start_sector: 208,
+            total_sectors: 20_000, sectors_per_cluster: 1 };
+        let fat = fat_of_adjacent_clusters(200 * 128);
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(1, 7, 9, geometry, 2, 3 * 1024 * 1024, 4096, None).unwrap();
+        for (first, sectors) in [(8, 32), (40, 17)] {
+            let walk = reads.claim_next_bounded(32).unwrap();
+            assert_eq!((walk.request.sector, walk.sectors), (first, sectors));
+            let from = (first - 8) as usize * 512;
+            reads.complete_sectors(walk, Ok(&fat[from..from + sectors as usize * 512])).unwrap();
+        }
+        assert_eq!(reads.claim_next_bounded(32).unwrap().request.kind, FatRangeRequestKind::Data);
+
+        // A file near the end of the FAT asks for nothing behind it.
+        let tight = FatPathGeometry { data_start_sector: 10, total_sectors: 210, ..geometry };
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(2, 7, 9, tight, 100, 190 * 512, 60 * 512, None).unwrap();
+        assert_eq!(reads.claim_next_bounded(32).unwrap().sectors, 2);
+    }
+
+    /// A chain need not go forward. Whatever the fetched sectors prove is used, the rest is
+    /// asked for from where the chain is.
+    #[test]
+    fn a_fragmented_file_is_walked_as_far_as_the_fetched_sectors_reach() {
+        let geometry = FatPathGeometry { fat_start_sector: 8, data_start_sector: 208,
+            total_sectors: 20_000, sectors_per_cluster: 1 };
+        let mut fat = fat_of_adjacent_clusters(200 * 128);
+        let link = |fat: &mut [u8], from: usize, to: u32|
+            fat[from * 4..][..4].copy_from_slice(&to.to_le_bytes());
+        // 2..=9, then sector 2, back to sector 0, then far away.
+        link(&mut fat, 9, 300);
+        link(&mut fat, 309, 20);
+        link(&mut fat, 29, 5000);
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(1, 7, 9, geometry, 2, 0, 400 * 512, None).unwrap();
+        let walk = reads.claim_next_bounded(128).unwrap();
+        assert_eq!((walk.request.sector, walk.sectors), (8, 4));
+        reads.complete_sectors(walk, Ok(&fat[..4 * 512])).unwrap();
+        let rest = reads.claim_next_bounded(128).unwrap();
+        assert_eq!((rest.request.kind, rest.request.sector), (FatRangeRequestKind::Fat, 8 + 39));
+    }
+
+    #[test]
+    fn a_loop_behind_the_first_fetched_sector_is_still_corrupt() {
+        let geometry = FatPathGeometry { fat_start_sector: 8, data_start_sector: 208,
+            total_sectors: 20_000, sectors_per_cluster: 1 };
+        let mut fat = fat_of_adjacent_clusters(200 * 128);
+        fat[300 * 4..][..4].copy_from_slice(&50u32.to_le_bytes());
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(1, 7, 9, geometry, 2, 512 * 1024, 4096, None).unwrap();
+        let walk = reads.claim_next_bounded(128).unwrap();
+        reads.complete_sectors(walk, Ok(&fat[..walk.sectors as usize * 512])).unwrap();
+        assert_eq!(reads.next_completion(), Some((1, STATUS_DATA_ERROR as i32, 0)));
     }
 }
