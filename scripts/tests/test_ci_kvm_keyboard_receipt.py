@@ -2,12 +2,14 @@
 
 from pathlib import Path
 import tempfile
+import json
 import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_smoke
 from scripts.ci_kvm_interaction import (InteractionRunner, action_batches,
                                         chord_batches, load_script)
+from scripts.ci_kvm_interaction import text_chords
 from scripts.ci_kvm_keyboard_receipt import KeyboardClassReceipt, SCAN_CODES
 from scripts.ci_kvm_visual_proof import prove_start_menu_dismissed
 
@@ -27,6 +29,18 @@ class KeyboardClassReceiptTests(unittest.TestCase):
             serial.write((f"[kbd-class-record] sequence={sequence} code=0x0x{code:08x} "
                           f"flags=0x0x{flags:08x} index={index} batch={batch} "
                           f"consumed={consumed}\n").encode())
+
+    def test_every_shipped_interaction_types_only_keys_with_a_receipt(self):
+        scripts = sorted(Path("scripts").glob("kvm_*_interaction_steps.json"))
+        self.assertTrue(scripts)
+        for path in scripts:
+            for step in json.loads(path.read_text())["steps"]:
+                for action in step["actions"]:
+                    chords = [action["key"]] if "key" in action else text_chords(action.get("type", ""))
+                    for chord in chords:
+                        for qcode in chord:
+                            with self.subTest(script=path.name, step=step["name"], qcode=qcode):
+                                self.assertIn(qcode, SCAN_CODES)
 
     def test_reads_exact_make_and_break_after_starting_offset(self):
         make = {"type": "key", "data": {"down": True,
