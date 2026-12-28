@@ -140,7 +140,6 @@ impl ProcessManager {
         )?;
         thread.quantum_reset = quantum_reset;
         self.threads
-            .entries
             .try_reserve_exact(table_reserve)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         self.processes

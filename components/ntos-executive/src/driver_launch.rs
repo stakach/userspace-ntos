@@ -829,6 +829,8 @@ mod hosted_driver_object_handle;
 mod hosted_driver_fs_change;
 #[path = "hosted_driver_fsrtl_filter.rs"]
 mod hosted_driver_fsrtl_filter;
+#[path = "hosted_driver_requestor_process.rs"]
+mod hosted_driver_requestor_process;
 #[path = "hosted_driver_requestor_session.rs"]
 mod hosted_driver_requestor_session;
 #[path = "hosted_driver_fsrtl_ecp.rs"]
@@ -902,6 +904,8 @@ pub(crate) mod hosted_driver_thread_priority;
 mod hosted_driver_worker_priority;
 #[path = "hosted_driver_hal_idt_irql.rs"]
 mod hosted_driver_hal_idt_irql;
+#[path = "hosted_driver_current_identity.rs"]
+mod hosted_driver_current_identity;
 #[path = "hosted_driver_process_attach.rs"]
 pub(crate) mod hosted_driver_process_attach;
 #[path = "hosted_driver_spin_lock.rs"]
@@ -950,6 +954,10 @@ mod hosted_driver_process_state;
 pub(crate) mod hosted_driver_ps_handle_reference;
 #[path = "hosted_driver_create_mdl.rs"]
 mod hosted_driver_create_mdl;
+#[path = "hosted_caller_pins.rs"]
+mod hosted_caller_pins;
+#[path = "hosted_mdl_registration.rs"]
+mod hosted_mdl_registration;
 #[path = "hosted_mdl_pfn.rs"]
 mod hosted_mdl_pfn;
 #[path = "hosted_locked_pages.rs"]
@@ -1369,6 +1377,8 @@ const FSD_DATA_MM_HIGHEST_USER_ADDRESS_OFF: u64 = 0xA40;
 const FSD_DATA_LEGAL_CHARACTERS_OFF: u64 = 0xA48;
 const FSD_DATA_FILE_CACHE_OFF: u64 = 0xA50;
 const FSD_DATA_WORK_ITEM_EVENT_OFF: u64 = 0xA58;
+/// See `hosted_caller_pins`.
+const FSD_DATA_CALLER_PINS_OFF: u64 = 0xA70;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_CELL_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_CELL_OFFSET;
 // HAL_DISPATCH is an imported data object. Its unsupported callbacks remain null.
 const FSD_DATA_HAL_DISPATCH_OFF: u64 = 0x240;
@@ -2124,7 +2134,6 @@ const HOSTED_INTERRUPT_OP_CONNECT: u64 = 1;
 const HOSTED_INTERRUPT_OP_DISCONNECT: u64 = 2;
 const HOSTED_INTERRUPT_OP_ACQUIRE_LOCK: u64 = 3;
 const HOSTED_INTERRUPT_OP_RELEASE_LOCK: u64 = 4;
-const HOSTED_MDL_OP_REGISTER: u64 = 1;
 const HOSTED_MDL_OP_BUILD_NONPAGED: u64 = 2;
 const HOSTED_MDL_OP_BIND_PARTIAL: u64 = 3;
 const HOSTED_MDL_OP_UNLOCK: u64 = 4;
@@ -11768,8 +11777,6 @@ extern "win64" fn s_po_set_power_state(device: u64, power_type: u32, state: u32)
     unsafe { hosted_power_broker::component_report(device, power_type, state) }
 }
 
-/// `PMDL IoAllocateMdl(PVOID, ULONG, BOOLEAN, BOOLEAN, PIRP)` — allocate and initialize a
-/// single-buffer MDL. `Next` remains the public chain link defined by the NT ABI.
 /// Another thread of this driver may hold the pool meanwhile.
 unsafe fn hosted_mdl_service(op: u64, mdl: u64, virtual_address: u64, length: u64) -> i32 {
     nt_hosted_runtime::request_past_pool_holder(
@@ -11823,6 +11830,9 @@ unsafe fn require_hosted_mdl_service(op: u64, mdl: u64, virtual_address: u64, le
     }
 }
 
+/// `PMDL IoAllocateMdl(PVOID, ULONG, BOOLEAN, BOOLEAN, PIRP)` — allocate and initialize a
+/// single-buffer MDL. `Next` remains the public chain link defined by the NT ABI. Root learns of
+/// the MDL when it is first built, locked or bound.
 extern "win64" fn s_io_allocate_mdl(
     virtual_address: u64,
     length: u32,
@@ -11885,13 +11895,6 @@ extern "win64" fn s_io_allocate_mdl(
             (mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *mut u32,
             (virtual_address & 0xFFF) as u32,
         );
-        let status =
-            hosted_mdl_service(HOSTED_MDL_OP_REGISTER, mdl, virtual_address, length as u64);
-        if status != STATUS_SUCCESS {
-            hosted_mdl_pfn::note_allocation_refusal(mdl, virtual_address, length, status);
-            pool_free(mdl);
-            return 0;
-        }
         if let Some(slot) = link {
             write_unaligned(slot as *mut u64, mdl);
         }
@@ -11902,7 +11905,8 @@ extern "win64" fn s_io_allocate_mdl(
 /// `VOID IoFreeMdl(PMDL)`.
 extern "win64" fn s_io_free_mdl(mdl: u64) {
     unsafe {
-        if mdl == 0 {
+        // Root knows nothing of an MDL that was never used.
+        if mdl == 0 || pool_free_private(mdl) {
             return;
         }
         let status = hosted_mdl_service(HOSTED_MDL_OP_FREE, mdl, 0, 0);
@@ -20086,7 +20090,7 @@ extern "win64" fn s_ob_open_object_by_pointer(
 
 /// `HANDLE PsGetCurrentProcessId()`.
 extern "win64" fn s_ps_get_current_process_id() -> u64 {
-    current_ps_value(2)
+    hosted_driver_current_identity::current_process_id()
 }
 
 fn primary_token_request(op: u64, value: u64) -> u64 {
@@ -20118,7 +20122,7 @@ extern "win64" fn s_ps_dereference_primary_token(token: u64) {
 
 /// Public NT identifiers never expose scheduler-private hosted handles.
 extern "win64" fn s_ps_get_current_thread_id() -> u64 {
-    current_ps_value(1)
+    hosted_driver_current_identity::current_thread_id()
 }
 
 fn hosted_thread_correlation() -> u64 { current_ps_value(0) }
@@ -20333,7 +20337,7 @@ extern "win64" fn s_ps_terminate_system_thread(status: i32) {
 
 /// Canonical published objects, mapped under the authenticated execution actor.
 extern "win64" fn s_current_process() -> u64 {
-    current_ps_value(4)
+    hosted_driver_current_identity::current_process()
 }
 
 /// The current ETHREAD is a driver-visible value in the hosted KPCR. Root service calls still
@@ -20417,12 +20421,16 @@ fn query_requestor(irp: u64, query: IrpRequestorQuery) -> u64 {
 
 /// Requestor identity belongs to the retained IRP thread, not the thread completing its I/O.
 extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
+    hosted_driver_requestor_process::requestor_process(irp)
+}
+
+fn attached_requestor_process(irp: u64) -> u64 {
     query_requestor(irp, IrpRequestorQuery::Process)
 }
 
 /// `PVOID IoGetCurrentProcess()` — same as above.
 extern "win64" fn s_io_get_current_process() -> u64 {
-    current_ps_value(4)
+    hosted_driver_current_identity::current_process()
 }
 
 /// `NTSTATUS ZwClose(HANDLE)`.
@@ -43579,6 +43587,7 @@ unsafe fn run_irp_with_bank(
 
     // The broker binds this caller-owned packet to the active canonical dispatch and exact
     // pending-node generation before any driver code can forward it to a lower provider.
+    let caller_pins = hosted_caller_pins::count(FSD_DATA_VADDR);
     let binding = match transport.bind_packet(owner_node, canonical_irp_id, irp) {
         Ok(binding) => binding,
         Err(registration_status) => {
@@ -43782,7 +43791,8 @@ unsafe fn run_irp_with_bank(
             HOSTED_IRP_COMPLETED_DISPATCH => {
                 // The source ticket exists for every projected IRP. Only an exact live pin
                 // transfers this completed graph to its deferred publication owner.
-                let retained_source = retained_caller_source_pin(owner_node, canonical_irp_id, irp);
+                let retained_source = hosted_caller_pins::count(FSD_DATA_VADDR) != caller_pins
+                    && retained_caller_source_pin(owner_node, canonical_irp_id, irp);
                 if let Some(phase) = nt_io_manager::CompletionOwnerPhase::CompletedDispatch
                     .dispatch_return_with_retained_source(
                         ret as u32 == STATUS_PENDING,
@@ -72608,7 +72618,10 @@ fn hosted_mdl_status(error: nt_mdl::MdlError) -> nt_status::NtStatus {
         nt_mdl::MdlError::InsufficientResources | nt_mdl::MdlError::LeaseIdsExhausted => {
             nt_status::NtStatus::INSUFFICIENT_RESOURCES
         }
-        nt_mdl::MdlError::InvalidKey | nt_mdl::MdlError::StaleId | nt_mdl::MdlError::OutOfRange => {
+        nt_mdl::MdlError::InvalidKey
+        | nt_mdl::MdlError::InvalidDescriptor
+        | nt_mdl::MdlError::StaleId
+        | nt_mdl::MdlError::OutOfRange => {
             nt_status::NtStatus::INVALID_PARAMETER
         }
     }
@@ -72636,40 +72649,15 @@ unsafe fn service_hosted_driver_mdl_for_instance(
     if !hosted_instance_pool_quiescent(inst.exec_pool_va) {
         return nt_hosted_runtime::HOSTED_POOL_BUSY;
     }
-    match operation {
-        HOSTED_MDL_OP_REGISTER => {
-            let Ok(length) = u32::try_from(length) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let Some(mdl_bytes) = nt_mdl::mdl_allocation_size(virtual_address, length) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let Some(mdl_exec) =
-                hosted_instance_pool_allocation_exec_if_live(inst, mdl, u64::from(mdl_bytes))
-            else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if read_unaligned((mdl_exec + nt_mdl::MDL_OFF_SIZE) as *const i16)
-                != mdl_bytes as i16
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_START_VA) as *const u64)
-                    != virtual_address & !0xfff
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != length
-                || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32)
-                    != (virtual_address & 0xfff) as u32
-            {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let Some(storage) = hosted_mdl_storage_generation(inst, mdl) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            if let Err(error) =
-                hosted_mdl_registry_mut().register(key, storage, virtual_address, length)
-            {
-                return hosted_mdl_status(error).raw();
-            }
-            // An MDL that was freed as plain pool can have left a lock behind.
-            locked_pages::release(key).map_or_else(|status| status as i32, |_| STATUS_SUCCESS)
+    if matches!(
+        operation,
+        HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES | HOSTED_MDL_OP_BIND_PARTIAL,
+    ) {
+        if let Err(status) = hosted_mdl_registration::adopt(inst, key) {
+            return status;
         }
+    }
+    match operation {
         HOSTED_MDL_OP_BUILD_NONPAGED | HOSTED_MDL_OP_LOCK_PAGES => {
             // MmBuildMdlForNonPagedPool / MmProbeAndLockPages: record the real PFN of every
             // spanned page before the registry marks the MDL built. Only a lock can describe
@@ -72877,6 +72865,10 @@ unsafe fn service_hosted_driver_mdl_for_instance(
                 Ok(Some(true)) => return STATUS_SUCCESS,
                 Ok(Some(false)) | Ok(None) => {}
                 Err(status) => return status.raw(),
+            }
+            // Root may have looked at the block of an MDL that was never used.
+            if let Err(status) = hosted_mdl_registration::adopt(inst, key) {
+                return status;
             }
             if let Err(error) = hosted_mdl_registry_mut().can_free_key(key) {
                 return hosted_mdl_status(error).raw();

@@ -44,13 +44,13 @@ fn calls(function: &str) -> Vec<String> {
 fn requestor_process_lookup_uses_checked_owner_instead_of_raw_ethread() {
     let query = native_function(
         DRIVER,
-        "extern \"win64\" fn s_io_get_requestor_process(",
+        "fn attached_requestor_process(",
         "\n/// `PVOID IoGetCurrentProcess()`",
     );
     assert!(calls(query).iter().any(|call| call == "query_requestor"));
     for forbidden in ["read_unaligned", "s_io_thread_to_process"] {
         assert!(!calls(query).iter().any(|call| call == forbidden),
-            "IoGetRequestorProcess must not trust raw IRP/ETHREAD memory through {forbidden}");
+            "an attached requestor must not come from raw IRP/ETHREAD memory through {forbidden}");
     }
     assert!(!query.contains("KTHREAD_APC_STATE_PROCESS"),
         "an attached APC process needs its own root-validated lifetime witness");
