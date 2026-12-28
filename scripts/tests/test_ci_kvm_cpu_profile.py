@@ -35,19 +35,14 @@ class FakeQemu:
         return self.answers.pop(0) if self.answers else b""
 
 
-def words(start, stack):
-    """A reader of the words of `stack`, whose first is at `start`."""
-    return {start + 8 * index: word for index, word in enumerate(stack)}.get
-
-
 class FakeGuest:
-    """Word readers by address space. The return addresses in them are real."""
+    """Stacks by address space. The return addresses in them are real."""
 
     def __init__(self, stacks):
         self.stacks = stacks
 
-    def stack(self, space):
-        return self.stacks.get(space, words(0, []))
+    def stack(self, space, _pointer):
+        return self.stacks.get(space, [])
 
     def is_return(self, space, address):
         return space == 0x7db73000 and address in (0x100005b2005, 0x100005b1016)
@@ -85,29 +80,26 @@ class CpuProfileTests(unittest.TestCase):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer frame.
         stack = [7, 8, 0x1028, 0x2005, 9, 0, 0x1016]
         returns = {0x2005, 0x1016}.__contains__
-        self.assertEqual(call_chain(0x1000, 0x1010, words(0x1000, stack), returns), [0x2005, 0x1016])
-        self.assertEqual(call_chain(0x1000, 0, words(0x1000, stack[:2]), returns), [])  # no frame
-        self.assertEqual(call_chain(0x1000, 0x1010, words(0x1000, [7, 8, 0x1010, 0x2005]), returns),
+        self.assertEqual(call_chain(0x1000, 0x1010, stack, returns), [0x2005, 0x1016])
+        self.assertEqual(call_chain(0x1000, 0, stack[:2], returns), [])  # no frame
+        self.assertEqual(call_chain(0x1000, 0x1010, [7, 8, 0x1010, 0x2005], returns),
                          [0x2005])  # a loop
         # The entry point was not called, so what is behind its frame is no return address.
-        self.assertEqual(call_chain(0x1000, 0x1010, words(0x1000, stack[:6] + [14]), returns),
+        self.assertEqual(call_chain(0x1000, 0x1010, stack[:6] + [14], returns),
                          [0x2005])
 
-    def test_a_sample_reads_only_the_pages_of_its_frames(self):
+    def test_a_stack_is_copied_once(self):
         class Memory:
             reads = []
 
-            def read(self, _space, address, count):
-                self.reads.append((address, count))
-                return bytes([address >> 12 & 0xff]) * count
+            def read(self, *asked):
+                self.reads.append(asked)
+                return bytes([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3])
 
         guest = Guest(None)
         guest.memory = Memory()
-        word = guest.stack(0x7000)
-        self.assertEqual([word(at) & 0xff for at in (0x1008, 0x1ff8, 0x5000)], [1, 1, 5])
-        self.assertEqual(guest.memory.reads, [(0x1000, 4096), (0x5000, 4096)])
-        guest.memory.read = lambda *_: b""
-        self.assertIsNone(word(0x9000))
+        self.assertEqual(list(guest.stack(0x7000, 0x1000)), [1, 2])
+        self.assertEqual(guest.memory.reads, [(0x7000, 0x1000, 1 << 20)])
 
     def test_a_stale_frame_pointer_does_not_lose_the_outer_calls(self):
         # The guest runs on between the registers and the stack. The innermost function has
@@ -115,15 +107,22 @@ class CpuProfileTests(unittest.TestCase):
         # A zero in front of a pointer to data is not a last frame.
         stack = [0, 0x3000, 0x7777, 9, 0x1040, 0x2020, 3, 4, 0x1060, 0x2010, 1, 2, 0, 0x2005]
         chain = [0x2020, 0x2010, 0x2005]
-        returns, word = set(chain).__contains__, words(0x1000, stack)
+        returns = set(chain).__contains__
         for frame in (0x1000, 0x1010, 0x9000, 0x1003, 0):
-            self.assertEqual(call_chain(0x1000, frame, word, returns), chain, hex(frame))
-        self.assertEqual(call_chain(0x1000, 0x1040, word, returns), chain[1:])
-        self.assertEqual(call_chain(0x1000, 0, words(0x1000, [5, 6, 7, 8]), returns), [])
+            self.assertEqual(call_chain(0x1000, frame, stack, returns), chain, hex(frame))
+        self.assertEqual(call_chain(0x1000, 0x1040, stack, returns), chain[1:])
+        self.assertEqual(call_chain(0x1000, 0, [5, 6, 7, 8], returns), [])
+
+    def test_a_leftover_frame_that_ends_in_a_zero_is_not_the_outermost_one(self):
+        # Two old frames lie below the live ones. The first ends in a zero, the second leads on.
+        stack = [0x1010, 0x2030, 0, 0x2040, 0x1050, 0x2020, 3, 4, 5, 6, 0, 0x2005]
+        returns = {0x2005, 0x2020, 0x2030, 0x2040}.__contains__
+        for frame in (0x1000, 0x1010, 0x1020, 0):
+            self.assertEqual(call_chain(0x1000, frame, stack, returns), [0x2020, 0x2005])
 
     def test_the_calls_are_sampled_and_counted_with_their_callers(self):
         # The stack is read in the address space of the sample, whatever runs by then.
-        stacks = {0x7db73000: words(0x10006ffe000, [0x10006ffe010, 0x100005b2005, 0, 0x100005b1016])}
+        stacks = {0x7db73000: [0x10006ffe010, 0x100005b2005, 0, 0x100005b1016]}
         output, qemu = io.StringIO(), FakeQemu(1)
         qemu.answers = [answer.replace(b"RBP=0000000000000000", b"RBP=0000010006ffe000")
                         for answer in qemu.answers]

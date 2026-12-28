@@ -59,13 +59,20 @@ class GuestMemory:
         return file_offset(table & ~inside | address & inside, len(self.memory))
 
     def read(self, space, address, limit):
-        """The bytes from `address` up, at most `limit`, to the first page not mapped."""
-        data, end = bytearray(), address + limit
+        """The bytes from `address` up, at most `limit`, to the first page not mapped.
+
+        The guest may be running. All addresses are translated before the first byte is copied,
+        so that the copy itself is short and its parts belong together.
+        """
+        spans, end = [], address + limit
         while address < end and (at := self._translate(space, address)) is not None:
             count = min(PAGE - address % PAGE, end - address)
-            data += self.memory[at:at + count]
+            if spans and spans[-1][1] == at:
+                spans[-1][1] += count
+            else:
+                spans.append([at, at + count])
             address += count
-        return bytes(data)
+        return b"".join([self.memory[start:stop] for start, stop in spans])
 
 
 def interaction_failed(interaction, steps):
