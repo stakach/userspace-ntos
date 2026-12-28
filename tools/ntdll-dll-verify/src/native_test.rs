@@ -60,6 +60,10 @@ const FILE_IMPORTS: &[&str] = &[
     "NtOpenKey",
     "NtQueryKey",
     "NtQueryInformationProcess",
+    "NtOpenDirectoryObject",
+    "NtQueryDirectoryObject",
+    "NtOpenSymbolicLinkObject",
+    "NtQuerySymbolicLinkObject",
 ];
 
 const PROCESSOR_IMPORTS: &[&str] = &[
