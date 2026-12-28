@@ -181,6 +181,21 @@ static mut EXECUTING: Vec<(usize, DriverInstance, SourceIrpForwardIdentity)> = V
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static HOLD_REFUSAL_TRACE: AtomicU64 = AtomicU64::new(0);
 
+/// An unsuccessful forward reaches the driver above as a status it often hides, so the device,
+/// the status and the place in this file that decided it are recorded here.
+#[track_caller]
+fn trace_unsuccessful(device: u64, status: i32) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if status >= 0 || COUNT.fetch_add(1, Ordering::Relaxed) >= 64 { return; }
+    print_str(b"[device-forward] unsuccessful device/status/line=");
+    print_hex_u64(device);
+    print_str(b"/");
+    print_hex(status as u32);
+    print_str(b"/");
+    print_u64(u64::from(core::panic::Location::caller().line()));
+    print_str(b"\n");
+}
+
 fn trace_hold_refusal(stage: u64, source_irp: u64, observed: u64, expected: u64) {
     if HOLD_REFUSAL_TRACE.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
     print_str(b"[buffered-control-hold-refusal] stage/irp/token/expected=");
@@ -203,10 +218,12 @@ fn capture_status(error: hosted_buffered_control_capture::CaptureError) -> i32 {
     }
 }
 
+#[track_caller]
 unsafe fn refuse_unentered(
     mut source: Source,
     status: i32,
 ) -> Option<i32> {
+    trace_unsuccessful(source.device_id().raw(), status);
     if !source.write_refusal(status) {
         // A captured source changed while this exact Call was parked. Releasing
         // its pin or returning a value would let classpnp observe stale SUCCESS.
@@ -265,7 +282,11 @@ pub(super) unsafe fn submit(
         ch, reply_cap, badge, source_irp, target_device,
     ) {
         Ok(source) => Source::Control(source),
-        Err(error) => return Some(capture_status(error)),
+        Err(error) => {
+            let status = capture_status(error);
+            trace_unsuccessful(target_device, status);
+            return Some(status);
+        }
     };
     submit_captured(ch, source, reply_cap)
 }
@@ -281,11 +302,16 @@ pub(super) unsafe fn submit_read(
         ch, reply_cap, badge, source_irp, target_device,
     ) {
         Ok(source) => Source::Read(source),
-        Err(hosted_device_read_capture::CaptureError::InvalidCaller
-            | hosted_device_read_capture::CaptureError::InvalidSource) => return Some(INVALID_HANDLE),
-        Err(hosted_device_read_capture::CaptureError::InvalidTarget) =>
-            return Some(INVALID_DEVICE_REQUEST),
-        Err(hosted_device_read_capture::CaptureError::Unsupported) => return Some(NOT_SUPPORTED),
+        Err(error) => {
+            let status = match error {
+                hosted_device_read_capture::CaptureError::InvalidCaller
+                    | hosted_device_read_capture::CaptureError::InvalidSource => INVALID_HANDLE,
+                hosted_device_read_capture::CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
+                hosted_device_read_capture::CaptureError::Unsupported => NOT_SUPPORTED,
+            };
+            trace_unsuccessful(target_device, status);
+            return Some(status);
+        }
     };
     submit_captured(ch, source, reply_cap)
 }
@@ -455,6 +481,13 @@ impl Work {
         })
     }
 
+    /// The request ends without an answer of the lower driver.
+    #[track_caller]
+    fn fail(&mut self, status: i32) {
+        trace_unsuccessful(self.source.device_id().raw(), status);
+        self.terminal_status = Some(status);
+    }
+
     unsafe fn dispatch_provider(&mut self, handler: *mut ExecNtHandler) {
         // A kept pump is collected first, before any other effect of this turn (#420).
         let result = match hosted_file_owners::collect_kept(&mut self.kept_pump) {
@@ -462,11 +495,11 @@ impl Work {
             hosted_file_owners::KeptCollect::Collected(result) => result,
             hosted_file_owners::KeptCollect::Absent => {
                 if let Err(status) = self.actor.validate(&(*handler).pm) {
-                    self.terminal_status = Some(status as i32);
+                    self.fail(status as i32);
                     return;
                 }
                 if !self.source.validate_before_entry() || !self.provider_exact() {
-                    self.terminal_status = Some(INVALID_DEVICE_REQUEST);
+                    self.fail(INVALID_DEVICE_REQUEST);
                     return;
                 }
                 let (major, parameters, stack_flags, request_flags, initial_information, policy, input) =
@@ -539,7 +572,7 @@ impl Work {
             Ok(result) => result,
             Err(status) if status == nt_status::NtStatus::DEVICE_BUSY => return,
             Err(status) => {
-                self.terminal_status = Some(status.raw());
+                self.fail(status.raw());
                 return;
             }
         };
@@ -550,7 +583,7 @@ impl Work {
             } => {
                 let (_, output) = buffers.into_parts();
                 if output.len() != self.source.output_len() as usize {
-                    self.terminal_status = Some(INVALID_DEVICE_REQUEST);
+                    self.fail(INVALID_DEVICE_REQUEST);
                     return;
                 }
                 self.observe_terminal(status.raw(), information, output);
@@ -569,9 +602,10 @@ impl Work {
             || self.source.major() == major::IRP_MJ_READ
                 && information > u64::from(self.source.output_len())
         {
-            self.terminal_status = Some(INVALID_DEVICE_REQUEST);
+            self.fail(INVALID_DEVICE_REQUEST);
             return;
         }
+        trace_unsuccessful(self.source.device_id().raw(), status);
         self.terminal_status = Some(status);
         self.terminal_information = information;
         self.terminal_output = output;
@@ -618,6 +652,7 @@ impl Work {
         {
             return;
         }
+        trace_unsuccessful(self.source.device_id().raw(), completion.status as i32);
         self.terminal_status = Some(completion.status as i32);
         self.terminal_information = completion.information;
     }

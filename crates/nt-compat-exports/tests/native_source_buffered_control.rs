@@ -37,6 +37,32 @@ fn foreign_lower_buffered_control_has_retained_source_route() {
         "origin must decode typed three-word reply before sending held token");
 }
 
+/// #1300: a partition driver passes a file system's control on to its disk. The root built that
+/// packet, so its storage is the caller's; the driver may still forward it.
+#[test]
+fn a_driver_forwards_a_control_it_was_sent() {
+    let capture = include_str!("../../../components/ntos-executive/src/hosted_buffered_control_capture.rs");
+    assert!(!capture.contains("SourceIrpOwner::HostedDriver("),
+        "the ledger's pin already admits both owners of this instance");
+    let finished = capture.split_once("fn completion_finished(").unwrap().1;
+    assert!(finished[..finished.find("\n    }\n").unwrap()]
+        .contains("hosted_file_forward_source::completion_finished(self.source, self.allocation)"),
+        "a caller's packet is finished by its own terminal, not by a free request");
+}
+
+/// A refused or failed forward is only a status to the driver above, which often hides it.
+#[test]
+fn an_unsuccessful_device_forward_is_reported() {
+    let worker = include_str!("../../../components/ntos-executive/src/hosted_device_forward_work.rs");
+    for owner in ["unsafe fn submit(", "unsafe fn submit_read(", "unsafe fn refuse_unentered(",
+        "fn fail(&mut self", "unsafe fn observe_terminal("]
+    {
+        let body = worker.split_once(owner).unwrap_or_else(|| panic!("missing {owner}")).1;
+        let end = body.find("\n}\n").unwrap().min(body.find("\n    }\n").unwrap());
+        assert!(body[..end].contains("trace_unsuccessful("), "{owner}");
+    }
+}
+
 #[test]
 fn actual_native_source_stack_capture_rejects_stale_cursor() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_buffered_control_capture.rs");
