@@ -340,15 +340,17 @@ pub(super) fn capture_scsi_children(
         SourceIrpForwardIdentity::new(ticket, source)?, use_ticket,
     )?;
     diagnostic.stage = b"srb-owner";
-    let (srb_identity, srb_bytes, stack_lease) = if let Some(pool) = unsafe {
-        exact_pool_identity_unlocked(inst, srb_address, WDM_X64_LEGACY_SRB_SIZE as u64)
+    let (srb_identity, srb_bytes, stack_lease) = if let Some(allocation) = unsafe {
+        pool_range_identity_unlocked(inst, srb_address, WDM_X64_LEGACY_SRB_SIZE as u64)
     } {
         let srb_exec = inst.exec_pool_va.checked_add(srb_address.checked_sub(FSD_POOL_VADDR)?)?;
         let mut bytes = [0u8; WDM_X64_LEGACY_SRB_SIZE];
         bytes.copy_from_slice(unsafe { core::slice::from_raw_parts(
             srb_exec as *const u8, WDM_X64_LEGACY_SRB_SIZE,
         ) });
-        (nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool), bytes, None)
+        (nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool {
+            allocation, component_address: srb_address,
+        }, bytes, None)
     } else {
         let (lease, range, bytes) = unsafe {
             hosted_source_stack_lease::capture_scsi(channel, reply, source_identity, srb_address)?
@@ -427,12 +429,6 @@ pub(super) fn capture_scsi_children(
         let mdl_slice = unsafe { core::slice::from_raw_parts(
             mdl_exec as *const u8, nt_mdl::MDL_SIZE,
         ) };
-        let mdl_count = u32::from_le_bytes(
-            mdl_slice[nt_mdl::MDL_OFF_BYTE_COUNT as usize
-                ..nt_mdl::MDL_OFF_BYTE_COUNT as usize + 4].try_into().ok()?,
-        );
-        diagnostic.stage = b"mdl-count";
-        if mdl_count < transfer_length { return None; }
         diagnostic.stage = b"data-owner";
         let (data_identity, data_stack, data) = if let Some(data_allocation) = unsafe {
             pool_range_identity_unlocked(inst, data_address, u64::from(transfer_length))
@@ -539,9 +535,8 @@ pub(super) fn scsi_children_match_current(
     if let Some(source) = observed.as_mut() { source.owner = children.source.owner; }
     observed == Some(children.source)
         && match children.srb {
-            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) => unsafe {
-                exact_pool_identity_unlocked(inst, pool.component_address, 0x58) == Some(pool)
-            },
+            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { allocation, component_address } =>
+                unsafe { srb_pool_matches_unlocked(inst, allocation, component_address) },
             nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { range, component_address } =>
                 stack_lease.is_some_and(|lease| unsafe {
                     hosted_source_stack_lease::scsi_matches(
@@ -636,9 +631,8 @@ pub(super) fn scsi_children_match_after_callback(
         return false;
     }
     if !(deferred_free_requested || match children.srb {
-                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) => unsafe {
-                    exact_pool_identity_unlocked(inst, pool.component_address, 0x58) == Some(pool)
-                },
+                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { allocation, component_address } =>
+                    unsafe { srb_pool_matches_unlocked(inst, allocation, component_address) },
                 nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { .. } => true,
             }) {
         trace_scsi_after_callback_refusal(8, children);
@@ -670,7 +664,7 @@ pub(super) fn scsi_children_match_after_callback(
         return false;
     }
     if !(match children.srb {
-            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(_) => true,
+            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { .. } => true,
             nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { range, component_address } =>
                 stack_lease.is_some_and(|lease| unsafe {
                     hosted_source_stack_lease::scsi_matches(
@@ -799,6 +793,14 @@ pub(super) unsafe fn exact_pool_identity_unlocked(
 ) -> Option<SourcePoolAllocationIdentity> {
     let identity = pool_range_identity_unlocked(inst, component_address, bytes)?;
     (identity.component_address == component_address).then_some(identity)
+}
+
+/// Whether a request block is still in the allocation it was captured from.
+unsafe fn srb_pool_matches_unlocked(
+    inst: DriverInstance, allocation: SourcePoolAllocationIdentity, component_address: u64,
+) -> bool {
+    pool_range_identity_unlocked(inst, component_address, WDM_X64_LEGACY_SRB_SIZE as u64)
+        == Some(allocation)
 }
 
 /// An older SCSI use retains physical storage while IoReuseIrp can rewrite
@@ -942,18 +944,21 @@ unsafe fn memory_identity_matches_unlocked(
     }
 }
 
+/// The locked MDL at `mdl` and the address it describes. It may describe more than `transfer`
+/// bytes: a driver can send a part of its buffer, and the request says how much.
 unsafe fn mdl_identity_unlocked(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
     mdl: u64,
-    expected_length: u32,
+    transfer: u32,
 ) -> Option<(SourceMdlAllocationIdentity, u64)> {
     let pool = exact_pool_identity_unlocked(inst, mdl, nt_mdl::MDL_SIZE as u64)?;
     let key = hosted_mdl_key(domain, mdl)?;
     hosted_mdl_registration::adopt_built_unlocked(inst, key).ok()?;
     let registry = hosted_mdl_registry_mut();
     let id = registry.id_for(key)?;
-    if registry.byte_count(id) != Some(expected_length) || !registry.is_locked(id) {
+    let described = registry.byte_count(id)?;
+    if described < transfer || !registry.is_locked(id) {
         return None;
     }
     let virtual_address = registry.virtual_address(id)?;
@@ -964,9 +969,9 @@ unsafe fn mdl_identity_unlocked(
     let raw_offset = read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32);
     let raw_size = read_unaligned((mdl_exec + nt_mdl::MDL_OFF_SIZE) as *const i16);
     let partial = raw_flags & nt_mdl::MDL_PARTIAL != 0;
-    if nt_mdl::mdl_allocation_size(virtual_address, expected_length)
+    if nt_mdl::mdl_allocation_size(virtual_address, described)
         .is_none_or(|required| raw_size < required as i16 || pool.capacity < raw_size as u64)
-        || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != expected_length
+        || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != described
         || (if partial {
             !registry.is_partial_key(key)
                 || registry.allocated_bytes_for_key(key) != Some(raw_size as u16)

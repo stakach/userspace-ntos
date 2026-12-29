@@ -42,6 +42,25 @@ pub enum PossibleScsiEffect {
 /// ADAPTER_CACHE_ENABLE and PORT_DRIVER_ALLOCSENSE. The class driver picks them by what the device
 /// reports, such as tagged queuing.
 const SRB_POLICY_FLAGS: u32 = 0x02 | 0x08 | 0x100 | 0x200 | 0x20_0000;
+/// What file systems ask a volume about its medium before they mount it. A driver that does not
+/// know one, such as a hard disk's for those of a CD, refuses it. Whatever the lengths, each only
+/// reports.
+const MOUNT_QUERIES: [u32; 14] = [
+    0x0002_4000, // IOCTL_CDROM_READ_TOC
+    0x0002_4038, // IOCTL_CDROM_GET_LAST_SESSION
+    0x0002_404c, // IOCTL_CDROM_GET_DRIVE_GEOMETRY
+    0x0002_4054, // IOCTL_CDROM_READ_TOC_EX
+    0x0002_4800, // IOCTL_CDROM_CHECK_VERIFY
+    0x0004_1010, // IOCTL_SCSI_GET_CAPABILITIES
+    0x0007_0024, // IOCTL_DISK_IS_WRITABLE
+    0x0007_0048, // IOCTL_DISK_GET_PARTITION_INFO_EX
+    0x0007_4004, // IOCTL_DISK_GET_PARTITION_INFO
+    0x0007_405c, // IOCTL_DISK_GET_LENGTH_INFO
+    0x0007_4800, // IOCTL_DISK_CHECK_VERIFY
+    0x002d_0800, // IOCTL_STORAGE_CHECK_VERIFY2
+    0x002d_0c14, // IOCTL_STORAGE_GET_HOTPLUG_INFO
+    0x002d_4800, // IOCTL_STORAGE_CHECK_VERIFY
+];
 const DATA_IN: u32 = 0x40;
 const DATA_OUT: u32 = 0x80;
 
@@ -60,6 +79,7 @@ impl PossibleScsiEffect {
             || (ioctl_code == IOCTL_SCSI_GET_ADDRESS && input_len == 0 && output_len >= 8)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY && input_len == 0 && output_len >= 24)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && input_len == 0 && output_len >= 40)
+            || MOUNT_QUERIES.contains(&ioctl_code)
         {
             Self::ProvenReadOnly
         } else {
@@ -91,6 +111,10 @@ impl PossibleScsiEffect {
         let data_len = u32::from_le_bytes(srb[0x10..0x14].try_into().unwrap());
         let cdb: &[u8; 16] = srb[0x48..0x58].try_into().unwrap();
         match cdb[0] {
+            0x00 if cdb_len == 6 && direction == 0 && data_len == 0 => {
+                // TEST UNIT READY
+                if *cdb == [0; 16] { Self::ProvenReadOnly } else { Self::PossiblyMutating }
+            }
             0x12 if cdb_len == 6 => {
                 // INQUIRY only reports standard/VPD properties. The receive buffer may exceed
                 // the six-byte CDB allocation length.
@@ -231,6 +255,43 @@ impl<D: Eq, R: Eq> InstalledMetadataReadThroughFence<D, R> {
 #[cfg(test)]
 mod tests {
     use super::PossibleScsiEffect;
+
+    /// File systems send these to every volume that they try, whatever kind of disk it is on.
+    #[test]
+    fn what_a_file_system_asks_before_a_mount_changes_nothing() {
+        for (code, input, output) in [
+            (0x0007_4800, 0, 4), (0x002d_4800, 0, 0), (0x002d_0800, 0, 0), (0x0002_4800, 0, 4),
+            (0x0002_4054, 4, 1364), (0x0002_4038, 0, 12), (0x0002_4000, 0, 804),
+            (0x0002_404c, 0, 24), (0x0004_1010, 0, 32), (0x0007_4004, 0, 32),
+            (0x0007_0048, 0, 144), (0x0007_405c, 0, 8), (0x0007_0024, 0, 0),
+            (0x002d_0c14, 0, 8),
+        ] {
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, input, output),
+                PossibleScsiEffect::ProvenReadOnly, "{code:#x}");
+        }
+        // Eject, set partition information, SCSI pass-through, trim.
+        for code in [0x002d_4808, 0x0007_c008, 0x0004_d004, 0x002d_9404] {
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, 0),
+                PossibleScsiEffect::PossiblyMutating, "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn test_unit_ready_changes_nothing() {
+        // TEST UNIT READY is six zero bytes and moves no data.
+        let mut srb = [0u8; 0x58];
+        srb[0..2].copy_from_slice(&0x58u16.to_le_bytes());
+        srb[0x0a] = 6;
+        srb[0x0c..0x10].copy_from_slice(&0x08u32.to_le_bytes());
+        assert_eq!(PossibleScsiEffect::from_legacy_srb(&srb),
+            PossibleScsiEffect::ProvenReadOnly);
+        for (offset, value) in [(0x0a, 10), (0x0c, 0x48), (0x10, 1), (0x49, 1), (0x57, 1)] {
+            let mut other = srb;
+            other[offset] = value;
+            assert_eq!(PossibleScsiEffect::from_legacy_srb(&other),
+                PossibleScsiEffect::PossiblyMutating);
+        }
+    }
 
     #[test]
     fn read_capacity_ten_with_native_policy_flags_preserves_metadata_read_through() {

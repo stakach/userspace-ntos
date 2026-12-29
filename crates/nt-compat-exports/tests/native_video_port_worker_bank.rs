@@ -9,7 +9,7 @@ fn video_port_ushort_calls_keep_worker_evidence_out_of_the_parked_primary_bank()
         .find("extern \"win64\" fn s_video_port_read_port_ushort(")
         .expect("native VideoPort read helper");
     let end = source[start..]
-        .find("\nfn hosted_video_registry_key_path(")
+        .find("\nfn hosted_ascii_push_decimal_u32<")
         .expect("native VideoPort helper boundary");
     let helpers = &source[start..start + end];
     let fixture = format!(

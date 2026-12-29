@@ -229,12 +229,13 @@ fn admits_data(
                 && system.capacity >= u64::from(request.length)
                 && request.mdl == 0
         }
+        // The MDL describes the memory. `UserBuffer` may name it too, as in a paging request that
+        // a file system passes down, and says nothing more.
         (None, Some(mdl)) => {
             buffer_method == 0
                 && address.is_some()
                 && request.system_buffer == 0
                 && request.mdl == mdl.pool.component_address
-                && request.user_buffer == 0
         }
         (None, None) => {
             buffer_method == 0

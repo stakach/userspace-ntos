@@ -309,7 +309,8 @@ impl BootLaunchController {
             }));
             let load = match exec_fs() {
                 Some(fs) => driver_launch::begin_load_driver(
-                    &fs, spec.image_path.as_bytes(), spec.class, spec.driver_object_path.as_str(),
+                    &fs, spec.image_path.as_bytes(), spec.class, spec.service_name.as_str(),
+                    spec.driver_object_path.as_str(),
                     initial_system_driver_caller(),
                 ),
                 None => driver_launch::DriverLoad::Done(Err(nt_status::NtStatus::OBJECT_NAME_NOT_FOUND)),

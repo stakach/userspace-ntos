@@ -161,6 +161,7 @@ static METADATA_READ_THROUGH_HITS: AtomicU64 = AtomicU64::new(0);
 static METADATA_EXTRA_HITS_IN_TURN: AtomicU64 = AtomicU64::new(0);
 // Observation only: sample the first two unclassified shapes per opcode even after the
 // irreversible fence has poisoned. This may expose later read-only classification gaps.
+static UNCLASSIFIED_CONTROL_TRACES: AtomicU64 = AtomicU64::new(0);
 static UNCLASSIFIED_SRB_TRACES: [AtomicU64; 256] =
     [const { AtomicU64::new(0) }; 256];
 
@@ -824,6 +825,15 @@ pub(super) unsafe fn before_external_scsi_effect(
         return;
     }
     if matches!(effect, nt_fs::PossibleScsiEffect::PossiblyMutating) {
+        if let IoParameters::DeviceControl(parameters) = &projection.parameters {
+            if UNCLASSIFIED_CONTROL_TRACES.fetch_add(1, Ordering::Relaxed) < 32 {
+                print_str(b"[native-metadata-unclassified-control] code/input/output=");
+                print_hex(parameters.ioctl_code);
+                print_str(b"/"); print_u64(u64::from(parameters.input_len));
+                print_str(b"/"); print_u64(u64::from(parameters.output_len));
+                print_str(b"\n");
+            }
+        }
         if let IoParameters::Scsi(parameters) = &projection.parameters {
             if metadata_disk(parameters.route) == metadata_disk(route.scsi) {
                 let opcode = parameters.srb.get(0x48).copied().unwrap_or(0);
@@ -1436,12 +1446,12 @@ fn sector_ahead_of_holder() -> Option<bool> {
 /// Foreground admission keeps priority over the single physical slot. A terminal foreground
 /// command occupying it can be settled by its exact physical owner without claiming new work.
 /// Once vacant, a queued mounted sector keeps priority while the outer owner can run.
-/// The exclusive parked RetryParent turn instead lets its reserve dependency progress.
+/// The exclusive parked AddDevice turn instead lets its reserve dependency progress.
 pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bool {
     // A nested registry wait can run inside native dispatch or completion IPC.
     // That service guard already owns its slot; do not borrow PENDING across it.
     if SERVICE_ACTIVE.load(Ordering::Acquire)
-        || (scope == BackgroundHolderScope::ParkedRetryParent
+        || (scope == BackgroundHolderScope::ParkedTurn
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
         || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
@@ -1568,7 +1578,7 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
         return 0;
     };
     // Revalidate the independent holder and root scope before borrowing its slot.
-    if (scope == BackgroundHolderScope::ParkedRetryParent
+    if (scope == BackgroundHolderScope::ParkedTurn
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
         || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
@@ -1615,7 +1625,7 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
             };
             let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), authority).progress();
             if progress == 0 { HOLDER_DISPATCH_ZERO.fetch_add(1, Ordering::Relaxed); }
-            if progress != 0 && scope == BackgroundHolderScope::ParkedRetryParent
+            if progress != 0 && scope == BackgroundHolderScope::ParkedTurn
                 && sector == Some(true)
             {
                 trace_holder_parked_retry_parent(progress);

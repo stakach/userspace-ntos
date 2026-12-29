@@ -94,9 +94,9 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_beside_a_parked_provider()
     let progress = body_of(SPAWN, "pub(crate) unsafe fn service_parked_provider_progress(");
     ordered(progress, &[
         "nested_root_progress::nested_root_progress_pass(",
-        "nested_root_progress::NestedProgressHost::root()",
+        "nested_root_progress::NestedProgressHost::root(scope)",
     ]);
-    assert!(MAINTENANCE.contains("crate::spawn_hosts::service_parked_provider_progress()"));
+    assert!(MAINTENANCE.contains("crate::spawn_hosts::service_parked_provider_progress("));
     let callers = [PUMP, SPAWN, FLOW, SCHED, SERVICE]
         .iter()
         .map(|source| source.matches("nested_root_progress_pass(").count())

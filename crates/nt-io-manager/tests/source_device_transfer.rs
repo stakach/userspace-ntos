@@ -115,9 +115,10 @@ fn direct_read_requires_the_pinned_mdl_and_output_mapping() {
     assert!(admit(SourceDeviceTransferRequest {
         mdl: MDL + 1, ..direct_request
     }, direct).is_none());
-    assert!(admit(SourceDeviceTransferRequest {
+    // A paging request that a file system passes down also names its buffer.
+    assert_eq!(admit(SourceDeviceTransferRequest {
         user_buffer: OUTPUT, ..direct_request
-    }, direct).is_none());
+    }, direct), Some(admitted));
 }
 
 #[test]

@@ -394,11 +394,14 @@ impl SourceIrpLedger {
 
     /// A completed use still consumes its epoch. The next IoReuseIrp must
     /// advance it even when no prior provider acknowledgement remains pinned.
+    /// So must one that finds an older use still waiting for that acknowledgement.
     pub fn scsi_reuse_needed(
         &self, registration: SourceIrpTicket, allocation: SourceIrpAllocation,
     ) -> bool {
         self.rows.iter().any(|row| row.ticket == registration
             && row.allocation == allocation && row.scsi_epoch_used)
+            || self.scsi_uses.iter().any(|use_row| use_row.ticket.registration == registration
+                && use_row.allocation == allocation)
     }
 
     /// The source callback may request a deferred physical free only for its

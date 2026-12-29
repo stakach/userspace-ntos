@@ -172,6 +172,23 @@ fn request_from_packet(
     }
 }
 
+/// What a refused request asked for. The driver above often hides the status.
+fn trace_unsupported(request: &SourceDeviceTransferRequest) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    if TRACED.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    print_str(b"[device-transfer] unsupported major/minor/stack-flags/irp-flags/key/length/offset/file/device/target/system/mdl/user=");
+    for value in [
+        u64::from(request.major), u64::from(request.minor), u64::from(request.stack_flags),
+        u64::from(request.irp_flags), u64::from(request.key), u64::from(request.length),
+        request.byte_offset, request.file_object, request.device_object,
+        request.target_device_object, request.system_buffer, request.mdl, request.user_buffer,
+    ] {
+        print_str(b"/");
+        print_hex_u64(value);
+    }
+    print_str(b"\n");
+}
+
 pub(super) unsafe fn capture(
     ch: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -200,9 +217,11 @@ pub(super) unsafe fn capture(
         let buffers = hosted_source_irp_ledger::device_transfer_buffers(
             index, allocation, ticket, kind, transfer_length(kind, &stack),
         ).ok_or(CaptureError::InvalidSource)?;
-        let transfer = admit_source_device_transfer(request_from_packet(
-            allocation, ticket, &irp, &stack, target_address,
-        ), buffers).ok_or(CaptureError::Unsupported)?;
+        let request = request_from_packet(allocation, ticket, &irp, &stack, target_address);
+        let transfer = admit_source_device_transfer(request, buffers).ok_or_else(|| {
+            trace_unsupported(&request);
+            CaptureError::Unsupported
+        })?;
         let target = HostedForwardTarget::capture(io_manager_mut(), domain, target_address)
             .map_err(|_| CaptureError::InvalidTarget)?;
         Ok(CapturedDeviceTransfer {

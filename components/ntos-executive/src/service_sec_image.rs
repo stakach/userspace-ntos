@@ -18160,7 +18160,7 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
         // The exact slot was published before DriverEntry. Reentrant root work cannot
         // steal its capacity or claim identity.
         let load = driver_launch::begin_load_driver(
-            &fs, &spec.image_path, spec.class, &spec.driver_object_path,
+            &fs, &spec.image_path, spec.class, &spec.service_name, &spec.driver_object_path,
             initial_system_driver_caller(),
         );
         match driver_launch::PendingDriverOperation::try_load(load) {

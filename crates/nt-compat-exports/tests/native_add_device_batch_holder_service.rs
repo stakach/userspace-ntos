@@ -41,7 +41,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
         "if crate::driver_launch::mounted_native_background_holder_ready(scope) {",
         "\n    NestedRootProgress::Idle");
     let epoch = block(EPOCH, "pub const fn root_service_epoch_advances(");
-    let wrapper = block(SPAWN, "pub(crate) unsafe fn service_parked_background_holder(");
+    let wrapper = block(SPAWN, "pub(crate) unsafe fn service_parked_provider_work(");
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let policy = crates.join("nt-driver-start/src/add_device_root_policy.rs");
     let outer = crates.join("../components/ntos-executive/src/outer_native_io.rs");
@@ -96,6 +96,9 @@ static mut PENDING: Option<()> = None;
 static HOLDER: AtomicU64 = AtomicU64::new(0);
 static SCHEDULER: AtomicU64 = AtomicU64::new(0);
 static EPOCH_ADVANCE: AtomicU64 = AtomicU64::new(0);
+/// Provider work the root pass can still advance, and how much of it ran.
+static PROVIDER_DUE: AtomicU64 = AtomicU64::new(0);
+static PROVIDER: AtomicU64 = AtomicU64::new(0);
 struct Handler { exact: bool, readiness: ParkedAddDeviceReadiness }
 fn root_add_device_disposition(handler: &Handler, reservation: u64) -> Option<(ParkedAddDeviceDisposition,u64)> {
     assert_eq!(reservation, 7);
@@ -147,12 +150,15 @@ mod driver_launch {
     }
 }
 mod spawn_hosts {
-    pub unsafe fn service_parked_provider_progress() -> bool {
-        matches!(super::nested_holder_pass(&super::Host, super::BackgroundHolderScope::YieldToOuter), super::NestedRootProgress::Progressed)
+    pub unsafe fn service_parked_provider_progress(scope: super::BackgroundHolderScope) -> bool {
+        if super::PROVIDER_DUE.load(super::Ordering::Relaxed) != 0 {
+            super::PROVIDER_DUE.fetch_sub(1, super::Ordering::Relaxed);
+            super::PROVIDER.fetch_add(1, super::Ordering::Relaxed);
+            return true;
+        }
+        matches!(super::nested_holder_pass(&super::Host, scope), super::NestedRootProgress::Progressed)
     }
-    use super::nested_root_progress;
     pub(super) use super::shared_ingress;
-    fn trace_root_progress_stop(_: &()) {}
     // ROOT_HOLDER_WRAPPER
 }
 mod shared_ingress { pub mod owner { pub mod runtime {
@@ -160,15 +166,7 @@ mod shared_ingress { pub mod owner { pub mod runtime {
         crate::RUNNING_LANE.load(crate::Ordering::Relaxed).then_some(())
     }
 }}}
-mod nested_root_progress {
-    pub(super) struct NestedProgressHost;
-    impl NestedProgressHost { pub(super) fn root() -> Self { Self } }
-    pub(super) enum NestedRootProgress { Progressed, Idle, Stopped(()) }
-    pub(super) unsafe fn nested_background_holder_pass(_: &NestedProgressHost, scope: super::BackgroundHolderScope) -> NestedRootProgress {
-        super::nested_holder_pass(&super::Host, scope)
-    }
-}
-use nested_root_progress::NestedRootProgress;
+enum NestedRootProgress { Progressed, Idle, Stopped(()) }
 struct Host;
 enum Stage { NestedBackgroundHolder }
 impl Host {
@@ -188,6 +186,7 @@ fn reset() {
     RUNNING_LANE.store(false, Ordering::Relaxed);
     HOLDER.store(0, Ordering::Relaxed); SCHEDULER.store(0, Ordering::Relaxed);
     EPOCH_ADVANCE.store(0, Ordering::Relaxed);
+    PROVIDER_DUE.store(0, Ordering::Relaxed); PROVIDER.store(0, Ordering::Relaxed);
 }
 fn retry_parent(exact: bool) -> Handler {
     Handler { exact, readiness: ParkedAddDeviceReadiness { retry_parent: true, ..Default::default() }}
@@ -204,6 +203,38 @@ fn retry_parent_must_not_strand_an_enterable_exact_holder() {
     assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
     assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0,
         "independent storage work cannot satisfy the member's scheduler service epoch");
+}
+/// Boot stall of KVM 52542863559 (#494): the mouse's AddDevice child was refused because the
+/// ACPI driver's lane waited on its own registry write. That write runs only in a root pass,
+/// and the parked turn never reached one: the refused child and the write waited on each other.
+#[test]
+fn a_refused_child_must_not_strand_the_provider_work_its_lane_waits_on() {
+    for readiness in [
+        ParkedAddDeviceReadiness { child_ready: true, ..Default::default() },
+        ParkedAddDeviceReadiness { retry_parent: true, ..Default::default() },
+        ParkedAddDeviceReadiness { awaiting_own_wake: true, ..Default::default() },
+    ] {
+        reset(); RESERVE.store(false, Ordering::Relaxed); PROVIDER_DUE.store(1, Ordering::Relaxed);
+        let progressed = unsafe { run_pass(Handler { exact: true, readiness }, false, 0) };
+        assert_eq!(PROVIDER.load(Ordering::Relaxed), 1, "the parked turn strands provider work");
+        assert!(progressed, "the refused child is selected again after that work");
+        assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+        assert!(!unsafe { run_pass(Handler { exact: true, readiness }, false, 0) },
+            "without work the turn parks");
+    }
+}
+#[test]
+fn parked_provider_work_keeps_the_turn_fences() {
+    let child = ParkedAddDeviceReadiness { child_ready: true, ..Default::default() };
+    // An absent parent, a CONNECT child, a spent budget, a running lane, an uncertain parent.
+    for case in 0..5 {
+        reset(); RESERVE.store(false, Ordering::Relaxed); PROVIDER_DUE.store(1, Ordering::Relaxed);
+        RUNNING_LANE.store(case == 3, Ordering::Relaxed);
+        let readiness = if case == 4 { ParkedAddDeviceReadiness { blocked: true, ..child } } else { child };
+        assert!(!unsafe { run_pass(Handler { exact: case != 0, readiness }, case == 1,
+            if case == 2 { 8 } else { 0 }) });
+        assert_eq!(PROVIDER.load(Ordering::Relaxed), 0, "case {case}");
+    }
 }
 #[test]
 fn existing_owed_scheduler_route_still_runs() {

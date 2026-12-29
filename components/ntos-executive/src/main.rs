@@ -2213,7 +2213,7 @@ static ROOT_CSPACE_END: AtomicU64 = AtomicU64::new(0);
 /// root-CSpace occupancy as used/capacity rather than an opaque absolute CPtr.
 static ROOT_CSPACE_START: AtomicU64 = AtomicU64::new(0);
 const ROOT_SLOT_RECYCLE_CAP: usize = 32768;
-const ROOT_SLOT_TRACK_CAP: usize = 1 << 19;
+const ROOT_SLOT_TRACK_CAP: usize = 1 << 20;
 const ROOT_SLOT_LIVE_WORDS: usize = ROOT_SLOT_TRACK_CAP / 64;
 const ROOT_RETYPE_FAN_OUT_LIMIT: u64 = 256;
 static mut ROOT_SLOT_RECYCLE: [u64; ROOT_SLOT_RECYCLE_CAP] = [0; ROOT_SLOT_RECYCLE_CAP];
@@ -7203,7 +7203,6 @@ pub(crate) fn census_tick_static(now: u64) {
     driver_launch::print_hosted_file_rpc_phase();
     driver_launch::print_hosted_pnp_relation_census();
     writable_fs::print_system_wal_fold_census();
-    driver_launch::print_hosted_video_registry_set_census();
     hosted_pnp_start::print_hosted_video_route_census();
     video_device::print_hosted_video_publication_census();
     if n.is_power_of_two() {

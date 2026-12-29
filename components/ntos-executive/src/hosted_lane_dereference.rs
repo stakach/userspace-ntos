@@ -1,4 +1,5 @@
-//! `ObfDereferenceObject` from a DPC on a hosted IRQ lane (IRQL == DISPATCH_LEVEL).
+//! `ObfReferenceObject` and `ObfDereferenceObject` from a DPC on a hosted IRQ lane
+//! (IRQL == DISPATCH_LEVEL).
 //!
 //! The lane's root exchange admits only typed arena services, so a DPC publishes one
 //! `DeferredDereference` per call. Root drops exactly one reference using the same ledger core as
@@ -25,6 +26,21 @@ pub(super) const fn service_id(kind: Kind) -> u64 {
         Kind::File => FSD_SERVICE_FILE_LABEL,
         Kind::Event => FSD_SERVICE_EVENT_REFERENCE_LABEL,
         Kind::Object => FSD_SERVICE_DYNAMIC_OBJECT_DEREFERENCE_LABEL,
+    }
+}
+
+/// Add one reference for the lane's authenticated instance. Returns what the primary path's
+/// ObfReferenceObject gets for that kind.
+pub(super) unsafe fn reference_for(inst: DriverInstance, object: u64, kind: Kind) -> (i32, u64) {
+    let _durable = crate::allocator::enter_durable();
+    match (kind, instance_domain_identity(inst)) {
+        (Kind::Device, Some(_)) => {
+            hosted_device_pointer_mutation_for(inst, HOSTED_DEVICE_OP_REFERENCE_POINTER, object)
+        }
+        (Kind::File, Some(domain)) => {
+            hosted_consumer_file_objects::reference_pointer_for(domain, object)
+        }
+        _ => (STATUS_INVALID_HANDLE, 0),
     }
 }
 

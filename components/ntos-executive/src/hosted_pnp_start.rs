@@ -3015,7 +3015,7 @@ impl UpperFilterDriverResolution {
                         Err(nt_status::NtStatus::DEVICE_NOT_READY));
                 };
                 let load = driver_launch::begin_load_driver(
-                    &fs, &image_path, driver_launch::DriverClass::Device,
+                    &fs, &image_path, driver_launch::DriverClass::Device, &binding.service_name,
                     &binding.driver_object_path, initial_system_driver_caller(),
                 );
                 match driver_launch::PendingDriverOperation::try_load(load) {
@@ -4423,14 +4423,6 @@ fn print_hardware_evidence(
     print_u64(evidence.video_hw_initialize_ok as u64);
     print_str(b" video_startio=");
     print_u64(evidence.video_hw_start_io_calls);
-    print_str(b" video_reg_set=");
-    print_u64(evidence.video_registry_set_calls);
-    print_str(b"/");
-    print_u64(evidence.video_registry_set_bytes);
-    print_str(b" video_reg_status=0x");
-    print_hex(evidence.video_registry_commit_status as u32);
-    print_str(b" video_reg_failures=");
-    print_u64(evidence.video_registry_commit_failures);
     print_str(b"\n");
 }
 

@@ -125,6 +125,8 @@ mod hosted_irq_stack_lease;
 mod hosted_mutable_input_completion;
 #[path = "hosted_rtl_registry_delete.rs"]
 mod hosted_rtl_registry_delete;
+#[path = "hosted_rtl_registry_query.rs"]
+mod hosted_rtl_registry_query;
 #[path = "hosted_rtl_registry_write.rs"]
 mod hosted_rtl_registry_write;
 
@@ -633,8 +635,6 @@ use hosted_device_publication::{register_hosted_device_projection,
     register_unlinked_hosted_device_projection, ProjectionPublicationError};
 #[path = "hosted_device_retirement.rs"]
 mod hosted_device_retirement;
-#[path = "hosted_registry_direct_default.rs"]
-mod hosted_registry_direct_default;
 #[path = "hosted_upper_filter_projection.rs"]
 mod hosted_upper_filter_projection;
 #[path = "hosted_upper_filter_alias.rs"]
@@ -1041,6 +1041,14 @@ mod hosted_driver_rtl_create_user_thread;
 mod hosted_driver_kmutex;
 #[path = "hosted_dependency_initialize.rs"]
 mod hosted_dependency_initialize;
+#[path = "hosted_private_images.rs"]
+mod hosted_private_images;
+#[path = "hosted_framework_library.rs"]
+mod hosted_framework_library;
+#[path = "hosted_video_port_registry.rs"]
+mod hosted_video_port_registry;
+#[path = "hosted_driver_object_image.rs"]
+mod hosted_driver_object_image;
 #[path = "hosted_driver_ctype.rs"]
 mod hosted_driver_ctype;
 #[path = "hosted_driver_resource.rs"]
@@ -1651,7 +1659,7 @@ pub const SH_RESOURCE_INTERRUPT_DELIVERIES: u64 = 0x468; // out: ISR delivery co
 pub const SH_DPC_QUEUE_DROPS: u64 = 0x480; // out: rejected root-owned KDPC insertions
 pub const SH_DPC_DELIVERIES: u64 = 0x488; // out: deferred routines called
 pub const SH_SEH_FOREIGN_CALL2_VA: u64 = 0x490; // in: admitted PE boundary for two-argument callbacks
-pub const SH_DLL_INITIALIZE_COUNT: u64 = 0x498; // in: dependencies that export DllInitialize
+pub const SH_PRIVATE_IMAGE_COUNT: u64 = 0x498; // in: images in this address space
 pub const SH_SEH_FOREIGN_CALL16_VA: u64 = 0x4A8; // in: admitted PE boundary for variable-arity callbacks
 pub const SH_DLL_INITIALIZE_STATUS: u64 = 0x4B8; // out: the last DllInitialize NTSTATUS
 pub const SH_RESOURCE_INTERFACE_TYPE: u64 = 0x4C8; // in: granted INTERFACE_TYPE for bus APIs
@@ -1719,12 +1727,6 @@ pub const SH_VIDEO_FIND_ADAPTER_AGAIN: u64 = 0x9E4; // out: last Again byte
 pub const SH_VIDEO_HW_INITIALIZE_CALLS: u64 = 0x9E8; // out: HwInitialize calls
 pub const SH_VIDEO_HW_INITIALIZE_OK: u64 = 0x9F0; // out: last HwInitialize BOOLEAN
 pub const SH_VIDEO_HW_START_IO_CALLS: u64 = 0x9F8; // out: HwStartIO calls
-pub const SH_VIDEO_REGISTRY_SET_CALLS: u64 = 0xA00; // out: staged VideoPortSetRegistryParameters writes
-pub const SH_VIDEO_REGISTRY_SET_FAILURES: u64 = 0xA08; // out: rejected stage attempts
-pub const SH_VIDEO_REGISTRY_SET_BYTES: u64 = 0xA10; // out: bytes used in the ARG-frame registry log
-pub const SH_VIDEO_REGISTRY_SET_OVERFLOW: u64 = 0xA18; // out: ARG-frame capacity failures
-pub const SH_VIDEO_REGISTRY_COMMIT_STATUS: u64 = 0xA20; // out: last executive-side Config Manager status
-pub const SH_VIDEO_REGISTRY_COMMIT_FAILURES: u64 = 0xA28; // out: failed executive-side commits
 pub const SH_VIDEO_DISPI_SELECTED_INDEX: u64 = 0xA30; // out: last Bochs DISPI index-port write
 pub const SH_RESOURCE_ADDRESS_COUNT: u64 = 0xA38;
 pub const SH_RESOURCE_ADDRESS_CAPACITY: u64 = 0xA40;
@@ -1749,9 +1751,9 @@ pub const SH_RESOURCE_ADDRESS_KIND_PORT: u8 = 2;
 pub const SH_HANDOFF_ARENA_BASE: u64 = SH_RESOURCE_ADDRESS_RECORDS
     + SH_RESOURCE_ADDRESS_RECORD_CAPACITY * SH_RESOURCE_ADDRESS_RECORD_SIZE;
 pub const SH_HANDOFF_ARENA_LIMIT: u64 = FSD_SHARED_FRAMES * 0x1000;
-pub const SH_DLL_INITIALIZE_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in: DllInitialize routines
-pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 = hosted_dependency_initialize::ARENA_BYTES;
-pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: dependent stack
+pub const SH_PRIVATE_IMAGES: u64 = SH_HANDOFF_ARENA_BASE; // in: see hosted_private_images
+pub const SH_PRIVATE_IMAGE_BYTES: u64 = hosted_private_images::ARENA_BYTES;
+pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_PRIVATE_IMAGES + SH_PRIVATE_IMAGE_BYTES; // in: dependent stack
 pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + 0x08; // in: stack args
 pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 = 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BASE: u64 =
@@ -7080,6 +7082,8 @@ const HOSTED_DEVICE_OP_START_PACKET_CANCELABLE: u64 = 41;
 /// arg2 is 1 for a last-chance registration.
 const HOSTED_DEVICE_OP_REGISTER_SHUTDOWN: u64 = 44;
 const HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN: u64 = 45;
+/// A framework library's driver object came (arg2 is 1) or went.
+const HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT: u64 = 46;
 /// Reply generation that tells IoStartPacket to call its CancelFunction with the lock held.
 const START_PACKET_REPLY_CANCEL: u64 = u64::MAX;
 const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN: u64 = 0;
@@ -7758,41 +7762,6 @@ fn hosted_driver_key_cm_path(
         }
     }
     Some(path)
-}
-
-fn cm_registry_path_from_rtl_path(
-    relative_to: u32,
-    path: &HostedAscii<HOSTED_REGISTRY_PATH_MAX>,
-) -> Option<HostedAscii<HOSTED_REGISTRY_PATH_MAX>> {
-    if path.starts_with_byte(b'\\') {
-        let mut out = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-        return out.push_ascii(path).then_some(out);
-    }
-
-    let mut out = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-    match relative_to & 0x0000_ffff {
-        0 => {}
-        1 => {
-            if !out.push_str(r"\Registry\Machine\System\CurrentControlSet\Services") {
-                return None;
-            }
-        }
-        2 => {
-            if !out.push_str(r"\Registry\Machine\System\CurrentControlSet\Control") {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    if !path.is_empty() {
-        if !out.is_empty() && !out.ends_with_byte(b'\\') && !out.push_byte(b'\\') {
-            return None;
-        }
-        if !out.push_ascii(path) {
-            return None;
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 fn hex_digit(value: u8) -> u8 {
@@ -16325,11 +16294,6 @@ extern "win64" fn s_rtl_remove_unicode_prefix(tbl: u64, entry: u64) {
     }
 }
 
-const RTL_QUERY_REGISTRY_TABLE_SIZE: u64 = 56;
-const RTL_QUERY_REGISTRY_SUBKEY: u32 = 0x0000_0001;
-const RTL_QUERY_REGISTRY_REQUIRED: u32 = 0x0000_0004;
-const RTL_QUERY_REGISTRY_NOVALUE: u32 = 0x0000_0008;
-const RTL_QUERY_REGISTRY_DIRECT: u32 = 0x0000_0020;
 const REG_NONE: u32 = 0;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
@@ -16337,154 +16301,6 @@ const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
 const KEY_VALUE_PARTIAL_INFORMATION_CLASS: u32 = 2;
-
-/// `NTSTATUS RtlQueryRegistryValues(...)` for hosted FSD service parameters.
-///
-/// The FSD host does not keep a private registry mirror. Current ReactOS FSD callers use this during
-/// initialization for optional service parameters and defaults, so the explicit hosted behavior is:
-/// apply caller-provided defaults, report missing required values, and enumerate empty optional keys.
-extern "win64" fn s_rtl_query_registry_values(
-    relative_to: u32,
-    path: u64,
-    query_table: u64,
-    context: u64,
-    _environment: u64,
-) -> i32 {
-    if query_table == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        let registry_path = wide_cstr_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(path);
-        let cm_registry_path = registry_path
-            .as_ref()
-            .and_then(|path| cm_registry_path_from_rtl_path(relative_to, path));
-        let mut idx = 0u64;
-        while idx < 64 {
-            let entry = query_table + idx * RTL_QUERY_REGISTRY_TABLE_SIZE;
-            let routine = read_unaligned(entry as *const u64);
-            let flags = read_unaligned((entry + 8) as *const u32);
-            let name = read_unaligned((entry + 16) as *const u64);
-            let entry_context = read_unaligned((entry + 24) as *const u64);
-            let default_type = read_unaligned((entry + 32) as *const u32);
-            let default_data = read_unaligned((entry + 40) as *const u64);
-            let default_length = read_unaligned((entry + 48) as *const u32);
-
-            if routine == 0
-                && (flags & (RTL_QUERY_REGISTRY_SUBKEY | RTL_QUERY_REGISTRY_DIRECT)) == 0
-            {
-                break;
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_DIRECT) != 0 {
-                if name == 0 || routine != 0 || (flags & RTL_QUERY_REGISTRY_SUBKEY) != 0 {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                let value_name = wide_cstr_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(name);
-                let mut value_found = false;
-                if let (Some(key_path), Some(value_name)) = (cm_registry_path.as_ref(), value_name)
-                {
-                    let (status, value_type, data_len) =
-                        broker_query_registry_path_value(key_path, &value_name);
-                    match status {
-                        STATUS_SUCCESS => {
-                            let data = registry_arg_data_slice(data_len);
-                            let status =
-                                write_rtl_direct_registry_value(value_type, data, entry_context);
-                            if status < 0 {
-                                return status;
-                            }
-                            value_found = true;
-                        }
-                        STATUS_OBJECT_NAME_NOT_FOUND => {}
-                        status => return status,
-                    }
-                }
-                if !value_found {
-                    if entry_context != 0 && default_data != 0 {
-                        if matches!(default_type, REG_SZ | REG_EXPAND_SZ) {
-                            let Some(length) = hosted_registry_direct_default::direct_default_length(
-                                default_type,
-                                default_length,
-                                |index| {
-                                    Some(read_unaligned(
-                                        (default_data + index as u64 * 2) as *const u16,
-                                    ))
-                                },
-                            ) else {
-                                return STATUS_INVALID_PARAMETER;
-                            };
-                            let data = core::slice::from_raw_parts(default_data as *const u8, length);
-                            let status =
-                                write_rtl_direct_registry_value(default_type, data, entry_context);
-                            if status < 0 {
-                                return status;
-                            }
-                        } else if default_length != 0 {
-                            let copy_len = (default_length as u64).min(4096);
-                            copy_bytes_unchecked(entry_context, default_data, copy_len);
-                        } else if (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                            return STATUS_OBJECT_NAME_NOT_FOUND;
-                        }
-                    } else if (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                        return STATUS_OBJECT_NAME_NOT_FOUND;
-                    }
-                }
-                idx += 1;
-                continue;
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_SUBKEY) != 0 {
-                if name == 0 {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                if routine == 0 {
-                    idx += 1;
-                    continue;
-                }
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_NOVALUE) != 0 && routine != 0 {
-                let status = call_hosted_pe(
-                    routine,
-                    &[0, u64::from(REG_NONE), 0, 0, context, entry_context],
-                ) as u32 as i32;
-                if status < 0 {
-                    return status;
-                }
-                idx += 1;
-                continue;
-            }
-
-            if routine != 0 && name != 0 {
-                let status = if default_data != 0 || default_length != 0 {
-                    call_hosted_pe(
-                        routine,
-                        &[
-                            name,
-                            u64::from(default_type),
-                            default_data,
-                            u64::from(default_length),
-                            context,
-                            entry_context,
-                        ],
-                    ) as u32 as i32
-                } else {
-                    call_hosted_pe(
-                        routine,
-                        &[name, u64::from(REG_NONE), 0, 0, context, entry_context],
-                    ) as u32 as i32
-                };
-                if status < 0 {
-                    return status;
-                }
-            } else if routine != 0 && (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-            }
-            idx += 1;
-        }
-    }
-    STATUS_SUCCESS
-}
 
 unsafe fn list_insert_between(entry: u64, prev: u64, next: u64) {
     write_unaligned(entry as *mut u64, next);
@@ -19818,6 +19634,9 @@ unsafe fn reference_file_object(object: u64) -> Result<(), i32> {
     if hosted_driver_stream_file::retain_if_stream(object) {
         return Ok(());
     }
+    if reference_from_lane(object, nt_hosted_runtime::HostedDereferenceObjectKind::File).is_some() {
+        return Ok(());
+    }
     let (info, status, reference, _, _) =
         call_on4_raw((FSD_SERVICE_FILE_LABEL << 12) | 4, 6, object, 0, 0);
     let status = status as u32 as i32;
@@ -19878,9 +19697,32 @@ unsafe fn hosted_device_pointer_count_mutation(object: u64, op: u64) -> u64 {
     }
 }
 
+/// The reference of a DPC, which has no service channel but its lane. `None` on any other thread.
+unsafe fn reference_from_lane(
+    object: u64,
+    kind: nt_hosted_runtime::HostedDereferenceObjectKind,
+) -> Option<u64> {
+    let service_id = hosted_lane_dereference::service_id(kind);
+    let result = hosted_irq_lane_request(
+        nt_hosted_runtime::HostedIrqServiceKind::Reference, service_id, &[object, kind as u64],
+    )?;
+    if result.value_count != 1 {
+        hosted_irq_lane_protocol_fault(object);
+    }
+    if result.status != STATUS_SUCCESS {
+        s_ke_bug_check_ex(0xc4, service_id, kind as u64, object, result.status as u32 as u64);
+        hosted_irq_lane_protocol_fault(object);
+    }
+    Some(result.values[0])
+}
+
 extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
     unsafe {
         if consumer_device_object_in_local_pool(object) {
+            let kind = nt_hosted_runtime::HostedDereferenceObjectKind::Device;
+            if let Some(count) = reference_from_lane(object, kind) {
+                return count;
+            }
             return hosted_device_pointer_count_mutation(
                 object,
                 HOSTED_DEVICE_OP_REFERENCE_POINTER,
@@ -20476,59 +20318,6 @@ unsafe fn write_key_value_partial_raw(
         i += 1;
     }
     STATUS_SUCCESS
-}
-
-unsafe fn write_allocated_unicode_string_from_utf16le_data(us: u64, data: &[u8]) -> i32 {
-    if us == 0 || (data.len() & 1) != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let mut string_len = data.len();
-    if string_len >= 2 && data[string_len - 2] == 0 && data[string_len - 1] == 0 {
-        string_len -= 2;
-    }
-    if string_len > u16::MAX as usize - 2 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let alloc_len = string_len + 2;
-    let buf = pool_alloc(alloc_len as u64);
-    if buf == 0 {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let mut i = 0usize;
-    while i < string_len {
-        write_unaligned((buf + i as u64) as *mut u8, data[i]);
-        i += 1;
-    }
-    write_unaligned((buf + string_len as u64) as *mut u16, 0);
-    write_unaligned(
-        (us + UNICODE_STRING_LENGTH_OFFSET) as *mut u16,
-        string_len as u16,
-    );
-    write_unaligned(
-        (us + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *mut u16,
-        alloc_len as u16,
-    );
-    write_unaligned((us + UNICODE_STRING_BUFFER_OFFSET) as *mut u64, buf);
-    STATUS_SUCCESS
-}
-
-unsafe fn write_rtl_direct_registry_value(value_type: u32, data: &[u8], entry_context: u64) -> i32 {
-    if entry_context == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    match value_type {
-        REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ => {
-            write_allocated_unicode_string_from_utf16le_data(entry_context, data)
-        }
-        REG_DWORD if data.len() == 4 => {
-            write_unaligned(
-                entry_context as *mut u32,
-                u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
-            );
-            STATUS_SUCCESS
-        }
-        _ => STATUS_NOT_SUPPORTED,
-    }
 }
 
 /// `NTSTATUS ZwCreateKey(...)` against the executive Configuration Manager.
@@ -21361,7 +21150,6 @@ static mut HOSTED_VIDEO_PORT_INITIALIZATION: Option<HostedVideoPortInitializatio
 static mut HOSTED_VIDEO_PORT_INITIALIZE_CALLS: u64 = 0;
 static HOSTED_VIDEO_NEXT_OBJECT_NUMBER: AtomicU64 = AtomicU64::new(0);
 const VIDEO_MEMORY_SPACE_IO: u32 = 0x1;
-const VIDEO_PORT_REGISTRY_VALUE_MAX: usize = 4096;
 const VIDEO_INTERRUPT_MODE_LATCHED: u32 = 0;
 const VIDEO_INTERRUPT_MODE_LEVEL_SENSITIVE: u32 = 1;
 const VBE_DISPI_IOPORT_INDEX: u64 = 0x01CE;
@@ -22345,109 +22133,6 @@ extern "win64" fn s_video_port_write_port_ushort(port: u64, value: u16) {
     }
 }
 
-fn hosted_video_registry_key_path(
-    identity: HostedDriverRegistryIdentity,
-) -> Option<HostedAscii<HOSTED_REGISTRY_PATH_MAX>> {
-    unsafe {
-        if let Some(initialization) = HOSTED_VIDEO_PORT_INITIALIZATION {
-            if !initialization.registry_path_ascii.is_empty() {
-                let mut path = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-                if path.push_str(initialization.registry_path_ascii.as_str())
-                    && path.push_str(r"\Device")
-                    && hosted_ascii_push_decimal_u32(
-                        &mut path,
-                        initialization.data.starting_device_number,
-                    )
-                {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    if !identity.has_driver_key() {
-        return None;
-    }
-    let key = identity.driver_key_name.as_str();
-    let mut path = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-    if !path.push_str(r"\Registry\Machine\System\CurrentControlSet\Control\") {
-        return None;
-    }
-    if ascii_prefix_eq_ignore_case(key, r"Class\") {
-        if !path.push_str(key) {
-            return None;
-        }
-    } else if !path.push_str(r"Class\") || !path.push_str(key) {
-        return None;
-    }
-    Some(path)
-}
-
-unsafe fn clear_video_registry_parameter_log_at(sh: u64) {
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_FAILURES) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_OVERFLOW) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *mut u64, 0);
-}
-
-unsafe fn bump_video_registry_stage_counter(offset: u64) -> u64 {
-    let value = read_volatile((FSD_SHARED_VADDR + offset) as *const u64).saturating_add(1);
-    write_volatile((FSD_SHARED_VADDR + offset) as *mut u64, value);
-    value
-}
-
-unsafe fn stage_video_registry_parameter(
-    name: &HostedAscii<HOSTED_DRIVER_KEY_NAME_MAX>,
-    value_data: u64,
-    value_length: u32,
-) -> Result<(), u32> {
-    let value_len = value_length as usize;
-    if value_len > VIDEO_PORT_REGISTRY_VALUE_MAX {
-        return Err(VP_ERROR_MORE_DATA);
-    }
-    let capacity = FSD_ARG_BYTES as usize;
-    let used =
-        read_volatile((FSD_SHARED_VADDR + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64) as usize;
-    let record_len = align_up_u64(
-        8u64.saturating_add(name.len as u64)
-            .saturating_add(value_len as u64),
-        8,
-    ) as usize;
-    if record_len > capacity || used > capacity || used.saturating_add(record_len) > capacity {
-        bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_OVERFLOW);
-        return Err(VP_ERROR_MORE_DATA);
-    }
-
-    let base = FSD_ARG_VADDR + used as u64;
-    write_unaligned(base as *mut u32, name.len as u32);
-    write_unaligned((base + 4) as *mut u32, value_length);
-    let mut i = 0usize;
-    while i < name.len {
-        write_volatile((base + 8 + i as u64) as *mut u8, name.bytes[i]);
-        i += 1;
-    }
-    let data_base = base + 8 + name.len as u64;
-    let mut j = 0usize;
-    while j < value_len {
-        let b = read_unaligned((value_data + j as u64) as *const u8);
-        write_volatile((data_base + j as u64) as *mut u8, b);
-        j += 1;
-    }
-    let pad_end = base + record_len as u64;
-    let mut p = data_base + value_len as u64;
-    while p < pad_end {
-        write_volatile(p as *mut u8, 0);
-        p += 1;
-    }
-    write_volatile(
-        (FSD_SHARED_VADDR + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64,
-        used as u64 + record_len as u64,
-    );
-    bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_CALLS);
-    Ok(())
-}
-
 fn hosted_ascii_push_decimal_u32<const N: usize>(dst: &mut HostedAscii<N>, mut value: u32) -> bool {
     let mut tmp = [0u8; 10];
     let mut len = 1usize;
@@ -22466,70 +22151,6 @@ fn hosted_ascii_push_decimal_u32<const N: usize>(dst: &mut HostedAscii<N>, mut v
         i += 1;
     }
     true
-}
-
-/// `VP_STATUS VideoPortSetRegistryParameters(...)` — write REG_BINARY hardware information under
-/// the active hosted display driver's class key.
-static VIDEO_REGISTRY_SET_ENTRIES: AtomicU64 = AtomicU64::new(0);
-static VIDEO_REGISTRY_SET_EXITS: AtomicU64 = AtomicU64::new(0);
-
-struct VideoRegistrySetObservation;
-
-impl VideoRegistrySetObservation {
-    fn enter() -> Self {
-        VIDEO_REGISTRY_SET_ENTRIES.fetch_add(1, Ordering::Relaxed);
-        Self
-    }
-}
-
-impl Drop for VideoRegistrySetObservation {
-    fn drop(&mut self) {
-        VIDEO_REGISTRY_SET_EXITS.fetch_add(1, Ordering::Release);
-    }
-}
-
-extern "win64" fn s_video_port_set_registry_parameters(
-    _hw_device_extension: u64,
-    value_name: u64,
-    value_data: u64,
-    value_length: u32,
-) -> u32 {
-    let _observation = VideoRegistrySetObservation::enter();
-    if value_name == 0 || (value_length != 0 && value_data == 0) {
-        return VP_ERROR_INVALID_PARAMETER;
-    }
-    if value_length as usize > VIDEO_PORT_REGISTRY_VALUE_MAX {
-        return VP_ERROR_MORE_DATA;
-    }
-    unsafe {
-        let Some(identity) = shared_registry_identity() else {
-            return VP_ERROR_DEV_NOT_EXIST;
-        };
-        let Some(key_path) = hosted_video_registry_key_path(identity) else {
-            return VP_ERROR_DEV_NOT_EXIST;
-        };
-        let Some(name) = wide_cstr_to_hosted_ascii::<HOSTED_DRIVER_KEY_NAME_MAX>(value_name) else {
-            return VP_ERROR_INVALID_PARAMETER;
-        };
-        let _ = key_path;
-        match stage_video_registry_parameter(&name, value_data, value_length) {
-            Ok(()) => VP_NO_ERROR,
-            Err(status) => {
-                bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_FAILURES);
-                status
-            }
-        }
-    }
-}
-
-pub(crate) fn print_hosted_video_registry_set_census() {
-    let entries = VIDEO_REGISTRY_SET_ENTRIES.load(Ordering::Acquire);
-    if entries == 0 { return; }
-    print_str(b"[video-registry-set-census] entries/exits=");
-    print_u64(entries);
-    print_str(b"/");
-    print_u64(VIDEO_REGISTRY_SET_EXITS.load(Ordering::Acquire));
-    print_str(b"\n");
 }
 
 unsafe fn read_video_hw_initialization_data(
@@ -22857,6 +22478,8 @@ struct PlannedDependencyImage {
     provider: HostedAscii<HOSTED_DEP_PROVIDER_MAX>,
     src_va: u64,
     src_size: u32,
+    /// The service of a framework library, by which its client loads it.
+    library: Option<HostedAscii<128>>,
 }
 
 #[derive(Clone, Copy)]
@@ -39363,7 +38986,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "RtlQueryRegistryValues",
-        s_rtl_query_registry_values as *const () as usize as u64,
+        hosted_rtl_registry_query::query_registry_values_export as *const () as usize as u64,
     );
     reg.bind(
         "RtlDeleteRegistryValue",
@@ -39996,7 +39619,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("memcpy", s_memcpy as *const () as usize as u64);
     reg.bind(
         "ZwQuerySystemInformation",
-        crate::ntoskrnl_shared::s_query_system_information as *const () as usize as u64,
+        hosted_private_images::zw_query_system_information as *const () as usize as u64,
     );
     reg.bind("memmove", s_memmove as *const () as usize as u64);
     reg.bind("memchr", hosted_driver_crt_memchr::memchr as *const () as usize as u64);
@@ -40339,6 +39962,10 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "KeQueryNodeActiveAffinity",
         hosted_driver_processor_mask::query_node_active_affinity as *const () as usize as u64,
+    );
+    reg.bind(
+        "KeSetTargetProcessorDpc",
+        hosted_driver_processor_mask::set_target_processor_dpc as *const () as usize as u64,
     );
     reg.bind(
         "KeSetTargetProcessorDpcEx",
@@ -40955,7 +40582,7 @@ fn lookup_videoprt_export(name: &str) -> Option<u64> {
         }
         "VideoPortWriteRegisterUlong" => Some(s_write_register_ulong as *const () as usize as u64),
         "VideoPortSetRegistryParameters" => {
-            Some(s_video_port_set_registry_parameters as *const () as usize as u64)
+            Some(hosted_video_port_registry::set_registry_parameters as *const () as usize as u64)
         }
         "VideoPortAllocatePool" => Some(s_video_port_allocate_pool as *const () as usize as u64),
         "VideoPortFreePool" => Some(s_video_port_free_pool as *const () as usize as u64),
@@ -41433,26 +41060,30 @@ pub unsafe extern "C" fn fsd_component_entry(heap_frames: u64) -> ! {
     crate::spawn_hosts::component_main(
         FSD_SHARED_VADDR,
         FSD_CODE_VA,
-        crate::spawn_hosts::DriverObjectSpec {
-            size: WDM_X64_DRIVER_OBJECT_SIZE as u64,
-            size_field: WDM_X64_DRIVER_OBJECT_SIZE as u16,
-            driver_object_off: SH_DRVOBJ,
-            ext_size: WDM_X64_DRIVER_EXTENSION_SIZE as u64,
-            mj: WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64,
-            mj_table_off: SH_MJ_TABLE, // 0x18 — the FSD records its MajorFunction[] base here
-            pool: pool_alloc,
-            pre_driver_entry: Some(hosted_driver_object_claim::claim_before_entry),
-            foreign_call2_va: read_volatile(
-                (FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64,
-            ),
-            initialize_dependencies: Some(hosted_dependency_initialize::run),
-            default_major_function: fsd_invalid_device_request as *const () as u64,
-        },
+        fsd_driver_object_spec(),
         SH_REQ_STATUS,      // FSD status offset (0x70)
         FSD_DISPATCH_LABEL, // 0x771
         fsd_dispatch,       // major → MajorFunction[major] → run_irp
         fsd_post_driver_entry,
     )
+}
+
+/// The DRIVER_OBJECT of a hosted driver, and of a framework library that runs in its domain.
+unsafe fn fsd_driver_object_spec() -> crate::spawn_hosts::DriverObjectSpec {
+    crate::spawn_hosts::DriverObjectSpec {
+        size: WDM_X64_DRIVER_OBJECT_SIZE as u64,
+        size_field: WDM_X64_DRIVER_OBJECT_SIZE as u16,
+        driver_object_off: SH_DRVOBJ,
+        ext_size: WDM_X64_DRIVER_EXTENSION_SIZE as u64,
+        mj: WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64,
+        mj_table_off: SH_MJ_TABLE, // 0x18 — the FSD records its MajorFunction[] base here
+        pool: pool_alloc,
+        pre_driver_entry: Some(hosted_driver_object_image::before_entry),
+        foreign_call2_va: read_volatile((FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64),
+        initialize_dependencies: Some(hosted_dependency_initialize::run),
+        registry_path: Some(hosted_dependency_initialize::registry_path),
+        default_major_function: fsd_invalid_device_request as *const () as u64,
+    }
 }
 
 /// FSD `post_driver_entry` (runs between DriverEntry and the FIRST `send_done`, exactly as the old
@@ -41772,7 +41403,8 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_PROVIDER_CALLBACK {
         return component_dispatch_provider_callback();
     }
-    let mj_base = request_drv + 0x70;
+    let device = read_volatile((FSD_SHARED_VADDR + SH_ACTIVE_DEVICE_OBJECT) as *const u64);
+    let mj_base = hosted_framework_library::driver_of_device(device, request_drv) + 0x70;
     let handler = read_volatile((mj_base + major * 8) as *const u64);
     if handler != 0 {
         run_irp(major, handler)
@@ -44434,7 +44066,24 @@ unsafe fn raw_pe_size_of_image(src_va: u64, src_size: u32) -> Option<u32> {
     raw_u32(layout.src_va, layout.src_size, layout.opt.checked_add(56)?)
 }
 
+/// The images that the one at `src_va` needs in its own address space: the DLLs it imports and
+/// the framework libraries it binds to.
 unsafe fn raw_pe_collect_hosted_dependencies(
+    src_va: u64,
+    src_size: u32,
+    out: &mut Vec<HostedAscii<HOSTED_DEP_PROVIDER_MAX>>,
+) -> Option<()> {
+    raw_pe_collect_hosted_imports(src_va, src_size, out)?;
+    for library in hosted_framework_library::libraries(src_va, src_size) {
+        if !dependency_name_list_contains(out, &library.file) {
+            out.try_reserve(1).ok()?;
+            out.push(library.file);
+        }
+    }
+    Some(())
+}
+
+unsafe fn raw_pe_collect_hosted_imports(
     src_va: u64,
     src_size: u32,
     out: &mut Vec<HostedAscii<HOSTED_DEP_PROVIDER_MAX>>,
@@ -44501,7 +44150,7 @@ unsafe fn collect_hosted_dependency_closure(
         print_str(b"\n");
         return None;
     }
-    if visiting.len() as u64 >= hosted_dependency_initialize::CAPACITY {
+    if visiting.len() as u64 >= hosted_private_images::DEPENDENCIES {
         print_str(b"[driver-launch] dependency recursion capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -44550,7 +44199,7 @@ unsafe fn collect_hosted_dependency_closure(
     if dependency_plan_contains(plan, &provider_name) {
         return Some(());
     }
-    if plan.len() as u64 >= hosted_dependency_initialize::CAPACITY {
+    if plan.len() as u64 >= hosted_private_images::DEPENDENCIES {
         print_str(b"[driver-launch] dependency support record capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -44561,6 +44210,7 @@ unsafe fn collect_hosted_dependency_closure(
         provider: provider_name,
         src_va,
         src_size,
+        library: None,
     });
     Some(())
 }
@@ -44636,6 +44286,17 @@ unsafe fn plan_hosted_images(
             &mut dependencies,
         )?;
         provider_idx += 1;
+    }
+    let mut libraries = hosted_framework_library::libraries(primary_src_va, primary_src_size);
+    for dependency in &dependencies {
+        libraries.extend(hosted_framework_library::libraries(dependency.src_va, dependency.src_size));
+    }
+    for library in libraries {
+        let image = dependencies.iter_mut()
+            .find(|image| hosted_ascii_eq_ignore_case(&image.provider, &library.file));
+        if let Some(image) = image {
+            image.library = Some(library.service);
+        }
     }
 
     let primary_image_len = raw_pe_size_of_image(primary_src_va, primary_src_size)? as u64;
@@ -45215,7 +44876,7 @@ unsafe fn load_hosted_dependency_images(
     mut executable_thunks: Option<&mut HostedExecutableThunkWriter>,
     exception_images: &mut Vec<nt_unwind::exception_images::AdmittedExceptionImage>,
 ) -> Option<()> {
-    hosted_dependency_initialize::clear(shared_va);
+    hosted_private_images::clear(shared_va);
 
     let mut dep_offset = plan.private_dependency_offset;
     let mut idx = 0usize;
@@ -45279,9 +44940,23 @@ unsafe fn load_hosted_dependency_images(
         print_str(b" entry=0x");
         print_hex(dep_entry_rva);
         print_str(b"\n");
-        if let Some(routine) = lookup_loaded_dependency_export(provider, "DllInitialize") {
-            hosted_dependency_initialize::append(shared_va, &provider_name, routine)?;
+        let mut object_name = HostedAscii::empty();
+        if let Some(service) = &planned.library {
+            if !object_name.set_str(&alloc::format!("\\Driver\\{}", service.as_str())) {
+                return None;
+            }
         }
+        hosted_private_images::append(shared_va, hosted_private_images::PrivateImage {
+            base: dep_run_va,
+            size: dep_image_len,
+            entry: dep_run_va + u64::from(dep_entry_rva),
+            dll_initialize: lookup_loaded_dependency_export(provider, "DllInitialize").unwrap_or(0),
+            path: hosted_private_images::module_path(&dep_path[..dep_path_len])?,
+            service: planned.library.unwrap_or_else(HostedAscii::empty),
+            library: planned.library.is_some(),
+            object_name,
+            driver_object: AtomicU64::new(0),
+        })?;
         dep_offset = align_up_4k(dep_offset.checked_add(dep_image_len as u64)?)?;
         idx += 1;
     }
@@ -45420,10 +45095,11 @@ pub(crate) unsafe fn begin_load_driver(
     fs: &Fat32,
     path: &[u8],
     class: DriverClass,
+    service_name: &str,
     driver_object_path: &str,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> DriverLoad {
-    match begin_load_driver_checked(fs, path, class, driver_object_path, caller) {
+    match begin_load_driver_checked(fs, path, class, service_name, driver_object_path, caller) {
         Ok(load) => load,
         Err(status) => DriverLoad::Done(Err(status)),
     }
@@ -45433,6 +45109,7 @@ unsafe fn begin_load_driver_checked(
     fs: &Fat32,
     path: &[u8],
     class: DriverClass,
+    service_name: &str,
     driver_object_path: &str,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> Result<DriverLoad, nt_status::NtStatus> {
@@ -45469,7 +45146,7 @@ unsafe fn begin_load_driver_checked(
         return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     };
 
-    let entered = match load_driver_reserved(fs, path, driver_object_path, instance, caller) {
+    let entered = match load_driver_reserved(fs, path, service_name, driver_object_path, instance, caller) {
         Ok(progress) => progress,
         Err(status) => EnteredLoadProgress {
             progress: LoadProgress::Done(Err(status)), parent: None,
@@ -45765,6 +45442,7 @@ pub(crate) unsafe fn retire_quarantined_launches() -> usize {
 unsafe fn load_driver_reserved(
     fs: &Fat32,
     path: &[u8],
+    service_name: &str,
     driver_object_path: &str,
     instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
@@ -46045,6 +45723,22 @@ unsafe fn load_driver_reserved(
         .validate_catalog(&exception_catalog)
         .map_err(|_| nt_status::NtStatus::INVALID_IMAGE_FORMAT)?;
     let _ = register_system_module(path, primary_exec_va, image_len);
+    const STATUS_NAME_TOO_LONG: nt_status::NtStatus = nt_status::NtStatus(0xC000_0106_u32 as i32);
+    let (mut service, mut object_name) = (HostedAscii::empty(), HostedAscii::empty());
+    if !service.set_str(service_name) || !object_name.set_str(driver_object_path) {
+        return Err(STATUS_NAME_TOO_LONG);
+    }
+    hosted_private_images::append(win.shared_va, hosted_private_images::PrivateImage {
+        base: primary_run_va,
+        size: image_len,
+        entry: primary_run_va + u64::from(entry_rva),
+        dll_initialize: 0,
+        path: hosted_private_images::module_path(path).ok_or(STATUS_NAME_TOO_LONG)?,
+        service,
+        object_name,
+        library: false,
+        driver_object: AtomicU64::new(0),
+    }).ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     print_str(b"[driver-launch] DriverEntry rva=0x");
     print_hex(entry_rva);
     if planned_images.primary_offset != 0 {
@@ -46530,7 +46224,7 @@ impl LoadTail {
         let verdict = read_volatile((shared_va + SH_VERDICT) as *const u32);
         let de_status = read_volatile((shared_va + SH_DE_STATUS) as *const i32);
         let dll_initialize_count =
-            read_volatile((shared_va + SH_DLL_INITIALIZE_COUNT) as *const u32);
+            hosted_private_images::images(shared_va).filter(|image| image.dll_initialize != 0).count();
         let dll_initialize_status =
             read_volatile((shared_va + SH_DLL_INITIALIZE_STATUS) as *const i32);
         let drvobj = read_volatile((shared_va + SH_DRVOBJ) as *const u64);
@@ -46559,7 +46253,7 @@ impl LoadTail {
         print_u64(demand);
         if dll_initialize_count != 0 {
             print_str(b" dll-initialize=");
-            print_u64(u64::from(dll_initialize_count));
+            print_u64(dll_initialize_count as u64);
             print_str(b" dll-initialize-status=0x");
             print_hex(dll_initialize_status as u32);
         }
@@ -55459,6 +55153,18 @@ struct HostedUpperFilterTypeProof {
     lower: nt_io_manager::HostedDevicePointerRegistration,
 }
 
+/// Whether a device's DriverObject is the one of its driver: its own, or that of a framework
+/// library in its address space, whose devices are the driver's too.
+fn device_driver_object_is(
+    domain: HostedDomainIdentity,
+    found: u64,
+    driver: DriverId,
+    driver_object: u64,
+) -> bool {
+    found == driver_object
+        || io_manager_mut().hosted_driver_by_identity(domain, found) == Some(driver)
+}
+
 unsafe fn validate_and_sync_hosted_device_projection(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
@@ -55518,16 +55224,17 @@ unsafe fn validate_and_sync_hosted_device_projection_with_type(
     let layout = nt_io_manager::WdmDeviceObjectAllocationLayout::plan(extension_size)
         .map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?;
     let required = layout.allocation_size() as u64;
-    let expected_extension = layout.driver_extension_offset()
-        .map_or(0, |offset| device_object + offset as u64);
     let expected_size = layout.size_field();
     let kernel_offset = layout.kernel_extension_offset() as u64;
+    // DeviceExtension is the driver's own: the driver framework points it at its context.
     if capacity < required
         || hosted_instance_pool_allocation_is_free_unlocked(inst, device_object) != Some(false)
         || read_unaligned(device_exec as *const i16) != WDM_X64_IO_TYPE_DEVICE
         || read_unaligned((device_exec + 2) as *const u16) != expected_size
-        || read_unaligned((device_exec + 0x08) as *const u64) != expected_driver_object
-        || read_unaligned((device_exec + 0x40) as *const u64) != expected_extension
+        || !device_driver_object_is(
+            domain, read_unaligned((device_exec + 0x08) as *const u64),
+            expected_driver, expected_driver_object,
+        )
         || read_unaligned((device_exec + 0x138) as *const u64) != device_object + kernel_offset
         || read_unaligned((device_exec + kernel_offset) as *const u16) != 13
         || read_unaligned((device_exec + kernel_offset + 2) as *const u16) != 0
@@ -56135,10 +55842,6 @@ pub(crate) struct HostedHardwareEvidence {
     pub video_hw_initialize_calls: u64,
     pub video_hw_initialize_ok: u8,
     pub video_hw_start_io_calls: u64,
-    pub video_registry_set_calls: u64,
-    pub video_registry_set_bytes: u64,
-    pub video_registry_commit_status: i32,
-    pub video_registry_commit_failures: u64,
 }
 
 impl HostedHardwareEvidence {
@@ -65796,6 +65499,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_UNREGISTER_FILE_SYSTEM
             | HOSTED_DEVICE_OP_REGISTER_SHUTDOWN
             | HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN
+            | HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT
             | HOSTED_DEVICE_OP_REPORT_POWER_STATE
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
             | HOSTED_DEVICE_OP_START_PACKET
@@ -65868,6 +65572,15 @@ pub(crate) fn service_hosted_device(
         }
         return (
             hosted_driver_object_claim::service_claim(ch, pdo_object, active_reply_cap),
+            0, 0, 0,
+        );
+    }
+    if op == HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT {
+        if arg2 > 1 || arg3 != 0 {
+            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+        }
+        return (
+            hosted_framework_library::service_driver_object(ch, pdo_object, arg2 == 1, active_reply_cap),
             0, 0, 0,
         );
     }
@@ -67379,18 +67092,6 @@ unsafe fn read_hosted_hardware_evidence_from_shared(
             ),
             video_hw_initialize_ok: read_volatile((sh + SH_VIDEO_HW_INITIALIZE_OK) as *const u8),
             video_hw_start_io_calls: read_volatile((sh + SH_VIDEO_HW_START_IO_CALLS) as *const u64),
-            video_registry_set_calls: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_SET_CALLS) as *const u64,
-            ),
-            video_registry_set_bytes: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64,
-            ),
-            video_registry_commit_status: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *const i32,
-            ),
-            video_registry_commit_failures: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *const u64,
-            ),
         }
     }
 }
@@ -71034,11 +70735,18 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
                 )
             };
             if let Err(status) = preflight {
-                print_str(b"[driver-launch] hosted domain preflight rejected inst=");
-                print_u64(i as u64);
-                print_str(b" status=0x");
-                print_hex(status.raw() as u32);
-                print_str(b"\n");
+                // A retained retirement comes here again on every pass.
+                static REJECTED: AtomicU64 = AtomicU64::new(0);
+                let n = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    print_str(b"[driver-launch] hosted domain preflight rejected inst=");
+                    print_u64(i as u64);
+                    print_str(b" n=");
+                    print_u64(n);
+                    print_str(b" status=0x");
+                    print_hex(status.raw() as u32);
+                    print_str(b"\n");
+                }
                 return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
         }
@@ -77344,7 +77052,6 @@ unsafe fn dispatch_driver_unload_for_instance(
     write_volatile((sh + SH_REQ_FILEID) as *mut u64, 0);
     write_volatile((sh + SH_REQ_STATUS) as *mut i32, 0);
     write_volatile((sh + SH_REQ_INFO) as *mut u64, 0);
-    clear_video_registry_parameter_log_at(sh);
 
     let ch = crate::spawn_hosts::PumpChannel {
         fault_ep: inst.fault_ep,
@@ -79265,109 +78972,6 @@ unsafe fn dispatch_video_pnp_irp_for_instance(
 
 unsafe fn hosted_instance_video_port_initialized(inst: DriverInstance) -> bool {
     read_volatile((inst.exec_shared_va + SH_VIDEO_PORT_INITIALIZED) as *const u32) != 0
-}
-
-unsafe fn commit_video_registry_parameters_for_instance(
-    inst: DriverInstance,
-) -> Result<(), nt_status::NtStatus> {
-    let sh = inst.exec_shared_va;
-    let arg = inst.exec_arg_va;
-    let count = read_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *const u64);
-    if count == 0 {
-        return Ok(());
-    }
-    let used = read_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64);
-    let capacity = FSD_ARG_BYTES;
-    if used > capacity {
-        write_volatile(
-            (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-            nt_status::NtStatus::INVALID_PARAMETER.raw(),
-        );
-        return Err(nt_status::NtStatus::INVALID_PARAMETER);
-    }
-    // Config Manager calls can reenter hosted dispatch and overwrite the shared ARG window.
-    let mut staged = Vec::new();
-    staged
-        .try_reserve_exact(used as usize)
-        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    staged.extend_from_slice(core::slice::from_raw_parts(arg as *const u8, used as usize));
-    let arg = staged.as_ptr() as u64;
-    let identity =
-        shared_registry_identity_at(sh).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-    let key_path =
-        hosted_video_registry_key_path(identity).ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-    // The snapshot owns this batch. Nested initialization may now stage a distinct batch.
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64, 0);
-    let mut offset = 0u64;
-    let mut committed = 0u64;
-    while committed < count {
-        if offset + 8 > used {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let name_len = read_unaligned((arg + offset) as *const u32) as usize;
-        let value_len = read_unaligned((arg + offset + 4) as *const u32) as usize;
-        if name_len == 0
-            || name_len > HOSTED_DRIVER_KEY_NAME_MAX
-            || value_len > VIDEO_PORT_REGISTRY_VALUE_MAX
-        {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let record_len = align_up_u64(
-            8u64.saturating_add(name_len as u64)
-                .saturating_add(value_len as u64),
-            8,
-        );
-        if offset.saturating_add(record_len) > used {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let mut name = HostedAscii::<HOSTED_DRIVER_KEY_NAME_MAX>::empty();
-        let mut i = 0usize;
-        while i < name_len {
-            let b = read_volatile((arg + offset + 8 + i as u64) as *const u8);
-            if b == 0 || b > 0x7f || !name.push_byte(b) {
-                write_volatile(
-                    (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                    nt_status::NtStatus::INVALID_PARAMETER.raw(),
-                );
-                return Err(nt_status::NtStatus::INVALID_PARAMETER);
-            }
-            i += 1;
-        }
-        let data_base = arg + offset + 8 + name_len as u64;
-        let data = core::slice::from_raw_parts(data_base as *const u8, value_len);
-        match crate::config_manager_set_value(key_path.as_str(), name.as_str(), REG_BINARY, data) {
-            Ok(()) => {
-                write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, 0);
-            }
-            Err(status) => {
-                let failures =
-                    read_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *const u64)
-                        .saturating_add(1);
-                write_volatile(
-                    (sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *mut u64,
-                    failures,
-                );
-                write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, status);
-                return Err(nt_status::NtStatus(status));
-            }
-        }
-        offset += record_len;
-        committed += 1;
-    }
-    Ok(())
 }
 
 fn clone_pnp_resource_list(bytes: &[u8]) -> Result<Vec<u8>, nt_status::NtStatus> {

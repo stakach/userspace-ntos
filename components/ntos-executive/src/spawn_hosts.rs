@@ -3149,9 +3149,11 @@ pub(crate) unsafe fn component_pump_continue_receive(
 
 /// Drive the shared root storage pass for a parked provider. Its member owns only
 /// the next receive, so root must progress registry and WAL work before that retry.
-pub(crate) unsafe fn service_parked_provider_progress() -> bool {
+pub(crate) unsafe fn service_parked_provider_progress(
+    scope: crate::outer_native_io::BackgroundHolderScope,
+) -> bool {
     match nested_root_progress::nested_root_progress_pass(
-        &nested_root_progress::NestedProgressHost::root(),
+        &nested_root_progress::NestedProgressHost::root(scope),
     ) {
         nested_root_progress::NestedRootProgress::Progressed => true,
         nested_root_progress::NestedRootProgress::Idle => false,
@@ -3162,27 +3164,11 @@ pub(crate) unsafe fn service_parked_provider_progress() -> bool {
     }
 }
 
-/// A parked RetryParent can retain an independent reserve holder without owing the member
-/// scheduler service. Use the same exact bracket and report only actual holder progress.
-pub(crate) unsafe fn service_parked_background_holder(
-    scope: crate::outer_native_io::BackgroundHolderScope,
-) -> bool {
-    // A running lane has its own exact continuation, including ownership of a
-    // refused nested restore. The running-lane gate drives it before Receive.
-    // With no lane running, the common bracket has no parent ticket to transfer.
-    if shared_ingress::owner::runtime::running_lane().is_some() {
-        return false;
-    }
-    match nested_root_progress::nested_background_holder_pass(
-        &nested_root_progress::NestedProgressHost::root(), scope,
-    ) {
-        nested_root_progress::NestedRootProgress::Progressed => true,
-        nested_root_progress::NestedRootProgress::Idle => false,
-        nested_root_progress::NestedRootProgress::Stopped(stop) => {
-            trace_root_progress_stop(&stop);
-            false
-        }
-    }
+/// Drive the same pass for a parked turn that owes no scheduler service (#494). A running lane
+/// keeps its own exact continuation: the running-lane gate drives it before the next receive.
+pub(crate) unsafe fn service_parked_provider_work() -> bool {
+    shared_ingress::owner::runtime::running_lane().is_none()
+        && service_parked_provider_progress(crate::outer_native_io::BackgroundHolderScope::ParkedTurn)
 }
 
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of
@@ -8198,6 +8184,9 @@ pub(crate) struct DriverObjectSpec {
     pub foreign_call2_va: u64,
     /// Call `DllInitialize` in the DLLs this image brought with it. A failure stops the load.
     pub initialize_dependencies: Option<unsafe fn(shared_va: u64) -> i32>,
+    /// The UNICODE_STRING that DriverEntry gets as its RegistryPath, or zero without memory.
+    /// `None` passes an empty one.
+    pub registry_path: Option<unsafe fn() -> u64>,
     /// Component-local WDM default dispatch pointer for unclaimed MajorFunction slots. `0` leaves the
     /// table zeroed for hosts that do not expose WDM majors, such as win32k's syscall server.
     pub default_major_function: u64,
@@ -8258,7 +8247,7 @@ pub(crate) unsafe fn component_main(
         );
         let entry = code_va + entry_rva as u64;
         let foreign_call2 = spec.foreign_call2_va;
-        if foreign_call2 == 0 {
+        if foreign_call2 == 0 || reg_path == 0 {
             status = STATUS_INVALID_PARAMETER_I32;
         } else {
             let de: unsafe extern "win64" fn(u64, u64, u64) -> i32 =
@@ -8371,11 +8360,14 @@ const SH_REQ_SEL_H: u64 = 0x40;
 /// IoStatus.Information out (FSD @0x78). win32k does not use this field.
 const SH_REQ_INFO_H: u64 = 0x78;
 
-unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
-    // DRIVER_OBJECT (Type@0=4, Size@2, DriverExtension at the NT x64 offset, DriverUnload=0,
-    // MajorFunction@spec.mj).
+/// A DRIVER_OBJECT (Type@0=4, Size@2, DriverExtension at the NT x64 offset, DriverUnload=0,
+/// MajorFunction@spec.mj), or zero without memory for it.
+pub(crate) unsafe fn new_driver_object(spec: &DriverObjectSpec) -> u64 {
     let drv = (spec.pool)(spec.size);
     let ext = (spec.pool)(spec.ext_size);
+    if drv == 0 || ext == 0 {
+        return 0;
+    }
     let mut j = 0u64;
     while j < spec.ext_size {
         core::ptr::write_unaligned((ext + j) as *mut u64, 0);
@@ -8401,6 +8393,17 @@ unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
             core::ptr::write_unaligned((drv + off) as *mut u64, spec.default_major_function);
             off += 8;
         }
+    }
+    drv
+}
+
+unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
+    let drv = new_driver_object(&spec);
+    if drv == 0 {
+        panic!("no memory for the driver object");
+    }
+    if let Some(registry_path) = spec.registry_path {
+        return (drv, registry_path());
     }
 
     // RegistryPath UNICODE_STRING { Length=0, MaximumLength=2, Buffer=&NUL }.

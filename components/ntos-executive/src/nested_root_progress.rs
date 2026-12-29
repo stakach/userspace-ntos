@@ -37,15 +37,16 @@ pub(super) enum NestedRootStop {
 #[derive(Clone, Copy)]
 pub(super) struct NestedProgressHost<'a> {
     pump: Option<(&'a PumpChannel, PeerRoute)>,
+    holder_scope: BackgroundHolderScope,
 }
 
 impl<'a> NestedProgressHost<'a> {
     pub(super) const fn pump(ch: &'a PumpChannel, route: PeerRoute) -> Self {
-        Self { pump: Some((ch, route)) }
+        Self { pump: Some((ch, route)), holder_scope: BackgroundHolderScope::YieldToOuter }
     }
 
-    pub(super) const fn root() -> Self {
-        Self { pump: None }
+    pub(super) const fn root(holder_scope: BackgroundHolderScope) -> Self {
+        Self { pump: None, holder_scope }
     }
 
     unsafe fn enter_stage(&self, stage: Stage) -> Option<StageScope> {
@@ -205,15 +206,15 @@ pub(super) unsafe fn nested_root_progress_pass(
         };
         if serviced != 0 { return NestedRootProgress::Progressed; }
     }
-    nested_background_holder_pass(host, BackgroundHolderScope::YieldToOuter)
+    nested_background_holder_pass(host)
 }
 
 /// Advance only the independently authenticated background reserve holder under the
 /// same physical parent park/restore bracket. No scheduler credit is issued here.
-pub(super) unsafe fn nested_background_holder_pass(
+unsafe fn nested_background_holder_pass(
     host: &NestedProgressHost<'_>,
-    scope: BackgroundHolderScope,
 ) -> NestedRootProgress {
+    let scope = host.holder_scope;
     // A background snapshot owner (lazy checkpoint or SYSTEM fold) holding the reserve can
     // only otherwise progress from the outer loop, while foreground work in this frame (a
     // provider registry write) waits on that reserve. Drive the holder here, with the exact

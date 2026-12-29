@@ -187,17 +187,13 @@ struct FileTerminal {
 pub(super) struct ExecuteTail {
     instance_index: usize,
     irp_id: u64,
-    major: u8,
     scsi_data: bool,
-    route_instance: usize,
-    route_inst: DriverInstance,
 }
 
 impl ExecuteTail {
     /// The tail of an execution that owns no post-dispatch effect.
-    fn none(instance_index: usize, irp_id: u64, major: u8, route_instance: usize,
-        route_inst: DriverInstance) -> Self {
-        Self { instance_index, irp_id, major, scsi_data: false, route_instance, route_inst }
+    fn none(instance_index: usize, irp_id: u64) -> Self {
+        Self { instance_index, irp_id, scsi_data: false }
     }
 
     fn finish(self, result: Option<HostedIrpTransportResult>) -> HostedIrpTransportResult {
@@ -222,25 +218,9 @@ impl ExecuteTail {
             print_hex_u64(self.irp_id);
             print_str(b"\n");
         }
-        let result = result.unwrap_or(HostedIrpTransportResult::NotDispatched {
+        result.unwrap_or(HostedIrpTransportResult::NotDispatched {
             status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
-        });
-        if self.major == major::IRP_MJ_CREATE
-            && matches!(result, HostedIrpTransportResult::Returned {
-                status: nt_status::NtStatus::SUCCESS, ..
-            })
-            && unsafe { hosted_instance_video_port_initialized(self.route_inst) }
-        {
-            if let Err(transport_status) =
-                unsafe { commit_video_registry_parameters_for_instance(self.route_inst) }
-            {
-                // Native CREATE already published its File. A later registry failure cannot
-                // undo it.
-                register_instance_ready(self.route_instance, false);
-                return HostedIrpTransportResult::Indeterminate { transport_status };
-            }
-        }
-        result
+        })
     }
 
     /// Reserve the SCSI data DMA this dispatch moves; its settlement is then owed by `finish`.
@@ -1104,7 +1084,7 @@ pub(super) fn execute_kept(
     use hosted_backend_pumps::BackendDispatch;
     let pattern = query_pattern(projection);
     let input = pattern.as_deref().unwrap_or(input);
-    let (request, route_instance, route_inst, device_object) =
+    let (request, route_instance, device_object) =
         match prepare_dispatch_request(
             instance_index, projection, input.len(), output.len(),
             ExternalFileIrpOutputCapture::Information,
@@ -1113,8 +1093,7 @@ pub(super) fn execute_kept(
             Err(status) => return BackendDispatch::Returned(
                 HostedIrpTransportResult::NotDispatched { status }),
         };
-    let mut tail = ExecuteTail::none(instance_index, projection.irp_id.raw(), projection.major,
-        route_instance, route_inst);
+    let mut tail = ExecuteTail::none(instance_index, projection.irp_id.raw());
     if let Err(status) = tail.reserve_scsi_data(&request, projection) {
         return BackendDispatch::Returned(HostedIrpTransportResult::NotDispatched { status });
     }
@@ -1153,7 +1132,7 @@ fn prepare_dispatch_request(
     input_len: usize,
     output_len: usize,
     capture: ExternalFileIrpOutputCapture,
-) -> Result<(IrpDispatchRequest, usize, DriverInstance, u64), nt_status::NtStatus> {
+) -> Result<(IrpDispatchRequest, usize, u64), nt_status::NtStatus> {
     let mut request = hosted_irp_dispatch_request(
         instance_index, projection, input_len, output_len,
     )?;
@@ -1172,14 +1151,14 @@ fn prepare_dispatch_request(
     if !valid {
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
-    let Some((route_instance, route_inst, device_object)) =
+    let Some((route_instance, _, device_object)) =
         hosted_driver_device_route_by_device_id_for_irp(
             projection.device_id.raw(), Some(projection.irp_id),
         ).filter(|(index, _, _)| *index == instance_index)
     else {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     };
-    Ok((request, route_instance, route_inst, device_object))
+    Ok((request, route_instance, device_object))
 }
 
 fn execute_port_connect_suspend_aware(
@@ -1189,7 +1168,7 @@ fn execute_port_connect_suspend_aware(
     input: &[u8],
     output: &mut [u8],
 ) -> FileExecuteProgress {
-    let (request, route_instance, route_inst, device_object) = match prepare_dispatch_request(
+    let (request, route_instance, device_object) = match prepare_dispatch_request(
         instance_index, projection, input.len(), output.len(),
         ExternalFileIrpOutputCapture::MethodNeitherInput,
     ) {
@@ -1227,7 +1206,7 @@ fn execute_port_connect_suspend_aware(
                 capture: ExternalFileIrpOutputCapture::MethodNeitherInput,
                 mode: FilePumpMode::ChildWork,
                 stage: FileStage::Dispatch(ExecuteTail::none(instance_index,
-                    projection.irp_id.raw(), projection.major, route_instance, route_inst)),
+                    projection.irp_id.raw())),
             })
         }
     }
@@ -1246,7 +1225,7 @@ fn execute_retaining(
 ) -> FileExecuteProgress {
     let pattern = query_pattern(projection);
     let input = pattern.as_deref().unwrap_or(input);
-    let (request, route_instance, route_inst, device_object) =
+    let (request, route_instance, device_object) =
         match prepare_dispatch_request(
             instance_index, projection, input.len(), output.len(), capture,
         ) {
@@ -1257,8 +1236,7 @@ fn execute_retaining(
                     HostedIrpTransportResult::NotDispatched { status });
             }
         };
-    let mut tail = ExecuteTail::none(instance_index, projection.irp_id.raw(), projection.major,
-        route_instance, route_inst);
+    let mut tail = ExecuteTail::none(instance_index, projection.irp_id.raw());
     if let Err(status) = tail.reserve_scsi_data(&request, projection) {
         record_scsi_execute_refusal(projection, 1, status);
         return FileExecuteProgress::Returned(HostedIrpTransportResult::NotDispatched { status });

@@ -85,6 +85,7 @@ mod completion_ack;
 mod completion_retirement;
 mod returned_completion;
 mod retired_backend;
+mod hosted_library_driver;
 mod paging_read_timing;
 mod projection_allocation;
 mod hosted_attached_device_reference;

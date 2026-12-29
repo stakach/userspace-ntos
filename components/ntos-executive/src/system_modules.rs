@@ -173,7 +173,7 @@ fn canonical_module_path_eq(path: &[u8], canonical: &[u8]) -> bool {
     true
 }
 
-fn canonical_module_path(path: &[u8], out: &mut [u8]) -> Option<usize> {
+pub(crate) fn canonical_module_path(path: &[u8], out: &mut [u8]) -> Option<usize> {
     let (prefix, src) = canonical_module_path_parts(path)?;
     let mut n = append_bytes(out, 0, prefix)?;
 
@@ -212,7 +212,7 @@ fn append_bytes(out: &mut [u8], mut n: usize, bytes: &[u8]) -> Option<usize> {
     Some(n)
 }
 
-fn module_file_name_offset(path: &[u8]) -> u16 {
+pub(crate) fn module_file_name_offset(path: &[u8]) -> u16 {
     let mut offset = 0usize;
     for (index, &byte) in path.iter().enumerate() {
         if byte == b'\\' || byte == b'/' {

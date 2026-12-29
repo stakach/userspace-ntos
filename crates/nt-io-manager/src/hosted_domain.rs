@@ -47,6 +47,8 @@ pub struct HostedDomainRecord {
     provider: Option<HostedDomainIdentity>,
     drivers: Vec<HostedPointerBinding<DriverId>>,
     devices: Vec<HostedPointerBinding<DeviceId>>,
+    /// Driver objects of libraries, which stand for the domain's own driver.
+    libraries: Vec<(u64, DriverId)>,
     pub(crate) files: Vec<HostedFileBinding>,
     pub(crate) file_binding_sequence: u64,
 }
@@ -58,6 +60,7 @@ impl HostedDomainRecord {
             provider: None,
             drivers: Vec::new(),
             devices: Vec::new(),
+            libraries: Vec::new(),
             files: Vec::new(),
             file_binding_sequence: 0,
         }
@@ -408,8 +411,21 @@ impl<P> IoManager<P> {
         if identity.cookie == 0 || record.cookie != identity.cookie {
             return None;
         }
-        let id = resolve(&record.drivers, address)?;
+        let id = resolve(&record.drivers, address).or_else(|| {
+            let library = record.libraries.iter().find(|library| library.0 == address)?;
+            Some(library.1)
+        })?;
         self.driver(id).map(|_| id)
+    }
+
+    pub(crate) fn hosted_domain_libraries(
+        &mut self,
+        identity: HostedDomainIdentity,
+    ) -> Option<&mut Vec<(u64, DriverId)>> {
+        self.hosted_domains
+            .get_mut(identity.domain_id)
+            .filter(|domain| identity.cookie != 0 && domain.cookie == identity.cookie)
+            .map(|domain| &mut domain.libraries)
     }
 
     pub(crate) fn unique_hosted_driver_domain(
