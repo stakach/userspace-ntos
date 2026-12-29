@@ -4,9 +4,8 @@
 //! ignores the two flags; the SDK gives them the meaning implemented here: an AppContainer token
 //! is a member of nothing unless the caller includes AppContainers.
 
-use alloc::vec::Vec;
-
-use super::caller_token::{with_token, CallerToken};
+use super::caller_token::with_token;
+use super::token_information::{query_ulong, TokenInformation, TokenQuery};
 
 /// `CTMF_INCLUDE_APPCONTAINER | CTMF_INCLUDE_LPAC`. Every AppContainer token passes a check that
 /// includes either: it holds both "all application packages" SIDs.
@@ -23,16 +22,7 @@ const SE_GROUP_ENABLED: u32 = 0x4;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
-const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
-const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 const STATUS_NO_IMPERSONATION_TOKEN: u32 = 0xc000_005c;
-const STATUS_INTERNAL_ERROR: u32 = 0xc000_00e5;
-
-/// `NtQueryInformationToken`.
-pub trait TokenQuery: CallerToken {
-    /// Fill `buffer` with `class`. Returns the status and the length the class needs.
-    fn query(&mut self, token: u64, class: u32, buffer: &mut [u8]) -> (u32, u32);
-}
 
 /// `token` is `None` for the caller's effective token; a given token must be an impersonation
 /// token. `sid` is a native SID of exactly its own length.
@@ -57,98 +47,26 @@ pub fn check_token_membership(
         let user = TokenInformation::query(tokens, token, TOKEN_USER)?;
         let is_user =
             user.sid_at(0)? == sid && user.attributes(0)? & SE_GROUP_USE_FOR_DENY_ONLY == 0;
-        if !is_user && !TokenInformation::query(tokens, token, TOKEN_GROUPS)?.group_counts(sid)? {
+        if !is_user && !TokenInformation::query(tokens, token, TOKEN_GROUPS)?.has_group(sid, counts)? {
             return Ok(false);
         }
         let restricting = TokenInformation::query(tokens, token, TOKEN_RESTRICTED_SIDS)?;
-        Ok(restricting.group_count()? == 0 || restricting.group_counts(sid)?)
+        Ok(restricting.group_count()? == 0 || restricting.has_group(sid, counts)?)
     })
 }
 
-fn query_ulong(tokens: &mut impl TokenQuery, token: u64, class: u32) -> Result<u32, u32> {
-    let mut value = [0; 4];
-    match tokens.query(token, class, &mut value) {
-        (status, _) if (status as i32) < 0 => Err(status),
-        _ => Ok(u32::from_le_bytes(value)),
-    }
-}
-
-/// One answer of a variable-length class. Its SID pointers point into itself.
-struct TokenInformation(Vec<u8>);
-
-/// `sizeof(SID_AND_ATTRIBUTES)`, and the offset of `TOKEN_GROUPS.Groups`.
-const ENTRY_SIZE: usize = 16;
-const GROUPS_OFFSET: usize = 8;
-
-impl TokenInformation {
-    fn query(tokens: &mut impl TokenQuery, token: u64, class: u32) -> Result<Self, u32> {
-        let mut buffer = Vec::new();
-        // Another thread may grow the token between sizing and reading.
-        loop {
-            match tokens.query(token, class, &mut buffer) {
-                (STATUS_BUFFER_TOO_SMALL, needed) if needed as usize > buffer.len() => {
-                    let more = needed as usize - buffer.len();
-                    buffer
-                        .try_reserve_exact(more)
-                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                    buffer.resize(needed as usize, 0);
-                }
-                (status, _) if (status as i32) < 0 => return Err(status),
-                _ => return Ok(Self(buffer)),
-            }
-        }
-    }
-
-    fn bytes(&self, offset: usize, length: usize) -> Result<&[u8], u32> {
-        offset
-            .checked_add(length)
-            .and_then(|end| self.0.get(offset..end))
-            .ok_or(STATUS_INTERNAL_ERROR)
-    }
-
-    fn ulong(&self, offset: usize) -> Result<u32, u32> {
-        let bytes = self.bytes(offset, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn attributes(&self, entry: usize) -> Result<u32, u32> {
-        self.ulong(entry + 8)
-    }
-
-    /// The SID the `SID_AND_ATTRIBUTES` at `entry` points to.
-    fn sid_at(&self, entry: usize) -> Result<&[u8], u32> {
-        let mut pointer = [0; 8];
-        pointer.copy_from_slice(self.bytes(entry, 8)?);
-        let offset = u64::from_le_bytes(pointer)
-            .checked_sub(self.0.as_ptr() as u64)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or(STATUS_INTERNAL_ERROR)?;
-        let sub_authorities = self.bytes(offset, 8)?[1];
-        self.bytes(offset, 8 + 4 * usize::from(sub_authorities))
-    }
-
-    fn group_count(&self) -> Result<usize, u32> {
-        Ok(self.ulong(0)? as usize)
-    }
-
-    fn group_counts(&self, sid: &[u8]) -> Result<bool, u32> {
-        for index in 0..self.group_count()? {
-            let entry = GROUPS_OFFSET + index * ENTRY_SIZE;
-            let attributes = self.attributes(entry)?;
-            if attributes & SE_GROUP_ENABLED != 0
-                && attributes & SE_GROUP_USE_FOR_DENY_ONLY == 0
-                && self.sid_at(entry)? == sid
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
+/// Whether a group with these attributes counts in allow decisions.
+fn counts(attributes: u32) -> bool {
+    attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY) == SE_GROUP_ENABLED
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtl::caller_token::CallerToken;
+    use crate::rtl::token_information::{ENTRY_SIZE, GROUPS_OFFSET};
+    use alloc::vec::Vec;
+    const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 
     const THREAD: u64 = 0x20;
     const PROCESS: u64 = 0x10;

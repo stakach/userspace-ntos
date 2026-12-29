@@ -72,6 +72,15 @@ IMPORT NTSTATUS NtReadFileScatter(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOC
                                  int64_t *, uint32_t *);
 IMPORT NTSTATUS NtWriteFileGather(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void **, uint32_t,
                                  int64_t *, uint32_t *);
+IMPORT NTSTATUS NtOpenProcessToken(HANDLE, uint32_t, HANDLE *);
+IMPORT NTSTATUS RtlCreateAndSetSD(const void *, uint32_t, const void *, const void *, void **);
+IMPORT NTSTATUS RtlCreateUserSecurityObject(const void *, uint32_t, const void *, const void *, uint8_t,
+                                            const uint32_t *, void **);
+IMPORT NTSTATUS RtlNewSecurityObject(void *, void *, void **, uint8_t, HANDLE, const uint32_t *);
+IMPORT NTSTATUS RtlNewInstanceSecurityObject(uint8_t, uint8_t, uint64_t *, uint64_t *, void *, void *, void **,
+                                             uint8_t, HANDLE, const uint32_t *);
+IMPORT NTSTATUS RtlSetSecurityObject(uint32_t, void *, void **, const uint32_t *, HANDLE);
+IMPORT NTSTATUS RtlDeleteSecurityObject(void **);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t *, uint32_t, uint32_t, HANDLE);
@@ -124,6 +133,7 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define NOT_FOUND ((NTSTATUS)0xc0000225u)
 #define NOT_DIRECTORY ((NTSTATUS)0xc0000103u)
 #define TIMEOUT ((NTSTATUS)0x102)
+#define NO_TOKEN ((NTSTATUS)0xc000007cu)
 #define SENTINEL ((uintptr_t)0xababababababababu)
 #define SYNC 0x00100000u
 #define DIRECTORY 1u
@@ -1575,6 +1585,60 @@ static void segment_case(void)
     ++completed;
 }
 
+/* Descriptors a server keeps for its own objects. This process runs as LocalSystem. */
+typedef struct { uint8_t type, inherit, flags; uint32_t mask; const void **sid; } ACE_DATA;
+_Static_assert(sizeof(ACE_DATA) == 16 && offsetof(ACE_DATA, mask) == 4, "AMD64 RTL_ACE_DATA");
+
+/* The control word, and the only entry of the DACL as type, flags, mask and first trustee RID. */
+static void private_security(const char *name, const unsigned char *sd, uint32_t owner, uint64_t entry)
+{
+    uint32_t dacl = *(const uint32_t *)(sd + 16);
+    eq(name, "control", *(const uint16_t *)(sd + 2), 0x8004);
+    eq(name, "owner", *(const uint32_t *)(sd + *(const uint32_t *)(sd + 4) + 8), owner);
+    eq(name, "aces", *(const uint16_t *)(sd + dacl + 4), 1);
+    const unsigned char *ace = sd + dacl + 8;
+    eq(name, "ace", (uint64_t)ace[0] << 56 | (uint64_t)ace[1] << 48
+       | (uint64_t)*(const uint32_t *)(ace + 4) << 8 | ace[16], entry);
+}
+static void private_security_case(void)
+{
+    static const unsigned char system[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18};
+    static const unsigned char service[12] = {1, 1, 0, 0, 0, 0, 0, 5, 19};
+    static const uint32_t mapping[4] = {0x20001, 0x20002, 0x20004, 0xf0007};
+    const void *trustee = service; void *parent = 0, *child = 0, *change = 0; HANDLE token = 0;
+    ACE_DATA ace = {0, 1, 0, 0x10000000, &trustee};
+    status("private-create", RtlCreateUserSecurityObject(&ace, 1, system, system, 0, mapping, &parent), SUCCESS);
+    private_security("private-create", parent, 18, 0x100000f000713);
+    ace.inherit = 0x20;
+    status("private-bad-flags", RtlCreateAndSetSD(&ace, 1, system, system, &change), BAD_PARAMETER);
+
+    ace.inherit = 1; ace.mask = 0x80000000;
+    status("private-parent", RtlCreateAndSetSD(&ace, 1, system, system, &change), SUCCESS);
+    status("private-token", NtOpenProcessToken(CURRENT_PROCESS, 8, &token), SUCCESS);
+    status("private-inherit", RtlNewSecurityObject(change, 0, &child, 0, token, mapping), SUCCESS);
+    /* LocalSystem's objects belong to the Administrators. */
+    private_security("private-inherit", child, 32, 0x2000113);
+
+    uint64_t old = 0, now = 0; void *again = change;
+    status("private-instance", RtlNewInstanceSecurityObject(0, 0, &old, &now, change, 0, &again, 0,
+                                                            token, mapping), SUCCESS);
+    eq("private-instance", "made", again != 0 && now != 0, 1);
+    status("private-instance-delete", RtlDeleteSecurityObject(&again), SUCCESS);
+    status("private-instance-same", RtlNewInstanceSecurityObject(0, 0, &now, &old, change, 0, &again, 0,
+                                                                 token, mapping), SUCCESS);
+    eq("private-instance-same", "made", again != 0 || now != old, 0);
+
+    status("private-set", RtlSetSecurityObject(4, parent, &child, mapping, 0), SUCCESS);
+    private_security("private-set", child, 32, 0x100000f000713);
+    status("private-set-owner", RtlSetSecurityObject(1, parent, &child, mapping, 0), NO_TOKEN);
+    status("private-set-own", RtlSetSecurityObject(1, parent, &child, mapping, token), SUCCESS);
+    status("private-delete", RtlDeleteSecurityObject(&child), SUCCESS);
+    status("private-parent-delete", RtlDeleteSecurityObject(&parent), SUCCESS);
+    status("private-change-delete", RtlDeleteSecurityObject(&change), SUCCESS);
+    status("private-token-close", NtClose(token), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1673,8 +1737,9 @@ void NtProcessStartup(void *peb)
     mapped_image_case();
     write_watch_case();
     segment_case();
+    private_security_case();
     io_object_case();
-    eq("PASS", "cases", completed, 38);
+    eq("PASS", "cases", completed, 39);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

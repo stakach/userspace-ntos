@@ -46,8 +46,6 @@ const STATUS_NO_MEMORY: NtStatus = 0xC000_0017;
 const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xC000_0023;
 const STATUS_INVALID_SID: NtStatus = 0xC000_0078;
 const STATUS_INVALID_ACL: NtStatus = 0xC000_0077;
-const STATUS_INVALID_OWNER: NtStatus = 0xC000_005A;
-const STATUS_INVALID_PRIMARY_GROUP: NtStatus = 0xC000_005B;
 const STATUS_UNKNOWN_REVISION: NtStatus = 0xC000_0058;
 const STATUS_INVALID_INFO_CLASS: NtStatus = 0xC000_0003;
 const STATUS_INVALID_SECURITY_DESCR: NtStatus = 0xC000_0079;
@@ -68,7 +66,6 @@ const SE_GROUP_DEFAULTED: u16 = 0x0002;
 const SE_DACL_PRESENT: u16 = 0x0004;
 const SE_DACL_DEFAULTED: u16 = 0x0008;
 const SE_SACL_PRESENT: u16 = 0x0010;
-const SE_SACL_DEFAULTED: u16 = 0x0020;
 const SE_RM_CONTROL_VALID: u16 = 0x4000;
 const SE_SELF_RELATIVE: u16 = 0x8000;
 
@@ -337,21 +334,6 @@ unsafe fn get_dacl(sd: *const u8) -> Result<(bool, *mut c_void, bool), NtStatus>
     }
 }
 
-/// Copy one SID/ACL blob, rounded to the next component boundary.
-///
-/// # Safety
-/// `src`/`dst` point to readable/writable buffers of `len` bytes.
-unsafe fn copy_component(dst: *mut u8, src: *const u8, len: usize) {
-    // SAFETY: caller validated the source and destination spans.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src, dst, len);
-        let pad = round_up4(len) - len;
-        if pad != 0 {
-            core::ptr::write_bytes(dst.add(len), 0, pad);
-        }
-    }
-}
-
 /// Byte extent of a self-relative SD, including rounded component payloads.
 ///
 /// # Safety
@@ -433,163 +415,6 @@ unsafe fn clone_security_descriptor_to_heap(
             return Err(status);
         }
         Ok(dst as *mut c_void)
-    }
-}
-
-/// Allocate a minimal empty self-relative SECURITY_DESCRIPTOR.
-///
-/// # Safety
-/// On-target process heap is available.
-#[cfg(target_arch = "x86_64")]
-unsafe fn empty_security_descriptor_to_heap() -> Result<*mut c_void, NtStatus> {
-    // SAFETY: process heap allocation in the hosted process.
-    let dst = unsafe { crate::process_heap_alloc(SD_REL_HEADER) };
-    if dst.is_null() {
-        return Err(STATUS_NO_MEMORY);
-    }
-    // SAFETY: `dst` is a fresh SD_REL_HEADER-byte allocation.
-    unsafe {
-        core::ptr::write_bytes(dst, 0, SD_REL_HEADER);
-        *dst = SECURITY_DESCRIPTOR_REVISION;
-        *(dst.add(0x02) as *mut u16) = SE_SELF_RELATIVE;
-    }
-    Ok(dst as *mut c_void)
-}
-
-#[derive(Copy, Clone)]
-struct SdParts {
-    owner: *mut u8,
-    group: *mut u8,
-    dacl: *mut u8,
-    sacl: *mut u8,
-    owner_len: usize,
-    group_len: usize,
-    dacl_len: usize,
-    sacl_len: usize,
-    control: u16,
-}
-
-/// Gather the selected/inherited components for RtlSetSecurityObject.
-///
-/// # Safety
-/// The object and modification descriptors are valid SDs for the components read.
-unsafe fn select_security_parts(
-    security_information: u32,
-    modification_descriptor: *const c_void,
-    object_descriptor: *const c_void,
-) -> Result<SdParts, NtStatus> {
-    if object_descriptor.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    if security_information
-        & (OWNER_SECURITY_INFORMATION
-            | GROUP_SECURITY_INFORMATION
-            | DACL_SECURITY_INFORMATION
-            | SACL_SECURITY_INFORMATION)
-        != 0
-        && modification_descriptor.is_null()
-    {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-
-    // SAFETY: descriptors are valid for the selected reads.
-    unsafe {
-        let source_owner = if security_information & OWNER_SECURITY_INFORMATION != 0 {
-            modification_descriptor
-        } else {
-            object_descriptor
-        } as *const u8;
-        let source_group = if security_information & GROUP_SECURITY_INFORMATION != 0 {
-            modification_descriptor
-        } else {
-            object_descriptor
-        } as *const u8;
-        let source_dacl = if security_information & DACL_SECURITY_INFORMATION != 0 {
-            modification_descriptor
-        } else {
-            object_descriptor
-        } as *const u8;
-        let source_sacl = if security_information & SACL_SECURITY_INFORMATION != 0 {
-            modification_descriptor
-        } else {
-            object_descriptor
-        } as *const u8;
-
-        if *source_owner != SECURITY_DESCRIPTOR_REVISION
-            || *source_group != SECURITY_DESCRIPTOR_REVISION
-            || *source_dacl != SECURITY_DESCRIPTOR_REVISION
-            || *source_sacl != SECURITY_DESCRIPTOR_REVISION
-        {
-            return Err(STATUS_UNKNOWN_REVISION);
-        }
-
-        let owner = sd_owner(source_owner);
-        if owner.is_null() || rtl_valid_sid(owner as *const c_void) == 0 {
-            return Err(STATUS_INVALID_OWNER);
-        }
-        let group = sd_group(source_group);
-        if group.is_null() || rtl_valid_sid(group as *const c_void) == 0 {
-            return Err(STATUS_INVALID_PRIMARY_GROUP);
-        }
-
-        let (dacl_present, dacl, dacl_defaulted) = get_dacl(source_dacl)?;
-        let mut control = SE_SELF_RELATIVE;
-        if sd_control(source_owner) & SE_OWNER_DEFAULTED != 0 {
-            control |= SE_OWNER_DEFAULTED;
-        }
-        if sd_control(source_group) & SE_GROUP_DEFAULTED != 0 {
-            control |= SE_GROUP_DEFAULTED;
-        }
-        if dacl_present {
-            control |= SE_DACL_PRESENT;
-        }
-        if dacl_defaulted {
-            control |= SE_DACL_DEFAULTED;
-        }
-
-        let mut sacl: *mut c_void = core::ptr::null_mut();
-        let mut sacl_present = 0u8;
-        let mut sacl_defaulted = 0u8;
-        let status = rtl_get_sacl_security_descriptor(
-            source_sacl as *const c_void,
-            &mut sacl_present,
-            &mut sacl,
-            &mut sacl_defaulted,
-        );
-        if status != STATUS_SUCCESS {
-            return Err(status);
-        }
-        if sacl_present != 0 {
-            control |= SE_SACL_PRESENT;
-        }
-        if sacl_defaulted != 0 {
-            control |= SE_SACL_DEFAULTED;
-        }
-
-        let owner_len = sid_len(owner);
-        let group_len = sid_len(group);
-        let dacl_len = if dacl.is_null() {
-            0
-        } else {
-            *(dacl.cast::<u8>().add(2) as *const u16) as usize
-        };
-        let sacl_len = if sacl.is_null() {
-            0
-        } else {
-            *(sacl.cast::<u8>().add(2) as *const u16) as usize
-        };
-
-        Ok(SdParts {
-            owner,
-            group,
-            dacl: dacl.cast::<u8>(),
-            sacl: sacl.cast::<u8>(),
-            owner_len,
-            group_len,
-            dacl_len,
-            sacl_len,
-            control,
-        })
     }
 }
 
@@ -2792,11 +2617,9 @@ pub unsafe extern "system" fn rtl_map_generic_mask(
 }
 
 // =================================================================================================
-// Privilege / impersonation / security-object seams. The x64 privilege wrappers use the live token
-// syscalls; the security-object helpers materialize heap-owned
-// self-relative security descriptors for callers that expect `RtlNewSecurityObject` /
-// `RtlDeleteSecurityObject` to manage object descriptors before the executive grows full object SD
-// storage.
+// Privilege / impersonation / private object security. The x64 privilege wrappers use the live
+// token syscalls; `private_object_security.rs` makes and changes the descriptors that
+// `RtlDeleteSecurityObject` frees and `RtlQuerySecurityObject` reads.
 // =================================================================================================
 
 /// `RtlAcquirePrivilege(PULONG Privilege, ULONG NumPriv, ULONG Flags, PVOID* ReturnedState)`.
@@ -2855,210 +2678,6 @@ pub extern "system" fn rtl_impersonate_self(level: u32) -> NtStatus {
     }
 }
 
-/// `RtlNewSecurityObject(...)` — build a process-heap self-relative SD for a new object.
-///
-/// The full Windows body merges creator/parent descriptors with inheritance and token default DACL
-/// policy. Until the token-derived default-DACL plane exists, we implement the faithful descriptor
-/// materialization subset: clone the creator descriptor when supplied, otherwise clone the parent
-/// descriptor, otherwise return a minimal valid empty self-relative SD.
-///
-/// # Safety
-/// `new_descriptor` is writable; descriptor pointers are valid when non-null.
-#[allow(clippy::too_many_arguments)]
-#[export_name = "RtlNewSecurityObject"]
-pub unsafe extern "system" fn rtl_new_security_object(
-    parent_descriptor: *const c_void,
-    creator_descriptor: *const c_void,
-    new_descriptor: *mut *mut c_void,
-    is_directory_object: u8,
-    token: *mut c_void,
-    generic_mapping: *const c_void,
-) -> NtStatus {
-    let _ = (is_directory_object, token, generic_mapping);
-    if new_descriptor.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: descriptor pointers/out slot satisfy the exported API contract.
-        unsafe {
-            let source = if !creator_descriptor.is_null() {
-                creator_descriptor
-            } else {
-                parent_descriptor
-            };
-            let sd = if source.is_null() {
-                match empty_security_descriptor_to_heap() {
-                    Ok(sd) => sd,
-                    Err(status) => return status,
-                }
-            } else {
-                match clone_security_descriptor_to_heap(source) {
-                    Ok(sd) => sd,
-                    Err(status) => return status,
-                }
-            };
-            *new_descriptor = sd;
-            STATUS_SUCCESS
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (parent_descriptor, creator_descriptor);
-        STATUS_NOT_IMPLEMENTED
-    }
-}
-
-/// `RtlNewSecurityObjectEx(...) -> NTSTATUS`.
-/// The object-type and auto-inherit refinements share the same materialization subset as
-/// `RtlNewSecurityObject` until the full token/inheritance plane exists.
-///
-/// # Safety
-/// Same descriptor pointer contract as `RtlNewSecurityObject`.
-#[allow(clippy::too_many_arguments)]
-#[export_name = "RtlNewSecurityObjectEx"]
-pub unsafe extern "system" fn rtl_new_security_object_ex(
-    parent_descriptor: *const c_void,
-    creator_descriptor: *const c_void,
-    new_descriptor: *mut *mut c_void,
-    object_type: *mut c_void,
-    is_directory_object: u8,
-    auto_inherit_flags: u32,
-    token: *mut c_void,
-    generic_mapping: *const c_void,
-) -> NtStatus {
-    let _ = (object_type, auto_inherit_flags);
-    // SAFETY: forwards the same descriptor/out-parameter contract.
-    unsafe {
-        rtl_new_security_object(
-            parent_descriptor,
-            creator_descriptor,
-            new_descriptor,
-            is_directory_object,
-            token,
-            generic_mapping,
-        )
-    }
-}
-
-/// `RtlNewSecurityObjectWithMultipleInheritance(...) -> NTSTATUS`.
-/// Multiple object GUID inheritance is not yet modelled; descriptor selection/materialization matches
-/// the base helper.
-///
-/// # Safety
-/// Same descriptor pointer contract as `RtlNewSecurityObject`.
-#[allow(clippy::too_many_arguments)]
-#[export_name = "RtlNewSecurityObjectWithMultipleInheritance"]
-pub unsafe extern "system" fn rtl_new_security_object_with_multiple_inheritance(
-    parent_descriptor: *const c_void,
-    creator_descriptor: *const c_void,
-    new_descriptor: *mut *mut c_void,
-    object_types: *mut *mut c_void,
-    guid_count: u32,
-    is_directory_object: u8,
-    auto_inherit_flags: u32,
-    token: *mut c_void,
-    generic_mapping: *const c_void,
-) -> NtStatus {
-    let _ = (object_types, guid_count, auto_inherit_flags);
-    // SAFETY: forwards the same descriptor/out-parameter contract.
-    unsafe {
-        rtl_new_security_object(
-            parent_descriptor,
-            creator_descriptor,
-            new_descriptor,
-            is_directory_object,
-            token,
-            generic_mapping,
-        )
-    }
-}
-
-/// `RtlConvertToAutoInheritSecurityObject(...) -> NTSTATUS`.
-/// Auto-inheritance metadata is deferred to the object/security plane; the exported ntdll contract
-/// still returns a heap-owned descriptor built from creator/parent inputs.
-///
-/// # Safety
-/// Same descriptor pointer contract as `RtlNewSecurityObject`.
-#[export_name = "RtlConvertToAutoInheritSecurityObject"]
-pub unsafe extern "system" fn rtl_convert_to_auto_inherit_security_object(
-    parent_descriptor: *const c_void,
-    creator_descriptor: *const c_void,
-    new_descriptor: *mut *mut c_void,
-    object_type: *mut c_void,
-    is_directory_object: u8,
-    generic_mapping: *const c_void,
-) -> NtStatus {
-    let _ = object_type;
-    // SAFETY: forwards the same descriptor/out-parameter contract.
-    unsafe {
-        rtl_new_security_object(
-            parent_descriptor,
-            creator_descriptor,
-            new_descriptor,
-            is_directory_object,
-            core::ptr::null_mut(),
-            generic_mapping,
-        )
-    }
-}
-
-/// `RtlNewInstanceSecurityObject(...) -> NTSTATUS`.
-/// The executive currently exposes stable LocalSystem token identity. If neither parent nor creator
-/// changed and the caller's token LUID is unchanged, this mirrors ReactOS by returning no new
-/// descriptor; otherwise it materializes through `RtlNewSecurityObject`.
-///
-/// # Safety
-/// Output pointers are writable when non-null; descriptor pointers are valid when non-null.
-#[allow(clippy::too_many_arguments)]
-#[export_name = "RtlNewInstanceSecurityObject"]
-pub unsafe extern "system" fn rtl_new_instance_security_object(
-    parent_descriptor_changed: u8,
-    creator_descriptor_changed: u8,
-    old_client_token_modified_id: *const u8,
-    new_client_token_modified_id: *mut u8,
-    parent_descriptor: *const c_void,
-    creator_descriptor: *const c_void,
-    new_descriptor: *mut *mut c_void,
-    is_directory_object: u8,
-    token: *mut c_void,
-    generic_mapping: *const c_void,
-) -> NtStatus {
-    if new_descriptor.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: LUID pointers are optional 8-byte records per the contract.
-    unsafe {
-        if !new_client_token_modified_id.is_null() {
-            if !old_client_token_modified_id.is_null() {
-                core::ptr::copy_nonoverlapping(
-                    old_client_token_modified_id,
-                    new_client_token_modified_id,
-                    8,
-                );
-            } else {
-                core::ptr::write_bytes(new_client_token_modified_id, 0, 8);
-            }
-        }
-        if parent_descriptor_changed == 0 && creator_descriptor_changed == 0 {
-            *new_descriptor = core::ptr::null_mut();
-            return STATUS_SUCCESS;
-        }
-    }
-    // SAFETY: forwards the same descriptor/out-parameter contract.
-    unsafe {
-        rtl_new_security_object(
-            parent_descriptor,
-            creator_descriptor,
-            new_descriptor,
-            is_directory_object,
-            token,
-            generic_mapping,
-        )
-    }
-}
-
 /// `RtlDeleteSecurityObject(PSECURITY_DESCRIPTOR* ObjectDescriptor) -> NTSTATUS`. Frees the SD
 /// allocated by RtlNewSecurityObject and NULLs the slot. On x86_64 we free to the process heap;
 /// off-target it is a no-op success (nothing was allocated).
@@ -3093,158 +2712,12 @@ pub unsafe extern "system" fn rtl_delete_security_object(
     STATUS_SUCCESS
 }
 
-/// `RtlSetSecurityObject(...)` — apply a SECURITY_INFORMATION update to an object's self-relative SD.
-/// Ported from ReactOS `sdk/lib/rtl/security.c:RtlpSetSecurityObject`: select updated components from
-/// `ModificationDescriptor`, keep the rest from the existing object SD, pack a new self-relative SD on
-/// the process heap, then free the old descriptor.
-///
-/// # Safety
-/// `object_descriptor` points at a process-heap SECURITY_DESCRIPTOR pointer; descriptor pointers are
-/// valid for the selected components.
-#[export_name = "RtlSetSecurityObject"]
-pub unsafe extern "system" fn rtl_set_security_object(
-    security_information: u32,
-    modification_descriptor: *const c_void,
-    object_descriptor: *mut *mut c_void,
-    generic_mapping: *const c_void,
-    token: *mut c_void,
-) -> NtStatus {
-    let _ = (generic_mapping, token);
-    if object_descriptor.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    // SAFETY: object_descriptor is a writable slot and descriptors satisfy the API contract.
-    unsafe {
-        let current = *object_descriptor;
-        let parts =
-            match select_security_parts(security_information, modification_descriptor, current) {
-                Ok(parts) => parts,
-                Err(status) => return status,
-            };
-        let total = SD_REL_HEADER
-            + round_up4(parts.sacl_len)
-            + round_up4(parts.dacl_len)
-            + round_up4(parts.owner_len)
-            + round_up4(parts.group_len);
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            let new_sd = crate::process_heap_alloc(total);
-            if new_sd.is_null() {
-                return STATUS_NO_MEMORY;
-            }
-            core::ptr::write_bytes(new_sd, 0, total);
-            *new_sd = SECURITY_DESCRIPTOR_REVISION;
-            *(new_sd.add(0x02) as *mut u16) = parts.control;
-
-            let mut cur = SD_REL_HEADER;
-            if parts.sacl_len != 0 {
-                copy_component(new_sd.add(cur), parts.sacl, parts.sacl_len);
-                *(new_sd.add(0x0C) as *mut u32) = cur as u32;
-                cur += round_up4(parts.sacl_len);
-            }
-            if parts.dacl_len != 0 {
-                copy_component(new_sd.add(cur), parts.dacl, parts.dacl_len);
-                *(new_sd.add(0x10) as *mut u32) = cur as u32;
-                cur += round_up4(parts.dacl_len);
-            }
-            copy_component(new_sd.add(cur), parts.owner, parts.owner_len);
-            *(new_sd.add(0x04) as *mut u32) = cur as u32;
-            cur += round_up4(parts.owner_len);
-            copy_component(new_sd.add(cur), parts.group, parts.group_len);
-            *(new_sd.add(0x08) as *mut u32) = cur as u32;
-
-            if !current.is_null() {
-                crate::process_heap_free(current as *mut u8);
-            }
-            *object_descriptor = new_sd as *mut c_void;
-            STATUS_SUCCESS
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = parts;
-            STATUS_NOT_IMPLEMENTED
-        }
-    }
-}
-
-/// `RtlSetSecurityObjectEx(...) -> NTSTATUS`.
-/// `RtlSetSecurityObject` plus auto-inheritance: with `SEF_DACL_AUTO_INHERIT` /
-/// `SEF_SACL_AUTO_INHERIT` the object keeps the ACEs it inherited and the caller replaces only
-/// the explicit ones (`nt_security::set_security_descriptor_bytes_ex`).
-///
-/// # Safety
-/// Same descriptor pointer contract as `RtlSetSecurityObject`.
-#[export_name = "RtlSetSecurityObjectEx"]
-pub unsafe extern "system" fn rtl_set_security_object_ex(
-    security_information: u32,
-    modification_descriptor: *const c_void,
-    object_descriptor: *mut *mut c_void,
-    auto_inherit_flags: u32,
-    generic_mapping: *const c_void,
-    token: *mut c_void,
-) -> NtStatus {
-    const SEF_DACL_AUTO_INHERIT: u32 = 0x01;
-    const SEF_SACL_AUTO_INHERIT: u32 = 0x02;
-    if auto_inherit_flags & (SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT) == 0 {
-        // SAFETY: forwards the same descriptor/update contract.
-        return unsafe {
-            rtl_set_security_object(
-                security_information,
-                modification_descriptor,
-                object_descriptor,
-                generic_mapping,
-                token,
-            )
-        };
-    }
-    if object_descriptor.is_null() || modification_descriptor.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let current = *object_descriptor;
-        if current.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let Some(current_bytes) = self_relative_copy(current) else {
-            return STATUS_INVALID_SECURITY_DESCR;
-        };
-        let Some(modification_bytes) = self_relative_copy(modification_descriptor) else {
-            return STATUS_INVALID_SECURITY_DESCR;
-        };
-        let updated = match nt_security::set_security_descriptor_bytes_ex(
-            &current_bytes,
-            security_information,
-            &modification_bytes,
-            auto_inherit_flags,
-        ) {
-            Ok(updated) => updated,
-            Err(status) => return status,
-        };
-        let new_sd = crate::process_heap_alloc(updated.len());
-        if new_sd.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        core::ptr::copy_nonoverlapping(updated.as_ptr(), new_sd, updated.len());
-        crate::process_heap_free(current as *mut u8);
-        *object_descriptor = new_sd as *mut c_void;
-        STATUS_SUCCESS
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (security_information, generic_mapping, token);
-        STATUS_NOT_IMPLEMENTED
-    }
-}
-
 /// A self-relative copy of an absolute or self-relative descriptor, or `None` if it is invalid.
 ///
 /// # Safety
 /// `descriptor` is a readable SECURITY_DESCRIPTOR.
 #[cfg(target_arch = "x86_64")]
-unsafe fn self_relative_copy(descriptor: *const c_void) -> Option<crate::exports::Vec<u8>> {
+pub(crate) unsafe fn self_relative_copy(descriptor: *const c_void) -> Option<crate::exports::Vec<u8>> {
     unsafe {
         if rtl_valid_security_descriptor(descriptor) == 0 {
             return None;
@@ -3348,8 +2821,8 @@ impl nt_ntdll::rtl::caller_token::CallerToken for NativeTokens {
 }
 
 impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
-    fn holds_privilege(&mut self, token: u64, _privilege: u32) -> Result<bool, u32> {
-        let mut request = nt_ntdll::rtl::security_grant::security_privilege_request();
+    fn holds_privilege(&mut self, token: u64, privilege: u32) -> Result<bool, u32> {
+        let mut request = nt_ntdll::rtl::security_grant::privilege_request(privilege);
         let mut result = 0u8;
         let status = unsafe {
             nt_ntdll::trap_stubs::nt_privilege_check(
@@ -3362,7 +2835,7 @@ impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
     }
 }
 
-impl nt_ntdll::rtl::token_membership::TokenQuery for NativeTokens {
+impl nt_ntdll::rtl::token_information::TokenQuery for NativeTokens {
     fn query(&mut self, token: u64, class: u32, buffer: &mut [u8]) -> (u32, u32) {
         let mut needed = 0u32;
         let status = unsafe {
@@ -3616,14 +3089,14 @@ pub unsafe extern "C" fn security_export_anchor() {
         rtl_acquire_privilege as *const () as usize,
         rtl_release_privilege as *const () as usize,
         rtl_impersonate_self as *const () as usize,
-        rtl_new_security_object as *const () as usize,
-        rtl_new_security_object_ex as *const () as usize,
-        rtl_new_security_object_with_multiple_inheritance as *const () as usize,
-        rtl_convert_to_auto_inherit_security_object as *const () as usize,
-        rtl_new_instance_security_object as *const () as usize,
+        crate::private_object_security::rtl_new_security_object as *const () as usize,
+        crate::private_object_security::rtl_new_security_object_ex as *const () as usize,
+        crate::private_object_security::rtl_new_security_object_with_multiple_inheritance as *const () as usize,
+        crate::private_object_security::rtl_convert_to_auto_inherit_security_object as *const () as usize,
+        crate::private_object_security::rtl_new_instance_security_object as *const () as usize,
         rtl_delete_security_object as *const () as usize,
-        rtl_set_security_object as *const () as usize,
-        rtl_set_security_object_ex as *const () as usize,
+        crate::private_object_security::rtl_set_security_object as *const () as usize,
+        crate::private_object_security::rtl_set_security_object_ex as *const () as usize,
         rtl_new_security_granted_access as *const () as usize,
         rtl_query_security_object as *const () as usize,
         rtl_capture_stack_back_trace as *const () as usize,

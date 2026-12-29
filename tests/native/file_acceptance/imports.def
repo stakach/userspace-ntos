@@ -58,6 +58,13 @@ EXPORTS
     NtResetWriteWatch
     NtReadFileScatter
     NtWriteFileGather
+    NtOpenProcessToken
+    RtlCreateAndSetSD
+    RtlCreateUserSecurityObject
+    RtlNewSecurityObject
+    RtlNewInstanceSecurityObject
+    RtlSetSecurityObject
+    RtlDeleteSecurityObject
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess
