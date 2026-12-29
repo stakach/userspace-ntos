@@ -1446,12 +1446,12 @@ fn sector_ahead_of_holder() -> Option<bool> {
 /// Foreground admission keeps priority over the single physical slot. A terminal foreground
 /// command occupying it can be settled by its exact physical owner without claiming new work.
 /// Once vacant, a queued mounted sector keeps priority while the outer owner can run.
-/// The exclusive parked RetryParent turn instead lets its reserve dependency progress.
+/// The exclusive parked AddDevice turn instead lets its reserve dependency progress.
 pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bool {
     // A nested registry wait can run inside native dispatch or completion IPC.
     // That service guard already owns its slot; do not borrow PENDING across it.
     if SERVICE_ACTIVE.load(Ordering::Acquire)
-        || (scope == BackgroundHolderScope::ParkedRetryParent
+        || (scope == BackgroundHolderScope::ParkedTurn
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
         || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
@@ -1578,7 +1578,7 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
         return 0;
     };
     // Revalidate the independent holder and root scope before borrowing its slot.
-    if (scope == BackgroundHolderScope::ParkedRetryParent
+    if (scope == BackgroundHolderScope::ParkedTurn
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
         || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
@@ -1625,7 +1625,7 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
             };
             let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), authority).progress();
             if progress == 0 { HOLDER_DISPATCH_ZERO.fetch_add(1, Ordering::Relaxed); }
-            if progress != 0 && scope == BackgroundHolderScope::ParkedRetryParent
+            if progress != 0 && scope == BackgroundHolderScope::ParkedTurn
                 && sector == Some(true)
             {
                 trace_holder_parked_retry_parent(progress);

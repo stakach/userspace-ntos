@@ -774,7 +774,8 @@ pub(super) unsafe fn maintain(
                     scope.service_irq_yield(0).ok()
                 };
                 let provider_progress = sample.is_some()
-                    && crate::spawn_hosts::service_parked_provider_progress();
+                    && crate::spawn_hosts::service_parked_provider_progress(
+                        crate::outer_native_io::BackgroundHolderScope::YieldToOuter);
                 let worked = provider_progress || sample.is_some_and(|sample| !sample.is_empty());
                 let advanced = nt_component_suspension::root_service_epoch_advances(
                     sample.is_some(), worked, !add_device_scheduler_attempted,
@@ -787,20 +788,22 @@ pub(super) unsafe fn maintain(
                 }
             }
         }
-        // A member can retain its own RetryParent receive without owing scheduler
-        // service. Its parked turn still excludes the ordinary storage owner.
-        let holder_scope = crate::outer_native_io::BackgroundHolderScope::ParkedRetryParent;
-        if still_parked && !awaiting_connect_child && matches!(add_device_decision,
-            Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _)))
-            && crate::driver_launch::mounted_native_background_holder_ready(holder_scope)
+        // The lane this turn waits on can itself wait on its driver's registry write, or on the
+        // reserve a background snapshot holds. The ordinary redrives that run such work are
+        // below, past this turn's receive: advance it here, or the refused child and the write
+        // wait on each other for good (#494, #601).
+        if still_parked && !awaiting_connect_child && !ran_child
+            && matches!(add_device_decision, Some((
+                nt_driver_start::ParkedAddDeviceDisposition::RunChild
+                    | nt_driver_start::ParkedAddDeviceDisposition::RetryParent
+                    | nt_driver_start::ParkedAddDeviceDisposition::AwaitOwnWake, _)))
         {
             if add_device_service_steps == 8 {
                 lp.ingress.parked_turns.note_budget_remaining();
             } else {
-                add_device_service_steps += 1;
-                // Only the independently authenticated reserve holder may progress.
-                // This pass does not pay a member's scheduler debt or replay its parent.
-                if crate::spawn_hosts::service_parked_background_holder(holder_scope) {
+                let _message = crate::ipc_message::SavedMessageBuffer::capture();
+                if crate::spawn_hosts::service_parked_provider_work() {
+                    add_device_service_steps += 1;
                     continue 'root_settlement;
                 }
             }

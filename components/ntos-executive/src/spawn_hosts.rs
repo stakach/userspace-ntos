@@ -3149,9 +3149,11 @@ pub(crate) unsafe fn component_pump_continue_receive(
 
 /// Drive the shared root storage pass for a parked provider. Its member owns only
 /// the next receive, so root must progress registry and WAL work before that retry.
-pub(crate) unsafe fn service_parked_provider_progress() -> bool {
+pub(crate) unsafe fn service_parked_provider_progress(
+    scope: crate::outer_native_io::BackgroundHolderScope,
+) -> bool {
     match nested_root_progress::nested_root_progress_pass(
-        &nested_root_progress::NestedProgressHost::root(),
+        &nested_root_progress::NestedProgressHost::root(scope),
     ) {
         nested_root_progress::NestedRootProgress::Progressed => true,
         nested_root_progress::NestedRootProgress::Idle => false,
@@ -3162,27 +3164,11 @@ pub(crate) unsafe fn service_parked_provider_progress() -> bool {
     }
 }
 
-/// A parked RetryParent can retain an independent reserve holder without owing the member
-/// scheduler service. Use the same exact bracket and report only actual holder progress.
-pub(crate) unsafe fn service_parked_background_holder(
-    scope: crate::outer_native_io::BackgroundHolderScope,
-) -> bool {
-    // A running lane has its own exact continuation, including ownership of a
-    // refused nested restore. The running-lane gate drives it before Receive.
-    // With no lane running, the common bracket has no parent ticket to transfer.
-    if shared_ingress::owner::runtime::running_lane().is_some() {
-        return false;
-    }
-    match nested_root_progress::nested_background_holder_pass(
-        &nested_root_progress::NestedProgressHost::root(), scope,
-    ) {
-        nested_root_progress::NestedRootProgress::Progressed => true,
-        nested_root_progress::NestedRootProgress::Idle => false,
-        nested_root_progress::NestedRootProgress::Stopped(stop) => {
-            trace_root_progress_stop(&stop);
-            false
-        }
-    }
+/// Drive the same pass for a parked turn that owes no scheduler service (#494). A running lane
+/// keeps its own exact continuation: the running-lane gate drives it before the next receive.
+pub(crate) unsafe fn service_parked_provider_work() -> bool {
+    shared_ingress::owner::runtime::running_lane().is_none()
+        && service_parked_provider_progress(crate::outer_native_io::BackgroundHolderScope::ParkedTurn)
 }
 
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of

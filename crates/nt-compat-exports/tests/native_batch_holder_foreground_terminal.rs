@@ -371,7 +371,7 @@ fn nonterminal_or_foreign_ready_id_cannot_admit_foreground_settlement() {
 #[test]
 fn scoped_root_holder_enters_only_after_vacancy_and_known_sector() {
     reset();
-    let scope = BackgroundHolderScope::ParkedRetryParent;
+    let scope = BackgroundHolderScope::ParkedTurn;
     SECTOR.store(true, Ordering::Release);
     assert!(!unsafe { background_holder_ready(scope) });
     assert_eq!(unsafe { service_background_holder(scope) }, 0);
@@ -391,7 +391,7 @@ fn scoped_root_holder_enters_only_after_vacancy_and_known_sector() {
 }
 #[test]
 fn scoped_root_holder_rechecks_known_sector_running_lane_and_reserve() {
-    let scope = BackgroundHolderScope::ParkedRetryParent;
+    let scope = BackgroundHolderScope::ParkedTurn;
     for case in 0..6 {
         reset();
         unsafe { PENDING = None; }
