@@ -150,6 +150,12 @@ fn a_woken_thread_is_boosted_until_its_quantum_ends() {
         assert_eq!(wake_boost::wake_due(&mut handler, now), 1);
         assert_eq!(wake_boost::next_deadline(), None, "at its base it is left alone");
         assert_eq!(sets(), []);
+        // A completed request boosts its thread only if that waits.
+        wake_boost::apply_if_waiting(&mut handler, runtime.tid, 6);
+        assert_eq!(sets(), []);
+        handler.pm.set_thread_state(runtime.tid as _, nt_process::ThreadState::Waiting).unwrap();
+        wake_boost::apply_if_waiting(&mut handler, runtime.tid, 6);
+        assert_eq!(sets(), [(TCB, 101)]);
     }
 }
 

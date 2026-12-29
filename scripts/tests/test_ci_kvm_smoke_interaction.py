@@ -2680,6 +2680,44 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual(sum(item["event"] == "cursor-rebaseline" for item in
                              map(json.loads, self.log.read_text().splitlines())), 1)
 
+    def test_a_rebaseline_far_from_the_corner_does_not_spend_its_bound_on_travel(self):
+        # KVM 52428524916 lost the arrow while Explorer painted. The paced route to (925, 100)
+        # takes most of the settle bound, so the second aim ended before its first frame.
+        target = (925, 100)
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "baseline", "actions": [], "wait_seconds": 0},
+                                         {"name": "desktop-pointer", "actions": [
+                                             {"verified_click": list(target)}],
+                                          "wait_seconds": 0}]})
+
+        # The seconds QEMU took for each route, and for a pause between two frames.
+        routes = {len(pointer_batches(target, script.screen)): 24.7,
+                  len(pointer_batches((16, 746), script.screen)): 3.5}
+
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += routes.get(len(batches), 0.9)
+
+        def capture(name):
+            self.captured.append(name)
+            self.clock.now += 0.1
+
+        def probe(before, after, _target):
+            position = target if "-rebaseline-1-" in before else (
+                (885, 129) if after.endswith("-aim-1.ppm") else None)
+            return CursorProof(position, after, "frame-sha",
+                               (11, 21) if position else None, 110 if position else 0)
+
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        with mock.patch("scripts.ci_kvm_interaction.prove_stable_hover_arrow",
+                        side_effect=lambda _baseline, _prior, after, _target, _proof:
+                        CursorProof(None, after, "frame-sha")):
+            runner.advance(0)
+        self.assertEqual(runner.failures, 0, self.log.read_text())
+        self.assertTrue(runner.finished, runner.summary())
+
     def test_start_rebaseline_without_fresh_pointer_proof_still_refuses_button(self):
         target = (28, 743)
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,

@@ -27,6 +27,8 @@ mod cancel_wait;
 mod cleanup_wait;
 mod close;
 mod complete;
+mod completion_boost;
+pub use completion_boost::CompletionBoosts;
 mod completion_unwind;
 mod device;
 pub mod device_queue;

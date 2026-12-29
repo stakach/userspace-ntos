@@ -64,6 +64,7 @@ pub(crate) unsafe fn alert(handler: &mut ExecNtHandler, tid: u64) -> bool {
         return false;
     }
     let status = u64::from(crate::exec_handler::STATUS_ALERTED);
+    crate::wake_boost::apply_alert(handler, tid);
     let sent = reply_parked_syscall(waiter.reply_cap, status);
     finish(handler, waiter, sent);
     true

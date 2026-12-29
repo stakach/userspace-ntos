@@ -87,7 +87,8 @@ pub struct RetainedIrpCompletion {
     length: u32,
     flags: u32,
     state: u8,
-    _reserved: [u8; 3],
+    priority_boost: u8,
+    _reserved: [u8; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +101,8 @@ pub struct RetainedCompletion {
     pub reclaim: u64,
     pub length: u32,
     pub flags: u32,
+    /// The increment of `IoCompleteRequest` for the thread that waits.
+    pub priority_boost: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,8 +125,15 @@ impl RetainedIrpCompletion {
             length: 0,
             flags: 0,
             state: Self::PENDING,
-            _reserved: [0; 3],
+            priority_boost: 0,
+            _reserved: [0; 2],
         }
+    }
+
+    /// The increment that `IoCompleteRequest` was called with.
+    pub const fn with_priority_boost(mut self, priority_boost: u8) -> Self {
+        self.priority_boost = priority_boost;
+        self
     }
 
     pub fn complete(
@@ -165,6 +175,7 @@ impl RetainedIrpCompletion {
             reclaim: self.reclaim,
             length: self.length,
             flags: self.flags,
+            priority_boost: self.priority_boost,
         })
     }
 }
@@ -181,7 +192,7 @@ mod tests {
 
     #[test]
     fn completion_stays_pending_until_durably_published() {
-        let mut state = RetainedIrpCompletion::pending();
+        let mut state = RetainedIrpCompletion::pending().with_priority_boost(2);
         assert_eq!(state.completed(), None);
         state
             .complete(7, 0x8000_0005, 16, 0x1000, 0x2000, 16, 0x70)
@@ -196,6 +207,7 @@ mod tests {
                 reclaim: 0x2000,
                 length: 16,
                 flags: 0x70,
+                priority_boost: 2,
             })
         );
     }
