@@ -1,0 +1,17 @@
+[package]
+name = "disk-power-cut"
+description = "Standalone tool: rebuild the disk that a power cut would have left at any point of a recorded guest boot, and recover the writable volume from it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+nt-boot-volume = { path = "../../crates/nt-boot-volume" }
+nt-fs = { workspace = true }
+nt-hive-core = { workspace = true }
+nt-hive-regf = { path = "../../crates/nt-hive-regf" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -205,7 +205,7 @@ unsafe fn finish_baseline(path: &str, record: &[u8], baseline: &mut Baseline) ->
         || fs.file_len(path) != Some(baseline.length) {
         return Err(block(nt_fs::STATUS_DATA_ERROR));
     }
-    baseline.last_sequence = validate_first_record(fs, path, baseline.length, record)?;
+    baseline.last_sequence = nt_boot_volume::validate_first_hive_record(fs, path, baseline.length, record)?;
     let (first, _) = nt_hive_core::complete_log_sequence_span(record)
         .map_err(semantic_error)?;
     if let Some(entry) = baselines().iter_mut().find(|entry| entry.path == path) {
@@ -261,18 +261,6 @@ unsafe fn advance_anchored_baseline(
 
 /// A core checkpoint carries its sequence. An installed REGF source (or an absent writable
 /// primary still sourced from the installed media) starts the mutable journal at sequence zero.
-fn primary_sequence(fs: &nt_fs::FileSystem, log_path: &str) -> Result<u64, u32> {
-    let image_path = log_path.strip_suffix(".LOG").ok_or(nt_fs::STATUS_INVALID_PARAMETER)?;
-    let Some(image) = fs.try_file_bytes_owned(image_path)? else { return Ok(0); };
-    if let Ok(hive) = nt_hive_core::decode_image(&image) {
-        return Ok(hive.sequence);
-    }
-    if nt_hive_regf::RegfHive::new(&image).is_some() {
-        return Ok(0);
-    }
-    Err(nt_fs::STATUS_DATA_ERROR)
-}
-
 /// The sidecar the last acknowledged edit left is the live one and ends at the hive's live
 /// sequence. The baseline advances only after the WAL marker and both anchor acknowledgements,
 /// so a hive whose live sequence is the baseline's has no edit that is not durable. Reads no
@@ -303,7 +291,7 @@ pub(crate) unsafe fn verify_published_hive_log_tail(
 ) -> Result<(), u32> {
     verify_acknowledged_hive_log(log_path, live_sequence)?;
     let fs = writable_fs()?;
-    let primary = primary_sequence(fs, log_path)?;
+    let primary = nt_boot_volume::hive_primary_sequence(fs, log_path)?;
     let sidecar = fs.try_file_bytes_owned(log_path)?
         .ok_or(nt_fs::STATUS_DATA_ERROR)?;
     let end = nt_hive_core::complete_hive_log_end_sequence(primary, &sidecar)
@@ -312,18 +300,4 @@ pub(crate) unsafe fn verify_published_hive_log_tail(
         return Err(nt_fs::STATUS_DATA_ERROR);
     }
     Ok(())
-}
-
-pub(super) fn validate_first_record(
-    fs: &nt_fs::FileSystem,
-    path: &str,
-    expected_log_len: u64,
-    record: &[u8],
-) -> Result<u64, u32> {
-    let primary = primary_sequence(fs, path)?;
-    let sidecar = fs.try_file_bytes_owned(path)?.ok_or(nt_fs::STATUS_OBJECT_NAME_NOT_FOUND)?;
-    let prefix_len = usize::try_from(expected_log_len).map_err(|_| nt_fs::STATUS_DATA_ERROR)?;
-    let prefix = sidecar.get(..prefix_len).ok_or(nt_fs::STATUS_DATA_ERROR)?;
-    nt_hive_core::validate_first_hive_wal_append(primary, prefix, record)
-        .map_err(semantic_error)
 }
