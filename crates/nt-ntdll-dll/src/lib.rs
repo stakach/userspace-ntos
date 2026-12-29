@@ -109,6 +109,8 @@ pub mod context_function_exports;
 
 /// Additional token, SID, and security helpers.
 pub mod secure_memory;
+#[cfg(target_arch = "x86_64")]
+mod private_object_security;
 mod security_sid_extra;
 
 /// Remaining registry, heap, locale, and platform export ABI entries.

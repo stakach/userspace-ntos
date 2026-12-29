@@ -358,6 +358,39 @@ pub(crate) fn inherit_native_acl_with_provenance(
 
 /// NT5 explicit-child copying differs from parent inheritance: inherit-only ACEs are not
 /// effective, and inherited-object GUIDs never filter an explicit child ACE.
+/// The rights an ACE has on the object it is on. One that only its children use keeps its own.
+fn effective_mask(ace: &[u8], mapping: &GenericMapping) -> u32 {
+    let mask = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+    // From the mandatory label on, the types hold no rights to the object.
+    if ace[1] & IO != 0 || ace[0] >= 0x11 {
+        return mask;
+    }
+    let audit = matches!(ace[0], 2 | 3 | 7 | 8 | 0x0d..=0x10);
+    mapping.map(mask) & (mapping.generic_all | if audit { ACCESS_SYSTEM_SECURITY } else { 0 })
+}
+
+/// `source` with the generic rights of its effective ACEs mapped.
+pub(crate) fn map_native_acl(
+    source: &NativeAcl,
+    mapping: &GenericMapping,
+) -> Result<NativeAcl, u32> {
+    let bytes = source.as_bytes();
+    let mut output = Vec::new();
+    output.try_reserve_exact(bytes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    output.extend_from_slice(bytes);
+    let mut offset = 8;
+    for _ in 0..u16::from_le_bytes(bytes[4..6].try_into().unwrap()) {
+        let size = u16::from_le_bytes(bytes[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        let ace = &bytes[offset..offset + size];
+        if size < 8 {
+            return Err(STATUS_INVALID_ACL);
+        }
+        output[offset + 4..offset + 8].copy_from_slice(&effective_mask(ace, mapping).to_le_bytes());
+        offset += size;
+    }
+    NativeAcl::from_owned_bytes(output).map_err(|error| error.status())
+}
+
 pub(crate) fn copy_explicit_native_acl(source: &NativeAcl, options: &NativeAclInheritance<'_>,
     map_creators: bool, drop_inherited: bool, clear_inherited: bool) -> Result<NativeAcl, u32>
 {
@@ -377,12 +410,8 @@ pub(crate) fn copy_explicit_native_acl(source: &NativeAcl, options: &NativeAclIn
         if !map_creators {
             let start = output.len();
             append_ace(&mut output, &mut count, ace.bytes, ace.bytes[1] & !reset)?;
-            if ace.bytes[1] & IO == 0 && ace.bytes[0] != 0x11 {
-                let audit = matches!(ace.bytes[0], 2 | 3 | 7 | 8);
-                let mask = options.mapping.map(ace.mask)
-                    & (options.mapping.generic_all | if audit { ACCESS_SYSTEM_SECURITY } else { 0 });
-                output[start + 4..start + 8].copy_from_slice(&mask.to_le_bytes());
-            }
+            output[start + 4..start + 8]
+                .copy_from_slice(&effective_mask(ace.bytes, options.mapping).to_le_bytes());
             continue;
         }
         let propagate = options.is_container && ace.bytes[1] & (OI | CI) != 0;

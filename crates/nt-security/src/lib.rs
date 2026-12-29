@@ -96,7 +96,8 @@ pub use key_open::{authorize_key_open, authorize_key_backup_restore, prepare_key
 pub use key_creation::{prepare_key_creation_security, KeyCreationAudit, KeyHandleSecurityAudit, PreparedKeyCreationSecurity};
 pub use native_acl_inheritance::{inherit_native_acl, NativeAclInheritance};
 pub use native_sd::{
-    assign_descriptor, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
+    assign_descriptor, convert_to_auto_inherit, descriptor_names_server,
+    map_descriptor_generic_rights, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
     set_security_descriptor_bytes_ex,
     public_default_security_descriptor, public_default_unrestricted_security_descriptor,
     query_object_security, set_object_security,

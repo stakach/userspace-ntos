@@ -35,12 +35,12 @@ pub fn privilege_set(granted: bool) -> [u8; PRIVILEGE_SET_SIZE as usize] {
     set
 }
 
-/// The `PRIVILEGE_SET` asked of `NtPrivilegeCheck` for `SeSecurityPrivilege`.
-pub fn security_privilege_request() -> [u8; PRIVILEGE_SET_SIZE as usize] {
+/// The `PRIVILEGE_SET` asked of `NtPrivilegeCheck` for one privilege.
+pub fn privilege_request(privilege: u32) -> [u8; PRIVILEGE_SET_SIZE as usize] {
     let mut set = [0u8; PRIVILEGE_SET_SIZE as usize];
     set[0..4].copy_from_slice(&1u32.to_le_bytes());
     set[4..8].copy_from_slice(&PRIVILEGE_SET_ALL_NECESSARY.to_le_bytes());
-    set[8..12].copy_from_slice(&SE_SECURITY_PRIVILEGE.to_le_bytes());
+    set[8..12].copy_from_slice(&privilege.to_le_bytes());
     set
 }
 
@@ -190,6 +190,6 @@ mod tests {
         assert_eq!(u32::from_le_bytes(set[0..4].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(set[8..12].try_into().unwrap()), 8);
         assert_eq!(u32::from_le_bytes(set[16..20].try_into().unwrap()), 0x8000_0000);
-        assert_eq!(u32::from_le_bytes(security_privilege_request()[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(privilege_request(SE_SECURITY_PRIVILEGE)[4..8].try_into().unwrap()), 1);
     }
 }

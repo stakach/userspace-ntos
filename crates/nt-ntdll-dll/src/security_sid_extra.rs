@@ -1,7 +1,7 @@
 //! Additional released ntdll security/SID entry points.
 //!
-//! Keep SID shape checks here and leave token mutation and descriptor construction
-//! unavailable until the native security service can own their effects.
+//! Keep SID shape checks here and leave token mutation unavailable until the native security
+//! service can own its effects.
 
 use core::ffi::c_void;
 use nt_ntdll_layout::UnicodeString;
@@ -178,31 +178,6 @@ pub unsafe extern "system" fn rtl_check_token_membership_ex(
     // SAFETY: writable per the contract.
     unsafe { *is_member = u8::from(member == Ok(true)) };
     member.err().unwrap_or(STATUS_SUCCESS)
-}
-
-/// Descriptor ownership must be allocated and tracked by the native security layer.
-#[export_name = "RtlCreateAndSetSD"]
-pub unsafe extern "system" fn rtl_create_and_set_sd(
-    _aces: *const c_void,
-    _ace_count: u32,
-    _owner: *const c_void,
-    _group: *const c_void,
-    descriptor: *mut *mut c_void,
-) -> u32 {
-    if descriptor.is_null() { STATUS_INVALID_PARAMETER } else { STATUS_NOT_IMPLEMENTED }
-}
-
-#[export_name = "RtlCreateUserSecurityObject"]
-pub unsafe extern "system" fn rtl_create_user_security_object(
-    _aces: *const c_void,
-    _ace_count: u32,
-    _owner: *const c_void,
-    _group: *const c_void,
-    _directory: u8,
-    _generic_mapping: *const c_void,
-    descriptor: *mut *mut c_void,
-) -> u32 {
-    if descriptor.is_null() { STATUS_INVALID_PARAMETER } else { STATUS_NOT_IMPLEMENTED }
 }
 
 #[export_name = "RtlDeriveCapabilitySidsFromName"]

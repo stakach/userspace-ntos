@@ -8,7 +8,7 @@ use super::{
     SEF_DEFAULT_OWNER_FROM_PARENT, SEF_SACL_AUTO_INHERIT,
 };
 use super::super::{
-    build_self_relative_descriptor, parse_self_relative_descriptor, DescriptorBuild,
+    build_self_relative_descriptor, native_acl_aces, parse_self_relative_descriptor, DescriptorBuild,
     ParsedDescriptor, SE_DACL_AUTO_INHERITED, SE_DACL_PRESENT, SE_DACL_PROTECTED,
     SE_SACL_AUTO_INHERITED, SE_SACL_PRESENT, SE_SACL_PROTECTED,
 };
@@ -77,15 +77,8 @@ fn explicit_sacl_requires_security_privilege(
         return Ok(false);
     };
     let sacl = NativeAcl::validated_prefix(sacl).map_err(|error| error.status())?;
-    let mut offset = 8usize;
-    for _ in 0..u16::from_le_bytes(sacl[4..6].try_into().unwrap()) {
-        let size = u16::from_le_bytes(sacl[offset + 2..offset + 4].try_into().unwrap()) as usize;
-        if sacl[offset] != 0x11 {
-            return Ok(true);
-        }
-        offset += size;
-    }
-    Ok(false)
+    let audits = native_acl_aces(sacl).any(|ace| ace[0] != 0x11);
+    Ok(audits)
 }
 
 pub(super) fn sid_bytes(sid: &Sid, invalid: u32) -> Result<Vec<u8>, u32> {
@@ -97,6 +90,20 @@ pub(super) fn sid_bytes(sid: &Sid, invalid: u32) -> Result<Vec<u8>, u32> {
     bytes.resize(length, 0);
     sid.write_native(&mut bytes).ok_or(invalid)?;
     Ok(bytes)
+}
+
+/// Whether an ACE of this descriptor stands for the server as well as the client, so that
+/// inheriting it needs the server's own identities.
+pub fn descriptor_names_server(bytes: &[u8]) -> Result<bool, u32> {
+    const ACCESS_ALLOWED_COMPOUND_ACE: u8 = 4;
+    let parsed = parse_self_relative_descriptor(bytes)?;
+    for acl in [parsed.sacl, parsed.dacl].into_iter().flatten() {
+        let acl = NativeAcl::validated_prefix(acl).map_err(|error| error.status())?;
+        if native_acl_aces(acl).any(|ace| ace[0] == ACCESS_ALLOWED_COMPOUND_ACE) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The self-relative descriptor of the new object. `authorize` is asked about the creator's

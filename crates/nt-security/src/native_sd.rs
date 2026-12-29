@@ -8,6 +8,9 @@ use alloc::vec::Vec;
 
 #[path = "native_sd_auto_inherit.rs"]
 mod auto_inherit;
+#[path = "native_sd_inherited_marks.rs"]
+mod inherited_marks;
+pub use inherited_marks::convert_to_auto_inherit;
 pub use auto_inherit::set_security_descriptor_bytes_ex;
 
 use crate::access::{
@@ -66,7 +69,7 @@ mod security_access_bytes_tests;
 #[path = "security_assignment.rs"]
 mod security_assignment;
 pub use security_assignment::{
-    assign_descriptor, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
+    assign_descriptor, descriptor_names_server, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
     assign_object_security, assign_object_security_with_audit, ObjectSecurityAssignment,
     SecurityAssignmentAudit, SecurityAssignmentClient, SecurityAssignmentInheritance,
     SecurityAssignmentPrivilegeOutcome, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK,
@@ -609,6 +612,37 @@ pub fn set_security_descriptor_bytes(
             current.dacl
         },
         control,
+    })
+}
+
+/// `bytes` with the generic rights of its effective ACEs mapped to the object's own.
+pub fn map_descriptor_generic_rights(
+    bytes: &[u8],
+    mapping: &crate::GenericMapping,
+) -> Result<Vec<u8>, u32> {
+    let descriptor = parse_self_relative_descriptor(bytes)?;
+    let map = |acl: Option<&[u8]>| -> Result<Option<NativeAcl>, u32> {
+        acl.map(|acl| {
+            let acl = NativeAcl::validated_prefix(acl).map_err(|error| error.status())?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(acl.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            copy.extend_from_slice(acl);
+            crate::native_acl_inheritance::map_native_acl(
+                &NativeAcl::from_owned_bytes(copy).map_err(|error| error.status())?,
+                mapping,
+            )
+        })
+        .transpose()
+    };
+    let (sacl, dacl) = (map(descriptor.sacl)?, map(descriptor.dacl)?);
+    build_self_relative_descriptor(DescriptorBuild {
+        owner: descriptor.owner,
+        group: descriptor.group,
+        sacl_present: descriptor.sacl_present,
+        sacl: sacl.as_ref().map(NativeAcl::as_bytes),
+        dacl_present: descriptor.dacl_present,
+        dacl: dacl.as_ref().map(NativeAcl::as_bytes),
+        control: descriptor.control,
     })
 }
 

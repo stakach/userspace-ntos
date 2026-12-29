@@ -16,7 +16,7 @@ mod acl;
 #[path = "security_assignment_rules.rs"]
 mod rules;
 pub use rules::{
-    assign_descriptor, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
+    assign_descriptor, descriptor_names_server, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
 };
 
 pub const SEF_DACL_AUTO_INHERIT: u32 = 0x01;
