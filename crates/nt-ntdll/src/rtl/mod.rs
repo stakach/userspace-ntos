@@ -11,6 +11,7 @@
 //! Step 2b lands the bulk of the 244-entry `Rtl*` surface. See `ntdll_plan.md` for the categorised
 //! coverage (A pure / A' CRT / B heap / C sync).
 
+mod acl_builder;
 pub mod activation;
 pub mod activation_dependency;
 pub mod activation_manifest;
@@ -27,6 +28,7 @@ pub use nt_rtl::{compression, dos8dot3, generic_table, splay};
 pub mod convert;
 pub mod current_object;
 pub mod debug_buffer;
+pub mod default_pipe_acl;
 pub mod dynamic_function_table;
 pub mod encode;
 pub mod environment;
