@@ -40349,6 +40349,10 @@ fn register_fsd_trampolines() -> bool {
         hosted_driver_processor_mask::query_node_active_affinity as *const () as usize as u64,
     );
     reg.bind(
+        "KeSetTargetProcessorDpc",
+        hosted_driver_processor_mask::set_target_processor_dpc as *const () as usize as u64,
+    );
+    reg.bind(
         "KeSetTargetProcessorDpcEx",
         hosted_driver_processor_mask::set_target_processor_dpc_ex as *const () as usize as u64,
     );

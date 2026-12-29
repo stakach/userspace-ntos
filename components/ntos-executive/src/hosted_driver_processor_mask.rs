@@ -75,6 +75,25 @@ pub(super) extern "win64" fn set_target_processor_dpc_ex(dpc: u64, number: u64) 
     STATUS_SUCCESS
 }
 
+/// `VOID KeSetTargetProcessorDpc(PRKDPC, CCHAR)`.
+pub(super) extern "win64" fn set_target_processor_dpc(dpc: u64, number: i8) {
+    set_target_processor_dpc_or_stop(dpc, number)
+}
+
+/// The routine has no way to report a refusal, and a DPC must not run on another processor than
+/// its driver chose.
+pub(super) fn set_target_processor_dpc_or_stop(dpc: u64, number: i8) {
+    let count = crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire);
+    let status = u32::try_from(number).ok()
+        .and_then(|index| nt_kernel_exec::processor_topology::processor_number_for_index(count, index))
+        .map_or(STATUS_INVALID_PARAMETER, |encoded| {
+            set_target_processor_dpc_ex(dpc, &encoded as *const u32 as u64)
+        });
+    if status < 0 {
+        unsafe { crate::provider_bugcheck::report(0xc4, [dpc, number as u64, count, 0]); }
+    }
+}
+
 /// `ULONG KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER)`.
 pub(super) extern "win64" fn current_processor_number_ex(number: u64) -> u32 {
     if !crate::SYSTEM_PROCESSOR_TOPOLOGY_READY.load(Ordering::Acquire) {
