@@ -58,6 +58,7 @@ EXPORTS
     NtResetWriteWatch
     NtReadFileScatter
     NtWriteFileGather
+    NtQueryVolumeInformationFile
     NtOpenProcessToken
     RtlCreateAndSetSD
     RtlCreateUserSecurityObject

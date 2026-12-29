@@ -155,6 +155,8 @@ pub struct FileRecord {
     mode_state: crate::FileModeState,
     /// Object Attributes case policy captured by accepted CREATE, never a mutable driver flag.
     pub(crate) opened_case_sensitive: bool,
+    /// Opened directly on the device (`FO_DIRECT_DEVICE_OPEN`), decided once by the open.
+    pub(crate) direct_device_open: bool,
     /// Parent captured for a handle-relative CREATE. `allocate_irp` transfers this identity into
     /// the CREATE stack and clears it here; the CREATE IRP, not the child File lifetime, retains
     /// the parent.
@@ -212,6 +214,11 @@ impl FileRecord {
         create_options: CreateOptions,
         file_name: UnicodeString,
     ) -> Self {
+        let direct_device_open = crate::direct_device_open::is_direct_device_open(
+            !file_name.as_units().is_empty(),
+            false,
+            desired_access.bits(),
+        );
         Self {
             id: FileId::NULL,
             object_id,
@@ -223,6 +230,7 @@ impl FileRecord {
             create_options,
             mode_state: crate::FileModeState::from_create_options(create_options),
             opened_case_sensitive: false,
+            direct_device_open,
             related_file: None,
             file_name,
             parent_path: UnicodeString::new(),
@@ -240,6 +248,7 @@ impl FileRecord {
     /// lifetime ends with the CREATE.
     pub(crate) fn relative_to(mut self, id: FileId, parent: UnicodeString) -> Self {
         self.related_file = Some(id);
+        self.direct_device_open = false;
         self.parent_path = parent;
         self
     }

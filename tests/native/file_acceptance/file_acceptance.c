@@ -72,6 +72,7 @@ IMPORT NTSTATUS NtReadFileScatter(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOC
                                  int64_t *, uint32_t *);
 IMPORT NTSTATUS NtWriteFileGather(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void **, uint32_t,
                                  int64_t *, uint32_t *);
+IMPORT NTSTATUS NtQueryVolumeInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, uint32_t, uint32_t);
 IMPORT NTSTATUS NtOpenProcessToken(HANDLE, uint32_t, HANDLE *);
 IMPORT NTSTATUS RtlCreateAndSetSD(const void *, uint32_t, const void *, const void *, void **);
 IMPORT NTSTATUS RtlCreateUserSecurityObject(const void *, uint32_t, const void *, const void *, uint8_t,
@@ -1502,6 +1503,60 @@ static void refused_request_case(void)
     ++completed;
 }
 
+/* A handle that names only a device answers for that device and for nothing else. */
+static NTSTATUS open_bare(UNICODE_STRING *path, HANDLE *file, uint32_t access)
+{
+    IO_STATUS_BLOCK iosb;
+    OBJECT_ATTRIBUTES oa = attributes(0, path);
+    return NtOpenFile(file, access | SYNC, &oa, &iosb, 7, SYNC_NONALERT);
+}
+static NTSTATUS query_volume(HANDLE file, IO_STATUS_BLOCK *iosb, uint32_t *words, uint32_t class_id)
+{
+    *iosb = untouched();
+    fill(words, 64, 0xee);
+    return NtQueryVolumeInformationFile(file, iosb, words, class_id == 4 ? 8 : 64, class_id);
+}
+static void direct_device_case(void)
+{
+    uint16_t units[64]; _Alignas(8) uint32_t words[16]; uint32_t used = 0; IO_STATUS_BLOCK iosb;
+    struct { UNICODE_STRING name; uint16_t text[256]; } object;
+    HANDLE pipes = 0, folder = 0, volume = 0;
+    UNICODE_STRING path = string("\\Device\\NamedPipe", units);
+    status("direct-pipes-open", open_bare(&path, &pipes, 0x80), SUCCESS);
+    status("direct-pipes-device", query_volume(pipes, &iosb, words, 4), SUCCESS);
+    eq("direct-pipes-device", "information", iosb.Information, 8);
+    eq("direct-pipes-device", "type", words[0], 0x11);
+    eq("direct-pipes-device", "mounted", words[1] & 0x20, 0);
+    eq("direct-pipes-device", "beyond", words[2], 0xeeeeeeeeu);
+    status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), (NTSTATUS)0xc0000010u);
+    status("direct-pipes-close", NtClose(pipes), SUCCESS);
+
+    path = string("\\SystemRoot\\Fonts", units);
+    status("direct-folder-open", open_bare(&path, &folder, 0x80), SUCCESS);
+    status("direct-folder-name", NtQueryObject(folder, 1, &object, sizeof(object), &used), SUCCESS);
+    status("direct-folder-device", query_volume(folder, &iosb, words, 4), SUCCESS);
+    eq("direct-folder-device", "type", words[0], 7);
+    eq("direct-folder-device", "mounted", words[1] & 0x20, 0x20);
+    uint32_t characteristics = words[1];
+    status("direct-folder-size", query_volume(folder, &iosb, words, 3), SUCCESS);
+    status("direct-folder-close", NtClose(folder), SUCCESS);
+
+    /* The volume itself: the first two components, "\Device\<volume>". */
+    uint16_t bytes = 0;
+    for (unsigned separators = 0; bytes != object.name.Length; bytes += 2)
+        if (object.name.Buffer[bytes / 2] == '\\' && ++separators == 3) break;
+    object.name.Length = bytes;
+    status("direct-volume-open", open_bare(&object.name, &volume, 0x80), SUCCESS);
+    status("direct-volume-device", query_volume(volume, &iosb, words, 4), SUCCESS);
+    eq("direct-volume-device", "type", words[0], 7);
+    eq("direct-volume-device", "same-characteristics", words[1] == characteristics, 1);
+    status("direct-volume-size", query_volume(volume, &iosb, words, 3), (NTSTATUS)0xc0000010u);
+    eq("direct-volume-size", "iosb-unchanged", iosb.Status == untouched().Status
+       && iosb.Information == untouched().Information, 1);
+    status("direct-volume-close", NtClose(volume), SUCCESS);
+    ++completed;
+}
+
 /* A file system asks the memory manager before it cuts, writes or deletes a file. */
 #define USER_MAPPED ((NTSTATUS)0xc0000243u)
 #define CANNOT_DELETE ((NTSTATUS)0xc0000121u)
@@ -1916,6 +1971,7 @@ void NtProcessStartup(void *peb)
     process_suspend_case();
     object_name_case();
     refused_request_case();
+    direct_device_case();
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
@@ -1924,7 +1980,7 @@ void NtProcessStartup(void *peb)
     library_case();
     thread_context_case();
     io_object_case();
-    eq("PASS", "cases", completed, 41);
+    eq("PASS", "cases", completed, 42);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

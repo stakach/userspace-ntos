@@ -597,8 +597,10 @@ impl ExecNtHandler {
         let mut pending_irp = None;
         let mut pending_major = major::IRP_MJ_QUERY_INFORMATION;
         // Create options constrain opening, but cannot suppress this provider query or its error.
-        // The direct-device exception needs an authoritative FO_DIRECT_DEVICE_OPEN state.
-        let source_is_directory = {
+        // Only a File opened directly on its device is no directory without asking.
+        let source_is_directory = if driver_launch::hosted_file_opened_directly(route.file_id) {
+            Some(false)
+        } else {
             let mut basic = [0u8; FILE_BASIC_INFORMATION_LEN];
             let query = self.hosted_file_kernel_caller().and_then(|caller| driver_launch::dispatch_hosted_file_irp_result_exact(
                 route.file_id,

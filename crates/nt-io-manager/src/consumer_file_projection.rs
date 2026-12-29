@@ -82,6 +82,7 @@ fn write_consumer_file_body(
         WdmFileObjectInit {
             file_object_address: identity.address(),
             opened_case_sensitive: file.opened_case_sensitive(),
+            direct_device_open: file.direct_device_open(),
             create_options: file.create_options.bits(),
             device_object: device.address(),
             fs_context: 0,
