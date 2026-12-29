@@ -145,7 +145,7 @@ pub mod hard_error_verify_device;
 pub mod verify_device_retirement;
 pub mod source_irp_auxiliary;
 pub mod source_irp_auxiliary_buffer;
-pub mod source_device_read;
+pub mod source_device_transfer;
 pub mod provider_source_irp;
 pub mod query_path_wire;
 pub mod io_create_file_wire;
@@ -7428,10 +7428,8 @@ mod tests {
         assert_eq!(request.target_domain_cookie, target.cookie);
         assert_eq!(request.provider_domain_id, provider.domain_id.raw());
         assert_eq!(request.provider_cookie, provider.cookie);
-        assert_eq!(
-            request.create_desired_access,
-            AccessMask::GENERIC_READ.bits()
-        );
+        // A driver is told the file's own rights, never a generic one.
+        assert_eq!(request.create_desired_access, 0x0012_0089);
         assert_eq!(request.create_share_access, ShareAccess::READ.bits());
         assert_eq!(request.create_disposition, 0);
         assert_eq!(request.create_options, 0);

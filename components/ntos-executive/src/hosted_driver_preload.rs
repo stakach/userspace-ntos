@@ -5,7 +5,7 @@
 
 use alloc::{string::String, vec::Vec};
 use super::*;
-use nt_driver_start::preload_catalog::{Catalog, FileIdentity, PoolPin, Source};
+use nt_driver_start::preload_catalog::{preload_need, Catalog, FileIdentity, PoolPin, PreloadNeed, Source};
 pub(crate) use nt_driver_start::preload_catalog::PreloadReceipt;
 
 fn resident_catalog_receipt_is_valid(catalog: &Catalog, receipt: PreloadReceipt) -> bool {
@@ -190,6 +190,7 @@ unsafe fn stage_service(
     prior: Option<&Catalog>,
     generation: u64,
     name: &str,
+    class: nt_config_client::DriverServiceClass,
 ) -> Option<()> {
     let binding = match crate::config_manager_query_driver_service(name) {
         Ok(binding) => binding,
@@ -202,7 +203,7 @@ unsafe fn stage_service(
         preload_failure(b"service-name", name.as_bytes(), 0);
         return None;
     }
-    if binding.class != nt_config_client::DriverServiceClass::Device {
+    if binding.class != class {
         preload_failure(b"service-class", name.as_bytes(), 1);
         return None;
     }
@@ -214,8 +215,8 @@ unsafe fn stage_service(
     stage_pe_closure(fs, catalog, prior, generation, &path, 0)
 }
 
-/// Stage boot-start kernel services and setup-class filter services from one mounted CM
-/// generation. PnP still selects the actual service for each child when it starts.
+/// Stage boot-start kernel services, file systems that start on demand and setup-class filter
+/// services from one mounted CM generation. PnP still selects the actual service for each child when it starts.
 pub(super) unsafe fn stage_registry_boot_sources(fs: &Fat32, generation: u64) -> Option<PreloadReceipt> {
     let prior = (*core::ptr::addr_of!(SOURCES)).as_ref();
     if generation == 0 || prior.is_some_and(|catalog| catalog.generation() >= generation) {
@@ -251,9 +252,18 @@ pub(super) unsafe fn stage_registry_boot_sources(fs: &Fat32, generation: u64) ->
             preload_failure(b"key-generation", path.as_bytes(), snapshot.mount_generation);
             return None;
         }
-        if dword(&snapshot, "Start") == Some(0) && dword(&snapshot, "Type") == Some(1) {
-            stage_service(fs, &mut candidate, prior, generation, &service.name)?;
-            selected += 1;
+        match preload_need(dword(&snapshot, "Start"), dword(&snapshot, "Type")) {
+            Some(PreloadNeed::BootStart) => {
+                stage_service(fs, &mut candidate, prior, generation, &service.name,
+                    nt_config_client::DriverServiceClass::Device)?;
+                selected += 1;
+            }
+            // Its own load reports what is missing, as it does on NT.
+            Some(PreloadNeed::FileSystemOnDemand) => {
+                selected += usize::from(stage_service(fs, &mut candidate, prior, generation,
+                    &service.name, nt_config_client::DriverServiceClass::FileSystem).is_some());
+            }
+            None => {}
         }
     }
     let classes_path = r"\Registry\Machine\System\CurrentControlSet\Control\Class";
@@ -283,7 +293,8 @@ pub(super) unsafe fn stage_registry_boot_sources(fs: &Fat32, generation: u64) ->
         }
         for value_name in ["UpperFilters", "LowerFilters"] {
             for service in preload_or_fail!(class_filters(&snapshot, value_name), b"class-filter-format", class.name.as_bytes()) {
-                stage_service(fs, &mut candidate, prior, generation, &service)?;
+                stage_service(fs, &mut candidate, prior, generation, &service,
+                    nt_config_client::DriverServiceClass::Device)?;
                 selected += 1;
             }
         }

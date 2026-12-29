@@ -134,7 +134,6 @@ fn wire_decode_accepts_exactly_the_admitted_words() {
 }
 
 const IRP_ASSOCIATED_IRP: u32 = 0x08;
-const IRP_CREATE_OPERATION: u32 = 0x80;
 const IRP_DEFER_IO_COMPLETION: u32 = 0x800;
 
 fn split(major: u8, raw: u32) -> Option<DriverIrpFlags> {
@@ -214,6 +213,21 @@ fn illegal_driver_words_are_refused() {
 }
 
 #[test]
+fn a_driver_may_name_the_operation_of_its_request() {
+    for (major, bit) in [
+        (major::IRP_MJ_CREATE, IRP_CREATE_OPERATION),
+        (major::IRP_MJ_READ, IRP_READ_OPERATION),
+        (major::IRP_MJ_WRITE, IRP_WRITE_OPERATION),
+        (major::IRP_MJ_CLOSE, IRP_CLOSE_OPERATION),
+    ] {
+        assert_eq!(split(major, bit), split(major, 0));
+        assert!(split(major, bit).is_some());
+    }
+    assert_eq!(split(major::IRP_MJ_READ, IRP_WRITE_OPERATION), None);
+    assert_eq!(split(major::IRP_MJ_FLUSH_BUFFERS, IRP_WRITE_OPERATION), None);
+}
+
+#[test]
 fn driver_words_round_trip_through_the_request_contract() {
     for major in 0..=0x1b_u8 {
         for minor in 0..4u8 {
@@ -222,6 +236,9 @@ fn driver_words_round_trip_through_the_request_contract() {
                     continue;
                 };
                 assert!(flags.request.admits(major, minor), "major={major:#x} raw={raw:#x}");
+                // The bit that repeats the major function is not carried on.
+                let raw = raw & !(IRP_CREATE_OPERATION | IRP_READ_OPERATION | IRP_WRITE_OPERATION
+                    | IRP_CLOSE_OPERATION);
                 let shared = flags.buffer_method & IRP_INPUT_OPERATION;
                 assert_eq!((flags.request.bits() & !shared) | flags.buffer_method, raw);
                 if raw & IRP_BUFFERED_IO == 0 {

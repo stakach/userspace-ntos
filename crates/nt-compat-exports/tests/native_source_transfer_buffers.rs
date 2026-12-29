@@ -1,15 +1,15 @@
 //! #1300: ntfs.sys reads its volume with requests from `IoBuildAsynchronousFsdRequest`. The I/O
 //! manager does not track those, so nothing is published with them and the READ was refused with
-//! STATUS_INVALID_HANDLE. Runs the production lookup of the memory a forwarded READ fills.
+//! STATUS_INVALID_HANDLE. Runs the production lookup of the memory of a forwarded transfer.
 
 const LEDGER: &str =
     include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
 
 #[test]
 fn a_forwarded_read_finds_its_buffers() {
-    let lookup = LEDGER.split_once("unsafe fn device_read_buffers_unlocked(").unwrap().1
-        .split_once("/// Publish a terminal fileless READ").unwrap().0;
-    let source = format!("{SUPPORT}\nunsafe fn device_read_buffers_unlocked({lookup}\n{CASES}");
+    let lookup = LEDGER.split_once("unsafe fn device_transfer_buffers_unlocked(").unwrap().1
+        .split_once("/// Where the executive reaches the data of a captured transfer").unwrap().0;
+    let source = format!("{SUPPORT}\nunsafe fn device_transfer_buffers_unlocked({lookup}\n{CASES}");
     let directory = std::env::temp_dir().join(format!("nt-read-buffers-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let (input, binary) = (directory.join("fixture.rs"), directory.join("fixture"));
@@ -29,6 +29,8 @@ use core::ptr::read_unaligned;
 #[derive(Clone, Copy, PartialEq, Debug)] struct Domain;
 #[derive(Clone, Copy, PartialEq, Debug)] enum SourceIrpOwner { HostedDriver(usize), HostedCaller(usize), Win32k }
 #[derive(Clone, Copy, PartialEq, Debug)] struct SourceIrpTicket;
+#[derive(Clone, Copy, PartialEq, Debug)] enum DeviceTransferKind { Read, Write, Flush, Shutdown }
+impl DeviceTransferKind { fn has_data(self) -> bool { matches!(self, Self::Read | Self::Write) } }
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct SourceIrpAllocation { owner: SourceIrpOwner, domain: Domain, component_address: u64, bytes: u64, stack_count: u8 }
 #[derive(Clone, Copy)] struct DriverInstance { exec_pool_va: u64 }
@@ -58,13 +60,13 @@ unsafe fn auxiliary_matches_unlocked(_: usize, _: DriverInstance, record: Source
 #[derive(Clone, Copy, PartialEq, Debug)] struct Pool { component_address: u64, bytes: u64 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SourceMemoryIdentity { Pool { allocation: Pool, component_address: u64, bytes: u64 } }
-#[derive(Clone, Copy, PartialEq, Debug)] struct SourceDeviceReadBuffers {
-    source: SourceIrpAllocation, ticket: SourceIrpTicket, output: SourceMemoryIdentity,
+#[derive(Clone, Copy, PartialEq, Debug)] struct SourceDeviceTransferBuffers {
+    source: SourceIrpAllocation, ticket: SourceIrpTicket, memory: Option<SourceMemoryIdentity>,
     system_buffer: Option<Pool>, mdl: Option<Pool>, completion: Option<u8> }
 const PUBLISHED: SourceMemoryIdentity = SourceMemoryIdentity::Pool {
     allocation: Pool { component_address: 1, bytes: 1 }, component_address: 1, bytes: 1 };
-impl SourceDeviceReadBuffers { fn built(_: SourceIrpAuxiliary) -> Option<Self> {
-    Some(Self { source: PACKET, ticket: SourceIrpTicket, output: PUBLISHED, system_buffer: None,
+impl SourceDeviceTransferBuffers { fn built(_: SourceIrpAuxiliary) -> Option<Self> {
+    Some(Self { source: PACKET, ticket: SourceIrpTicket, memory: Some(PUBLISHED), system_buffer: None,
         mdl: None, completion: Some(1) }) } }
 unsafe fn hosted_pool_allocation_exec_va(pool: u64, _: u64, _: u64) -> Option<u64> { Some(pool) }
 unsafe fn exact_pool_identity_unlocked(_: DriverInstance, address: u64, bytes: u64) -> Option<Pool> {
@@ -79,12 +81,16 @@ unsafe fn mdl_identity_unlocked(_: DriverInstance, _: Domain, mdl: u64, _: u32) 
 const CASES: &str = r##"
 const PACKET: SourceIrpAllocation = SourceIrpAllocation { owner: SourceIrpOwner::HostedDriver(3),
     domain: Domain, component_address: 0x1000, bytes: 0x118, stack_count: 1 };
-fn buffers(owner: SourceIrpOwner, mdl: u64, system: u64, user: u64) -> Option<SourceDeviceReadBuffers> {
+fn buffers(owner: SourceIrpOwner, mdl: u64, system: u64, user: u64) -> Option<SourceDeviceTransferBuffers> {
+    transfer(DeviceTransferKind::Read, owner, mdl, system, user)
+}
+fn transfer(kind: DeviceTransferKind, owner: SourceIrpOwner, mdl: u64, system: u64, user: u64)
+    -> Option<SourceDeviceTransferBuffers> {
     let mut irp = [0u64; 32];
     (irp[1], irp[3], irp[14]) = (mdl, system, user);
     let inst = DriverInstance { exec_pool_va: irp.as_ptr() as u64 };
-    unsafe { device_read_buffers_unlocked(3, inst, SourceIrpAllocation { owner, ..PACKET },
-        SourceIrpTicket, 0x200) }
+    unsafe { device_transfer_buffers_unlocked(3, inst, SourceIrpAllocation { owner, ..PACKET },
+        SourceIrpTicket, kind, 0x200) }
 }
 fn at(component_address: u64) -> SourceMemoryIdentity { SourceMemoryIdentity::Pool {
     allocation: Pool { component_address, bytes: 0x200 }, component_address, bytes: 0x200 } }
@@ -93,20 +99,35 @@ const BUILT: SourceIrpOwner = SourceIrpOwner::HostedDriver(3);
 #[test]
 fn an_untracked_request_names_its_own_buffers() {
     let direct = buffers(BUILT, 0x2000, 0, 0).expect("a locked MDL");
-    assert_eq!((direct.output, direct.mdl.unwrap().component_address), (at(0x5000), 0x2000));
+    assert_eq!((direct.memory, direct.mdl.unwrap().component_address), (Some(at(0x5000)), 0x2000));
     assert_eq!(direct.completion, None, "its completion routine ends it");
     let buffered = buffers(BUILT, 0, 0x3000, 0x4000).expect("a system buffer");
-    assert_eq!((buffered.output, buffered.system_buffer.unwrap().component_address),
-        (at(0x4000), 0x3000));
-    assert_eq!(buffers(BUILT, 0, 0, 0x4000).expect("neither").output, at(0x4000));
+    assert_eq!((buffered.memory, buffered.system_buffer.unwrap().component_address),
+        (Some(at(0x4000)), 0x3000));
+    assert_eq!(buffers(BUILT, 0, 0, 0x4000).expect("neither").memory, Some(at(0x4000)));
     assert_eq!(buffers(BUILT, 0, 0, 0xa000), None, "memory outside the driver's pool");
+}
+
+/// #1367: exFAT writes and flushes its volume with packets of its own.
+#[test]
+fn a_write_names_its_data_and_a_flush_or_shutdown_names_nothing() {
+    use DeviceTransferKind::{Flush, Shutdown, Write};
+    let direct = transfer(Write, BUILT, 0x2000, 0, 0).expect("a locked MDL");
+    assert_eq!(direct.memory, Some(at(0x5000)));
+    let buffered = transfer(Write, BUILT, 0, 0x3000, 0).expect("a copy in a system buffer");
+    assert_eq!((buffered.memory, buffered.system_buffer.unwrap().component_address), (None, 0x3000));
+    assert_eq!(transfer(Write, BUILT, 0, 0, 0), None, "a write of nothing");
+    for kind in [Flush, Shutdown] {
+        let none = transfer(kind, BUILT, 0, 0, 0).expect("a request without data");
+        assert_eq!((none.memory, none.system_buffer, none.mdl), (None, None, None));
+    }
 }
 
 #[test]
 fn a_tracked_request_has_what_was_published() {
     let record = |intact, phase| RECORD.set(Ok((SourceIrpAuxiliary { intact }, phase)));
     record(true, SourceIrpAuxiliaryPhase::Protected);
-    assert_eq!(buffers(BUILT, 0x2000, 0, 0).unwrap().output, PUBLISHED);
+    assert_eq!(buffers(BUILT, 0x2000, 0, 0).unwrap().memory, Some(PUBLISHED));
     record(false, SourceIrpAuxiliaryPhase::Protected);
     assert_eq!(buffers(BUILT, 0x2000, 0, 0), None, "a changed packet");
     record(true, SourceIrpAuxiliaryPhase::Completing);

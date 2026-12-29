@@ -243,11 +243,20 @@ fn a_claim_that_root_cannot_confirm_is_refused() {
     let inst = DriverInstance { exec_pool_va: mdl.at() };
     assert_eq!(unsafe { adopt_built(inst, key()) }, Err(STATUS_INVALID_PARAMETER));
     assert_eq!(locked(), Some(false));
-    // The descriptor no longer names the range of its row.
-    let changed = Mdl::new(FSD_POOL_VADDR + 0x2010, 0x40).flags(MDL_SOURCE_IS_NONPAGED_POOL);
-    mdl.0 = changed.0;
-    assert_eq!(unsafe { adopt_built(inst, key()) }, Err(STATUS_INVALID_PARAMETER));
-    assert_eq!(locked(), Some(false));
+}
+
+/// A driver may keep one MDL and initialize it again for each transfer.
+#[test]
+fn a_descriptor_that_names_another_range_gets_the_frames_of_that_range() {
+    let mut mdl = Mdl::new(FSD_POOL_VADDR + 0x2010, 0x40).flags(MDL_SOURCE_IS_NONPAGED_POOL);
+    let inst = DriverInstance { exec_pool_va: mdl.at() };
+    assert_eq!(unsafe { adopt_built(inst, key()) }, Ok(()));
+    let mut again = Mdl::new(FSD_POOL_VADDR + 0x4000, 0x80).flags(MDL_SOURCE_IS_NONPAGED_POOL);
+    again.name_frames(&[0xbad]);
+    mdl.0 = again.0;
+    assert_eq!(unsafe { adopt_built(inst, key()) }, Ok(()));
+    assert_eq!(locked(), Some(true));
+    assert_eq!(mdl.pfns()[0], (FRAME + 0x4000) >> 12);
 }
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");

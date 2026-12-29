@@ -49,6 +49,15 @@ pub unsafe fn mapped_processor_feature_present(page: *const u8, feature: u32) ->
     unsafe { core::ptr::read_volatile(page.add(PROCESSOR_FEATURES + feature as usize)) != 0 }
 }
 
+/// `KUSER_SHARED_DATA.TimeZoneBias`: system time minus local time, in 100 ns.
+///
+/// # Safety
+/// `page` must point to one readable, aligned `KUSER_SHARED_DATA` page.
+pub unsafe fn mapped_time_zone_bias(page: *const u8) -> i64 {
+    // The writer stores the low 64 bits with one write.
+    unsafe { core::ptr::read_volatile(page.add(TIME_ZONE_BIAS).cast()) }
+}
+
 pub const TICK_COUNT_MULTIPLIER_ONE_MS: u32 = 1 << 24;
 
 const KF_MMX: u32 = 0x0000_0100;
@@ -419,6 +428,7 @@ mod tests {
         let mut page = AlignedPage([0u8; PAGE_SIZE]);
         unsafe { publish_time_zone(page.0.as_mut_ptr(), -36_000_000_000, 2) };
         assert_eq!(read_u32(&page.0, TIME_ZONE_BIAS), 0x9e3b_9800);
+        assert_eq!(unsafe { mapped_time_zone_bias(page.0.as_ptr()) }, 0xffff_fff7_9e3b_9800_u64 as i64);
         assert_eq!(read_u32(&page.0, TIME_ZONE_BIAS + 4), 0xffff_fff7);
         assert_eq!(read_u32(&page.0, TIME_ZONE_BIAS + 8), 0xffff_fff7);
         assert_eq!(read_u32(&page.0, TIME_ZONE_ID), 2);

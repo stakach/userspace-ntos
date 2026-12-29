@@ -4,6 +4,10 @@
 //! the volume's kind to mount it, in registration order, until one does. Opens that arrive while
 //! the search runs wait for the same answer; one that arrives later starts a new search, since
 //! the volume may have been formatted in between.
+//!
+//! A recognizer stands for a file system whose driver is not loaded. When it knows the volume it
+//! answers `STATUS_FS_DRIVER_REQUIRED`, and is then told to load the driver
+//! (`IopLoadFileSystemDriver`). That changes the set of file systems, so all are asked again.
 
 use crate::{
     device_type_needs_vpb, DeviceId, DeviceType, FileSystemClass, HostedDevicePointerRegistration,
@@ -20,6 +24,8 @@ pub struct MountWaiter(u64);
 enum State {
     /// Ask the next file system.
     Ready,
+    /// Tell this recognizer to load its driver.
+    Load(HostedDevicePointerRegistration),
     /// A file system was asked and has not answered.
     Asked,
     Settled(Result<(), NtStatus>),
@@ -42,10 +48,19 @@ pub struct VolumeMounts {
     last_ticket: u64,
 }
 
-/// What a file system is asked: to mount `volume`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MountRequest {
+    /// `IRP_MN_MOUNT_VOLUME`.
+    Mount,
+    /// `IRP_MN_LOAD_FILE_SYSTEM`.
+    LoadFileSystem,
+}
+
+/// What a file system is asked about `volume`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MountQuestion {
     pub ticket: u64,
+    pub request: MountRequest,
     pub volume: DeviceId,
     pub file_system: HostedDevicePointerRegistration,
 }
@@ -123,7 +138,7 @@ impl VolumeMounts {
         can_ask: impl Fn(HostedDevicePointerRegistration) -> bool,
     ) -> Option<MountQuestion> {
         for search in &mut self.searches {
-            if !matches!(search.state, State::Ready) {
+            if !matches!(search.state, State::Ready | State::Load(_)) {
                 continue;
             }
             let Some(volume) = io
@@ -136,6 +151,24 @@ impl VolumeMounts {
             if io.mounted_file_system(search.volume).is_some() {
                 search.state = State::Settled(Ok(()));
                 continue;
+            }
+            if let State::Load(file_system) = search.state {
+                // A recognizer that went away has nothing to load.
+                if io
+                    .registered_file_system_pointers(file_system_class(volume.device_type))
+                    .any(|pointer| pointer == file_system)
+                {
+                    if can_ask(file_system) {
+                        return Some(MountQuestion {
+                            ticket: search.ticket,
+                            request: MountRequest::LoadFileSystem,
+                            volume: search.volume,
+                            file_system,
+                        });
+                    }
+                    continue;
+                }
+                search.state = State::Ready;
             }
             // Another set of file systems: those that refused are asked again, as in NT.
             let operations = io.file_system_registration_operations();
@@ -152,6 +185,7 @@ impl VolumeMounts {
                 Some(file_system) if can_ask(file_system) => {
                     return Some(MountQuestion {
                         ticket: search.ticket,
+                        request: MountRequest::Mount,
                         volume: search.volume,
                         file_system,
                     });
@@ -170,22 +204,27 @@ impl VolumeMounts {
     }
 
     /// The file system's answer. A device that failed as a whole ends the search; any other
-    /// refusal leads to the next file system.
+    /// refusal leads to the next file system. Whether a driver could be loaded shows in the set of
+    /// file systems, not in the answer.
     pub fn answered(&mut self, question: &MountQuestion, status: NtStatus) {
         let Some(search) = self.search_mut(question) else {
             return;
         };
-        search.state = if status.is_success() {
+        search.state = if question.request == MountRequest::LoadFileSystem {
+            State::Ready
+        } else if status.is_success() {
             State::Settled(Ok(()))
         } else if is_recognition_failure(status) {
             match search.refused.try_reserve(1) {
                 Ok(()) => {
                     search.refused.push(question.file_system.device_id());
-                    search.last_refusal = match status {
-                        NtStatus::FS_DRIVER_REQUIRED => NtStatus::UNRECOGNIZED_VOLUME,
-                        status => status,
-                    };
-                    State::Ready
+                    if status == NtStatus::FS_DRIVER_REQUIRED {
+                        search.last_refusal = NtStatus::UNRECOGNIZED_VOLUME;
+                        State::Load(question.file_system)
+                    } else {
+                        search.last_refusal = status;
+                        State::Ready
+                    }
                 }
                 Err(_) => State::Settled(Err(NtStatus::INSUFFICIENT_RESOURCES)),
             }
@@ -202,8 +241,7 @@ impl VolumeMounts {
     }
 }
 
-/// Whether another file system may still know the volume after this refusal. Loading the driver
-/// behind a recognizer is not supported, so its request counts as "not mine".
+/// Whether another file system may still know the volume after this refusal.
 fn is_recognition_failure(status: NtStatus) -> bool {
     status == NtStatus::UNRECOGNIZED_VOLUME
         || status == NtStatus::FS_DRIVER_REQUIRED

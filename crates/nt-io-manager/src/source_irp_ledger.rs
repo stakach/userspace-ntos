@@ -839,6 +839,31 @@ impl SourceIrpLedger {
         Ok(())
     }
 
+    /// A driver whose completion routine kept the IRP uses it again (`IoReuseIrp`) without ever
+    /// freeing it. Its use proves that the completed forward has nothing left to wait for. True
+    /// until that forward has let go of the IRP.
+    pub fn reclaim_completed_forward(
+        &mut self, ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
+    ) -> bool {
+        let Some(row) = self.rows.iter_mut().find(|row| {
+            row.ticket == ticket && row.allocation == allocation
+        }) else { return false; };
+        if !matches!(allocation.owner, SourceIrpOwner::HostedDriver(_))
+            || row.retirement_started || row.free_requested
+            || !row.defer_free_armed || row.pins == 0
+        {
+            return false;
+        }
+        row.driver_local_terminal = true;
+        true
+    }
+
+    /// The forward of this IRP is over and its driver did not free it.
+    pub fn driver_kept_irp(&self, ticket: SourceIrpTicket) -> bool {
+        self.rows.iter().any(|row| row.ticket == ticket && row.driver_local_terminal
+            && !row.retirement_started && !row.free_requested)
+    }
+
     pub fn driver_local_terminal_completed(
         &self, ticket: SourceIrpTicket, allocation: SourceIrpAllocation,
     ) -> bool {
@@ -1696,6 +1721,35 @@ mod tests {
         assert!(ledger.driver_local_terminal_completed(ticket, source));
         assert_eq!(ledger.mark_driver_local_terminal(ticket, source),
             Err(SourceIrpLedgerError::WrongIdentity), "terminal receipt is one-shot");
+    }
+
+    #[test]
+    fn a_driver_that_uses_its_kept_irp_again_ends_the_completed_forward() {
+        let mut ledger = SourceIrpLedger::new();
+        let kept = allocation(0x2400, 21);
+        let ticket = ledger.register(kept).unwrap();
+        assert!(!ledger.reclaim_completed_forward(ticket, kept), "nothing was forwarded");
+        ledger.pin_hosted_forward(3, kept.domain, kept.component_address).unwrap();
+        assert!(!ledger.reclaim_completed_forward(ticket, kept), "the lower driver has it");
+        ledger.arm_deferred_free(ticket).unwrap();
+        // The completion routine kept the IRP and never frees it.
+        assert_eq!(ledger.mutation_ready(ticket, kept),
+            Err(SourceIrpLedgerError::RetirementStarted));
+        assert!(!ledger.driver_kept_irp(ticket));
+        assert!(ledger.reclaim_completed_forward(ticket, kept));
+        assert!(ledger.reclaim_completed_forward(ticket, kept), "asked again while it retires");
+        assert!(ledger.driver_kept_irp(ticket));
+        assert_eq!(ledger.finish_driver_forward_after_terminal(ticket, kept),
+            Ok(SourceIrpForwardTerminalRelease::KeepAllocation));
+        assert!(!ledger.reclaim_completed_forward(ticket, kept));
+        assert_eq!(ledger.mutation_ready(ticket, kept), Ok(()));
+        // It can go down again.
+        ledger.pin_hosted_forward(3, kept.domain, kept.component_address).unwrap();
+        ledger.arm_deferred_free(ticket).unwrap();
+        assert!(!ledger.driver_kept_irp(ticket));
+        // A freed IRP is not kept.
+        ledger.prepare_driver_free(3, kept.domain, kept.component_address).unwrap();
+        assert!(!ledger.reclaim_completed_forward(ticket, kept));
     }
 
     #[test]

@@ -12,8 +12,8 @@ pub enum ExternalFileIrpDispatchPolicy {
     /// File-backed direct/neither controls enter the File's stack but retain caller-buffer writes
     /// independently of IoStatus.Information.
     FileDeviceControl,
-    /// A kernel File-less READ enters the exact authenticated Device object.
-    ReadAtDevice,
+    /// A kernel READ, WRITE or FLUSH without a File enters the exact authenticated Device object.
+    TransferAtDevice,
     /// Kernel controls enter the exact Device and retain method-aware output capture.
     DeviceControlAtDevice,
     /// Kernel buffered controls whose source caller copies the declared output capacity,
@@ -48,7 +48,7 @@ impl ExternalFileIrpDispatchPolicy {
 
     pub const fn output_capture(self) -> ExternalFileIrpOutputCapture {
         match self {
-            Self::File | Self::ReadAtDevice => ExternalFileIrpOutputCapture::Information,
+            Self::File | Self::TransferAtDevice => ExternalFileIrpOutputCapture::Information,
             Self::FileDeviceControl => ExternalFileIrpOutputCapture::DeviceControl,
             Self::DeviceControlAtDevice => ExternalFileIrpOutputCapture::DeviceControl,
             Self::BufferedDeviceControlAtDevice => {
@@ -101,8 +101,8 @@ impl ExternalFileIrpDispatchPolicy {
             Self::File | Self::FileDeviceControl => {
                 manager.prepare_external_file_irp_owned(request, buffers)
             }
-            Self::ReadAtDevice => {
-                manager.prepare_external_read_irp_owned_at_device(request, buffers)
+            Self::TransferAtDevice => {
+                manager.prepare_external_transfer_irp_owned_at_device(request, buffers)
             }
             Self::DeviceControlAtDevice
             | Self::BufferedDeviceControlAtDevice

@@ -1,5 +1,6 @@
 //! `IRP_MN_MOUNT_VOLUME`: a volume is offered to the registered file systems when a name on it
-//! is opened (`IopMountVolume`).
+//! is opened (`IopMountVolume`). `IRP_MN_LOAD_FILE_SYSTEM`: a recognizer that knows the volume
+//! loads its driver (`IopLoadFileSystemDriver`).
 //!
 //! An open that needs a mounted volume keeps a [`VolumeNameWait`]. Root asks one file system at
 //! a time, in a dispatch to that driver. The driver's side makes its copy of the volume device,
@@ -11,15 +12,15 @@
 use super::*;
 use super::component_scheduler::service_continuation::RootRow;
 use super::hosted_foreign_device::ForeignDevice;
-use nt_io_manager::volume_mount_search::{MountQuestion, MountWaiter, VolumeMounts};
+use nt_io_manager::volume_mount_search::{MountQuestion, MountRequest, MountWaiter, VolumeMounts};
 use nt_io_manager::DeviceId;
+use nt_io_abi::file_system_minor::{IRP_MN_LOAD_FILE_SYSTEM, IRP_MN_MOUNT_VOLUME};
 use nt_status::NtStatus;
 
 const OP_QUESTION: u64 = 1;
 const OP_BIND: u64 = 2;
 const OP_ANSWER: u64 = 3;
 
-const IRP_MN_MOUNT_VOLUME: u8 = 1;
 const IRP_MOUNT_COMPLETION: u32 = 0x02;
 const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x40;
 const DEVICE_VPB: u64 = 0x38;
@@ -29,6 +30,8 @@ const VPB_MOUNTED_DEVICE: u64 = 0x08;
 #[derive(Clone, Copy)]
 struct Question {
     file_system: u64,
+    /// [`MountRequest::LoadFileSystem`]; then `volume` is not used.
+    load: u64,
     volume: ForeignDevice,
 }
 
@@ -57,6 +60,10 @@ pub(super) unsafe fn component_dispatch() -> (i32, u64) {
         }
         core::ptr::read_volatile(hosted_lane_window::component_arg() as *const Question)
     };
+    if question.load != 0 {
+        let status = send(question.file_system, IRP_MN_LOAD_FILE_SYSTEM, None);
+        return (call(OP_ANSWER, status as u32 as u64, 0), 0);
+    }
     let volume = question.volume.address_or_copy(|copy| call(OP_BIND, copy, 0) == STATUS_SUCCESS);
     let (status, mounted) = if volume == 0 {
         (STATUS_INSUFFICIENT_RESOURCES, 0)
@@ -69,46 +76,55 @@ pub(super) unsafe fn component_dispatch() -> (i32, u64) {
 /// What the file system answered, and the device it mounted on the volume.
 unsafe fn mount(file_system: u64, volume: u64) -> (i32, u64) {
     let vpb = read_unaligned((volume + DEVICE_VPB) as *const u64);
-    let contracts = (
-        hosted_synchronous_fsd_request::device_contract(file_system),
-        hosted_synchronous_fsd_request::device_contract(volume),
-    );
-    let ((file_system_stack, _), (volume_stack, _)) = match contracts {
-        (Some(file_system), Some(volume)) if vpb != 0 => (file_system, volume),
-        _ => return (STATUS_INVALID_DEVICE_REQUEST, 0),
-    };
-    let irp = match file_system_stack.checked_add(volume_stack) {
-        Some(stack_count) => s_io_allocate_irp(stack_count, 0),
-        None => 0,
-    };
-    if irp == 0 {
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    if vpb == 0 {
+        return (STATUS_INVALID_DEVICE_REQUEST, 0);
     }
-    let flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
-    write_unaligned((irp + 0x10) as *mut u32, flags);
-    write_unaligned((irp + 0x98) as *mut u64, s_current_thread());
-    let next = irp_next_stack_location(irp);
-    let bytes = core::slice::from_raw_parts_mut(next as *mut u8, WDM_X64_IO_STACK_LOCATION_SIZE);
-    write_wdm_io_stack_location(bytes, WdmIoStackLocationInit {
-        major: major::IRP_MJ_FILE_SYSTEM_CONTROL,
-        minor: IRP_MN_MOUNT_VOLUME,
-        device_object: file_system,
-        ..Default::default()
-    }).expect("the slice is one stack location");
-    // Parameters.MountVolume
-    write_unaligned((next + 0x08) as *mut u64, vpb);
-    write_unaligned((next + 0x10) as *mut u64, volume);
-    let status = match send_irp_and_wait(file_system, irp) {
-        Ok(()) => read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32),
-        Err(status) => status,
-    };
-    s_io_free_irp(irp);
+    let status = send(file_system, IRP_MN_MOUNT_VOLUME, Some((vpb, volume)));
     let mounted = if status >= 0 {
         read_unaligned((vpb + VPB_MOUNTED_DEVICE) as *const u64)
     } else {
         0
     };
     (status, mounted)
+}
+
+/// Send a file system control request about `volume`, which is a VPB and its device.
+unsafe fn send(file_system: u64, minor: u8, volume: Option<(u64, u64)>) -> i32 {
+    let stack = |device| hosted_synchronous_fsd_request::device_contract(device)
+        .map(|(stack_count, _)| stack_count);
+    let stack_count = match (stack(file_system), volume.map(|(_, device)| stack(device))) {
+        (Some(file_system), None) => Some(file_system),
+        (Some(file_system), Some(Some(volume))) => file_system.checked_add(volume),
+        _ => return STATUS_INVALID_DEVICE_REQUEST,
+    };
+    let irp = stack_count.map_or(0, |stack_count| s_io_allocate_irp(stack_count, 0));
+    if irp == 0 {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if volume.is_some() {
+        let flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+        write_unaligned((irp + 0x10) as *mut u32, flags);
+    }
+    write_unaligned((irp + 0x98) as *mut u64, s_current_thread());
+    let next = irp_next_stack_location(irp);
+    let bytes = core::slice::from_raw_parts_mut(next as *mut u8, WDM_X64_IO_STACK_LOCATION_SIZE);
+    write_wdm_io_stack_location(bytes, WdmIoStackLocationInit {
+        major: major::IRP_MJ_FILE_SYSTEM_CONTROL,
+        minor,
+        device_object: file_system,
+        ..Default::default()
+    }).expect("the slice is one stack location");
+    if let Some((vpb, device)) = volume {
+        // Parameters.MountVolume
+        write_unaligned((next + 0x08) as *mut u64, vpb);
+        write_unaligned((next + 0x10) as *mut u64, device);
+    }
+    let status = match send_irp_and_wait(file_system, irp) {
+        Ok(()) => read_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32),
+        Err(status) => status,
+    };
+    s_io_free_irp(irp);
+    status
 }
 
 // --- in the executive ---
@@ -237,7 +253,10 @@ pub(super) unsafe fn redrive() -> usize {
     mounts().answered(&running.question, status);
     print_str(b"[volume-mount] volume=");
     print_u64(running.question.volume.raw());
-    print_str(b" asked file-system=");
+    print_str(match running.question.request {
+        MountRequest::Mount => b" asked file-system=",
+        MountRequest::LoadFileSystem => b" driver wanted by file-system=",
+    });
     print_u64(running.question.file_system.device_id().raw());
     print_str(b" status=0x");
     print_hex(status.raw() as u32);
@@ -292,16 +311,18 @@ unsafe fn serve(
             }
             core::ptr::write_volatile(arguments as *mut Question, Question {
                 file_system: question.file_system.address(),
+                load: u64::from(question.request == MountRequest::LoadFileSystem),
                 volume: ForeignDevice::describe(domain, question.volume)?,
             });
             Ok(())
         }
-        OP_BIND => hosted_device_publication::register_foreign_hosted_device_projection(
+        OP_BIND if question.request == MountRequest::Mount => hosted_device_publication::register_foreign_hosted_device_projection(
             inst, domain, a1, question.volume,
         ).map(|_| ()).map_err(|error| error.status),
         OP_ANSWER => {
             let status = NtStatus(a1 as u32 as i32);
-            running.answer = Some(if status.is_success() {
+            let mounted = status.is_success() && question.request == MountRequest::Mount;
+            running.answer = Some(if mounted {
                 match record_mount(domain, question, a2) {
                     Ok(()) => NtStatus::SUCCESS,
                     Err(status) => status,

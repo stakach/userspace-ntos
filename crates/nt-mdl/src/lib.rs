@@ -49,6 +49,12 @@ pub const MDL_OFF_BYTE_OFFSET: u64 = 44;
 /// [`pfn`]; its capacity is fixed by the MDL's own `Size` field.
 pub const MDL_SIZE: usize = 48;
 
+/// `MmSizeOfMdl`: the bytes of an MDL and its page numbers for any buffer.
+pub const fn size_of_mdl(base: u64, length: u64) -> u64 {
+    let pages = (base % 0x1000 + length % 0x1000).div_ceil(0x1000) + length / 0x1000;
+    MDL_SIZE as u64 + pages * 8
+}
+
 /// Bytes needed for the public MDL header and one PFN slot per spanned page.
 /// `MDL.Size` is a signed 16-bit field; reject layouts it cannot describe.
 pub fn mdl_allocation_size(virtual_address: u64, length: u32) -> Option<u16> {
@@ -422,6 +428,18 @@ impl MdlRegistry {
         virtual_address: u64,
         length: u32,
     ) -> Result<(), MdlError> {
+        let allocated = self.find_key(key).ok_or(MdlError::StaleId)?.allocated_bytes;
+        self.describe_key(key, virtual_address, length, allocated)
+    }
+
+    /// As [`Self::update_key`], for a descriptor that now has `allocated` bytes.
+    fn describe_key(
+        &mut self,
+        key: MdlKey,
+        virtual_address: u64,
+        length: u32,
+        allocated: Option<u16>,
+    ) -> Result<(), MdlError> {
         let id = self.id_for(key).ok_or(MdlError::StaleId)?;
         if self.has_read_lease(id) {
             return Err(MdlError::ActiveReadLeases);
@@ -435,15 +453,12 @@ impl MdlRegistry {
             return Err(MdlError::ActiveMappings);
         }
         let required = mdl_allocation_size(virtual_address, length).ok_or(MdlError::OutOfRange)?;
-        if self
-            .find(id)
-            .and_then(|record| record.allocated_bytes)
-            .is_none_or(|allocated| required > allocated)
-        {
+        if allocated.is_none_or(|allocated| required > allocated) {
             return Err(MdlError::OutOfRange);
         }
         self.invalidate_partial_dependents(id, generation);
         let record = self.find_mut(id).ok_or(MdlError::StaleId)?;
+        record.allocated_bytes = allocated;
         record.virtual_address = virtual_address;
         record.byte_count = length;
         record.byte_offset = (virtual_address & 0xFFF) as u32;

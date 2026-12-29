@@ -436,7 +436,7 @@ impl HookWork {
         }
         let completed = match self.source_allocation.owner {
             SourceIrpOwner::HostedDriver(_) => {
-                hosted_source_irp_ledger::deferred_free_requested(self.source_ticket)
+                hosted_source_irp_ledger::driver_finished(self.source_ticket)
             }
             SourceIrpOwner::HostedCaller(_) => hosted_source_irp_ledger::caller_terminal_ready(
                 self.source_ticket,

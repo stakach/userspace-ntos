@@ -16,7 +16,8 @@
  * void SehProbeForWrite(void *address, size_t length, size_t alignment);
  * void SehProbeForRead(const void *address, size_t length, size_t alignment);
  * void SehProbeAndLockPages(void *mdl, uint8_t access_mode, uint32_t operation);
- * SehCcCopyRead, SehCcCopyWrite, SehCcInitializeCacheMap, SehIoCreateStreamFileObject: exports
+ * SehCcCopyRead, SehCcCopyWrite, SehCcInitializeCacheMap, SehIoCreateStreamFileObject,
+ * SehCcMdlRead, SehCcPrepareMdlWrite, SehCcZeroData, SehCcMdlWriteComplete: exports
  *     that raise their failures; each enters SehRaisingCall with its number in EAX.
  * void SehUnwindEx(void *target_frame, void *target_ip, void *exception_record,
  *                  void *return_value, void *context_record, void *history_table);
@@ -670,6 +671,10 @@ SehProbeAndLockPages:
     RAISING_CALL SehCcCopyWrite, 1
     RAISING_CALL SehCcInitializeCacheMap, 2
     RAISING_CALL SehIoCreateStreamFileObject, 3
+    RAISING_CALL SehCcMdlRead, 4
+    RAISING_CALL SehCcPrepareMdlWrite, 5
+    RAISING_CALL SehCcZeroData, 6
+    RAISING_CALL SehCcMdlWriteComplete, 7
 
     /* SehRaisingCallStep(number, arguments, result) answers with an NTSTATUS. The driver's
        arguments are the unbroken array that begins at its home space. A negative status is

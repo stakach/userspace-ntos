@@ -24,7 +24,7 @@ const RETRY_INTERVAL_100NS: u64 = 100_000;
 /// What a device is told.
 #[derive(Clone, Copy)]
 enum Told {
-    /// `IRP_MJ_SHUTDOWN`, which it asked for.
+    /// `IRP_MJ_SHUTDOWN`, for which it registered itself or as a file system.
     Shutdown,
     /// `IRP_MN_SET_POWER` for the system state "shutdown".
     SetPower(ShutdownAction),
@@ -72,8 +72,8 @@ enum Notification {
 struct Owner {
     shutdown: SystemShutdown,
     notification: Option<Notification>,
-    /// The devices that have yet to hear that the power goes, the next one at the end.
-    powered: Option<Vec<DeviceId>>,
+    /// The devices that this step has yet to tell, the next one at the end.
+    listed: Option<Vec<DeviceId>>,
     flush: Option<DurableRegistryRequest>,
     /// When to look again, while a step waits.
     retry_at: Option<u64>,
@@ -84,7 +84,7 @@ struct Owner {
 static mut OWNER: Owner = Owner {
     shutdown: SystemShutdown::new(),
     notification: None,
-    powered: None,
+    listed: None,
     flush: None,
     retry_at: None,
     running: false,
@@ -131,14 +131,9 @@ pub(crate) unsafe fn drive(handler: &mut crate::ExecNtHandler) {
         let finished = match step {
             ShutdownStep::FirstChance => notify(owner, |_| registered(ShutdownStage::FirstChance)),
             ShutdownStep::LastChance => notify(owner, |_| registered(ShutdownStage::LastChance)),
-            ShutdownStep::SetPower(action) => {
-                if owner.powered.is_none() {
-                    owner.powered = Some(powered_devices(action));
-                }
-                notify(owner, |owner| {
-                    Some((owner.powered.as_mut()?.pop()?, Told::SetPower(action)))
-                })
-            }
+            ShutdownStep::FileSystems => notify_listed(owner, file_systems, Told::Shutdown),
+            ShutdownStep::SetPower(action) =>
+                notify_listed(owner, || powered_devices(action), Told::SetPower(action)),
             ShutdownStep::FlushRegistry =>
                 flush(owner, handler, b"registry-flushed", DurableRegistryRequest::flush_all),
             ShutdownStep::FlushVolumes =>
@@ -159,11 +154,27 @@ unsafe fn registered(stage: ShutdownStage) -> Option<(DeviceId, Told)> {
     io_manager_mut().take_shutdown_notification(stage).map(|device| (device, Told::Shutdown))
 }
 
+/// The registered file systems, the next one at the end.
+fn file_systems() -> Vec<DeviceId> {
+    // SAFETY: only the root service thread uses the I/O manager.
+    let mut devices = match unsafe { io_manager_mut() }.file_systems_to_shut_down() {
+        Ok(devices) => devices,
+        Err(status) => {
+            trace(b"file-systems", 0, status.raw() as u32);
+            return Vec::new();
+        }
+    };
+    devices.reverse();
+    trace(b"file-systems", devices.len() as u64, 0);
+    devices
+}
+
 /// The started devices that hear that the power goes, the next one at the end.
-unsafe fn powered_devices(action: ShutdownAction) -> Vec<DeviceId> {
-    let manager = io_manager_mut();
+fn powered_devices(action: ShutdownAction) -> Vec<DeviceId> {
+    // SAFETY: only the root service thread uses the I/O manager.
+    let manager = unsafe { io_manager_mut() };
     let mut devices = set_power_order(
-        started_pdos_children_first().into_iter().map(DeviceId),
+        unsafe { started_pdos_children_first() }.into_iter().map(DeviceId),
         |pdo| {
             manager.top_of_device_stack(pdo).ok().and_then(|top| manager.device(top))
                 .is_some_and(|top| top.device_type == DeviceType::ACPI)
@@ -173,6 +184,22 @@ unsafe fn powered_devices(action: ShutdownAction) -> Vec<DeviceId> {
     devices.reverse();
     trace(b"power-devices", devices.len() as u64, 0);
     devices
+}
+
+/// Tell every device that `list` names when the step begins.
+unsafe fn notify_listed(
+    owner: &mut Owner,
+    list: impl Fn() -> Vec<DeviceId>,
+    told: Told,
+) -> bool {
+    if owner.listed.is_none() {
+        owner.listed = Some(list());
+    }
+    let finished = notify(owner, |owner| Some((owner.listed.as_mut()?.pop()?, told)));
+    if finished {
+        owner.listed = None;
+    }
+    finished
 }
 
 /// Tell every device that `next` names. True once all of them have answered.

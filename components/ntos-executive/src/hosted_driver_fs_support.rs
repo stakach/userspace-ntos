@@ -1,12 +1,50 @@
 //! Small routines file system drivers use on their own data: descriptor readers, short names,
-//! decompression, bitmap counts, request checks and the VPB lock.
+//! decompression, bit counts, local time, request checks and the VPB lock.
 
 use super::*;
 use nt_io_manager::irp_request_flags::is_operation_synchronous;
+use nt_kernel_exec::rtl_time;
 use nt_ntdll_layout::UnicodeString;
 use nt_rtl::dos8dot3::{generate_8dot3_name, GenerateNameContext};
 use nt_security::descriptor_memory as descriptor;
 use nt_security::raw_rtl::DescriptorAcl;
+
+fn time_zone_bias() -> i64 {
+    use nt_ntdll_layout::kuser;
+    // SAFETY: every driver domain maps the shared data page at this alias.
+    unsafe { kuser::mapped_time_zone_bias(kuser::KERNEL_ALIAS_VA as *const u8) }
+}
+
+unsafe extern "win64" fn local_time_to_system_time(local: *const i64, system: *mut i64) {
+    system.write_unaligned(rtl_time::local_time_to_system_time(local.read_unaligned(), time_zone_bias()));
+}
+
+unsafe extern "win64" fn system_time_to_local_time(system: *const i64, local: *mut i64) {
+    local.write_unaligned(rtl_time::system_time_to_local_time(system.read_unaligned(), time_zone_bias()));
+}
+
+/// `BOOLEAN RtlTimeFieldsToTime(PTIME_FIELDS, PLARGE_INTEGER)`.
+unsafe extern "win64" fn time_fields_to_time(fields: *const [i16; 8], time: *mut i64) -> u8 {
+    let [year, month, day, hour, minute, second, milliseconds, weekday] = fields.read_unaligned();
+    let fields = rtl_time::TimeFields {
+        year, month, day, hour, minute, second, milliseconds, weekday,
+    };
+    let Some(value) = rtl_time::time_fields_to_time(&fields) else {
+        return 0;
+    };
+    time.write_unaligned(value);
+    1
+}
+
+/// `CCHAR RtlFindLeastSignificantBit(ULONGLONG)`: -1 when no bit is set.
+extern "win64" fn find_least_significant_bit(set: u64) -> i8 {
+    if set == 0 { -1 } else { set.trailing_zeros() as i8 }
+}
+
+/// `SIZE_T MmSizeOfMdl(PVOID Base, SIZE_T Length)`.
+extern "win64" fn size_of_mdl(base: u64, length: u64) -> u64 {
+    nt_mdl::size_of_mdl(base, length)
+}
 
 unsafe extern "win64" fn get_owner(sd: *const u8, owner: *mut *mut u8, defaulted: *mut u8) -> u32 {
     descriptor::get_owner(sd, owner, defaulted)
@@ -142,6 +180,14 @@ unsafe extern "win64" fn can_file_be_truncated(pointers: u64, _new_size: u64) ->
 }
 
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind("ExLocalTimeToSystemTime", local_time_to_system_time as *const () as usize as u64);
+    reg.bind("ExSystemTimeToLocalTime", system_time_to_local_time as *const () as usize as u64);
+    reg.bind("RtlTimeFieldsToTime", time_fields_to_time as *const () as usize as u64);
+    reg.bind(
+        "RtlFindLeastSignificantBit",
+        find_least_significant_bit as *const () as usize as u64,
+    );
+    reg.bind("MmSizeOfMdl", size_of_mdl as *const () as usize as u64);
     reg.bind("RtlGetOwnerSecurityDescriptor", get_owner as *const () as usize as u64);
     reg.bind("RtlGetGroupSecurityDescriptor", get_group as *const () as usize as u64);
     reg.bind("RtlGetDaclSecurityDescriptor", get_dacl as *const () as usize as u64);

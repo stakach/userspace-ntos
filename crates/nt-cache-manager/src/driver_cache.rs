@@ -1,5 +1,6 @@
 //! The file cache of one driver domain: what `CcInitializeCacheMap`, `CcCopyRead`, `CcCopyWrite`,
-//! `CcFlushCache`, `CcPurgeCacheSection`, `CcSetFileSizes` and `CcUninitializeCacheMap` do.
+//! `CcZeroData`, `CcMdlRead`, `CcPrepareMdlWrite`, `CcFlushCache`, `CcPurgeCacheSection`,
+//! `CcSetFileSizes` and `CcUninitializeCacheMap` do.
 //!
 //! A stream is keyed by its `SECTION_OBJECT_POINTERS`, which every file object of the stream
 //! shares. Its data is held in views of [`VIEW_BYTES`]. Several threads of the driver use the
@@ -9,7 +10,7 @@
 //!
 //! Memory is bounded. A write that leaves more than half of the views with unwritten data writes
 //! its stream out before it returns, so there is always a view that can be given to another range
-//! or is about to be free.
+//! or is about to be free. Data handed out in place holds at most a quarter of the views.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -108,9 +109,25 @@ struct Stream {
     failed_writes: u32,
 }
 
+/// Cached data that its user reaches in place, until [`DriverCache::release`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub data: *mut u8,
+    pub length: u32,
+}
+
+/// Where a write takes its bytes from.
+#[derive(Clone, Copy)]
+enum Source {
+    Bytes(*const u8),
+    Zeros,
+}
+
 struct State {
     streams: BTreeMap<u64, Box<Stream>>,
     views: usize,
+    /// Pieces in their users' hands. No two pieces of one request share a view.
+    pieces: usize,
     dirty_views: usize,
     /// Flushes under way, also those that wait for their turn.
     flushes: usize,
@@ -160,6 +177,13 @@ enum Ready {
     WouldBlock,
 }
 
+enum WriteReady {
+    /// The write may go on; these of its pages hold nothing yet.
+    Fresh(u16),
+    Again,
+    WouldBlock,
+}
+
 impl State {
     fn stream(&mut self, key: u64) -> &mut Stream {
         self.streams.get_mut(&key).expect("an active stream stays")
@@ -186,6 +210,7 @@ impl<H: CacheHost> DriverCache<H> {
         let state = State {
             streams: BTreeMap::new(),
             views: 0,
+            pieces: 0,
             dirty_views: 0,
             flushes: 0,
             tick: 0,
@@ -388,12 +413,42 @@ impl<H: CacheHost> DriverCache<H> {
         wait: bool,
         through: bool,
     ) -> Result<bool, i32> {
+        let end = offset
+            .checked_add(length as u64)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        self.store(stream, offset, end, Source::Bytes(source), wait, through)
+    }
+
+    /// `CcZeroData` of a cached file: like a write of zeros. What lies beyond the end of the file
+    /// is zero anyway.
+    pub fn zero(
+        &self,
+        stream: u64,
+        start: u64,
+        end: u64,
+        wait: bool,
+        through: bool,
+    ) -> Result<bool, i32> {
+        // SAFETY: zeros are read from nowhere.
+        unsafe { self.store(stream, start, end, Source::Zeros, wait, through) }
+    }
+
+    unsafe fn store(
+        &self,
+        stream: u64,
+        offset: u64,
+        end: u64,
+        source: Source,
+        wait: bool,
+        through: bool,
+    ) -> Result<bool, i32> {
         self.with_stream(stream, || {
             let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
-            let end = offset
-                .checked_add(length as u64)
-                .filter(|end| *end <= size)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let end = match source {
+                Source::Zeros => end.min(size),
+                Source::Bytes(_) if end > size => return Err(STATUS_INVALID_PARAMETER),
+                Source::Bytes(_) => end,
+            };
             let mut at = offset;
             while at < end {
                 if !wait && self.state().dirty_views >= self.maximum_views / 2 {
@@ -401,29 +456,12 @@ impl<H: CacheHost> DriverCache<H> {
                 }
                 let index = at / VIEW_BYTES;
                 let stop = end.min((index + 1) * VIEW_BYTES);
-                // A page this write covers only in part keeps the rest of what the file holds.
-                let mut kept = 0;
-                if !at.is_multiple_of(PAGE_BYTES) {
-                    kept |= pages_in_view(index, at, at + 1);
-                }
-                if !stop.is_multiple_of(PAGE_BYTES) && stop < size {
-                    kept |= pages_in_view(index, stop - 1, stop);
-                }
-                match self.ready(stream, index, kept, wait)? {
-                    Ready::Yes => {}
-                    Ready::Again => continue,
-                    Ready::WouldBlock => return Ok(false),
-                }
+                let fresh = match self.ready_for_write(stream, at, stop, wait)? {
+                    WriteReady::Fresh(fresh) => fresh,
+                    WriteReady::Again => continue,
+                    WriteReady::WouldBlock => return Ok(false),
+                };
                 let pages = pages_in_view(index, at, stop);
-                let view = self.state().view(stream, index).expect("just made ready");
-                if pages & view.filling != 0 {
-                    if !wait {
-                        return Ok(false);
-                    }
-                    self.host.wait();
-                    continue;
-                }
-                let fresh = pages & !view.valid;
                 let view_data = self.enter(stream, index, fresh);
                 self.unlocked(|| {
                     let last_page = mask((stop - 1) as u32 % VIEW_BYTES as u32 / 4096, 16);
@@ -433,33 +471,178 @@ impl<H: CacheHost> DriverCache<H> {
                         let from = (stop - index * VIEW_BYTES) as usize;
                         view_data.add(from).write_bytes(0, tail as usize);
                     }
-                    let from = source.add((at - offset) as usize);
                     let to = view_data.add((at % VIEW_BYTES) as usize);
-                    from.copy_to_nonoverlapping(to, (stop - at) as usize);
+                    let count = (stop - at) as usize;
+                    match source {
+                        Source::Bytes(source) => source
+                            .add((at - offset) as usize)
+                            .copy_to_nonoverlapping(to, count),
+                        Source::Zeros => to.write_bytes(0, count),
+                    }
                 });
                 let view = self.leave(stream, index);
                 view.filling &= !fresh;
                 view.valid |= pages;
-                let dirty = view.dirty | pages;
-                self.state().set_dirty(stream, index, dirty);
-                let known = self.state().stream(stream);
-                known.written_to = known.written_to.max(stop as i64);
+                self.changed(stream, at, stop);
                 if fresh != 0 {
                     self.host.notify();
                 }
-                // The lock is still held, so whenever another thread looks and finds too many
-                // unwritten views, this flush is under way and the thread can wait for it.
-                if self.state().dirty_views > self.maximum_views / 2 {
-                    self.flush_range(stream, 0, u64::MAX).0?;
-                }
+                self.limit_dirty(stream)?;
                 at = stop;
             }
             if through {
                 self.flush_range(stream, offset, end).0?;
-            } else if length != 0 {
+            } else if offset < end {
                 self.host.schedule(false);
             }
             Ok(true)
+        })
+        .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+    }
+
+    /// `CcMdlRead`: the data of a range in place, up to the end of the file. It stays where it is
+    /// until every piece is given back.
+    pub fn pieces_to_read(&self, stream: u64, offset: u64, length: u32) -> Result<Vec<Piece>, i32> {
+        self.pieces(stream, offset, length, false)
+    }
+
+    /// `CcPrepareMdlWrite`: a range in place for the caller to fill. The file system has set a
+    /// file size that covers it. Pages the range covers as a whole
+    /// need not be read; they hold zeros or what the file holds.
+    pub fn pieces_to_write(
+        &self,
+        stream: u64,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<Piece>, i32> {
+        self.pieces(stream, offset, length, true)
+    }
+
+    fn pieces(
+        &self,
+        stream: u64,
+        offset: u64,
+        length: u32,
+        write: bool,
+    ) -> Result<Vec<Piece>, i32> {
+        let mut pieces = Vec::new();
+        let result = self.with_stream(stream, || {
+            // SAFETY: the lock is held at every use.
+            unsafe {
+                let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
+                let mut end = offset
+                    .checked_add(u64::from(length))
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+                if write && end > size {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                end = end.min(size);
+                if offset >= end {
+                    return Ok(());
+                }
+                let wanted = ((end - 1) / VIEW_BYTES - offset / VIEW_BYTES + 1) as usize;
+                if self.state().pieces + wanted > self.maximum_views / 4 {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                pieces
+                    .try_reserve_exact(wanted)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                // Counted now, so requests together never take more than their part.
+                self.state().pieces += wanted;
+                let mut at = offset;
+                while at < end {
+                    let index = at / VIEW_BYTES;
+                    let stop = end.min((index + 1) * VIEW_BYTES);
+                    let fresh = if write {
+                        self.ready_for_write(stream, at, stop, true)
+                    } else {
+                        self.ready(stream, index, pages_in_view(index, at, stop), true)
+                            .map(|ready| match ready {
+                                Ready::Yes => WriteReady::Fresh(0),
+                                _ => WriteReady::Again,
+                            })
+                    };
+                    let fresh = match fresh {
+                        Ok(WriteReady::Fresh(fresh)) => fresh,
+                        Ok(_) => continue,
+                        Err(status) => {
+                            self.state().pieces -= wanted - pieces.len();
+                            return Err(status);
+                        }
+                    };
+                    let data = self.enter(stream, index, fresh);
+                    if fresh != 0 {
+                        self.unlocked(|| {
+                            for page in (0..VIEW_PAGES).filter(|page| fresh & (1 << page) != 0) {
+                                data.add((u64::from(page) * PAGE_BYTES) as usize)
+                                    .write_bytes(0, PAGE_BYTES as usize);
+                            }
+                        });
+                        let view = self.state().view(stream, index).expect("in use");
+                        view.filling &= !fresh;
+                        view.valid |= fresh;
+                        self.host.notify();
+                    }
+                    pieces.push(Piece {
+                        data: data.add((at % VIEW_BYTES) as usize),
+                        length: (stop - at) as u32,
+                    });
+                    at = stop;
+                }
+                Ok(())
+            }
+        });
+        match result.unwrap_or(Err(STATUS_INVALID_PARAMETER)) {
+            Ok(()) => Ok(pieces),
+            Err(status) => {
+                if !pieces.is_empty() {
+                    self.release(stream, pieces, false, false)
+                        .expect("clean pieces are not written");
+                }
+                Err(status)
+            }
+        }
+    }
+
+    /// `CcMdlReadComplete`, and with `written` `CcMdlWriteComplete`: the caller is done with
+    /// pieces of `stream`. It takes them one after the other with the lock held.
+    pub fn release(
+        &self,
+        stream: u64,
+        pieces: impl IntoIterator<Item = Piece>,
+        written: bool,
+        through: bool,
+    ) -> Result<(), i32> {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held at every use.
+            unsafe {
+                let mut range = (u64::MAX, 0_u64);
+                for piece in pieces {
+                    let address = piece.data as u64;
+                    let holds = |view: &&View| {
+                        (view.data as u64..view.data as u64 + VIEW_BYTES).contains(&address)
+                    };
+                    let view = self.state().stream(stream).views.iter().find(holds);
+                    let view = view.expect("a view in use stays");
+                    let start = view.index * VIEW_BYTES + (address - view.data as u64);
+                    let end = start + u64::from(piece.length);
+                    range = (range.0.min(start), range.1.max(end));
+                    self.leave(stream, start / VIEW_BYTES);
+                    self.state().pieces -= 1;
+                    if written {
+                        self.changed(stream, start, end);
+                    }
+                }
+                if !written || range.1 == 0 {
+                    return Ok(());
+                }
+                if through {
+                    self.flush_range(stream, range.0, range.1).0?;
+                } else {
+                    self.host.schedule(false);
+                }
+                self.limit_dirty(stream)
+            }
         })
         .unwrap_or(Err(STATUS_INVALID_PARAMETER))
     }
@@ -630,6 +813,61 @@ impl<H: CacheHost> DriverCache<H> {
             self.host.notify();
             result.map(|()| Ready::Again)
         }
+    }
+
+    /// Make the view of `at..stop` ready for a write. A page the write covers only in part keeps
+    /// the rest of what the file holds.
+    fn ready_for_write(&self, key: u64, at: u64, stop: u64, wait: bool) -> Result<WriteReady, i32> {
+        let index = at / VIEW_BYTES;
+        let pages = pages_in_view(index, at, stop);
+        // SAFETY: the lock is held; no borrow is kept across the calls that give it up.
+        unsafe {
+            let size = self.state().stream(key).sizes.file_size.max(0) as u64;
+            let mut kept = 0;
+            if !at.is_multiple_of(PAGE_BYTES) {
+                kept |= pages_in_view(index, at, at + 1);
+            }
+            if !stop.is_multiple_of(PAGE_BYTES) && stop < size {
+                kept |= pages_in_view(index, stop - 1, stop);
+            }
+            match self.ready(key, index, kept, wait)? {
+                Ready::Yes => {}
+                Ready::Again => return Ok(WriteReady::Again),
+                Ready::WouldBlock => return Ok(WriteReady::WouldBlock),
+            }
+            let view = self.state().view(key, index).expect("just made ready");
+            if pages & view.filling == 0 {
+                return Ok(WriteReady::Fresh(pages & !view.valid));
+            }
+            if !wait {
+                return Ok(WriteReady::WouldBlock);
+            }
+            self.host.wait();
+            Ok(WriteReady::Again)
+        }
+    }
+
+    /// `start..end`, inside one view, holds data that the file does not have yet.
+    unsafe fn changed(&self, key: u64, start: u64, end: u64) {
+        let index = start / VIEW_BYTES;
+        let view = self
+            .state()
+            .view(key, index)
+            .expect("a view just used stays");
+        let dirty = view.dirty | pages_in_view(index, start, end);
+        self.state().set_dirty(key, index, dirty);
+        let known = self.state().stream(key);
+        known.written_to = known.written_to.max(end as i64);
+    }
+
+    /// The lock is still held after a view became dirty, so whenever another thread looks and
+    /// finds too many unwritten views, this flush is under way and the thread can wait for it.
+    fn limit_dirty(&self, key: u64) -> Result<(), i32> {
+        // SAFETY: the lock is held.
+        if unsafe { self.state() }.dirty_views > self.maximum_views / 2 {
+            self.flush_range(key, 0, u64::MAX).0?;
+        }
+        Ok(())
     }
 
     fn add_view(&self, key: u64, index: u64, wait: bool) -> Result<Ready, i32> {

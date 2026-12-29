@@ -56,7 +56,7 @@ fn driver_built_transfers_forward_their_own_irp_flags() {
     // forwards of IRPs a driver built or passes down to the canonical request.
     assert!(READ_CAPTURE.contains("StackFlags::from_bits_retain(initial_stack.flags), initial_irp.flags,"));
     assert!(WRITE_CAPTURE.contains("StackFlags::from_bits_retain(initial_stack.flags), initial_irp.flags,"));
-    assert!(DEVICE_FORWARD.contains("read.request_flags,"));
+    assert!(DEVICE_FORWARD.contains("transfer.request_flags,"));
 }
 
 const PROVIDER_SECTIONS: &str = include_str!("../../../components/ntos-executive/src/provider_mm_section_objects.rs");

@@ -166,7 +166,7 @@ fn build_dispatch_request(
             0,
             u32::try_from(ctx.system_buffer.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?,
             0,
-            p.desired_access.bits(),
+            p.driver_desired_access(),
             p.share_access.bits(),
             p.create_disposition,
             p.create_options.bits(),

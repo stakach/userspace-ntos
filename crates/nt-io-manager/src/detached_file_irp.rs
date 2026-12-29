@@ -552,6 +552,7 @@ fn validate_buffers(
             && !matches!(
                 request.parameters,
                 IoParameters::Read(_)
+                    | IoParameters::Write(_)
                     | IoParameters::DeviceControl(_)
                     | IoParameters::InternalDeviceControl(_)
                     | IoParameters::Scsi(_)
@@ -597,18 +598,22 @@ impl<P: ObjectManagerPort> IoManager<P> {
         self.prepare_external_file_irp_owned_with_start(request, buffers, false)
     }
 
-    /// Prepare a File-less kernel READ at the exact authenticated Device, without
-    /// selecting an attached device above it. The native caller retains the source
-    /// IRP, output buffer, completion event and IOSB through provider acknowledgement.
-    pub fn prepare_external_read_irp_owned_at_device(
+    /// Prepare a File-less kernel READ, WRITE, FLUSH or SHUTDOWN at the exact authenticated
+    /// Device, without selecting an attached device above it. The native caller retains the source
+    /// IRP, data buffer, completion event and IOSB through provider acknowledgement.
+    pub fn prepare_external_transfer_irp_owned_at_device(
         &mut self,
         request: ExternalFileIrpRequest,
         buffers: ExternalFileIrpBuffers,
     ) -> Result<PreparedExternalFileIrp, NtStatus> {
         if request.file_id.is_some()
-            || !matches!((&request.parameters, request.major),
+            || !match (&request.parameters, request.major) {
                 (IoParameters::Read(parameters), major::IRP_MJ_READ)
-                    if parameters.length != 0)
+                | (IoParameters::Write(parameters), major::IRP_MJ_WRITE) => parameters.length != 0,
+                (IoParameters::FlushBuffers, major::IRP_MJ_FLUSH_BUFFERS)
+                | (IoParameters::Shutdown, major::IRP_MJ_SHUTDOWN) => true,
+                _ => false,
+            }
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -659,7 +664,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
         mut exact_device: bool,
     ) -> Result<PreparedExternalFileIrp, NtStatus> {
         if !exact_device && (matches!(request.parameters, IoParameters::Scsi(_))
-            || request.file_id.is_none() && matches!(request.parameters, IoParameters::Read(_)))
+            || request.file_id.is_none()
+                && matches!(request.parameters, IoParameters::Read(_) | IoParameters::Write(_)))
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }

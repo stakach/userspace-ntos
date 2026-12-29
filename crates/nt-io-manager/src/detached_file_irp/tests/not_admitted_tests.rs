@@ -68,7 +68,7 @@ fn every_request_a_caller_makes_on_an_open_file_may_wait_for_a_lane() {
         assert!(ExternalFileIrpDispatchPolicy::for_file_request(major).targets_open_file(),
             "major {major:#x} is refused when its driver is busy");
     }
-    for policy in [ExternalFileIrpDispatchPolicy::ReadAtDevice,
+    for policy in [ExternalFileIrpDispatchPolicy::TransferAtDevice,
         ExternalFileIrpDispatchPolicy::DeviceControlAtDevice,
         ExternalFileIrpDispatchPolicy::BufferedDeviceControlAtDevice,
         ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice,

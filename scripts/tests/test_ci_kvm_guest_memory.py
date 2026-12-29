@@ -14,6 +14,7 @@ class GuestMemoryTests(unittest.TestCase):
         state = lambda index, failures: types.SimpleNamespace(index=index, failures=failures)
         self.assertFalse(interaction_failed(None, 8))
         self.assertFalse(interaction_failed(state(8, 0), 8))
+        self.assertTrue(interaction_failed(state(8, 0), 8, end_missing=True), "it never shut down")
         self.assertTrue(interaction_failed(state(1, 1), 8))
         self.assertTrue(interaction_failed(state(0, 0), 8), "a boot that stops early")
 

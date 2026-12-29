@@ -2,12 +2,12 @@
 //! domain; this gives it memory, a lock, paging requests and a lazy writer.
 
 use super::hosted_driver_file_request::FileRequest;
+use super::hosted_driver_cache_mdl as mdl;
 use super::*;
 use alloc::vec::Vec;
 use nt_cache_manager::driver_cache::{
     CacheHost, CcFileSizes, DriverCache, LazyWriteOwner, VIEW_BYTES,
 };
-use nt_fsrtl::copy_read::{self, CopyRead, FcbHeader};
 use nt_io_manager::irp_request_flags::{
     IRP_NOCACHE, IRP_PAGING_IO, IRP_SYNCHRONOUS_API, IRP_SYNCHRONOUS_PAGING_IO,
 };
@@ -16,19 +16,13 @@ use nt_io_manager::irp_request_flags::{
 const MAXIMUM_VIEWS: usize = (FSD_POOL_FRAMES * 0x1000 / 4 / VIEW_BYTES) as usize;
 const LAZY_WRITE_DELAY_100NS: i64 = 10_000_000;
 
-const FILE_FS_CONTEXT: u64 = 0x18;
 const FILE_SECTION_OBJECT_POINTER: u64 = 0x28;
 const FILE_PRIVATE_CACHE_MAP: u64 = 0x30;
-const FILE_FLAGS: u64 = 0x50;
-const FILE_CURRENT_BYTE_OFFSET: u64 = 0x68;
+pub(super) const FILE_FLAGS: u64 = 0x50;
 const FO_WRITE_THROUGH: u32 = 0x0000_0010;
-const FO_FILE_FAST_IO_READ: u32 = 0x0008_0000;
 const SECTION_SHARED_CACHE_MAP: u64 = 0x08;
 const UNINITIALIZE_EVENT: u64 = 0x08;
-const DRIVER_OBJECT_FAST_IO_DISPATCH: u64 = 0x50;
-const FAST_IO_CHECK_IF_POSSIBLE: u64 = 0x08;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
-const FSRTL_FAST_IO_TOP_LEVEL_IRP: u64 = 4;
 
 /// A thread that waits for the cache, on its own stack.
 struct Waiter {
@@ -36,7 +30,7 @@ struct Waiter {
     next: *mut Waiter,
 }
 
-struct Host {
+pub(super) struct Host {
     mutex: [u64; 7], // FAST_MUTEX
     timer: [u64; 8],
     dpc: [u64; 8],
@@ -46,7 +40,7 @@ struct Host {
     work_queued: AtomicBool,
 }
 
-type Cache = DriverCache<Host>;
+pub(super) type Cache = DriverCache<Host>;
 
 const _: () = assert!(nt_kernel_exec::executive_sync::fast_mutex_layout::SIZE_OF <= 56);
 const _: () = assert!(KDPC_SIZE <= 64);
@@ -230,7 +224,7 @@ fn cell() -> &'static AtomicU64 {
 }
 
 /// This domain's cache, once a file system has used it.
-fn existing() -> Option<&'static Cache> {
+pub(super) fn existing() -> Option<&'static Cache> {
     let cache = cell().load(Ordering::Acquire) as *const Cache;
     // SAFETY: the cell holds zero or a cache that is never freed.
     unsafe { cache.as_ref() }
@@ -287,15 +281,20 @@ extern "win64" fn run_lazy_write(_context: u64) {
     }
 }
 
-unsafe fn stream_of(file: u64) -> u64 {
+pub(super) unsafe fn stream_of(file: u64) -> u64 {
     read_unaligned((file + FILE_SECTION_OBJECT_POINTER) as *const u64)
 }
 
-unsafe fn is_cached(file: u64) -> bool {
+pub(super) unsafe fn is_cached(file: u64) -> bool {
     read_unaligned((file + FILE_PRIVATE_CACHE_MAP) as *const u64) != 0
 }
 
-unsafe fn offset_at(offset: u64) -> Result<u64, i32> {
+/// `FO_WRITE_THROUGH`.
+pub(super) unsafe fn writes_through(file: u64) -> bool {
+    read_unaligned((file + FILE_FLAGS) as *const u32) & FO_WRITE_THROUGH != 0
+}
+
+pub(super) unsafe fn offset_at(offset: u64) -> Result<u64, i32> {
     u64::try_from(read_unaligned(offset as *const i64)).map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
@@ -322,6 +321,20 @@ pub(super) unsafe extern "win64" fn raising_call_step(
         }
         Some(&"IoCreateStreamFileObject") => {
             hosted_driver_stream_file::create(argument(0), argument(1))
+        }
+        Some(&"CcMdlRead") => {
+            mdl::read(argument(0), argument(1), argument(2) as u32, argument(3), argument(4))
+                .map(|()| 0)
+        }
+        Some(&"CcPrepareMdlWrite") => {
+            mdl::prepare_write(argument(0), argument(1), argument(2) as u32, argument(3), argument(4))
+                .map(|()| 0)
+        }
+        Some(&"CcMdlWriteComplete") => {
+            mdl::write_complete(argument(0), argument(2)).map(|()| 0)
+        }
+        Some(&"CcZeroData") => {
+            zero_data(argument(0), argument(1), argument(2), argument(3) as u8 != 0).map(u64::from)
         }
         _ => Err(STATUS_NOT_IMPLEMENTED),
     };
@@ -356,7 +369,7 @@ unsafe fn initialize_cache_map(file: u64, sizes: u64, callbacks: u64, context: u
 
 /// `BOOLEAN CcCopyRead(PFILE_OBJECT, PLARGE_INTEGER, ULONG Length, BOOLEAN Wait, PVOID Buffer,
 /// PIO_STATUS_BLOCK)`.
-unsafe fn copy_read_export(
+pub(super) unsafe fn copy_read_export(
     file: u64, offset: u64, length: u32, wait: bool, buffer: u64, iosb: u64,
 ) -> Result<bool, i32> {
     let cache = existing().ok_or(STATUS_INVALID_PARAMETER)?;
@@ -369,22 +382,49 @@ unsafe fn copy_read_export(
 }
 
 /// `BOOLEAN CcCopyWrite(PFILE_OBJECT, PLARGE_INTEGER, ULONG Length, BOOLEAN Wait, PVOID Buffer)`.
-unsafe fn copy_write_export(
+pub(super) unsafe fn copy_write_export(
     file: u64, offset: u64, length: u32, wait: bool, buffer: u64,
 ) -> Result<bool, i32> {
     let cache = existing().ok_or(STATUS_INVALID_PARAMETER)?;
-    let through = read_unaligned((file + FILE_FLAGS) as *const u32) & FO_WRITE_THROUGH != 0;
     let offset = offset_at(offset)?;
+    let through = writes_through(file);
     cache.write(stream_of(file), offset, buffer as *const u8, length as usize, wait, through)
 }
 
-unsafe fn complete(iosb: u64, status: i32, information: u64) {
+/// `BOOLEAN CcZeroData(PFILE_OBJECT, PLARGE_INTEGER StartOffset, PLARGE_INTEGER EndOffset,
+/// BOOLEAN Wait)`. A file that is not cached is zeroed on its volume.
+pub(super) unsafe fn zero_data(file: u64, start: u64, end: u64, wait: bool) -> Result<bool, i32> {
+    let (start, end) = (offset_at(start)?, offset_at(end)?);
+    if is_cached(file) {
+        let cache = existing().ok_or(STATUS_INVALID_PARAMETER)?;
+        return cache.zero(stream_of(file), start, end, wait, writes_through(file));
+    }
+    if !wait {
+        return Ok(false);
+    }
+    let zeros = pool_alloc_zeroed(VIEW_BYTES);
+    if zeros == 0 {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let mut result = Ok(());
+    let mut at = start;
+    while at < end && result.is_ok() {
+        let length = (end - at).min(VIEW_BYTES) as u32;
+        let parameters = WdmIoStackParameters::Write { length, key: 0, byte_offset: at };
+        result = page(file, major::IRP_MJ_WRITE, parameters, zeros, length).map(|_| ());
+        at += u64::from(length);
+    }
+    pool_free(zeros);
+    result.map(|()| true)
+}
+
+pub(super) unsafe fn complete(iosb: u64, status: i32, information: u64) {
     write_unaligned(iosb as *mut u64, u64::from(status as u32));
     write_unaligned((iosb + 8) as *mut u64, information);
 }
 
 /// `BOOLEAN CcCanIWrite(PFILE_OBJECT, ULONG BytesToWrite, BOOLEAN Wait, UCHAR Retrying)`.
-extern "win64" fn can_i_write(_file: u64, bytes: u32, wait: u8, _retrying: u8) -> u8 {
+pub(super) extern "win64" fn can_i_write(_file: u64, bytes: u32, wait: u8, _retrying: u8) -> u8 {
     existing().is_none_or(|cache| cache.can_write(u64::from(bytes), wait != 0)).into()
 }
 
@@ -451,78 +491,6 @@ unsafe extern "win64" fn uninitialize_cache_map(file: u64, truncate: u64, event:
     had_map.into()
 }
 
-/// `BOOLEAN FsRtlCopyRead(PFILE_OBJECT, PLARGE_INTEGER, ULONG Length, BOOLEAN Wait, ULONG LockKey,
-/// PVOID Buffer, PIO_STATUS_BLOCK, PDEVICE_OBJECT)`.
-unsafe extern "win64" fn fsrtl_copy_read(
-    file: u64, offset: u64, length: u32, wait: u8, lock_key: u32, buffer: u64, iosb: u64,
-    device: u64,
-) -> u8 {
-    if length == 0 {
-        complete(iosb, STATUS_SUCCESS, 0);
-        return 1;
-    }
-    let start = read_unaligned(offset as *const i64);
-    if start < 0 || start.checked_add(i64::from(length)).is_none() {
-        complete(iosb, STATUS_INVALID_PARAMETER, 0);
-        return 0;
-    }
-    let context = read_unaligned((file + FILE_FS_CONTEXT) as *const u64) as *const u8;
-    let resource = FcbHeader::read(context).resource;
-    hosted_driver_apc_region::enter_critical_region();
-    if hosted_driver_resource::acquire_shared(resource, wait) == 0 {
-        hosted_driver_apc_region::leave_critical_region();
-        return 0;
-    }
-    let header = FcbHeader::read(context);
-    let cached = is_cached(file);
-    let allowed = !(cached && header.must_ask())
-        || ask_file_system(file, offset, length, lock_key, iosb, device);
-    let plan = if allowed {
-        copy_read::plan(&header, cached, start, length)
-    } else {
-        CopyRead::Refused
-    };
-    let done = match plan {
-        CopyRead::Refused => false,
-        CopyRead::EndOfFile => {
-            complete(iosb, copy_read::STATUS_END_OF_FILE, 0);
-            true
-        }
-        CopyRead::Copy(length) => {
-            let outer = hosted_driver_top_level_irp::get();
-            hosted_driver_top_level_irp::set(FSRTL_FAST_IO_TOP_LEVEL_IRP);
-            let copied = copy_read_export(file, offset, length, wait != 0, buffer, iosb);
-            hosted_driver_top_level_irp::set(outer);
-            if copied == Ok(true) {
-                let read = read_unaligned((iosb + 8) as *const u64) as i64;
-                write_unaligned((file + FILE_CURRENT_BYTE_OFFSET) as *mut i64, start + read);
-                let flags = &*((file + FILE_FLAGS) as *const AtomicU32);
-                flags.fetch_or(FO_FILE_FAST_IO_READ, Ordering::Relaxed);
-            }
-            // A failed read is repeated as a request, which reports the failure.
-            copied == Ok(true)
-        }
-    };
-    hosted_driver_resource::release(resource);
-    hosted_driver_apc_region::leave_critical_region();
-    done.into()
-}
-
-/// `FastIoCheckIfPossible` of the file system.
-unsafe fn ask_file_system(
-    file: u64, offset: u64, length: u32, lock_key: u32, iosb: u64, device: u64,
-) -> bool {
-    let driver = read_unaligned((device + 0x08) as *const u64);
-    let table = read_unaligned((driver + DRIVER_OBJECT_FAST_IO_DISPATCH) as *const u64);
-    if table == 0 {
-        return false;
-    }
-    let check = read_unaligned((table + FAST_IO_CHECK_IF_POSSIBLE) as *const u64);
-    let arguments =
-        [file, offset, u64::from(length), 1, u64::from(lock_key), 1, iosb, device];
-    check != 0 && call_hosted_pe(check, &arguments) as u8 != 0
-}
-
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("CcCanIWrite", can_i_write as *const () as usize as u64);
     reg.bind("CcFlushCache", flush_cache as *const () as usize as u64);
@@ -533,5 +501,4 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
         set_read_ahead_granularity as *const () as usize as u64,
     );
     reg.bind("CcUninitializeCacheMap", uninitialize_cache_map as *const () as usize as u64);
-    reg.bind("FsRtlCopyRead", fsrtl_copy_read as *const () as usize as u64);
 }
