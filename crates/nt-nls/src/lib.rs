@@ -7,9 +7,13 @@
 #![no_std]
 
 pub mod locale;
+pub mod oem;
 
 /// Default ANSI code page used during the current NT bootstrap.
 pub const ANSI_CODE_PAGE: u16 = 1252;
+
+/// Default OEM code page used during the current NT bootstrap.
+pub const OEM_CODE_PAGE: u16 = 437;
 
 /// `MAXIMUM_LEADBYTES` from the native NLS code-page header.
 pub const MAXIMUM_LEADBYTES: usize = 12;

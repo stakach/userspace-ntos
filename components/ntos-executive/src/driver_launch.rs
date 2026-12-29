@@ -36,6 +36,8 @@ pub(crate) mod hosted_bus_interface;
 pub(crate) mod hosted_driver_frame_capture;
 #[path = "hosted_source_retirement.rs"]
 mod hosted_source_retirement;
+#[path = "hosted_driver_oem_exports.rs"]
+mod hosted_driver_oem_exports;
 #[path = "hosted_driver_preload.rs"]
 mod hosted_driver_preload;
 #[path = "hosted_driver_image_fetch.rs"]
@@ -6513,7 +6515,8 @@ fn fsd_data_export_addr(name: &str) -> Option<u64> {
         "PsThreadType" => hosted_driver_process_state::THREAD_TYPE_CELL_VA,
         "SeExports" => FSD_DATA_SE_EXPORTS_CELL_VA,
         "KeLoaderBlock" => FSD_DATA_KE_LOADER_BLOCK_CELL_VA,
-        _ => return hosted_driver_transactions::data_export(name),
+        _ => return hosted_driver_transactions::data_export(name)
+            .or_else(|| hosted_driver_oem_exports::data_export(name)),
     })
 }
 
@@ -39243,6 +39246,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("RtlTimeToTimeFields", crate::ntoskrnl_shared::s_rtl_time_to_time_fields as *const () as usize as u64);
     crate::rtl_avl_exports::bind_rtl_avl_exports(reg);
     crate::rtl_generic_table_exports::bind(reg);
+    hosted_driver_oem_exports::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);
     reg.bind(
         "RtlCopyUnicodeString",
@@ -45875,9 +45879,11 @@ unsafe fn load_driver_reserved(
             .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     }
     initialize_hosted_driver_data_exports(win.data_va);
-    if !crate::hosted_driver_nls_exports::publish_validated_page(
+    hosted_driver_oem_exports::initialize_data_cells(win.data_va);
+    if !crate::hosted_driver_nls_exports::publish_validated_pages(
         win.data_va,
         NLS_ANSI_SIZE.load(Ordering::Acquire) as usize,
+        NLS_OEM_SIZE.load(Ordering::Acquire) as usize,
     ) {
         return Err(nt_status::NtStatus::INVALID_IMAGE_FORMAT);
     }
@@ -46660,6 +46666,14 @@ unsafe fn spawn_fsd_component(
             count: NLS_ANSI_FRAMES,
             rights: Rights::Uniform(RO_NX),
             pts: 1,
+        },
+        // The same page table.
+        Region {
+            source: FrameSource::Alias(NLS_OEM_START.load(Ordering::Acquire)),
+            base_va: NLS_OEM_VADDR,
+            count: NLS_OEM_FRAMES,
+            rights: Rights::Uniform(RO_NX),
+            pts: 0,
         },
     ];
     let d = ComponentDescriptor {

@@ -7,7 +7,7 @@
 
 use core::ptr::{read_unaligned, read_volatile, write_unaligned};
 use nt_compat_exports::DriverExportRegistry;
-use nt_nls::ValidatedAnsiSbcs;
+use nt_nls::{oem::OemSbcs, ValidatedAnsiSbcs, OEM_CODE_PAGE};
 
 const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
@@ -23,20 +23,28 @@ pub(crate) const FSD_NLS_STATE_OFFSET: u64 = 0xA00;
 struct NlsState {
     magic: u32,
     ansi_size: u32,
+    oem_size: u32,
 }
 
 pub(crate) const FSD_NLS_STATE_BYTES: u64 = core::mem::size_of::<NlsState>() as u64;
 
-/// Validate the installed ANSI image and publish its size to one suspended driver's DATA frame.
+/// Validate the installed ANSI and OEM images and publish their sizes to one suspended driver's DATA frame.
 ///
-/// `exec_data_va` is the executive-side alias for this particular driver. `ansi_size` must be the
-/// actual byte count reported by the storage host, not the mapped frame capacity. Publication is
+/// `exec_data_va` is the executive-side alias for this particular driver. The sizes must be the
+/// actual byte counts reported by the storage host, not the mapped frame capacity. Publication is
 /// complete before that driver's TCB can run.
 ///
 /// # Safety
 /// The DATA alias and installed NLS frames must be mapped in the executive, and no producer may
 /// mutate the NLS image after validation. The destination DATA range is owned by this driver.
-pub(crate) unsafe fn publish_validated_page(exec_data_va: u64, ansi_size: usize) -> bool {
+pub(crate) unsafe fn publish_validated_pages(
+    exec_data_va: u64,
+    ansi_size: usize,
+    oem_size: usize,
+) -> bool {
+    if oem_words(oem_size).and_then(|words| OemSbcs::from_words(words, OEM_CODE_PAGE)).is_none() {
+        return false;
+    }
     if ansi_size == 0
         || ansi_size & 1 != 0
         || ansi_size as u64 > crate::NLS_ANSI_FRAMES * 0x1000
@@ -56,10 +64,28 @@ pub(crate) unsafe fn publish_validated_page(exec_data_va: u64, ansi_size: usize)
             NlsState {
                 magic: STATE_MAGIC,
                 ansi_size: ansi_size as u32,
+                oem_size: oem_size as u32,
             },
         );
     }
     true
+}
+
+/// The mapped OEM image, when `size` can be the length of one.
+unsafe fn oem_words(size: usize) -> Option<&'static [u16]> {
+    (size != 0 && size & 1 == 0 && size as u64 <= crate::NLS_OEM_FRAMES * 0x1000)
+        .then(|| unsafe { core::slice::from_raw_parts(crate::NLS_OEM_VADDR as *const u16, size / 2) })
+}
+
+/// The OEM page, checked again as in [`ansi_page`].
+pub(crate) unsafe fn oem_page() -> OemSbcs<'static> {
+    let state = unsafe {
+        read_unaligned((crate::driver_launch::FSD_DATA_VADDR + FSD_NLS_STATE_OFFSET) as *const NlsState)
+    };
+    assert!(state.magic == STATE_MAGIC, "hosted driver OEM page was not published");
+    unsafe { oem_words(state.oem_size as usize) }
+        .and_then(|words| OemSbcs::from_words(words, OEM_CODE_PAGE))
+        .expect("hosted driver OEM page changed after publication")
 }
 
 /// Reconstruct a checked view from the descriptor in this driver's DATA frames. Rechecking the
