@@ -10,6 +10,8 @@
 //! Word: `owner | HELD | WAITERS`. `owner` is a nonzero 8-aligned lane token (an in-stack queued
 //! handle, or the lane's identity) kept for contention diagnostics and exact release.
 
+use alloc::collections::TryReserveError;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const HELD: u64 = 1;
@@ -95,16 +97,28 @@ pub const fn dpc_may_start(held: u64) -> bool {
     held == 0
 }
 
-/// The domain whose held spin locks keep a DPC of `owner` queued, with its count. The DPC runs in
-/// its own domain and in every domain it `enters` through a callback, so a lock held in any of
-/// them would leave it spinning on a stopped lane.
-pub fn dpc_fence<D: Copy + PartialEq>(
+/// Every domain that a DPC of `owner` can run in: its own, each domain that code there `enters`
+/// (from, to) by a call or a callback, and so on from there. A lock held in any of them would
+/// leave the DPC waiting for a stopped lane.
+pub fn dpc_reach<D: Copy + PartialEq>(
     owner: D,
-    enters: impl Fn(D) -> bool,
-    held: impl IntoIterator<Item = (D, u64)>,
-) -> Option<(D, u64)> {
-    held.into_iter()
-        .find(|&(domain, count)| !dpc_may_start(count) && (domain == owner || enters(domain)))
+    domains: impl Iterator<Item = D> + Clone,
+    enters: impl Fn(D, D) -> bool,
+) -> Result<Vec<D>, TryReserveError> {
+    let mut reached = Vec::new();
+    reached.try_reserve(1)?;
+    reached.push(owner);
+    let mut next = 0;
+    while let Some(&from) = reached.get(next) {
+        next += 1;
+        for to in domains.clone() {
+            if !reached.contains(&to) && enters(from, to) {
+                reached.try_reserve(1)?;
+                reached.push(to);
+            }
+        }
+    }
+    Ok(reached)
 }
 
 /// One acquisition of a hosted spin lock by any lane of the domain.

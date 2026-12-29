@@ -44,7 +44,7 @@ fn a_dpc_is_admitted_only_when_no_lane_holds_the_device_reply_lock() {
         .filter(|(f, _)| f == file)
         .flat_map(|(_, calls)| calls.iter().map(|(_, callee)| callee.clone()))
         .collect::<Vec<_>>();
-    assert!(calls("hosted_irq_broker.rs", "dispatch_next_dpc").iter()
+    assert!(calls("hosted_dpc_fence.rs", "may_start").iter()
         .any(|call| call == "hosted_device_reply_dpc_may_start"),
         "no DPC starts over a device-reply holder");
     assert!(calls("hosted_device_reply_lock.rs", "dpc_may_start").iter()

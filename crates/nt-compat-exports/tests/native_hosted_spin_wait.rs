@@ -35,7 +35,7 @@ fn a_dpc_is_not_started_while_its_domain_holds_a_spin_lock() {
     const BROKER: &str =
         include_str!("../../../components/ntos-executive/src/hosted_irq_broker.rs");
     let dispatch = BROKER.split("unsafe fn dispatch_next_dpc(").nth(1).expect("DPC dispatch");
-    let gate = dispatch.find("hosted_domain_dpc_may_start(owner.domain_id, owner.domain_cookie)")
+    let gate = dispatch.find("hosted_dpc_fence::may_start(")
         .expect("the DPC pass checks what the domain holds");
     let begin = dispatch.find("root_begin_transaction(").expect("transaction begin");
     assert!(gate < begin, "the refusal happens before the DPC lane is entered");
@@ -63,8 +63,7 @@ fn every_hosted_spin_lock_family_counts_what_the_domain_holds() {
     let cancel = &cancel[..cancel.find("static WDM_FORWARD_CALL_TRACE_COUNT").unwrap()];
     assert!(cancel.contains("note_acquired()") && cancel.contains("note_released("),
         "the cancel spin lock is counted too");
-    let gate = launch.split("unsafe fn hosted_domain_dpc_may_start(").nth(1).unwrap();
-    assert!(gate[..gate.find("\n}\n").unwrap()].contains("SH_HOSTED_SPIN_LOCKS_HELD"),
+    assert!(native("hosted_dpc_fence.rs").contains("SH_HOSTED_SPIN_LOCKS_HELD"),
         "the DPC gate reads the held count, not an IRQL byte");
 }
 
@@ -73,10 +72,8 @@ fn every_hosted_spin_lock_family_counts_what_the_domain_holds() {
 // port's DPC can enter.
 #[test]
 fn the_dpc_gate_counts_the_class_domains_its_callbacks_enter() {
-    let launch = native("driver_launch.rs");
-    let gate = launch.split("unsafe fn hosted_domain_dpc_may_start(").nth(1).unwrap();
-    let gate = &gate[..gate.find("\n}\n").unwrap()];
-    assert!(gate.contains("hosted_class_callback_thunk::class_domains_entered_by(port)"),
+    let gate = native("hosted_dpc_fence.rs");
+    assert!(gate.contains("hosted_class_callback_thunk::class_domains_entered_by(from)"),
         "a class domain bound to the port's DPC fences it");
     let thunk = native("hosted_class_callback_thunk.rs");
     let entered = thunk.split("fn class_domains_entered_by(").nth(1).unwrap();
@@ -92,11 +89,33 @@ fn the_dpc_gate_counts_the_drivers_its_provider_calls_back() {
         let rest = launch.split(name).nth(1).unwrap_or_else(|| panic!("{name}")).to_owned();
         rest[..rest.find("\n}\n").unwrap()].to_owned()
     };
-    let gate = body("unsafe fn hosted_domain_dpc_may_start(");
-    assert!(gate.contains("hosted_provider_calls_back_into(port, domain)"));
+    let gate = native("hosted_dpc_fence.rs");
+    assert!(gate.contains("hosted_provider_calls_back_into(from, to)"));
     let entered = body("unsafe fn hosted_provider_calls_back_into(");
     for check in ["HostedProviderConstructionState::Published", "record.provider_domain == provider",
         "record.dependent_domain == dependent"] {
         assert!(entered.contains(check), "{check}");
+    }
+}
+
+// KVM 52411883237 (#1358): ndis.sys's DPC entered tcpip's receive handler, which waited for ever
+// for tcpip's pool lock. Root had stopped the holder, and only looked at the pool of the DPC's own
+// instance. Every lock a stopped thread can hold is looked at in every driver the DPC reaches.
+#[test]
+fn the_dpc_gate_looks_at_every_lock_of_every_driver_the_dpc_reaches() {
+    let gate = native("hosted_dpc_fence.rs");
+    let pools = gate.find("hosted_instance_pool_quiescent(").expect("pool locks");
+    let replies = gate.find("hosted_device_reply_dpc_may_start(").expect("device-reply locks");
+    let spins = gate.rfind("spin_locks_held(").expect("spin locks");
+    let reach = gate.find("dpc_reach(").expect("the drivers the DPC reaches");
+    assert!(reach < pools && pools < replies && pools < spins,
+        "letting a pool holder run can change the other locks, so they are read after it");
+    assert!(gate.contains("hosted_provider_domain_dependencies()"),
+        "a driver's DPC also calls the driver it imports from");
+    let broker = native("hosted_irq_broker.rs");
+    let dispatch = broker.split("unsafe fn dispatch_next_dpc(").nth(1).unwrap();
+    let dispatch = &dispatch[..dispatch.find("root_begin_transaction(").unwrap()];
+    for single in ["hosted_instance_pool_quiescent(", "hosted_device_reply_dpc_may_start("] {
+        assert!(!dispatch.contains(single), "{single} is only looked at for one driver");
     }
 }
