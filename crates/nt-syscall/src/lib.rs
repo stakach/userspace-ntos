@@ -270,6 +270,7 @@ pub enum NativeService {
     NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
     NtQueryIntervalProfile,
     NtQueryLicenseValue,
+    NtApphelpCacheControl,
     NtQuerySystemEnvironmentValue,
     NtSetSystemEnvironmentValue,
     NtSetLdtEntries,
@@ -581,6 +582,7 @@ impl NativeService {
             }
             NtQueryIntervalProfile => "NtQueryIntervalProfile",
             NtQueryLicenseValue => "NtQueryLicenseValue",
+            NtApphelpCacheControl => "NtApphelpCacheControl",
             NtQuerySystemEnvironmentValue => "NtQuerySystemEnvironmentValue",
             NtSetSystemEnvironmentValue => "NtSetSystemEnvironmentValue",
             NtSetLdtEntries => "NtSetLdtEntries",
@@ -780,6 +782,7 @@ impl NativeService {
         NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
         NativeService::NtQueryIntervalProfile,
         NativeService::NtQueryLicenseValue,
+        NativeService::NtApphelpCacheControl,
         NativeService::NtQuerySystemEnvironmentValue,
         NativeService::NtSetSystemEnvironmentValue,
         NativeService::NtSetLdtEntries,

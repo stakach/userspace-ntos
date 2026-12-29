@@ -62,7 +62,7 @@ fn a_create_admits_its_name_and_assigns_its_descriptor_before_the_file_is_read()
 fn a_name_taken_while_the_file_was_read_is_a_collision() {
     let reserve = method(IMAGE, "unsafe fn reserve_image_section(");
     let parent = position(&reserve, "parent.identity != name.parent_identity");
-    let taken = position(&reserve, "self.obj_child(name.parent, &name.leaf).is_some()");
+    let taken = position(&reserve, "self.obj_child_case(name.parent, &name.leaf, name.ignores_case).is_some()");
     let publish = position(&reserve, "self.publish_named_object(");
     assert!(parent < taken && taken < publish);
     assert!(!reserve.contains("self.obj_create("), "the name is published unchecked");

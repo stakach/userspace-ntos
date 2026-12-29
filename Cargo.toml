@@ -98,6 +98,7 @@ members = [
     "crates/nt-persistent-clock",
     "crates/nt-user-timer",
     "crates/nt-delay-execution",
+    "crates/nt-shim-cache",
     "crates/nt-thread-start",
     "crates/nt-rtl-work-item",
     "crates/nt-rtl-timer-wait",

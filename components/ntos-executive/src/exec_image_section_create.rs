@@ -297,7 +297,7 @@ impl ExecNtHandler {
             if parent.identity != name.parent_identity || parent.kind != OBJ_KIND_DIRECTORY {
                 return Err(STATUS_INVALID_HANDLE);
             }
-            if self.obj_child(name.parent, &name.leaf).is_some() {
+            if self.obj_child_case(name.parent, &name.leaf, name.ignores_case).is_some() {
                 return Err(STATUS_OBJECT_NAME_COLLISION);
             }
         }
@@ -385,6 +385,7 @@ impl ExecNtHandler {
             let place = NewObjectName {
                 parent: name.parent,
                 leaf: &name.leaf,
+                ignores_case: name.ignores_case,
                 parent_descriptor: Vec::new(),
             };
             let index = match self.publish_named_object(
