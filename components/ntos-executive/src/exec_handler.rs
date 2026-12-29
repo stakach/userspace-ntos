@@ -283,6 +283,11 @@ mod audit_alarm;
 mod registry_boot;
 #[path = "exec_license_value.rs"]
 mod license_value;
+#[path = "exec_system_hive_value_store.rs"]
+mod system_hive_value_store;
+#[path = "exec_shim_cache.rs"]
+mod shim_cache;
+pub(crate) use shim_cache::ShimCacheOwner;
 #[path = "exec_system_environment.rs"]
 mod system_environment;
 #[path = "exec_reserve_objects.rs"]
@@ -307,6 +312,8 @@ mod power_information;
 #[path = "exec_registry_change_notify.rs"]
 pub(crate) mod registry_change_notify;
 
+#[path = "exec_routed_file_query.rs"]
+mod routed_file_query;
 #[path = "exec_object_name_query.rs"]
 mod object_name_query;
 
@@ -4324,6 +4331,7 @@ impl ExecNtHandler {
         write_field!(desktop_observations, DesktopObservations::new());
         write_field!(token_store, token_store);
         write_field!(low_box_handles, LowBoxHandles::default());
+        write_field!(shim_cache, ShimCacheOwner::new());
         write_field!(job_token_policies, nt_security::JobTokenPolicyStore::new());
         write_field!(anonymous_logon_tokens, anonymous_logon_tokens);
         write_field!(overlay, nt_hive_core::RegistryOverlay::with_capacity(64).stamped_by(nt_system_time_100ns));
@@ -7507,43 +7515,7 @@ impl ExecNtHandler {
         let mut data = [0u8; 18];
         let len = utf16le_ascii_z(ascii, &mut data).ok_or(STATUS_INVALID_PARAMETER)?;
         if !user_profile {
-            let opened = unsafe { config_manager_open_system_hive_key(&path) }
-                .map_err(|status| status as u32)?;
-            let lease = opened.lease;
-            let current = (|| {
-                let information = unsafe { config_manager_query_leased_system_hive_key_information(lease) }
-                    .map_err(|status| status as u32)?;
-                let generation = crate::LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
-                if information.mount_generation != generation
-                    || nt_hive_core::canon_path(&information.path)
-                        != nt_hive_core::canon_path(&opened.physical_path)
-                {
-                    return Err(0xC000_022D);
-                }
-                let unchanged = match unsafe { config_manager_query_leased_system_hive_value(lease, value_name) } {
-                    Ok(value) => value.mount_generation == generation
-                        && value.value_type == REG_SZ && value.data == &data[..len],
-                    Err(status) if status as u32 == STATUS_OBJECT_NAME_NOT_FOUND => false,
-                    Err(status) => return Err(status as u32),
-                };
-                Ok((generation, information.path, unchanged))
-            })();
-            let (generation, physical_path, unchanged) = match current {
-                Ok(current) => current,
-                Err(status) => {
-                    let _ = unsafe { config_manager_retire_system_hive_key(lease) };
-                    return Err(status);
-                }
-            };
-            if unchanged {
-                unsafe { config_manager_retire_system_hive_key(lease) }
-                    .map_err(|status| status as u32)?;
-                return Ok(Some(generation));
-            }
-            unsafe { crate::registry_mutation_work::submit_hosted_system_locale(
-                self, lease, generation, &physical_path, value_name, &data[..len], locale_id,
-            ) }?;
-            return Ok(None);
+            return self.store_system_hive_value(&path, value_name, REG_SZ, &data[..len], Some(locale_id));
         }
         if self.mutable_registry_key_by_path(&path).is_none() {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -33365,6 +33337,9 @@ impl ExecNtHandler {
             NativeService::NtQueryIntervalProfile => unsafe { self.nt_query_interval_profile(args) },
             NativeService::NtSetIntervalProfile => unsafe { self.nt_set_interval_profile(args) },
             NativeService::NtQueryLicenseValue => unsafe { self.nt_query_license_value(args) },
+            NativeService::NtApphelpCacheControl => unsafe {
+                self.nt_apphelp_cache_control(args, ctx)
+            },
             NativeService::NtQuerySystemEnvironmentValue => unsafe {
                 self.nt_query_system_environment_value(ctx, args)
             },
