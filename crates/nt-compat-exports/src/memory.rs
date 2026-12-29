@@ -105,6 +105,30 @@ pub fn append_physical_page(
     Some(count + 1)
 }
 
+/// Record a window that a device reaches at `physical_start`, in place of any earlier window at
+/// the same virtual addresses. Returns the new record count, or `None` for an invalid window or a
+/// full table.
+pub fn publish_device_window(
+    mappings: &mut [PhysicalMapping],
+    count: usize,
+    window: PhysicalMapping,
+) -> Option<usize> {
+    let end = window.virtual_start.checked_add(window.length)?;
+    window.physical_start.checked_add(window.length)?;
+    if window.length == 0 || count > mappings.len() {
+        return None;
+    }
+    let overlaps = |row: &PhysicalMapping| {
+        row.virtual_start < end && window.virtual_start < row.virtual_start + row.length
+    };
+    if let Some(row) = mappings[..count].iter_mut().find(|row| overlaps(row)) {
+        *row = window;
+        return Some(count);
+    }
+    *mappings.get_mut(count)? = window;
+    Some(count + 1)
+}
+
 /// Translate a byte address through a set of non-overlapping physical mapping records.
 pub fn physical_address(mappings: &[PhysicalMapping], virtual_address: u64) -> Option<u64> {
     mappings.iter().find_map(|mapping| {
@@ -168,6 +192,31 @@ mod tests {
             Some(2)
         );
         assert!(append_physical_page(&mut mappings, count, 0x7000, 0x18000, 0x1000).is_none());
+    }
+
+    #[test]
+    fn a_device_window_translates_to_the_address_its_device_uses() {
+        let window = |virtual_start, physical_start| PhysicalMapping {
+            virtual_start, physical_start, length: 0x4000,
+        };
+        let mut mappings = [PhysicalMapping::default(); 3];
+        let count = append_physical_page(&mut mappings, 0, 0x1000, 0x9000, 0x1000).unwrap();
+        let count = publish_device_window(&mut mappings, count, window(0x10_0000, 0x5000)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(physical_address(&mappings[..count], 0x10_2010), Some(0x7010));
+        assert_eq!(physical_address(&mappings[..count], 0x1010), Some(0x9010));
+        // A restarted device may get the same addresses again with another device view.
+        let count = publish_device_window(&mut mappings, count, window(0x10_0000, 0x8000)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(physical_address(&mappings[..count], 0x10_2010), Some(0xa010));
+        // A second controller of the same driver has its own window.
+        let count = publish_device_window(&mut mappings, count, window(0x20_0000, 0x5000)).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(physical_address(&mappings[..count], 0x20_0000), Some(0x5000));
+        assert_eq!(publish_device_window(&mut mappings, count, window(0x30_0000, 0x1000)), None);
+        assert_eq!(publish_device_window(&mut mappings, 1,
+            PhysicalMapping { length: 0, ..window(0x30_0000, 0x1000) }), None);
+        assert_eq!(publish_device_window(&mut mappings, 1, window(u64::MAX - 1, 0x1000)), None);
     }
 
     #[test]

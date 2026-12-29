@@ -27890,6 +27890,17 @@ impl ExecNtHandler {
                 wake_server_fid: 0,
             });
         }
+        if let Some(reservation) = reservation
+            .filter(|_| nt_io_manager::create_remount::asks_for_remount(status, information))
+        {
+            self.release_hosted_create_reservation(file_id, reservation);
+            return Some(HostedCreatePublication {
+                status: nt_io_manager::create_remount::OPEN_AGAIN,
+                information: 0,
+                handle: 0,
+                wake_server_fid: 0,
+            });
+        }
         let Some(reservation) = reservation else {
             return Some(HostedCreatePublication {
                 status: nt_fs::STATUS_INVALID_DEVICE_REQUEST,
@@ -32324,19 +32335,23 @@ impl ExecNtHandler {
                 name16, captured.attributes & 0x40 != 0,
                 driver_launch::DeviceNameUse::Open { desired_access }
             );
-            if matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
-                return match crate::native_file_target_open_work::capture(
-                    self, crate::native_file_target_open_work::Kind::Open,
-                    args, captured.clone(), name16, alloc::vec::Vec::new(), previous_mode,
-                ) {
-                    Ok(()) => STATUS_PENDING,
-                    Err(status) => status,
-                };
+            if !matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
+                let status = self.nt_open_file_captured(
+                    args, &captured, parse_root, name16, Some(&resolved), previous_mode);
+                if status != nt_io_manager::create_remount::OPEN_AGAIN {
+                    return status;
+                }
             }
-            return self.nt_open_file_captured(
-                args, &captured, parse_root, name16, Some(&resolved), previous_mode);
+            return match crate::native_file_target_open_work::capture(
+                self, crate::native_file_target_open_work::Kind::Open,
+                args, captured.clone(), name16, alloc::vec::Vec::new(), previous_mode,
+            ) {
+                Ok(()) => STATUS_PENDING,
+                Err(status) => status,
+            };
         }
-        self.nt_open_file_captured(args, &captured, parse_root, name16, None, previous_mode)
+        nt_io_manager::create_remount::given_up(self.nt_open_file_captured(
+            args, &captured, parse_root, name16, None, previous_mode))
     }
 
     /// Resume only from captured syscall inputs. A retained Object Manager lookup can call this

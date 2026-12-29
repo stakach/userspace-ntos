@@ -28,9 +28,9 @@ class NtfsVolumeTests(unittest.TestCase):
         self.assertIn("ide-hd,drive=datadisk,bus=ahci0.1", qemu_arguments("x.img"))
 
     def test_a_disc_is_in_a_drive_that_cannot_write(self):
-        drive, device = qemu_arguments("x.iso")[1::2]
+        drive, device = qemu_arguments("x.iso")[1:4:2]
         self.assertIn("media=cdrom,readonly=on", drive)
-        self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1")
+        self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1,id=discdrive")
 
     def test_only_the_text_after_its_command_passes(self):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
@@ -43,6 +43,15 @@ class NtfsVolumeTests(unittest.TestCase):
                      COMMAND.replace("type", "dir") + PROOF_TEXT):
             with self.subTest(text=text):
                 self.assertFalse(contains_file_text(text, PROOF_FILE, PROOF_TEXT))
+
+    def test_a_gap_that_the_text_recognition_got_wrong_is_still_a_gap(self):
+        # As read from the listing in run 52590148737.
+        for entry in ("47_changed.txt", "47 changed. txt"):
+            text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
+            self.assertTrue(contains_listed_file(text, "d", "changed.txt", 47), entry)
+        for entry in ("47changed.txt", "47_unchanged.txt", "147_changed.txt", "47 changed txt"):
+            text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
+            self.assertFalse(contains_listed_file(text, "d", "changed.txt", 47), entry)
 
     def test_a_listing_must_name_the_file_with_its_size(self):
         heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"

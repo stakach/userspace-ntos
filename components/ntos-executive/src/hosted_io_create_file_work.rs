@@ -4,6 +4,7 @@ use super::*;
 use crate::provider_file_handles::{release_handle_reference, with_file_completion};
 use crate::service_sec_image::with_provider_process_manager;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
+use nt_io_manager::create_remount::asks_for_remount;
 use nt_io_manager::io_create_file_reply::IoCreateFileReply;
 use nt_io_manager::provider_create_delivery::{
     CreateIdentity, CreateTerminal, DispatchNotEnteredProof, Phase,
@@ -17,6 +18,7 @@ use nt_security::{CapturedSubjectContext, SubjectClientIdentity};
 const STATUS_CANCELLED_LOCAL: u32 = 0xc000_0120;
 const STATUS_INSUFFICIENT_RESOURCES_LOCAL: u32 = 0xc000_009a;
 const STATUS_NOT_SUPPORTED_LOCAL: u32 = 0xc000_00bb;
+const STATUS_UNSUCCESSFUL_LOCAL: u32 = nt_status::NtStatus::UNSUCCESSFUL.raw() as u32;
 const STATUS_REPARSE_LOCAL: u32 = nt_status::NtStatus::REPARSE.raw() as u32;
 const MAX_REPARSE_TRAVERSAL: u8 = 32;
 
@@ -26,9 +28,8 @@ pub(super) enum SubmitResult {
 }
 
 struct ReparseTarget {
-    device_id: u64,
+    open: hosted_io_create_file_ingress::OpenTarget,
     absolute_name: Vec<u16>,
-    relative_name: Vec<u16>,
 }
 
 struct Work {
@@ -670,22 +671,29 @@ impl Work {
         let (status, information) = self.terminal.expect("reparse terminal");
         debug_assert_eq!(status, STATUS_REPARSE_LOCAL);
         if self.reparse_target.is_none() {
-            if information != 0 || self.reparse_hops >= MAX_REPARSE_TRAVERSAL {
+            let request = &self.captured.request;
+            let remount = asks_for_remount(status, information) && request.root_directory == 0;
+            if information != 0 && !remount {
                 return self.fail_reparse(STATUS_NOT_SUPPORTED_LOCAL);
             }
-            let file = self.file_id.expect("reparsed source File");
-            let target = crate::driver_launch::hosted_reparse_name::capture(
-                file, self.captured.device_id,
-            ).and_then(|absolute_name| {
-                let (device_id, relative_name) =
-                    crate::driver_launch::hosted_io_create_file_ingress::resolve_absolute_name(
-                        &absolute_name, true,
-                        crate::driver_launch::DeviceNameUse::Open {
-                            desired_access: self.captured.request.desired_access,
-                        },
-                    )?;
-                require_file_device_ready_for_dispatch(device_id)?;
-                Ok(ReparseTarget { device_id, absolute_name, relative_name })
+            if self.reparse_hops >= MAX_REPARSE_TRAVERSAL {
+                return self.fail_reparse(STATUS_UNSUCCESSFUL_LOCAL);
+            }
+            // After a remount the same name leads to the volume that is on the device now.
+            let name = if remount {
+                hosted_io_create_file_ingress::copy_name(&request.name)
+            } else {
+                let file = self.file_id.expect("reparsed source File");
+                crate::driver_launch::hosted_reparse_name::capture(file, self.captured.device_id)
+            };
+            let case_insensitive = !remount || request.object_attributes & 0x40 != 0;
+            let target = name.and_then(|absolute_name| {
+                let open = hosted_io_create_file_ingress::open_target(
+                    &absolute_name, case_insensitive, request.desired_access)?;
+                if open.mounting.is_none() {
+                    require_file_device_ready_for_dispatch(open.device_id)?;
+                }
+                Ok(ReparseTarget { open, absolute_name })
             });
             match target {
                 Ok(target) => self.reparse_target = Some(target),
@@ -718,12 +726,13 @@ impl Work {
         self.file_id = None;
         self.lifecycle_reserved = false;
         let target = self.reparse_target.take().expect("retained reparse target");
-        self.captured.device_id = target.device_id;
+        self.captured.device_id = target.open.device_id;
+        self.captured.mounting = target.open.mounting;
         self.captured.request.name = target.absolute_name;
         self.captured.request.root_directory = 0;
         self.captured.related_file = None;
         self.captured.related_file_id = None;
-        self.captured.relative_name = target.relative_name;
+        self.captured.relative_name = target.open.relative_name;
         self.reparse_hops += 1;
         self.delivery = None;
         self.target = None;

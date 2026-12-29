@@ -8,7 +8,7 @@ use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::{
     detached_file_irp::ExternalFileIrpRequest,
     hosted_forward_progress::HostedForwardDispatchReply,
-    scsi_srb_transport::{bounded_scsi_information, ScsiParameters},
+    scsi_srb_transport::{bounded_scsi_information, scsi_failure, ScsiParameters},
     scsi_srb_wire::decode_scsi_completion,
     IoParameters, StackFlags,
 };
@@ -172,6 +172,24 @@ fn trace_scsi_progress(
     print_u64(information);
     print_str(b"/");
     print_u64(result);
+    print_str(b"\n");
+}
+
+/// A command its provider could not carry out, as the source driver receives it.
+fn trace_scsi_failure(srb: &[u8], sense: &[u8], status: i32) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let Some(failure) = scsi_failure(srb, sense) else { return; };
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 64 && !n.is_power_of_two() { return; }
+    let (key, code, qualifier) = failure.sense.unwrap_or((0xff, 0xff, 0xff));
+    print_str(b"[scsi-failure] n/cdb/srb-status/scsi-status/sense/asc/ascq/status=");
+    print_u64(n);
+    for value in [failure.operation, failure.srb_status, failure.scsi_status, key, code, qualifier] {
+        print_str(b"/");
+        print_hex(u32::from(value));
+    }
+    print_str(b"/");
+    print_hex(status as u32);
     print_str(b"\n");
 }
 
@@ -650,6 +668,7 @@ impl Work {
         self.terminal_status = Some(match decode_scsi_completion(output, route, irp) {
             Ok(packet) => {
                 self.source_copyback_committed = false;
+                trace_scsi_failure(packet.srb, packet.sense, status);
                 if self.source.write_completion(
                     packet.srb, packet.data, packet.sense,
                     packet.claim_result, status,
@@ -669,6 +688,10 @@ impl Work {
     }
 
     unsafe fn project_invalid_provider_terminal(&mut self) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        if COUNT.fetch_add(1, Ordering::Relaxed) < 32 {
+            print_str(b"[scsi-failure] a provider's result was refused\n");
+        }
         self.terminal_status = Some(INVALID_DEVICE_REQUEST);
         self.terminal_information = 0;
         self.source_copyback_committed = self.source

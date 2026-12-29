@@ -123,22 +123,25 @@ impl ExecNtHandler {
                 name16, captured.attributes & 0x40 != 0,
                 driver_launch::DeviceNameUse::Open { desired_access }
             );
-            if matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
-                return match crate::native_file_target_open_work::capture(
-                    self, crate::native_file_target_open_work::Kind::Create,
-                    args, captured.clone(), name16, ea, previous_mode,
-                ) {
-                    Ok(()) => STATUS_PENDING,
-                    Err(status) => status,
-                };
+            if !matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
+                let status = self.nt_create_file_captured(
+                    args, &captured, parse_root, name16, &ea, Some(&resolved), previous_mode,
+                );
+                if status != nt_io_manager::create_remount::OPEN_AGAIN {
+                    return status;
+                }
             }
-            return self.nt_create_file_captured(
-                args, &captured, parse_root, name16, &ea, Some(&resolved), previous_mode,
-            );
+            return match crate::native_file_target_open_work::capture(
+                self, crate::native_file_target_open_work::Kind::Create,
+                args, captured.clone(), name16, ea, previous_mode,
+            ) {
+                Ok(()) => STATUS_PENDING,
+                Err(status) => status,
+            };
         }
-        self.nt_create_file_captured(
+        nt_io_manager::create_remount::given_up(self.nt_create_file_captured(
             args, &captured, parse_root, name16, &ea, None, previous_mode,
-        )
+        ))
     }
 
     /// Continue from validated, copied NtCreateFile inputs after an owned namespace lookup.
