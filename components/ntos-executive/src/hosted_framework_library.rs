@@ -15,7 +15,6 @@ const VERSIONS: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Wdf\
 const STATUS_IMAGE_ALREADY_LOADED: i32 = 0xC000_010E_u32 as i32;
 const REG_SZ: u32 = 1;
 const DRIVER_DEVICE_OBJECT: u64 = 0x08;
-const DRIVER_EXTENSION: u64 = WDM_X64_DRIVER_EXTENSION_OFFSET as u64;
 const DEVICE_NEXT: u64 = 0x10;
 /// The library ran and is gone. Its data are used up, so it cannot run again.
 const SPENT: u64 = u64::MAX;
@@ -128,11 +127,12 @@ pub(super) unsafe fn load(name: u64) -> Option<i32> {
     if driver == 0 {
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
-    write_unaligned((driver + 0x18) as *mut u64, image.base);
-    write_unaligned((driver + 0x20) as *mut u32, image.size);
-    write_unaligned((driver + 0x58) as *mut u64, image.entry);
+    if !hosted_driver_object_image::describe(driver, image) {
+        hosted_driver_object_image::free(driver);
+        return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
     if image.driver_object.compare_exchange(0, driver, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        free_driver_object(driver);
+        hosted_driver_object_image::free(driver);
         return Some(STATUS_IMAGE_ALREADY_LOADED);
     }
     let mut status = announce(driver, true);
@@ -142,7 +142,7 @@ pub(super) unsafe fn load(name: u64) -> Option<i32> {
             retire(image, driver);
         }
     } else {
-        free_driver_object(driver);
+        hosted_driver_object_image::free(driver);
         image.driver_object.store(0, Ordering::Release);
     }
     print_str(b"[framework-library] load ");
@@ -179,12 +179,7 @@ unsafe fn retire(image: &PrivateImage, driver: u64) {
     if announce(driver, false) != STATUS_SUCCESS {
         crate::provider_bugcheck::report(0xC4, [FSD_SERVICE_DEVICE_LABEL, driver, image.base, 0]);
     }
-    free_driver_object(driver);
-}
-
-unsafe fn free_driver_object(driver: u64) {
-    pool_free(read_unaligned((driver + DRIVER_EXTENSION) as *const u64));
-    pool_free(driver);
+    hosted_driver_object_image::free(driver);
 }
 
 unsafe fn announce(driver: u64, present: bool) -> i32 {

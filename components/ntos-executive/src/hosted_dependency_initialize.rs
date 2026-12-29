@@ -33,7 +33,7 @@ unsafe fn call(image: &PrivateImage) -> i32 {
 }
 
 /// A terminated UNICODE_STRING with its text, in one allocation.
-unsafe fn pool_unicode_string(text: impl Iterator<Item = u16> + Clone) -> u64 {
+pub(super) unsafe fn pool_unicode_string(text: impl Iterator<Item = u16> + Clone) -> u64 {
     let bytes = text.clone().count() as u64 * 2;
     let string = pool_alloc(0x10 + bytes + 2);
     if string == 0 {

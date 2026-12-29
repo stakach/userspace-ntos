@@ -19,7 +19,6 @@ const STATUS_SUCCESS: i32 = 0;
 const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009A_u32 as i32;
 const STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010_u32 as i32;
 const WDM_X64_DRIVER_UNLOAD_OFFSET: usize = 0x68;
-const WDM_X64_DRIVER_EXTENSION_OFFSET: usize = 0x30;
 const UNLOAD: u64 = 0x9999;
 
 mod nt_status {
@@ -70,6 +69,13 @@ mod spawn_hosts {
         let driver = super::pool_alloc();
         super::write_unaligned((driver + 0x30) as *mut u64, super::pool_alloc());
         driver
+    }
+}
+mod hosted_driver_object_image {
+    pub unsafe fn describe(_: u64, _: &super::hosted_private_images::PrivateImage) -> bool { true }
+    pub unsafe fn free(driver: u64) {
+        super::pool_free(super::read_unaligned((driver + 0x30) as *const u64));
+        super::pool_free(driver);
     }
 }
 mod provider_bugcheck {

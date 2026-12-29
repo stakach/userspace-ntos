@@ -29,6 +29,8 @@ pub(super) struct PrivateImage {
     pub path: HostedAscii<NAME_MAX>,
     /// The service of the driver or of a library; a DLL has none.
     pub service: HostedAscii<NAME_MAX>,
+    /// The name of the driver object; a DLL has none.
+    pub object_name: HostedAscii<NAME_MAX>,
     /// Whether this is a framework library, which `ZwLoadDriver` starts.
     pub library: bool,
     /// A library's driver object, see [`hosted_framework_library`].

@@ -1045,6 +1045,8 @@ mod hosted_dependency_initialize;
 mod hosted_private_images;
 #[path = "hosted_framework_library.rs"]
 mod hosted_framework_library;
+#[path = "hosted_driver_object_image.rs"]
+mod hosted_driver_object_image;
 #[path = "hosted_driver_ctype.rs"]
 mod hosted_driver_ctype;
 #[path = "hosted_driver_resource.rs"]
@@ -41463,7 +41465,7 @@ unsafe fn fsd_driver_object_spec() -> crate::spawn_hosts::DriverObjectSpec {
         mj: WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64,
         mj_table_off: SH_MJ_TABLE, // 0x18 — the FSD records its MajorFunction[] base here
         pool: pool_alloc,
-        pre_driver_entry: Some(hosted_driver_object_claim::claim_before_entry),
+        pre_driver_entry: Some(hosted_driver_object_image::before_entry),
         foreign_call2_va: read_volatile((FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64),
         initialize_dependencies: Some(hosted_dependency_initialize::run),
         registry_path: Some(hosted_dependency_initialize::registry_path),
@@ -45325,6 +45327,12 @@ unsafe fn load_hosted_dependency_images(
         print_str(b" entry=0x");
         print_hex(dep_entry_rva);
         print_str(b"\n");
+        let mut object_name = HostedAscii::empty();
+        if let Some(service) = &planned.library {
+            if !object_name.set_str(&alloc::format!("\\Driver\\{}", service.as_str())) {
+                return None;
+            }
+        }
         hosted_private_images::append(shared_va, hosted_private_images::PrivateImage {
             base: dep_run_va,
             size: dep_image_len,
@@ -45333,6 +45341,7 @@ unsafe fn load_hosted_dependency_images(
             path: hosted_private_images::module_path(&dep_path[..dep_path_len])?,
             service: planned.library.unwrap_or_else(HostedAscii::empty),
             library: planned.library.is_some(),
+            object_name,
             driver_object: AtomicU64::new(0),
         })?;
         dep_offset = align_up_4k(dep_offset.checked_add(dep_image_len as u64)?)?;
@@ -46102,8 +46111,8 @@ unsafe fn load_driver_reserved(
         .map_err(|_| nt_status::NtStatus::INVALID_IMAGE_FORMAT)?;
     let _ = register_system_module(path, primary_exec_va, image_len);
     const STATUS_NAME_TOO_LONG: nt_status::NtStatus = nt_status::NtStatus(0xC000_0106_u32 as i32);
-    let mut service = HostedAscii::empty();
-    if !service.set_str(service_name) {
+    let (mut service, mut object_name) = (HostedAscii::empty(), HostedAscii::empty());
+    if !service.set_str(service_name) || !object_name.set_str(driver_object_path) {
         return Err(STATUS_NAME_TOO_LONG);
     }
     hosted_private_images::append(win.shared_va, hosted_private_images::PrivateImage {
@@ -46113,6 +46122,7 @@ unsafe fn load_driver_reserved(
         dll_initialize: 0,
         path: hosted_private_images::module_path(path).ok_or(STATUS_NAME_TOO_LONG)?,
         service,
+        object_name,
         library: false,
         driver_object: AtomicU64::new(0),
     }).ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
