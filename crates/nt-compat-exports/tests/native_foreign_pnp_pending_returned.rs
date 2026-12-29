@@ -27,7 +27,7 @@ fn accepted_pending_foreign_start_marks_the_unwound_lower_frame() {
         .map(|offset| offset + pending)
         .expect("the forwarded lower frame must retain pending before unwinding");
     let complete = foreign
-        .find("complete_hosted_irp(irp)")
+        .find("complete_hosted_irp(irp, 0)")
         .expect("source IRP unwind");
     let ack = foreign
         .find("let (ack_label, ack_status")

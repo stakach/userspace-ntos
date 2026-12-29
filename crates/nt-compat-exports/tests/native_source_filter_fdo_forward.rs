@@ -27,7 +27,7 @@ fn filter_fdo_service_uses_exact_lower_route_and_second_ack() {
     let native = &native[..native
         .find("if forwarded_minor == nt_pnp_abi::IRP_MN_START_DEVICE")
         .unwrap()];
-    assert!(native.contains("let completion = complete_hosted_irp(irp)"));
+    assert!(native.contains("let completion = complete_hosted_irp(irp, 0)"));
     assert!(native.contains("completion == HostedIrpUnwindOutcome::MoreProcessingRequired"));
     let reserve = native.find("reserve_held_pnp_completion(irp, 5)").unwrap();
     let dispatch = native.find("call_on4(").unwrap();
@@ -147,7 +147,7 @@ fn synchronous_class_start_uses_exact_cross_domain_fdo_forward() {
         start.contains("(FSD_SERVICE_LOWER_PNP_FORWARD_LABEL << 12) | 4,\n                    6,")
     );
     assert!(start.contains("FSD_SERVICE_LOWER_PNP_FORWARD_LABEL"));
-    assert!(start.contains("complete_hosted_irp(irp)"));
+    assert!(start.contains("complete_hosted_irp(irp, 0)"));
     let reserve = start.find("reserve_held_pnp_completion(irp, 8)").unwrap();
     let dispatch = reserve + start[reserve..].find("call_on4(").unwrap();
     let bind = start.find("bind_held_pnp_completion(irp, start_token)").unwrap();

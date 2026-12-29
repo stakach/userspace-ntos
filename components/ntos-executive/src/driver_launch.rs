@@ -56,6 +56,8 @@ pub(crate) unsafe fn stage_registry_boot_driver_sources(
 }
 #[path = "hosted_dpc_fence.rs"]
 mod hosted_dpc_fence;
+#[path = "hosted_completion_boost.rs"]
+mod hosted_completion_boost;
 #[path = "hosted_dxg_registration.rs"]
 mod hosted_dxg_registration;
 #[path = "hosted_ndis_send_shadow.rs"]
@@ -3903,6 +3905,7 @@ unsafe fn poll_hosted_completion_at_storage(
             .completion
             .completed()
             .expect("published hosted IRP owner has no completion payload");
+        hosted_completion_boost::note(IrpId(canonical_irp_id), completion.priority_boost);
         return Some(nt_io_manager::DriverCompletion {
             irp_id: IrpId(canonical_irp_id),
             status: nt_status::NtStatus(completion.status as i32),
@@ -10376,7 +10379,7 @@ unsafe fn forward_hosted_internal_control(
         (next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64,
         device,
     );
-    let completion = complete_hosted_irp_with_owner(irp);
+    let completion = complete_hosted_irp_with_owner(irp, 0);
     if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
         crate::provider_bugcheck::report(
             0xc4,
@@ -10431,7 +10434,7 @@ unsafe fn forward_hosted_fileless_device(
     write_unaligned((irp + WDM_X64_IRP_CURRENT_LOCATION_OFFSET) as *mut u8,
         current_location_after_forward);
     write_unaligned((irp + 0xb8) as *mut u64, next);
-    let completion = complete_hosted_irp_with_owner(irp);
+    let completion = complete_hosted_irp_with_owner(irp, 0);
     if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
         let (ack_label, ack_status, _, _, _) = call_on4(
             (label << 12) | 4,
@@ -10530,7 +10533,7 @@ unsafe fn forward_hosted_scsi(
         current_location_after_forward);
     write_unaligned((irp + 0xb8) as *mut u64, next);
     write_unaligned((next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64, device);
-    let completion = complete_hosted_irp_with_owner(irp);
+    let completion = complete_hosted_irp_with_owner(irp, 0);
     if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
         hosted_forward_origin::acknowledge_inline_held(
             FSD_SERVICE_SCSI_FORWARD_LABEL, irp, token,
@@ -10600,7 +10603,7 @@ unsafe fn forward_hosted_lower_control(
     write_unaligned((irp + 0xb8) as *mut u64, next);
     // The provider terminal has already been copied into the pinned source packet. The
     // callback may call IoFreeIrp; the service retains its source pin until the second ACK.
-    let _completion = complete_hosted_irp_with_owner(irp);
+    let _completion = complete_hosted_irp_with_owner(irp, 0);
     let (ack_label, ack_status, _, _, _) = call_on4(
         (FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL << 12) | 4,
         2, irp, token, 0,
@@ -10713,7 +10716,7 @@ impl ForwardProjectionCaller {
             hosted_forward_origin::arm_pending(self.label, irp, token);
             return STATUS_PENDING as i32;
         }
-        let completion = complete_hosted_irp_with_owner(irp);
+        let completion = complete_hosted_irp_with_owner(irp, 0);
         if self.typed && completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
             hosted_forward_origin::acknowledge_inline_held(self.label, irp, token);
             return status as u32 as i32;
@@ -10766,7 +10769,7 @@ unsafe fn lane_call_driver(
             {
                 hosted_irq_lane_protocol_fault(irp);
             }
-            let completion = complete_hosted_irp_with_owner(irp);
+            let completion = complete_hosted_irp_with_owner(irp, 0);
             if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired { 4 } else { 2 }
         }
         HostedForwardDispatchReply::Rejected(_) => unreachable!(),
@@ -11003,7 +11006,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     hosted_forward_origin::arm_pending(FSD_SERVICE_CONNECT_FORWARD_LABEL, irp, token);
                     return STATUS_PENDING as i32;
                 }
-                let completion = complete_hosted_irp_with_owner(irp);
+                let completion = complete_hosted_irp_with_owner(irp, 0);
                 if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
                     hosted_forward_origin::acknowledge_inline_held(
                         FSD_SERVICE_CONNECT_FORWARD_LABEL, irp, token,
@@ -11053,7 +11056,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                     (next + WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET) as *mut u64,
                     device,
                 );
-                let completion = complete_hosted_irp_with_owner(irp);
+                let completion = complete_hosted_irp_with_owner(irp, 0);
                 if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
                     crate::provider_bugcheck::report(
                         0xc4,
@@ -11113,7 +11116,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 hosted_forward_origin::arm_pending(forward_label, irp, token);
                 return STATUS_PENDING as i32;
             }
-            let completion = complete_hosted_irp_with_owner(irp);
+            let completion = complete_hosted_irp_with_owner(irp, 0);
             if completion.outcome == HostedIrpUnwindOutcome::MoreProcessingRequired {
                 hosted_forward_origin::acknowledge_inline_held(forward_label, irp, token);
                 return status as u32 as i32;
@@ -11217,7 +11220,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
             if accepted != 0 {
                 bind_held_pnp_completion(irp, filter_token);
             }
-            let completion = complete_hosted_irp(irp);
+            let completion = complete_hosted_irp(irp, 0);
             if accepted != 0 {
                 if completion == HostedIrpUnwindOutcome::MoreProcessingRequired {
                     arm_held_pnp_completion(irp, filter_token);
@@ -11279,7 +11282,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 let completion_status = read_unaligned(
                     (irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *const i32,
                 );
-                let completion = complete_hosted_irp(irp);
+                let completion = complete_hosted_irp(irp, 0);
                 if completion == HostedIrpUnwindOutcome::MoreProcessingRequired {
                     arm_held_pnp_completion(irp, start_token);
                 } else {
@@ -11334,7 +11337,7 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 if status as u32 == STATUS_PENDING {
                     mark_forwarded_stack_pending_returned(next);
                 }
-                let _ = complete_hosted_irp(irp);
+                let _ = complete_hosted_irp(irp, 0);
                 let (ack_label, ack_status, _, _, _) = call_on4(
                     (FSD_SERVICE_LOWER_PNP_FORWARD_LABEL << 12) | 4,
                     2,
@@ -15854,14 +15857,15 @@ unsafe fn acknowledge_held_pnp_if_terminal(irp: u64) {
     }
 }
 
-extern "win64" fn s_io_complete_request(irp: u64, _boost: u64) {
+extern "win64" fn s_io_complete_request(irp: u64, boost: u64) {
     unsafe {
         let post_hook_connect = CONNECT_DPC_PROBE_ARMED.load(Ordering::Acquire);
         if post_hook_connect {
             trace_post_hook_connect_completion(1, irp, 0, 0);
         }
         trace_hook_source_completion_probe(irp, 1, 0, 0);
-        let outcome = complete_hosted_irp(irp);
+        // PriorityBoost is a CCHAR; a negative one is no boost.
+        let outcome = complete_hosted_irp(irp, (boost as i8).max(0) as u8);
         trace_hook_source_completion_probe(irp, 4, 0, outcome as i32);
         if post_hook_connect {
             trace_post_hook_connect_completion(4, irp, 0, outcome as u64);
@@ -15898,8 +15902,8 @@ fn trace_scsi_canonical_completion(
     print_str(b"\n");
 }
 
-unsafe fn complete_hosted_irp(irp: u64) -> HostedIrpUnwindOutcome {
-    unsafe { complete_hosted_irp_with_owner(irp).outcome }
+unsafe fn complete_hosted_irp(irp: u64, boost: u8) -> HostedIrpUnwindOutcome {
+    unsafe { complete_hosted_irp_with_owner(irp, boost).outcome }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15913,7 +15917,7 @@ struct HostedIrpCompletionReceipt {
     storage_owner: HostedIrpStorageOwner,
 }
 
-unsafe fn complete_hosted_irp_with_owner(irp: u64) -> HostedIrpCompletionReceipt {
+unsafe fn complete_hosted_irp_with_owner(irp: u64, boost: u8) -> HostedIrpCompletionReceipt {
     unsafe {
         let mut claim = claim_pending_irp_completion(irp);
         let scsi_trace = claim.as_ref().and_then(|claim| {
@@ -16088,7 +16092,8 @@ unsafe fn complete_hosted_irp_with_owner(irp: u64) -> HostedIrpCompletionReceipt
         // Keep the allocation in the graph for its normal release and do not export the pointer.
         let borrowed_filter_input = completion_valid && filter_requirements && information == target.data;
         let sequence = next_completion_seq(FSD_DATA_VADDR);
-        let mut completion = nt_io_manager::RetainedIrpCompletion::pending();
+        let mut completion = nt_io_manager::RetainedIrpCompletion::pending()
+            .with_priority_boost(boost);
         if completion
             .complete(
                 sequence,
@@ -47359,6 +47364,7 @@ fn pump_io_manager() -> usize {
         hosted_file_capture::redrive(io);
         io.pump_with_report().progress
     };
+    unsafe { hosted_completion_boost::give(); }
     let forwarded = unsafe { hosted_irq_broker::reconcile_pending_forwarded_irps() };
     if progress != 0 || forwarded != 0 {
         // A nested lookup or File cleanup can complete a peer already visited by the outer pass.
