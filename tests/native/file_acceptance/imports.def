@@ -68,6 +68,13 @@ EXPORTS
     NtDuplicateToken
     RtlDefaultNpAcl
     RtlRemovePrivileges
+    NtGetContextThread
+    NtSetContextThread
+    NtResumeThread
+    NtReadVirtualMemory
+    RtlCaptureContext
+    RtlUserThreadStart
+    RtlExitUserThread
     sin
     cos
     floor

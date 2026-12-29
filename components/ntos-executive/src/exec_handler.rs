@@ -144,6 +144,8 @@ static mut RETAINED_V1_SYSTEM_CHECKPOINT_ACK: Option<RetainedV1SystemCheckpointA
 #[path = "lpc_connection_views.rs"]
 pub(crate) mod lpc_connection_views;
 
+#[path = "exec_thread_context.rs"]
+mod exec_thread_context;
 #[path = "first_thread_context.rs"]
 mod first_thread_context;
 #[path = "initial_thread_creation.rs"]
@@ -8551,157 +8553,6 @@ impl ExecNtHandler {
         Ok(self.current_apc_handoff.is_some())
     }
 
-    fn resolve_user_thread_for_context(
-        &self,
-        handle: u64,
-        required_access: u32,
-    ) -> Result<nt_process::ThreadId, u32> {
-        let caller_pid = self
-            .pm_pid_for_pi(self.pi)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let current_tid = nt_process::ThreadId::try_from(self.current_tid)
-            .map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
-        let tid =
-            self.pm
-                .resolve_thread_handle(caller_pid, current_tid, handle, required_access)?;
-        let thread = self
-            .pm
-            .thread(tid)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        if thread.is_system_thread {
-            return Err(nt_process::STATUS_INVALID_HANDLE);
-        }
-        if self.pm.has_thread_suspend_control(tid) {
-            return Err(nt_process::STATUS_DEVICE_BUSY);
-        }
-        Ok(tid)
-    }
-
-    unsafe fn nt_get_context_thread(&mut self, args: &[u64]) -> u32 {
-        let thread_handle = args[0];
-        let context_ptr = args[1];
-        if context_ptr == 0 {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        let tid = match self
-            .resolve_user_thread_for_context(thread_handle, nt_process::THREAD_GET_CONTEXT)
-        {
-            Ok(tid) => tid,
-            Err(status) => return status,
-        };
-        let Some(tcb) = self.hosted_thread_tcb(tid as u64).filter(|tcb| *tcb > 1) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        let mut captured = match nt_thread_start::amd64_context::CapturedAmd64Context::capture(
-            |address, bytes| self.process_memory_read_status(self.pi, address, bytes),
-            context_ptr,
-        ) {
-            Ok(context) => context,
-            Err(error) => return error.status(),
-        };
-        if captured.flags() & CONTEXT_AMD64 == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if let Err(error) = captured.validate_legacy_state() {
-            return error.status();
-        }
-        let snapshot = match crate::thread_context::LegacyThreadContext::read(tcb) {
-            Ok(snapshot) => snapshot,
-            Err(_) => return STATUS_UNSUCCESSFUL,
-        };
-        if let Err(error) = captured.publish_legacy_registers(&snapshot.registers) {
-            return error.status();
-        }
-        if let Err(error) = captured.publish_legacy_floating_point(&snapshot.floating_point) {
-            return error.status();
-        }
-        if let Err(error) = captured.publish_legacy_debug_registers(&snapshot.debug) {
-            return error.status();
-        }
-        self.process_memory_write_status(self.pi, context_ptr, captured.as_bytes())
-            .map(|_| 0).unwrap_or_else(|status| status)
-    }
-
-    unsafe fn nt_set_context_thread(&mut self, args: &[u64]) -> u32 {
-        let thread_handle = args[0];
-        let context_ptr = args[1];
-        if context_ptr == 0 {
-            return STATUS_ACCESS_VIOLATION;
-        }
-        let tid = match self
-            .resolve_user_thread_for_context(thread_handle, nt_process::THREAD_SET_CONTEXT)
-        {
-            Ok(tid) => tid,
-            Err(status) => return status,
-        };
-        let Some(tcb) = self.hosted_thread_tcb(tid as u64).filter(|tcb| *tcb > 1) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        let captured = match nt_thread_start::amd64_context::CapturedAmd64Context::capture(
-            |address, bytes| self.process_memory_read_status(self.pi, address, bytes),
-            context_ptr,
-        ) {
-            Ok(context) => context,
-            Err(error) => return error.status(),
-        };
-        let context = match captured.prepare_set(HIGHEST_USER_ADDRESS) {
-            Ok(context) => context,
-            Err(error) => return error.status(),
-        };
-        // A remote native Call can still restore stack-saved state in its user stub. Until the
-        // thread owns its application continuation, neither PM wait state nor caller transport
-        // proves that a remote GPR/control edit can survive completion.
-        if tid as u64 != self.current_tid && context.register_mask != 0 {
-            return STATUS_NOT_SUPPORTED;
-        }
-        if tid as u64 == self.current_tid && context.register_mask != 0 {
-            // A normal fault reply would restore the pre-SET GPR/control snapshot. Native Call
-            // additionally restores registers in its user stub, and has no captured logical
-            // continuation record yet. Reject that transport before any target mutation.
-            if self.current_native_call_transport {
-                return STATUS_NOT_SUPPORTED;
-            }
-            let context = match captured.prepare_self_set(
-                self.current_resume_ip,
-                self.current_sp,
-                self.current_flags,
-                HIGHEST_USER_ADDRESS,
-            ) {
-                Ok(context) => context,
-                Err(error) => return error.status(),
-            };
-            self.context_continue_redirected = true;
-            self.post_action = ExecPostAction::ContinueCurrentThread {
-                tid: self.current_tid,
-                tcb,
-                context,
-            };
-            return 0;
-        }
-        if crate::thread_context::write(tcb, &context, false).is_err() {
-            return STATUS_UNSUCCESSFUL;
-        }
-        // Reporter metadata follows only acknowledged selected register installation.
-        let reporter_ip = (context.register_mask & 1 != 0).then_some(context.registers[0]);
-        let reporter_sp = (context.register_mask & 2 != 0).then_some(context.registers[1]);
-        let reporter_flags = (context.register_mask & 4 != 0).then_some(context.registers[2]);
-        if reporter_ip.is_some() || reporter_sp.is_some() || reporter_flags.is_some() {
-            if let Some(process_id) = self.pm.thread(tid).map(|thread| thread.process_id) {
-                let client_id = nt_process::ClientId {
-                    unique_process: process_id,
-                    unique_thread: tid,
-                };
-                let _ = self.pm.update_blocked_reporter_context(
-                    client_id,
-                    reporter_ip,
-                    reporter_sp,
-                    reporter_flags,
-                );
-            }
-        }
-        0
-    }
-
     /// NtContinue(*Context, BOOLEAN TestAlert) and
     /// NtContinueEx(*Context, *KCONTINUE_ARGUMENT or BOOLEAN).
     unsafe fn nt_continue(&mut self, context_ptr: u64, test_alert: bool) -> u32 {
@@ -8727,6 +8578,15 @@ impl ExecNtHandler {
         ) {
             Ok(context) => context,
             Err(error) => return error.status(),
+        };
+        // The registers a partial context leaves alone are the caller's, not its message.
+        let context = if context.register_mask == (1 << 18) - 1 {
+            context
+        } else {
+            match self.current_native_call_frame(tcb) {
+                Ok(frame) => frame.map_or(context, |frame| frame.leave(&context)),
+                Err(status) => return status,
+            }
         };
         let context = if test_alert {
             match self.test_alert_on_continue(tcb, context) {

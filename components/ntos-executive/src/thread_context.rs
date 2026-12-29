@@ -2,14 +2,16 @@
 
 use crate::*;
 use sel4_rt::legacy_context::{
-    DEBUG_MASK, DEBUG_WORDS, FX_BYTES, FX_MASK, FX_WORDS, READ_WORDS, REGISTER_WORDS, RESTART_MASK,
-    WRITE_WORDS,
+    CallWait, CALL_WAIT_OFFSET, DEBUG_MASK, DEBUG_WORDS, FX_BYTES, FX_MASK, FX_WORDS, READ_WORDS,
+    REGISTER_WORDS, REPLY_RESUMES_ONLY_MASK, RESTART_MASK, WRITE_WORDS,
 };
 
 pub(crate) struct LegacyThreadContext {
     pub(crate) registers: [u64; REGISTER_WORDS],
     pub(crate) floating_point: [u8; FX_BYTES],
     pub(crate) debug: [u64; DEBUG_WORDS],
+    /// The call or fault whose answer the thread waits for.
+    pub(crate) call_wait: Option<CallWait>,
 }
 
 /// Rejected installations leave both the target state and its bound reply unchanged.
@@ -27,8 +29,25 @@ pub(crate) unsafe fn write(
     context: &nt_thread_start::amd64_context::LegacyContextRestore,
     restart: bool,
 ) -> Result<(), u64> {
+    install(tcb, context, if restart { RESTART_MASK } else { 0 })
+}
+
+/// Install selected state in a thread that waits for the answer to its call or fault. It goes
+/// on waiting; the answer then writes no registers and it runs on from this state.
+pub(crate) unsafe fn replace_waiting(
+    tcb: u64,
+    context: &nt_thread_start::amd64_context::LegacyContextRestore,
+) -> Result<(), u64> {
+    install(tcb, context, REPLY_RESUMES_ONLY_MASK)
+}
+
+unsafe fn install(
+    tcb: u64,
+    context: &nt_thread_start::amd64_context::LegacyContextRestore,
+    mode: u64,
+) -> Result<(), u64> {
     let mut words = [0u64; WRITE_WORDS];
-    words[0] = context.register_mask | if restart { RESTART_MASK } else { 0 };
+    words[0] = context.register_mask | mode;
     words[1..1 + REGISTER_WORDS].copy_from_slice(&context.registers);
     if let Some(image) = &context.floating_point {
         words[0] |= FX_MASK;
@@ -96,6 +115,7 @@ impl LegacyThreadContext {
             registers: [0; REGISTER_WORDS],
             floating_point: [0; FX_BYTES],
             debug: [0; DEBUG_WORDS],
+            call_wait: CallWait::decode(get_recv_mr(CALL_WAIT_OFFSET)),
         };
         context.registers[..4].copy_from_slice(&[r0, r1, r2, r3]);
         for index in 4..REGISTER_WORDS {
