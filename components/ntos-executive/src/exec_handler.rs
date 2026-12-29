@@ -7057,6 +7057,7 @@ impl ExecNtHandler {
             &fs,
             &spec.image_path,
             spec.class,
+            &spec.service_name,
             &spec.driver_object_path,
             caller,
         );
@@ -19374,7 +19375,8 @@ impl ExecNtHandler {
                         finish_without_start!(STATUS_OBJECT_NAME_NOT_FOUND);
                     };
                     let load = driver_launch::begin_load_driver(
-                        &fs, &spec.image_path, spec.class, &spec.driver_object_path, caller,
+                        &fs, &spec.image_path, spec.class, &spec.service_name,
+                        &spec.driver_object_path, caller,
                     );
                     match driver_launch::PendingDriverOperation::try_load(load) {
                         Ok(operation) => {

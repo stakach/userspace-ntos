@@ -3015,7 +3015,7 @@ impl UpperFilterDriverResolution {
                         Err(nt_status::NtStatus::DEVICE_NOT_READY));
                 };
                 let load = driver_launch::begin_load_driver(
-                    &fs, &image_path, driver_launch::DriverClass::Device,
+                    &fs, &image_path, driver_launch::DriverClass::Device, &binding.service_name,
                     &binding.driver_object_path, initial_system_driver_caller(),
                 );
                 match driver_launch::PendingDriverOperation::try_load(load) {

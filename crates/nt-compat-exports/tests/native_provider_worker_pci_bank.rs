@@ -20,9 +20,9 @@ fn native_const(signature: &str) -> &'static str {
 
 fn fixture_source() -> String {
     let constants = [
-        "mod hosted_dependency_initialize { pub const ARENA_BYTES: u64 = 0x500; }",
-        native_const("pub const SH_DLL_INITIALIZE_RECORDS: u64 ="),
-        native_const("pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 ="),
+        "mod hosted_private_images { pub const ARENA_BYTES: u64 = 0x500; }",
+        native_const("pub const SH_PRIVATE_IMAGES: u64 ="),
+        native_const("pub const SH_PRIVATE_IMAGE_BYTES: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 ="),

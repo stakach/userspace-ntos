@@ -11,6 +11,9 @@ const STATUS_IMAGE_ALREADY_LOADED_LOCAL: i32 = 0xC000_010Eu32 as i32;
 /// A Zw call is from KernelMode, so no user token privilege check applies. The executive must
 /// still authenticate the physical hosted sender before it reads either caller pointer.
 pub(super) extern "win64" fn s_zw_load_driver(service_name: u64) -> i32 {
+    if let Some(status) = unsafe { hosted_framework_library::load(service_name) } {
+        return status;
+    }
     loop {
         let status = zw_load_driver(service_name);
         if status as u32 != hosted_driver_image_fetch::STATUS_RETRY {
@@ -51,6 +54,9 @@ fn zw_load_driver(service_name: u64) -> i32 {
 }
 
 pub(super) extern "win64" fn s_zw_unload_driver(service_name: u64) -> i32 {
+    if let Some(status) = unsafe { hosted_framework_library::unload(service_name) } {
+        return status;
+    }
     let (label, status, _, _, _) = unsafe {
         call_on4(
             (FSD_SERVICE_ZW_UNLOAD_DRIVER_LABEL << 12) | 1,
@@ -237,6 +243,7 @@ pub(super) unsafe fn service(
         &fs,
         &spec.image_path,
         spec.class,
+        &spec.service_name,
         &spec.driver_object_path,
         system_caller,
     );

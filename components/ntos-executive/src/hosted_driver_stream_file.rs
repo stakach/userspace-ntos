@@ -8,6 +8,8 @@ use super::*;
 use nt_io_manager::irp_request_flags::IRP_SYNCHRONOUS_API;
 
 const IRP_CLOSE_OPERATION: u32 = 0x0000_0400;
+const IRP_CREATE_OPERATION: u32 = 0x0000_0080;
+const FILE_OPEN: u32 = 1;
 const FILE_FLAGS: u64 = 0x50;
 const FILE_VPB: u64 = 0x10;
 const FILE_NAME_BUFFER: u64 = 0x60;
@@ -66,18 +68,22 @@ pub(super) unsafe fn release_if_stream(object: u64) -> bool {
 /// `IopDeleteFile` for an object without an open.
 extern "win64" fn delete(file: u64) {
     unsafe {
-        let device = read_unaligned((file + 0x08) as *const u64);
         let close = FileRequest::new(file, major::IRP_MJ_CLOSE, IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
         let _ = close.send();
-        // The file system named the volume block when it adopted the object.
-        count_volume_block(read_unaligned((file + FILE_VPB) as *const u64), false);
-        let name = read_unaligned((file + FILE_NAME_BUFFER) as *const u64);
-        if name != 0 {
-            s_ex_free_pool(name);
-        }
-        pool_free(file);
-        s_obf_dereference_object(device);
+        release_storage(file);
     }
+}
+
+unsafe fn release_storage(file: u64) {
+    let device = read_unaligned((file + 0x08) as *const u64);
+    // The file system named the volume block when it adopted the object.
+    count_volume_block(read_unaligned((file + FILE_VPB) as *const u64), false);
+    let name = read_unaligned((file + FILE_NAME_BUFFER) as *const u64);
+    if name != 0 {
+        s_ex_free_pool(name);
+    }
+    pool_free(file);
+    s_obf_dereference_object(device);
 }
 
 unsafe fn count_volume_block(vpb: u64, up: bool) {
@@ -91,6 +97,47 @@ unsafe fn count_volume_block(vpb: u64, up: bool) {
 /// `IoCreateStreamFileObjectLite` does the same without the cleanup request.
 pub(super) unsafe fn create(related: u64, device: u64, cleanup: bool) -> Result<u64, i32> {
     let device = if related != 0 { read_unaligned((related + 0x08) as *const u64) } else { device };
+    let file = allocate(device)?;
+    if cleanup {
+        send_cleanup(file);
+    }
+    Ok(file)
+}
+
+/// A kernel-mode open of `device`, which belongs to this driver, whose handle is closed again. The
+/// file object has one reference, as `IoGetDeviceObjectPointer` leaves it.
+pub(super) unsafe fn open(device: u64, desired_access: u32) -> Result<u64, i32> {
+    let file = allocate(device)?;
+    // IO_SECURITY_CONTEXT: { SecurityQos, AccessState, DesiredAccess, FullCreateOptions }.
+    let security_context = [0u64, 0, u64::from(desired_access)];
+    let mut create = FileRequest::new(file, major::IRP_MJ_CREATE, IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API);
+    create.parameters = WdmIoStackParameters::Create {
+        security_context: security_context.as_ptr() as u64,
+        options: FILE_OPEN << 24,
+        file_attributes: 0,
+        share_access: 0,
+        ea_length: 0,
+        named_pipe_parameters: None,
+    };
+    let (Ok((status, _)) | Err(status)) = create.send();
+    if status < 0 {
+        // A file that was never opened gets no close.
+        release_storage(file);
+        return Err(status);
+    }
+    send_cleanup(file);
+    Ok(file)
+}
+
+/// The handle NT makes and closes at once ends in this request.
+unsafe fn send_cleanup(file: u64) {
+    let cleanup = FileRequest::new(file, major::IRP_MJ_CLEANUP, IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
+    let _ = cleanup.send();
+    let flags = (file + FILE_FLAGS) as *mut u32;
+    flags.write_unaligned(flags.read_unaligned() | FO_CLEANUP_COMPLETE);
+}
+
+unsafe fn allocate(device: u64) -> Result<u64, i32> {
     if hosted_synchronous_fsd_request::device_contract(device).is_none() {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -113,10 +160,5 @@ pub(super) unsafe fn create(related: u64, device: u64, cleanup: bool) -> Result<
     flags.write_unaligned(FO_STREAM_FILE | FO_HANDLE_CREATED);
     s_obf_reference_object(device);
     count_volume_block(read_unaligned((device + DEVICE_VPB) as *const u64), true);
-    if !cleanup { return Ok(file); }
-    // The handle NT makes and closes at once ends in this request.
-    let cleanup = FileRequest::new(file, major::IRP_MJ_CLEANUP, IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-    let _ = cleanup.send();
-    flags.write_unaligned(flags.read_unaligned() | FO_CLEANUP_COMPLETE);
     Ok(file)
 }

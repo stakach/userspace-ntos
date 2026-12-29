@@ -17554,6 +17554,7 @@ pub unsafe extern "C" fn win32k_subsystem_entry(heap_frames: u64) -> ! {
             mj_table_off: u64::MAX,
             pool: pool_alloc_export,
             pre_driver_entry: None,
+            registry_path: None,
             foreign_call2_va: read_volatile(WIN32K_SEH_FOREIGN_CALL2_VA as *const u64),
             initialize_dependencies: None,
             default_major_function: 0,

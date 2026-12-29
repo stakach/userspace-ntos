@@ -177,8 +177,12 @@ pub(super) extern "win64" fn s_io_get_device_object_pointer(
         if length == 0 || length & 1 != 0 || length > maximum || buffer == 0 {
             return STATUS_OBJECT_NAME_INVALID;
         }
-        let mut ops = HostedLookup { object_name, desired_access };
-        match lookup(&mut ops) {
+        let found = match hosted_framework_library::device_named(object_name) {
+            Some(device) => hosted_driver_stream_file::open(device, desired_access)
+                .map(|file| (file, device)),
+            None => lookup(&mut HostedLookup { object_name, desired_access }),
+        };
+        match found {
             Ok((file, device)) => {
                 write_unaligned(file_out as *mut u64, file);
                 write_unaligned(device_out as *mut u64, device);

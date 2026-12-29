@@ -1041,6 +1041,10 @@ mod hosted_driver_rtl_create_user_thread;
 mod hosted_driver_kmutex;
 #[path = "hosted_dependency_initialize.rs"]
 mod hosted_dependency_initialize;
+#[path = "hosted_private_images.rs"]
+mod hosted_private_images;
+#[path = "hosted_framework_library.rs"]
+mod hosted_framework_library;
 #[path = "hosted_driver_ctype.rs"]
 mod hosted_driver_ctype;
 #[path = "hosted_driver_resource.rs"]
@@ -1651,7 +1655,7 @@ pub const SH_RESOURCE_INTERRUPT_DELIVERIES: u64 = 0x468; // out: ISR delivery co
 pub const SH_DPC_QUEUE_DROPS: u64 = 0x480; // out: rejected root-owned KDPC insertions
 pub const SH_DPC_DELIVERIES: u64 = 0x488; // out: deferred routines called
 pub const SH_SEH_FOREIGN_CALL2_VA: u64 = 0x490; // in: admitted PE boundary for two-argument callbacks
-pub const SH_DLL_INITIALIZE_COUNT: u64 = 0x498; // in: dependencies that export DllInitialize
+pub const SH_PRIVATE_IMAGE_COUNT: u64 = 0x498; // in: images in this address space
 pub const SH_SEH_FOREIGN_CALL16_VA: u64 = 0x4A8; // in: admitted PE boundary for variable-arity callbacks
 pub const SH_DLL_INITIALIZE_STATUS: u64 = 0x4B8; // out: the last DllInitialize NTSTATUS
 pub const SH_RESOURCE_INTERFACE_TYPE: u64 = 0x4C8; // in: granted INTERFACE_TYPE for bus APIs
@@ -1749,9 +1753,9 @@ pub const SH_RESOURCE_ADDRESS_KIND_PORT: u8 = 2;
 pub const SH_HANDOFF_ARENA_BASE: u64 = SH_RESOURCE_ADDRESS_RECORDS
     + SH_RESOURCE_ADDRESS_RECORD_CAPACITY * SH_RESOURCE_ADDRESS_RECORD_SIZE;
 pub const SH_HANDOFF_ARENA_LIMIT: u64 = FSD_SHARED_FRAMES * 0x1000;
-pub const SH_DLL_INITIALIZE_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in: DllInitialize routines
-pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 = hosted_dependency_initialize::ARENA_BYTES;
-pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: dependent stack
+pub const SH_PRIVATE_IMAGES: u64 = SH_HANDOFF_ARENA_BASE; // in: see hosted_private_images
+pub const SH_PRIVATE_IMAGE_BYTES: u64 = hosted_private_images::ARENA_BYTES;
+pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_PRIVATE_IMAGES + SH_PRIVATE_IMAGE_BYTES; // in: dependent stack
 pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_CALLER_RSP + 0x08; // in: stack args
 pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 = 8;
 pub const SH_PROVIDER_EXPORT_MARSHAL_BASE: u64 =
@@ -7080,6 +7084,8 @@ const HOSTED_DEVICE_OP_START_PACKET_CANCELABLE: u64 = 41;
 /// arg2 is 1 for a last-chance registration.
 const HOSTED_DEVICE_OP_REGISTER_SHUTDOWN: u64 = 44;
 const HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN: u64 = 45;
+/// A framework library's driver object came (arg2 is 1) or went.
+const HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT: u64 = 46;
 /// Reply generation that tells IoStartPacket to call its CancelFunction with the lock held.
 const START_PACKET_REPLY_CANCEL: u64 = u64::MAX;
 const HOSTED_DEVICE_INTERFACE_ARG_LINK_LEN: u64 = 0;
@@ -22857,6 +22863,8 @@ struct PlannedDependencyImage {
     provider: HostedAscii<HOSTED_DEP_PROVIDER_MAX>,
     src_va: u64,
     src_size: u32,
+    /// The service of a framework library, by which its client loads it.
+    library: Option<HostedAscii<128>>,
 }
 
 #[derive(Clone, Copy)]
@@ -39996,7 +40004,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("memcpy", s_memcpy as *const () as usize as u64);
     reg.bind(
         "ZwQuerySystemInformation",
-        crate::ntoskrnl_shared::s_query_system_information as *const () as usize as u64,
+        hosted_private_images::zw_query_system_information as *const () as usize as u64,
     );
     reg.bind("memmove", s_memmove as *const () as usize as u64);
     reg.bind("memchr", hosted_driver_crt_memchr::memchr as *const () as usize as u64);
@@ -41433,26 +41441,30 @@ pub unsafe extern "C" fn fsd_component_entry(heap_frames: u64) -> ! {
     crate::spawn_hosts::component_main(
         FSD_SHARED_VADDR,
         FSD_CODE_VA,
-        crate::spawn_hosts::DriverObjectSpec {
-            size: WDM_X64_DRIVER_OBJECT_SIZE as u64,
-            size_field: WDM_X64_DRIVER_OBJECT_SIZE as u16,
-            driver_object_off: SH_DRVOBJ,
-            ext_size: WDM_X64_DRIVER_EXTENSION_SIZE as u64,
-            mj: WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64,
-            mj_table_off: SH_MJ_TABLE, // 0x18 — the FSD records its MajorFunction[] base here
-            pool: pool_alloc,
-            pre_driver_entry: Some(hosted_driver_object_claim::claim_before_entry),
-            foreign_call2_va: read_volatile(
-                (FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64,
-            ),
-            initialize_dependencies: Some(hosted_dependency_initialize::run),
-            default_major_function: fsd_invalid_device_request as *const () as u64,
-        },
+        fsd_driver_object_spec(),
         SH_REQ_STATUS,      // FSD status offset (0x70)
         FSD_DISPATCH_LABEL, // 0x771
         fsd_dispatch,       // major → MajorFunction[major] → run_irp
         fsd_post_driver_entry,
     )
+}
+
+/// The DRIVER_OBJECT of a hosted driver, and of a framework library that runs in its domain.
+unsafe fn fsd_driver_object_spec() -> crate::spawn_hosts::DriverObjectSpec {
+    crate::spawn_hosts::DriverObjectSpec {
+        size: WDM_X64_DRIVER_OBJECT_SIZE as u64,
+        size_field: WDM_X64_DRIVER_OBJECT_SIZE as u16,
+        driver_object_off: SH_DRVOBJ,
+        ext_size: WDM_X64_DRIVER_EXTENSION_SIZE as u64,
+        mj: WDM_X64_DRIVER_MAJOR_FUNCTION_OFFSET as u64,
+        mj_table_off: SH_MJ_TABLE, // 0x18 — the FSD records its MajorFunction[] base here
+        pool: pool_alloc,
+        pre_driver_entry: Some(hosted_driver_object_claim::claim_before_entry),
+        foreign_call2_va: read_volatile((FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64),
+        initialize_dependencies: Some(hosted_dependency_initialize::run),
+        registry_path: Some(hosted_dependency_initialize::registry_path),
+        default_major_function: fsd_invalid_device_request as *const () as u64,
+    }
 }
 
 /// FSD `post_driver_entry` (runs between DriverEntry and the FIRST `send_done`, exactly as the old
@@ -41772,7 +41784,8 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_PROVIDER_CALLBACK {
         return component_dispatch_provider_callback();
     }
-    let mj_base = request_drv + 0x70;
+    let device = read_volatile((FSD_SHARED_VADDR + SH_ACTIVE_DEVICE_OBJECT) as *const u64);
+    let mj_base = hosted_framework_library::driver_of_device(device, request_drv) + 0x70;
     let handler = read_volatile((mj_base + major * 8) as *const u64);
     if handler != 0 {
         run_irp(major, handler)
@@ -44434,7 +44447,24 @@ unsafe fn raw_pe_size_of_image(src_va: u64, src_size: u32) -> Option<u32> {
     raw_u32(layout.src_va, layout.src_size, layout.opt.checked_add(56)?)
 }
 
+/// The images that the one at `src_va` needs in its own address space: the DLLs it imports and
+/// the framework libraries it binds to.
 unsafe fn raw_pe_collect_hosted_dependencies(
+    src_va: u64,
+    src_size: u32,
+    out: &mut Vec<HostedAscii<HOSTED_DEP_PROVIDER_MAX>>,
+) -> Option<()> {
+    raw_pe_collect_hosted_imports(src_va, src_size, out)?;
+    for library in hosted_framework_library::libraries(src_va, src_size) {
+        if !dependency_name_list_contains(out, &library.file) {
+            out.try_reserve(1).ok()?;
+            out.push(library.file);
+        }
+    }
+    Some(())
+}
+
+unsafe fn raw_pe_collect_hosted_imports(
     src_va: u64,
     src_size: u32,
     out: &mut Vec<HostedAscii<HOSTED_DEP_PROVIDER_MAX>>,
@@ -44501,7 +44531,7 @@ unsafe fn collect_hosted_dependency_closure(
         print_str(b"\n");
         return None;
     }
-    if visiting.len() as u64 >= hosted_dependency_initialize::CAPACITY {
+    if visiting.len() as u64 >= hosted_private_images::DEPENDENCIES {
         print_str(b"[driver-launch] dependency recursion capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -44550,7 +44580,7 @@ unsafe fn collect_hosted_dependency_closure(
     if dependency_plan_contains(plan, &provider_name) {
         return Some(());
     }
-    if plan.len() as u64 >= hosted_dependency_initialize::CAPACITY {
+    if plan.len() as u64 >= hosted_private_images::DEPENDENCIES {
         print_str(b"[driver-launch] dependency support record capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -44561,6 +44591,7 @@ unsafe fn collect_hosted_dependency_closure(
         provider: provider_name,
         src_va,
         src_size,
+        library: None,
     });
     Some(())
 }
@@ -44636,6 +44667,17 @@ unsafe fn plan_hosted_images(
             &mut dependencies,
         )?;
         provider_idx += 1;
+    }
+    let mut libraries = hosted_framework_library::libraries(primary_src_va, primary_src_size);
+    for dependency in &dependencies {
+        libraries.extend(hosted_framework_library::libraries(dependency.src_va, dependency.src_size));
+    }
+    for library in libraries {
+        let image = dependencies.iter_mut()
+            .find(|image| hosted_ascii_eq_ignore_case(&image.provider, &library.file));
+        if let Some(image) = image {
+            image.library = Some(library.service);
+        }
     }
 
     let primary_image_len = raw_pe_size_of_image(primary_src_va, primary_src_size)? as u64;
@@ -45215,7 +45257,7 @@ unsafe fn load_hosted_dependency_images(
     mut executable_thunks: Option<&mut HostedExecutableThunkWriter>,
     exception_images: &mut Vec<nt_unwind::exception_images::AdmittedExceptionImage>,
 ) -> Option<()> {
-    hosted_dependency_initialize::clear(shared_va);
+    hosted_private_images::clear(shared_va);
 
     let mut dep_offset = plan.private_dependency_offset;
     let mut idx = 0usize;
@@ -45279,9 +45321,16 @@ unsafe fn load_hosted_dependency_images(
         print_str(b" entry=0x");
         print_hex(dep_entry_rva);
         print_str(b"\n");
-        if let Some(routine) = lookup_loaded_dependency_export(provider, "DllInitialize") {
-            hosted_dependency_initialize::append(shared_va, &provider_name, routine)?;
-        }
+        hosted_private_images::append(shared_va, hosted_private_images::PrivateImage {
+            base: dep_run_va,
+            size: dep_image_len,
+            entry: dep_run_va + u64::from(dep_entry_rva),
+            dll_initialize: lookup_loaded_dependency_export(provider, "DllInitialize").unwrap_or(0),
+            path: hosted_private_images::module_path(&dep_path[..dep_path_len])?,
+            service: planned.library.unwrap_or_else(HostedAscii::empty),
+            library: planned.library.is_some(),
+            driver_object: AtomicU64::new(0),
+        })?;
         dep_offset = align_up_4k(dep_offset.checked_add(dep_image_len as u64)?)?;
         idx += 1;
     }
@@ -45420,10 +45469,11 @@ pub(crate) unsafe fn begin_load_driver(
     fs: &Fat32,
     path: &[u8],
     class: DriverClass,
+    service_name: &str,
     driver_object_path: &str,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> DriverLoad {
-    match begin_load_driver_checked(fs, path, class, driver_object_path, caller) {
+    match begin_load_driver_checked(fs, path, class, service_name, driver_object_path, caller) {
         Ok(load) => load,
         Err(status) => DriverLoad::Done(Err(status)),
     }
@@ -45433,6 +45483,7 @@ unsafe fn begin_load_driver_checked(
     fs: &Fat32,
     path: &[u8],
     class: DriverClass,
+    service_name: &str,
     driver_object_path: &str,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> Result<DriverLoad, nt_status::NtStatus> {
@@ -45469,7 +45520,7 @@ unsafe fn begin_load_driver_checked(
         return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     };
 
-    let entered = match load_driver_reserved(fs, path, driver_object_path, instance, caller) {
+    let entered = match load_driver_reserved(fs, path, service_name, driver_object_path, instance, caller) {
         Ok(progress) => progress,
         Err(status) => EnteredLoadProgress {
             progress: LoadProgress::Done(Err(status)), parent: None,
@@ -45765,6 +45816,7 @@ pub(crate) unsafe fn retire_quarantined_launches() -> usize {
 unsafe fn load_driver_reserved(
     fs: &Fat32,
     path: &[u8],
+    service_name: &str,
     driver_object_path: &str,
     instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
@@ -46045,6 +46097,21 @@ unsafe fn load_driver_reserved(
         .validate_catalog(&exception_catalog)
         .map_err(|_| nt_status::NtStatus::INVALID_IMAGE_FORMAT)?;
     let _ = register_system_module(path, primary_exec_va, image_len);
+    const STATUS_NAME_TOO_LONG: nt_status::NtStatus = nt_status::NtStatus(0xC000_0106_u32 as i32);
+    let mut service = HostedAscii::empty();
+    if !service.set_str(service_name) {
+        return Err(STATUS_NAME_TOO_LONG);
+    }
+    hosted_private_images::append(win.shared_va, hosted_private_images::PrivateImage {
+        base: primary_run_va,
+        size: image_len,
+        entry: primary_run_va + u64::from(entry_rva),
+        dll_initialize: 0,
+        path: hosted_private_images::module_path(path).ok_or(STATUS_NAME_TOO_LONG)?,
+        service,
+        library: false,
+        driver_object: AtomicU64::new(0),
+    }).ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     print_str(b"[driver-launch] DriverEntry rva=0x");
     print_hex(entry_rva);
     if planned_images.primary_offset != 0 {
@@ -46530,7 +46597,7 @@ impl LoadTail {
         let verdict = read_volatile((shared_va + SH_VERDICT) as *const u32);
         let de_status = read_volatile((shared_va + SH_DE_STATUS) as *const i32);
         let dll_initialize_count =
-            read_volatile((shared_va + SH_DLL_INITIALIZE_COUNT) as *const u32);
+            hosted_private_images::images(shared_va).filter(|image| image.dll_initialize != 0).count();
         let dll_initialize_status =
             read_volatile((shared_va + SH_DLL_INITIALIZE_STATUS) as *const i32);
         let drvobj = read_volatile((shared_va + SH_DRVOBJ) as *const u64);
@@ -46559,7 +46626,7 @@ impl LoadTail {
         print_u64(demand);
         if dll_initialize_count != 0 {
             print_str(b" dll-initialize=");
-            print_u64(u64::from(dll_initialize_count));
+            print_u64(dll_initialize_count as u64);
             print_str(b" dll-initialize-status=0x");
             print_hex(dll_initialize_status as u32);
         }
@@ -65796,6 +65863,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_UNREGISTER_FILE_SYSTEM
             | HOSTED_DEVICE_OP_REGISTER_SHUTDOWN
             | HOSTED_DEVICE_OP_UNREGISTER_SHUTDOWN
+            | HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT
             | HOSTED_DEVICE_OP_REPORT_POWER_STATE
             | HOSTED_DEVICE_OP_SET_START_IO_ATTRIBUTES
             | HOSTED_DEVICE_OP_START_PACKET
@@ -65868,6 +65936,15 @@ pub(crate) fn service_hosted_device(
         }
         return (
             hosted_driver_object_claim::service_claim(ch, pdo_object, active_reply_cap),
+            0, 0, 0,
+        );
+    }
+    if op == HOSTED_DEVICE_OP_LIBRARY_DRIVER_OBJECT {
+        if arg2 > 1 || arg3 != 0 {
+            return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+        }
+        return (
+            hosted_framework_library::service_driver_object(ch, pdo_object, arg2 == 1, active_reply_cap),
             0, 0, 0,
         );
     }

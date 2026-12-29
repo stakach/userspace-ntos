@@ -8198,6 +8198,9 @@ pub(crate) struct DriverObjectSpec {
     pub foreign_call2_va: u64,
     /// Call `DllInitialize` in the DLLs this image brought with it. A failure stops the load.
     pub initialize_dependencies: Option<unsafe fn(shared_va: u64) -> i32>,
+    /// The UNICODE_STRING that DriverEntry gets as its RegistryPath, or zero without memory.
+    /// `None` passes an empty one.
+    pub registry_path: Option<unsafe fn() -> u64>,
     /// Component-local WDM default dispatch pointer for unclaimed MajorFunction slots. `0` leaves the
     /// table zeroed for hosts that do not expose WDM majors, such as win32k's syscall server.
     pub default_major_function: u64,
@@ -8258,7 +8261,7 @@ pub(crate) unsafe fn component_main(
         );
         let entry = code_va + entry_rva as u64;
         let foreign_call2 = spec.foreign_call2_va;
-        if foreign_call2 == 0 {
+        if foreign_call2 == 0 || reg_path == 0 {
             status = STATUS_INVALID_PARAMETER_I32;
         } else {
             let de: unsafe extern "win64" fn(u64, u64, u64) -> i32 =
@@ -8371,11 +8374,14 @@ const SH_REQ_SEL_H: u64 = 0x40;
 /// IoStatus.Information out (FSD @0x78). win32k does not use this field.
 const SH_REQ_INFO_H: u64 = 0x78;
 
-unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
-    // DRIVER_OBJECT (Type@0=4, Size@2, DriverExtension at the NT x64 offset, DriverUnload=0,
-    // MajorFunction@spec.mj).
+/// A DRIVER_OBJECT (Type@0=4, Size@2, DriverExtension at the NT x64 offset, DriverUnload=0,
+/// MajorFunction@spec.mj), or zero without memory for it.
+pub(crate) unsafe fn new_driver_object(spec: &DriverObjectSpec) -> u64 {
     let drv = (spec.pool)(spec.size);
     let ext = (spec.pool)(spec.ext_size);
+    if drv == 0 || ext == 0 {
+        return 0;
+    }
     let mut j = 0u64;
     while j < spec.ext_size {
         core::ptr::write_unaligned((ext + j) as *mut u64, 0);
@@ -8401,6 +8407,17 @@ unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
             core::ptr::write_unaligned((drv + off) as *mut u64, spec.default_major_function);
             off += 8;
         }
+    }
+    drv
+}
+
+unsafe fn component_driver_entry_context(spec: DriverObjectSpec) -> (u64, u64) {
+    let drv = new_driver_object(&spec);
+    if drv == 0 {
+        panic!("no memory for the driver object");
+    }
+    if let Some(registry_path) = spec.registry_path {
+        return (drv, registry_path());
     }
 
     // RegistryPath UNICODE_STRING { Length=0, MaximumLength=2, Buffer=&NUL }.

@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod exports;
+mod framework_binding;
 mod headers;
 mod image;
 mod image_header_capture;
@@ -31,6 +32,7 @@ pub mod system_image_request;
 pub mod system_module;
 
 pub use exports::ExportedSymbol;
+pub use framework_binding::{framework_bindings, FrameworkBinding};
 pub use headers::{
     DataDirectory, Headers, Section, DIRECTORY_ENTRY_DELAY_IMPORT, DIRECTORY_ENTRY_EXPORT,
     DIRECTORY_ENTRY_RESOURCE, DIRECTORY_ENTRY_TLS,

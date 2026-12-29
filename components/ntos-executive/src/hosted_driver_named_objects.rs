@@ -112,6 +112,11 @@ extern "win64" fn zw_query_symbolic_link_object(handle: u64, target: u64, length
     }
 }
 
+/// The name of one of this driver's devices, if it has one.
+pub(super) unsafe fn name_of_device(device: u64) -> Option<ObjectName> {
+    (call(DEVICE_NAME, device, 0, 0).0 == STATUS_SUCCESS).then(|| answered_name())?
+}
+
 /// `NTSTATUS ObQueryNameString(PVOID Object, POBJECT_NAME_INFORMATION, ULONG Length,
 /// PULONG ReturnLength)`. Device and driver objects are named here; another object is refused.
 extern "win64" fn ob_query_name_string(
