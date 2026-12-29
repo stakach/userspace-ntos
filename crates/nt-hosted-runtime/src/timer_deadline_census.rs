@@ -119,7 +119,7 @@ mod tests {
         let mut census = TimerDeadlineCensus::new();
         census.observe(None, 100, 0);
         census.observe(Some((80, u64::MAX)), 100, 1);
-        census.observe(Some((70, 81)), 100, 2);
+        census.observe(Some((70, 82)), 100, 2);
         census.observe(Some((90, 75)), 100, 5);
         census.observe(Some((90, 74)), 100, 4);
         census.observe(Some((90, 0)), 100, 3);
@@ -127,8 +127,8 @@ mod tests {
         assert_eq!(census.sample(None).due, 0);
         assert_eq!(census.sample(Some(24)), TimerDeadlineSample::default());
         assert_eq!(census.sample(Some(u64::MAX)).scans, 3);
-        assert_eq!(census.sample(Some(81)).lateness_total_100ns, 60);
-        assert_eq!(census.sample(Some(0)), census.sample(Some(81)));
+        assert_eq!(census.sample(Some(82)).lateness_total_100ns, 60);
+        assert_eq!(census.sample(Some(0)), census.sample(Some(82)));
         assert_eq!(census.sample(Some(74)).lateness_total_100ns, 10);
         assert_eq!(census.sample(Some(74)).work_units, 4);
         assert_eq!(census.sample(Some(75)).lateness_total_100ns, 10);
@@ -168,13 +168,13 @@ mod tests {
         let sources = [
             29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-            62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+            62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
         ];
         let mut census = TimerDeadlineCensus::new();
         for source in sources {
             census.observe(Some((100, source)), 100 + source, source);
         }
-        census.observe(Some((90, 81)), 100, 1);
+        census.observe(Some((90, 82)), 100, 1);
         census.observe(Some((80, u64::MAX)), 100, 2);
         for source in sources {
             let sample = census.sample(Some(source));
