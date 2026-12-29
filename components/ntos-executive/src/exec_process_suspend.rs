@@ -23,7 +23,9 @@ impl ExecNtHandler {
         handle: u64,
         operation: ThreadSuspendOperation,
     ) -> Result<(), u32> {
-        let (pid, _) = self.resolve_process_for_access(handle, PROCESS_SUSPEND_RESUME)?;
+        // An ended process still has its object, but no address space.
+        let caller = self.pm_pid_for_pi(self.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let pid = self.pm.resolve_process_handle(caller, handle, PROCESS_SUSPEND_RESUME)?;
         let mut result = Ok(());
         let mut next = self.pm.next_thread_to_control(pid, None)?;
         while let Some(tid) = next {
