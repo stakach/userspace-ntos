@@ -369,6 +369,22 @@ impl SyscallRetryReply {
         Self { length: UNKNOWN_SYSCALL_REPLY_WORDS, words }
     }
 
+    /// UnknownSyscall transport for a caller that was parked without its entry registers: they are
+    /// still in its thread. `context` is a `seL4_UserContext` of 20 words; its instruction
+    /// pointer is not current after a system call, so the parked coordinates are used instead.
+    pub fn parked_unknown_syscall(
+        context: &[u64; 20],
+        resume_ip: u64,
+        resume_sp: u64,
+        resume_flags: u64,
+    ) -> Option<Self> {
+        const RAX: usize = 3;
+        let mut registers = [0; UNKNOWN_SYSCALL_REPLY_WORDS];
+        registers[..15].copy_from_slice(&context[RAX..RAX + 15]);
+        let retry_ip = unknown_syscall_retry_ip(resume_ip)?;
+        Some(Self::unknown_syscall(registers[0], registers, retry_ip, resume_sp, resume_flags))
+    }
+
     pub const fn length(&self) -> usize {
         self.length
     }

@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use nt_io_manager::create_remount::{given_up, MAX_OPEN_ATTEMPTS, OPEN_AGAIN};
 use nt_object_client::{FileTargetOwnedOutcome, FileTargetOwnedTerminal, PendingFileTargetCall};
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
 
@@ -54,6 +55,8 @@ pub(crate) struct PendingNativeFileTargetOpen {
     service_number: u32,
     reply: u64,
     abandoned: bool,
+    /// How often a file system sent this open back because another volume is there now.
+    attempts: u8,
     phase: Phase,
 }
 
@@ -102,7 +105,7 @@ pub(crate) unsafe fn capture(
         pi: handler.pi, tid: handler.current_tid, badge: handler.current_badge,
         resume_ip: handler.current_resume_ip, sp: handler.current_sp,
         flags: handler.current_flags, native_call_transport: handler.current_native_call_transport,
-        service_number: handler.current_service_number, reply: 0, abandoned: false,
+        service_number: handler.current_service_number, reply: 0, abandoned: false, attempts: 0,
         phase: Phase::Lookup,
     });
     Ok(())
@@ -314,6 +317,14 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                     work.phase = if work.reference.release(&mut handler.pm).is_ok() {
                         Phase::Done
                     } else { Phase::Quarantined };
+                }
+                Some((OPEN_AGAIN, false)) => {
+                    work.attempts += 1;
+                    work.phase = if work.attempts < MAX_OPEN_ATTEMPTS {
+                        Phase::Lookup
+                    } else {
+                        Phase::ReplyReady(given_up(OPEN_AGAIN))
+                    };
                 }
                 Some((status, false)) if status != nt_status::NtStatus::PENDING.raw() as u32 => {
                     work.phase = Phase::ReplyReady(status);

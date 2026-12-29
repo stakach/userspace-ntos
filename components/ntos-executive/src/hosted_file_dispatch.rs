@@ -223,17 +223,19 @@ impl ExecuteTail {
         })
     }
 
-    /// Reserve the SCSI data DMA this dispatch moves; its settlement is then owed by `finish`.
+    /// Reserve the DMA for the data and sense bytes this SCSI dispatch moves; its settlement is then owed by `finish`.
     fn reserve_scsi_data(
         &mut self,
         request: &IrpDispatchRequest,
         projection: &IrpProjection,
     ) -> Result<(), nt_status::NtStatus> {
         let IoParameters::Scsi(parameters) = &projection.parameters else { return Ok(()) };
-        if parameters.data_length == 0 { return Ok(()); }
+        let Some(extent) = nt_io_manager::scsi_srb_transport::ScsiDmaExtent::new(
+            u64::from(parameters.data_length), u64::from(parameters.sense_length),
+        ) else { return Ok(()) };
         unsafe {
             hosted_scsi_dma_reservation::reserve_for_dispatch(
-                request, parameters.route.provider_pdo, u64::from(parameters.data_length),
+                request, parameters.route.provider_pdo, extent.length(),
             )
         }?;
         self.scsi_data = true;

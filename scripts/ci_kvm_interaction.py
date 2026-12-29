@@ -43,6 +43,9 @@ POINTER_SETTLE = 0.3  # let the guest drain queued motion before a button change
 CLICK_HOLD = 0.15  # a lone click holds long enough for the guest to read the press
 KEY_PAUSE = 0.05
 POINTER_ACTIONS = ("move", "click", "double_click")
+# Replaces the disc in the guest's drive by another image beside the scripts' other files.
+DISC_ACTION = "disc"
+DISC_IMAGE = re.compile(r"[a-z0-9][a-z0-9-]*\.iso")
 VERIFIED_POINTER_ACTION = "verified_click"
 VERIFIED_TEXT_POINTER_ACTION = "verified_text_click"
 CONDITIONAL_POINTER_ACTION = "verified_click_if_needed"
@@ -171,6 +174,10 @@ def _action(value, screen, field):
         if not isinstance(argument, str) or not argument:
             raise ValueError(f"{field}.type must be non-empty text")
         text_chords(argument)
+        return kind, argument
+    if kind == DISC_ACTION:
+        if not isinstance(argument, str) or not DISC_IMAGE.fullmatch(argument):
+            raise ValueError(f"{field}.{DISC_ACTION} must be the file name of an .iso image")
         return kind, argument
     raise ValueError(f"{field} has unknown action {kind!r}")
 
@@ -416,8 +423,9 @@ class InteractionRunner:
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
                  search_surface=None, search_hover=None, search_pointer_masked=None,
                  focus_observer_ready=None, command_prompt_click_receiver=None,
-                 start_dispatch_receiver=None, start_menu_pending=None):
+                 start_dispatch_receiver=None, start_menu_pending=None, change_disc=None):
         self.script = script
+        self.change_disc = change_disc
         self.perform = perform
         self.capture = capture
         self.log_path = Path(log_path)
@@ -732,6 +740,11 @@ class InteractionRunner:
                         start, end, _position = self._command_prompt_click
                         entry.update(button_serial_start=start, button_serial_end=end)
                     self._record(entry)
+                    continue
+                if action[0] == DISC_ACTION:
+                    self.change_disc(action[1])
+                    self._record({"event": "action", "step": self.index + 1, "name": step.name,
+                                  "action": number, "kind": action[0], "argument": action[1]})
                     continue
                 batches = action_batches(action, self.script.screen)
                 if self._command_prompt_retry_expired(sum(pause for _events, pause in batches)):

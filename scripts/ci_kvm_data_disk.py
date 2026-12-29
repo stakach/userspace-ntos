@@ -9,8 +9,10 @@ from pathlib import Path
 
 try:
     from .ci_kvm_exfat import Volume
+    from .ci_kvm_qmp_control import DISC_DRIVE
 except ImportError:
     from ci_kvm_exfat import Volume
+    from ci_kvm_qmp_control import DISC_DRIVE
 
 SECTOR = 512
 PARTITION_START = 2048
@@ -21,6 +23,11 @@ PARTITION_TYPE = 0x07
 PROOF_FILE = "proof.txt"
 PROOF_TEXT = "This line was read from the second disk"
 PROOF_FILE_SIZE = len(PROOF_TEXT) + len("\r\n")
+DRIVE_EVENTS = ("ide_atapi_cmd_packet", "ide_atapi_cmd_error", "ahci_reset_port")
+# The disc that replaces the first one while the guest runs.
+SECOND_DISC_FILE = "changed.txt"
+SECOND_DISC_TEXT = "This line was read after the disc was changed"
+SECOND_DISC_FILE_SIZE = len(SECOND_DISC_TEXT) + len("\r\n")
 # What the guest writes with `echo`.
 WRITTEN_FILE = "written.txt"
 WRITTEN_TEXT = "This line was written by the guest"
@@ -70,12 +77,12 @@ def make_disk(path, file_system):
             disk.write(volume.read_bytes())
 
 
-def make_disc(path):
+def make_disc(path, label="PROOF", name=PROOF_FILE, text=PROOF_TEXT):
     """An ISO 9660 disc with Joliet names, which keep their case."""
     with tempfile.TemporaryDirectory() as directory:
-        (Path(directory) / PROOF_FILE).write_bytes(f"{PROOF_TEXT}\r\n".encode("ascii"))
+        (Path(directory) / name).write_bytes(f"{text}\r\n".encode("ascii"))
         path.unlink(missing_ok=True)
-        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-V", "PROOF",
+        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-V", label,
                         "-o", str(path), directory], check=True)
 
 
@@ -95,14 +102,17 @@ def qemu_arguments(path):
     """Attach it behind the boot disk on the controller that `run_specs.sh` names."""
     if Path(path).suffix == ".iso":
         return ["-drive", f"format=raw,file={path},if=none,id=datadisk,media=cdrom,readonly=on",
-                "-device", "ide-cd,drive=datadisk,bus=ahci0.1"]
+                "-device", f"ide-cd,drive=datadisk,bus=ahci0.1,id={DISC_DRIVE}",
+                # What the drive is asked and what it refuses, in QEMU's log with the time.
+                "-msg", "timestamp=on",
+                *(part for event in DRIVE_EVENTS for part in ("-trace", event))]
     return ["-drive", f"format=raw,file={path},if=none,id=datadisk",
             "-device", "ide-hd,drive=datadisk,bus=ahci0.1"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--file-system", choices=[*FORMATS, "disc"], default="ntfs")
+    parser.add_argument("--file-system", choices=[*FORMATS, "disc", "second-disc"], default="ntfs")
     parser.add_argument("--check-written", action="store_true",
                         help="check the files on the disk instead of making it")
     parser.add_argument("path", type=Path)
@@ -111,6 +121,8 @@ def main():
         check_written(args.path)
     elif args.file_system == "disc":
         make_disc(args.path)
+    elif args.file_system == "second-disc":
+        make_disc(args.path, "CHANGED", SECOND_DISC_FILE, SECOND_DISC_TEXT)
     else:
         make_disk(args.path, args.file_system)
 

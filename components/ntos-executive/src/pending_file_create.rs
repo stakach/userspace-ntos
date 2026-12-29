@@ -6,6 +6,8 @@ use nt_io_manager::{
     PendingCreateOutputAction as Action, PendingCreateOutputObservation as Observation,
     PendingFileIo, PendingFileIoIdentity, PendingFileIoOperation,
 };
+use nt_io_manager::create_remount::{given_up, OPEN_AGAIN};
+use nt_syscall_abi::SyscallRetryReply;
 
 pub(crate) unsafe fn deliver(
     handler: &mut ExecNtHandler,
@@ -94,5 +96,28 @@ pub(crate) unsafe fn deliver(
         (&mut *core::ptr::addr_of_mut!(PENDING_FILE_IO))
             .observe_create_output_exact(identity, pending.irp_id, action, observation)
             .expect("CREATE output settlement lost its exact owner");
+    }
+}
+
+/// The volume that the open was sent to is no longer on its device. The caller issues the same
+/// call again, which finds the volume that is there now.
+pub(crate) unsafe fn reply_open_again(
+    handler: &ExecNtHandler,
+    pending: &PendingFileIo,
+    reply: u64,
+) -> bool {
+    let retry = if pending.native_call_transport {
+        Some(SyscallRetryReply::native_call([0; 5]))
+    } else {
+        let mut context = [0; 20];
+        handler.hosted_thread_tcb(pending.tid)
+            .filter(|tcb| crate::win32k_glue::tcb_read_regs20_checked(*tcb, &mut context))
+            .and_then(|_| SyscallRetryReply::parked_unknown_syscall(
+                &context, pending.resume_ip, pending.resume_sp, pending.resume_flags))
+    };
+    match retry {
+        Some(retry) => crate::reply_parked_syscall_retry(reply, &retry),
+        None => crate::reply_parked_syscall(
+            reply, u64::from(given_up(OPEN_AGAIN))),
     }
 }
