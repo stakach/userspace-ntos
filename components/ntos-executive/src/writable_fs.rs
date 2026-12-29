@@ -2987,25 +2987,37 @@ pub(crate) unsafe fn link(
 pub(crate) unsafe fn query_directory(
     file_id: u64,
     information_class: u32,
-    return_single_entry: bool,
+    flags: nt_io_manager::StackFlags,
     pattern: Option<&[u16]>,
-    restart_scan: bool,
     output: &mut [u8],
 ) -> nt_fs::DirectoryQueryResult {
+    use nt_io_manager::StackFlags;
+    let return_single_entry = flags.contains(StackFlags::RETURN_SINGLE_ENTRY);
+    let restart_scan = flags.contains(StackFlags::RESTART_SCAN);
     let fs = match writable_fs() {
         Ok(fs) => fs,
         Err(status) => {
             return nt_fs::DirectoryQueryResult { status, information: 0 };
         }
     };
-    let result = fs.zw_query_directory_file(
-        file_id,
-        information_class,
-        return_single_entry,
-        pattern,
-        restart_scan,
-        output,
-    );
+    let result = if flags.contains(StackFlags::NO_CURSOR_UPDATE) {
+        fs.zw_query_directory_file_without_cursor(
+            file_id,
+            information_class,
+            return_single_entry,
+            pattern,
+            output,
+        )
+    } else {
+        fs.zw_query_directory_file(
+            file_id,
+            information_class,
+            return_single_entry,
+            pattern,
+            restart_scan,
+            output,
+        )
+    };
     OVERLAY_DIR_QUERIES.fetch_add(1, Ordering::Relaxed);
     if result.status == nt_fs::STATUS_SUCCESS {
         OVERLAY_DIR_ENTRIES.fetch_add(1, Ordering::Relaxed);

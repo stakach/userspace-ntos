@@ -26,7 +26,9 @@ impl Family {
                 | NativeService::NtWriteFile | NativeService::NtReadFileScatter
                 | NativeService::NtWriteFileGather | NativeService::NtDeviceIoControlFile
                 | NativeService::NtCreateNamedPipeFile | NativeService::NtFsControlFile
-                | NativeService::NtQueryDirectoryFile | NativeService::NtNotifyChangeDirectoryFile
+                | NativeService::NtQueryDirectoryFile | NativeService::NtQueryDirectoryFileEx
+                | NativeService::NtNotifyChangeDirectoryFile
+                | NativeService::NtNotifyChangeDirectoryFileEx
                 | NativeService::NtQueryEaFile | NativeService::NtQueryInformationFile
                 | NativeService::NtSetInformationFile | NativeService::NtSetEaFile
                 | NativeService::NtQueryQuotaInformationFile

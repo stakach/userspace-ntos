@@ -317,3 +317,32 @@ fn provider_admission_refuses_requests_it_cannot_honour_exactly() {
     assert_eq!(refused(file, StackFlags::RESTART_SCAN), NtStatus::INVALID_DEVICE_REQUEST);
     assert_eq!(refused(unlisted, StackFlags::RESTART_SCAN), NtStatus::ACCESS_DENIED);
 }
+
+#[test]
+fn a_query_apart_from_the_cursor_always_starts_over_and_moves_nothing() {
+    let mut fixture = Fixture::new();
+    let file = fixture.open(r"\ReactOS\Fonts", ACCESS, CreateOptions::DIRECTORY_FILE);
+    let class = nt_fs::FILE_NAMES_INFORMATION;
+    let single = StackFlags::RETURN_SINGLE_ENTRY;
+    let mut first = |flags, pattern| {
+        let (status, _, output) = fixture.query(file, class, 512, flags, pattern).unwrap();
+        (status, (status == NtStatus::SUCCESS).then(|| records(class, &output)[0].name.clone()))
+    };
+    let found = |name: &str| (NtStatus::SUCCESS, Some(name.to_string()));
+    let apart = single | StackFlags::NO_CURSOR_UPDATE;
+    assert_eq!(first(single, None), found("."));
+    assert_eq!(first(apart, Some("*.ttf")), found("arial.ttf"));
+    assert_eq!(first(apart, Some("*.ttf")), found("arial.ttf"));
+    // The File's own scan goes on where it was, with its own pattern.
+    assert_eq!(first(single, None), found(".."));
+}
+
+#[test]
+fn only_the_documented_query_flags_are_accepted() {
+    use nt_io_manager::directory_query_flags;
+    assert_eq!(directory_query_flags(0), Some(StackFlags::empty()));
+    assert_eq!(directory_query_flags(0x1b).map(|flags| flags.bits()), Some(0x1b));
+    for refused in [0x04, 0x20, 0x80, 0x101, u32::MAX] {
+        assert_eq!(directory_query_flags(refused), None);
+    }
+}

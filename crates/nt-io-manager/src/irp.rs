@@ -531,6 +531,8 @@ bitflags::bitflags! {
         const RESTART_SCAN = 0x01;
         const RETURN_SINGLE_ENTRY = 0x02;
         const INDEX_SPECIFIED = 0x04;
+        const RETURN_ON_DISK_ENTRIES_ONLY = 0x08;
+        const NO_CURSOR_UPDATE = 0x10;
         const WATCH_TREE = 0x01;
     }
 }

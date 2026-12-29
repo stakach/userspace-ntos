@@ -242,7 +242,7 @@ pub(crate) fn validate_external_parameter_layout(
                 || input_len != 0
                 || output_len != parameters.length
                 || system_buffer_len != parameters.length as usize
-                || stack_flags.bits() & !0x07 != 0
+                || !crate::directory_control::QUERY_DIRECTORY_STACK_FLAGS.contains(stack_flags)
                 || !crate::valid_directory_query_parameters(parameters)
             {
                 return Err(NtStatus::INVALID_PARAMETER);

@@ -6151,6 +6151,54 @@ impl FileSystem {
         restart_scan: bool,
         output: &mut [u8],
     ) -> DirectoryQueryResult {
+        let mut state = self.obj(handle).map_or_else(DirectoryQueryState::new, |obj| obj.query);
+        let result = self.query_open_directory(
+            handle,
+            &mut state,
+            information_class,
+            return_single_entry,
+            pattern,
+            restart_scan,
+            output,
+        );
+        if let Some(obj) = self.obj_mut(handle) {
+            obj.query = state;
+        }
+        result
+    }
+
+    /// The same query from the start of the directory, apart from the file object's cursor
+    /// (`SL_NO_CURSOR_UPDATE`).
+    pub fn zw_query_directory_file_without_cursor(
+        &self,
+        handle: u64,
+        information_class: u32,
+        return_single_entry: bool,
+        pattern: Option<&[u16]>,
+        output: &mut [u8],
+    ) -> DirectoryQueryResult {
+        self.query_open_directory(
+            handle,
+            &mut DirectoryQueryState::new(),
+            information_class,
+            return_single_entry,
+            pattern,
+            true,
+            output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_open_directory(
+        &self,
+        handle: u64,
+        state: &mut DirectoryQueryState,
+        information_class: u32,
+        return_single_entry: bool,
+        pattern: Option<&[u16]>,
+        restart_scan: bool,
+        output: &mut [u8],
+    ) -> DirectoryQueryResult {
         let Some(obj) = self.obj(handle) else {
             return DirectoryQueryResult {
                 status: STATUS_INVALID_HANDLE,
@@ -6164,9 +6212,8 @@ impl FileSystem {
                 information: 0,
             };
         };
-        let mut state = obj.query;
-        let result = query_directory_by_index(
-            &mut state,
+        query_directory_by_index(
+            state,
             entry_count,
             |index| self.volume.directory_entry(node_id, index),
             information_class,
@@ -6174,9 +6221,7 @@ impl FileSystem {
             pattern,
             restart_scan,
             output,
-        );
-        self.obj_mut(handle).unwrap().query = state;
-        result
+        )
     }
 
     /// `ZwSetInformationFile` (spec §19) for the classes a writable volume must serve:
