@@ -1,10 +1,10 @@
 use nt_io_manager::kernel_irp_builder::{
     IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPUT_OPERATION,
-    SL_OVERRIDE_VERIFY_VOLUME,
+    SL_OVERRIDE_VERIFY_VOLUME, SL_WRITE_THROUGH,
 };
 use nt_io_manager::retained_query_path_forward::SourceIrpTicket;
-use nt_io_manager::source_device_read::{
-    admit_source_device_read, SourceDeviceRead, SourceDeviceReadBuffers, SourceDeviceReadRequest,
+use nt_io_manager::source_device_transfer::{
+    admit_source_device_transfer, DeviceTransferKind, SourceDeviceTransfer, SourceDeviceTransferBuffers, SourceDeviceTransferRequest,
 };
 use nt_io_manager::source_irp_auxiliary::{
     SourceIrpAuxiliary, SourceIrpCompletionOwner,
@@ -48,14 +48,14 @@ fn auxiliary() -> SourceIrpAuxiliary {
 }
 
 fn admit(
-    request: SourceDeviceReadRequest,
+    request: SourceDeviceTransferRequest,
     auxiliary: SourceIrpAuxiliary,
-) -> Option<SourceDeviceRead> {
-    admit_source_device_read(request, SourceDeviceReadBuffers::built(auxiliary)?)
+) -> Option<SourceDeviceTransfer> {
+    admit_source_device_transfer(request, SourceDeviceTransferBuffers::built(auxiliary)?)
 }
 
-fn request(auxiliary: SourceIrpAuxiliary) -> SourceDeviceReadRequest {
-    SourceDeviceReadRequest {
+fn request(auxiliary: SourceIrpAuxiliary) -> SourceDeviceTransferRequest {
+    SourceDeviceTransferRequest {
         source: auxiliary.source,
         ticket: auxiliary.ticket,
         major: nt_io_abi::major::IRP_MJ_READ,
@@ -78,7 +78,7 @@ fn request(auxiliary: SourceIrpAuxiliary) -> SourceDeviceReadRequest {
 fn fileless_read_retains_exact_neither_and_buffered_output_through_completion() {
     let neither = auxiliary();
     let admitted = admit(request(neither), neither).unwrap();
-    assert_eq!(admitted.buffers.output, neither.transfer_buffer.unwrap());
+    assert_eq!(admitted.buffers.memory, neither.transfer_buffer);
     assert_eq!(admitted.buffers.completion, Some(neither.completion));
     assert_eq!(admitted.byte_offset, 0);
 
@@ -86,13 +86,13 @@ fn fileless_read_retains_exact_neither_and_buffered_output_through_completion() 
     buffered.system_buffer = Some(SourcePoolAllocationIdentity {
         component_address: SYSTEM, capacity: 512, pool_generation: 8,
     });
-    let buffered_request = SourceDeviceReadRequest {
+    let buffered_request = SourceDeviceTransferRequest {
         irp_flags: IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION,
         system_buffer: SYSTEM,
         ..request(buffered)
     };
     let admitted = admit(buffered_request, buffered).unwrap();
-    assert_eq!(admitted.buffers.output, buffered.transfer_buffer.unwrap());
+    assert_eq!(admitted.buffers.memory, buffered.transfer_buffer);
     assert_eq!(admitted.buffers.system_buffer, buffered.system_buffer);
 }
 
@@ -105,17 +105,17 @@ fn direct_read_requires_the_pinned_mdl_and_output_mapping() {
         },
         registry_generation: 13,
     });
-    let direct_request = SourceDeviceReadRequest {
+    let direct_request = SourceDeviceTransferRequest {
         mdl: MDL, user_buffer: 0,
         ..request(direct)
     };
     let admitted = admit(direct_request, direct).unwrap();
     assert_eq!(admitted.buffers.mdl, direct.mdl);
-    assert_eq!(admitted.buffers.output, direct.transfer_buffer.unwrap());
-    assert!(admit(SourceDeviceReadRequest {
+    assert_eq!(admitted.buffers.memory, direct.transfer_buffer);
+    assert!(admit(SourceDeviceTransferRequest {
         mdl: MDL + 1, ..direct_request
     }, direct).is_none());
-    assert!(admit(SourceDeviceReadRequest {
+    assert!(admit(SourceDeviceTransferRequest {
         user_buffer: OUTPUT, ..direct_request
     }, direct).is_none());
 }
@@ -125,20 +125,22 @@ fn read_rejects_wrong_device_source_generation_and_mutated_shape() {
     let auxiliary = auxiliary();
     let valid = request(auxiliary);
     for wrong in [
-        SourceDeviceReadRequest { target_device_object: DEVICE + 8, ..valid },
-        SourceDeviceReadRequest { file_object: 0x1000, ..valid },
-        SourceDeviceReadRequest { major: nt_io_abi::major::IRP_MJ_WRITE, ..valid },
-        SourceDeviceReadRequest { length: 513, ..valid },
-        SourceDeviceReadRequest { irp_flags: IRP_INPUT_OPERATION, ..valid },
-        SourceDeviceReadRequest { system_buffer: SYSTEM, ..valid },
-        SourceDeviceReadRequest { stack_flags: 0x80, ..valid },
-        SourceDeviceReadRequest {
+        SourceDeviceTransferRequest { target_device_object: DEVICE + 8, ..valid },
+        SourceDeviceTransferRequest { file_object: 0x1000, ..valid },
+        SourceDeviceTransferRequest { major: nt_io_abi::major::IRP_MJ_CREATE, ..valid },
+        SourceDeviceTransferRequest { major: nt_io_abi::major::IRP_MJ_FLUSH_BUFFERS, ..valid },
+        SourceDeviceTransferRequest { stack_flags: SL_WRITE_THROUGH, ..valid },
+        SourceDeviceTransferRequest { length: 513, ..valid },
+        SourceDeviceTransferRequest { irp_flags: IRP_INPUT_OPERATION, ..valid },
+        SourceDeviceTransferRequest { system_buffer: SYSTEM, ..valid },
+        SourceDeviceTransferRequest { stack_flags: 0x80, ..valid },
+        SourceDeviceTransferRequest {
             source: SourceIrpAllocation {
                 pool_generation: auxiliary.source.pool_generation + 1,
                 ..auxiliary.source
             }, ..valid
         },
-        SourceDeviceReadRequest {
+        SourceDeviceTransferRequest {
             ticket: SourceIrpTicket::new(auxiliary.source.domain, 5, 7).unwrap(), ..valid
         },
     ] {
@@ -157,7 +159,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
         (0x01, nt_io_manager::irp_request_flags::IrpRequestFlags::api(false, true)),
     ] {
         let admitted = admit(
-            SourceDeviceReadRequest { irp_flags: raw, ..request(neither) }, neither,
+            SourceDeviceTransferRequest { irp_flags: raw, ..request(neither) }, neither,
         )
         .unwrap_or_else(|| panic!("driver word {raw:#x}"));
         assert_eq!(admitted.request_flags, expected);
@@ -166,7 +168,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
     buffered.system_buffer = Some(SourcePoolAllocationIdentity {
         component_address: SYSTEM, capacity: 512, pool_generation: 8,
     });
-    let admitted = admit(SourceDeviceReadRequest {
+    let admitted = admit(SourceDeviceTransferRequest {
         irp_flags: IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION | 0x03,
         system_buffer: SYSTEM,
         ..request(buffered)
@@ -175,7 +177,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
     // Words NT never issues for READ, or I/O Manager completion state, are refused.
     for raw in [0x02, 0x03, 0x08, 0x80, 0x800] {
         assert!(admit(
-            SourceDeviceReadRequest { irp_flags: raw, ..request(neither) }, neither,
+            SourceDeviceTransferRequest { irp_flags: raw, ..request(neither) }, neither,
         ).is_none(), "{raw:#x}");
     }
 }
@@ -186,16 +188,89 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
 fn a_read_the_driver_was_sent_is_passed_on_without_a_waiter() {
     let built = auxiliary();
     let source = SourceIrpAllocation { owner: SourceIrpOwner::HostedCaller(3), ..built.source };
-    let sent = SourceDeviceReadBuffers {
+    let sent = SourceDeviceTransferBuffers {
         source,
         ticket: built.ticket,
-        output: built.transfer_buffer.unwrap(),
+        memory: built.transfer_buffer,
         system_buffer: None,
         mdl: None,
         completion: None,
     };
-    let passed_on = SourceDeviceReadRequest { source, byte_offset: 0x10_0000, ..request(built) };
-    let admitted = admit_source_device_read(passed_on, sent).unwrap();
+    let passed_on = SourceDeviceTransferRequest { source, byte_offset: 0x10_0000, ..request(built) };
+    let admitted = admit_source_device_transfer(passed_on, sent).unwrap();
     assert_eq!((admitted.byte_offset, admitted.buffers), (0x10_0000, sent));
-    assert!(admit_source_device_read(request(built), sent).is_none(), "another packet's memory");
+    assert!(admit_source_device_transfer(request(built), sent).is_none(), "another packet's memory");
+}
+
+/// #1367: exFAT makes its packets with `IoAllocateIrp`, gives them the MDL of its own pool, and
+/// names the operation in `Irp->Flags`.
+#[test]
+fn a_file_system_reads_and_writes_with_a_packet_of_its_own() {
+    let mut direct = auxiliary();
+    direct.mdl = Some(SourceMdlAllocationIdentity {
+        pool: SourcePoolAllocationIdentity {
+            component_address: MDL, capacity: 48, pool_generation: 12,
+        },
+        registry_generation: 13,
+    });
+    let packet = |major, irp_flags| SourceDeviceTransferRequest {
+        major, irp_flags, mdl: MDL, user_buffer: 0, ..request(direct)
+    };
+    use nt_io_abi::major::{IRP_MJ_READ, IRP_MJ_WRITE};
+    let read = admit(packet(IRP_MJ_READ, 0x100), direct).unwrap();
+    assert_eq!((read.kind, read.input_length(), read.output_length()),
+        (DeviceTransferKind::Read, 0, 512));
+    let write = admit(packet(IRP_MJ_WRITE, 0x200), direct).unwrap();
+    assert_eq!((write.kind, write.input_length(), write.output_length()),
+        (DeviceTransferKind::Write, 512, 0));
+    assert_eq!(write.buffers.memory, direct.transfer_buffer);
+    assert!(admit(SourceDeviceTransferRequest {
+        stack_flags: SL_WRITE_THROUGH, ..packet(IRP_MJ_WRITE, 0)
+    }, direct).is_some());
+    // The bit of another operation.
+    assert!(admit(packet(IRP_MJ_READ, 0x200), direct).is_none());
+    assert!(admit(packet(IRP_MJ_WRITE, 0x100), direct).is_none());
+}
+
+#[test]
+fn a_buffered_write_has_its_data_in_the_system_buffer() {
+    let mut buffered = auxiliary();
+    buffered.transfer_buffer = None;
+    buffered.system_buffer = Some(SourcePoolAllocationIdentity {
+        component_address: SYSTEM, capacity: 512, pool_generation: 8,
+    });
+    let write = SourceDeviceTransferRequest {
+        major: nt_io_abi::major::IRP_MJ_WRITE,
+        irp_flags: IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER,
+        system_buffer: SYSTEM,
+        user_buffer: 0,
+        ..request(buffered)
+    };
+    let admitted = admit(write, buffered).unwrap();
+    assert_eq!((admitted.buffers.memory, admitted.buffers.system_buffer),
+        (None, buffered.system_buffer));
+    assert!(admit(SourceDeviceTransferRequest { length: 513, ..write }, buffered).is_none());
+    assert!(admit(SourceDeviceTransferRequest { system_buffer: SYSTEM + 8, ..write }, buffered)
+        .is_none());
+    // Without any buffer there is nothing to write.
+    buffered.system_buffer = None;
+    assert!(admit(SourceDeviceTransferRequest { system_buffer: 0, irp_flags: 0, ..write }, buffered)
+        .is_none());
+}
+
+#[test]
+fn a_flush_has_no_data() {
+    let mut nothing = auxiliary();
+    nothing.transfer_buffer = None;
+    // Whatever its parameters say.
+    let flush = SourceDeviceTransferRequest {
+        major: nt_io_abi::major::IRP_MJ_FLUSH_BUFFERS,
+        user_buffer: 0,
+        ..request(nothing)
+    };
+    let admitted = admit(flush, nothing).unwrap();
+    assert_eq!((admitted.kind, admitted.length), (DeviceTransferKind::Flush, 0));
+    assert_eq!((admitted.input_length(), admitted.output_length()), (0, 0));
+    assert!(admit(SourceDeviceTransferRequest { user_buffer: OUTPUT, ..flush }, nothing).is_none());
+    assert!(admit(SourceDeviceTransferRequest { file_object: 0x1000, ..flush }, nothing).is_none());
 }

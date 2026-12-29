@@ -1,4 +1,4 @@
-//! Exact source ownership for a fileless READ sent to a foreign lower device.
+//! Exact source ownership for a fileless READ, WRITE or FLUSH sent to a foreign lower device.
 
 use super::*;
 use super::hosted_source_pool_memory::SourcePoolMemory;
@@ -6,7 +6,8 @@ use nt_io_manager::{
     hosted_forward_target::HostedForwardTarget,
     kernel_irp_builder::{validate_kernel_irp_dispatch_cursor, KernelIrpDispatchHeader},
     retained_query_path_forward::SourceIrpTicket,
-    source_device_read::{admit_source_device_read, SourceDeviceRead, SourceDeviceReadRequest},
+    source_device_transfer::{admit_source_device_transfer, DeviceTransferKind,
+        SourceDeviceTransfer, SourceDeviceTransferRequest},
     source_irp_ledger::{SourceIrpAllocation, SourceIrpForwardIdentity},
     HostedDomainIdentity,
 };
@@ -21,26 +22,26 @@ pub(super) enum CaptureError {
 }
 
 #[must_use = "retain the source IRP and its output until completion and ACK"]
-pub(super) struct CapturedDeviceRead {
+pub(super) struct CapturedDeviceTransfer {
     instance_index: usize,
     instance: DriverInstance,
     ticket: SourceIrpTicket,
     allocation: SourceIrpAllocation,
     target: Option<HostedForwardTarget>,
-    read: SourceDeviceRead,
+    transfer: SourceDeviceTransfer,
     pinned: bool,
 }
 
-impl CapturedDeviceRead {
+impl CapturedDeviceTransfer {
     pub(super) fn identity(&self) -> SourceIrpForwardIdentity {
         SourceIrpForwardIdentity::new(self.ticket, self.allocation)
-            .expect("pinned source READ")
+            .expect("pinned source transfer")
     }
     pub(super) fn address(&self) -> u64 { self.allocation.component_address }
     pub(super) fn device_id(&self) -> nt_io_manager::DeviceId {
-        self.target.as_ref().expect("retained READ target").device_id()
+        self.target.as_ref().expect("retained transfer target").device_id()
     }
-    pub(super) fn request(&self) -> SourceDeviceRead { self.read }
+    pub(super) fn request(&self) -> SourceDeviceTransfer { self.transfer }
     pub(super) fn completion_finished(&self) -> bool {
         hosted_file_forward_source::completion_finished(self.ticket, self.allocation)
     }
@@ -65,8 +66,9 @@ impl CapturedDeviceRead {
     /// auxiliary and source pin authorize output publication.
     pub(super) unsafe fn validate_before_entry(&self) -> Result<(), CaptureError> {
         self.validate()?;
-        let buffers = hosted_source_irp_ledger::device_read_buffers(
-            self.instance_index, self.allocation, self.ticket, self.read.length,
+        let buffers = hosted_source_irp_ledger::device_transfer_buffers(
+            self.instance_index, self.allocation, self.ticket, self.transfer.kind,
+            self.transfer.length,
         ).ok_or(CaptureError::InvalidSource)?;
         let memory = SourcePoolMemory::new(self.instance).ok_or(CaptureError::InvalidSource)?;
         let irp = memory.read_value::<Irp>(self.address()).ok_or(CaptureError::InvalidSource)?;
@@ -74,16 +76,24 @@ impl CapturedDeviceRead {
             .ok_or(CaptureError::InvalidSource)?;
         let stack = memory.read_value::<IoStackLocation>(stack_address)
             .ok_or(CaptureError::InvalidSource)?;
-        let current = admit_source_device_read(request_from_packet(
-            self.allocation, self.ticket, &irp, &stack, self.read.device_object,
+        let current = admit_source_device_transfer(request_from_packet(
+            self.allocation, self.ticket, &irp, &stack, self.transfer.device_object,
         ), buffers).ok_or(CaptureError::InvalidSource)?;
-        (current == self.read).then_some(()).ok_or(CaptureError::InvalidSource)
+        (current == self.transfer).then_some(()).ok_or(CaptureError::InvalidSource)
+    }
+
+    /// The bytes of a WRITE, for the lower driver.
+    pub(super) fn copy_input(&self, input: &mut [u8]) -> Result<(), CaptureError> {
+        self.validate()?;
+        hosted_source_irp_ledger::copy_device_transfer_input(
+            self.instance_index, self.transfer, input,
+        ).then_some(()).ok_or(CaptureError::InvalidSource)
     }
 
     pub(super) fn write_result(&self, status: i32, information: u64, output: &[u8]) -> Result<(), CaptureError> {
         self.validate()?;
-        hosted_source_irp_ledger::publish_device_read_result(
-            self.instance_index, self.read, status, information, output,
+        hosted_source_irp_ledger::publish_device_transfer_result(
+            self.instance_index, self.transfer, status, information, output,
         ).then_some(()).ok_or(CaptureError::InvalidSource)
     }
 
@@ -131,15 +141,20 @@ fn source_stack_address(allocation: SourceIrpAllocation, irp: &Irp) -> Option<u6
         .checked_add(u64::try_from(cursor.next_stack_offset).ok()?)
 }
 
+/// The stack location of a FLUSH has no parameters.
+fn transfer_length(kind: DeviceTransferKind, stack: &IoStackLocation) -> u32 {
+    if kind == DeviceTransferKind::Flush { 0 } else { stack.read_write().length }
+}
+
 fn request_from_packet(
     allocation: SourceIrpAllocation,
     ticket: SourceIrpTicket,
     irp: &Irp,
     stack: &IoStackLocation,
     target_address: u64,
-) -> SourceDeviceReadRequest {
+) -> SourceDeviceTransferRequest {
     let read = stack.read_write();
-    SourceDeviceReadRequest {
+    SourceDeviceTransferRequest {
         source: allocation,
         ticket,
         major: stack.major_function,
@@ -164,7 +179,7 @@ pub(super) unsafe fn capture(
     badge: u64,
     source_address: u64,
     target_address: u64,
-) -> Result<CapturedDeviceRead, CaptureError> {
+) -> Result<CapturedDeviceTransfer, CaptureError> {
     let (index, inst) = instance_for_pump_channel(ch, reply_cap)
         .ok_or(CaptureError::InvalidCaller)?;
     hosted_driver_pump_caller_tcb(ch, reply_cap, badge)
@@ -181,21 +196,23 @@ pub(super) unsafe fn capture(
         let stack = memory.read_value::<IoStackLocation>(stack_address)
             .ok_or(CaptureError::InvalidSource)?;
         drop(memory);
-        let buffers = hosted_source_irp_ledger::device_read_buffers(
-            index, allocation, ticket, stack.read_write().length,
+        let kind = DeviceTransferKind::from_major(stack.major_function)
+            .ok_or(CaptureError::Unsupported)?;
+        let buffers = hosted_source_irp_ledger::device_transfer_buffers(
+            index, allocation, ticket, kind, transfer_length(kind, &stack),
         ).ok_or(CaptureError::InvalidSource)?;
-        let read = admit_source_device_read(request_from_packet(
+        let transfer = admit_source_device_transfer(request_from_packet(
             allocation, ticket, &irp, &stack, target_address,
         ), buffers).ok_or(CaptureError::Unsupported)?;
         let target = HostedForwardTarget::capture(io_manager_mut(), domain, target_address)
             .map_err(|_| CaptureError::InvalidTarget)?;
-        Ok(CapturedDeviceRead {
+        Ok(CapturedDeviceTransfer {
             instance_index: index, instance: inst, ticket, allocation,
-            target: Some(target), read, pinned: true,
+            target: Some(target), transfer, pinned: true,
         })
     })();
     if result.is_err() {
-        assert!(hosted_source_irp_ledger::unpin(ticket), "unentered READ rollback");
+        assert!(hosted_source_irp_ledger::unpin(ticket), "unentered transfer rollback");
     }
     result
 }

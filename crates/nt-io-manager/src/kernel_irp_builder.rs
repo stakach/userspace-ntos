@@ -16,6 +16,7 @@ pub const IRP_BUFFERED_IO: u32 = 0x0000_0010;
 pub const IRP_DEALLOCATE_BUFFER: u32 = 0x0000_0020;
 pub const IRP_INPUT_OPERATION: u32 = 0x0000_0040;
 pub const SL_OVERRIDE_VERIFY_VOLUME: u8 = 0x02;
+pub const SL_WRITE_THROUGH: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelIrpPlanError {

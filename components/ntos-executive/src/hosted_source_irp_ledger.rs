@@ -9,7 +9,9 @@ use nt_io_manager::scsi_source_retention::{
     ScsiSourceChildren, ScsiSourceRetentionLedger,
 };
 use nt_io_manager::scsi_srb_transport::{ScsiSrbRoute, WDM_X64_LEGACY_SRB_SIZE};
-use nt_io_manager::source_device_read::SourceDeviceReadBuffers;
+use nt_io_manager::source_device_transfer::{
+    DeviceTransferKind, SourceDeviceTransfer, SourceDeviceTransferBuffers,
+};
 use nt_io_manager::source_irp_auxiliary::{
     SourceIrpAuxiliary, SourceIrpAuxiliaryError, SourceIrpAuxiliaryLedger, SourceIrpAuxiliaryPhase,
     SourceIrpCompletionOwner, SourceMdlAllocationIdentity, SourceMemoryIdentity,
@@ -4108,29 +4110,31 @@ pub(super) fn pin(
 /// copyback; neither an address nor the packet's current pointers confer
 /// authority after the provider has entered.
 /// The memory a fileless READ of this pinned source fills.
-pub(super) fn device_read_buffers(
+pub(super) fn device_transfer_buffers(
     instance_index: usize,
     owner: SourceIrpAllocation,
     ticket: SourceIrpTicket,
+    kind: DeviceTransferKind,
     length: u32,
-) -> Option<SourceDeviceReadBuffers> {
+) -> Option<SourceDeviceTransferBuffers> {
     let _guard = lock();
     let inst = instance(instance_index)?;
     let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
-    unsafe { device_read_buffers_unlocked(instance_index, inst, owner, ticket, length) }
+    unsafe { device_transfer_buffers_unlocked(instance_index, inst, owner, ticket, kind, length) }
 }
 
 /// A packet from `IoBuildSynchronousFsdRequest` has the memory it was published with. The I/O
 /// manager does not track one from `IoBuildAsynchronousFsdRequest`: it names its own buffers, which
 /// its driver keeps until its completion routine ran. One the driver was sent has what root
 /// projected with it: its buffer is in the driver's pool until root's dispatch ends.
-unsafe fn device_read_buffers_unlocked(
+unsafe fn device_transfer_buffers_unlocked(
     instance_index: usize,
     inst: DriverInstance,
     owner: SourceIrpAllocation,
     ticket: SourceIrpTicket,
+    kind: DeviceTransferKind,
     length: u32,
-) -> Option<SourceDeviceReadBuffers> {
+) -> Option<SourceDeviceTransferBuffers> {
     if instance_domain_identity(inst) != Some(owner.domain)
         || !ledger().matches(owner.owner, owner, ticket)
         || !ledger().admits_forward(ticket, owner)
@@ -4147,25 +4151,31 @@ unsafe fn device_read_buffers_unlocked(
             match auxiliary().snapshot(ticket, owner) {
                 Ok((auxiliary, phase)) => (phase == SourceIrpAuxiliaryPhase::Protected
                     && auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase))
-                    .then(|| SourceDeviceReadBuffers::built(auxiliary)).flatten(),
+                    .then(|| SourceDeviceTransferBuffers::built(auxiliary)).flatten(),
                 Err(SourceIrpAuxiliaryError::NotFound) =>
-                    packet_read_buffers_unlocked(inst, owner, ticket, length),
+                    packet_transfer_buffers_unlocked(inst, owner, ticket, kind, length),
                 Err(_) => None,
             }
         }
         SourceIrpOwner::HostedCaller(index) if index == instance_index =>
-            packet_read_buffers_unlocked(inst, owner, ticket, length),
+            packet_transfer_buffers_unlocked(inst, owner, ticket, kind, length),
         _ => None,
     }
 }
 
 /// The buffers that the packet itself names, in the driver's pool.
-unsafe fn packet_read_buffers_unlocked(
+unsafe fn packet_transfer_buffers_unlocked(
     inst: DriverInstance,
     owner: SourceIrpAllocation,
     ticket: SourceIrpTicket,
+    kind: DeviceTransferKind,
     length: u32,
-) -> Option<SourceDeviceReadBuffers> {
+) -> Option<SourceDeviceTransferBuffers> {
+    if kind == DeviceTransferKind::Flush {
+        return Some(SourceDeviceTransferBuffers {
+            source: owner, ticket, memory: None, system_buffer: None, mdl: None, completion: None,
+        });
+    }
     let irp = hosted_pool_allocation_exec_va(
         inst.exec_pool_va, owner.component_address, owner.bytes,
     )?;
@@ -4177,39 +4187,103 @@ unsafe fn packet_read_buffers_unlocked(
     } else {
         None
     };
-    let (mdl, output_address) = if mdl_address != 0 {
+    let (mdl, address) = if mdl_address != 0 {
         let (mdl, virtual_address) =
             mdl_identity_unlocked(inst, owner.domain, mdl_address, length)?;
         (Some(mdl), virtual_address)
     } else {
         (None, read_unaligned((irp + 0x70) as *const u64))
     };
-    Some(SourceDeviceReadBuffers {
+    // A buffered WRITE was copied when its packet was built.
+    let memory = if kind == DeviceTransferKind::Write && system_buffer.is_some() {
+        None
+    } else {
+        Some(SourceMemoryIdentity::Pool {
+            allocation: pool_range_identity_unlocked(inst, address, bytes)?,
+            component_address: address,
+            bytes,
+        })
+    };
+    Some(SourceDeviceTransferBuffers {
         source: owner,
         ticket,
-        output: SourceMemoryIdentity::Pool {
-            allocation: pool_range_identity_unlocked(inst, output_address, bytes)?,
-            component_address: output_address,
-            bytes,
-        },
+        memory,
         system_buffer,
         mdl,
         completion: None,
     })
 }
 
-/// Publish a terminal fileless READ into the source's retained buffer graph.
-/// The source-local IoCompleteRequest later copies buffered output to the
-/// caller and signals its IOSB/event. No provider result is synthesized here.
-pub(super) fn publish_device_read_result(
+/// Where the executive reaches the data of a captured transfer, after its whole buffer graph was
+/// found unchanged.
+unsafe fn device_transfer_data_unlocked(
     instance_index: usize,
-    captured: nt_io_manager::source_device_read::SourceDeviceRead,
+    inst: DriverInstance,
+    captured: SourceDeviceTransfer,
+) -> Option<u64> {
+    let buffers = device_transfer_buffers_unlocked(
+        instance_index, inst, captured.source, captured.ticket, captured.kind, captured.length,
+    )?;
+    if buffers != captured.buffers {
+        return None;
+    }
+    if let Some(mdl) = buffers.mdl {
+        let (current, virtual_address) = mdl_identity_unlocked(
+            inst, captured.source.domain, mdl.pool.component_address, captured.length,
+        )?;
+        if current != mdl || Some(virtual_address) != buffers.memory.map(memory_component_address) {
+            return None;
+        }
+    }
+    let pool_address = |component_address: u64|
+        inst.exec_pool_va.checked_add(component_address.checked_sub(FSD_POOL_VADDR)?);
+    if let Some(system) = buffers.system_buffer {
+        if pool_range_identity_unlocked(
+            inst, system.component_address, u64::from(captured.length),
+        ) != Some(system) {
+            return None;
+        }
+        return pool_address(system.component_address);
+    }
+    match buffers.memory? {
+        SourceMemoryIdentity::Pool { component_address, .. } => pool_address(component_address),
+        SourceMemoryIdentity::MappedRange { exec_address, .. } => Some(exec_address),
+    }
+}
+
+/// Copy the bytes that a captured WRITE gives to the lower driver.
+pub(super) fn copy_device_transfer_input(
+    instance_index: usize,
+    captured: SourceDeviceTransfer,
+    input: &mut [u8],
+) -> bool {
+    if input.len() != captured.input_length() as usize { return false; }
+    if input.is_empty() { return true; }
+    let copied = (|| {
+        let _guard = lock();
+        let inst = instance(instance_index)?;
+        let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
+        unsafe {
+            let data = device_transfer_data_unlocked(instance_index, inst, captured)?;
+            core::ptr::copy(data as *const u8, input.as_mut_ptr(), input.len());
+        }
+        Some(())
+    })();
+    copied.is_some()
+}
+
+/// Publish a terminal fileless transfer into the source's retained packet, and what a READ
+/// returned into its buffer graph. The source-local IoCompleteRequest later copies buffered
+/// output to the caller and signals its IOSB/event. No provider result is synthesized here.
+pub(super) fn publish_device_transfer_result(
+    instance_index: usize,
+    captured: SourceDeviceTransfer,
     status: i32,
     information: u64,
     output: &[u8],
 ) -> bool {
-    if information > u64::from(captured.length)
-        || output.len() != captured.length as usize
+    if output.len() != captured.output_length() as usize
+        || captured.length != 0 && information > u64::from(captured.length)
     {
         return false;
     }
@@ -4217,39 +4291,22 @@ pub(super) fn publish_device_read_result(
         let _guard = lock();
         let inst = instance(instance_index)?;
         let _pool_guard = unsafe { hosted_instance_pool_lock(inst.exec_pool_va)? };
-        let buffers = unsafe { device_read_buffers_unlocked(
-            instance_index, inst, captured.source, captured.ticket, captured.length,
-        )? };
-        if buffers != captured.buffers {
-            return None;
-        }
-        if let Some(mdl) = buffers.mdl {
-            let (current, virtual_address) = unsafe { mdl_identity_unlocked(
-                inst, captured.source.domain, mdl.pool.component_address, captured.length,
+        let data = if captured.length == 0 {
+            let buffers = unsafe { device_transfer_buffers_unlocked(
+                instance_index, inst, captured.source, captured.ticket, captured.kind, 0,
             )? };
-            if current != mdl || virtual_address != memory_component_address(buffers.output) {
-                return None;
-            }
-        }
-        let destination = if let Some(system) = buffers.system_buffer {
-            if unsafe { pool_range_identity_unlocked(inst, system.component_address,
-                u64::from(captured.length)) } != Some(system)
-            {
-                return None;
-            }
-            inst.exec_pool_va.checked_add(system.component_address.checked_sub(FSD_POOL_VADDR)?)?
+            if buffers != captured.buffers { return None; }
+            None
         } else {
-            match buffers.output {
-                SourceMemoryIdentity::Pool { component_address, .. } =>
-                    inst.exec_pool_va.checked_add(component_address.checked_sub(FSD_POOL_VADDR)?)?,
-                SourceMemoryIdentity::MappedRange { exec_address, .. } => exec_address,
-            }
+            Some(unsafe { device_transfer_data_unlocked(instance_index, inst, captured)? })
         };
         let irp = unsafe { hosted_pool_allocation_exec_va(
             inst.exec_pool_va, captured.source.component_address, captured.source.bytes,
         )? };
         unsafe {
-            core::ptr::copy(output.as_ptr(), destination as *mut u8, information as usize);
+            if let Some(data) = data.filter(|_| !output.is_empty()) {
+                core::ptr::copy(output.as_ptr(), data as *mut u8, information as usize);
+            }
             write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
             write_unaligned((irp + WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET) as *mut u64,
                 information);

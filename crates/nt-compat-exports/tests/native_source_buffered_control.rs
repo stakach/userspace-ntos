@@ -68,23 +68,29 @@ fn a_driver_forwards_a_control_it_was_sent() {
 /// The READ of the same file system takes the same way, at the partition's offset.
 #[test]
 fn a_driver_forwards_a_read_it_was_sent() {
-    let capture = include_str!("../../../components/ntos-executive/src/hosted_device_read_capture.rs");
+    let capture = include_str!("../../../components/ntos-executive/src/hosted_device_transfer_capture.rs");
     assert!(!capture.contains("SourceIrpOwner::HostedDriver("));
     assert!(capture.contains(
         "hosted_file_forward_source::completion_finished(self.ticket, self.allocation)"));
     let ledger = include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
-    let publish = ledger.split_once("fn publish_device_read_result(").unwrap().1;
-    let publish = &publish[..publish.find("\n}\n").unwrap()];
-    assert!(publish.contains("device_read_buffers_unlocked("),
-        "the answer goes to the memory the capture found, checked again");
-    assert!(publish.contains("buffers != captured.buffers"));
+    let body = |name: &str| {
+        let body = ledger.split_once(name).unwrap_or_else(|| panic!("missing {name}")).1;
+        body[..body.find("\n}\n").unwrap()].to_string()
+    };
+    // The data is in the memory the capture found, checked again.
+    let data = body("unsafe fn device_transfer_data_unlocked(");
+    assert!(data.contains("device_transfer_buffers_unlocked("));
+    assert!(data.contains("buffers != captured.buffers"));
+    for user in ["fn publish_device_transfer_result(", "fn copy_device_transfer_input("] {
+        assert!(body(user).contains("device_transfer_data_unlocked("), "{user}");
+    }
 }
 
 /// A refused or failed forward is only a status to the driver above, which often hides it.
 #[test]
 fn an_unsuccessful_device_forward_is_reported() {
     let worker = include_str!("../../../components/ntos-executive/src/hosted_device_forward_work.rs");
-    for owner in ["unsafe fn submit(", "unsafe fn submit_read(", "unsafe fn refuse_unentered(",
+    for owner in ["unsafe fn submit(", "unsafe fn submit_transfer(", "unsafe fn refuse_unentered(",
         "fn fail(&mut self", "unsafe fn observe_terminal("]
     {
         let body = worker.split_once(owner).unwrap_or_else(|| panic!("missing {owner}")).1;

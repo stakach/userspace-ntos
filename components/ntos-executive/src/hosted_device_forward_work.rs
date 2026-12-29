@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
+use nt_io_manager::source_device_transfer::DeviceTransferKind;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
     hosted_forward_progress::HostedForwardDispatchReply,
@@ -49,99 +50,106 @@ struct Work {
 
 enum Source {
     Control(hosted_buffered_control_capture::CapturedBufferedControl),
-    Read(hosted_device_read_capture::CapturedDeviceRead),
+    Transfer(hosted_device_transfer_capture::CapturedDeviceTransfer),
 }
 
 impl Source {
     fn identity(&self) -> SourceIrpForwardIdentity {
         match self {
             Self::Control(source) => source.identity(),
-            Self::Read(source) => source.identity(),
+            Self::Transfer(source) => source.identity(),
         }
     }
     fn address(&self) -> u64 {
         match self {
             Self::Control(source) => source.address(),
-            Self::Read(source) => source.address(),
+            Self::Transfer(source) => source.address(),
         }
     }
     fn device_id(&self) -> nt_io_manager::DeviceId {
         match self {
             Self::Control(source) => source.device_id(),
-            Self::Read(source) => source.device_id(),
+            Self::Transfer(source) => source.device_id(),
         }
     }
-    /// The File the request names; a READ here never has one.
+    /// The File the request names; a transfer here never has one.
     fn file_id(&self) -> Option<nt_io_manager::FileId> {
         match self {
             Self::Control(source) => source.file_id(),
-            Self::Read(_) => None,
+            Self::Transfer(_) => None,
         }
     }
     fn origin_device_id(&self) -> nt_io_manager::DeviceId {
         match self {
             Self::Control(source) => source.origin_device_id(),
-            Self::Read(source) => source.device_id(),
+            Self::Transfer(source) => source.device_id(),
         }
     }
     fn output_len(&self) -> u32 {
         match self {
             Self::Control(source) => source.request().output_len,
-            Self::Read(source) => source.request().length,
+            Self::Transfer(source) => source.request().output_length(),
+        }
+    }
+    /// The most bytes the lower driver can have moved; a control may answer with anything.
+    fn transfer_len(&self) -> Option<u32> {
+        match self {
+            Self::Control(_) => None,
+            Self::Transfer(source) => Some(source.request().length).filter(|length| *length != 0),
         }
     }
     fn major(&self) -> u8 {
         match self {
             Self::Control(_) => major::IRP_MJ_DEVICE_CONTROL,
-            Self::Read(_) => major::IRP_MJ_READ,
+            Self::Transfer(source) => source.request().kind.major(),
         }
     }
     fn label(&self) -> u64 {
         match self {
             Self::Control(_) => FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL,
-            Self::Read(_) => FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
+            Self::Transfer(_) => FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL,
         }
     }
     fn control_code(&self) -> u32 {
         match self {
             Self::Control(source) => source.request().code,
-            Self::Read(_) => 0,
+            Self::Transfer(_) => 0,
         }
     }
     fn completion_finished(&self) -> bool {
         match self {
             Self::Control(source) => source.completion_finished(),
-            Self::Read(source) => source.completion_finished(),
+            Self::Transfer(source) => source.completion_finished(),
         }
     }
     fn validate(&self) -> bool {
         match self {
             Self::Control(source) => source.validate().is_ok(),
-            Self::Read(source) => source.validate().is_ok(),
+            Self::Transfer(source) => source.validate().is_ok(),
         }
     }
     unsafe fn validate_before_entry(&self) -> bool {
         match self {
             Self::Control(source) => source.validate_before_entry().is_ok(),
-            Self::Read(source) => source.validate_before_entry().is_ok(),
+            Self::Transfer(source) => source.validate_before_entry().is_ok(),
         }
     }
     unsafe fn write_refusal(&self, status: i32) -> bool {
         match self {
             Self::Control(source) => source.write_refusal(status).is_ok(),
-            Self::Read(source) => source.write_refusal(status).is_ok(),
+            Self::Transfer(source) => source.write_refusal(status).is_ok(),
         }
     }
     unsafe fn write_result(&self, status: i32, information: u64, output: &[u8]) -> bool {
         match self {
             Self::Control(source) => source.write_result(status, information, output).is_ok(),
-            Self::Read(source) => source.write_result(status, information, output).is_ok(),
+            Self::Transfer(source) => source.write_result(status, information, output).is_ok(),
         }
     }
     fn release(&mut self, pending_terminal: bool) -> bool {
         match self {
             Self::Control(source) => source.release(pending_terminal).is_ok(),
-            Self::Read(source) => source.release(pending_terminal).is_ok(),
+            Self::Transfer(source) => source.release(pending_terminal).is_ok(),
         }
     }
 }
@@ -188,7 +196,7 @@ static CURSOR: AtomicU64 = AtomicU64::new(0);
 static HOLD_REFUSAL_TRACE: AtomicU64 = AtomicU64::new(0);
 
 /// An unsuccessful forward reaches the driver above as a status it often hides, so the device,
-/// the control code (0 for a READ), the status and the place in this file that decided it are
+/// the control code (0 for a transfer), the status and the place in this file that decided it are
 /// recorded here, once for each distinct case.
 #[track_caller]
 fn trace_unsuccessful(device: u64, code: u32, status: i32) {
@@ -306,23 +314,23 @@ pub(super) unsafe fn submit(
     submit_captured(ch, source, reply_cap)
 }
 
-pub(super) unsafe fn submit_read(
+pub(super) unsafe fn submit_transfer(
     ch: &crate::spawn_hosts::PumpChannel,
     source_irp: u64,
     target_device: u64,
     badge: u64,
     reply_cap: u64,
 ) -> Option<i32> {
-    let source = match hosted_device_read_capture::capture(
+    let source = match hosted_device_transfer_capture::capture(
         ch, reply_cap, badge, source_irp, target_device,
     ) {
-        Ok(source) => Source::Read(source),
+        Ok(source) => Source::Transfer(source),
         Err(error) => {
             let status = match error {
-                hosted_device_read_capture::CaptureError::InvalidCaller
-                    | hosted_device_read_capture::CaptureError::InvalidSource => INVALID_HANDLE,
-                hosted_device_read_capture::CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
-                hosted_device_read_capture::CaptureError::Unsupported => NOT_SUPPORTED,
+                hosted_device_transfer_capture::CaptureError::InvalidCaller
+                    | hosted_device_transfer_capture::CaptureError::InvalidSource => INVALID_HANDLE,
+                hosted_device_transfer_capture::CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
+                hosted_device_transfer_capture::CaptureError::Unsupported => NOT_SUPPORTED,
             };
             trace_unsuccessful(target_device, 0, status);
             return Some(status);
@@ -517,6 +525,7 @@ impl Work {
                     self.fail(INVALID_DEVICE_REQUEST);
                     return;
                 }
+                let mut written = Vec::new();
                 let (major, parameters, stack_flags, request_flags, initial_information, policy, input) =
                     match &self.source {
                         Source::Control(source) => {
@@ -541,20 +550,35 @@ impl Work {
                                 source.input(),
                             )
                         }
-                        Source::Read(source) => {
-                            let read = source.request();
+                        Source::Transfer(source) => {
+                            let transfer = source.request();
+                            let input_length = transfer.input_length() as usize;
+                            if written.try_reserve_exact(input_length).is_err() {
+                                self.fail(INSUFFICIENT_RESOURCES);
+                                return;
+                            }
+                            written.resize(input_length, 0);
+                            if source.copy_input(&mut written).is_err() {
+                                self.fail(INVALID_DEVICE_REQUEST);
+                                return;
+                            }
+                            let extent = ReadWriteParameters {
+                                length: transfer.length,
+                                key: 0,
+                                offset: transfer.byte_offset,
+                            };
                             (
-                                major::IRP_MJ_READ,
-                                IoParameters::Read(ReadWriteParameters {
-                                    length: read.length,
-                                    key: 0,
-                                    offset: read.byte_offset,
-                                }),
-                                StackFlags::from_bits_retain(read.stack_flags),
-                                read.request_flags,
+                                transfer.kind.major(),
+                                match transfer.kind {
+                                    DeviceTransferKind::Read => IoParameters::Read(extent),
+                                    DeviceTransferKind::Write => IoParameters::Write(extent),
+                                    DeviceTransferKind::Flush => IoParameters::FlushBuffers,
+                                },
+                                StackFlags::from_bits_retain(transfer.stack_flags),
+                                transfer.request_flags,
                                 0,
-                                ExternalFileIrpDispatchPolicy::ReadAtDevice,
-                                &[][..],
+                                ExternalFileIrpDispatchPolicy::TransferAtDevice,
+                                &written[..],
                             )
                         }
                     };
@@ -614,8 +638,7 @@ impl Work {
         // Completing the source with it would violate IoCompleteRequest's contract.
         if status as u32 == nt_status::NtStatus::PENDING.raw() as u32
             || output.len() != self.source.output_len() as usize
-            || self.source.major() == major::IRP_MJ_READ
-                && information > u64::from(self.source.output_len())
+            || self.source.transfer_len().is_some_and(|length| information > u64::from(length))
         {
             self.fail(INVALID_DEVICE_REQUEST);
             return;
@@ -646,6 +669,12 @@ impl Work {
             return;
         }
         if completion.status == nt_status::NtStatus::PENDING.raw() as u32 {
+            self.quarantined = true;
+            return;
+        }
+        if self.source.transfer_len()
+            .is_some_and(|length| completion.information > u64::from(length))
+        {
             self.quarantined = true;
             return;
         }

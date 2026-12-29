@@ -701,8 +701,8 @@ mod hosted_read_capture;
 mod hosted_internal_control_capture;
 #[path = "hosted_buffered_control_capture.rs"]
 mod hosted_buffered_control_capture;
-#[path = "hosted_device_read_capture.rs"]
-mod hosted_device_read_capture;
+#[path = "hosted_device_transfer_capture.rs"]
+mod hosted_device_transfer_capture;
 #[path = "hosted_flush_capture.rs"]
 mod hosted_flush_capture;
 #[path = "hosted_query_information_capture.rs"]
@@ -1926,7 +1926,7 @@ pub const FSD_SERVICE_IO_CREATE_FILE_LABEL: u64 = 0x78E;
 pub const FSD_SERVICE_SOURCE_IRP_LABEL: u64 = 0x799;
 pub const FSD_SERVICE_QUERY_PATH_FORWARD_LABEL: u64 = 0x79A;
 pub const FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL: u64 = 0x7F0;
-pub const FSD_SERVICE_DEVICE_READ_FORWARD_LABEL: u64 = 0x7F1;
+pub const FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL: u64 = 0x7F1;
 pub const FSD_SERVICE_TOKEN_QUERY_LABEL: u64 = 0x79B;
 pub(crate) const FSD_SERVICE_PRIMARY_TOKEN_LABEL: u64 = 0x7D6;
 pub const FSD_SERVICE_CREATE_SUBJECT_LABEL: u64 = 0x79C;
@@ -2049,7 +2049,7 @@ const _: () = {
         FSD_SERVICE_SOURCE_IRP_LABEL,
         FSD_SERVICE_QUERY_PATH_FORWARD_LABEL,
         FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL,
-        FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
+        FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL,
         FSD_SERVICE_TOKEN_QUERY_LABEL,
         FSD_SERVICE_CREATE_SUBJECT_LABEL,
         FSD_SERVICE_ZW_FS_CONTROL_FILE_LABEL,
@@ -10482,12 +10482,18 @@ unsafe fn forward_hosted_buffered_control(
         device, irp, next, current_location_after_forward, entry)
 }
 
-unsafe fn forward_hosted_device_read(
+unsafe fn forward_hosted_device_transfer(
     device: u64, irp: u64, next: u64, current_location_after_forward: u8,
     entry: &mut ForwardEntry,
 ) -> i32 {
-    forward_hosted_fileless_device(FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
+    forward_hosted_fileless_device(FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL,
         device, irp, next, current_location_after_forward, entry)
+}
+
+/// A READ, WRITE or FLUSH without a File, as a file system sends them to its volume.
+unsafe fn is_fileless_transfer(major: u64, next: u64) -> bool {
+    nt_io_manager::source_device_transfer::DeviceTransferKind::from_major(major as u8).is_some()
+        && read_unaligned(next as *const nt_kernel_abi::IoStackLocation).file_object.0 == 0
 }
 
 /// Major 0x0f overloads internal control and SCSI. Resolve the exact foreign accepted PDO
@@ -10872,11 +10878,8 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 ) {
                     return status;
                 }
-                if major == major::IRP_MJ_READ as u64
-                    && read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
-                        .file_object.0 == 0
-                {
-                    return forward_hosted_device_read(
+                if is_fileless_transfer(major, next) {
+                    return forward_hosted_device_transfer(
                         device, irp, next, current_location_after_forward, entry,
                     );
                 }
@@ -11143,11 +11146,8 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                 device, irp, next, current_location_after_forward, entry,
             );
         }
-        if major == major::IRP_MJ_READ as u64
-            && read_unaligned(next as *const nt_kernel_abi::IoStackLocation)
-                .file_object.0 == 0
-        {
-            return forward_hosted_device_read(
+        if is_fileless_transfer(major, next) {
+            return forward_hosted_device_transfer(
                 device, irp, next, current_location_after_forward, entry,
             );
         }
@@ -42789,6 +42789,8 @@ unsafe fn run_irp_with_bank(
             (0, if outlen != 0 { data } else { 0 }, 0, 0)
         }
         _ if major as u8 == major::IRP_MJ_SET_SECURITY => (0, 0, 0, 0),
+        // It moves no data, and a driver that passes it on names none.
+        _ if major as u8 == major::IRP_MJ_FLUSH_BUFFERS => (0, 0, 0, 0),
         _ if is_scsi || is_tdi => (0, 0, 0, 0),
         _ if read_write_buffers.is_some() => {
             let plan = read_write_buffers.unwrap();
@@ -74659,7 +74661,7 @@ pub(crate) unsafe fn redrive_hosted_buffered_control_forward(handler: *mut ExecN
     hosted_device_forward_work::redrive(handler);
 }
 
-pub(crate) unsafe fn service_hosted_device_read_forward(
+pub(crate) unsafe fn service_hosted_device_transfer_forward(
     ch: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
     badge: u64,
@@ -74668,14 +74670,14 @@ pub(crate) unsafe fn service_hosted_device_read_forward(
     irp_or_token: u64,
 ) -> Option<(i32, bool)> {
     match operation {
-        1 => hosted_device_forward_work::submit_read(ch, irp_or_token, address, badge, reply_cap)
+        1 => hosted_device_forward_work::submit_transfer(ch, irp_or_token, address, badge, reply_cap)
             .map(|status| (status, false)),
         2 if irp_or_token == 0 => hosted_device_forward_work::acknowledge(
-            ch, reply_cap, badge, address, FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
+            ch, reply_cap, badge, address, FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL,
         ).map(|status| (status, false)),
         4 => Some((hosted_device_forward_work::hold_inline(
             ch, reply_cap, badge, address, irp_or_token,
-            FSD_SERVICE_DEVICE_READ_FORWARD_LABEL,
+            FSD_SERVICE_DEVICE_TRANSFER_FORWARD_LABEL,
         ), false)),
         _ => Some((STATUS_INVALID_PARAMETER, false)),
     }

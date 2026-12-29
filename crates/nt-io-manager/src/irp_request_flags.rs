@@ -14,6 +14,10 @@ pub const IRP_PAGING_IO: u32 = 0x0000_0002;
 pub const IRP_MOUNT_COMPLETION: u32 = 0x0000_0002;
 pub const IRP_SYNCHRONOUS_API: u32 = 0x0000_0004;
 pub const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x0000_0040;
+pub const IRP_CREATE_OPERATION: u32 = 0x0000_0080;
+pub const IRP_READ_OPERATION: u32 = 0x0000_0100;
+pub const IRP_WRITE_OPERATION: u32 = 0x0000_0200;
+pub const IRP_CLOSE_OPERATION: u32 = 0x0000_0400;
 
 use crate::kernel_irp_builder::{IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPUT_OPERATION};
 use nt_io_abi::file_system_minor::{IRP_MN_MOUNT_VOLUME, IRP_MN_VERIFY_VOLUME};
@@ -159,7 +163,11 @@ impl IrpRequestFlags {
     /// is the buffer-method bit of a request that returns data (`IoBuildAsynchronousFsdRequest`
     /// sets it for a buffered READ), so a buffered paging READ's synchronous bit is implied by
     /// its origin; a buffered WRITE or SET never returns data, so the bit stays request-wide.
+    ///
+    /// A driver may also name the operation (`IRP_READ_OPERATION` on a READ), as the I/O Manager
+    /// does on its own requests. That repeats the major function, so it is checked and dropped.
     pub fn from_driver_irp(major: u8, minor: u8, raw: u32) -> Option<DriverIrpFlags> {
+        let raw = raw & !operation_bit(major);
         let buffered = raw & IRP_BUFFERED_IO != 0;
         if raw & IRP_DEALLOCATE_BUFFER != 0 && !buffered {
             return None;
@@ -191,6 +199,18 @@ const ORIGINS: [IrpRequestFlags; 9] = [
     IrpRequestFlags::file_size_update(),
     IrpRequestFlags::mount_completion(),
 ];
+
+/// The bit that names a major function in `Irp->Flags`.
+const fn operation_bit(major: u8) -> u32 {
+    use nt_io_abi::major::*;
+    match major {
+        IRP_MJ_CREATE => IRP_CREATE_OPERATION,
+        IRP_MJ_READ => IRP_READ_OPERATION,
+        IRP_MJ_WRITE => IRP_WRITE_OPERATION,
+        IRP_MJ_CLOSE => IRP_CLOSE_OPERATION,
+        _ => 0,
+    }
+}
 
 /// Majors whose buffered system buffer carries output back to the caller.
 const fn returns_buffered_data(major: u8) -> bool {

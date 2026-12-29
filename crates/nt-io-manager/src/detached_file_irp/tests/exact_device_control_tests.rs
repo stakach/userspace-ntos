@@ -77,7 +77,7 @@ fn fileless_partition_read_dispatches_at_exact_lower_device() {
         ),
         ..read(&f)
     };
-    let policy = ExternalFileIrpDispatchPolicy::ReadAtDevice;
+    let policy = ExternalFileIrpDispatchPolicy::TransferAtDevice;
     let buffers = || ExternalFileIrpBuffers::new(vec![], vec![0; 512]);
     let prepared = policy.prepare(&mut f.io, request, buffers()).unwrap();
     assert_eq!(prepared.route().device_id(), lower);
@@ -134,6 +134,30 @@ fn fileless_partition_read_dispatches_at_exact_lower_device() {
     wrong_length.device_id = lower;
     wrong_length.parameters = IoParameters::Read(ReadWriteParameters { length: 511, ..Default::default() });
     assert_eq!(policy.prepare(&mut f.io, wrong_length, buffers()).err(), Some(NtStatus::INVALID_PARAMETER));
+}
+
+/// #1367: a file system writes to its volume and flushes it, without a File.
+#[test]
+fn fileless_write_and_flush_dispatch_at_the_exact_device() {
+    let (mut f, lower, _, _) = stack_fixture();
+    let at_lower = |f: &Fixture, major, parameters| ExternalFileIrpRequest {
+        device_id: lower, file_id: None, user_data: 0, major, parameters, ..read(f)
+    };
+    let policy = ExternalFileIrpDispatchPolicy::TransferAtDevice;
+    let data = ReadWriteParameters { length: 4, offset: 512, ..Default::default() };
+    let write = at_lower(&f, major::IRP_MJ_WRITE, IoParameters::Write(data));
+    let prepared = policy.prepare(&mut f.io, write,
+        ExternalFileIrpBuffers::new(vec![1, 2, 3, 4], vec![])).unwrap();
+    assert_eq!(prepared.route().device_id(), lower);
+    assert_eq!(prepared.projection().major, major::IRP_MJ_WRITE);
+    let flush = at_lower(&f, major::IRP_MJ_FLUSH_BUFFERS, IoParameters::FlushBuffers);
+    let prepared = policy.prepare(&mut f.io, flush,
+        ExternalFileIrpBuffers::new(vec![], vec![])).unwrap();
+    assert_eq!(prepared.route().device_id(), lower);
+    let mismatch = at_lower(&f, major::IRP_MJ_READ, IoParameters::Write(data));
+    assert_eq!(policy.prepare(&mut f.io, mismatch,
+        ExternalFileIrpBuffers::new(vec![1, 2, 3, 4], vec![])).err(),
+        Some(NtStatus::INVALID_PARAMETER));
 }
 
 #[test]
@@ -629,7 +653,7 @@ fn explicit_policy_prepares_same_request_with_distinct_route_and_completion_capt
             | ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice => {
                 (f.driver, f.device)
             }
-            ExternalFileIrpDispatchPolicy::ReadAtDevice
+            ExternalFileIrpDispatchPolicy::TransferAtDevice
             | ExternalFileIrpDispatchPolicy::ScsiAtDevice
             | ExternalFileIrpDispatchPolicy::TdiAtDevice => unreachable!("not in this policy list"),
         };
