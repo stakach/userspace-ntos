@@ -1327,7 +1327,7 @@ unsafe fn execute(request: &crate::spawn_hosts::DispatchReq) -> (i32, u64) {
         return (STATUS_INVALID_HANDLE, 0);
     }
     // The registered root-issued job owns the source pin; no routine address is accepted.
-    let outcome = complete_hosted_irp(irp);
+    let outcome = complete_hosted_irp(irp, 0);
     (
         STATUS_SUCCESS,
         match outcome {
