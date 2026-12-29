@@ -2213,7 +2213,7 @@ static ROOT_CSPACE_END: AtomicU64 = AtomicU64::new(0);
 /// root-CSpace occupancy as used/capacity rather than an opaque absolute CPtr.
 static ROOT_CSPACE_START: AtomicU64 = AtomicU64::new(0);
 const ROOT_SLOT_RECYCLE_CAP: usize = 32768;
-const ROOT_SLOT_TRACK_CAP: usize = 1 << 19;
+const ROOT_SLOT_TRACK_CAP: usize = 1 << 20;
 const ROOT_SLOT_LIVE_WORDS: usize = ROOT_SLOT_TRACK_CAP / 64;
 const ROOT_RETYPE_FAN_OUT_LIMIT: u64 = 256;
 static mut ROOT_SLOT_RECYCLE: [u64; ROOT_SLOT_RECYCLE_CAP] = [0; ROOT_SLOT_RECYCLE_CAP];

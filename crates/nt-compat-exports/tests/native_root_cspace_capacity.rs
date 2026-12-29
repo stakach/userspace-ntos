@@ -51,10 +51,10 @@ fn boot_reserved_root_cnode_covers_measured_libernt_cap_working_set() {
     let root_slots = 1u64 << radix;
     let tracked_slots = constant(&executive.items, "ROOT_SLOT_TRACK_CAP");
 
-    // Native census at the last healthy Winlogon checkpoint: 259,853 allocated slots.
+    // A desktop with 37 drivers and an open command prompt used all 524,288 slots of radix 19.
     // Retain one recycle-stack capacity plus one 512-frame executive heap growth beyond it.
     assert!(
-        root_slots >= 259_853 + 32_768 + 512,
+        root_slots >= 524_288 + 32_768 + 512,
         "root CSpace must admit the observed live caps and a bounded shell-start runway"
     );
     assert!(
