@@ -38611,242 +38611,19 @@ impl ExecNtHandler {
             // FileInformation, Length, FileInformationClass, ReturnSingleEntry, FileName,
             // RestartScan). Directory-open state is shared by duplicated handles.
             NativeService::NtQueryDirectoryFile => unsafe {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
-                const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
-                const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
-                const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
-                const GENERIC_READ: u32 = 0x8000_0000;
-                const GENERIC_ALL: u32 = 0x1000_0000;
-
-                let iosb = args[4];
-                let output = args[5];
-                let raw_length = nt_ulong_arg(args[6]) as u64;
-                let information_class = nt_ulong_arg(args[7]);
-                let pattern_trace = crate::mounted_query_directory_trace::sample_patterned(
-                    self.pi, self.hosted_process_generation(self.pi), information_class,
-                    args[9] != 0,
+                let mut flags = nt_io_manager::StackFlags::empty();
+                flags.set(
+                    nt_io_manager::StackFlags::RETURN_SINGLE_ENTRY,
+                    nt_boolean_arg(args[8]),
                 );
-                if pattern_trace {
-                    crate::mounted_query_directory_trace::patterned_stage(
-                        b"call", self.pi, self.hosted_process_generation(self.pi),
-                        args[0], None, None, 0, 0,
-                    );
-                }
-                crate::writable_fs::trace_dir_refusal(
-                    b"call",
-                    self.pi,
-                    args[0],
-                    iosb,
-                    output,
-                    raw_length as usize,
-                    args[7],
-                );
-                // `Length` is a ULONG and `ReturnSingleEntry` / `RestartScan` are BOOLEANs. They
-                // often live in stack slots whose high halves still contain older pointer data, so
-                // the ABI boundary must truncate them before validation for every filesystem path.
-                let length = match usize::try_from(raw_length) {
-                    Ok(length) => length,
-                    _ => return STATUS_INSUFFICIENT_RESOURCES,
-                };
-                let return_single_entry = nt_boolean_arg(args[8]);
-                let restart_scan = nt_boolean_arg(args[10]);
-                if iosb == 0 || output == 0 {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                // ★ NT requires the FileInformation buffer to be **ULONG**-aligned, not ULONGLONG:
-                // `IopQueryDirectoryFile` checks `(ULONG_PTR)FileInformation & (sizeof(ULONG)-1)`.
-                // kernel32's `FindFirstFileExW` relies on exactly that — its 16 KiB scratch buffer
-                // is declared `DECLSPEC_ALIGN(4) BYTE DirectoryInfo[FIND_DATA_SIZE]`
-                // (`kernel32/client/file/find.c:694`, with the comment "NtQueryDirectoryFile
-                // requires the buffer to be ULONG-aligned"). Our 8-byte gate was stricter than the
-                // kernel it models, so a legitimately 4-aligned buffer was rejected with
-                // STATUS_DATATYPE_MISALIGNMENT ⇒ `GetLastError() == 998`. The IO_STATUS_BLOCK is
-                // still ULONGLONG-aligned (a pointer-sized field pair), as NT requires.
-                if iosb & 7 != 0 || output & 3 != 0 {
-                    crate::writable_fs::QUERY_DIR_MISALIGNED.fetch_add(1, Ordering::Relaxed);
-                    crate::writable_fs::trace_dir_refusal(
-                        b"REFUSED misaligned",
-                        self.pi,
-                        args[0],
-                        iosb,
-                        output,
-                        length,
-                        args[7],
-                    );
-                    return STATUS_DATATYPE_MISALIGNMENT;
-                }
-                if !self.probe_user_output(iosb, 16) {
-                    crate::writable_fs::QUERY_DIR_IOSB_UNREACHABLE.fetch_add(1, Ordering::Relaxed);
-                    crate::writable_fs::trace_dir_refusal(
-                        b"REFUSED iosb-unreachable",
-                        self.pi,
-                        args[0],
-                        iosb,
-                        output,
-                        length,
-                        args[7],
-                    );
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                if !self.probe_user_output(output, length) {
-                    crate::writable_fs::QUERY_DIR_BUFFER_UNREACHABLE
-                        .fetch_add(1, Ordering::Relaxed);
-                    crate::writable_fs::trace_dir_refusal(
-                        b"REFUSED buffer-unreachable",
-                        self.pi,
-                        args[0],
-                        iosb,
-                        output,
-                        length,
-                        args[7],
-                    );
-                    return STATUS_ACCESS_VIOLATION;
-                }
-
-                let Some(minimum) = nt_fs::directory_query_minimum_length(information_class) else {
-                    return nt_fs::STATUS_INVALID_INFO_CLASS;
-                };
-                if length < minimum {
-                    return nt_fs::STATUS_INFO_LENGTH_MISMATCH;
-                }
-                let capture = match self.capture_hosted_file_unless_local_with_access(
-                    args[0],
-                    nt_io_manager::directory_notify_access_granted,
-                ) {
-                    Ok(capture) => capture,
-                    Err(status) => return status,
-                };
-                if let Some(capture) = capture {
-                    return self.query_hosted_file_directory(
-                        args,
-                        length,
-                        information_class,
-                        return_single_entry,
-                        restart_scan,
-                        &capture,
-                        pattern_trace,
-                    );
-                }
-
-                let pid = match self.pm_pid_for_pi(self.pi) {
-                    Some(pid) => pid,
-                    None => return nt_fs::STATUS_INVALID_HANDLE,
-                };
-                let handle = args[0] as nt_process::Handle;
-                match self.pm.lookup_handle(pid, handle) {
-                    // ★ THE WRITABLE FILESYSTEM OVERLAY: enumerate what is really on the volume.
-                    // The cursor lives in the volume's own FILE_OBJECT, so a resumed scan and a
-                    // RestartScan resume from that File's own position.
-                    Some(nt_process::HandleObject::OverlayFile(file_id)) => {
-                        let granted = self.pm.handle_access(pid, handle).unwrap_or(0);
-                        if granted & (FILE_LIST_DIRECTORY | GENERIC_READ | GENERIC_ALL) == 0 {
-                            crate::writable_fs::trace_dir_refusal(
-                                b"REFUSED access-denied",
-                                self.pi,
-                                args[0],
-                                iosb,
-                                output,
-                                length,
-                                granted as u64,
-                            );
-                            return nt_fs::STATUS_ACCESS_DENIED;
-                        }
-                        let mut pattern = [0u16; nt_fs::MAX_DIRECTORY_NAME];
-                        let pattern_len = match self.read_directory_pattern(args[9], &mut pattern) {
-                            Ok(length) => length,
-                            Err(status) => {
-                                crate::writable_fs::trace_dir_refusal(
-                                    b"REFUSED pattern-unreadable",
-                                    self.pi,
-                                    args[9],
-                                    iosb,
-                                    output,
-                                    length,
-                                    status as u64,
-                                );
-                                return status;
-                            }
-                        };
-                        let pattern = (args[9] != 0).then_some(&pattern[..pattern_len]);
-                        if pattern_trace {
-                            crate::mounted_query_directory_trace::patterned_stage(
-                                b"local", self.pi, self.hosted_process_generation(self.pi),
-                                args[0], pattern, None, 0, 0,
-                            );
-                        }
-                        let event_index = match self.prepare_io_event_for_request(args[0], args[1]) {
-                            Ok(index) => index,
-                            Err(status) => return status,
-                        };
-                        let mode = match crate::writable_fs::file_object_information(file_id) {
-                            Ok(info) => info.mode,
-                            Err(status) => return status,
-                        };
-                        let synchronous = mode
-                            & (nt_fs::FILE_SYNCHRONOUS_IO_ALERT
-                                | nt_fs::FILE_SYNCHRONOUS_IO_NONALERT)
-                            != 0;
-                        let file_object = LocalFileObject::Overlay(file_id);
-                        if self.local_apc_conflicts_with_port(file_object, args[2]) {
-                            return STATUS_INVALID_PARAMETER;
-                        }
-                        let request_id = match self.begin_retained_local_buffered_io(file_object, length) {
-                            Ok(request_id) => request_id,
-                            Err(status) => return status,
-                        };
-                        let encoded = (&mut *core::ptr::addr_of_mut!(PENDING_FILE_IO))
-                            .reserved_local_output_mut(self.pending_file_io_reservation
-                                .expect("directory query lost its output reservation"))
-                            .expect("directory query lost its reserved output");
-                        let result = crate::writable_fs::query_directory(
-                            file_id,
-                            information_class,
-                            return_single_entry,
-                            pattern,
-                            restart_scan,
-                            encoded,
-                        );
-                        if pattern_trace {
-                            crate::mounted_query_directory_trace::patterned_stage(
-                                b"local-result", self.pi,
-                                self.hosted_process_generation(self.pi), args[0], pattern,
-                                Some(result.status), result.information as u64, 0,
-                            );
-                        }
-                        return self.complete_local_directory_query(
-                            args,
-                            request_id,
-                            file_object,
-                            synchronous,
-                            event_index.map_or(u64::MAX, |index| index as u64),
-                            result,
-                        );
-                    }
-                    Some(_) => {
-                        crate::writable_fs::trace_dir_refusal(
-                            b"REFUSED type-mismatch",
-                            self.pi,
-                            args[0],
-                            iosb,
-                            output,
-                            length,
-                            args[7],
-                        );
-                        return STATUS_OBJECT_TYPE_MISMATCH;
-                    }
-                    None => {
-                        crate::writable_fs::trace_dir_refusal(
-                            b"REFUSED no-handle",
-                            self.pi,
-                            args[0],
-                            iosb,
-                            output,
-                            length,
-                            args[7],
-                        );
-                        return nt_fs::STATUS_INVALID_HANDLE;
-                    }
+                flags.set(nt_io_manager::StackFlags::RESTART_SCAN, nt_boolean_arg(args[10]));
+                self.query_directory_file(args, flags)
+            },
+            // The same but for QueryFlags at ReturnSingleEntry's place, and no RestartScan.
+            NativeService::NtQueryDirectoryFileEx => unsafe {
+                match nt_io_manager::directory_query_flags(nt_ulong_arg(args[8])) {
+                    Some(flags) => self.query_directory_file(args, flags),
+                    None => nt_fs::STATUS_INVALID_PARAMETER,
                 }
             },
             // NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
@@ -39754,6 +39531,15 @@ impl ExecNtHandler {
             NativeService::NtPowerInformation => unsafe { self.nt_power_information(args) },
             NativeService::NtNotifyChangeDirectoryFile => unsafe {
                 self.nt_notify_change_directory_file_service(args)
+            },
+            // The same with a DirectoryNotifyInformationClass behind WatchTree. The richer
+            // records are IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX, which no file system here takes.
+            NativeService::NtNotifyChangeDirectoryFileEx => unsafe {
+                match nt_ulong_arg(args[9]) {
+                    1 => self.nt_notify_change_directory_file_service(args),
+                    2 | 3 => STATUS_INVALID_DEVICE_REQUEST,
+                    _ => nt_fs::STATUS_INVALID_INFO_CLASS,
+                }
             },
             NativeService::NtLockFile => unsafe { self.nt_lock_file_service(args) },
             NativeService::NtUnlockFile => unsafe { self.nt_unlock_file_service(args) },

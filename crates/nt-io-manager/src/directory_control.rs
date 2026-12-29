@@ -82,6 +82,24 @@ pub fn directory_notify_access_granted(granted: AccessMask) -> bool {
         || granted.bits() & FILE_LIST_DIRECTORY != 0
 }
 
+/// `SL_QUERY_DIRECTORY_MASK`.
+const CALLER_QUERY_FLAGS: StackFlags = StackFlags::RESTART_SCAN
+    .union(StackFlags::RETURN_SINGLE_ENTRY)
+    .union(StackFlags::RETURN_ON_DISK_ENTRIES_ONLY)
+    .union(StackFlags::NO_CURSOR_UPDATE);
+
+/// Every flag that an `IRP_MN_QUERY_DIRECTORY` stack location may carry.
+pub(crate) const QUERY_DIRECTORY_STACK_FLAGS: StackFlags =
+    CALLER_QUERY_FLAGS.union(StackFlags::INDEX_SPECIFIED);
+
+/// The stack flags for the `QueryFlags` of `NtQueryDirectoryFileEx`, which have the same values.
+/// `None` for a flag outside `SL_QUERY_DIRECTORY_MASK`: a position means something else in every
+/// file system, so only a request made in the kernel may name one.
+pub fn directory_query_flags(query_flags: u32) -> Option<StackFlags> {
+    let flags = StackFlags::from_bits(u8::try_from(query_flags).ok()?)?;
+    CALLER_QUERY_FLAGS.contains(flags).then_some(flags)
+}
+
 /// An admitted `IRP_MN_QUERY_DIRECTORY` on a directory File. A filesystem keeps this owned
 /// request across a pending completion and runs it against the File's own cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +107,7 @@ pub struct DirectoryQueryRequest {
     parameters: DirectoryQueryParameters,
     return_single_entry: bool,
     restart_scan: bool,
+    updates_cursor: bool,
 }
 
 impl DirectoryQueryRequest {
@@ -122,6 +141,7 @@ impl DirectoryQueryRequest {
             parameters: parameters.clone(),
             return_single_entry: irp.flags.contains(StackFlags::RETURN_SINGLE_ENTRY),
             restart_scan: irp.flags.contains(StackFlags::RESTART_SCAN),
+            updates_cursor: !irp.flags.contains(StackFlags::NO_CURSOR_UPDATE),
         })
     }
 
@@ -131,7 +151,7 @@ impl DirectoryQueryRequest {
     }
 
     /// Encode the next records of a complete directory listing into `output` and advance the
-    /// File's cursor. The returned status and information are the IRP's `IoStatus`.
+    /// File's cursor, or read from the start of the directory without it. The returned status and information are the IRP's `IoStatus`.
     pub fn query(
         &self,
         cursor: &mut nt_fs::DirectoryQueryState,
@@ -139,6 +159,8 @@ impl DirectoryQueryRequest {
         output: &mut [u8],
     ) -> nt_fs::DirectoryQueryResult {
         let length = self.length().min(output.len());
+        let mut apart = nt_fs::DirectoryQueryState::new();
+        let cursor = if self.updates_cursor { cursor } else { &mut apart };
         nt_fs::query_directory(
             cursor,
             entries,

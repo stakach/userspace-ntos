@@ -27233,6 +27233,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQueryMultipleValueKey, 0x472),
             (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
+            (NativeService::NtQueryDirectoryFileEx, 0x467),
+            (NativeService::NtNotifyChangeDirectoryFileEx, 0x454),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
             (NativeService::NtFlushProcessWriteBuffers, SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS as u32),
             (NativeService::NtWaitForMultipleObjects32, SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 as u32),
