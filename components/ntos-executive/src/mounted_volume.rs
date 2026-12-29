@@ -80,6 +80,14 @@ pub(crate) fn exec_volume_device() -> Option<u64> {
     exec_volume_device_for_mount(unsafe { crate::fs_loader::exec_fs_mount_identity() }?)
 }
 
+/// The mount that names a caller's File on the published volume device in its sections.
+pub(crate) fn exec_volume_section_mount() -> Option<SectionMountId> {
+    unsafe {
+        let device = (*core::ptr::addr_of!(EXEC_VOLUME_DEVICE))?.device_id;
+        (&*core::ptr::addr_of!(MOUNT_BINDINGS)).lookup(nt_io_manager::DeviceId(device))
+    }
+}
+
 /// Catalog lookup alias for a routed File on the exact live installed-volume device.
 /// The File's namespace identity must remain the original mounted-volume identity.
 pub(crate) fn physical_exec_file_alias(

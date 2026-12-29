@@ -33,8 +33,8 @@ pub(super) struct RenameTarget {
 }
 
 impl RenameTarget {
-    fn has_installed_entry(self) -> bool {
-        self.installed.is_some()
+    fn installed_file_id(self) -> Option<u64> {
+        self.installed.map(|metadata| metadata.file_id)
     }
 }
 
@@ -291,7 +291,7 @@ impl MountedVolumeBackend {
             self.bindings[index]
                 .as_mut()
                 .expect("the renamed File's published binding")
-                .shadows_installed = rename_target.has_installed_entry();
+                .installed_file_id = rename_target.installed_file_id();
         }
         trace_profile_hive_rename(&source_name, &target_name, replace_if_exists, terminal);
         result.map(|status| DispatchOutcome::Completed {
@@ -326,11 +326,14 @@ impl MountedVolumeBackend {
         let installed_target = rename_target.installed.filter(|_| overlay_target.is_none());
         nt_fs::layered_rename_decision(nt_fs::LayeredRename {
             source_in_overlay: overlay_source.is_some(),
-            source_shadows_installed: binding.shadows_installed,
+            source_shadows_installed: binding.shadows_installed(),
             source_is_directory: binding.is_directory,
             installed_target: installed_target.map(|metadata| metadata.is_directory),
-            installed_target_open: installed_target
-                .is_some_and(|metadata| self.shares.has_open_handle(relative, metadata)),
+            installed_target_open: installed_target.is_some_and(|metadata| {
+                self.shares.has_open_handle(relative, metadata)
+                    || (!metadata.is_directory && !crate::mapped_file_checks::installed_files()
+                        .free_for_delete(metadata.file_id))
+            }),
             replace_if_exists,
         })
         .map_err(status)?;

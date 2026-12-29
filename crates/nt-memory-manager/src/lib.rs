@@ -56,6 +56,7 @@ pub use section_creation::validate_section_creation_parameters;
 pub mod pending_section_pagein;
 pub mod routed_image_read;
 pub mod local_pagein_drive;
+pub mod file_section_use;
 pub mod image_section;
 pub mod mapped_files;
 pub mod owned_paging_structure;

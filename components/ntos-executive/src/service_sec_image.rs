@@ -5449,6 +5449,7 @@ unsafe fn reset_service_generic_sections_work() -> *mut GenericSectionTable {
     if !(*slot).reset() {
         panic!("generic section table allocation failed");
     }
+    (*slot).tell_file_systems(mapped_file_checks::file_use());
     SERVICE_GENERIC_SECTIONS_INITIALIZED.store(true, Ordering::Release);
     slot
 }

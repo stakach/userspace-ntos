@@ -113,7 +113,7 @@ impl ImageSectionTable {
         }
         let reference = self.reference_index(view.area, view.generation, ReferenceKind::View)?;
         self.mapped_views.swap_remove(index);
-        self.references[reference] = None;
+        self.drop_reference(view.area, reference);
         Ok(())
     }
 
@@ -150,7 +150,7 @@ impl ImageSectionTable {
         }
         let reference = self.reference_index(receipt.view.area, receipt.view.generation, ReferenceKind::View)?;
         self.mapped_views.swap_remove(index);
-        self.references[reference] = None;
+        self.drop_reference(receipt.view.area, reference);
         Ok(())
     }
 

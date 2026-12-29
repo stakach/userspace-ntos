@@ -56,7 +56,7 @@ impl MountedVolumeBackend {
             crate::print_str(b" directory=");
             crate::print_u64(binding.is_directory as u64);
             crate::print_str(b" shadows-installed=");
-            crate::print_u64(binding.shadows_installed as u64);
+            crate::print_u64(binding.shadows_installed() as u64);
             crate::print_str(b" path=\"");
             mounted_rename::print_name(record.map_or(&[], |record| record.name));
             crate::print_str(b"\"");
@@ -145,7 +145,7 @@ impl MountedVolumeBackend {
                     nt_fs::LayeredOpenSource::Overlay { .. } => nt_fs::LayeredFileBacking::Writable,
                 },
                 is_directory: binding.is_directory,
-                shadows_installed: binding.shadows_installed,
+                shadows_installed: binding.shadows_installed(),
             },
             payload,
         )
@@ -166,6 +166,11 @@ impl MountedVolumeBackend {
                 }
                 if class == nt_fs::FILE_BASIC_INFORMATION {
                     return self.park_basic(irp, context, overlay_file, payload);
+                }
+                if let Some(installed) = binding.installed_file_id.filter(|_| !binding.is_directory) {
+                    nt_fs::admit_set_over_sections(
+                        crate::mapped_file_checks::installed_files(), installed, class, payload,
+                    ).map_err(status)?;
                 }
                 if class == nt_fs::FILE_END_OF_FILE_INFORMATION {
                     let end_of_file = payload.first_chunk().map(|bytes| u64::from_le_bytes(*bytes))

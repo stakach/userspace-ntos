@@ -154,6 +154,7 @@ impl GenericSectionTable {
     /// still needs that FILE_OBJECT (an uncertain write, or released pages owing a write), the
     /// section retires into a page writer that keeps only the FILE_OBJECT and those pages.
     pub fn drain_retired(&mut self, io: &mut impl SectionRetirementIo) -> Result<(), u32> {
+        self.drop_cut_pages();
         for section_index in 0..self.sections.len() {
             let section = self.sections[section_index];
             let identity = SectionIdentity { index: section_index, generation: section.generation };

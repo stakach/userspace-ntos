@@ -21,6 +21,9 @@ const IMPORTS: [&str; 12] = [
 
 const FILE_IMPORTS: &[&str] = &[
     "NtFlushBuffersFile",
+    "NtCreateSection",
+    "NtMapViewOfSection",
+    "NtUnmapViewOfSection",
     "NtSuspendProcess",
     "NtResumeProcess",
     "NtSuspendThread",
