@@ -29,6 +29,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_cache.rs"),
     ),
     (
+        "hosted_driver_cache_map",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_cache_map.rs"),
+    ),
+    (
         "hosted_driver_cache_mdl",
         include_str!("../../../components/ntos-executive/src/hosted_driver_cache_mdl.rs"),
     ),
@@ -80,6 +84,8 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "CcUnpinData",
+    "CcWaitForCurrentLazyWriterActivity",
     "FsRtlCheckOplock",
     "FsRtlCurrentBatchOplock",
     "FsRtlInitializeOplock",
