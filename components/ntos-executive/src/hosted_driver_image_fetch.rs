@@ -16,7 +16,7 @@ const RESOURCES: u32 = 0xc000_009a;
 const IO_ERROR: u32 = nt_memory_manager::data_section::STATUS_IO_DEVICE_ERROR;
 const INVALID: u32 = nt_fs::STATUS_INVALID_PARAMETER;
 /// A driver's call that has to be made again. No load ends with it.
-pub(super) const STATUS_RETRY: u32 = 0xc000_022d;
+pub(crate) const STATUS_RETRY: u32 = 0xc000_022d;
 /// The disk answers within milliseconds.
 const RETRY_DELAY: u64 = 100_000;
 /// A caller that was told to load the driver now does so at once, or never.
@@ -83,8 +83,9 @@ pub(crate) unsafe fn admit(tid: u64, path: &[u8]) -> Result<(), u32> {
     Err(RESOURCES)
 }
 
-/// [`admit`] for a driver, which asks again while the answer is [`STATUS_RETRY`].
-pub(super) unsafe fn admit_driver(path: &[u8]) -> Result<(), u32> {
+/// [`admit`] for a driver or a device start, which asks again while the answer is
+/// [`STATUS_RETRY`].
+pub(crate) unsafe fn admit_driver(path: &[u8]) -> Result<(), u32> {
     let _durable = crate::allocator::enter_durable();
     let path = canonical(path).ok_or(INVALID)?;
     if available(&path)? {

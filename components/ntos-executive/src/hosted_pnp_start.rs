@@ -3010,6 +3010,15 @@ impl UpperFilterDriverResolution {
                     return UpperFilterDriverResolutionProgress::Done(
                         Err(nt_status::NtStatus::INVALID_PARAMETER));
                 };
+                // The filters of a setup class were read ahead. One that only this device names
+                // still has to be read from the volume.
+                match driver_launch::hosted_driver_image_fetch::admit_driver(&image_path) {
+                    Ok(()) => {}
+                    Err(driver_launch::hosted_driver_image_fetch::STATUS_RETRY) =>
+                        return UpperFilterDriverResolutionProgress::Pending(self),
+                    Err(status) => return UpperFilterDriverResolutionProgress::Done(
+                        Err(nt_status::NtStatus(status as i32))),
+                }
                 let Some(fs) = crate::fs_loader::exec_fs() else {
                     return UpperFilterDriverResolutionProgress::Done(
                         Err(nt_status::NtStatus::DEVICE_NOT_READY));
@@ -3018,6 +3027,8 @@ impl UpperFilterDriverResolution {
                     &fs, &image_path, driver_launch::DriverClass::Device, &binding.service_name,
                     &binding.driver_object_path, initial_system_driver_caller(),
                 );
+                // The load copied what it needs before it entered the driver.
+                driver_launch::hosted_driver_image_fetch::discard(&image_path);
                 match driver_launch::PendingDriverOperation::try_load(load) {
                     Ok(pending) => {
                         self.pending = Some(pending);
