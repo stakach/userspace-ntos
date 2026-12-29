@@ -5,7 +5,8 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import WRITTEN_FILE, WRITTEN_TEXT
+from scripts.ci_kvm_data_disk import (COPIED_FILE, LONG_FILE, LONG_TEXT, WRITTEN_FILE,
+                                      WRITTEN_TEXT)
 from scripts.ci_kvm_exfat import (BITMAP, ENTRY, FILE, NO_FAT_CHAIN, Volume, file_entries,
                                   name_hash, set_checksum)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
@@ -89,9 +90,17 @@ class ExfatVolumeTests(unittest.TestCase):
         written = steps[-1]
         self.assertEqual(written["name"], "volume-write")
         self.assertEqual(written["actions"], [
+            {"type": f"type d:\\{LONG_FILE}>d:\\{COPIED_FILE}\n"},
             {"type": f"echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n"},
             {"type": f"type d:\\{WRITTEN_FILE}\n"}])
         self.assertGreater(written["wait_seconds"], written["readiness_poll_seconds"])
+
+    def test_the_long_file_takes_several_reads_and_never_repeats(self):
+        # The guest's `type` reads 512 bytes at a time.
+        self.assertGreater(len(LONG_TEXT), 3 * 512)
+        self.assertNotEqual((len(LONG_TEXT) + 2) % 512, 0)
+        lines = LONG_TEXT.split("\r\n")
+        self.assertEqual(len(set(lines)), len(lines))
 
     def test_the_text_in_the_echo_command_is_no_proof(self):
         typed = f"C:\\>echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n\nC:\\>type d:\\{WRITTEN_FILE}\n"

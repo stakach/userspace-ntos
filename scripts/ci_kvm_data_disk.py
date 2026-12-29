@@ -31,6 +31,11 @@ SECOND_DISC_FILE_SIZE = len(SECOND_DISC_TEXT) + len("\r\n")
 # What the guest writes with `echo`.
 WRITTEN_FILE = "written.txt"
 WRITTEN_TEXT = "This line was written by the guest"
+# The guest copies this one with reads and writes that name no position, a few hundred bytes at a
+# time, so each has to go on where the last one ended.
+LONG_FILE = "long.txt"
+LONG_TEXT = "\r\n".join(f"This is line {line:03} of the long file" for line in range(1, 61))
+COPIED_FILE = "copied.txt"
 
 
 def partition_table(start, sectors):
@@ -58,7 +63,9 @@ def format_ntfs(volume, proof):
 def format_exfat(volume, proof):
     subprocess.run(["mkfs.exfat", "--volume-label=PROOF", str(volume)], check=True)
     with volume.open("r+b") as image:
-        Volume(image).add_file(PROOF_FILE, proof)
+        files = Volume(image)
+        files.add_file(PROOF_FILE, proof)
+        files.add_file(LONG_FILE, f"{LONG_TEXT}\r\n".encode("ascii"))
     subprocess.run(["fsck.exfat", "--repair-no", str(volume)], check=True)
 
 
@@ -90,11 +97,13 @@ def check_written(path):
     """Read what the guest wrote to an exFAT disk, with the guest gone."""
     with path.open("rb") as disk:
         volume = Volume(disk, PARTITION_START * SECTOR)
-        expected = {PROOF_FILE: PROOF_TEXT, WRITTEN_FILE: WRITTEN_TEXT}
+        expected = {PROOF_FILE: PROOF_TEXT, WRITTEN_FILE: WRITTEN_TEXT, LONG_FILE: LONG_TEXT,
+                    COPIED_FILE: LONG_TEXT}
         for name, text in expected.items():
             found = volume.read_file(name)
             if found != f"{text}\r\n".encode("ascii"):
-                raise SystemExit(f"{name} on the data disk holds {found!r}")
+                size = "nothing" if found is None else f"{len(found)} bytes"
+                raise SystemExit(f"{name} on the data disk holds {size}: {(found or b'')[:2000]!r}")
             print(f"{name} on the data disk is complete")
 
 
