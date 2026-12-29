@@ -1164,6 +1164,11 @@ impl AddDeviceTransaction {
                 }
             }
             Err(status) => {
+                print_str(b"[add-device-finish] refused status=0x");
+                print_hex(status.raw() as u32);
+                print_str(b" driver-status=0x");
+                print_hex(dispatch.status.raw() as u32);
+                print_str(b"\n");
                 hosted_add_device_rollback::abort(self.rollback.take().unwrap());
                 AddDeviceFinishProgress::Completed(Err(status))
             }

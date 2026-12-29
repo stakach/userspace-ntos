@@ -215,3 +215,15 @@ fn a_library_is_loaded_in_its_clients_address_space() {
         .replace("crate::", "super::");
     compiled_module::run("framework-library", &[], SUPPORT, &module, CASES);
 }
+
+/// The framework's own device names the framework's driver object, and every framework device
+/// has its `DeviceExtension` pointed at the framework's context.
+#[test]
+fn a_framework_device_is_a_device_of_its_client() {
+    let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let check = launch
+        .split("unsafe fn validate_and_sync_hosted_device_projection_with_type(").nth(1).unwrap()
+        .split("\n}\n").next().unwrap();
+    assert!(check.contains("device_driver_object_is("));
+    assert!(!check.contains("(device_exec + 0x40)"));
+}

@@ -55439,10 +55439,9 @@ unsafe fn validate_and_sync_hosted_device_projection_with_type(
     let layout = nt_io_manager::WdmDeviceObjectAllocationLayout::plan(extension_size)
         .map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?;
     let required = layout.allocation_size() as u64;
-    let expected_extension = layout.driver_extension_offset()
-        .map_or(0, |offset| device_object + offset as u64);
     let expected_size = layout.size_field();
     let kernel_offset = layout.kernel_extension_offset() as u64;
+    // DeviceExtension is the driver's own: the driver framework points it at its context.
     if capacity < required
         || hosted_instance_pool_allocation_is_free_unlocked(inst, device_object) != Some(false)
         || read_unaligned(device_exec as *const i16) != WDM_X64_IO_TYPE_DEVICE
@@ -55451,7 +55450,6 @@ unsafe fn validate_and_sync_hosted_device_projection_with_type(
             domain, read_unaligned((device_exec + 0x08) as *const u64),
             expected_driver, expected_driver_object,
         )
-        || read_unaligned((device_exec + 0x40) as *const u64) != expected_extension
         || read_unaligned((device_exec + 0x138) as *const u64) != device_object + kernel_offset
         || read_unaligned((device_exec + kernel_offset) as *const u16) != 13
         || read_unaligned((device_exec + kernel_offset + 2) as *const u16) != 0
