@@ -72,6 +72,8 @@ pub enum ShutdownStep {
     FirstChance,
     FlushRegistry,
     FlushVolumes,
+    /// The file systems write what they still hold.
+    FileSystems,
     LastChance,
     /// Every driver learns that the system goes down. The one that owns the platform's power
     /// hears it last, and switches it off.
@@ -149,7 +151,8 @@ impl SystemShutdown {
             *step = match *step {
                 ShutdownStep::FirstChance => ShutdownStep::FlushRegistry,
                 ShutdownStep::FlushRegistry => ShutdownStep::FlushVolumes,
-                ShutdownStep::FlushVolumes => ShutdownStep::LastChance,
+                ShutdownStep::FlushVolumes => ShutdownStep::FileSystems,
+                ShutdownStep::FileSystems => ShutdownStep::LastChance,
                 ShutdownStep::LastChance => ShutdownStep::SetPower(*action),
                 ShutdownStep::SetPower(_) | ShutdownStep::Stop(_) => ShutdownStep::Stop(*action),
             };
@@ -222,6 +225,7 @@ mod tests {
             FirstChance,
             FlushRegistry,
             FlushVolumes,
+            FileSystems,
             LastChance,
             power,
             end,
@@ -260,7 +264,7 @@ mod tests {
     fn a_second_request_changes_nothing() {
         let mut shutdown = SystemShutdown::new();
         shutdown.request(ShutdownAction::PowerOff).unwrap();
-        for _ in 0..5 {
+        for _ in 0..6 {
             shutdown.finish_step();
             assert_eq!(
                 shutdown.request(ShutdownAction::Halt),
