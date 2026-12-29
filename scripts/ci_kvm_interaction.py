@@ -1544,6 +1544,7 @@ class InteractionRunner:
         missing_after_off_target = 0
         initial_nulls = 0
         previous_null_sha = None
+        result_missed = False
         for attempt in range(1, BUSY_CURSOR_MAX_SAMPLES + 1):
             total_samples = _samples_used + attempt
             if total_samples > BUSY_CURSOR_MAX_SAMPLES or (
@@ -1556,8 +1557,15 @@ class InteractionRunner:
             proof = self.cursor_probe(baseline, name, target)
             if step.name == "command-prompt" and not self._search_result_visible(
                     name, allow_hover=True, cursor=proof):
+                # One frame can catch the row while its highlight is painted. A result that is
+                # gone, or covered, is so in the next frame too.
+                if not result_missed:
+                    result_missed = True
+                    self.perform([([], CURSOR_SHAPE_SETTLE)])
+                    continue
                 self._rearm_command_prompt_search(name)
                 return None
+            result_missed = False
             if search_edit_baseline is not None:
                 visible, _digest, _rect = self._search_edit_visible(name, search_edit_baseline)
                 if not visible:

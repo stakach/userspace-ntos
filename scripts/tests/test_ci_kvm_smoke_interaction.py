@@ -1736,6 +1736,40 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             self.assertEqual(runner._command_prompt_retry_deadline - clock[0],
                              sum(step.wait_seconds for step in repeated))
 
+    def test_a_half_painted_result_row_is_looked_at_again_before_rearm(self):
+        # Run 52419259351, boot 2: the frame caught the row with 14 of its 25 lines highlighted.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = recorded_occlusion_frames(root)
+            clock = [0.0]
+            looked_at = []
+            def perform(batches):
+                clock[0] += sum(pause for _events, pause in batches)
+            def capture(name):
+                (root / name).write_bytes(frames["neutral"].read_bytes())
+                clock[0] += 1.0
+            def result_visible(name):
+                looked_at.append(name)
+                return VisualProof("-aim-1." not in name, image_name=name,
+                                   image_sha256=hashlib.sha256((root / name).read_bytes()).hexdigest())
+            script = load_script(DEFAULT_SCRIPT)
+            runner = InteractionRunner(
+                script, perform, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"command-prompt-search": result_visible,
+                        "command-prompt": lambda _name: VisualProof(False)},
+                cursor_probe=lambda before, after, target: prove_cursor_position(
+                    root / before, root / after, target))
+            runner.arm(0.0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "command-prompt")
+            runner.next_at = 0.0
+            runner.last_capture = frames["search"].name
+            runner.advance(0.0)
+            self.assertTrue(any("-aim-2." in name for name in looked_at))
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertNotIn('"event": "rearm"', (root / "interaction.jsonl").read_text())
+
     def test_second_occlusion_fails_boundedly_without_button(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1865,8 +1899,9 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             # The exact Start checkpoint is reused for the focus transition;
             # it no longer repeats strict initial discovery at the neutral
             # frame. The focus and query gates still run in their old order.
-            self.assertEqual([gate for _index, gate, _name in checks[:8]],
+            self.assertEqual([gate for _index, gate, _name in checks[:9]],
                              ["command-prompt-search", "command-prompt-search",
+                              "command-prompt-search",
                               "start-menu", "search-focus", "search-focus",
                               "command-prompt-search", "search-focus",
                               "command-prompt-search"])
