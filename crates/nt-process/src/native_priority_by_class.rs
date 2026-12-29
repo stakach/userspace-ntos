@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     job::JobId, ProcessId, ProcessManager, ProcessState, ThreadId, ThreadLifetime, ThreadState,
-    HIGH_PRIORITY, LOW_REALTIME_PRIORITY, PROCESS_PRIORITY_CLASS_IDLE,
+    HIGH_PRIORITY, LOW_PRIORITY, LOW_REALTIME_PRIORITY, PROCESS_PRIORITY_CLASS_IDLE,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
 };
 
@@ -117,7 +117,7 @@ impl ThreadPriorityByClassEffect {
 #[derive(Debug)]
 pub struct ProcessPriorityByClassPlan {
     manager: u64,
-    eprocess: u64,
+    eprocess: Option<u64>,
     pid: ProcessId,
     creation_sequence: u64,
     process_state: ProcessState,
@@ -129,15 +129,54 @@ pub struct ProcessPriorityByClassPlan {
 }
 
 impl ProcessPriorityByClassPlan {
-    pub const fn process_object(&self) -> u64 {
-        self.eprocess
-    }
     pub const fn next_process_state(&self) -> ProcessSchedulingState {
         self.next
     }
     pub fn thread_effects(&self) -> &[ThreadPriorityByClassEffect] {
         &self.threads
     }
+}
+
+impl crate::NtThread {
+    fn scheduling_state(&self) -> ThreadSchedulingState {
+        ThreadSchedulingState {
+            base_priority: self.base_priority,
+            priority: self.priority,
+            quantum_reset: self.quantum_reset,
+            quantum: self.quantum,
+            priority_decrement: self.priority_decrement,
+            saturation: self.saturation,
+        }
+    }
+
+    pub(crate) fn set_scheduling_state(&mut self, state: ThreadSchedulingState) {
+        self.base_priority = state.base_priority;
+        self.priority = state.priority;
+        self.quantum_reset = state.quantum_reset;
+        self.quantum = state.quantum;
+        self.priority_decrement = state.priority_decrement;
+        self.saturation = state.saturation;
+    }
+}
+
+impl crate::NtProcess {
+    fn scheduling_state(&self) -> ProcessSchedulingState {
+        ProcessSchedulingState {
+            priority_class: self.priority_class,
+            base_priority: self.base_priority,
+            quantum_reset: self.quantum_reset,
+            memory_priority: self.memory_priority,
+        }
+    }
+}
+
+/// The base priority of a process with this class, where the class exists.
+pub(crate) fn class_base_priority(priority_class: u8) -> Option<i32> {
+    CLASS_BASE_PRIORITIES.get(usize::from(priority_class)).copied()
+}
+
+pub(crate) fn is_foreground(memory_priority: u8) -> bool {
+    memory_priority == MEMORY_PRIORITY_FOREGROUND
 }
 
 impl ProcessManager {
@@ -152,6 +191,16 @@ impl ProcessManager {
         Ok(self.priority_plan_manager_identity)
     }
 
+    pub fn quantum_policy(&self) -> Option<ProcessPriorityQuantumPolicy> {
+        self.quantum_policy
+    }
+
+    pub fn set_quantum_policy(&mut self, policy: ProcessPriorityQuantumPolicy) -> Result<(), u32> {
+        policy.validate()?;
+        self.quantum_policy = Some(policy);
+        Ok(())
+    }
+
     pub fn process_scheduling_state_for_kernel_object(
         &self,
         eprocess: u64,
@@ -159,25 +208,11 @@ impl ProcessManager {
         let pid = self
             .pid_for_kernel_process_object(eprocess)
             .ok_or(STATUS_INVALID_HANDLE)?;
-        let process = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?;
-        Ok(ProcessSchedulingState {
-            priority_class: process.priority_class,
-            base_priority: process.base_priority,
-            quantum_reset: process.quantum_reset,
-            memory_priority: process.memory_priority,
-        })
+        Ok(self.process(pid).ok_or(STATUS_INVALID_HANDLE)?.scheduling_state())
     }
 
     pub fn thread_scheduling_state(&self, tid: ThreadId) -> Result<ThreadSchedulingState, u32> {
-        let thread = self.thread(tid).ok_or(STATUS_INVALID_HANDLE)?;
-        Ok(ThreadSchedulingState {
-            base_priority: thread.base_priority,
-            priority: thread.priority,
-            quantum_reset: thread.quantum_reset,
-            quantum: thread.quantum,
-            priority_decrement: thread.priority_decrement,
-            saturation: thread.saturation,
-        })
+        Ok(self.thread(tid).ok_or(STATUS_INVALID_HANDLE)?.scheduling_state())
     }
 
     /// Compute ReactOS's mode and class transition without changing PM state. The caller owns
@@ -191,68 +226,93 @@ impl ProcessManager {
         let pid = self
             .pid_for_kernel_process_object(eprocess)
             .ok_or(STATUS_INVALID_HANDLE)?;
+        // PsSetProcessPriorityByClass has no state check: a referenced EPROCESS of an exiting or
+        // terminated process is updated like any other, and its terminated threads carry no
+        // scheduler effect.
+        let class = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?.priority_class;
+        self.prepare_process_priority_class(pid, class, mode, policy)
+    }
+
+    /// `NtSetInformationProcess(ProcessPriorityClass)`: the class is stored and applied in one
+    /// step. With the process's own class this is `PsSetProcessPriorityByClass`.
+    pub fn prepare_process_priority_class(
+        &mut self,
+        pid: ProcessId,
+        priority_class: u8,
+        mode: u32,
+        policy: ProcessPriorityQuantumPolicy,
+    ) -> Result<ProcessPriorityByClassPlan, u32> {
         if mode > 2 {
             return Err(STATUS_INVALID_PARAMETER);
         }
         policy.validate()?;
-        // PsSetProcessPriorityByClass has no state check: a referenced EPROCESS of an exiting or
-        // terminated process is updated like any other, and its terminated threads carry no
-        // scheduler effect.
-        let process = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?;
-        let base_priority = *CLASS_BASE_PRIORITIES
-            .get(usize::from(process.priority_class))
-            .ok_or(STATUS_INVALID_PARAMETER)?;
-        let memory_priority = match mode {
+        let expected = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?.scheduling_state();
+        let mut next = expected;
+        next.priority_class = priority_class;
+        next.base_priority = class_base_priority(priority_class).ok_or(STATUS_INVALID_PARAMETER)?;
+        next.memory_priority = match mode {
             0 => MEMORY_PRIORITY_FOREGROUND,
             1 => MEMORY_PRIORITY_BACKGROUND,
-            _ => process.memory_priority,
+            _ => expected.memory_priority,
         };
-        let expected = ProcessSchedulingState {
-            priority_class: process.priority_class,
-            base_priority: process.base_priority,
-            quantum_reset: process.quantum_reset,
-            memory_priority: process.memory_priority,
-        };
-        let mut next = expected;
-        next.memory_priority = memory_priority;
-        let mut threads = Vec::new();
-        let job = self.jobs.job_for_process(pid);
         let mut job_scheduling_class = None;
-
-        // PspComputeQuantumAndPriority sets memory priority first. KeSetPriorityAndQuantumProcess
-        // returns immediately when the computed base equals the current base, before quantum or
-        // thread changes.
-        if base_priority != process.base_priority {
-            let quantum_reset = if process.priority_class == PROCESS_PRIORITY_CLASS_IDLE {
+        // KeSetPriorityAndQuantumProcess returns at once when the computed base equals the
+        // current one, before quantum or thread changes.
+        if next.base_priority != expected.base_priority {
+            let separation = if mode == 0 { usize::from(policy.priority_separation) } else { 0 };
+            next.quantum_reset = if priority_class == PROCESS_PRIORITY_CLASS_IDLE {
                 6
-            } else if policy.use_job_scheduling_classes {
-                match job {
-                    Some(job) => {
-                        let limits = self.jobs.basic_limits(job)?;
-                        job_scheduling_class = Some(limits.scheduling_class);
-                        *JOB_SCHEDULING_QUANTUMS
-                            .get(limits.scheduling_class as usize)
-                            .ok_or(STATUS_INVALID_PARAMETER)?
-                    }
-                    None => {
-                        policy.foreground_quantums[if mode == 0 {
-                            usize::from(policy.priority_separation)
-                        } else {
-                            0
-                        }]
-                    }
-                }
+            } else if let Some(job) =
+                self.jobs.job_for_process(pid).filter(|_| policy.use_job_scheduling_classes)
+            {
+                let limits = self.jobs.basic_limits(job)?;
+                job_scheduling_class = Some(limits.scheduling_class);
+                *JOB_SCHEDULING_QUANTUMS
+                    .get(limits.scheduling_class as usize)
+                    .ok_or(STATUS_INVALID_PARAMETER)?
             } else {
-                policy.foreground_quantums[if mode == 0 {
-                    usize::from(policy.priority_separation)
-                } else {
-                    0
-                }]
+                policy.foreground_quantums[separation]
             };
-            next.base_priority = base_priority;
-            next.quantum_reset = quantum_reset;
         }
+        self.plan_process_scheduling(pid, expected, next, job_scheduling_class)
+    }
 
+    /// `NtSetInformationProcess(ProcessBasePriority)`: the class and the quantum stay.
+    pub fn prepare_process_base_priority(
+        &mut self,
+        pid: ProcessId,
+        base_priority: i32,
+        foreground: bool,
+    ) -> Result<ProcessPriorityByClassPlan, u32> {
+        if !(LOW_PRIORITY + 1..=HIGH_PRIORITY).contains(&base_priority) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let expected = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?.scheduling_state();
+        let next = ProcessSchedulingState {
+            base_priority,
+            memory_priority: if foreground {
+                MEMORY_PRIORITY_FOREGROUND
+            } else {
+                MEMORY_PRIORITY_BACKGROUND
+            },
+            ..expected
+        };
+        self.plan_process_scheduling(pid, expected, next, None)
+    }
+
+    /// `KeSetPriorityAndQuantumProcess`: every thread moves with the base of its process.
+    fn plan_process_scheduling(
+        &mut self,
+        pid: ProcessId,
+        expected: ProcessSchedulingState,
+        next: ProcessSchedulingState,
+        job_scheduling_class: Option<u32>,
+    ) -> Result<ProcessPriorityByClassPlan, u32> {
+        let process = self.process(pid).ok_or(STATUS_INVALID_HANDLE)?;
+        let base_priority = next.base_priority;
+        let eprocess = process.kernel_process_object;
+        let job = self.jobs.job_for_process(pid);
+        let mut threads = Vec::new();
         threads
             .try_reserve_exact(process.threads.len())
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
@@ -271,14 +331,7 @@ impl ProcessManager {
                     candidate.clamp(1, LOW_REALTIME_PRIORITY - 1)
                 }
             };
-            let expected_thread = ThreadSchedulingState {
-                base_priority: thread.base_priority,
-                priority: thread.priority,
-                quantum_reset: thread.quantum_reset,
-                quantum: thread.quantum,
-                priority_decrement: thread.priority_decrement,
-                saturation: thread.saturation,
-            };
+            let expected_thread = thread.scheduling_state();
             // KeSetPriorityAndQuantumProcess changes QuantumReset before checking saturation.
             // Within the same priority range a saturated thread retains its priority, current
             // quantum, and decrement; crossing ranges permits a saturated priority transition.
@@ -349,17 +402,16 @@ impl ProcessManager {
         plan: &ProcessPriorityByClassPlan,
     ) -> Result<(), u32> {
         if self.priority_plan_manager_identity != plan.manager
-            || self.pid_for_kernel_process_object(plan.eprocess) != Some(plan.pid)
+            || plan.eprocess.is_some_and(|eprocess| {
+                self.pid_for_kernel_process_object(eprocess) != Some(plan.pid)
+            })
         {
             return Err(STATUS_INVALID_HANDLE);
         }
         let process = self.process(plan.pid).ok_or(STATUS_INVALID_HANDLE)?;
         if process.creation_sequence != plan.creation_sequence
             || process.state != plan.process_state
-            || process.priority_class != plan.expected.priority_class
-            || process.base_priority != plan.expected.base_priority
-            || process.quantum_reset != plan.expected.quantum_reset
-            || process.memory_priority != plan.expected.memory_priority
+            || process.scheduling_state() != plan.expected
             || process.threads.len() != plan.threads.len()
             || self.jobs.job_for_process(plan.pid) != plan.job
         {
@@ -386,29 +438,22 @@ impl ProcessManager {
                 || thread.activation_generation != effect.lifetime.generation()
                 || thread.kernel_thread_object != effect.kernel_object
                 || thread.state != effect.state
-                || thread.base_priority != effect.expected.base_priority
-                || thread.priority != effect.expected.priority
-                || thread.quantum_reset != effect.expected.quantum_reset
-                || thread.quantum != effect.expected.quantum
-                || thread.priority_decrement != effect.expected.priority_decrement
-                || thread.saturation != effect.expected.saturation
+                || thread.scheduling_state() != effect.expected
             {
                 return Err(STATUS_INVALID_PARAMETER);
             }
         }
 
         let process = self.processes.get_mut(&plan.pid).unwrap();
+        process.priority_class = plan.next.priority_class;
         process.base_priority = plan.next.base_priority;
         process.quantum_reset = plan.next.quantum_reset;
         process.memory_priority = plan.next.memory_priority;
         for effect in &plan.threads {
-            let thread = self.threads.get_mut(&effect.lifetime.thread_id()).unwrap();
-            thread.base_priority = effect.next.base_priority;
-            thread.priority = effect.next.priority;
-            thread.quantum_reset = effect.next.quantum_reset;
-            thread.quantum = effect.next.quantum;
-            thread.priority_decrement = effect.next.priority_decrement;
-            thread.saturation = effect.next.saturation;
+            self.threads
+                .get_mut(&effect.lifetime.thread_id())
+                .unwrap()
+                .set_scheduling_state(effect.next);
         }
         Ok(())
     }
@@ -443,7 +488,6 @@ mod reactos_scheduler_regressions {
     fn changed_base_resets_quantum_and_decrement_after_unboosted_transition() {
         let mut pm = ProcessManager::new();
         let pid = pm.create_process("gui.exe", None, None);
-        pm.set_process_base_priority(pid, 8).unwrap();
         let tid = pm.create_thread(pid, 0, 0, false).unwrap();
         pm.threads.get_mut(&tid).unwrap().quantum = 3;
         pm.threads.get_mut(&tid).unwrap().priority_decrement = 2;
@@ -462,7 +506,6 @@ mod reactos_scheduler_regressions {
     fn saturation_in_same_priority_range_skips_priority_and_quantum_reset_only() {
         let mut pm = ProcessManager::new();
         let pid = pm.create_process("gui.exe", None, None);
-        pm.set_process_base_priority(pid, 8).unwrap();
         let tid = pm.create_thread(pid, 0, 0, false).unwrap();
         let thread = pm.threads.get_mut(&tid).unwrap();
         thread.saturation = 1;
@@ -483,7 +526,6 @@ mod reactos_scheduler_regressions {
     fn crossing_into_realtime_applies_positive_saturation_to_realtime_ceiling() {
         let mut pm = ProcessManager::new();
         let pid = pm.create_process("gui.exe", None, None);
-        pm.set_process_base_priority(pid, 8).unwrap();
         let tid = pm.create_thread(pid, 0, 0, false).unwrap();
         let thread = pm.threads.get_mut(&tid).unwrap();
         thread.saturation = 1;
@@ -504,7 +546,6 @@ mod reactos_scheduler_regressions {
     fn captured_quantum_and_saturation_changes_refuse_stale_commit() {
         let mut pm = ProcessManager::new();
         let pid = pm.create_process("gui.exe", None, None);
-        pm.set_process_base_priority(pid, 8).unwrap();
         let tid = pm.create_thread(pid, 0, 0, false).unwrap();
         assert!(pm.publish_process_kernel_object(pid, 0x1000));
         pm.set_priority_class_for_kernel_process_object(0x1000, PROCESS_PRIORITY_CLASS_HIGH).unwrap();
@@ -515,5 +556,51 @@ mod reactos_scheduler_regressions {
         assert_eq!(pm.commit_process_priority_by_class(plan), Err(STATUS_INVALID_PARAMETER));
         assert_eq!(pm.thread_scheduling_state(tid).unwrap(), before);
         assert_eq!(pm.process_scheduling_state_for_kernel_object(0x1000).unwrap(), process_before);
+    }
+
+    /// Change the class of a process with one thread and return both new states.
+    fn with_class(pm: &mut ProcessManager, pid: ProcessId, class: u8, mode: u32) -> (i32, bool) {
+        let plan = pm.prepare_process_priority_class(pid, class, mode, policy()).unwrap();
+        pm.commit_process_priority_by_class(plan).unwrap();
+        let process = pm.process(pid).unwrap();
+        assert_eq!(process.priority_class(), class);
+        (process.base_priority(), process.foreground())
+    }
+
+    #[test]
+    fn a_class_moves_the_process_and_its_threads_and_only_low_classes_pass_to_a_child() {
+        let mut pm = ProcessManager::new();
+        let pid = pm.create_process("tool.exe", None, None);
+        let tid = pm.create_thread(pid, 0, 0, false).unwrap();
+        assert_eq!(with_class(&mut pm, pid, PROCESS_PRIORITY_CLASS_HIGH, 0), (13, true));
+        assert_eq!(pm.thread_scheduling_state(tid).unwrap().priority, 13);
+        let child = pm.create_process("child.exe", Some(pid), None);
+        let child = pm.process(child).unwrap();
+        assert_eq!((child.base_priority(), child.foreground()), (8, false));
+        assert_eq!(with_class(&mut pm, pid, PROCESS_PRIORITY_CLASS_IDLE, 1), (4, false));
+        let child = pm.create_process("child.exe", Some(pid), None);
+        assert_eq!(pm.process(child).unwrap().base_priority(), 4);
+        assert_eq!(
+            pm.prepare_process_priority_class(pid, 7, 0, policy()).err(),
+            Some(STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn a_base_priority_moves_the_threads_and_leaves_class_and_quantum() {
+        let mut pm = ProcessManager::new();
+        let pid = pm.create_process("smss.exe", None, None);
+        let tid = pm.create_thread(pid, 0, 0, false).unwrap();
+        let plan = pm.prepare_process_base_priority(pid, 11, false).unwrap();
+        assert_eq!(plan.thread_effects()[0].next().priority, 11);
+        pm.commit_process_priority_by_class(plan).unwrap();
+        let process = pm.process(pid).unwrap();
+        assert_eq!((process.base_priority(), process.priority_class()),
+            (11, crate::PROCESS_PRIORITY_CLASS_NORMAL));
+        assert_eq!(pm.thread_scheduling_state(tid).unwrap().base_priority, 11);
+        for refused in [0, 32] {
+            assert_eq!(pm.prepare_process_base_priority(pid, refused, false).err(),
+                Some(STATUS_INVALID_PARAMETER));
+        }
     }
 }

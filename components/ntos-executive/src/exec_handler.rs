@@ -14957,18 +14957,6 @@ impl ExecNtHandler {
         }
     }
 
-    pub(crate) fn thread_set_length(information_class: u32) -> Result<usize, u32> {
-        match information_class {
-            2 | 3 | 10 => Ok(4),
-            4 | 13 => Ok(8),
-            9 | 14 => Ok(8),
-            17 => Ok(0),
-            18 => Ok(4),
-            38 => Ok(0x10),
-            _ => Err(nt_process::STATUS_INVALID_INFO_CLASS),
-        }
-    }
-
     /// Admit the target ETHREAD's actual SC placement before changing its Ps affinity mask.
     /// A dormant thread has no physical owner yet; a live or unsettled runtime must never be
     /// treated as dormant merely because its placement cannot currently be queried.
@@ -15041,28 +15029,29 @@ impl ExecNtHandler {
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                self.pm.set_thread_priority(tid, priority)
+                native_thread_priority::set_thread(self, tid, priority)
             }
-            3 => self.pm.set_thread_base_priority(tid, value as u32 as i32),
+            3 => native_thread_priority::set_thread_base(self, caller, tid, value as u32 as i32),
             4 => self.validate_thread_physical_affinity(tid, value)
                 .and_then(|()| self.pm.set_thread_affinity_mask(tid, value)),
             9 => self.pm.set_thread_win32_start_address(tid, value),
             13 => {
-                let update = self.pm.set_thread_ideal_processor(tid, value);
-                if update.is_ok() {
-                    if let Some(teb) = self.pm.thread_teb(tid).filter(|teb| *teb != 0) {
-                        let ideal = [value as u8];
-                        if unsafe {
-                            !self.xas_try_write_buf(
-                                teb + nt_ntdll_layout::TEB_IDEAL_PROCESSOR_OFFSET,
-                                &ideal,
-                            )
-                        } {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
+                let previous = match self.pm.set_thread_ideal_processor(tid, value) {
+                    Ok(previous) => previous,
+                    Err(status) => return status,
+                };
+                if let Some(teb) = self.pm.thread_teb(tid).filter(|teb| *teb != 0) {
+                    let ideal = [self.pm.thread_ideal_processor(tid).unwrap_or(0) as u8];
+                    if unsafe {
+                        !self.xas_try_write_buf(
+                            teb + nt_ntdll_layout::TEB_IDEAL_PROCESSOR_OFFSET,
+                            &ideal,
+                        )
+                    } {
+                        return STATUS_ACCESS_VIOLATION;
                     }
                 }
-                update
+                return previous;
             }
             14 => self.pm.set_thread_disable_boost(tid, value != 0),
             17 => self.pm.set_thread_hide_from_debugger(tid),
@@ -20311,18 +20300,17 @@ impl ExecNtHandler {
                 }
                 let raw = u32::from_le_bytes(value);
                 let base_priority = (raw & !0x8000_0000) as i32;
-                let current = self
-                    .pm
-                    .process(pid)
-                    .map(|process| process.base_priority())
-                    .unwrap_or(nt_process::DEFAULT_PROCESS_BASE_PRIORITY);
+                if !(nt_process::LOW_PRIORITY + 1..=nt_process::HIGH_PRIORITY).contains(&base_priority) {
+                    return nt_process::STATUS_INVALID_PARAMETER;
+                }
+                let Some(current) = self.pm.process(pid).map(|process| process.base_priority())
+                else { return STATUS_INVALID_HANDLE; };
                 if base_priority > current
                     && !self.current_token_has_privilege(nt_security::SE_INCREASE_BASE_PRIORITY)
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                self.pm
-                    .set_process_base_priority(pid, base_priority)
+                native_thread_priority::set_process_base(self, pid, base_priority, raw >> 31 != 0)
                     .map_or_else(|status| status, |()| 0)
             }
             8 => {
@@ -20432,18 +20420,19 @@ impl ExecNtHandler {
                     return status;
                 }
                 let priority_class = value[1];
+                if priority_class > nt_process::PROCESS_PRIORITY_CLASS_ABOVE_NORMAL {
+                    return nt_process::STATUS_INVALID_PARAMETER;
+                }
+                let current = self.pm.process(pid).map(|process| process.priority_class());
                 if priority_class == nt_process::PROCESS_PRIORITY_CLASS_REALTIME
+                    && current != Some(priority_class)
                     && !self.current_token_has_privilege(nt_security::SE_INCREASE_BASE_PRIORITY)
                 {
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
-                match self.pm.set_process_priority_class(pid, priority_class) {
-                    Ok(()) => self
-                        .pm
-                        .set_process_foreground(pid, value[0] != 0)
-                        .map_or_else(|status| status, |()| 0),
-                    Err(status) => status,
-                }
+                native_thread_priority::set_process_class(
+                    self, pid, Some(priority_class), value[0] != 0,
+                ).map_or_else(|status| status, |()| 0)
             }
             24 => {
                 if information_length != 4 {
@@ -20477,8 +20466,7 @@ impl ExecNtHandler {
                 if let Err(status) = self.user_memory_read(memory, args[2], &mut value) {
                     return status;
                 }
-                self.pm
-                    .set_process_foreground(pid, value[0] != 0)
+                native_thread_priority::set_process_class(self, pid, None, value[0] != 0)
                     .map_or_else(|status| status, |()| 0)
             }
             29 => {
@@ -37195,7 +37183,7 @@ impl ExecNtHandler {
                 if information_class == 38 {
                     return self.nt_set_thread_name(args[0], args[2], nt_ulong_arg(args[3]));
                 }
-                let expected = match Self::thread_set_length(information_class) {
+                let expected = match nt_process::thread_set_information_length(information_class) {
                     Ok(length) => length,
                     Err(status) => return status,
                 };

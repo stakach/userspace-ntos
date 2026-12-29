@@ -45,6 +45,8 @@ mod native_priority_class;
 mod native_priority_by_class;
 mod thread_quantum;
 mod native_thread_priority;
+mod thread_set_information;
+pub use thread_set_information::thread_set_information_length;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
 mod duplicate_source;
@@ -143,7 +145,8 @@ pub const PROCESS_PRIORITY_CLASS_HIGH: u8 = 3;
 pub const PROCESS_PRIORITY_CLASS_REALTIME: u8 = 4;
 pub const PROCESS_PRIORITY_CLASS_BELOW_NORMAL: u8 = 5;
 pub const PROCESS_PRIORITY_CLASS_ABOVE_NORMAL: u8 = 6;
-pub const DEFAULT_PROCESS_BASE_PRIORITY: i32 = 13;
+/// The base priority of the normal class.
+pub const DEFAULT_PROCESS_BASE_PRIORITY: i32 = 8;
 pub const LOW_PRIORITY: i32 = 0;
 pub const LOW_REALTIME_PRIORITY: i32 = 16;
 pub const HIGH_PRIORITY: i32 = 31;
@@ -698,9 +701,6 @@ pub struct NtProcess {
     memory_priority: u8,
     /// `EPROCESS.PriorityClass`. ReactOS initializes new processes to NORMAL (2).
     priority_class: u8,
-    /// Foreground/background priority mode carried by `PROCESS_PRIORITY_CLASS.Foreground` and
-    /// `ProcessForegroundInformation`.
-    foreground: bool,
     /// `EPROCESS.ExceptionPort`, represented by an exact broker-owned LPC object reference.
     exception_port_endpoint: Option<ExceptionPortEndpoint>,
     /// Sticky one-shot state: teardown may release the reference but can never make the process
@@ -842,7 +842,7 @@ impl NtProcess {
     }
     /// Foreground/background priority mode.
     pub fn foreground(&self) -> bool {
-        self.foreground
+        native_priority_by_class::is_foreground(self.memory_priority)
     }
     /// `EPROCESS.ExceptionPort`.
     pub fn exception_port_endpoint(&self) -> Option<ExceptionPortEndpoint> {
@@ -1190,6 +1190,8 @@ pub struct ProcessManager {
     active_affinity_mask: Option<u64>,
     /// Move-stable owner identity for prepared process scheduler transitions.
     priority_plan_manager_identity: u64,
+    /// The quantum table and `PsPrioritySeparation`, once the executive has read them.
+    quantum_policy: Option<ProcessPriorityQuantumPolicy>,
     /// Lazily assigned, move-stable identity for suspend-control plans.
     suspend_manager_identity: u64,
     /// Move-stable owner identity for exact queued user-APC claims.
@@ -1437,21 +1439,20 @@ impl ProcessManager {
             .and_then(|pid| self.processes.get(&pid))
             .map(|process| process.affinity_mask)
             .unwrap_or(self.active_affinity_mask.unwrap_or(1));
-        let base_priority = parent
-            .and_then(|pid| self.processes.get(&pid))
-            .map(|process| process.base_priority)
-            .unwrap_or(DEFAULT_PROCESS_BASE_PRIORITY);
+        // `PspCreateProcess`: only the two classes below normal pass to a child, and the base
+        // priority follows from the class. A parent's own base priority does not.
         let priority_class = parent
             .and_then(|pid| self.processes.get(&pid))
             .map(|process| process.priority_class)
+            .filter(|class| {
+                matches!(*class, PROCESS_PRIORITY_CLASS_IDLE | PROCESS_PRIORITY_CLASS_BELOW_NORMAL)
+            })
             .unwrap_or(PROCESS_PRIORITY_CLASS_NORMAL);
+        let base_priority = native_priority_by_class::class_base_priority(priority_class)
+            .unwrap_or(DEFAULT_PROCESS_BASE_PRIORITY);
         let architecture_proof = image_section
             .and_then(|section| self.image_section(section))
             .map(|_| native_wow64_state::ProcessArchitectureProof::Amd64Image);
-        let foreground = parent
-            .and_then(|pid| self.processes.get(&pid))
-            .map(|process| process.foreground)
-            .unwrap_or(false);
         self.processes.insert(
             pid,
             NtProcess {
@@ -1490,7 +1491,6 @@ impl ProcessManager {
                 quantum_reset: 0,
                 memory_priority: 0,
                 priority_class,
-                foreground,
                 exception_port_endpoint: None,
                 exception_port_was_set: false,
                 debug_port: None,
@@ -1894,7 +1894,7 @@ impl ProcessManager {
             peb_base_address: process.peb_base_address,
             session_id: process.session_id,
             priority_class: process.priority_class,
-            foreground: process.foreground,
+            foreground: process.foreground(),
             job: self.jobs.job_for_process(pid),
         })
     }
@@ -2029,7 +2029,7 @@ impl ProcessManager {
     ) -> Result<bool, u32> {
         let pid = self.resolve_process_handle(caller_pid, handle, PROCESS_QUERY_INFORMATION)?;
         self.process(pid)
-            .map(|process| process.foreground)
+            .map(NtProcess::foreground)
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
@@ -2058,25 +2058,6 @@ impl ProcessManager {
         }
         let process = self.processes.get_mut(&pid).ok_or(STATUS_INVALID_HANDLE)?;
         process.priority_class = priority_class;
-        Ok(())
-    }
-
-    pub fn set_process_base_priority(
-        &mut self,
-        pid: ProcessId,
-        base_priority: i32,
-    ) -> Result<(), u32> {
-        if !((LOW_PRIORITY + 1)..=HIGH_PRIORITY).contains(&base_priority) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let process = self.processes.get_mut(&pid).ok_or(STATUS_INVALID_HANDLE)?;
-        process.base_priority = base_priority;
-        Ok(())
-    }
-
-    pub fn set_process_foreground(&mut self, pid: ProcessId, foreground: bool) -> Result<(), u32> {
-        let process = self.processes.get_mut(&pid).ok_or(STATUS_INVALID_HANDLE)?;
-        process.foreground = foreground;
         Ok(())
     }
 
@@ -2688,27 +2669,9 @@ impl ProcessManager {
     }
 
     /// Set `KTHREAD.Priority` through a stable `ETHREAD` projection and return its previous value.
-    pub fn set_kernel_thread_priority(
-        &mut self,
-        ethread: u64,
-        mut priority: i32,
-    ) -> Result<i32, u32> {
-        if !(LOW_PRIORITY..=HIGH_PRIORITY).contains(&priority) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let tid = self
-            .tid_for_kernel_thread_object(ethread)
-            .ok_or(STATUS_INVALID_HANDLE)?;
-        let thread = self
-            .threads
-            .get_mut(&tid)
-            .ok_or(STATUS_INVALID_HANDLE)?;
-        let previous = thread.priority;
-        if priority == LOW_PRIORITY && thread.base_priority != LOW_PRIORITY {
-            priority = LOW_PRIORITY + 1;
-        }
-        thread.priority = priority;
-        Ok(previous)
+    pub fn set_kernel_thread_priority(&mut self, ethread: u64, priority: i32) -> Result<i32, u32> {
+        let plan = self.prepare_kernel_thread_priority(ethread, priority)?;
+        self.commit_kernel_thread_priority(plan)
     }
 
     /// `PsSetProcessWindowStation`: bind a `WINDOWSTATION` to `pid`.
@@ -2770,7 +2733,7 @@ impl ProcessManager {
             },
             affinity_mask: thread.affinity_mask,
             priority: thread.priority,
-            base_priority: thread.base_priority,
+            base_priority: self.thread_base_priority_increment(tid)?,
         })
     }
 
@@ -2911,43 +2874,6 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub fn set_thread_priority(&mut self, tid: ThreadId, priority: i32) -> Result<(), u32> {
-        if !((LOW_PRIORITY + 1)..=HIGH_PRIORITY).contains(&priority) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
-        thread.priority = priority;
-        Ok(())
-    }
-
-    pub fn set_thread_base_priority(
-        &mut self,
-        tid: ThreadId,
-        base_priority: i32,
-    ) -> Result<(), u32> {
-        let process_id = self
-            .threads
-            .get(&tid)
-            .map(|thread| thread.process_id)
-            .ok_or(STATUS_INVALID_HANDLE)?;
-        let process = self
-            .processes
-            .get(&process_id)
-            .ok_or(STATUS_INVALID_HANDLE)?;
-        let normal_delta =
-            (THREAD_BASE_PRIORITY_MIN..=THREAD_BASE_PRIORITY_MAX).contains(&base_priority);
-        let special = base_priority == THREAD_BASE_PRIORITY_LOWRT + 1
-            || base_priority == THREAD_BASE_PRIORITY_IDLE - 1;
-        let realtime_absolute = process.priority_class == PROCESS_PRIORITY_CLASS_REALTIME
-            && ((THREAD_BASE_PRIORITY_IDLE - 1)..=HIGH_PRIORITY).contains(&base_priority);
-        if !(normal_delta || special || realtime_absolute) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
-        thread.base_priority = base_priority;
-        Ok(())
-    }
-
     pub fn set_thread_affinity_mask(&mut self, tid: ThreadId, affinity: u64) -> Result<(), u32> {
         if affinity == 0 {
             return Err(STATUS_INVALID_PARAMETER);
@@ -2967,19 +2893,6 @@ impl ProcessManager {
         }
         let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
         thread.affinity_mask = affinity;
-        Ok(())
-    }
-
-    pub fn set_thread_ideal_processor(
-        &mut self,
-        tid: ThreadId,
-        ideal_processor: u64,
-    ) -> Result<(), u32> {
-        if ideal_processor > MAXIMUM_PROCESSORS {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
-        thread.ideal_processor = ideal_processor;
         Ok(())
     }
 

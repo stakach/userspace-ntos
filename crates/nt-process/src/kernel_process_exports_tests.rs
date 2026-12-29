@@ -10,7 +10,8 @@ fn kernel_process_export_state_tracks_exact_process_and_job_membership() {
     manager
         .set_process_priority_class(first, PROCESS_PRIORITY_CLASS_HIGH)
         .unwrap();
-    manager.set_process_foreground(first, true).unwrap();
+    let plan = manager.prepare_process_base_priority(first, 8, true).unwrap();
+    manager.commit_process_priority_by_class(plan).unwrap();
     let job = manager.create_job(3).unwrap();
     assert_eq!(
         manager.assign_process_to_job(job, first),

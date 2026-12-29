@@ -17,7 +17,6 @@ fn policy() -> ProcessPriorityQuantumPolicy {
 fn by_class_applies_exact_mode_priority_quantum_memory_and_thread_delta() {
     let mut pm = ProcessManager::new();
     let pid = pm.create_process("gui.exe", None, None);
-    pm.set_process_base_priority(pid, 8).unwrap();
     let tid = pm.create_thread(pid, 0, 0, false).unwrap();
     assert!(pm.publish_process_kernel_object(pid, 0x1000));
     assert!(pm.publish_thread_kernel_object(tid, 0x2000));
@@ -88,7 +87,6 @@ fn by_class_refuses_withdrawn_eprocess_without_changing_other_process() {
 fn prepared_by_class_plan_refuses_stale_process_or_thread_without_partial_commit() {
     let mut pm = ProcessManager::new();
     let pid = pm.create_process("planned.exe", None, None);
-    pm.set_process_base_priority(pid, 8).unwrap();
     let tid = pm.create_thread(pid, 0, 0, false).unwrap();
     assert!(pm.publish_process_kernel_object(pid, 0x5000));
     assert!(pm.publish_thread_kernel_object(tid, 0x6000));
@@ -120,7 +118,6 @@ fn prepared_by_class_plan_refuses_stale_process_or_thread_without_partial_commit
 fn by_class_updates_a_terminated_but_referenced_process() {
     let mut pm = ProcessManager::new();
     let pid = pm.create_process("conhost.exe", None, None);
-    pm.set_process_base_priority(pid, 8).unwrap();
     let tid = pm.create_thread(pid, 0, 0, false).unwrap();
     assert!(pm.publish_process_kernel_object(pid, 0x7000));
     assert!(pm.publish_thread_kernel_object(tid, 0x8000));
