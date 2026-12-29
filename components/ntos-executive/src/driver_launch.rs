@@ -125,6 +125,8 @@ mod hosted_irq_stack_lease;
 mod hosted_mutable_input_completion;
 #[path = "hosted_rtl_registry_delete.rs"]
 mod hosted_rtl_registry_delete;
+#[path = "hosted_rtl_registry_query.rs"]
+mod hosted_rtl_registry_query;
 #[path = "hosted_rtl_registry_write.rs"]
 mod hosted_rtl_registry_write;
 
@@ -633,8 +635,6 @@ use hosted_device_publication::{register_hosted_device_projection,
     register_unlinked_hosted_device_projection, ProjectionPublicationError};
 #[path = "hosted_device_retirement.rs"]
 mod hosted_device_retirement;
-#[path = "hosted_registry_direct_default.rs"]
-mod hosted_registry_direct_default;
 #[path = "hosted_upper_filter_projection.rs"]
 mod hosted_upper_filter_projection;
 #[path = "hosted_upper_filter_alias.rs"]
@@ -7762,41 +7762,6 @@ fn hosted_driver_key_cm_path(
         }
     }
     Some(path)
-}
-
-fn cm_registry_path_from_rtl_path(
-    relative_to: u32,
-    path: &HostedAscii<HOSTED_REGISTRY_PATH_MAX>,
-) -> Option<HostedAscii<HOSTED_REGISTRY_PATH_MAX>> {
-    if path.starts_with_byte(b'\\') {
-        let mut out = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-        return out.push_ascii(path).then_some(out);
-    }
-
-    let mut out = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-    match relative_to & 0x0000_ffff {
-        0 => {}
-        1 => {
-            if !out.push_str(r"\Registry\Machine\System\CurrentControlSet\Services") {
-                return None;
-            }
-        }
-        2 => {
-            if !out.push_str(r"\Registry\Machine\System\CurrentControlSet\Control") {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    if !path.is_empty() {
-        if !out.is_empty() && !out.ends_with_byte(b'\\') && !out.push_byte(b'\\') {
-            return None;
-        }
-        if !out.push_ascii(path) {
-            return None;
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 fn hex_digit(value: u8) -> u8 {
@@ -16329,11 +16294,6 @@ extern "win64" fn s_rtl_remove_unicode_prefix(tbl: u64, entry: u64) {
     }
 }
 
-const RTL_QUERY_REGISTRY_TABLE_SIZE: u64 = 56;
-const RTL_QUERY_REGISTRY_SUBKEY: u32 = 0x0000_0001;
-const RTL_QUERY_REGISTRY_REQUIRED: u32 = 0x0000_0004;
-const RTL_QUERY_REGISTRY_NOVALUE: u32 = 0x0000_0008;
-const RTL_QUERY_REGISTRY_DIRECT: u32 = 0x0000_0020;
 const REG_NONE: u32 = 0;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
@@ -16341,154 +16301,6 @@ const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
 const KEY_VALUE_PARTIAL_INFORMATION_CLASS: u32 = 2;
-
-/// `NTSTATUS RtlQueryRegistryValues(...)` for hosted FSD service parameters.
-///
-/// The FSD host does not keep a private registry mirror. Current ReactOS FSD callers use this during
-/// initialization for optional service parameters and defaults, so the explicit hosted behavior is:
-/// apply caller-provided defaults, report missing required values, and enumerate empty optional keys.
-extern "win64" fn s_rtl_query_registry_values(
-    relative_to: u32,
-    path: u64,
-    query_table: u64,
-    context: u64,
-    _environment: u64,
-) -> i32 {
-    if query_table == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        let registry_path = wide_cstr_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(path);
-        let cm_registry_path = registry_path
-            .as_ref()
-            .and_then(|path| cm_registry_path_from_rtl_path(relative_to, path));
-        let mut idx = 0u64;
-        while idx < 64 {
-            let entry = query_table + idx * RTL_QUERY_REGISTRY_TABLE_SIZE;
-            let routine = read_unaligned(entry as *const u64);
-            let flags = read_unaligned((entry + 8) as *const u32);
-            let name = read_unaligned((entry + 16) as *const u64);
-            let entry_context = read_unaligned((entry + 24) as *const u64);
-            let default_type = read_unaligned((entry + 32) as *const u32);
-            let default_data = read_unaligned((entry + 40) as *const u64);
-            let default_length = read_unaligned((entry + 48) as *const u32);
-
-            if routine == 0
-                && (flags & (RTL_QUERY_REGISTRY_SUBKEY | RTL_QUERY_REGISTRY_DIRECT)) == 0
-            {
-                break;
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_DIRECT) != 0 {
-                if name == 0 || routine != 0 || (flags & RTL_QUERY_REGISTRY_SUBKEY) != 0 {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                let value_name = wide_cstr_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(name);
-                let mut value_found = false;
-                if let (Some(key_path), Some(value_name)) = (cm_registry_path.as_ref(), value_name)
-                {
-                    let (status, value_type, data_len) =
-                        broker_query_registry_path_value(key_path, &value_name);
-                    match status {
-                        STATUS_SUCCESS => {
-                            let data = registry_arg_data_slice(data_len);
-                            let status =
-                                write_rtl_direct_registry_value(value_type, data, entry_context);
-                            if status < 0 {
-                                return status;
-                            }
-                            value_found = true;
-                        }
-                        STATUS_OBJECT_NAME_NOT_FOUND => {}
-                        status => return status,
-                    }
-                }
-                if !value_found {
-                    if entry_context != 0 && default_data != 0 {
-                        if matches!(default_type, REG_SZ | REG_EXPAND_SZ) {
-                            let Some(length) = hosted_registry_direct_default::direct_default_length(
-                                default_type,
-                                default_length,
-                                |index| {
-                                    Some(read_unaligned(
-                                        (default_data + index as u64 * 2) as *const u16,
-                                    ))
-                                },
-                            ) else {
-                                return STATUS_INVALID_PARAMETER;
-                            };
-                            let data = core::slice::from_raw_parts(default_data as *const u8, length);
-                            let status =
-                                write_rtl_direct_registry_value(default_type, data, entry_context);
-                            if status < 0 {
-                                return status;
-                            }
-                        } else if default_length != 0 {
-                            let copy_len = (default_length as u64).min(4096);
-                            copy_bytes_unchecked(entry_context, default_data, copy_len);
-                        } else if (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                            return STATUS_OBJECT_NAME_NOT_FOUND;
-                        }
-                    } else if (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                        return STATUS_OBJECT_NAME_NOT_FOUND;
-                    }
-                }
-                idx += 1;
-                continue;
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_SUBKEY) != 0 {
-                if name == 0 {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                if routine == 0 {
-                    idx += 1;
-                    continue;
-                }
-            }
-
-            if (flags & RTL_QUERY_REGISTRY_NOVALUE) != 0 && routine != 0 {
-                let status = call_hosted_pe(
-                    routine,
-                    &[0, u64::from(REG_NONE), 0, 0, context, entry_context],
-                ) as u32 as i32;
-                if status < 0 {
-                    return status;
-                }
-                idx += 1;
-                continue;
-            }
-
-            if routine != 0 && name != 0 {
-                let status = if default_data != 0 || default_length != 0 {
-                    call_hosted_pe(
-                        routine,
-                        &[
-                            name,
-                            u64::from(default_type),
-                            default_data,
-                            u64::from(default_length),
-                            context,
-                            entry_context,
-                        ],
-                    ) as u32 as i32
-                } else {
-                    call_hosted_pe(
-                        routine,
-                        &[name, u64::from(REG_NONE), 0, 0, context, entry_context],
-                    ) as u32 as i32
-                };
-                if status < 0 {
-                    return status;
-                }
-            } else if routine != 0 && (flags & RTL_QUERY_REGISTRY_REQUIRED) != 0 {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-            }
-            idx += 1;
-        }
-    }
-    STATUS_SUCCESS
-}
 
 unsafe fn list_insert_between(entry: u64, prev: u64, next: u64) {
     write_unaligned(entry as *mut u64, next);
@@ -20480,59 +20292,6 @@ unsafe fn write_key_value_partial_raw(
         i += 1;
     }
     STATUS_SUCCESS
-}
-
-unsafe fn write_allocated_unicode_string_from_utf16le_data(us: u64, data: &[u8]) -> i32 {
-    if us == 0 || (data.len() & 1) != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let mut string_len = data.len();
-    if string_len >= 2 && data[string_len - 2] == 0 && data[string_len - 1] == 0 {
-        string_len -= 2;
-    }
-    if string_len > u16::MAX as usize - 2 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let alloc_len = string_len + 2;
-    let buf = pool_alloc(alloc_len as u64);
-    if buf == 0 {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let mut i = 0usize;
-    while i < string_len {
-        write_unaligned((buf + i as u64) as *mut u8, data[i]);
-        i += 1;
-    }
-    write_unaligned((buf + string_len as u64) as *mut u16, 0);
-    write_unaligned(
-        (us + UNICODE_STRING_LENGTH_OFFSET) as *mut u16,
-        string_len as u16,
-    );
-    write_unaligned(
-        (us + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *mut u16,
-        alloc_len as u16,
-    );
-    write_unaligned((us + UNICODE_STRING_BUFFER_OFFSET) as *mut u64, buf);
-    STATUS_SUCCESS
-}
-
-unsafe fn write_rtl_direct_registry_value(value_type: u32, data: &[u8], entry_context: u64) -> i32 {
-    if entry_context == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    match value_type {
-        REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ => {
-            write_allocated_unicode_string_from_utf16le_data(entry_context, data)
-        }
-        REG_DWORD if data.len() == 4 => {
-            write_unaligned(
-                entry_context as *mut u32,
-                u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
-            );
-            STATUS_SUCCESS
-        }
-        _ => STATUS_NOT_SUPPORTED,
-    }
 }
 
 /// `NTSTATUS ZwCreateKey(...)` against the executive Configuration Manager.
@@ -39201,7 +38960,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "RtlQueryRegistryValues",
-        s_rtl_query_registry_values as *const () as usize as u64,
+        hosted_rtl_registry_query::query_registry_values_export as *const () as usize as u64,
     );
     reg.bind(
         "RtlDeleteRegistryValue",
