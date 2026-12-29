@@ -75,9 +75,11 @@ class GuestMemory:
         return b"".join([self.memory[start:stop] for start, stop in spans])
 
 
-def interaction_failed(interaction, steps):
-    """Whether a requested interaction ended without completing all of its steps."""
-    return interaction is not None and (interaction.failures > 0 or interaction.index < steps)
+def interaction_failed(interaction, steps, end_missing=False):
+    """Whether a requested interaction ended without completing all of its steps, or without the
+    end of the guest that its last step asked for."""
+    return interaction is not None and (
+        interaction.failures > 0 or interaction.index < steps or end_missing)
 
 
 def save_guest_memory(memory, destination, run=subprocess.run):
