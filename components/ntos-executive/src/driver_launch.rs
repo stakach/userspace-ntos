@@ -1045,6 +1045,8 @@ mod hosted_dependency_initialize;
 mod hosted_private_images;
 #[path = "hosted_framework_library.rs"]
 mod hosted_framework_library;
+#[path = "hosted_video_port_registry.rs"]
+mod hosted_video_port_registry;
 #[path = "hosted_driver_object_image.rs"]
 mod hosted_driver_object_image;
 #[path = "hosted_driver_ctype.rs"]
@@ -1725,12 +1727,6 @@ pub const SH_VIDEO_FIND_ADAPTER_AGAIN: u64 = 0x9E4; // out: last Again byte
 pub const SH_VIDEO_HW_INITIALIZE_CALLS: u64 = 0x9E8; // out: HwInitialize calls
 pub const SH_VIDEO_HW_INITIALIZE_OK: u64 = 0x9F0; // out: last HwInitialize BOOLEAN
 pub const SH_VIDEO_HW_START_IO_CALLS: u64 = 0x9F8; // out: HwStartIO calls
-pub const SH_VIDEO_REGISTRY_SET_CALLS: u64 = 0xA00; // out: staged VideoPortSetRegistryParameters writes
-pub const SH_VIDEO_REGISTRY_SET_FAILURES: u64 = 0xA08; // out: rejected stage attempts
-pub const SH_VIDEO_REGISTRY_SET_BYTES: u64 = 0xA10; // out: bytes used in the ARG-frame registry log
-pub const SH_VIDEO_REGISTRY_SET_OVERFLOW: u64 = 0xA18; // out: ARG-frame capacity failures
-pub const SH_VIDEO_REGISTRY_COMMIT_STATUS: u64 = 0xA20; // out: last executive-side Config Manager status
-pub const SH_VIDEO_REGISTRY_COMMIT_FAILURES: u64 = 0xA28; // out: failed executive-side commits
 pub const SH_VIDEO_DISPI_SELECTED_INDEX: u64 = 0xA30; // out: last Bochs DISPI index-port write
 pub const SH_RESOURCE_ADDRESS_COUNT: u64 = 0xA38;
 pub const SH_RESOURCE_ADDRESS_CAPACITY: u64 = 0xA40;
@@ -21369,7 +21365,6 @@ static mut HOSTED_VIDEO_PORT_INITIALIZATION: Option<HostedVideoPortInitializatio
 static mut HOSTED_VIDEO_PORT_INITIALIZE_CALLS: u64 = 0;
 static HOSTED_VIDEO_NEXT_OBJECT_NUMBER: AtomicU64 = AtomicU64::new(0);
 const VIDEO_MEMORY_SPACE_IO: u32 = 0x1;
-const VIDEO_PORT_REGISTRY_VALUE_MAX: usize = 4096;
 const VIDEO_INTERRUPT_MODE_LATCHED: u32 = 0;
 const VIDEO_INTERRUPT_MODE_LEVEL_SENSITIVE: u32 = 1;
 const VBE_DISPI_IOPORT_INDEX: u64 = 0x01CE;
@@ -22353,109 +22348,6 @@ extern "win64" fn s_video_port_write_port_ushort(port: u64, value: u16) {
     }
 }
 
-fn hosted_video_registry_key_path(
-    identity: HostedDriverRegistryIdentity,
-) -> Option<HostedAscii<HOSTED_REGISTRY_PATH_MAX>> {
-    unsafe {
-        if let Some(initialization) = HOSTED_VIDEO_PORT_INITIALIZATION {
-            if !initialization.registry_path_ascii.is_empty() {
-                let mut path = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-                if path.push_str(initialization.registry_path_ascii.as_str())
-                    && path.push_str(r"\Device")
-                    && hosted_ascii_push_decimal_u32(
-                        &mut path,
-                        initialization.data.starting_device_number,
-                    )
-                {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    if !identity.has_driver_key() {
-        return None;
-    }
-    let key = identity.driver_key_name.as_str();
-    let mut path = HostedAscii::<HOSTED_REGISTRY_PATH_MAX>::empty();
-    if !path.push_str(r"\Registry\Machine\System\CurrentControlSet\Control\") {
-        return None;
-    }
-    if ascii_prefix_eq_ignore_case(key, r"Class\") {
-        if !path.push_str(key) {
-            return None;
-        }
-    } else if !path.push_str(r"Class\") || !path.push_str(key) {
-        return None;
-    }
-    Some(path)
-}
-
-unsafe fn clear_video_registry_parameter_log_at(sh: u64) {
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_FAILURES) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_OVERFLOW) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *mut u64, 0);
-}
-
-unsafe fn bump_video_registry_stage_counter(offset: u64) -> u64 {
-    let value = read_volatile((FSD_SHARED_VADDR + offset) as *const u64).saturating_add(1);
-    write_volatile((FSD_SHARED_VADDR + offset) as *mut u64, value);
-    value
-}
-
-unsafe fn stage_video_registry_parameter(
-    name: &HostedAscii<HOSTED_DRIVER_KEY_NAME_MAX>,
-    value_data: u64,
-    value_length: u32,
-) -> Result<(), u32> {
-    let value_len = value_length as usize;
-    if value_len > VIDEO_PORT_REGISTRY_VALUE_MAX {
-        return Err(VP_ERROR_MORE_DATA);
-    }
-    let capacity = FSD_ARG_BYTES as usize;
-    let used =
-        read_volatile((FSD_SHARED_VADDR + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64) as usize;
-    let record_len = align_up_u64(
-        8u64.saturating_add(name.len as u64)
-            .saturating_add(value_len as u64),
-        8,
-    ) as usize;
-    if record_len > capacity || used > capacity || used.saturating_add(record_len) > capacity {
-        bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_OVERFLOW);
-        return Err(VP_ERROR_MORE_DATA);
-    }
-
-    let base = FSD_ARG_VADDR + used as u64;
-    write_unaligned(base as *mut u32, name.len as u32);
-    write_unaligned((base + 4) as *mut u32, value_length);
-    let mut i = 0usize;
-    while i < name.len {
-        write_volatile((base + 8 + i as u64) as *mut u8, name.bytes[i]);
-        i += 1;
-    }
-    let data_base = base + 8 + name.len as u64;
-    let mut j = 0usize;
-    while j < value_len {
-        let b = read_unaligned((value_data + j as u64) as *const u8);
-        write_volatile((data_base + j as u64) as *mut u8, b);
-        j += 1;
-    }
-    let pad_end = base + record_len as u64;
-    let mut p = data_base + value_len as u64;
-    while p < pad_end {
-        write_volatile(p as *mut u8, 0);
-        p += 1;
-    }
-    write_volatile(
-        (FSD_SHARED_VADDR + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64,
-        used as u64 + record_len as u64,
-    );
-    bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_CALLS);
-    Ok(())
-}
-
 fn hosted_ascii_push_decimal_u32<const N: usize>(dst: &mut HostedAscii<N>, mut value: u32) -> bool {
     let mut tmp = [0u8; 10];
     let mut len = 1usize;
@@ -22474,70 +22366,6 @@ fn hosted_ascii_push_decimal_u32<const N: usize>(dst: &mut HostedAscii<N>, mut v
         i += 1;
     }
     true
-}
-
-/// `VP_STATUS VideoPortSetRegistryParameters(...)` — write REG_BINARY hardware information under
-/// the active hosted display driver's class key.
-static VIDEO_REGISTRY_SET_ENTRIES: AtomicU64 = AtomicU64::new(0);
-static VIDEO_REGISTRY_SET_EXITS: AtomicU64 = AtomicU64::new(0);
-
-struct VideoRegistrySetObservation;
-
-impl VideoRegistrySetObservation {
-    fn enter() -> Self {
-        VIDEO_REGISTRY_SET_ENTRIES.fetch_add(1, Ordering::Relaxed);
-        Self
-    }
-}
-
-impl Drop for VideoRegistrySetObservation {
-    fn drop(&mut self) {
-        VIDEO_REGISTRY_SET_EXITS.fetch_add(1, Ordering::Release);
-    }
-}
-
-extern "win64" fn s_video_port_set_registry_parameters(
-    _hw_device_extension: u64,
-    value_name: u64,
-    value_data: u64,
-    value_length: u32,
-) -> u32 {
-    let _observation = VideoRegistrySetObservation::enter();
-    if value_name == 0 || (value_length != 0 && value_data == 0) {
-        return VP_ERROR_INVALID_PARAMETER;
-    }
-    if value_length as usize > VIDEO_PORT_REGISTRY_VALUE_MAX {
-        return VP_ERROR_MORE_DATA;
-    }
-    unsafe {
-        let Some(identity) = shared_registry_identity() else {
-            return VP_ERROR_DEV_NOT_EXIST;
-        };
-        let Some(key_path) = hosted_video_registry_key_path(identity) else {
-            return VP_ERROR_DEV_NOT_EXIST;
-        };
-        let Some(name) = wide_cstr_to_hosted_ascii::<HOSTED_DRIVER_KEY_NAME_MAX>(value_name) else {
-            return VP_ERROR_INVALID_PARAMETER;
-        };
-        let _ = key_path;
-        match stage_video_registry_parameter(&name, value_data, value_length) {
-            Ok(()) => VP_NO_ERROR,
-            Err(status) => {
-                bump_video_registry_stage_counter(SH_VIDEO_REGISTRY_SET_FAILURES);
-                status
-            }
-        }
-    }
-}
-
-pub(crate) fn print_hosted_video_registry_set_census() {
-    let entries = VIDEO_REGISTRY_SET_ENTRIES.load(Ordering::Acquire);
-    if entries == 0 { return; }
-    print_str(b"[video-registry-set-census] entries/exits=");
-    print_u64(entries);
-    print_str(b"/");
-    print_u64(VIDEO_REGISTRY_SET_EXITS.load(Ordering::Acquire));
-    print_str(b"\n");
 }
 
 unsafe fn read_video_hw_initialization_data(
@@ -40969,7 +40797,7 @@ fn lookup_videoprt_export(name: &str) -> Option<u64> {
         }
         "VideoPortWriteRegisterUlong" => Some(s_write_register_ulong as *const () as usize as u64),
         "VideoPortSetRegistryParameters" => {
-            Some(s_video_port_set_registry_parameters as *const () as usize as u64)
+            Some(hosted_video_port_registry::set_registry_parameters as *const () as usize as u64)
         }
         "VideoPortAllocatePool" => Some(s_video_port_allocate_pool as *const () as usize as u64),
         "VideoPortFreePool" => Some(s_video_port_free_pool as *const () as usize as u64),
@@ -56216,10 +56044,6 @@ pub(crate) struct HostedHardwareEvidence {
     pub video_hw_initialize_calls: u64,
     pub video_hw_initialize_ok: u8,
     pub video_hw_start_io_calls: u64,
-    pub video_registry_set_calls: u64,
-    pub video_registry_set_bytes: u64,
-    pub video_registry_commit_status: i32,
-    pub video_registry_commit_failures: u64,
 }
 
 impl HostedHardwareEvidence {
@@ -67470,18 +67294,6 @@ unsafe fn read_hosted_hardware_evidence_from_shared(
             ),
             video_hw_initialize_ok: read_volatile((sh + SH_VIDEO_HW_INITIALIZE_OK) as *const u8),
             video_hw_start_io_calls: read_volatile((sh + SH_VIDEO_HW_START_IO_CALLS) as *const u64),
-            video_registry_set_calls: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_SET_CALLS) as *const u64,
-            ),
-            video_registry_set_bytes: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64,
-            ),
-            video_registry_commit_status: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *const i32,
-            ),
-            video_registry_commit_failures: read_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *const u64,
-            ),
         }
     }
 }
@@ -77435,7 +77247,6 @@ unsafe fn dispatch_driver_unload_for_instance(
     write_volatile((sh + SH_REQ_FILEID) as *mut u64, 0);
     write_volatile((sh + SH_REQ_STATUS) as *mut i32, 0);
     write_volatile((sh + SH_REQ_INFO) as *mut u64, 0);
-    clear_video_registry_parameter_log_at(sh);
 
     let ch = crate::spawn_hosts::PumpChannel {
         fault_ep: inst.fault_ep,
@@ -79356,109 +79167,6 @@ unsafe fn dispatch_video_pnp_irp_for_instance(
 
 unsafe fn hosted_instance_video_port_initialized(inst: DriverInstance) -> bool {
     read_volatile((inst.exec_shared_va + SH_VIDEO_PORT_INITIALIZED) as *const u32) != 0
-}
-
-unsafe fn commit_video_registry_parameters_for_instance(
-    inst: DriverInstance,
-) -> Result<(), nt_status::NtStatus> {
-    let sh = inst.exec_shared_va;
-    let arg = inst.exec_arg_va;
-    let count = read_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *const u64);
-    if count == 0 {
-        return Ok(());
-    }
-    let used = read_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *const u64);
-    let capacity = FSD_ARG_BYTES;
-    if used > capacity {
-        write_volatile(
-            (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-            nt_status::NtStatus::INVALID_PARAMETER.raw(),
-        );
-        return Err(nt_status::NtStatus::INVALID_PARAMETER);
-    }
-    // Config Manager calls can reenter hosted dispatch and overwrite the shared ARG window.
-    let mut staged = Vec::new();
-    staged
-        .try_reserve_exact(used as usize)
-        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    staged.extend_from_slice(core::slice::from_raw_parts(arg as *const u8, used as usize));
-    let arg = staged.as_ptr() as u64;
-    let identity =
-        shared_registry_identity_at(sh).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-    let key_path =
-        hosted_video_registry_key_path(identity).ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-    // The snapshot owns this batch. Nested initialization may now stage a distinct batch.
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_CALLS) as *mut u64, 0);
-    write_volatile((sh + SH_VIDEO_REGISTRY_SET_BYTES) as *mut u64, 0);
-    let mut offset = 0u64;
-    let mut committed = 0u64;
-    while committed < count {
-        if offset + 8 > used {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let name_len = read_unaligned((arg + offset) as *const u32) as usize;
-        let value_len = read_unaligned((arg + offset + 4) as *const u32) as usize;
-        if name_len == 0
-            || name_len > HOSTED_DRIVER_KEY_NAME_MAX
-            || value_len > VIDEO_PORT_REGISTRY_VALUE_MAX
-        {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let record_len = align_up_u64(
-            8u64.saturating_add(name_len as u64)
-                .saturating_add(value_len as u64),
-            8,
-        );
-        if offset.saturating_add(record_len) > used {
-            write_volatile(
-                (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                nt_status::NtStatus::INVALID_PARAMETER.raw(),
-            );
-            return Err(nt_status::NtStatus::INVALID_PARAMETER);
-        }
-        let mut name = HostedAscii::<HOSTED_DRIVER_KEY_NAME_MAX>::empty();
-        let mut i = 0usize;
-        while i < name_len {
-            let b = read_volatile((arg + offset + 8 + i as u64) as *const u8);
-            if b == 0 || b > 0x7f || !name.push_byte(b) {
-                write_volatile(
-                    (sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32,
-                    nt_status::NtStatus::INVALID_PARAMETER.raw(),
-                );
-                return Err(nt_status::NtStatus::INVALID_PARAMETER);
-            }
-            i += 1;
-        }
-        let data_base = arg + offset + 8 + name_len as u64;
-        let data = core::slice::from_raw_parts(data_base as *const u8, value_len);
-        match crate::config_manager_set_value(key_path.as_str(), name.as_str(), REG_BINARY, data) {
-            Ok(()) => {
-                write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, 0);
-            }
-            Err(status) => {
-                let failures =
-                    read_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *const u64)
-                        .saturating_add(1);
-                write_volatile(
-                    (sh + SH_VIDEO_REGISTRY_COMMIT_FAILURES) as *mut u64,
-                    failures,
-                );
-                write_volatile((sh + SH_VIDEO_REGISTRY_COMMIT_STATUS) as *mut i32, status);
-                return Err(nt_status::NtStatus(status));
-            }
-        }
-        offset += record_len;
-        committed += 1;
-    }
-    Ok(())
 }
 
 fn clone_pnp_resource_list(bytes: &[u8]) -> Result<Vec<u8>, nt_status::NtStatus> {

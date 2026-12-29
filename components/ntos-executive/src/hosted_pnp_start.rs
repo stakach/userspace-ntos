@@ -4423,14 +4423,6 @@ fn print_hardware_evidence(
     print_u64(evidence.video_hw_initialize_ok as u64);
     print_str(b" video_startio=");
     print_u64(evidence.video_hw_start_io_calls);
-    print_str(b" video_reg_set=");
-    print_u64(evidence.video_registry_set_calls);
-    print_str(b"/");
-    print_u64(evidence.video_registry_set_bytes);
-    print_str(b" video_reg_status=0x");
-    print_hex(evidence.video_registry_commit_status as u32);
-    print_str(b" video_reg_failures=");
-    print_u64(evidence.video_registry_commit_failures);
     print_str(b"\n");
 }
 
