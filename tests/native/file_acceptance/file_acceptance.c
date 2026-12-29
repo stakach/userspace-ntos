@@ -1141,6 +1141,40 @@ static void drive_letter_case(void)
     ++completed;
 }
 
+/* How often a directory lists `name`; another type than `type` stops the test. */
+static uint32_t listed_objects(const char *directory_path, const char *name, uint32_t name_units,
+                               const char *type)
+{
+    uint16_t units[32]; UNICODE_STRING path = string(directory_path, units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    struct { UNICODE_STRING name, type; uint16_t text[256]; } entry;
+    HANDLE directory = 0; uint32_t context = 0, used = 0, count = 0;
+    if (NtOpenDirectoryObject(&directory, 1, &oa) != SUCCESS) fail();
+    for (uint8_t restart = 1;; restart = 0) {
+        NTSTATUS listed = NtQueryDirectoryObject(directory, &entry, sizeof(entry), 1, restart,
+                                                 &context, &used);
+        if (listed == (NTSTATUS)0x8000001au) break;
+        if (listed != SUCCESS) fail();
+        if (entry.name.Length != name_units * 2) continue;
+        uint32_t i = 0;
+        while (i != name_units && entry.name.Buffer[i] == (uint8_t)name[i]) ++i;
+        if (i != name_units) continue;
+        if (!name_ends_with((const unsigned char *)entry.type.Buffer, entry.type.Length, type)) fail();
+        ++count;
+    }
+    if (NtClose(directory) != SUCCESS) fail();
+    return count;
+}
+/* Drivers and devices are objects of the namespace: this is where the service manager looks for
+   a running driver. The named pipe cases above used this driver and its device. */
+static void io_object_case(void)
+{
+    eq("driver-object", "listed", listed_objects("\\FileSystem", "Npfs", 4, "Driver"), 1);
+    eq("device-object", "listed", listed_objects("\\Device", "NamedPipe", 9, "Device"), 1);
+    eq("absent-driver", "listed", listed_objects("\\Driver", "Npfs", 4, "Driver"), 0);
+    ++completed;
+}
+
 /* A thread's base priority is asked for and reported as an increment over its process's base,
    and a priority class moves the process and its threads. */
 static void priority_state(const char *name, int32_t process_base, int32_t increment, int32_t priority)
@@ -1492,7 +1526,8 @@ void NtProcessStartup(void *peb)
     refused_request_case();
     mapped_file_case();
     mapped_image_case();
-    eq("PASS", "cases", completed, 35);
+    io_object_case();
+    eq("PASS", "cases", completed, 36);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

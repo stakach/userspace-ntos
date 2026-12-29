@@ -257,7 +257,10 @@ REQUIRED = {
     ("image-new-close", "status"): 0,
     ("image-remove", "status"): 0,
     ("image-done", "status"): 0,
-    ("PASS", "cases"): 35,
+    ("driver-object", "listed"): 1,
+    ("device-object", "listed"): 1,
+    ("absent-driver", "listed"): 0,
+    ("PASS", "cases"): 36,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):

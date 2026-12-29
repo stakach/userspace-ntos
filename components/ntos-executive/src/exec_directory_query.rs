@@ -23,9 +23,10 @@ impl ExecNtHandler {
         dir_idx: usize,
     ) -> Result<alloc::vec::Vec<(nt_types::UnicodeString, nt_types::UnicodeString)>, u32> {
         self.follow_driver_links();
+        let io_objects = self.directory_io_objects(dir_idx)?;
         let mut entries = alloc::vec::Vec::new();
         entries
-            .try_reserve(self.obj_ns.len())
+            .try_reserve(self.obj_ns.len() + io_objects.len())
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         for entry in self
             .obj_ns
@@ -56,7 +57,31 @@ impl ExecNtHandler {
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?,
             ));
         }
+        for (name, type_name) in io_objects {
+            entries.push((
+                name,
+                nt_types::UnicodeString::try_from_str(type_name)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?,
+            ));
+        }
         Ok(entries)
+    }
+
+    /// The driver and device objects of a directory. The I/O manager keeps them.
+    fn directory_io_objects(
+        &self,
+        dir_idx: usize,
+    ) -> Result<alloc::vec::Vec<(nt_types::UnicodeString, &'static str)>, u32> {
+        let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
+        let length = self
+            .object_namespace_path_exact(dir_idx, &mut path)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let path = core::str::from_utf8(&path[..length])
+            .map_err(|_| nt_fs::STATUS_OBJECT_NAME_INVALID)?;
+        let path = nt_types::NtPath::parse_str(path).map_err(|status| status.raw() as u32)?;
+        unsafe { driver_launch::io_manager_mut() }
+            .directory_objects(&path)
+            .map_err(|status| status.raw() as u32)
     }
 
     pub(super) unsafe fn nt_query_directory_object(
