@@ -61,9 +61,10 @@ pub(super) unsafe fn select(
     let resident_source =
         nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
     if follows_client_rules(pi, page) {
-        // Nothing is copied on the first write to private memory, so one fault can serve both.
+        // Nothing is copied on the first write to private memory, so one fault can serve both,
+        // unless that write is being watched for.
         let write = write
-            || client_private_protection(pi, page).flatten().is_some_and(|protection| {
+            || !write_watch::withholds_write(pi, page) && client_private_protection(pi, page).flatten().is_some_and(|protection| {
                 nt_address_space::protection_permits(protection, nt_address_space::FaultAccess::Write)
             });
         // Admission can change the page's frame, so the old alias goes first. The client's own

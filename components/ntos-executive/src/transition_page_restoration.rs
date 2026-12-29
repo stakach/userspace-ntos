@@ -70,7 +70,7 @@ impl TransitionRestorationIo<Target> for Io<'_> {
             effect(page_map_r(
                 source.backing,
                 target.page,
-                vm_page_rights(source.protection),
+                vm_page_rights(write_watch::mapped_protection(target.pi, target.page, source.protection)),
                 target.pml4,
             ))
         }

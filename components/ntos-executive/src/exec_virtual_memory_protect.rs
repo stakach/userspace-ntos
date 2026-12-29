@@ -24,7 +24,8 @@ impl ProtectionTarget {
         )?;
         let owned = record.is_some_and(|record| record.owns_frame);
         let effective = |protection| {
-            nt_address_space::resident_backing_protection(self.mapping_type, protection, owned)
+            let protection = nt_address_space::resident_backing_protection(self.mapping_type, protection, owned);
+            write_watch::mapped_protection(self.pi, page, protection)
         };
         if let Some(record) = record {
             hosted_thread_memory_access(self.pi as u64, page, nt_address_space::PAGE_SIZE)?;

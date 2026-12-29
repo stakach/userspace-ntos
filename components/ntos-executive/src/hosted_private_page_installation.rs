@@ -116,7 +116,7 @@ impl PrivatePageInstallationIo<Target> for Io<'_> {
             page_map_r(
                 frame.cap,
                 target.page,
-                vm_page_rights(target.protection),
+                vm_page_rights(write_watch::mapped_protection(target.pi, target.page, target.protection)),
                 target.pml4,
             )
         };

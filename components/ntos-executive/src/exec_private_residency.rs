@@ -134,7 +134,7 @@ impl ResidentMappingRevalidationIo<ResidentPrivatePage> for ResidentIo<'_> {
             page_map_r(
                 mapped.cap,
                 target.page,
-                vm_page_rights(target.protection),
+                vm_page_rights(write_watch::mapped_protection(target.pi, target.page, target.protection)),
                 target.pml4,
             )
         };
@@ -351,8 +351,20 @@ impl ExecNtHandler {
         if nt_address_space::vm_access_page_plan(plan.page, info, plan.access)? != plan {
             return Err(INVALID);
         }
+        // The first write to a watched page faults on purpose. A second thread's write can
+        // report that fault after the page is writable again.
+        let watched_write =
+            plan.access == FaultAccess::Write && write_watch::record_write(pi as u64, plan.page)?;
         if observation == ImageFaultObservation::Protection {
-            return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+            if !watched_write {
+                return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+            }
+            if record.is_some() {
+                let protection = plan.map_protection;
+                return vm_reprotect_private_page(
+                    pi, process, plan.page, protection, protection, current.pml4,
+                );
+            }
         }
         // An exact retained transition may resume before the ordinary-access fence. Its own
         // transaction validates the original process/frame and never manufactures a fresh page.

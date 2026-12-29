@@ -130,9 +130,9 @@ enum Backing { Absent, Shared(u64), Clean(u64), Private(u64) }
 struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool,
     epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32>, guarded: bool, caller: usize, elsewhere: bool,
     private: Option<Option<u32>>, reserved: bool, stack: Option<Result<bool, u32>>,
-    session: Option<Option<u64>>, own: Vec<u64> }
+    session: Option<Option<u64>>, own: Vec<u64>, unwritten: bool }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World {
-    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false, private: None, reserved: false, stack: None, session: None, own: vec![] }); }
+    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false, private: None, reserved: false, stack: None, session: None, own: vec![], unwritten: false }); }
 fn world<R>(f: impl FnOnce(&mut World) -> R) -> R { WORLD.with(|w| f(&mut w.borrow_mut())) }
 
 mod nt_address_space {
@@ -198,6 +198,7 @@ mod routed_pagein_source {
         world(|w| { w.reads.push((token, access)); w.submit.map(|routed| routed.then_some(())) })
     }
 }
+mod write_watch { pub unsafe fn withholds_write(_: u64, _: u64) -> bool { super::world(|w| w.unwritten) } }
 struct Frames; static CLIENT_FRAME_REGISTRY: Frames = Frames;
 struct Pagefile; static PROCESS_PAGEFILE: Pagefile = Pagefile;
 impl Pagefile { fn contains(&self, _: u64, _: u64) -> bool { world(|w| w.trimmed) } }
@@ -477,6 +478,16 @@ fn a_private_page_has_the_protection_the_client_gave_it() {
     assert!(!unsafe { pump_client_view_write(&CHANNEL, PAGE, PRESENT_WRITE) });
     assert_eq!(touch(true), Err(ACCESS_VIOLATION));
     assert_eq!(refusal(6), Some(CpuFault::Exception));
+}
+/// A read must not hide a later write from `NtGetWriteWatch`.
+#[test]
+fn a_page_watched_for_its_first_write_is_not_made_writable_early() {
+    private(Some(nt_address_space::PAGE_READWRITE));
+    world(|w| w.unwritten = true);
+    assert_eq!(touch(false), Ok(true));
+    assert_eq!(attached(), Some((70, RO_NX)));
+    assert!(unsafe { pump_client_view_write(&CHANNEL, PAGE, PRESENT_WRITE) });
+    assert_eq!(attached(), Some((70, RW_NX)));
 }
 #[test]
 fn a_reserved_page_is_the_clients_and_refused() {

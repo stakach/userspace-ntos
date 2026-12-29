@@ -165,6 +165,7 @@ mod desktop_observation;
 use desktop_observation::{DesktopAcceptanceReport, DesktopGuiFact, DesktopLaunchContract, DesktopObservations};
 mod native_image_sections;
 pub(crate) use exec_handler::file_image_section;
+use exec_handler::write_watch;
 mod hosted_routed_image_capture;
 mod thread_context;
 mod user_exception_delivery;
@@ -943,6 +944,8 @@ pub const SSN_NT_SET_DEBUG_FILTER_STATE: u64 = 222;
 /// by ProcessManager state; unsupported information classes fail instead of falling back to success.
 pub const SSN_NT_FREE_VM: u64 = 87;
 pub const SSN_NT_UNLOCK_VM: u64 = 276;
+pub const SSN_NT_GET_WRITE_WATCH: u64 = 92;
+pub const SSN_NT_RESET_WRITE_WATCH: u64 = 211;
 pub const SSN_NT_READ_VM: u64 = 194;
 pub const SSN_NT_WRITE_VM: u64 = 287;
 pub const SSN_NT_SET_INFO_THREAD: u64 = 238;
@@ -1487,6 +1490,7 @@ pub(crate) unsafe fn process_committed_mapping_reset(pi: usize) {
     // This is an address-space lifetime boundary (fresh VSpace, temporary-slot release, or final
     // teardown), so no virtual lock may survive into the next owner of this process slot.
     let _ = vm_page_lock_retire_owner(pi as u64);
+    write_watch::retire_process(pi);
     process_working_set_clear_metadata(pi);
     if let Some(table) = process_committed_mapping_table_mut(pi) {
         *table = nt_address_space::VmCommittedRangeTable::new();
@@ -12064,7 +12068,8 @@ unsafe fn vm_reprotect_private_page(
     .ok_or(nt_address_space::STATUS_MEMORY_NOT_ALLOCATED)?;
     // win32k's alias has the old protection; it faults again under the new one (#1049).
     win32k_glue::detach_attached_client_page(pi as u64, page)?;
-    vm_reprotect_private_frame(record.frame, page, old_protection, new_protection, pml4)
+    let mapped = |protection| write_watch::mapped_protection(pi, page, protection);
+    vm_reprotect_private_frame(record.frame, page, mapped(old_protection), mapped(new_protection), pml4)
 }
 
 unsafe fn vm_reprotect_private_frame(
@@ -26824,6 +26829,8 @@ fn build_nt_table() -> NativeServiceTable {
                 NativeService::NtUnlockVirtualMemory,
                 SSN_NT_UNLOCK_VM as u32,
             ),
+            (NativeService::NtGetWriteWatch, SSN_NT_GET_WRITE_WATCH as u32),
+            (NativeService::NtResetWriteWatch, SSN_NT_RESET_WRITE_WATCH as u32),
             (NativeService::NtReadVirtualMemory, SSN_NT_READ_VM as u32),
             (NativeService::NtWriteVirtualMemory, SSN_NT_WRITE_VM as u32),
             (
