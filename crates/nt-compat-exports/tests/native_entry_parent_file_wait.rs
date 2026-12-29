@@ -56,6 +56,12 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let returned = block(SCHEDULER, "    if result.nested_acknowledged_wait_yield {", "\n    // A semantic service can park");
     let settle = block(SERVICE, "pub(in crate::driver_launch) unsafe fn settle_for_file_owner(", "\n    let unfinished =");
     let settle = settle.replace("pub(in crate::driver_launch) ", "");
+    // How an ordinary File row, which a root turn drives again, keeps an unfinished pump.
+    let settle_retained = item(SERVICE, "pub(in crate::driver_launch) unsafe fn settle_for_retained_file_owner(")
+        .replace("pub(in crate::driver_launch) ", "");
+    let release = if SCHEDULER.contains("fn release_entry_parent(") {
+        format!("impl HostedPumpRestore {{ {} }}", item(SCHEDULER, "unsafe fn release_entry_parent("))
+    } else { String::new() };
     let occupies=item(FILE_OWNERS,"fn pump_occupies(");
     let newest=format!("pub(super) {}",item(FILE_OWNERS,"fn newest_generic_file_pump("));
     let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file(");
@@ -96,7 +102,7 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
          unsafe fn enter_channel(mut channel: PumpChannel) -> Admission {{\n{scheduler_admission}\n{caps}\nAdmission::Admitted(channel, parent)\n}}\n\
          {adapter}\n{exact}\nunsafe fn retain_entered(mut channel_value: PumpChannel, route: Option<PeerRoute>, parent: Option<ParkedParentHandle>, mut result: PumpResult) -> HostedPumpRestore {{\n\
          let channel = &mut channel_value; let caller = None; let step = (); let ordinals = (None, None);\n{returned}\npanic!(\"fixture requires a yielded receive\")\n}}\n\
-         {settle}\npanic!(\"the exact retryable File wait must take the retained branch\")\n}}\n{CASES}",
+         {settle}\npanic!(\"the exact retryable File wait must take the retained branch\")\n}}\n{release}\n{settle_retained}\n{CASES}",
         root.join("nt-component-suspension/src/parked_dispatch.rs"),
     );
     let dir = std::env::temp_dir().join(format!("nt-entry-parent-file-wait-{}", std::process::id()));
@@ -246,6 +252,8 @@ mod sel4_rt {
 }
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod nt_component_suspension {
+    #[derive(Eq, PartialEq)] pub enum UnfinishedSettle { Keep }
+    pub fn settle_unfinished_with_root_retry(_: bool, _: bool, _: bool, _: bool, _: bool, _: bool) -> UnfinishedSettle { UnfinishedSettle::Keep }
     pub use crate::parked_dispatch::*;
     pub(crate) use crate::LaneDispatchIdentity;
     pub mod peer_registry { pub(crate) use crate::PeerRoute; }
@@ -313,7 +321,27 @@ thread_local! {
     static TRANSFER: Cell<Option<win32k_glue::ServiceWaitYield>> = const { Cell::new(None) };
     static LOGICAL_TRANSFER_RECEIPTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FENCES: Cell<u64> = const { Cell::new(0) };
+    static RESTORE_REFUSES: Cell<bool> = const { Cell::new(false) };
+    static RESTORES: Cell<u64> = const { Cell::new(0) };
+    static DEFERRED_PARENT: Cell<Option<NestedRestoreTicket>> = const { Cell::new(None) };
 }
+/// The physical half of a parent restore: the lane leaves its hold and runs again.
+pub(crate) unsafe fn restore(handle: &mut Option<ParkedParentHandle>) -> Result<(), Error> {
+    let ticket = handle.as_ref().unwrap().ticket();
+    let row = (&mut *core::ptr::addr_of_mut!(PARENTS))[ticket.index].as_mut().unwrap();
+    assert!(ticket_matches(ticket, row) && row.physical.held() && lanes().running.is_none());
+    if RESTORE_REFUSES.with(Cell::get) { return Err(Error::Capacity); }
+    row.physical.held = false;
+    lanes().running = Some(16); lanes().parent_scope = None;
+    RESTORES.with(|v| v.set(v.get() + 1));
+    let _ = handle.take().unwrap().into_ticket();
+    Ok(())
+}
+pub(crate) fn claim_refused(handle: &mut Option<ParkedParentHandle>) -> Option<NestedRestoreTicket> {
+    handle.take().map(ParkedParentHandle::into_ticket)
+}
+mod service_sec_image { pub fn root_wait_may_block() -> bool { false } }
+mod component_scheduler { pub fn is_active() -> bool { false } }
 pub(crate) unsafe fn dispatch(route: PeerRoute) -> Result<LaneDispatchIdentity, Error> {
     if route == PARENT_ROUTE { Ok(PARENT_DISPATCH) } else if route == CHILD_ROUTE { Ok(CHILD_CURRENT_DISPATCH.with(Cell::get)) } else { Err(Error::Admission) }
 }
@@ -328,19 +356,23 @@ mod refusal {
     pub fn retain_uncertain(_: Invariant, _: &PumpChannel, _: &mut PumpResult, _: bool) { FENCES.with(|v| v.set(v.get()+1)); }
 }
 mod driver_launch {
+    pub(crate) use super::EntryFileWait;
     use super::*;
     pub fn trace_port_connect_handoff_probe(_: u64, _: &PumpChannel, _: u64) {}
     pub fn trace_port_connect_pump_boundary(_: u64, _: &PumpChannel, _: u64, _: u64) {}
 }
 mod spawn_hosts {
     pub(crate) use crate::{PumpChannel, PumpResult, InitialAction};
+    pub unsafe fn defer_reply_until_ticket_restored(ticket: crate::NestedRestoreTicket) {
+        crate::DEFERRED_PARENT.with(|v| assert_eq!(v.replace(Some(ticket)), None));
+    }
     pub fn query_component_reply_binding(tcb: u64, reply: u64) -> Result<crate::ReplyBindingObservation, crate::Error> {
         assert_eq!(tcb, crate::PARENT_ROUTE.identity.executor); assert_eq!(reply, crate::PARENT_REPLY); Ok(crate::ReplyBindingObservation(reply))
     }
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         pub(crate) use crate::{current_reply, dispatch};
         use crate::*;
-        pub mod nested { pub(crate) use crate::{park_current, with_receive_scope, entry_file_parent_reply, ParkedParentHandle, NestedRestoreTicket}; }
+        pub mod nested { pub(crate) use crate::{restore, claim_refused, park_current, with_receive_scope, entry_file_parent_reply, ParkedParentHandle, NestedRestoreTicket}; }
         pub fn channel_route(ch: &PumpChannel) -> Result<Option<PeerRoute>, Error> { Ok(Some(ch.route)) }
         pub unsafe fn admit_named(route: PeerRoute) -> Result<(), Error> {
             if route != CHILD_ROUTE || lanes().running.is_some() { return Err(Error::Admission); }
@@ -392,10 +424,14 @@ enum ReceiveResume { SchedulerService }
 struct EnteredPump { channel: PumpChannel, route: Option<PeerRoute>, caller: Option<()>, parent: Option<ParkedParentHandle>, result: PumpResult,
     step: (), resume: ReceiveResume, ordinals: (Option<u64>,Option<u64>) }
 struct PendingNestedAcknowledgedWait { entered: EnteredPump, wait: win32k_glue::ServiceWaitYield, retryable: bool }
-enum HostedPumpRestore { NestedAcknowledgedWait(PendingNestedAcknowledgedWait), ChildWorkQuarantined { result: PumpResult, parent: Option<ParkedParentHandle>, channel: PumpChannel, caller: Option<()> }, WallRetained { } }
+enum HostedPumpRestore { NestedAcknowledgedWait(PendingNestedAcknowledgedWait), ChildWorkQuarantined { result: PumpResult, parent: Option<ParkedParentHandle>, channel: PumpChannel, caller: Option<()> }, WallRetained { }, SchedulerYieldRetained(()) }
 fn trace_nested_ack_wait(_: &[u8], _: &PendingNestedAcknowledgedWait, _: u64, _: Option<()>) {}
 fn fence_nested_acknowledged_wait(mut pending: PendingNestedAcknowledgedWait) -> HostedPumpRestore { pending.retryable = false; FENCES.with(|v| v.set(v.get()+1)); HostedPumpRestore::NestedAcknowledgedWait(pending) }
 fn trace_file_owner(_: &[u8]) {}
+unsafe fn retained_root_restore_exact(_: &HostedPumpRestore, _: &EntryFileWait) -> Option<(NestedRestoreTicket, u64)> { None }
+fn trace_retained_root_restore(_: &EntryFileWait, _: NestedRestoreTicket, _: &u64) {}
+fn continuing() -> Option<()> { None }
+impl HostedPumpRestore { fn has_outer_parent(&self) -> bool { matches!(self, Self::NestedAcknowledgedWait(p) if p.entered.parent.is_some()) } }
 "#;
 
 const FILE_ROW: &str = r#"
@@ -513,7 +549,8 @@ unsafe fn reset(parent_running: bool, depth: u64) {
     PARKED_CHILD.with(|v| v.set(None)); TRANSFER.with(|v| v.set(None)); RETAINED_CHILD.with(|v|v.set(None));
     LOGICAL_TRANSFER_RECEIPTS.with(|rows| rows.borrow_mut().clear());
     SCOPED_SENDS.with(|v|v.set(0));
-    for counter in [&ACQUIRES, &ADMISSIONS, &HANDLE_DROPS, &FENCES] { counter.with(|v| v.set(0)); }
+    RESTORE_REFUSES.with(|v| v.set(false)); DEFERRED_PARENT.with(|v| v.set(None));
+    for counter in [&RESTORES, &ACQUIRES, &ADMISSIONS, &HANDLE_DROPS, &FENCES] { counter.with(|v| v.set(0)); }
 }
 fn reservation() -> FileReservation {
     hosted_file_owners::install(IrpId(FILE_IRP));
@@ -665,6 +702,50 @@ fn changed_child_wait_token_fences_retention_without_releasing_parent() {
         assert_eq!(HANDLE_DROPS.with(Cell::get), 0);
         assert_eq!(FENCES.with(Cell::get), 1);
         assert_eq!(ADMISSIONS.with(Cell::get), 1);
+    }
+}
+/// A File request queued for a busy lane was redriven inside another driver's running START.
+/// It waits for a request of its own there, which may need the very lane START holds.
+unsafe fn settled_with_an_ordinary_file_row() -> (HostedPumpRestore, NestedRestoreTicket) {
+    let (channel, parent) = admitted(reservation().channel());
+    let ticket = assert_parked_parent(parent.as_ref().unwrap());
+    mark_own_wait();
+    let ParkedDispatchWaitDecision::TransferEnclosed(wait) = parked_dispatch_wait_yield(&channel, CHILD_ROUTE)
+        else { panic!("the exact File wait must reach its owner") };
+    let result = PumpResult { nested_acknowledged_wait_yield: true, service_wait_yield: Some(wait), reply_cap: CHILD_REPLY };
+    let owner = channel.caps.entry_file_wait;
+    (settle_for_retained_file_owner(retain_entered(channel, Some(CHILD_ROUTE), parent, result), owner), ticket)
+}
+#[test]
+fn an_ordinary_file_row_releases_the_entry_parent_when_its_request_waits() {
+    unsafe {
+        reset(true, 1);
+        let (kept, ticket) = settled_with_an_ordinary_file_row();
+        let HostedPumpRestore::NestedAcknowledgedWait(pending) = kept else { panic!("the File row keeps its request") };
+        assert!(pending.retryable);
+        assert_eq!(pending.wait, expected_wait());
+        assert!(pending.entered.parent.is_none(), "the parent must run again: the request may wait for it");
+        assert_eq!(RESTORES.with(Cell::get), 1);
+        assert_eq!(lanes().running, Some(16));
+        assert_eq!(entry_file_parent_reply(ticket), None);
+        assert!(entry_file_wait_current(&pending.entered.channel, None, pending.wait),
+            "the request continues as one entered without a parent");
+        assert_eq!(FENCES.with(Cell::get), 0);
+        assert_eq!(HANDLE_DROPS.with(Cell::get), 0);
+        assert_eq!(DEFERRED_PARENT.with(|v| v.take()), None);
+    }
+}
+#[test]
+fn a_refused_release_leaves_the_restore_owed_before_the_parents_reply() {
+    unsafe {
+        reset(true, 1);
+        RESTORE_REFUSES.with(|v| v.set(true));
+        let (kept, ticket) = settled_with_an_ordinary_file_row();
+        let HostedPumpRestore::NestedAcknowledgedWait(pending) = kept else { panic!("the File row keeps its request") };
+        assert!(pending.retryable && pending.entered.parent.is_none());
+        assert_eq!(RESTORES.with(Cell::get), 0);
+        assert_eq!(DEFERRED_PARENT.with(|v| v.take()), Some(ticket));
+        assert_eq!(HANDLE_DROPS.with(Cell::get), 0);
     }
 }
 unsafe fn suspended_hook_entry_parent() -> NestedRestoreTicket {

@@ -874,9 +874,10 @@ unsafe fn retained_root_restore_exact(
 }
 
 /// Where the runtime root could block, let this real File owner deposit its already-entered
-/// receive-half restore instead. All other File and legacy settlement paths stay as before.
+/// receive-half restore instead. A request that waits for its own service gives its entry
+/// parent back here. All other File and legacy settlement paths stay as before.
 pub(in crate::driver_launch) unsafe fn settle_for_retained_file_owner(
-    pump: HostedPumpRestore,
+    mut pump: HostedPumpRestore,
     owner: Option<crate::driver_launch::EntryFileWait>,
 ) -> HostedPumpRestore {
     if let Some(owner) = owner.filter(|_| matches!(&pump, HostedPumpRestore::SchedulerYieldRetained(_))) {
@@ -895,6 +896,7 @@ pub(in crate::driver_launch) unsafe fn settle_for_retained_file_owner(
             }
         }
     }
+    pump.release_entry_parent();
     settle_for_file_owner(pump)
 }
 

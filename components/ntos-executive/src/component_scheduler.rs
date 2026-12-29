@@ -956,6 +956,23 @@ impl HostedPumpRestore {
         }
     }
 
+    /// Let the entry parent of a File request run again once the request waits for its own
+    /// service (#853). The request's File row resumes it from the root, so it needs no parent,
+    /// and it may wait for the very driver whose lane that parent holds. The parent is restored
+    /// as it is when a request completes; a refused restore stays owed before that lane's reply.
+    pub(super) unsafe fn release_entry_parent(&mut self) {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let Self::NestedAcknowledgedWait(pending) = self else { return; };
+        if !pending.retryable || !pending.has_entry_file_wait() { return; }
+        let entered = &mut pending.entered;
+        if runtime::nested::restore(&mut entered.parent).is_err() {
+            if let Some(ticket) = runtime::nested::claim_refused(&mut entered.parent) {
+                crate::spawn_hosts::defer_reply_until_ticket_restored(ticket);
+            }
+        }
+        entered.channel.caps.entry_file_wait = None;
+    }
+
     fn result(&self) -> crate::spawn_hosts::PumpResult {
         match self {
             Self::Restored(result) | Self::Unattributed(result)

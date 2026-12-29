@@ -47,6 +47,8 @@ fn actual_retained_file_root_restore_requires_the_exact_live_owner() {
     for marker in ["fn child_work_identity(", "unsafe fn retained_scheduler_restore(", "unsafe fn ready_scheduler_restore(", "fn has_outer_parent("] {
         fixture.push_str(block(SCHEDULER, marker)); fixture.push('\n');
     }
+    // None of these pumps waits with an entry parent: see native_entry_parent_file_wait.
+    fixture.push_str("unsafe fn release_entry_parent(&mut self) {}\n");
     fixture.push_str("\n}\nimpl PendingSchedulerYield {\n");
     fixture.push_str(block(SCHEDULER, "fn retry_progress("));
     fixture.push_str("\n}\n");
