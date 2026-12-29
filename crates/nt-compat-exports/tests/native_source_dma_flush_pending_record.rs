@@ -77,9 +77,12 @@ unsafe fn dma_allocation_record(sh: u64, index: u64) -> Option<u64> {
 unsafe fn dma_record_load(record: u64, offset: u64) -> u64 {
     read_volatile((record + offset) as *const u64)
 }
-unsafe fn dma_copy_bytes(destination: u64, source: u64, length: u64) {
-    assert_eq!((destination, source, length), (0x5000, 0x4000, 64));
-    COPIES.fetch_add(1, Ordering::Relaxed);
+mod hosted_dma_bounce {
+    use super::*;
+    pub unsafe fn collect(source: u64, bounce: u64, length: u64) {
+        assert_eq!((source, bounce, length), (0x5000, 0x4000, 64));
+        COPIES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 "#;
 

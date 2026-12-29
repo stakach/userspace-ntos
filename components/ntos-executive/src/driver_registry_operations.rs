@@ -243,6 +243,21 @@ pub(crate) unsafe fn delete_value(
     }
 }
 
+/// Delete a key without subkeys. A SYSTEM key goes through retained mutation work instead.
+pub(crate) unsafe fn delete_key(target: DriverRegistryHandleTarget) -> i32 {
+    match target {
+        DriverRegistryHandleTarget::Hosted { key, .. } => match driver_registry_live_handler() {
+            Ok(handler) => handler.delete_registry_key(key) as i32,
+            Err(status) => status,
+        },
+        DriverRegistryHandleTarget::System { .. } => {
+            unreachable!("SYSTEM key DELETE requires retained mutation work")
+        }
+        // The configuration manager has no such request for a key of its own.
+        DriverRegistryHandleTarget::Generic { .. } => nt_status::NtStatus::NOT_SUPPORTED.raw(),
+    }
+}
+
 pub(crate) fn decode_name(data: &[u8]) -> Result<String, i32> {
     if data.len() % 2 != 0 {
         return Err(0xc000_000du32 as i32);

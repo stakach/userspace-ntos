@@ -379,6 +379,20 @@ pub extern "win64" fn s_stricmp(left: u64, right: u64) -> i32 {
     }
 }
 
+/// `_strnicmp(const char*, const char*, size_t)`: the same for at most `count` characters.
+pub extern "win64" fn s_strnicmp(left: u64, right: u64, count: usize) -> i32 {
+    // Neither string has to end within `count`, so nothing after a difference may be read.
+    for index in 0..count as u64 {
+        let [left, right] = [left, right].map(|text| {
+            unsafe { core::ptr::read((text + index) as *const u8) }.to_ascii_lowercase()
+        });
+        if left != right || left == 0 {
+            return i32::from(left) - i32::from(right);
+        }
+    }
+    0
+}
+
 /// `wcschr(const wchar_t*, wchar_t)` — return the matching code-unit address, including the
 /// terminating NUL when `unit` is zero.
 pub extern "win64" fn s_wcschr(string: u64, unit: u16) -> u64 {

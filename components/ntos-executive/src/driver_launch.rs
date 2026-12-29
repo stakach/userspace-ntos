@@ -249,6 +249,7 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_backend_pumps::redrive())
         .saturating_add(hosted_driver_pnp_notification::redrive())
         .saturating_add(hosted_driver_fs_change::redrive())
+        .saturating_add(hosted_driver_callback_object::redrive())
         .saturating_add(hosted_volume_mount::redrive())
         .saturating_add(hosted_volume_mount_request::redrive())
         .saturating_add(hosted_drive_letter::redrive())
@@ -261,6 +262,7 @@ pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {
     [hosted_backend_pumps::ready_receive_identity(),
         hosted_driver_pnp_notification::ready_identity(),
         hosted_driver_fs_change::ready_identity(),
+        hosted_driver_callback_object::ready_identity(),
         hosted_volume_mount_request::ready_identity(),
         hosted_driver_reinitialization::ready_identity()]
         .into_iter().flatten().reduce(u64::wrapping_add)
@@ -843,6 +845,10 @@ mod hosted_driver_transactions;
 mod hosted_driver_object_handle;
 #[path = "hosted_driver_fs_change.rs"]
 mod hosted_driver_fs_change;
+#[path = "hosted_driver_callback_object.rs"]
+pub(crate) mod hosted_driver_callback_object;
+#[path = "hosted_driver_debug_state.rs"]
+mod hosted_driver_debug_state;
 #[path = "hosted_driver_fsrtl_filter.rs"]
 mod hosted_driver_fsrtl_filter;
 #[path = "hosted_driver_requestor_process.rs"]
@@ -855,6 +861,8 @@ mod hosted_driver_fsrtl_ecp;
 mod hosted_driver_file_lock;
 #[path = "hosted_driver_associated_irp.rs"]
 mod hosted_driver_associated_irp;
+#[path = "hosted_dma_bounce.rs"]
+mod hosted_dma_bounce;
 #[path = "hosted_driver_removable_media.rs"]
 mod hosted_driver_removable_media;
 #[path = "hosted_driver_oplock.rs"]
@@ -1288,7 +1296,7 @@ use crate::ntoskrnl_shared::{
     s_initialize_slist_head,
     s_memcmp, s_memcpy, s_memmove, s_memset, s_rtl_compare_memory, s_rtl_integer_to_unicode_string,
     s_rtl_downcase_unicode_char, s_rtl_init_unicode_string_ex, s_rtl_valid_sid,
-    s_rtl_unicode_string_to_integer, s_rtl_upcase_unicode_char, s_stricmp, s_wcschr, s_wcsicmp,
+    s_rtl_unicode_string_to_integer, s_rtl_upcase_unicode_char, s_strnicmp, s_stricmp, s_wcschr, s_wcsicmp,
     s_wcslen, s_wcsnicmp,
 };
 
@@ -2010,6 +2018,7 @@ pub const FSD_SERVICE_HOOK_FORWARD_LABEL: u64 = 0x7A8;
 pub const FSD_SERVICE_LOWER_FILE_FORWARD_LABEL: u64 = 0x7A9;
 pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
+pub const FSD_SERVICE_CALLBACK_OBJECT_LABEL: u64 = hosted_driver_callback_object::LABEL;
 pub const FSD_SERVICE_VOLUME_MOUNT_LABEL: u64 = 0x7FA;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
@@ -2088,6 +2097,7 @@ const _: () = {
         FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL,
         FSD_SERVICE_PNP_NOTIFICATION_LABEL,
         FSD_SERVICE_FS_CHANGE_LABEL,
+        FSD_SERVICE_CALLBACK_OBJECT_LABEL,
         FSD_SERVICE_VOLUME_MOUNT_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
@@ -2158,6 +2168,7 @@ pub const FSD_DISPATCH_BOOT_DRIVER_REINIT: u64 = u64::MAX - 0x787;
 pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
 pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
 pub const FSD_DISPATCH_VOLUME_MOUNT: u64 = u64::MAX - 0x78A;
+pub const FSD_DISPATCH_CALLBACK_OBJECT: u64 = u64::MAX - 0x78B;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -6524,7 +6535,8 @@ fn fsd_data_export_addr(name: &str) -> Option<u64> {
         "SeExports" => FSD_DATA_SE_EXPORTS_CELL_VA,
         "KeLoaderBlock" => FSD_DATA_KE_LOADER_BLOCK_CELL_VA,
         _ => return hosted_driver_transactions::data_export(name)
-            .or_else(|| hosted_driver_oem_exports::data_export(name)),
+            .or_else(|| hosted_driver_oem_exports::data_export(name))
+            .or_else(|| hosted_driver_debug_state::data_export(name)),
     })
 }
 
@@ -6985,6 +6997,11 @@ extern "win64" {
     fn hosted_snprintf_gate();
     fn hosted_swprintf_gate();
     fn hosted_snwprintf_gate();
+}
+
+extern "win64" fn s_vsnprintf(dst: u64, count: usize, fmt: u64, va_list: u64) -> i32 {
+    let mut args = VaListPrintfArguments { cursor: va_list };
+    unsafe { format_narrow_driver(dst, count, fmt, &mut args) }
 }
 
 extern "win64" fn s_vsnwprintf(dst: u64, count: usize, fmt: u64, va_list: u64) -> i32 {
@@ -14766,7 +14783,7 @@ extern "win64" fn s_dma_map_transfer(
         if write_to_device != 0 {
             dma_copy_bytes(bounce_va, source_va, mapped_len);
         } else {
-            core::ptr::write_bytes(bounce_va as *mut u8, 0, mapped_len as usize);
+            hosted_dma_bounce::prepare(bounce_va, source_va, mapped_len);
         }
         {
             let _allocation_guard = HostedDmaAllocationGuard::acquire();
@@ -14852,7 +14869,7 @@ extern "win64" fn s_dma_flush_adapter_buffers(
             return u8::from(source_va == bounce_va);
         }
         if write_to_device == 0 {
-            dma_copy_bytes(source_va, bounce_va, length as u64);
+            hosted_dma_bounce::collect(source_va, bounce_va, length as u64);
         }
         1
     }
@@ -15298,7 +15315,7 @@ extern "win64" fn s_dma_put_scatter_gather_list(
             return;
         };
         if let Some((source_va, bounce_va, copy_len)) = plan.copyback {
-            dma_copy_bytes(source_va, bounce_va, copy_len);
+            hosted_dma_bounce::collect(source_va, bounce_va, copy_len);
         }
         if dma_retire_sg_list(adapter, scatter_gather) {
             let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
@@ -19250,8 +19267,10 @@ extern "win64" fn s_ex_initialize_npaged_lookaside_list(
     }
 }
 
-/// `VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST)`.
-extern "win64" fn s_ex_delete_npaged_lookaside_list(la: u64) {
+/// `VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST)` and
+/// `VOID ExDeletePagedLookasideList(PPAGED_LOOKASIDE_LIST)`. The depth stays zero, so a list
+/// never holds an entry to free.
+extern "win64" fn s_ex_delete_lookaside_list(la: u64) {
     if la != 0 {
         unsafe {
             core::ptr::write_bytes(la as *mut u8, 0, nt_kernel_exec::general_lookaside::SIZE_OF);
@@ -19874,6 +19893,9 @@ extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
             if let Some(references) = hosted_driver_process_identity::retain_process_if_known(object) {
                 return references;
             }
+            if let Some(references) = hosted_driver_callback_object::retain_if_owned(object) {
+                return references;
+            }
             return object;
         }
         if let Err(status) = reference_file_object(object) {
@@ -19888,6 +19910,9 @@ extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
 
 extern "win64" fn s_obf_dereference_object(object: u64) -> u64 {
     unsafe {
+        if let Some(references) = hosted_driver_callback_object::release_shared(object) {
+            return references;
+        }
         let kind = if consumer_device_object_in_local_pool(object) {
             nt_hosted_runtime::HostedDereferenceObjectKind::Device
         } else if file_object_in_local_pool(object) {
@@ -19940,6 +19965,9 @@ extern "win64" fn s_obf_dereference_object(object: u64) -> u64 {
                 return references;
             }
             if let Some(references) = hosted_driver_dynamic_object::dereference_if_dynamic(object) {
+                return references;
+            }
+            if let Some(references) = hosted_driver_callback_object::release_last(object) {
                 return references;
             }
             return 0;
@@ -20397,6 +20425,10 @@ extern "win64" fn s_io_get_requestor_process(irp: u64) -> u64 {
     hosted_driver_requestor_process::requestor_process(irp)
 }
 
+extern "win64" fn s_io_get_requestor_process_id(irp: u64) -> u32 {
+    hosted_driver_requestor_process::requestor_process_id(irp)
+}
+
 extern "win64" fn s_io_is_32bit_process(irp: u64) -> u8 {
     hosted_driver_process_bitness::is_32bit_process(irp) as u8
 }
@@ -20810,6 +20842,11 @@ extern "win64" fn s_zw_delete_value_key(handle: u64, value_name: u64) -> i32 {
             hosted_registry_broker_call(HOSTED_REGISTRY_OP_DELETE_HANDLE_VALUE, handle, 0, 0);
         status
     }
+}
+
+/// `NTSTATUS ZwDeleteKey(HANDLE)`.
+extern "win64" fn s_zw_delete_key(handle: u64) -> i32 {
+    unsafe { hosted_registry_broker_call(HOSTED_REGISTRY_OP_DELETE_KEY, handle, 0, 0).0 }
 }
 
 extern "win64" fn s_ex_get_current_processor_counts(idle: u64, kernel: u64, user: u64) {
@@ -39586,6 +39623,8 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_transactions::bind(reg);
     hosted_driver_object_handle::bind(reg);
     hosted_driver_fs_change::bind(reg);
+    hosted_driver_callback_object::bind(reg);
+    hosted_driver_debug_state::bind(reg);
     hosted_driver_fsrtl_filter::bind(reg);
     hosted_driver_requestor_session::bind(reg);
     reg.bind(
@@ -39631,6 +39670,10 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("PoFxCompleteIdleState", hosted_driver_pofx::complete_idle_state as *const () as usize as u64);
     reg.bind("PoFxCompleteDevicePowerNotRequired", hosted_driver_pofx::complete_device_power_not_required as *const () as usize as u64);
     reg.bind("PoFxReportDevicePoweredOn", hosted_driver_pofx::report_device_powered_on as *const () as usize as u64);
+    reg.bind("PoFxStartDevicePowerManagement",
+        hosted_driver_pofx::start_device_power_management as *const () as usize as u64);
+    reg.bind("PoFxSetDeviceIdleTimeout",
+        hosted_driver_pofx::set_device_idle_timeout as *const () as usize as u64);
     reg.bind("PoFxPowerControl", hosted_driver_pofx::power_control as *const () as usize as u64);
     reg.bind("PoRegisterPowerSettingCallback", hosted_driver_power_setting::register as *const () as usize as u64);
     reg.bind("PoUnregisterPowerSettingCallback", hosted_driver_power_setting::unregister as *const () as usize as u64);
@@ -39927,9 +39970,10 @@ fn register_fsd_trampolines() -> bool {
         "ExInitializeNPagedLookasideList",
         s_ex_initialize_npaged_lookaside_list as *const () as usize as u64,
     );
+    reg.bind("ExDeletePagedLookasideList", s_ex_delete_lookaside_list as *const () as usize as u64);
     reg.bind(
         "ExDeleteNPagedLookasideList",
-        s_ex_delete_npaged_lookaside_list as *const () as usize as u64,
+        s_ex_delete_lookaside_list as *const () as usize as u64,
     );
     // The driver's OWN consistency bugchecks (npfs' `NpBugCheck`) — caught + reported + unwound,
     // never skipped. Previously an unresolved import resolved to a generic success no-op.
@@ -40013,6 +40057,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("strcat", s_strcat as *const () as usize as u64);
     reg.bind("strstr", s_strstr as *const () as usize as u64);
     reg.bind("_stricmp", s_stricmp as *const () as usize as u64);
+    reg.bind("_strnicmp", s_strnicmp as *const () as usize as u64);
     reg.bind("tolower", s_tolower as *const () as usize as u64);
     reg.bind("sprintf", hosted_sprintf_gate as *const () as usize as u64);
     reg.bind(
@@ -40026,6 +40071,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("_swprintf", hosted_swprintf_gate as *const () as usize as u64);
     reg.bind("_snwprintf", hosted_snwprintf_gate as *const () as usize as u64);
     reg.bind("_vsnwprintf", s_vsnwprintf as *const () as usize as u64);
+    reg.bind("_vsnprintf", s_vsnprintf as *const () as usize as u64);
     reg.bind("wcslen", s_wcslen as *const () as usize as u64);
     reg.bind("wcsstr", s_wcsstr as *const () as usize as u64);
     reg.bind("wcschr", s_wcschr as *const () as usize as u64);
@@ -40151,6 +40197,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwSetValueKey",
         s_zw_set_value_key as *const () as usize as u64,
     );
+    reg.bind("ZwDeleteKey", s_zw_delete_key as *const () as usize as u64);
     reg.bind(
         "ZwDeleteValueKey",
         s_zw_delete_value_key as *const () as usize as u64,
@@ -40764,6 +40811,10 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "KeGetCurrentThread",
         s_current_thread as *const () as usize as u64,
+    );
+    reg.bind(
+        "IoGetRequestorProcessId",
+        s_io_get_requestor_process_id as *const () as usize as u64,
     );
     reg.bind(
         "IoGetRequestorProcess",
@@ -41468,6 +41519,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     }
     if major == FSD_DISPATCH_FS_CHANGE {
         return hosted_driver_fs_change::component_dispatch();
+    }
+    if major == FSD_DISPATCH_CALLBACK_OBJECT {
+        return hosted_driver_callback_object::component_dispatch();
     }
     if major == FSD_DISPATCH_VOLUME_MOUNT {
         return hosted_volume_mount_request::component_dispatch();
@@ -45892,6 +45946,7 @@ unsafe fn load_driver_reserved(
     }
     initialize_hosted_driver_data_exports(win.data_va);
     hosted_driver_oem_exports::initialize_data_cells(win.data_va);
+    hosted_driver_debug_state::initialize_data_cells(win.data_va);
     if !crate::hosted_driver_nls_exports::publish_validated_pages(
         win.data_va,
         NLS_ANSI_SIZE.load(Ordering::Acquire) as usize,
@@ -70820,6 +70875,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             hosted_driver_device_interfaces::retire_domain(domain);
             hosted_driver_pnp_notification::retire_domain(domain);
             io_manager_mut().retire_file_system_notifications(domain);
+            hosted_driver_callback_object::retire_domain(domain);
             hosted_driver_pofx::retire_domain(domain);
             hosted_driver_kmutex::retire_domain(domain);
             hosted_driver_guarded_mutex::retire_domain(domain);
@@ -75404,6 +75460,13 @@ fn service_hosted_driver_registry_sync(
                     Ok(()) => (STATUS_SUCCESS, 0, 0),
                     Err(status) => (status, 0, 0),
                 }
+            }
+            HOSTED_REGISTRY_OP_DELETE_KEY => {
+                let slot = match driver_registry_handle_slot(caller, a1, crate::DELETE_ACCESS) {
+                    Ok(slot) => slot,
+                    Err(status) => return (status, 0, 0),
+                };
+                (driver_registry_operations::delete_key(slot.target), 0, 0)
             }
             HOSTED_REGISTRY_OP_SET_HANDLE_VALUE
             | HOSTED_REGISTRY_OP_BEGIN_SET_HANDLE_VALUE

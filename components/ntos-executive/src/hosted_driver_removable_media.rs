@@ -114,7 +114,16 @@ unsafe extern "win64" fn sector_size(device: u64, out: *mut SectorSizeInformatio
 /// nothing that waits for the end of a dismount.
 extern "win64" fn dismount_complete(_device: u64, _status: i32) {}
 
+/// `VOID IoRequestDeviceEject(PDEVICE_OBJECT)`: asks for a device to be ejected. The PnP manager
+/// may decline, and does: it cannot take a device out of a running system yet.
+unsafe extern "win64" fn io_request_device_eject(device: u64) {
+    print_str(b"[eject] declined device=0x");
+    print_hex_u64(device);
+    print_str(b"\n");
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind("IoRequestDeviceEject", io_request_device_eject as *const () as usize as u64);
     reg.bind("IoGetDeviceToVerify", device_to_verify as *const () as usize as u64);
     reg.bind("IoSetDeviceToVerify", set_device_to_verify as *const () as usize as u64);
     reg.bind("IoRaiseHardError", raise_hard_error as *const () as usize as u64);

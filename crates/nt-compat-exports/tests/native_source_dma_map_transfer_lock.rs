@@ -277,6 +277,12 @@ unsafe fn dma_find_map_record(_: u64, map: u64, _: u64) -> Option<u64> {
 unsafe fn dma_copy_bytes(_: u64, _: u64, _: u64) {
     panic!("uncertain map must not copy source bytes");
 }
+mod hosted_dma_bounce {
+    pub unsafe fn prepare(bounce: u64, source: u64, length: u64) {
+        assert_eq!((source, length), (0x5000_0000, 64));
+        core::ptr::write_bytes(bounce as *mut u8, 0x3C, length as usize);
+    }
+}
 mod nt_status {
     pub struct NtStatus(i32);
     impl NtStatus {
@@ -449,7 +455,7 @@ fn authenticated_mapping_publishes_exact_bounce_record() {
     assert_eq!(s_dma_map_transfer(7, 17, map, 0x5000_0000, &mut length, 0), 0x1000);
     assert_eq!(length, 64);
     assert_eq!(MAP_CALLS.load(Ordering::Relaxed), 1);
-    assert_eq!(&grant[..64], &[0u8; 64]);
+    assert_eq!(&grant[..64], &[0x3Cu8; 64]);
     assert_eq!(HOSTED_DMA_MAP_PUBLISHED_COUNT.load(Ordering::Relaxed), 1);
     assert_published_map(unsafe { FSD_SHARED_VADDR } + SH_DMA_ALLOC_RECORDS,
         map, 0x1000, grant.as_ptr() as u64);
@@ -473,7 +479,7 @@ fn definite_conflict_advances_once_and_publishes_next_exact_mapping() {
         "the rejected candidate must be sent only once");
     assert_eq!(HOSTED_DMA_MAP_PUBLISHED_COUNT.load(Ordering::Relaxed), 1);
     assert_eq!(&grant[..64], &[0xA5u8; 64]);
-    assert_eq!(&grant[0x1000..0x1040], &[0u8; 64]);
+    assert_eq!(&grant[0x1000..0x1040], &[0x3Cu8; 64]);
     assert_published_map(unsafe { FSD_SHARED_VADDR } + SH_DMA_ALLOC_RECORDS,
         map, 0x2000, grant.as_ptr() as u64 + 0x1000);
     assert!(!LOCKED.load(Ordering::Acquire));

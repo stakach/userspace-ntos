@@ -69,6 +69,8 @@ impl PowerActionRequest {
 /// last chance sees nothing more written.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ShutdownStep {
+    /// Drivers that registered for it learn that the system leaves its working state.
+    PowerStateCallbacks,
     FirstChance,
     FlushRegistry,
     FlushVolumes,
@@ -135,7 +137,7 @@ impl SystemShutdown {
         if self.0.is_some() {
             return Err(AlreadyCommitted);
         }
-        self.0 = Some((action, ShutdownStep::FirstChance));
+        self.0 = Some((action, ShutdownStep::PowerStateCallbacks));
         Ok(())
     }
 
@@ -149,6 +151,7 @@ impl SystemShutdown {
     pub fn finish_step(&mut self) {
         if let Some((action, step)) = &mut self.0 {
             *step = match *step {
+                ShutdownStep::PowerStateCallbacks => ShutdownStep::FirstChance,
                 ShutdownStep::FirstChance => ShutdownStep::FlushRegistry,
                 ShutdownStep::FlushRegistry => ShutdownStep::FlushVolumes,
                 ShutdownStep::FlushVolumes => ShutdownStep::FileSystems,
@@ -222,6 +225,7 @@ mod tests {
         let end = Stop(ShutdownAction::Restart);
         let power = SetPower(ShutdownAction::Restart);
         for expected in [
+            PowerStateCallbacks,
             FirstChance,
             FlushRegistry,
             FlushVolumes,
@@ -264,7 +268,7 @@ mod tests {
     fn a_second_request_changes_nothing() {
         let mut shutdown = SystemShutdown::new();
         shutdown.request(ShutdownAction::PowerOff).unwrap();
-        for _ in 0..6 {
+        for _ in 0..7 {
             shutdown.finish_step();
             assert_eq!(
                 shutdown.request(ShutdownAction::Halt),

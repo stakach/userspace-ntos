@@ -6,7 +6,7 @@ use crate::mutable_hive_mutation_work::{
     provider_edit_admission, submit_provider_edit, ProviderEditAdmission, PROVIDER_EDIT_NOT_READY,
 };
 use crate::registry_mutation_work::{
-    DeferredRegistryExisting, ProviderRegistryResult, ProviderValueMutation,
+    DeferredRegistryExisting, ProviderRegistryResult, ProviderKeyMutation,
 };
 
 pub(super) unsafe fn route(
@@ -63,7 +63,7 @@ pub(super) unsafe fn route(
             Err(status) => return Some(ProviderRegistryResult::Ready((status, 0, 0))),
         };
         (
-            ProviderValueMutation::Set {
+            ProviderKeyMutation::Set {
                 name: transfer.name, value_type: transfer.value_type, data: transfer.data,
             },
             Some(transfer.identity),
@@ -76,7 +76,7 @@ pub(super) unsafe fn route(
             Ok(name) => name,
             Err(status) => return Some(ProviderRegistryResult::Ready((status, 0, 0))),
         };
-        (ProviderValueMutation::Delete { name }, None)
+        (ProviderKeyMutation::Delete { name }, None)
     };
     let result = match mutable {
         Some((key, mutable)) => submit_provider_edit(caller, dispatch, key, mutable, mutation),

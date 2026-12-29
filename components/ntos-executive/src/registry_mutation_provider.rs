@@ -14,9 +14,22 @@ pub(crate) enum ProviderRegistryResult {
     Deferred,
 }
 
-pub(crate) enum ProviderValueMutation {
+pub(crate) enum ProviderKeyMutation {
     Set { name: String, value_type: u32, data: Vec<u8> },
     Delete { name: String },
+    /// The key itself, which must have no subkeys.
+    DeleteKey,
+}
+
+impl ProviderKeyMutation {
+    /// The access that the key's handle needs.
+    pub(crate) fn access(&self) -> u32 {
+        const KEY_SET_VALUE: u32 = 2;
+        match self {
+            Self::Set { .. } | Self::Delete { .. } => KEY_SET_VALUE,
+            Self::DeleteKey => DELETE_ACCESS,
+        }
+    }
 }
 
 /// Owns an invisible PM reference to the exact Key while CM and the provider Reply are pending.
@@ -28,7 +41,7 @@ pub(crate) struct DeferredRegistryExisting {
     pub(super) lease: SystemHiveKeyLease,
     pub(super) physical_path: String,
     pub(super) expected_generation: u64,
-    pub(super) mutation: ProviderValueMutation,
+    pub(super) mutation: ProviderKeyMutation,
 }
 
 impl DeferredRegistryExisting {
@@ -36,14 +49,14 @@ impl DeferredRegistryExisting {
         caller: NativeHandleCaller,
         dispatch: RegistryPublicationDispatch,
         handle: u64,
-        mutation: ProviderValueMutation,
+        mutation: ProviderKeyMutation,
     ) -> Result<Self, i32> {
-        let slot = driver_registry_handles::driver_registry_handle_slot(caller, handle, 2)?;
+        let slot = driver_registry_handles::driver_registry_handle_slot(caller, handle, mutation.access())?;
         let crate::driver_launch::DriverRegistryHandleTarget::System { lease, physical_path } = slot.target else {
             return Err(0xC000_000Du32 as i32);
         };
         let target = with_provider_process_manager(|pm|
-            pm.lookup_native_registry_key_handle(caller, handle, 2))
+            pm.lookup_native_registry_key_handle(caller, handle, mutation.access()))
             .map_err(|status| status as i32)?;
         let current = registry_key_targets::system(target).ok_or(0xC000_0008u32 as i32)?;
         if current.lease != lease
@@ -72,6 +85,10 @@ impl DeferredRegistryExisting {
                 return Err(status);
             }
         };
+        if matches!(mutation, ProviderKeyMutation::DeleteKey) && information.subkey_count != 0 {
+            key_owner.abort().expect("refused provider Key reservation");
+            return Err(STATUS_CANNOT_DELETE as i32);
+        }
         Ok(Self {
             caller, dispatch, key_owner, lease,
             physical_path: nt_hive_core::canon_path(physical_path.as_str()),
@@ -155,7 +172,11 @@ impl ProviderCaller {
     pub(super) fn committed_change(&self) -> Option<(String, CommittedChange)> {
         match &self.admission {
             ProviderAdmission::Existing(existing) =>
-                Some((owned_key(&existing.physical_path)?, CommittedChange::Values)),
+                Some((owned_key(&existing.physical_path)?, match existing.mutation {
+                    ProviderKeyMutation::Set { .. } | ProviderKeyMutation::Delete { .. } =>
+                        CommittedChange::Values,
+                    ProviderKeyMutation::DeleteKey => CommittedChange::KeyDeleted,
+                })),
             // A created key is named by its publication OPEN. An interface registration
             // commits a group of keys and values, some of which may already exist; which of
             // them changed is not known here, so nothing is reported for it.
@@ -305,12 +326,14 @@ impl ProviderCaller {
             ProviderAdmission::Existing(value) => (
                 value.expected_generation,
                 match &value.mutation {
-                    ProviderValueMutation::Set { name, value_type, data } => SystemHiveMutation::SetValue {
+                    ProviderKeyMutation::Set { name, value_type, data } => SystemHiveMutation::SetValue {
                         path: &value.physical_path, name, value_type: *value_type, data,
                     },
-                    ProviderValueMutation::Delete { name } => SystemHiveMutation::DeleteValue {
+                    ProviderKeyMutation::Delete { name } => SystemHiveMutation::DeleteValue {
                         path: &value.physical_path, name,
                     },
+                    ProviderKeyMutation::DeleteKey =>
+                        SystemHiveMutation::DeleteKey { path: &value.physical_path },
                 },
             ),
             ProviderAdmission::InterfaceRegister(value) => (

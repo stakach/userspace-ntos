@@ -15,6 +15,7 @@ extern crate alloc;
 mod completion;
 pub mod arena_heap;
 pub mod cache_invalidation;
+pub mod callback_object;
 pub mod apc_state;
 mod cyclic_ids;
 pub mod dbg;

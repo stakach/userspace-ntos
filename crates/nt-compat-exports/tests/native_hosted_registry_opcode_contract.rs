@@ -34,7 +34,7 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
             panic!("hosted registry operation {number} is shared by {previous} and {name}");
         }
     }
-    assert_eq!(by_number.len(), 19, "all hosted registry operations must be covered");
+    assert_eq!(by_number.len(), 20, "all hosted registry operations must be covered");
     for name in by_number.values() {
         assert!(
             [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE]
@@ -51,6 +51,8 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
         ("HOSTED_REGISTRY_OP_ENUMERATE_VALUE", BROKER),
         ("HOSTED_REGISTRY_OP_REGISTER_INTERFACE", BROKER),
         ("HOSTED_REGISTRY_OP_OPEN_INTERFACE_KEY", BROKER),
+        ("HOSTED_REGISTRY_OP_DELETE_KEY", BROKER),
+        ("HOSTED_REGISTRY_OP_DELETE_KEY", DEFERRED_VALUE),
     ] {
         assert!(source.contains(name), "{name} must reach its caller or broker branch");
     }

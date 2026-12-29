@@ -233,6 +233,7 @@ mod hosted_backend_pumps {pub(crate) use crate::ready_receive_identity;}
 mod hosted_driver_reinitialization {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod hosted_driver_pnp_notification {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod hosted_driver_fs_change {pub unsafe fn ready_identity()->Option<u64>{None}}
+mod hosted_driver_callback_object {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod hosted_volume_mount_request {pub unsafe fn ready_identity()->Option<u64>{None}}
 mod driver_launch {
     use super::*;

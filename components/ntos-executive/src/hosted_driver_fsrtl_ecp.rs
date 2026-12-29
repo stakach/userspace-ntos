@@ -136,7 +136,7 @@ unsafe extern "win64" fn initialize_lookaside(lookaside: u64, flags: u32, size: 
 }
 
 unsafe extern "win64" fn delete_lookaside(lookaside: u64, _flags: u32) {
-    s_ex_delete_npaged_lookaside_list(lookaside);
+    s_ex_delete_lookaside_list(lookaside);
 }
 
 /// The list's own allocate routine gives the block, and its free routine takes it back.
