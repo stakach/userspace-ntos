@@ -84,6 +84,7 @@ pub mod hosted_provider_child_route;
 mod completion_ack;
 mod completion_retirement;
 mod returned_completion;
+mod retired_backend;
 mod paging_read_timing;
 mod projection_allocation;
 mod hosted_attached_device_reference;
@@ -535,7 +536,9 @@ impl<P> IoManager<P> {
         if self.driver_has_device_references(id) || self.detached_irp_uses_driver(id) {
             return None;
         }
-        self.drivers.remove(id)
+        let record = self.drivers.remove(id)?;
+        self.retire_backend(record.backend);
+        Some(record)
     }
     pub fn driver_count(&self) -> usize {
         self.drivers.len()
