@@ -239,6 +239,18 @@ impl NativeImageStore {
         }
     }
 
+    pub(crate) fn tell_file_systems(
+        &mut self,
+        file_use: &'static nt_memory_manager::file_section_use::FileSectionUse,
+    ) {
+        self.authority.tell_file_systems(file_use);
+    }
+
+    /// The area and source of the image kept for `file`.
+    pub(crate) fn kept_area(&self, file: SectionFileIdentity) -> Option<ImageAreaId> {
+        self.sources.iter().find(|source| source.file == file).map(|source| source.area)
+    }
+
     pub(crate) fn reserve(
         &mut self,
         file: SectionFileIdentity,

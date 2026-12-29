@@ -702,6 +702,7 @@ unsafe fn install_writable_fs(mut fs: nt_fs::FileSystem, restored: bool) -> Resu
     let timestamps_initialized = fs.initialize_timestamps(nt_system_time_100ns());
     selftest(&mut fs);
     let provisioned = provision_missing_installed_sources(&mut fs)?;
+    fs.set_section_checks(crate::mapped_file_checks::writable_files());
     let slot = &mut *core::ptr::addr_of_mut!(EXEC_WRITABLE_FS);
     *slot = Some(fs);
     *core::ptr::addr_of_mut!(WRITABLE_MOUNT_ID) = Some(mount);
@@ -2800,6 +2801,11 @@ pub(crate) unsafe fn flush(file_id: u64) -> u32 {
 /// Capture file metadata, position and mode under the same writable-volume admission.
 pub(crate) unsafe fn file_object_information(file_id: u64) -> Result<nt_fs::FileObjectInformation, u32> {
     writable_fs()?.query_file_object_information(file_id)
+}
+
+/// The writable layer's own mount in section file identities.
+pub(crate) unsafe fn writable_mount_id() -> Option<nt_memory_manager::SectionMountId> {
+    *core::ptr::addr_of!(WRITABLE_MOUNT_ID)
 }
 
 pub(crate) unsafe fn section_backing(

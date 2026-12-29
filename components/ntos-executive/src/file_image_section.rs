@@ -65,6 +65,7 @@ pub(crate) unsafe fn submit_local_image_section(
             _ => return Err(nt_fs::STATUS_INVALID_HANDLE),
         };
         let identity = backing.file.ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+        handler.drop_outdated_image(identity);
         let mut image = handler
             .image_sections
             .reserve(identity)

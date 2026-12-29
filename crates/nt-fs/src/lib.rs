@@ -109,6 +109,7 @@ pub use file_mode::FileModeState;
 pub use flush::{extended_flush, file_flush_access_allowed};
 pub(crate) use fs::BasicInformationChange;
 pub use fs::{
+    admit_create_over_sections, admit_set_over_sections, FileSectionChecks,
     installed_file_open_action, layered_file_open_decision,
     parse_file_basic_information_attributes,
     parse_move_cluster_information, parse_set_file_name_information, parse_short_name_information,
@@ -131,7 +132,7 @@ pub use layered_set_information::*;
 pub use layered_watch::*;
 pub use layered_open::{
     join_layered_relative_name_into, LayeredOpenContextId, LayeredOpenRecord, LayeredOpenSource,
-    LayeredOpenTable, LAYERED_OPEN_NAME_CAP,
+    LayeredOpenTable, LAYERED_OPEN_NAME_CAP, OVERLAY_FILE_INDEX_BIT,
 };
 pub use notify::*;
 pub use partition::*;

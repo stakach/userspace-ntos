@@ -121,7 +121,14 @@ use nt_io_manager::{FileId, SetInformationControl, SetInformationParameters};
 enum IoParameters { SetInformation(SetInformationParameters) }
 struct IrpProjection { irp_id: u64, file_id: Option<FileId>, parameters: IoParameters }
 
+mod mapped_file_checks {
+    pub fn installed_files() {}
+}
+impl MountedBinding {
+    fn shadows_installed(&self) -> bool { self.installed_file_id.is_some() }
+}
 mod nt_fs {
+    pub fn admit_set_over_sections(_: (), _: u64, _: u32, _: &[u8]) -> Result<(), u32> { Ok(()) }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct LayeredOpenContextId(pub u64);
     impl LayeredOpenContextId { pub fn raw(self) -> u64 { self.0 } }
@@ -162,7 +169,7 @@ mod writable_fs {
 
 #[derive(Clone, Copy)]
 struct MountedBinding {
-    granted_access: u32, is_directory: bool, shadows_installed: bool,
+    granted_access: u32, is_directory: bool, installed_file_id: Option<u64>,
     overlay_open: bool, installed_open: Option<u32>,
     overlay_body: bool, context: nt_fs::LayeredOpenContextId,
 }
@@ -233,7 +240,7 @@ fn basic_set_has_no_effect_before_provider_owner_exists() {
         DispatchContext { system_buffer: &basic }, &irp,
         nt_fs::LayeredOpenContextId(77),
         MountedBinding { granted_access: 0x100100, is_directory: false,
-            shadows_installed: false, overlay_open: true, installed_open: None,
+            installed_file_id: None, overlay_open: true, installed_open: None,
             overlay_body: false, context: nt_fs::LayeredOpenContextId(77) },
         match irp.parameters { IoParameters::SetInformation(p) => p },
     );
@@ -248,7 +255,7 @@ fn basic_owner_stays_valid_during_boot_route_before_native_handoff() {
     let context = nt_fs::LayeredOpenContextId(77);
     let binding = MountedBinding {
         granted_access: 0x100100, is_directory: false,
-        shadows_installed: false, overlay_open: false, overlay_body: true,
+        installed_file_id: None, overlay_open: false, overlay_body: true,
         installed_open: None, context,
     };
     let mut bindings = vec![None; 77];

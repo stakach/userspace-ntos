@@ -406,6 +406,8 @@ pub struct GenericSectionTable {
     provider_view_allocation_failures: u64,
     page_growths: u64,
     page_allocation_failures: u64,
+    /// Where file systems see which files are mapped.
+    pub(crate) file_use: Option<&'static crate::file_section_use::FileSectionUse>,
 }
 
 impl GenericSectionTable {
@@ -435,6 +437,7 @@ impl GenericSectionTable {
             provider_view_allocation_failures: 0,
             page_growths: 0,
             page_allocation_failures: 0,
+            file_use: None,
         }
     }
 
@@ -548,6 +551,7 @@ impl GenericSectionTable {
         if size == 0 || !backing.is_live() {
             return None;
         }
+        self.drop_cut_pages();
         match backing.kind {
             GENERIC_SECTION_BACKING_ANON
                 if backing.file.is_none()
@@ -591,6 +595,9 @@ impl GenericSectionTable {
         let existing = self.matching_control_area(backing);
         if existing.is_none() {
             self.control_areas.try_reserve(1).ok()?;
+            if backing.file.is_some() && self.file_use.is_some_and(|file_use| !file_use.reserve()) {
+                return None;
+            }
         }
         let area_id = existing.map_or(generation, |index| self.control_areas[index].id);
         let section = GenericSection {
@@ -640,6 +647,7 @@ impl GenericSectionTable {
                 self.control_areas.push(area);
             }
         }
+        self.publish_mapped_extent(backing.file);
         Some(index)
     }
 
@@ -684,6 +692,7 @@ impl GenericSectionTable {
         }
         self.provider_views.retain(|view| view.section.index != index);
         self.provider_client_aliases.retain(|alias| alias.source.section.index != index);
+        self.publish_mapped_extent(self.sections.get(index).and_then(|section| section.backing.file));
         // Keep source frames and backing until the mechanism acknowledges their release.
     }
 

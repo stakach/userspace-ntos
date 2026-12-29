@@ -51,11 +51,13 @@ pub enum LayeredOpenSource {
     },
 }
 
+/// Set in the file index of a file of the writable layer.
+pub const OVERLAY_FILE_INDEX_BIT: u64 = 1 << 63;
+
 impl LayeredOpenSource {
     /// Keep installed and overlay file indexes distinct within one mounted volume.
     pub fn file_internal_index(self, metadata_file_id: u64) -> Result<u64, u32> {
-        const OVERLAY_BIT: u64 = 1 << 63;
-        if metadata_file_id & OVERLAY_BIT != 0 {
+        if metadata_file_id & OVERLAY_FILE_INDEX_BIT != 0 {
             return Err(STATUS_DATA_ERROR);
         }
         match self {
@@ -64,7 +66,7 @@ impl LayeredOpenSource {
             }
             Self::Overlay { .. } if metadata_file_id != 0 => {
                 // The retained overlay id is an open handle; metadata carries the stable node id.
-                Ok(OVERLAY_BIT | metadata_file_id)
+                Ok(OVERLAY_FILE_INDEX_BIT | metadata_file_id)
             }
             _ => Err(STATUS_DATA_ERROR),
         }
