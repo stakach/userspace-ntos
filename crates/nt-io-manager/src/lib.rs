@@ -31,6 +31,7 @@ mod completion_boost;
 pub use completion_boost::CompletionBoosts;
 mod completion_unwind;
 mod device;
+pub mod create_remount;
 pub mod dos_drive;
 pub mod device_queue;
 pub mod start_io;
