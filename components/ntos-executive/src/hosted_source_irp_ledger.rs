@@ -429,12 +429,6 @@ pub(super) fn capture_scsi_children(
         let mdl_slice = unsafe { core::slice::from_raw_parts(
             mdl_exec as *const u8, nt_mdl::MDL_SIZE,
         ) };
-        let mdl_count = u32::from_le_bytes(
-            mdl_slice[nt_mdl::MDL_OFF_BYTE_COUNT as usize
-                ..nt_mdl::MDL_OFF_BYTE_COUNT as usize + 4].try_into().ok()?,
-        );
-        diagnostic.stage = b"mdl-count";
-        if mdl_count < transfer_length { return None; }
         diagnostic.stage = b"data-owner";
         let (data_identity, data_stack, data) = if let Some(data_allocation) = unsafe {
             pool_range_identity_unlocked(inst, data_address, u64::from(transfer_length))
@@ -950,18 +944,21 @@ unsafe fn memory_identity_matches_unlocked(
     }
 }
 
+/// The locked MDL at `mdl` and the address it describes. It may describe more than `transfer`
+/// bytes: a driver can send a part of its buffer, and the request says how much.
 unsafe fn mdl_identity_unlocked(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
     mdl: u64,
-    expected_length: u32,
+    transfer: u32,
 ) -> Option<(SourceMdlAllocationIdentity, u64)> {
     let pool = exact_pool_identity_unlocked(inst, mdl, nt_mdl::MDL_SIZE as u64)?;
     let key = hosted_mdl_key(domain, mdl)?;
     hosted_mdl_registration::adopt_built_unlocked(inst, key).ok()?;
     let registry = hosted_mdl_registry_mut();
     let id = registry.id_for(key)?;
-    if registry.byte_count(id) != Some(expected_length) || !registry.is_locked(id) {
+    let described = registry.byte_count(id)?;
+    if described < transfer || !registry.is_locked(id) {
         return None;
     }
     let virtual_address = registry.virtual_address(id)?;
@@ -972,9 +969,9 @@ unsafe fn mdl_identity_unlocked(
     let raw_offset = read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32);
     let raw_size = read_unaligned((mdl_exec + nt_mdl::MDL_OFF_SIZE) as *const i16);
     let partial = raw_flags & nt_mdl::MDL_PARTIAL != 0;
-    if nt_mdl::mdl_allocation_size(virtual_address, expected_length)
+    if nt_mdl::mdl_allocation_size(virtual_address, described)
         .is_none_or(|required| raw_size < required as i16 || pool.capacity < raw_size as u64)
-        || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != expected_length
+        || read_unaligned((mdl_exec + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32) != described
         || (if partial {
             !registry.is_partial_key(key)
                 || registry.allocated_bytes_for_key(key) != Some(raw_size as u16)

@@ -38,7 +38,7 @@ fn actual_native_source_pool_bounds_and_fallback_behavior() {
         function_between(
             ledger,
             "unsafe fn memory_identity_matches_unlocked(",
-            "\nunsafe fn mdl_identity_unlocked(",
+            "\n/// The locked MDL at `mdl`",
         ),
         function_between(
             driver,

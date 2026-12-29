@@ -650,9 +650,10 @@ impl Work {
             completion.device_id,
             self.source.lower_device_registration().device_id().raw()
         );
+        // The request keeps its requestor; any thread of the driver may pass it on.
         assert_eq!(
-            completion.requestor_tid,
-            u64::from(self.caller.original_thread().thread_id())
+            Some(completion.requestor_tid),
+            io_manager_mut().irp(self.outer_irp).map(|outer| outer.requestor_tid)
         );
         assert_eq!(completion.major, self.source.major());
         if matches!(
