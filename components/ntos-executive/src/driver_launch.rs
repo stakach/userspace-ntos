@@ -47678,13 +47678,8 @@ pub(crate) unsafe fn completed_device_irp_exact(
     expected_major: u8,
     expected_file: Option<FileId>,
 ) -> Option<HostedCompletedDeviceControlIrp> {
-    if !matches!(expected_major,
-        nt_io_abi::major::IRP_MJ_READ
-            | nt_io_abi::major::IRP_MJ_DEVICE_CONTROL
-            | nt_io_abi::major::IRP_MJ_INTERNAL_DEVICE_CONTROL
-            | nt_io_abi::major::IRP_MJ_SHUTDOWN
-            | nt_io_abi::major::IRP_MJ_POWER)
-    { return None; }
+    // A create also answers with the File it opened, which this record cannot carry.
+    if nt_io_abi::major::is_create_major(expected_major) { return None; }
     let completion = completed_irp_snapshot_exact(irp_id)?;
     if completion.file_id != expected_file || completion.major != expected_major { return None; }
     Some(HostedCompletedDeviceControlIrp {
