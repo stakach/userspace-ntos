@@ -138,7 +138,7 @@ impl ProcessPriorityByClassPlan {
 }
 
 impl crate::NtThread {
-    fn scheduling_state(&self) -> ThreadSchedulingState {
+    pub(crate) fn scheduling_state(&self) -> ThreadSchedulingState {
         ThreadSchedulingState {
             base_priority: self.base_priority,
             priority: self.priority,
