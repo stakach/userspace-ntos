@@ -1140,9 +1140,17 @@ static void process_class(const char *name, uint8_t priority_class)
 }
 static void priority_case(void)
 {
-    uint32_t no_boost = 1;
+    uint32_t no_boost = 1, boost_off = 0, processor = 64; /* MAXIMUM_PROCESSORS only asks */
     status("priority-boost-off", NtSetInformationThread(CURRENT_THREAD, 14, &no_boost,
            sizeof(no_boost)), SUCCESS);
+    status("priority-boost-query", NtQueryInformationThread(CURRENT_THREAD, 14, &boost_off,
+           sizeof(boost_off), 0), SUCCESS);
+    eq("priority-boost-query", "disabled", boost_off, 1);
+    status("priority-ideal-ask", NtSetInformationThread(CURRENT_THREAD, 13, &processor,
+           sizeof(processor)), SUCCESS); /* the previous one: 0 */
+    processor = 65;
+    status("priority-ideal-refuse", NtSetInformationThread(CURRENT_THREAD, 13, &processor,
+           sizeof(processor)), (NTSTATUS)0xc000000du);
     process_class("priority-normal", 2); thread_base("priority-zero", 0, SUCCESS);
     priority_state("priority-start", 8, 0, 8);
     thread_base("priority-raise", 2, SUCCESS); priority_state("priority-raised", 8, 2, 10);

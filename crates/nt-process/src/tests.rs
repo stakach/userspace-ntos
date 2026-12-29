@@ -1348,13 +1348,11 @@ fn thread_query_classes_use_access_checked_state_and_real_times() {
     let plan = pm.prepare_thread_priority(target, 12).unwrap();
     pm.commit_kernel_thread_priority(plan).unwrap();
     pm.set_thread_affinity_mask(target, 1).unwrap();
-    pm.set_thread_ideal_processor(target, 1).unwrap();
     let basic = pm.query_thread_basic(pid, current, handle as u64).unwrap();
     assert_eq!(basic.priority, 12);
     // `THREAD_BASIC_INFORMATION.BasePriority` is the increment, as the caller set it.
     assert_eq!(basic.base_priority, 2);
     assert_eq!(basic.affinity_mask, 1);
-    assert_eq!(pm.thread_ideal_processor(target), Some(1));
     assert_eq!(
         pm.prepare_thread_priority(target, HIGH_PRIORITY + 1).err(),
         Some(STATUS_INVALID_PARAMETER)

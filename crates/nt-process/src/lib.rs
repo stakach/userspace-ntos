@@ -47,6 +47,8 @@ mod thread_boost;
 mod thread_quantum;
 pub use thread_boost::WakeBoost;
 mod native_thread_priority;
+mod thread_set_information;
+pub use thread_set_information::thread_set_information_length;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
 mod duplicate_source;
@@ -2893,19 +2895,6 @@ impl ProcessManager {
         }
         let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
         thread.affinity_mask = affinity;
-        Ok(())
-    }
-
-    pub fn set_thread_ideal_processor(
-        &mut self,
-        tid: ThreadId,
-        ideal_processor: u64,
-    ) -> Result<(), u32> {
-        if ideal_processor > MAXIMUM_PROCESSORS {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
-        thread.ideal_processor = ideal_processor;
         Ok(())
     }
 

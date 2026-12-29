@@ -54,6 +54,8 @@ pub(crate) unsafe fn stage_registry_boot_driver_sources(
 ) -> Option<PreloadReceipt> {
     hosted_driver_preload::stage_registry_boot_sources(fs, generation)
 }
+#[path = "hosted_dpc_fence.rs"]
+mod hosted_dpc_fence;
 #[path = "hosted_dxg_registration.rs"]
 mod hosted_dxg_registration;
 #[path = "hosted_ndis_send_shadow.rs"]
@@ -18351,45 +18353,6 @@ fn trace_connect_dpc_probe(stage: u64, first: u64, second: u64, third: u64) {
 }
 
 /// Run a due, paced DPC pass. Self-requeued work retains its wake for a later scheduler boundary.
-static DPC_HELD_LOCK_DEFERRALS: AtomicU64 = AtomicU64::new(0);
-
-/// #423: whether a DPC of this hosted domain may start now. While the root runs, a spin lock a
-/// domain holds belongs to a lane stopped mid critical section (typically in a root call), and
-/// the DPC could only spin on it. The DPC runs in its own domain, in every class domain bound to
-/// it (i8042prt's DPC runs mouclass's ClassCallback) and in every driver it calls back (ndis.sys's
-/// DPC runs a miniport's HandleInterrupt), so all of them must hold none. Each instance's ordinary
-/// bank counts its domain's held hosted spin locks. A refusal leaves the DPC queued for the next
-/// pass.
-pub(super) unsafe fn hosted_domain_dpc_may_start(domain_id: u64, domain_cookie: u64) -> bool {
-    let Some(instances) = driver_instances() else { return true };
-    let port = HostedDomainIdentity {
-        domain_id: nt_io_manager::HostedDomainId(domain_id),
-        cookie: domain_cookie,
-    };
-    let held = instances.iter().filter(|inst| inst.exec_shared_va != 0).filter_map(|inst| {
-        let count = read_volatile((inst.exec_shared_va + SH_HOSTED_SPIN_LOCKS_HELD) as *const u64);
-        instance_domain_identity(*inst).map(|domain| (domain, count))
-    });
-    let enters = |domain| {
-        hosted_class_callback_thunk::class_domains_entered_by(port).any(|class| class == domain)
-            || hosted_provider_calls_back_into(port, domain)
-    };
-    let Some((holder, held)) = nt_kernel_exec::hosted_spin_wait::dpc_fence(port, enters, held)
-    else {
-        return true;
-    };
-    let sample = DPC_HELD_LOCK_DEFERRALS.fetch_add(1, Ordering::Relaxed) + 1;
-    if sample <= 16 || sample.is_power_of_two() {
-        print_str(b"[hosted-dpc] deferred while a reachable domain holds a spin lock sample/domain/holder-domain/held=");
-        for value in [sample, domain_id, holder.domain_id.0, held] {
-            print_str(b"/");
-            print_hex_u64(value);
-        }
-        print_str(b"\n");
-    }
-    false
-}
-
 pub(crate) unsafe fn drain_hosted_driver_dpcs() -> u64 {
     hosted_dpc_scheduler::run()
 }

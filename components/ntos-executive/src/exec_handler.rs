@@ -14957,18 +14957,6 @@ impl ExecNtHandler {
         }
     }
 
-    pub(crate) fn thread_set_length(information_class: u32) -> Result<usize, u32> {
-        match information_class {
-            2 | 3 | 10 => Ok(4),
-            4 | 13 => Ok(8),
-            9 | 14 => Ok(8),
-            17 => Ok(0),
-            18 => Ok(4),
-            38 => Ok(0x10),
-            _ => Err(nt_process::STATUS_INVALID_INFO_CLASS),
-        }
-    }
-
     /// Admit the target ETHREAD's actual SC placement before changing its Ps affinity mask.
     /// A dormant thread has no physical owner yet; a live or unsettled runtime must never be
     /// treated as dormant merely because its placement cannot currently be queried.
@@ -15048,21 +15036,22 @@ impl ExecNtHandler {
                 .and_then(|()| self.pm.set_thread_affinity_mask(tid, value)),
             9 => self.pm.set_thread_win32_start_address(tid, value),
             13 => {
-                let update = self.pm.set_thread_ideal_processor(tid, value);
-                if update.is_ok() {
-                    if let Some(teb) = self.pm.thread_teb(tid).filter(|teb| *teb != 0) {
-                        let ideal = [value as u8];
-                        if unsafe {
-                            !self.xas_try_write_buf(
-                                teb + nt_ntdll_layout::TEB_IDEAL_PROCESSOR_OFFSET,
-                                &ideal,
-                            )
-                        } {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
+                let previous = match self.pm.set_thread_ideal_processor(tid, value) {
+                    Ok(previous) => previous,
+                    Err(status) => return status,
+                };
+                if let Some(teb) = self.pm.thread_teb(tid).filter(|teb| *teb != 0) {
+                    let ideal = [self.pm.thread_ideal_processor(tid).unwrap_or(0) as u8];
+                    if unsafe {
+                        !self.xas_try_write_buf(
+                            teb + nt_ntdll_layout::TEB_IDEAL_PROCESSOR_OFFSET,
+                            &ideal,
+                        )
+                    } {
+                        return STATUS_ACCESS_VIOLATION;
                     }
                 }
-                update
+                return previous;
             }
             14 => self.pm.set_thread_disable_boost(tid, value != 0),
             17 => self.pm.set_thread_hide_from_debugger(tid),
@@ -37194,7 +37183,7 @@ impl ExecNtHandler {
                 if information_class == 38 {
                     return self.nt_set_thread_name(args[0], args[2], nt_ulong_arg(args[3]));
                 }
-                let expected = match Self::thread_set_length(information_class) {
+                let expected = match nt_process::thread_set_information_length(information_class) {
                     Ok(length) => length,
                     Err(status) => return status,
                 };
