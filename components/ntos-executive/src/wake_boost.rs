@@ -42,6 +42,16 @@ pub(crate) unsafe fn apply(handler: &mut ExecNtHandler, tid: u64, boost: WakeBoo
     }
 }
 
+/// A request of `tid` completed with `increment`. Its APC boosts a thread that waits, for the
+/// request or for anything else, and leaves one that runs alone.
+pub(crate) unsafe fn apply_if_waiting(handler: &mut ExecNtHandler, tid: u64, increment: u8) {
+    let waits = ThreadId::try_from(tid).ok().and_then(|id| handler.pm.thread(id))
+        .is_some_and(|thread| thread.state == ThreadState::Waiting);
+    if waits {
+        apply(handler, tid, WakeBoost::Increment(increment));
+    }
+}
+
 /// Charge time to a thread. When its quantum ends, the thread is one level lower if it was
 /// boosted, and goes behind its peers: the kernel puts a thread there whose priority is set.
 pub(crate) unsafe fn charge(handler: &mut ExecNtHandler, tid: u64, tcb: u64, elapsed_100ns: u64) {
