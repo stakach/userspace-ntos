@@ -87,13 +87,14 @@ fn checked_stack_range(base: u64, bytes: u64, pointer: u64, length: u64, alignme
     .then_some(pointer - base)
 }
 
+/// The stack of the thread behind `route` that holds the range. The caller has already matched the
+/// route's current reply: a thread gets another one after a wait.
 unsafe fn resolve_stack(
     instance: usize,
     inst: DriverInstance,
     physical: runtime::PhysicalSource,
     domain: HostedDomainIdentity,
     route: PeerRoute,
-    reply: u64,
     pointer: u64,
     length: u64,
     alignment: u64,
@@ -148,7 +149,6 @@ unsafe fn resolve_stack(
                         && row.tcb == physical.tcb
                         && row.pml4 == physical.pml4
                         && row.ingress_route == Some(route)
-                        && row.reply_cap == reply
                 });
             let worker = matching.next()?;
             if matching.next().is_some() || !hosted_thread_resources::stack_live(worker) {
@@ -218,7 +218,7 @@ pub(crate) unsafe fn capture(
         return None;
     }
 
-    let (owner, range, exec_va) = resolve_stack(instance, inst, physical, domain, route, reply, pointer, 16, 8)?;
+    let (owner, range, exec_va) = resolve_stack(instance, inst, physical, domain, route, pointer, 16, 8)?;
     let _durable = crate::allocator::enter_durable();
     let leases = &mut *core::ptr::addr_of_mut!(LEASES);
     leases.try_reserve(1).ok()?;
@@ -278,7 +278,7 @@ pub(crate) unsafe fn capture_scsi(
         || inst.pml4 != physical.pml4
     { return None; }
     let (owner, range, exec_va) = resolve_stack(
-        instance, inst, physical, domain, route, reply, pointer, 0x58, 8,
+        instance, inst, physical, domain, route, pointer, 0x58, 8,
     )?;
     let _durable = crate::allocator::enter_durable();
     let leases = &mut *core::ptr::addr_of_mut!(LEASES);
@@ -339,7 +339,7 @@ pub(crate) unsafe fn capture_scsi_data(
         || inst.pml4 != physical.pml4
     { return None; }
     let (owner, range, exec_va) = resolve_stack(
-        instance, inst, physical, domain, route, reply, pointer, u64::from(length), 1,
+        instance, inst, physical, domain, route, pointer, u64::from(length), 1,
     )?;
     let _durable = crate::allocator::enter_durable();
     let mut snapshot = Vec::new();

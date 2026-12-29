@@ -34,7 +34,8 @@ pub struct ScsiSourceChildren {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScsiSrbSource {
-    Pool(SourcePoolAllocationIdentity),
+    /// A driver may keep its request block inside a larger allocation of its own.
+    Pool { allocation: SourcePoolAllocationIdentity, component_address: u64 },
     Stack { range: ConnectStackRange, component_address: u64 },
 }
 
@@ -366,7 +367,7 @@ impl ScsiSourceRetentionLedger {
                 _ => None,
             };
             let srb = match children.srb {
-                ScsiSrbSource::Pool(srb) => Some(srb),
+                ScsiSrbSource::Pool { allocation, .. } => Some(allocation),
                 ScsiSrbSource::Stack { .. } => None,
             };
             children.source.owner == owner
@@ -460,7 +461,16 @@ fn valid(children: ScsiSourceChildren) -> bool {
         && route.relation_generation != 0
         && route.provider_pdo != 0;
     let srb_valid = match srb {
-        ScsiSrbSource::Pool(srb) => srb.component_address != 0 && srb.capacity >= 0x58 && srb.pool_generation != 0,
+        ScsiSrbSource::Pool { allocation, component_address } => {
+            allocation.component_address != 0
+                && allocation.pool_generation != 0
+                && component_address & 7 == 0
+                && component_address >= allocation.component_address
+                && component_address.checked_add(SRB_BYTES).is_some_and(|end| {
+                    allocation.component_address.checked_add(allocation.capacity)
+                        .is_some_and(|allocation_end| end <= allocation_end)
+                })
+        }
         ScsiSrbSource::Stack { range, component_address } => {
             range.domain == source.domain
                 && range.thread != 0
@@ -548,23 +558,26 @@ fn valid(children: ScsiSourceChildren) -> bool {
         }),
         _ => false,
     };
-    let stack_children_disjoint = match (srb, children.data, children.data_stack) {
-        (
-            ScsiSrbSource::Stack { range: srb_range, component_address: srb_address },
-            Some(SourceMemoryIdentity::MappedRange { component_address: data_address, bytes, .. }),
-            Some(data_range),
-        ) if srb_range.domain == data_range.domain
-            && srb_range.thread == data_range.thread
-            && srb_range.generation == data_range.generation => {
-                srb_address.checked_add(0x58).is_some_and(|srb_end| {
-                    data_address.checked_add(bytes).is_some_and(|data_end| {
-                        srb_end <= data_address || data_end <= srb_address
-                    })
-                })
-            }
-        _ => true,
-    };
-    source_valid && route_valid && srb_valid && sense_valid && data_valid && stack_children_disjoint
+    // Copyback writes the buffers and then the request block. All of them are addresses in the
+    // source's own address space.
+    let (ScsiSrbSource::Pool { component_address: srb_address, .. }
+        | ScsiSrbSource::Stack { component_address: srb_address, .. }) = srb;
+    let children_disjoint = [children.sense, children.data].into_iter().flatten().all(|memory| {
+        let (SourceMemoryIdentity::Pool { component_address, bytes, .. }
+            | SourceMemoryIdentity::MappedRange { component_address, bytes, .. }) = memory;
+        disjoint((srb_address, SRB_BYTES), (component_address, bytes))
+    });
+    source_valid && route_valid && srb_valid && sense_valid && data_valid && children_disjoint
+}
+
+/// The size of a legacy `SCSI_REQUEST_BLOCK`.
+const SRB_BYTES: u64 = 0x58;
+
+fn disjoint((first, first_bytes): (u64, u64), (second, second_bytes): (u64, u64)) -> bool {
+    match (first.checked_add(first_bytes), second.checked_add(second_bytes)) {
+        (Some(first_end), Some(second_end)) => first_end <= second || second_end <= first,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -599,11 +612,14 @@ mod tests {
                 relation_generation: 7,
                 provider_pdo: 0x9000,
             },
-            srb: ScsiSrbSource::Pool(SourcePoolAllocationIdentity {
+            srb: ScsiSrbSource::Pool {
+                allocation: SourcePoolAllocationIdentity {
+                    component_address: 0x2000,
+                    capacity: 0x58,
+                    pool_generation: 5,
+                },
                 component_address: 0x2000,
-                capacity: 0x58,
-                pool_generation: 5,
-            }),
+            },
             sense: Some(SourceMemoryIdentity::Pool {
                 allocation: SourcePoolAllocationIdentity {
                     component_address: 0x5000,
@@ -639,7 +655,7 @@ mod tests {
     /// The pool block of `children` that starts at `address`.
     fn block(children: ScsiSourceChildren, address: u64) -> SourcePoolAllocationIdentity {
         let mut blocks = Vec::new();
-        if let ScsiSrbSource::Pool(srb) = children.srb { blocks.push(srb); }
+        if let ScsiSrbSource::Pool { allocation, .. } = children.srb { blocks.push(allocation); }
         for memory in [children.sense, children.data] {
             if let Some(SourceMemoryIdentity::Pool { allocation, .. }) = memory {
                 blocks.push(allocation);
@@ -664,6 +680,36 @@ mod tests {
             };
             assert!(!ledger.protects_pool(children.source.owner, children.source.domain, later));
         }
+    }
+
+    /// Run 52517814641: cdrom keeps its request block, sense data and buffer in one allocation.
+    #[test]
+    fn a_request_block_may_be_part_of_a_larger_allocation() {
+        let context = SourcePoolAllocationIdentity {
+            component_address: 0x2000, capacity: 0x400, pool_generation: 5,
+        };
+        let part = |component_address, bytes| SourceMemoryIdentity::Pool {
+            allocation: context, component_address, bytes,
+        };
+        let with = |component_address| ScsiSourceChildren {
+            srb: ScsiSrbSource::Pool { allocation: context, component_address },
+            sense: Some(part(0x2100, 0x20)),
+            data: Some(part(0x2200, 0x200)),
+            ..fixture()
+        };
+        let retain = |children| ScsiSourceRetentionLedger::new().retain(children);
+
+        for address in [0x2000, 0x20a8, 0x2120, 0x21a8] {
+            retain(with(address)).unwrap();
+        }
+        // Outside the allocation, not aligned, over the sense data, over the buffer.
+        for address in [0x1ff8, 0x23b0, 0x2004, 0x20b0, 0x2118, 0x21b0, 0x23a8] {
+            assert_eq!(retain(with(address)), Err(ScsiSourceRetentionError::Invalid), "{address:x}");
+        }
+        let mut ledger = ScsiSourceRetentionLedger::new();
+        let children = with(0x20a8);
+        ledger.retain(children).unwrap();
+        assert!(ledger.protects_pool(children.source.owner, children.source.domain, context));
     }
 
     #[test]
@@ -974,8 +1020,8 @@ mod tests {
         ledger.retain(children).unwrap();
         ledger.enter(children, irp).unwrap();
         let mut stale = children;
-        if let ScsiSrbSource::Pool(srb) = &mut stale.srb {
-            srb.pool_generation += 1;
+        if let ScsiSrbSource::Pool { allocation, .. } = &mut stale.srb {
+            allocation.pool_generation += 1;
         }
         assert_eq!(
             ledger.terminal(stale, irp),

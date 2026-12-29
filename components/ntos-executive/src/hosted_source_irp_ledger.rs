@@ -340,15 +340,17 @@ pub(super) fn capture_scsi_children(
         SourceIrpForwardIdentity::new(ticket, source)?, use_ticket,
     )?;
     diagnostic.stage = b"srb-owner";
-    let (srb_identity, srb_bytes, stack_lease) = if let Some(pool) = unsafe {
-        exact_pool_identity_unlocked(inst, srb_address, WDM_X64_LEGACY_SRB_SIZE as u64)
+    let (srb_identity, srb_bytes, stack_lease) = if let Some(allocation) = unsafe {
+        pool_range_identity_unlocked(inst, srb_address, WDM_X64_LEGACY_SRB_SIZE as u64)
     } {
         let srb_exec = inst.exec_pool_va.checked_add(srb_address.checked_sub(FSD_POOL_VADDR)?)?;
         let mut bytes = [0u8; WDM_X64_LEGACY_SRB_SIZE];
         bytes.copy_from_slice(unsafe { core::slice::from_raw_parts(
             srb_exec as *const u8, WDM_X64_LEGACY_SRB_SIZE,
         ) });
-        (nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool), bytes, None)
+        (nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool {
+            allocation, component_address: srb_address,
+        }, bytes, None)
     } else {
         let (lease, range, bytes) = unsafe {
             hosted_source_stack_lease::capture_scsi(channel, reply, source_identity, srb_address)?
@@ -539,9 +541,8 @@ pub(super) fn scsi_children_match_current(
     if let Some(source) = observed.as_mut() { source.owner = children.source.owner; }
     observed == Some(children.source)
         && match children.srb {
-            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) => unsafe {
-                exact_pool_identity_unlocked(inst, pool.component_address, 0x58) == Some(pool)
-            },
+            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { allocation, component_address } =>
+                unsafe { srb_pool_matches_unlocked(inst, allocation, component_address) },
             nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { range, component_address } =>
                 stack_lease.is_some_and(|lease| unsafe {
                     hosted_source_stack_lease::scsi_matches(
@@ -636,9 +637,8 @@ pub(super) fn scsi_children_match_after_callback(
         return false;
     }
     if !(deferred_free_requested || match children.srb {
-                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) => unsafe {
-                    exact_pool_identity_unlocked(inst, pool.component_address, 0x58) == Some(pool)
-                },
+                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { allocation, component_address } =>
+                    unsafe { srb_pool_matches_unlocked(inst, allocation, component_address) },
                 nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { .. } => true,
             }) {
         trace_scsi_after_callback_refusal(8, children);
@@ -670,7 +670,7 @@ pub(super) fn scsi_children_match_after_callback(
         return false;
     }
     if !(match children.srb {
-            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(_) => true,
+            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { .. } => true,
             nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { range, component_address } =>
                 stack_lease.is_some_and(|lease| unsafe {
                     hosted_source_stack_lease::scsi_matches(
@@ -799,6 +799,14 @@ pub(super) unsafe fn exact_pool_identity_unlocked(
 ) -> Option<SourcePoolAllocationIdentity> {
     let identity = pool_range_identity_unlocked(inst, component_address, bytes)?;
     (identity.component_address == component_address).then_some(identity)
+}
+
+/// Whether a request block is still in the allocation it was captured from.
+unsafe fn srb_pool_matches_unlocked(
+    inst: DriverInstance, allocation: SourcePoolAllocationIdentity, component_address: u64,
+) -> bool {
+    pool_range_identity_unlocked(inst, component_address, WDM_X64_LEGACY_SRB_SIZE as u64)
+        == Some(allocation)
 }
 
 /// An older SCSI use retains physical storage while IoReuseIrp can rewrite

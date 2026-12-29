@@ -195,8 +195,8 @@ impl CapturedSourceScsi {
             || data_address.is_some_and(|address| !memory.contains(address, data.len()))
             || sense_address.is_some_and(|address| !memory.contains(address, sense.len()))
             || match self.children.srb {
-                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) =>
-                    !memory.contains(pool.component_address, merged.len()),
+                nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { component_address, .. } =>
+                    !memory.contains(component_address, merged.len()),
                 nt_io_manager::scsi_source_retention::ScsiSrbSource::Stack { range, component_address } =>
                     !self.stack_lease.is_some_and(|lease| hosted_source_stack_lease::scsi_can_write(
                         lease, self.scsi_identity(), range, component_address,
@@ -220,8 +220,8 @@ impl CapturedSourceScsi {
             }
         }
         match self.children.srb {
-            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool(pool) => {
-                memory.write(pool.component_address, &merged)
+            nt_io_manager::scsi_source_retention::ScsiSrbSource::Pool { component_address, .. } => {
+                memory.write(component_address, &merged)
                     .then_some(())
                     .ok_or(CaptureError::InvalidSource)
             }
