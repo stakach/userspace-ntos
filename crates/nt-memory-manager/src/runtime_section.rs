@@ -551,6 +551,7 @@ impl GenericSectionTable {
         if size == 0 || !backing.is_live() {
             return None;
         }
+        self.drop_cut_pages();
         match backing.kind {
             GENERIC_SECTION_BACKING_ANON
                 if backing.file.is_none()
@@ -691,6 +692,7 @@ impl GenericSectionTable {
         }
         self.provider_views.retain(|view| view.section.index != index);
         self.provider_client_aliases.retain(|alias| alias.source.section.index != index);
+        self.publish_mapped_extent(self.sections.get(index).and_then(|section| section.backing.file));
         // Keep source frames and backing until the mechanism acknowledges their release.
     }
 

@@ -62,10 +62,12 @@ fn a_mapped_data_file_keeps_its_mapped_size() {
     assert!(table.release_handle(sibling));
     assert_eq!(table.drain_retired(&mut Retire), Ok(()));
     assert!(!uses.can_be_truncated(file, 0x1800));
+    // Only users count. The pages may still have to be written to the file.
     assert!(table.release_handle(index));
-    assert_eq!(table.drain_retired(&mut Retire), Ok(()));
     assert!(uses.can_be_truncated(file, 0));
     assert!(uses.flush_image(file, FlushFor::Delete));
+    assert_eq!(table.drain_retired(&mut Retire), Ok(()));
+    assert!(uses.can_be_truncated(file, 0));
 }
 
 #[test]
@@ -104,4 +106,39 @@ fn an_image_in_use_stops_changes_and_a_kept_one_is_outdated() {
     table.flush_for_write(file, &mut Purge).unwrap();
     assert!(!uses.image_outdated(file));
     assert!(matches!(table.acquire(file), Ok(ImageAcquire::Create(_))));
+}
+
+#[test]
+fn pages_past_a_cut_are_not_written_any_more() {
+    let (file, _) = files();
+    let uses = shared();
+    let mut table = GenericSectionTable::new();
+    table.tell_file_systems(uses);
+    let map = |table: &mut GenericSectionTable, lease: u64, frame: u64| {
+        let lease = crate::RoutedSectionLease::new(lease).unwrap();
+        let backing = GenericSectionBacking::routed(lease, file, 0x2000);
+        let index = table.create(2, 0x40, 0x2000, 4, 0x0800_0000, backing).unwrap();
+        for page in 0..2 {
+            assert!(table.set_page_frame(index, page, frame + page));
+            assert!(table.mark_page_dirty(index, page));
+        }
+        assert!(table.release_handle(index));
+    };
+    map(&mut table, 11, 100);
+    assert!(uses.can_be_truncated(file, 0x1000));
+    // The file may have grown again, with other contents, before the page writer comes along.
+    assert!(uses.can_be_truncated(file, 0x3000));
+    let write = table.next_unmapped_page_write().unwrap();
+    assert_eq!(write.ticket.page_index, 0);
+    let write = table.begin_page_write(write.via, write.ticket).unwrap();
+    assert!(table.finish_page_write(write, crate::writeback::PageWriteOutcome::Written));
+    assert_eq!(table.next_unmapped_page_write(), None);
+    assert_eq!(table.drain_retired(&mut Retire), Ok(()));
+
+    // A cut is over once it was followed: it takes nothing from a later section.
+    map(&mut table, 12, 200);
+    assert!(uses.can_be_truncated(file, 0));
+    map(&mut table, 13, 300);
+    let write = table.next_unmapped_page_write().unwrap();
+    assert_eq!((write.ticket.frame, write.ticket.page_index), (300, 0));
 }

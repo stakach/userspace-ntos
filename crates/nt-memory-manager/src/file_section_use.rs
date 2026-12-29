@@ -28,6 +28,10 @@ struct Row {
     file: SectionFileIdentity,
     /// Size of the data segment while a user section of it lives.
     data_extent: Option<u64>,
+    /// The table still holds pages of the file, perhaps only to write them.
+    data_kept: bool,
+    /// The file was cut to this size, and the table has not dropped the pages past it yet.
+    cut: Option<u64>,
     image: ImageUse,
     /// The file may have changed since the kept image was read.
     image_outdated: bool,
@@ -56,17 +60,33 @@ impl FileSectionUse {
     fn update(&self, file: SectionFileIdentity, change: impl FnOnce(&mut Row)) {
         let mut rows = self.rows.borrow_mut();
         let index = rows.iter().position(|row| row.file == file).unwrap_or_else(|| {
-            rows.push(Row { file, data_extent: None, image: ImageUse::None, image_outdated: false });
+            rows.push(Row {
+                file,
+                data_extent: None,
+                data_kept: false,
+                cut: None,
+                image: ImageUse::None,
+                image_outdated: false,
+            });
             rows.len() - 1
         });
         change(&mut rows[index]);
-        if rows[index].data_extent.is_none() && rows[index].image == ImageUse::None {
+        if !rows[index].data_kept && rows[index].image == ImageUse::None {
             rows.swap_remove(index);
         }
     }
 
-    pub(crate) fn set_data(&self, file: SectionFileIdentity, extent: Option<u64>) {
-        self.update(file, |row| row.data_extent = extent);
+    pub(crate) fn set_data(&self, file: SectionFileIdentity, extent: Option<u64>, kept: bool) {
+        self.update(file, |row| {
+            row.data_extent = extent;
+            row.data_kept = kept;
+            row.cut = row.cut.filter(|_| kept);
+        });
+    }
+
+    /// A cut that the section table has to follow. Each is returned once.
+    pub(crate) fn take_cut(&self) -> Option<(SectionFileIdentity, u64)> {
+        self.rows.borrow_mut().iter_mut().find_map(|row| row.cut.take().map(|size| (row.file, size)))
     }
 
     pub(crate) fn set_image(&self, file: SectionFileIdentity, image: ImageUse) {
@@ -92,14 +112,23 @@ impl FileSectionUse {
         true
     }
 
-    /// `MmCanFileBeTruncated`: whether the file may be cut to `size` bytes.
+    /// `MmCanFileBeTruncated`: whether the file may be cut to `size` bytes. The caller does so
+    /// when it may.
     pub fn can_be_truncated(&self, file: SectionFileIdentity, size: u64) -> bool {
-        self.flush_image(file, FlushFor::Write)
-            && !self
-                .rows
-                .borrow()
-                .iter()
-                .any(|row| row.file == file && row.data_extent.is_some_and(|mapped| size < mapped))
+        if !self.flush_image(file, FlushFor::Write) {
+            return false;
+        }
+        let mut rows = self.rows.borrow_mut();
+        let Some(row) = rows.iter_mut().find(|row| row.file == file) else {
+            return true;
+        };
+        if row.data_extent.is_some_and(|mapped| size < mapped) {
+            return false;
+        }
+        if row.data_kept {
+            row.cut = Some(row.cut.map_or(size, |cut| cut.min(size)));
+        }
+        true
     }
 
     /// The kept image of `file` must be dropped before its next use.

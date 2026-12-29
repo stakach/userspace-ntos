@@ -180,19 +180,39 @@ impl GenericSectionTable {
         self.file_use = Some(file_use);
     }
 
-    /// Publish the size `file` must keep, after any change to its control areas.
+    /// Publish the size `file` must keep, after any change to its control areas. An area that
+    /// only waits for its pages to be written has no user, and lets the file be cut.
     pub(super) fn publish_mapped_extent(&self, file: Option<SectionFileIdentity>) {
         let (Some(file_use), Some(file)) = (self.file_use, file) else {
             return;
         };
+        let areas = || {
+            self.control_areas.iter().filter(|area| area.id != 0 && area.file == Some(file))
+        };
         file_use.set_data(
             file,
-            self.control_areas
-                .iter()
-                .filter(|area| area.id != 0 && area.file == Some(file))
-                .map(|area| area.segment_extent)
+            areas().filter(|area| self.control_area_live(area.id)).map(|area| area.segment_extent)
                 .max(),
+            areas().next().is_some(),
         );
+    }
+
+    /// Forget the modified pages past the end of a file that was cut (`MmPurgeSection`). Written
+    /// later, they would put old bytes into whatever the file holds by then.
+    pub(super) fn drop_cut_pages(&mut self) {
+        let Some(file_use) = self.file_use else {
+            return;
+        };
+        while let Some((file, size)) = file_use.take_cut() {
+            for page in self.pages.iter_mut().filter(|page| {
+                page.live
+                    && page.writer == PageWriter::Idle
+                    && page.page_index.checked_mul(0x1000).is_none_or(|offset| offset >= size)
+            }) {
+                page.dirty &= !self.control_areas.iter()
+                    .any(|area| area.id == page.control_area && area.file == Some(file));
+            }
+        }
     }
 }
 
