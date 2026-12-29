@@ -290,8 +290,8 @@ SCM_START_EVENT_SET = re.compile(
     rb'\[named-event\] #[0-9]+ pi=([1-9][0-9]*) badge=[0-9]+ tid=[1-9][0-9]* '
     rb'op=set status=(?:0x){1,2}0+ handle=(?:0x){1,2}[0-9a-fA-F]+ existed=1 '
     rb'root=[0-9]+ root_path="\\BaseNamedObjects" '
-    rb'request="svcctrlstartevent_a3752dx" object=([1-9][0-9]*) '
-    rb'path="\\BaseNamedObjects\\svcctrlstartevent_a3752dx" '
+    rb'request="(?i:svcctrlstartevent_a3752dx)" object=([1-9][0-9]*) '
+    rb'path="\\BaseNamedObjects\\(?i:svcctrlstartevent_a3752dx)" '
     rb'kind=notification signaled=1'
 )
 INSTALL_CHILD_BIRTH = re.compile(

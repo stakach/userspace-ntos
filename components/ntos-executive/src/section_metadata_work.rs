@@ -26,6 +26,7 @@ pub(crate) struct ImageObjectName {
     pub(crate) parent: usize,
     pub(crate) parent_identity: u64,
     pub(crate) leaf: Vec<u8>,
+    pub(crate) ignores_case: bool,
     pub(crate) descriptor: Vec<u8>,
 }
 

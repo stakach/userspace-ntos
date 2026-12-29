@@ -3,6 +3,7 @@
 //! the responsibility of the future native Nt/Zw adapter.
 
 use crate::namespace::ResolvedPath;
+use crate::object_attributes::{attributes_are_known, KERNEL_EXCLUSIVE};
 use crate::store::ObjectRef;
 use crate::{DirectoryBody, ObjectBody, ObjectManager};
 use alloc::vec::Vec;
@@ -34,9 +35,7 @@ pub fn admit_named_object_attributes(
     mode: AccessMode,
     invalid_type_attributes: u32,
 ) -> Result<u32, NtStatus> {
-    const VALID_ATTRIBUTES: u32 = 0x7f2;
-    const KERNEL_EXCLUSIVE: u32 = 0x10000;
-    if attributes & !(VALID_ATTRIBUTES | KERNEL_EXCLUSIVE) != 0
+    if !attributes_are_known(attributes)
         || attributes & invalid_type_attributes != 0
         || attributes & 0x22 == 0x22
     {

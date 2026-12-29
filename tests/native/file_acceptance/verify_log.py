@@ -204,7 +204,15 @@ REQUIRED = {
     ("child-ended", "status"): 0xC000010A,
     ("child-resume-ended", "status"): 0xC000010A,
     ("child-thread", "previous"): 2,
-    ("PASS", "cases"): 32,
+    ("name-long-attributes", "status"): 0xC000000D,
+    ("name-unknown-attribute", "status"): 0xC000000D,
+    ("name-root-open", "status"): 0,
+    ("name-root-event", "status"): 0xC0000035,
+    ("name-create", "status"): 0,
+    ("name-taken", "status"): 0xC0000035,
+    ("name-other-case", "status"): 0,
+    ("name-without-case", "status"): 0x40000000,
+    ("PASS", "cases"): 33,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):

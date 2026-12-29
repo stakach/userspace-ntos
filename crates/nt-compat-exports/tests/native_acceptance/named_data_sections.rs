@@ -227,7 +227,7 @@ fn late_data_section_openif_uses_retained_admission_and_existing_security() {
     let mut calls = Calls::default();
     calls.visit_block(&method.block);
     for required in [
-        "obj_child",
+        "obj_child_case",
         "resolve",
         "authorize_section_open",
         "retain_section_reference",

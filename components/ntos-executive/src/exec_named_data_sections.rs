@@ -19,6 +19,7 @@ pub(crate) struct DataSectionAdmission {
     references: Vec<(usize, u64)>,
     parent: Option<(usize, u64)>,
     leaf: Vec<u8>,
+    ignores_case: bool,
     existing: Option<SectionReference>,
     descriptor: Option<Vec<u8>>,
     pub(crate) granted_access: u32,
@@ -145,6 +146,7 @@ impl ExecNtHandler {
             &mut self.token_store,
             caller,
         )?;
+        let ignores_case = named_objects::name_ignores_case(OBJ_KIND_SECTION, attributes);
         let result = (|| {
             // Capture even for Open/OPENIF; existing-object authorization never uses this SD.
             let creator = if captured.security_descriptor != 0 {
@@ -234,12 +236,14 @@ impl ExecNtHandler {
                         root_index
                     }
                 } else {
-                    self.obj_resolve_authorized(parent_path, root_index, true, check)?
+                    self.obj_resolve_authorized_case(
+                        parent_path, root_index, true, ignores_case, check)?
                         .ok_or(0xC000_003Au32)?
                 };
                 check(parent_index)?;
                 parent = Some((parent_index, self.obj_ns[parent_index].identity));
-                existing_index = self.obj_resolve_authorized(path, root_index, true, check)?;
+                existing_index = self.obj_resolve_authorized_case(
+                    path, root_index, true, ignores_case, check)?;
                 leaf.try_reserve_exact(name.len())
                     .map_err(|_| 0xC000_009Au32)?;
                 leaf.extend_from_slice(name);
@@ -413,6 +417,7 @@ impl ExecNtHandler {
                     references,
                     parent,
                     leaf,
+                    ignores_case,
                     existing,
                     descriptor,
                     granted_access,
@@ -457,7 +462,7 @@ impl ExecNtHandler {
         {
             return Err(0xC000_0008);
         }
-        let Some(index) = self.obj_child(parent, &admission.leaf) else {
+        let Some(index) = self.obj_child_case(parent, &admission.leaf, admission.ignores_case) else {
             return Ok(());
         };
         if !admission.open_if {
@@ -544,7 +549,7 @@ impl ExecNtHandler {
             {
                 return Err(0xC000_0008);
             }
-            if self.obj_child(parent, &admission.leaf).is_some() {
+            if self.obj_child_case(parent, &admission.leaf, admission.ignores_case).is_some() {
                 return Err(0xC000_0035);
             }
             self.obj_ns.try_reserve(1).map_err(|_| 0xC000_009Au32)?;
@@ -562,9 +567,9 @@ impl ExecNtHandler {
         if let Some((parent, _)) = admission.parent {
             let reference =
                 unsafe { (&mut *sections).retain_section(identity) }.ok_or(0xC000_009Au32)?;
-            let Some(index) = self.obj_insert(
-                parent,
+            let Some(index) = self.obj_ns.push_kind(
                 &admission.leaf,
+                parent,
                 OBJ_KIND_SECTION,
                 &[],
                 admission.permanent,

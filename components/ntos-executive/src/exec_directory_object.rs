@@ -154,20 +154,14 @@ impl ExecNtHandler {
             security_descriptor: 0,
             path_len: Some(name.len()),
             path: [0; NAMED_OBJECT_PATH_CAP],
-            original_path: [0; NAMED_OBJECT_PATH_CAP],
         };
         for (index, &unit) in name.iter().enumerate() {
             if unit == 0 || unit > 0x7f {
                 return Err(STATUS_OBJECT_NAME_INVALID);
             }
-            captured.original_path[index] = unit as u8;
-            captured.path[index] = (unit as u8).to_ascii_lowercase();
+            captured.path[index] = unit as u8;
         }
-        let mut components = captured.path[..name.len()].split(|&byte| byte == b'\\');
-        if captured.path[0] == b'\\' {
-            components.next();
-        }
-        if components.any(|component| component.is_empty() || component.len() > OBJ_NAME_CAP) {
+        if !object_attributes::object_path_is_well_formed(&captured.path[..name.len()], OBJ_NAME_CAP) {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
         let security =
@@ -228,7 +222,8 @@ impl ExecNtHandler {
                     DirectoryAction::Create
                 };
                 self.canonical_directories.reserve(owner, action, &canonical_path,
-                    nt_types::AccessMask::GENERIC_ALL.bits(), attributes)
+                    nt_types::AccessMask::GENERIC_ALL.bits(),
+                    attributes | object_attributes::OBJ_CASE_INSENSITIVE)
                     .map_err(backing_status)?;
                 Ok(owner)
             });
