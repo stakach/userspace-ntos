@@ -161,6 +161,7 @@ static METADATA_READ_THROUGH_HITS: AtomicU64 = AtomicU64::new(0);
 static METADATA_EXTRA_HITS_IN_TURN: AtomicU64 = AtomicU64::new(0);
 // Observation only: sample the first two unclassified shapes per opcode even after the
 // irreversible fence has poisoned. This may expose later read-only classification gaps.
+static UNCLASSIFIED_CONTROL_TRACES: AtomicU64 = AtomicU64::new(0);
 static UNCLASSIFIED_SRB_TRACES: [AtomicU64; 256] =
     [const { AtomicU64::new(0) }; 256];
 
@@ -824,6 +825,15 @@ pub(super) unsafe fn before_external_scsi_effect(
         return;
     }
     if matches!(effect, nt_fs::PossibleScsiEffect::PossiblyMutating) {
+        if let IoParameters::DeviceControl(parameters) = &projection.parameters {
+            if UNCLASSIFIED_CONTROL_TRACES.fetch_add(1, Ordering::Relaxed) < 32 {
+                print_str(b"[native-metadata-unclassified-control] code/input/output=");
+                print_hex(parameters.ioctl_code);
+                print_str(b"/"); print_u64(u64::from(parameters.input_len));
+                print_str(b"/"); print_u64(u64::from(parameters.output_len));
+                print_str(b"\n");
+            }
+        }
         if let IoParameters::Scsi(parameters) = &projection.parameters {
             if metadata_disk(parameters.route) == metadata_disk(route.scsi) {
                 let opcode = parameters.srb.get(0x48).copied().unwrap_or(0);

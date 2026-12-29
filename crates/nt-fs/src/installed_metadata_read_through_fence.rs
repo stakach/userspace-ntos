@@ -42,6 +42,25 @@ pub enum PossibleScsiEffect {
 /// ADAPTER_CACHE_ENABLE and PORT_DRIVER_ALLOCSENSE. The class driver picks them by what the device
 /// reports, such as tagged queuing.
 const SRB_POLICY_FLAGS: u32 = 0x02 | 0x08 | 0x100 | 0x200 | 0x20_0000;
+/// What file systems ask a volume about its medium before they mount it. A driver that does not
+/// know one, such as a hard disk's for those of a CD, refuses it. Whatever the lengths, each only
+/// reports.
+const MOUNT_QUERIES: [u32; 14] = [
+    0x0002_4000, // IOCTL_CDROM_READ_TOC
+    0x0002_4038, // IOCTL_CDROM_GET_LAST_SESSION
+    0x0002_404c, // IOCTL_CDROM_GET_DRIVE_GEOMETRY
+    0x0002_4054, // IOCTL_CDROM_READ_TOC_EX
+    0x0002_4800, // IOCTL_CDROM_CHECK_VERIFY
+    0x0004_1010, // IOCTL_SCSI_GET_CAPABILITIES
+    0x0007_0024, // IOCTL_DISK_IS_WRITABLE
+    0x0007_0048, // IOCTL_DISK_GET_PARTITION_INFO_EX
+    0x0007_4004, // IOCTL_DISK_GET_PARTITION_INFO
+    0x0007_405c, // IOCTL_DISK_GET_LENGTH_INFO
+    0x0007_4800, // IOCTL_DISK_CHECK_VERIFY
+    0x002d_0800, // IOCTL_STORAGE_CHECK_VERIFY2
+    0x002d_0c14, // IOCTL_STORAGE_GET_HOTPLUG_INFO
+    0x002d_4800, // IOCTL_STORAGE_CHECK_VERIFY
+];
 const DATA_IN: u32 = 0x40;
 const DATA_OUT: u32 = 0x80;
 
@@ -55,17 +74,12 @@ impl PossibleScsiEffect {
         const IOCTL_SCSI_GET_ADDRESS: u32 = 0x0004_1018;
         const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
         const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
-        // They ask whether the medium is there; the output is an optional media change count.
-        const IOCTL_DISK_CHECK_VERIFY: u32 = 0x0007_4800;
-        const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002d_4800;
-        const IOCTL_STORAGE_CHECK_VERIFY2: u32 = 0x002d_0800;
         if (ioctl_code == IOCTL_STORAGE_QUERY_PROPERTY && input_len >= 12 && output_len >= 8)
             || (ioctl_code == IOCTL_STORAGE_GET_DEVICE_NUMBER && input_len == 0 && output_len >= 12)
             || (ioctl_code == IOCTL_SCSI_GET_ADDRESS && input_len == 0 && output_len >= 8)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY && input_len == 0 && output_len >= 24)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && input_len == 0 && output_len >= 40)
-            || (matches!(ioctl_code, IOCTL_DISK_CHECK_VERIFY | IOCTL_STORAGE_CHECK_VERIFY
-                | IOCTL_STORAGE_CHECK_VERIFY2) && input_len == 0)
+            || MOUNT_QUERIES.contains(&ioctl_code)
         {
             Self::ProvenReadOnly
         } else {
@@ -242,21 +256,28 @@ impl<D: Eq, R: Eq> InstalledMetadataReadThroughFence<D, R> {
 mod tests {
     use super::PossibleScsiEffect;
 
-    /// A file system asks for it on every volume that it tries to mount.
+    /// File systems send these to every volume that they try, whatever kind of disk it is on.
     #[test]
-    fn asking_whether_a_medium_is_present_changes_nothing() {
-        for code in [0x0007_4800, 0x002d_4800, 0x002d_0800] {
-            for output in [0, 4] {
-                assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, output),
-                    PossibleScsiEffect::ProvenReadOnly);
-            }
-            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 4, 0),
-                PossibleScsiEffect::PossiblyMutating);
+    fn what_a_file_system_asks_before_a_mount_changes_nothing() {
+        for (code, input, output) in [
+            (0x0007_4800, 0, 4), (0x002d_4800, 0, 0), (0x002d_0800, 0, 0), (0x0002_4800, 0, 4),
+            (0x0002_4054, 4, 1364), (0x0002_4038, 0, 12), (0x0002_4000, 0, 804),
+            (0x0002_404c, 0, 24), (0x0004_1010, 0, 32), (0x0007_4004, 0, 32),
+            (0x0007_0048, 0, 144), (0x0007_405c, 0, 8), (0x0007_0024, 0, 0),
+            (0x002d_0c14, 0, 8),
+        ] {
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, input, output),
+                PossibleScsiEffect::ProvenReadOnly, "{code:#x}");
         }
-        // IOCTL_STORAGE_EJECT_MEDIA
-        assert_eq!(PossibleScsiEffect::from_disk_device_control(0x002d_4808, 0, 0),
-            PossibleScsiEffect::PossiblyMutating);
+        // Eject, set partition information, SCSI pass-through, trim.
+        for code in [0x002d_4808, 0x0007_c008, 0x0004_d004, 0x002d_9404] {
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, 0),
+                PossibleScsiEffect::PossiblyMutating, "{code:#x}");
+        }
+    }
 
+    #[test]
+    fn test_unit_ready_changes_nothing() {
         // TEST UNIT READY is six zero bytes and moves no data.
         let mut srb = [0u8; 0x58];
         srb[0..2].copy_from_slice(&0x58u16.to_le_bytes());
