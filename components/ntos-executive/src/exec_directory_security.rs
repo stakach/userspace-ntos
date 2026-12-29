@@ -320,7 +320,7 @@ impl ExecNtHandler {
         )
         .map_err(|status| status.0 as u32)?;
         let handle_attributes = attributes & (nt_process::native_handle::OBJ_KERNEL_HANDLE | 0x2);
-        let case_insensitive = attributes & 0x40 != 0;
+        let case_insensitive = named_objects::name_ignores_case(OBJ_KIND_DIRECTORY, attributes);
         let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
             &self.pm,
             &mut self.token_store,
@@ -347,7 +347,7 @@ impl ExecNtHandler {
                 return Err(0xC000_0061);
             }
             let traverse_bypass = privilege(&tokens, access_mode, 23); // SeChangeNotifyPrivilege
-            let path = captured.original_path().ok_or(0xC000_0033u32)?;
+            let path = captured.path().ok_or(0xC000_0033u32)?;
             let (root, path) = self.native_directory_root_and_path(caller, captured.root, path)?;
             let (parent_path, leaf) = match path.iter().rposition(|&byte| byte == b'\\') {
                 Some(position) => (&path[..position], &path[position + 1..]),

@@ -49,8 +49,7 @@ fn token_name_creation_uses_the_captured_oa_and_its_case_policy() {
         "OBJ_OPENIF and collision/type decisions must use the tested name policy"
     );
     assert!(
-        create.contains("original_path()")
-            && (create.contains("0x40") || create.contains("OBJ_CASE_INSENSITIVE")),
+        create.contains("named_objects::name_ignores_case(OBJ_KIND_TOKEN, attributes)"),
         "OBJ_CASE_INSENSITIVE must choose whether the original name spelling matches"
     );
     assert!(

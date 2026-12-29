@@ -70,6 +70,12 @@ pub struct CreateParameters {
 }
 
 impl CreateParameters {
+    /// The access a driver finds in its create request: the opener's, with every generic right
+    /// replaced by the rights it stands for on a file.
+    pub fn driver_desired_access(&self) -> u32 {
+        nt_security::FILE_GENERIC_MAPPING.map(self.desired_access.bits())
+    }
+
     /// The pipe or mailslot parameters for a CREATE of this major, which must agree with them.
     pub fn endpoint_block(&self, major: u8) -> Result<nt_io_abi::CreateEndpointBlock, NtStatus> {
         if self.endpoint.major() != major {

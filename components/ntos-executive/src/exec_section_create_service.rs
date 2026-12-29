@@ -153,8 +153,7 @@ impl ExecNtHandler {
         let _durable = allocator::enter_durable();
         let captured = if args[2] == 0 {
             CapturedNamedObjectAttributes { root: 0, attributes: 0, security_descriptor: 0,
-                path_len: None, path: [0; NAMED_OBJECT_PATH_CAP],
-                original_path: [0; NAMED_OBJECT_PATH_CAP] }
+                path_len: None, path: [0; NAMED_OBJECT_PATH_CAP] }
         } else {
             match self.capture_named_object_attributes(args[2]) {
                 Ok(captured) => captured,

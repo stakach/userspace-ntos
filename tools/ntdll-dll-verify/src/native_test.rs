@@ -20,6 +20,14 @@ const IMPORTS: [&str; 12] = [
 ];
 
 const FILE_IMPORTS: &[&str] = &[
+    "NtFlushBuffersFile",
+    "NtSuspendProcess",
+    "NtResumeProcess",
+    "NtSuspendThread",
+    "RtlCreateProcessParameters",
+    "RtlDestroyProcessParameters",
+    "RtlCreateUserProcess",
+    "NtApphelpCacheControl",
     "NtCreateFile",
     "NtOpenFile",
     "NtCreateNamedPipeFile",

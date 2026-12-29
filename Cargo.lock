@@ -821,6 +821,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-shim-cache"
+version = "0.1.0"
+dependencies = [
+ "nt-nls",
+]
+
+[[package]]
 name = "nt-sim-device"
 version = "0.1.0"
 dependencies = [

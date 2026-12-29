@@ -54335,7 +54335,7 @@ fn hosted_irp_dispatch_request(
         ioctl_code: u32::try_from(projection_fsctl(irp))
             .map_err(|_| nt_status::NtStatus::INVALID_PARAMETER)?,
         create_desired_access: match &irp.parameters {
-            IoParameters::Create(parameters) => parameters.desired_access.bits(),
+            IoParameters::Create(parameters) => parameters.driver_desired_access(),
             _ => 0,
         },
         create_share_access: match &irp.parameters {

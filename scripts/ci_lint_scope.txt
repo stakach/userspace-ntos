@@ -55,6 +55,7 @@ nt-root-bus
 nt-rtl-timer-wait
 nt-rtl-work-item
 nt-setupapi
+nt-shim-cache
 nt-sim-device
 nt-srm-message
 nt-stack-diagnostics

@@ -315,7 +315,7 @@ pub use pending_io::{
     PendingLocalByteLock, PendingLocalDirectoryNotify, PendingLocalFlush, PendingOwnedInline,
     PendingOwnedModeInputCapture, PendingOwnedModePrecommit,
     PendingBasicBaselineTicket, PendingOwnedBasicPreflight,
-    PendingSetFileNameOperation, PendingFileAttributeQuery, PendingObjectNameQuery, PendingSecurityRequest,
+    PendingSetFileNameOperation, PendingFileAttributeQuery, PendingObjectNameQuery, PendingShimCacheQuery, PendingSecurityRequest,
     IO_DELIVERY_APC_PUBLISHED, IO_DELIVERY_BACKEND_ACKED, IO_DELIVERY_BUFFER_PUBLISHED,
     IO_DELIVERY_CREATE_COMMITTED,
     IO_DELIVERY_EVENT_PUBLISHED, IO_DELIVERY_FILE_LOCK_RELEASED, IO_DELIVERY_FILE_PUBLISHED,
@@ -7404,10 +7404,8 @@ mod tests {
         assert_eq!(request.target_domain_cookie, target.cookie);
         assert_eq!(request.provider_domain_id, provider.domain_id.raw());
         assert_eq!(request.provider_cookie, provider.cookie);
-        assert_eq!(
-            request.create_desired_access,
-            AccessMask::GENERIC_READ.bits()
-        );
+        // A driver is told the file's own rights, never a generic one.
+        assert_eq!(request.create_desired_access, 0x0012_0089);
         assert_eq!(request.create_share_access, ShareAccess::READ.bits());
         assert_eq!(request.create_disposition, 0);
         assert_eq!(request.create_options, 0);

@@ -60,18 +60,18 @@ fn native_provider_preserves_input_case_through_canonical_and_local_admission() 
     let reserve = source.split("pub(crate) fn reserve_provider_directory_object(")
         .nth(1).expect("provider directory admission").split("pub(crate) fn reserve_native_directory_object_open(")
         .next().unwrap();
-    assert!(reserve.contains("captured.original_path[index] = unit as u8;"),
-        "the provider upload must retain exact spelling alongside its local lookup key");
+    assert!(reserve.contains("captured.path[index] = unit as u8;"),
+        "the provider upload must retain exact spelling");
 
     let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
     let capture = handler.split("unsafe fn capture_named_object_attributes(")
         .nth(1).expect("native object name capture").split("fn event_root_index(")
         .next().unwrap();
-    assert!(capture.contains("original_path[index] = unit as u8;"),
-        "native capture must retain exact spelling before local folding");
+    assert!(capture.contains("path[index] = unit as u8;"),
+        "native capture must retain exact spelling");
 
     let security = include_str!("../../../components/ntos-executive/src/exec_directory_security.rs");
-    assert!(security.contains("captured.original_path()"));
+    assert!(security.contains("captured.path()"));
     assert!(security.contains("self.obj_resolve_authorized_case(parent_path, root, true, case_insensitive, check)?"));
     assert!(security.contains("self.obj_resolve_authorized_case(path, root, true, case_insensitive, check)?"));
     assert!(!security.contains("self.obj_resolve_authorized(parent_path, root, true, check)?"),

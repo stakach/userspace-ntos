@@ -28,7 +28,7 @@ pub(super) unsafe fn revalidate_revision(
                 (parent_target.lease, Some(&mut parent_target.physical_path), Some(*parent), false),
             HostedCompletion::Existing { key, target, .. } =>
                 (target.lease, Some(&mut target.physical_path), Some(*key), true),
-            HostedCompletion::SystemLocale { lease, physical_path, .. } =>
+            HostedCompletion::SystemValue { lease, physical_path, .. } =>
                 (*lease, Some(physical_path), None, true),
         },
         // A driver's admission owns a publication that keeps this Key and its lease alive.

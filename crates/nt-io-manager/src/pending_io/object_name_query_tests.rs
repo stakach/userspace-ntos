@@ -62,3 +62,19 @@ fn the_formatted_answer_becomes_the_rows_terminal_status_once() {
     assert_eq!(table.complete_formatted_answer_exact(identity, 21, 0), None);
     assert!(!table.matches_completion_exact(slot, 21, 11, 13, nt_io_abi::major::IRP_MJ_QUERY_INFORMATION));
 }
+
+#[test]
+fn a_shim_cache_query_is_answered_by_the_same_owner() {
+    let query = |major| PendingFileIo {
+        major,
+        operation: PendingFileIoOperation::ShimCacheQuery(PendingShimCacheQuery { update: true }),
+        ..name_query(31)
+    };
+    let mut table = PendingFileIoTable::new();
+    assert_eq!(table.park(query(nt_io_abi::major::IRP_MJ_READ)), None);
+    let slot = table.park(query(nt_io_abi::major::IRP_MJ_QUERY_INFORMATION)).unwrap();
+    assert!(table.get(slot).unwrap().only_its_driver_completes_it());
+    let identity = table.identity(slot).unwrap();
+    assert_eq!(table.complete_formatted_answer_exact(identity, 31, 0xC000_0225), Some(()));
+    assert_eq!(table.get(slot).unwrap().owned_syscall_status(), Some(0xC000_0225));
+}
