@@ -1256,6 +1256,34 @@ static void process_suspend_case(void)
     ++completed;
 }
 
+/* Events in the root directory; only a caller that asks for it compares them without case. */
+static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
+{
+    uint16_t units[32]; UNICODE_STRING path = string(name, units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    oa.Attributes = flags;
+    return NtCreateEvent(event, 0x001f0003, &oa, 0, 0);
+}
+static void object_name_case(void)
+{
+    uint16_t units[8]; HANDLE root = 0, first = 0, second = 0, again = 0, refused = 0;
+    UNICODE_STRING path = string("\\", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    oa.Length = 56;
+    status("name-long-attributes", NtOpenDirectoryObject(&root, 1, &oa), (NTSTATUS)0xc000000du);
+    oa.Length = 48; oa.Attributes = 0x1040;
+    status("name-unknown-attribute", NtOpenDirectoryObject(&root, 1, &oa), (NTSTATUS)0xc000000du);
+    oa.Attributes = 0x40;
+    status("name-root-open", NtOpenDirectoryObject(&root, 1, &oa), SUCCESS);
+    status("name-root-event", named_event("\\", 0, &refused), (NTSTATUS)0xc0000035u);
+    status("name-create", named_event("\\NameCase", 0, &first), SUCCESS);
+    status("name-taken", named_event("\\NameCase", 0, &refused), (NTSTATUS)0xc0000035u);
+    status("name-other-case", named_event("\\NAMECASE", 0, &second), SUCCESS);
+    status("name-without-case", named_event("\\namecase", 0xc0, &again), (NTSTATUS)0x40000000);
+    (void)NtClose(again); (void)NtClose(second); (void)NtClose(first); (void)NtClose(root);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1348,7 +1376,8 @@ void NtProcessStartup(void *peb)
     priority_case();
     shim_cache_case();
     process_suspend_case();
-    eq("PASS", "cases", completed, 32);
+    object_name_case();
+    eq("PASS", "cases", completed, 33);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
