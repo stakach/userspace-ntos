@@ -61,8 +61,7 @@ fn native_boot_verifies_wal_suffix_before_publishing_volume_for_cm_import() {
         fs_source.contains("read_latest_streaming_with_metadata(dev,"),
         "boot must decode the selected payload and WAL metadata under one snapshot lease"
     );
-    let boot = &source[source.find("fn verified_boot_log(").unwrap()
-        ..source.find("\n/// Whether the volume has been mounted").unwrap()];
+    let boot = include_str!("../../nt-boot-volume/src/journal.rs");
     assert!(boot.contains("wal.verified_prefix()")
         && boot.contains("wal.verified_record_end_lba(anchor.serial)"),
         "boot must bind the selected snapshot anchor to the recovered physical WAL prefix");
@@ -70,13 +69,13 @@ fn native_boot_verifies_wal_suffix_before_publishing_volume_for_cm_import() {
         boot.contains("decode_volume_wal_payload(&record.payload)")
             && boot.contains("complete_log_sequence_span(bytes)")
             && boot.contains("complete_log_sequence_span_from(bytes, previous)")
-            && boot.contains("hive_wal::validate_first_record(")
+            && boot.contains("validate_first_hive_record(")
             && boot.contains("payload.expected_log_len, payload.record")
             && boot.contains("pre_read.replay_hive_log(fs, payload)")
             && replay_source.contains("fs.replay_hive_log_wal_payload(payload)"),
         "boot must route mixed records and verify complete contiguous hive journals before publication"
     );
-    assert!(boot.contains("fs: Some(fs)"), "boot must retain the unpublished volume");
+    assert!(source.contains("fs: Some(recovered.fs)"), "boot must retain the unpublished volume");
 
     let main = include_str!("../../../components/ntos-executive/src/main.rs");
     let prepare = &main[main.find("unsafe fn prepare_boot_system_hive_image()").unwrap()..];

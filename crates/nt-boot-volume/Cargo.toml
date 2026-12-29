@@ -1,0 +1,16 @@
+[package]
+name = "nt-boot-volume"
+description = "Recovery of the writable boot volume from its snapshot slots and hive journal, over any block device. no_std + alloc."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+nt-fs = { workspace = true }
+nt-hive-core = { workspace = true }
+nt-hive-regf = { path = "../nt-hive-regf" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

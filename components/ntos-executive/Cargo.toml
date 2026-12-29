@@ -137,6 +137,7 @@ nt-nls = { path = "../../crates/nt-nls" }
 nt-hive-core = { path = "../../crates/nt-hive-core" }
 # Read-only regf parser — serves smss's registry from the REAL ReactOS SYSTEM hive read off disk.
 nt-hive-regf = { path = "../../crates/nt-hive-regf" }
+nt-boot-volume = { path = "../../crates/nt-boot-volume" }
 # Real in-memory filesystem (MemFs + Zw*/Nt* file APIs) — backs the executive's file-existence
 # answers (NtQueryAttributesFile) with a real NT namespace instead of a name-scoped substring fake.
 nt-fs = { path = "../../crates/nt-fs" }

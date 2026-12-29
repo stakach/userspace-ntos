@@ -2,16 +2,20 @@
 
 #[test]
 fn boot_repairs_interrupted_wal_baseline_before_snapshot_decode() {
-    let source = include_str!("../../../components/ntos-executive/src/writable_fs.rs");
-    let restore = &source[source.find("unsafe fn restore_boot_snapshot_volume_once(").unwrap()
-        ..source.find("unsafe fn snapshot_reserve_available()").unwrap()];
-    let inspect = restore.find("boot_recovery_state(&mut dev)").unwrap();
-    let repair = restore.find("repair_boot_snapshot_baseline").unwrap();
-    let decode = restore.find("restore_volume_snapshot_with_metadata_from_store").unwrap();
-    assert!(inspect < repair && repair < decode);
+    let recover = include_str!("../../nt-boot-volume/src/lib.rs");
+    let repair = recover.find("repair::finish_interrupted_change(store, device)").unwrap();
+    let decode = recover.find("restore_volume_snapshot_with_metadata_from_store").unwrap();
+    let replay = recover.find("journal::replay(").unwrap();
+    assert!(repair < decode && decode < replay);
 
-    let repair_owner = &source[source.find("fn repair_boot_snapshot_baseline(").unwrap()
-        ..source.find("unsafe fn restore_boot_snapshot_volume_once(").unwrap()];
+    let source = include_str!("../../../components/ntos-executive/src/writable_fs.rs");
+    let boot = &source[source.find("unsafe fn restore_boot_volume_once(").unwrap()..];
+    let lease = boot.find("snapshot_storage::acquire()").unwrap();
+    let recovered = boot.find("nt_boot_volume::recover(lease, ").unwrap();
+    assert!(lease < recovered, "recovery owns the one reserve lease");
+
+    let repair_owner = include_str!("../../nt-boot-volume/src/repair.rs");
+    assert!(repair_owner.contains("store.boot_recovery_state(&mut dev)"));
     assert!(repair_owner.contains("WalSnapshotBaselineRepair::admit"));
     assert!(repair_owner.contains("repair.repair()"));
     assert!(repair_owner.contains("core::mem::forget(repair)"));
@@ -87,8 +91,7 @@ fn boot_publishes_verified_wal_suffix_anchor_after_semantic_composition() {
     assert!(compose < encode && encode < publish);
 
     let source = include_str!("../../../components/ntos-executive/src/writable_fs.rs");
-    let recovery = &source[source.find("fn verified_boot_log(").unwrap()
-        ..source.find("unsafe fn restore_boot_system_persistence(").unwrap()];
+    let recovery = include_str!("../../nt-boot-volume/src/journal.rs");
     assert!(recovery.contains("wal.into_verified_device()"));
     assert!(recovery.contains("into_full_device()"));
     assert!(!recovery.contains("wal.into_device()"), "boot must retain the verified WAL prefix with its lease");
