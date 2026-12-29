@@ -118,3 +118,24 @@ fn generic_free_arm_cannot_bypass_an_unpublished_scsi_use() {
         19, allocation.domain, allocation.component_address,
     ), Ok(SourceIrpRetirement::Deferred(registration)));
 }
+
+/// Run 52524281505: the framework reuses cdrom's IRP and cdrom reuses it again before it sends
+/// it, while the provider still has the acknowledgement of the use before.
+#[test]
+fn an_irp_can_be_reused_again_before_it_is_sent() {
+    let mut ledger = SourceIrpLedger::new();
+    let allocation = packet();
+    let registration = ledger.register(allocation).unwrap();
+    let first = ledger.pin_scsi_use(registration, allocation).unwrap();
+    ledger.arm_scsi_deferred_free(first, allocation).unwrap();
+    for _ in 0..2 {
+        assert!(ledger.scsi_reuse_needed(registration, allocation));
+        // Not while the driver has yet to get the results of that use.
+        assert!(ledger.plan_scsi_reuse(registration, allocation, |_| false).is_err());
+        ledger.plan_scsi_reuse(registration, allocation, |old| old == first).unwrap();
+    }
+    ledger.complete_scsi_use(first, allocation).unwrap();
+    // Nothing is left of the use, and the header is fresh.
+    assert!(!ledger.scsi_reuse_needed(registration, allocation));
+    ledger.pin_scsi_use(registration, allocation).unwrap();
+}
