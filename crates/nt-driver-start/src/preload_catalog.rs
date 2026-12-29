@@ -465,3 +465,45 @@ mod tests {
         assert_eq!(published.get(17, b"disk.sys", 1, 0x2000), Some(SOURCE));
     }
 }
+
+/// Why the image of a driver service must be read before the boot disk is handed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreloadNeed {
+    /// The storage stack that takes the disk over is built from it.
+    BootStart,
+    /// A volume may ask for this file system once the disk is gone. The system runs without it,
+    /// so a file that is not there is no failure.
+    FileSystemOnDemand,
+}
+
+/// The need that a service's `Start` and `Type` values say it has.
+pub const fn preload_need(start: Option<u32>, service_type: Option<u32>) -> Option<PreloadNeed> {
+    const KERNEL_DRIVER: u32 = 1;
+    const FILE_SYSTEM_DRIVER: u32 = 2;
+    const BOOT_START: u32 = 0;
+    const DEMAND_START: u32 = 3;
+    match (start, service_type) {
+        (Some(BOOT_START), Some(KERNEL_DRIVER)) => Some(PreloadNeed::BootStart),
+        (Some(DEMAND_START), Some(FILE_SYSTEM_DRIVER)) => Some(PreloadNeed::FileSystemOnDemand),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod preload_need_tests {
+    use super::*;
+
+    #[test]
+    fn boot_drivers_and_file_systems_on_demand_are_read_ahead() {
+        assert_eq!(preload_need(Some(0), Some(1)), Some(PreloadNeed::BootStart));
+        assert_eq!(
+            preload_need(Some(3), Some(2)),
+            Some(PreloadNeed::FileSystemOnDemand)
+        );
+        for (start, service_type) in [(3, 1), (4, 2), (1, 2), (0, 2), (4, 1)] {
+            assert_eq!(preload_need(Some(start), Some(service_type)), None);
+        }
+        assert_eq!(preload_need(None, Some(2)), None);
+        assert_eq!(preload_need(Some(3), None), None);
+    }
+}
