@@ -29,7 +29,8 @@ use core::ptr::read_unaligned;
 #[derive(Clone, Copy, PartialEq, Debug)] struct Domain;
 #[derive(Clone, Copy, PartialEq, Debug)] enum SourceIrpOwner { HostedDriver(usize), HostedCaller(usize), Win32k }
 #[derive(Clone, Copy, PartialEq, Debug)] struct SourceIrpTicket;
-#[derive(Clone, Copy, PartialEq, Debug)] enum DeviceTransferKind { Read, Write, Flush }
+#[derive(Clone, Copy, PartialEq, Debug)] enum DeviceTransferKind { Read, Write, Flush, Shutdown }
+impl DeviceTransferKind { fn has_data(self) -> bool { matches!(self, Self::Read | Self::Write) } }
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct SourceIrpAllocation { owner: SourceIrpOwner, domain: Domain, component_address: u64, bytes: u64, stack_count: u8 }
 #[derive(Clone, Copy)] struct DriverInstance { exec_pool_va: u64 }
@@ -109,15 +110,17 @@ fn an_untracked_request_names_its_own_buffers() {
 
 /// #1367: exFAT writes and flushes its volume with packets of its own.
 #[test]
-fn a_write_names_its_data_and_a_flush_names_nothing() {
-    use DeviceTransferKind::{Flush, Write};
+fn a_write_names_its_data_and_a_flush_or_shutdown_names_nothing() {
+    use DeviceTransferKind::{Flush, Shutdown, Write};
     let direct = transfer(Write, BUILT, 0x2000, 0, 0).expect("a locked MDL");
     assert_eq!(direct.memory, Some(at(0x5000)));
     let buffered = transfer(Write, BUILT, 0, 0x3000, 0).expect("a copy in a system buffer");
     assert_eq!((buffered.memory, buffered.system_buffer.unwrap().component_address), (None, 0x3000));
     assert_eq!(transfer(Write, BUILT, 0, 0, 0), None, "a write of nothing");
-    let flush = transfer(Flush, BUILT, 0, 0, 0).expect("a flush");
-    assert_eq!((flush.memory, flush.system_buffer, flush.mdl), (None, None, None));
+    for kind in [Flush, Shutdown] {
+        let none = transfer(kind, BUILT, 0, 0, 0).expect("a request without data");
+        assert_eq!((none.memory, none.system_buffer, none.mdl), (None, None, None));
+    }
 }
 
 #[test]

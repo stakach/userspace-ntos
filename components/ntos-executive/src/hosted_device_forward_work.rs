@@ -573,6 +573,7 @@ impl Work {
                                     DeviceTransferKind::Read => IoParameters::Read(extent),
                                     DeviceTransferKind::Write => IoParameters::Write(extent),
                                     DeviceTransferKind::Flush => IoParameters::FlushBuffers,
+                                    DeviceTransferKind::Shutdown => IoParameters::Shutdown,
                                 },
                                 StackFlags::from_bits_retain(transfer.stack_flags),
                                 transfer.request_flags,

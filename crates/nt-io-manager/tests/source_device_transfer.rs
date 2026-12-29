@@ -259,18 +259,29 @@ fn a_buffered_write_has_its_data_in_the_system_buffer() {
 }
 
 #[test]
-fn a_flush_has_no_data() {
+fn a_flush_and_a_shutdown_have_no_data() {
     let mut nothing = auxiliary();
     nothing.transfer_buffer = None;
-    // Whatever its parameters say.
-    let flush = SourceDeviceTransferRequest {
-        major: nt_io_abi::major::IRP_MJ_FLUSH_BUFFERS,
-        user_buffer: 0,
-        ..request(nothing)
-    };
-    let admitted = admit(flush, nothing).unwrap();
-    assert_eq!((admitted.kind, admitted.length), (DeviceTransferKind::Flush, 0));
-    assert_eq!((admitted.input_length(), admitted.output_length()), (0, 0));
-    assert!(admit(SourceDeviceTransferRequest { user_buffer: OUTPUT, ..flush }, nothing).is_none());
-    assert!(admit(SourceDeviceTransferRequest { file_object: 0x1000, ..flush }, nothing).is_none());
+    for (major, kind) in [
+        (nt_io_abi::major::IRP_MJ_FLUSH_BUFFERS, DeviceTransferKind::Flush),
+        (nt_io_abi::major::IRP_MJ_SHUTDOWN, DeviceTransferKind::Shutdown),
+    ] {
+        // Whatever its parameters say.
+        let request = SourceDeviceTransferRequest {
+            major,
+            user_buffer: 0,
+            stack_flags: 0,
+            ..request(nothing)
+        };
+        let admitted = admit(request, nothing).unwrap();
+        assert_eq!((admitted.kind, admitted.length), (kind, 0));
+        assert_eq!((admitted.kind.major(), admitted.kind.has_data()), (major, false));
+        assert_eq!((admitted.input_length(), admitted.output_length()), (0, 0));
+        for wrong in [
+            SourceDeviceTransferRequest { user_buffer: OUTPUT, ..request },
+            SourceDeviceTransferRequest { file_object: 0x1000, ..request },
+        ] {
+            assert!(admit(wrong, nothing).is_none());
+        }
+    }
 }

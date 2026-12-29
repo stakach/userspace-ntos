@@ -598,8 +598,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
         self.prepare_external_file_irp_owned_with_start(request, buffers, false)
     }
 
-    /// Prepare a File-less kernel READ, WRITE or FLUSH at the exact authenticated Device, without
-    /// selecting an attached device above it. The native caller retains the source
+    /// Prepare a File-less kernel READ, WRITE, FLUSH or SHUTDOWN at the exact authenticated
+    /// Device, without selecting an attached device above it. The native caller retains the source
     /// IRP, data buffer, completion event and IOSB through provider acknowledgement.
     pub fn prepare_external_transfer_irp_owned_at_device(
         &mut self,
@@ -610,7 +610,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
             || !match (&request.parameters, request.major) {
                 (IoParameters::Read(parameters), major::IRP_MJ_READ)
                 | (IoParameters::Write(parameters), major::IRP_MJ_WRITE) => parameters.length != 0,
-                (IoParameters::FlushBuffers, major::IRP_MJ_FLUSH_BUFFERS) => true,
+                (IoParameters::FlushBuffers, major::IRP_MJ_FLUSH_BUFFERS)
+                | (IoParameters::Shutdown, major::IRP_MJ_SHUTDOWN) => true,
                 _ => false,
             }
         {

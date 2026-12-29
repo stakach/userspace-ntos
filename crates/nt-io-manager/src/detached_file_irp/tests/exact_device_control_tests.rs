@@ -150,10 +150,16 @@ fn fileless_write_and_flush_dispatch_at_the_exact_device() {
         ExternalFileIrpBuffers::new(vec![1, 2, 3, 4], vec![])).unwrap();
     assert_eq!(prepared.route().device_id(), lower);
     assert_eq!(prepared.projection().major, major::IRP_MJ_WRITE);
-    let flush = at_lower(&f, major::IRP_MJ_FLUSH_BUFFERS, IoParameters::FlushBuffers);
-    let prepared = policy.prepare(&mut f.io, flush,
-        ExternalFileIrpBuffers::new(vec![], vec![])).unwrap();
-    assert_eq!(prepared.route().device_id(), lower);
+    // A filter also passes a shutdown on to the file system below it.
+    for (major, parameters) in [
+        (major::IRP_MJ_FLUSH_BUFFERS, IoParameters::FlushBuffers),
+        (major::IRP_MJ_SHUTDOWN, IoParameters::Shutdown),
+    ] {
+        let request = at_lower(&f, major, parameters);
+        let prepared = policy.prepare(&mut f.io, request,
+            ExternalFileIrpBuffers::new(vec![], vec![])).unwrap();
+        assert_eq!((prepared.route().device_id(), prepared.projection().major), (lower, major));
+    }
     let mismatch = at_lower(&f, major::IRP_MJ_READ, IoParameters::Write(data));
     assert_eq!(policy.prepare(&mut f.io, mismatch,
         ExternalFileIrpBuffers::new(vec![1, 2, 3, 4], vec![])).err(),

@@ -1,5 +1,6 @@
-//! Admission of a retained kernel READ, WRITE or FLUSH without a File at an exact device: how a
-//! file system reaches its volume, and how a partition driver reaches its disk.
+//! Admission of a retained kernel READ, WRITE, FLUSH or SHUTDOWN without a File at an exact
+//! device: how a file system reaches its volume, a partition driver its disk, and a filter the
+//! file system below it.
 //!
 //! The native adapter obtains the buffers from the protected source ledger and
 //! revalidates their physical allocations before copying the data. This
@@ -24,6 +25,7 @@ pub enum DeviceTransferKind {
     Read,
     Write,
     Flush,
+    Shutdown,
 }
 
 impl DeviceTransferKind {
@@ -32,6 +34,7 @@ impl DeviceTransferKind {
             major::IRP_MJ_READ => Some(Self::Read),
             major::IRP_MJ_WRITE => Some(Self::Write),
             major::IRP_MJ_FLUSH_BUFFERS => Some(Self::Flush),
+            major::IRP_MJ_SHUTDOWN => Some(Self::Shutdown),
             _ => None,
         }
     }
@@ -41,7 +44,13 @@ impl DeviceTransferKind {
             Self::Read => major::IRP_MJ_READ,
             Self::Write => major::IRP_MJ_WRITE,
             Self::Flush => major::IRP_MJ_FLUSH_BUFFERS,
+            Self::Shutdown => major::IRP_MJ_SHUTDOWN,
         }
+    }
+
+    /// Whether the request moves data. The stack location of one that does not has no parameters.
+    pub const fn has_data(self) -> bool {
+        matches!(self, Self::Read | Self::Write)
     }
 
     const fn stack_flags(self) -> u8 {
@@ -49,6 +58,7 @@ impl DeviceTransferKind {
             Self::Read => SL_OVERRIDE_VERIFY_VOLUME,
             Self::Write => SL_OVERRIDE_VERIFY_VOLUME | SL_WRITE_THROUGH,
             Self::Flush => SL_OVERRIDE_VERIFY_VOLUME,
+            Self::Shutdown => 0,
         }
     }
 }
@@ -98,7 +108,7 @@ impl SourceDeviceTransfer {
     }
 }
 
-/// The memory that is read or written, held live by its exact source packet. A FLUSH has none.
+/// The memory that is read or written, held live by its exact source packet. Only a READ or WRITE has any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceDeviceTransferBuffers {
     pub source: SourceIrpAllocation,
@@ -149,15 +159,11 @@ pub fn admit_source_device_transfer(
     let flags = crate::irp_request_flags::IrpRequestFlags::from_driver_irp(
         request.major, request.minor, request.irp_flags,
     )?;
-    let (length, byte_offset) = match kind {
-        // The stack location of a FLUSH has no parameters.
-        DeviceTransferKind::Flush => {
-            admits_no_data(&request, &buffers, flags.buffer_method).then_some((0, 0))?
-        }
-        DeviceTransferKind::Read | DeviceTransferKind::Write => {
-            admits_data(kind, &request, &buffers, flags.buffer_method)
-                .then_some((request.length, request.byte_offset))?
-        }
+    let (length, byte_offset) = if kind.has_data() {
+        admits_data(kind, &request, &buffers, flags.buffer_method)
+            .then_some((request.length, request.byte_offset))?
+    } else {
+        admits_no_data(&request, &buffers, flags.buffer_method).then_some((0, 0))?
     };
     Some(SourceDeviceTransfer {
         source: request.source,

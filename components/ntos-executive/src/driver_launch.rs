@@ -10492,7 +10492,8 @@ unsafe fn forward_hosted_device_transfer(
         device, irp, next, current_location_after_forward, entry)
 }
 
-/// A READ, WRITE or FLUSH without a File, as a file system sends them to its volume.
+/// A READ, WRITE, FLUSH or SHUTDOWN without a File, as a file system sends them to its volume
+/// and a filter to the file system below it.
 unsafe fn is_fileless_transfer(major: u64, next: u64) -> bool {
     nt_io_manager::source_device_transfer::DeviceTransferKind::from_major(major as u8).is_some()
         && read_unaligned(next as *const nt_kernel_abi::IoStackLocation).file_object.0 == 0
@@ -42791,8 +42792,10 @@ unsafe fn run_irp_with_bank(
             (0, if outlen != 0 { data } else { 0 }, 0, 0)
         }
         _ if major as u8 == major::IRP_MJ_SET_SECURITY => (0, 0, 0, 0),
-        // It moves no data, and a driver that passes it on names none.
-        _ if major as u8 == major::IRP_MJ_FLUSH_BUFFERS => (0, 0, 0, 0),
+        // They move no data, and a driver that passes one on names none.
+        _ if matches!(major as u8, major::IRP_MJ_FLUSH_BUFFERS | major::IRP_MJ_SHUTDOWN) => {
+            (0, 0, 0, 0)
+        }
         _ if is_scsi || is_tdi => (0, 0, 0, 0),
         _ if read_write_buffers.is_some() => {
             let plan = read_write_buffers.unwrap();
