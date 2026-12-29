@@ -10931,7 +10931,6 @@ unsafe fn spawn_requested_hosted_exe(
         Some(ntdll),
         true,
         false,
-        0,
         child_pid as u64,
         child_tid as u64,
         initial_priority,

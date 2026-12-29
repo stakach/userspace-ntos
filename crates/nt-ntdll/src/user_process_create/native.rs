@@ -45,6 +45,20 @@ fn checked(status: u64) -> Result<(), u32> {
     if (status as i32) < 0 { Err(status) } else { Ok(()) }
 }
 
+/// `RtlUserThreadStart`, which the DLL crate exports. ntdll is at the same address in the child.
+#[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "native_transport"))]
+fn user_thread_start() -> u64 {
+    unsafe extern "system" {
+        fn RtlUserThreadStart(start_address: *mut core::ffi::c_void, parameter: *mut core::ffi::c_void);
+    }
+    RtlUserThreadStart as *const () as u64
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "native_transport")))]
+fn user_thread_start() -> u64 {
+    unreachable!("only the DLL creates processes")
+}
+
 struct NativeUserProcessOps;
 
 impl NativeUserProcessOps {
@@ -393,8 +407,9 @@ impl UserProcessOps for NativeUserProcessOps {
             stack.allocated_stack_base,
         ];
         let mut context = nt_thread_start::AlignedAmd64Context::zeroed();
-        if !nt_thread_start::initialize_amd64_user_context(
+        if !nt_thread_start::initialize_amd64_process_context(
             context.as_bytes_mut(),
+            user_thread_start(),
             image.transfer_address(),
             peb,
             stack.stack_base,

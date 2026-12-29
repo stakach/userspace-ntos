@@ -12,12 +12,7 @@ pub(crate) fn allocate_unpublished_image_lifetime() -> nt_memory_manager::Memory
     nt_memory_manager::MemoryLifetime::UnpublishedImage(token)
 }
 
-/// OUR Rust ntdll's `LdrpInitialize` RVA, derived once at boot from the loaded ntdll's export table
-/// (main.rs) — our ntdll is `\reactos\system32\ntdll.dll` for EVERY process, so all SEC_IMAGE spawns
-/// call this RVA (never the retired real-ntdll fixed 0x8e70). 0 until set. Since it is non-zero for
-/// all hosted spawns, it also selects the NATIVE seL4-Call transport uniformly (see `spawn_sec_image`).
-pub(crate) static OUR_LDRP_RVA: AtomicU64 = AtomicU64::new(0);
-/// RVA of `LdrInitializeThunk`, used by secondary-thread startup trampolines.
+/// RVA of our ntdll's `LdrInitializeThunk`, resolved from its export table at boot.
 pub(crate) static OUR_LDR_INITIALIZE_THUNK_RVA: AtomicU64 = AtomicU64::new(0);
 /// Resolved native NtContinue entry required after additional-thread loader initialization.
 pub(crate) static OUR_NT_CONTINUE_RVA: AtomicU64 = AtomicU64::new(0);
@@ -53,18 +48,6 @@ pub(crate) fn boot_paths() -> &'static nt_fs::BootPaths {
 
 pub(crate) fn published_boot_system_root() -> &'static [u8] {
     boot_paths().system_root()
-}
-
-/// The effective `LdrpInitialize` RVA for a spawn: the explicit `ldrpinit_rva` if the caller passed
-/// one, else the globally-derived OUR ntdll RVA. There is no real-ntdll fallback (our ntdll is THE
-/// ntdll); if neither is set the spawn can't produce a working trampoline, so 0 is returned and the
-/// caller (setup_env) falls back to the raw entry.
-pub(crate) fn effective_ldrp_rva(explicit: u64) -> u64 {
-    if explicit != 0 {
-        explicit
-    } else {
-        OUR_LDRP_RVA.load(Ordering::Relaxed)
-    }
 }
 
 #[inline]
@@ -537,15 +520,10 @@ pub(crate) struct SecImageSpawn {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SecImageSpawnError {
-    Startup(nt_exe_image::StartupTrampolineError),
+    /// The ntdll of the process lacks an entry point its first thread needs.
+    Startup,
     PlacementAllocation,
     InvalidPlacement,
-}
-
-impl From<nt_exe_image::StartupTrampolineError> for SecImageSpawnError {
-    fn from(error: nt_exe_image::StartupTrampolineError) -> Self {
-        Self::Startup(error)
-    }
 }
 
 /// What this constructor actually installed, not a later reconstruction from process identity.
@@ -982,11 +960,6 @@ pub(crate) unsafe fn spawn_sec_image(
     image_path: &[u8],
     cmd_line: &[u8],
     start_immediately: bool,
-    // ntdll_plan.md Step 4.A: the RVA of ntdll's `LdrpInitialize` the trampoline calls. The REAL
-    // ReactOS ntdll's is 0x8e70 (its build-fixed RVA); OUR Rust ntdll's is DIFFERENT + not stable
-    // across builds (0x1050 in the current build) — so the caller DERIVES it from OUR DLL's export
-    // table (nt-pe-loader) and passes it here.
-    ldrpinit_rva: u64,
 ) -> Result<SecImageSpawn, SecImageSpawnError> {
     assert!(lifetime.is_valid(), "SEC_IMAGE spawn requires exact memory lifetime");
     assert_eq!(layout.size(), u64::from(pe.size_of_image()));
@@ -997,26 +970,11 @@ pub(crate) unsafe fn spawn_sec_image(
     if let nt_memory_manager::MemoryLifetime::Process(process) = lifetime {
         assert_eq!(u64::from(process.pid), client_process_id, "SEC_IMAGE PID differs from owner");
     }
-    // Resolve both entrypoints from the exact ntdll mapped into this child. This preflight
+    // Resolve every entry point from the exact ntdll mapped into this child. This preflight
     // precedes cap allocation and publication, so an incomplete DLL cannot leave native effects.
+    let stack_top = STACK_BASE + STACK_FRAMES * 0x1000 - 16;
     let startup = if setup_env {
-        let (ntdll_base, ntdll_pe) = ntdll
-            .ok_or(nt_exe_image::StartupTrampolineError::MissingThreadExit)?;
-        let thread_exit_rva = ntdll_pe
-            .export_rva_by_name("RtlExitUserThread")
-            .ok()
-            .flatten()
-            .map(u64::from)
-            .ok_or(nt_exe_image::StartupTrampolineError::MissingThreadExit)?;
-        Some(nt_exe_image::StartupTrampoline::emit(
-            SMSS_PEB_VA + 0x900,
-            SMSS_PEB_VA,
-            ntdll_base,
-            layout.base(),
-            layout.entry(),
-            effective_ldrp_rva(ldrpinit_rva),
-            thread_exit_rva,
-        )?)
+        Some(crate::process_start::prepare(ntdll, layout.entry(), stack_top)?)
     } else {
         None
     };
@@ -1318,6 +1276,11 @@ pub(crate) unsafe fn spawn_sec_image(
         // GUI state remains zero until the real win32k thread/desktop connection publishes it.
         // In particular, user32 GetW32ThreadInfo must enter NtUserGetThreadState on first use.
         crate::seed_teb_tail_canary(scr + 0x5000);
+        let startup = startup.as_ref().expect("preflighted executable startup");
+        let start_context = scr + 0x5000 + nt_thread_start::START_CONTEXT_TEB_OFFSET - 0x1000;
+        for (j, &b) in startup.context.as_bytes().iter().enumerate() {
+            core::ptr::write_volatile((start_context + j as u64) as *mut u8, b);
+        }
         crate::publish_process_teb_tail_alias(pi as usize, teb2);
         let teb2_client_cap = checked_spawn_copy_cap(teb2, b"teb-tail-target");
         let _ = checked_spawn_page_map(
@@ -1636,15 +1599,7 @@ pub(crate) unsafe fn spawn_sec_image(
             print_str(b"\n");
             panic!("hosted kuser page ownership unavailable");
         }
-        // Trampoline: enter ntdll's REAL loader init, LdrpInitialize (ntdll+0x8e70, the target of
-        // LdrInitializeThunk's `mov rcx,r9; jmp`). It does the whole process bring-up — reads
-        // TEB/PEB/KUSER, NtQueryVirtualMemory, creates the process heap (RtlCreateHeap itself),
-        // builds the loader module list, then NtContinue's to the image entry. RCX = a CONTEXT
-        // record (which LdrpInitialize eventually resumes to reach smss's entry). We point it at a
-        // zeroed slot in the PEB page tail for now; the Nt* cascade LdrpInitialize issues is
-        // serviced by the executive (NtQueryVirtualMemory added; more to come). The entry runs
-        // with RSP 16-aligned, so `call` gives LdrpInitialize a correctly-aligned frame.
-        let _ = pe.entry_point_rva();
+        // Trampoline: run the loader, then continue from the start context behind the TEB.
         let tramp = alloc_frame();
         let _ = checked_spawn_page_map(
             tramp,
@@ -1654,8 +1609,7 @@ pub(crate) unsafe fn spawn_sec_image(
             b"tramp-scratch",
         );
         zero_scratch_page(scr + 0x2000);
-        let startup = startup.as_ref().expect("preflighted executable startup");
-        for (j, &b) in startup.bytes().iter().enumerate() {
+        for (j, &b) in startup.trampoline.as_bytes().iter().enumerate() {
             core::ptr::write_volatile((scr + 0x2000 + j as u64) as *mut u8, b);
         }
         let tramp_client = checked_spawn_copy_cap(tramp, b"tramp-target");
@@ -1705,7 +1659,6 @@ pub(crate) unsafe fn spawn_sec_image(
         tcb,
         b"secimage-set-ipc",
     );
-    let stack_top = STACK_BASE + STACK_FRAMES * 0x1000 - 16;
     checked_spawn_tcb_op(
         tcb_write_registers_r(tcb, entry, stack_top, 0),
         tcb,
@@ -1723,7 +1676,6 @@ pub(crate) unsafe fn spawn_sec_image(
     //     collides with a legal seL4 syscall number. Explorer's
     //     `SetWindowLongPtrW(hwnd, GWLP_WNDPROC=-4, ...)` depends on this; without the flag, -4 is
     //     `SysNBSendWait` and win32k never sees NtUserSetWindowLongPtr.
-    let _native_transport = effective_ldrp_rva(ldrpinit_rva) != 0;
     checked_spawn_tcb_op(
         tcb_set_hosted_syscalls_r(tcb),
         tcb,
