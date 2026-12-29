@@ -111,6 +111,7 @@ mod provider_section_cleanup;
 mod provider_section_receipts;
 mod registry_query_diagnostics;
 mod process_terminal_receipt;
+mod process_start;
 mod provider_mm_section_objects;
 mod borrowed_client_pages;
 mod win32k_session_views;
@@ -27232,6 +27233,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQueryMultipleValueKey, 0x472),
             (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
+            (NativeService::NtQueryDirectoryFileEx, 0x467),
+            (NativeService::NtNotifyChangeDirectoryFileEx, 0x454),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
             (NativeService::NtFlushProcessWriteBuffers, SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS as u32),
             (NativeService::NtWaitForMultipleObjects32, SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 as u32),
@@ -27934,8 +27937,8 @@ unsafe fn spawn_hosted_thread_mechanism(
         return failed!(b"trampoline-scratch-map", ThreadConstructionError::Native(e_tramp_exec_map), scr + 0x2000);
     }
     if let Some(context) = t.user_context {
-        const CONTEXT_OFFSET: u64 = 0x1900;
-        const _: () = assert!(0x1900 + nt_thread_start::AMD64_CONTEXT_SIZE <= 0x1fc0);
+        const CONTEXT_OFFSET: u64 = nt_thread_start::START_CONTEXT_TEB_OFFSET;
+        const _: () = assert!(CONTEXT_OFFSET as usize + nt_thread_start::AMD64_CONTEXT_SIZE <= 0x1fc0);
         let context_scratch = scr + CONTEXT_OFFSET;
         let context_target = t.teb_va + CONTEXT_OFFSET;
         if context.initial_context.startup_projection() != context.start {
@@ -31452,7 +31455,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             false,
             0,
             0,
-            0,
             100, // isolated SEC_IMAGE diagnostic has no canonical PM thread
         );
         if let Ok(spawn) = spawn {
@@ -33873,7 +33875,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                             .map(u64::from)
                             .unwrap_or(0)
                     };
-                    let smss_ldrp_rva = ntdll_export_rva("LdrpInitialize");
                     let callback_dispatcher_rva = ntdll_export_rva("KiUserCallbackDispatcher");
                     let apc_dispatcher_rva = ntdll_export_rva("KiUserApcDispatcher");
                     let ldr_initialize_thunk_rva = ntdll_export_rva("LdrInitializeThunk");
@@ -33884,7 +33885,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     // Publish it so EVERY hosted SEC_IMAGE spawn (csrss/winlogon/services/lsass, all
                     // spawned in service_sec_image.rs) calls OUR LdrpInitialize + uses the native
                     // transport — our ntdll is the ntdll for all of them, not just smss.
-                    img_spawn::OUR_LDRP_RVA.store(smss_ldrp_rva, Ordering::Relaxed);
                     img_spawn::OUR_LDR_INITIALIZE_THUNK_RVA
                         .store(ldr_initialize_thunk_rva, Ordering::Relaxed);
                     img_spawn::OUR_NT_CONTINUE_RVA.store(nt_continue_rva, Ordering::Relaxed);
@@ -33892,8 +33892,8 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         .store(callback_dispatcher_rva, Ordering::Relaxed);
                     img_spawn::OUR_KI_USER_APC_DISPATCHER_RVA
                         .store(apc_dispatcher_rva, Ordering::Relaxed);
-                    print_str(b"[ntos-exec] ntdll = OUR Rust ntdll, LdrpInitialize RVA=0x");
-                    print_hex(smss_ldrp_rva as u32);
+                    print_str(b"[ntos-exec] ntdll = OUR Rust ntdll, LdrInitializeThunk RVA=0x");
+                    print_hex(ldr_initialize_thunk_rva as u32);
                     print_str(b"\n");
                     let smss_ntdll_pe: &nt_pe_loader::PeFile = &ntdll_pe;
                     // setup_env=true: a PEB + process params + trampoline so smss's entry gets a
@@ -33928,7 +33928,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         Some((NTDLL_BASE, smss_ntdll_pe)),
                         true,
                         false,
-                        smss_ldrp_rva,
                         u64::from(smss_client_id.unique_process),
                         u64::from(smss_client_id.unique_thread),
                         smss_priority,

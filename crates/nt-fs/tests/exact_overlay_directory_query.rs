@@ -64,3 +64,30 @@ fn synchronize_only_open_can_set_file_basic_attributes() {
     assert_eq!(fs.query_metadata(path).unwrap().attributes & FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_READONLY);
 }
+
+#[test]
+fn a_query_without_the_cursor_starts_over_and_leaves_the_scan_where_it_was() {
+    let mut fs = FileSystem::new(MemFs::new());
+    for name in ["a", "b"] {
+        assert!(fs.provision_directory(&format!(r"\??\C:\scan\{name}")));
+    }
+    let directory = fs.zw_create_file(
+        r"\??\C:\scan", FILE_READ_DATA, 0, FILE_SHARE_READ, FILE_OPEN, FILE_DIRECTORY_FILE,
+    ).handle;
+    let mut name = |fs: &mut FileSystem, cursor: bool| {
+        let mut output = [0u8; 256];
+        let result = if cursor {
+            fs.zw_query_directory_file(directory, FILE_NAMES_INFORMATION, true, None, false, &mut output)
+        } else {
+            fs.zw_query_directory_file_without_cursor(
+                directory, FILE_NAMES_INFORMATION, true, None, &mut output,
+            )
+        };
+        assert_eq!(result.status, STATUS_SUCCESS);
+        output[8..result.information].to_vec()
+    };
+    let first = name(&mut fs, true);
+    assert_eq!(name(&mut fs, false), first);
+    assert_eq!(name(&mut fs, false), first);
+    assert_ne!(name(&mut fs, true), first);
+}

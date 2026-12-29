@@ -38,6 +38,8 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtSetIntervalProfile, 0x49a, 2),
         (NativeService::NtAreMappedFilesTheSame, 0x41d, 2),
         (NativeService::NtCompareTokens, 0x425, 3),
+        (NativeService::NtQueryDirectoryFileEx, 0x467, 10),
+        (NativeService::NtNotifyChangeDirectoryFileEx, 0x454, 10),
         (NativeService::NtQueryMultipleValueKey, 0x472, 6),
         (NativeService::NtSetInformationKey, 0x495, 4),
         (NativeService::NtCreateSectionEx, 0x42e, 9),

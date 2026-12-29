@@ -84,6 +84,17 @@ IMPORT NTSTATUS RtlDeleteSecurityObject(void **);
 IMPORT NTSTATUS NtDuplicateToken(HANDLE, uint32_t, OBJECT_ATTRIBUTES *, uint8_t, uint32_t, HANDLE *);
 IMPORT NTSTATUS RtlDefaultNpAcl(void **);
 IMPORT NTSTATUS RtlRemovePrivileges(HANDLE, const uint32_t *, uint32_t);
+IMPORT NTSTATUS NtQueryDirectoryFileEx(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *,
+                                      uint32_t, uint32_t, uint32_t, UNICODE_STRING *);
+IMPORT NTSTATUS NtNotifyChangeDirectoryFileEx(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *,
+                                             void *, uint32_t, uint32_t, uint8_t, uint32_t);
+IMPORT NTSTATUS NtGetContextThread(HANDLE, void *);
+IMPORT NTSTATUS NtSetContextThread(HANDLE, void *);
+IMPORT NTSTATUS NtResumeThread(HANDLE, uint32_t *);
+IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t *);
+IMPORT void RtlCaptureContext(void *);
+IMPORT void RtlUserThreadStart(void *, void *);
+IMPORT void RtlExitUserThread(NTSTATUS);
 IMPORT double sin(double);
 IMPORT double cos(double);
 IMPORT double floor(double);
@@ -1319,6 +1330,166 @@ static void process_suspend_case(void)
     ++completed;
 }
 
+/* The registers of another thread, as its own code sees them. */
+typedef struct { _Alignas(16) unsigned char Bytes[0x4d0]; } CONTEXT;
+#define CONTEXT_FULL 0x0010000bu
+enum { CONTEXT_FLAGS = 0x30, CONTEXT_RAX = 0x78, CONTEXT_RCX = 0x80, CONTEXT_RDX = 0x88,
+       CONTEXT_RSP = 0x98, CONTEXT_RIP = 0xf8 };
+static uint64_t *reg(CONTEXT *context, size_t offset) { return (uint64_t *)(context->Bytes + offset); }
+static NTSTATUS get_context(HANDLE thread, CONTEXT *context)
+{
+    fill(context, sizeof(*context), 0);
+    *(uint32_t *)(context->Bytes + CONTEXT_FLAGS) = CONTEXT_FULL;
+    return NtGetContextThread(thread, context);
+}
+
+/* The first thread of a child starts where, and on the stack, its creator said. */
+static void child_context(void)
+{
+    uint16_t units[64]; void *parameters = 0; CONTEXT context;
+    RTL_USER_PROCESS_INFORMATION child = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\file_acceptance.exe", units);
+    child.Size = sizeof(child);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        created = RtlCreateUserProcess(&image, 0x40, parameters, 0, 0, 0, 0, 0, 0, &child);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("context-child-create", created, SUCCESS);
+    PROCESS_BASIC_INFORMATION process = {0}; THREAD_BASIC_INFORMATION thread = {0};
+    uint64_t tib[3] = {0, 0, 0};
+    status("context-child-process", NtQueryInformationProcess(child.Process, 0, &process,
+           sizeof(process), 0), SUCCESS);
+    status("context-child-thread", NtQueryInformationThread(child.Thread, 0, &thread,
+           sizeof(thread), 0), SUCCESS);
+    status("context-child-teb", NtReadVirtualMemory(child.Process, thread.TebBaseAddress, tib,
+           sizeof(tib), 0), SUCCESS);
+    status("context-child-get", get_context(child.Thread, &context), SUCCESS);
+    eq("context-child", "rip", *reg(&context, CONTEXT_RIP) == (uintptr_t)RtlUserThreadStart, 1);
+    eq("context-child", "entry", *reg(&context, CONTEXT_RCX) == child.ImageInformation[0], 1);
+    eq("context-child", "peb", *reg(&context, CONTEXT_RDX) == (uintptr_t)process.PebBaseAddress, 1);
+    eq("context-child", "stack", *reg(&context, CONTEXT_RSP) < tib[1]
+       && *reg(&context, CONTEXT_RSP) >= tib[2] && tib[1] - *reg(&context, CONTEXT_RSP) < 0x100, 1);
+    *reg(&context, CONTEXT_RIP) = (uintptr_t)RtlExitUserThread;
+    *reg(&context, CONTEXT_RCX) = 0x123;
+    status("context-child-set", NtSetContextThread(child.Thread, &context), SUCCESS);
+    status("context-child-again", get_context(child.Thread, &context), SUCCESS);
+    eq("context-child-again", "rcx", *reg(&context, CONTEXT_RCX), 0x123);
+    int64_t timeout = -600000000ll;
+    status("context-child-resume", NtResumeThread(child.Thread, 0), SUCCESS);
+    status("context-child-wait", NtWaitForSingleObject(child.Process, 0, &timeout), SUCCESS);
+    status("context-child-ended", NtQueryInformationProcess(child.Process, 0, &process,
+           sizeof(process), 0), SUCCESS);
+    eq("context-child-ended", "exit", (uint32_t)process.ExitStatus, 0x123);
+    (void)NtClose(child.Thread); (void)NtClose(child.Process);
+}
+
+static HANDLE context_gate;
+static unsigned context_waits, context_argument;
+__attribute__((noinline)) static NTSTATUS context_waiter(void *opaque)
+{
+    (void)opaque;
+    for (;;) {
+        if (NtWaitForSingleObject(context_gate, 0, 0) != SUCCESS) fail();
+        __atomic_add_fetch(&context_waits, 1, __ATOMIC_SEQ_CST);
+    }
+}
+static void context_redirected(void *argument)
+{
+    __atomic_store_n(&context_argument, (unsigned)(uintptr_t)argument, __ATOMIC_SEQ_CST);
+    RtlExitUserThread((NTSTATUS)0x77);
+}
+/* Stop the thread once it waits at the gate. Returns its context. */
+static NTSTATUS stop_at_gate(HANDLE thread, HANDLE never, CONTEXT *context)
+{
+    for (unsigned tries = 0; tries != 1000; ++tries) {
+        int64_t moment = -100000ll;
+        NTSTATUS result = NtSuspendThread(thread, 0);
+        if (result == SUCCESS) result = get_context(thread, context);
+        if (result != SUCCESS) return result;
+        if (*reg(context, CONTEXT_RCX) == (uintptr_t)context_gate
+            && *reg(context, CONTEXT_RIP) - (uintptr_t)context_waiter < 0x1000) return SUCCESS;
+        (void)NtResumeThread(thread, 0);
+        (void)NtWaitForSingleObject(never, 0, &moment);
+    }
+    return TIMEOUT;
+}
+static void thread_context_case(void)
+{
+    static volatile unsigned passes;
+    CONTEXT context; HANDLE never = 0, worker = 0; CLIENT_ID id = {0, 0};
+    THREAD_BASIC_INFORMATION ended = {0};
+    int64_t moment = -5000000ll, timeout = -100000000ll;
+    child_context();
+    status("context-gate", NtCreateEvent(&context_gate, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("context-never", NtCreateEvent(&never, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("context-worker", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, context_waiter, 0,
+           &worker, &id), SUCCESS);
+    status("context-wait-get", stop_at_gate(worker, never, &context), SUCCESS);
+    /* The same place again: the wait goes on and still has its status. */
+    status("context-wait-same", NtSetContextThread(worker, &context), SUCCESS);
+    status("context-wait-same-resume", NtResumeThread(worker, 0), SUCCESS);
+    status("context-wait-same-gate", NtSetEvent(context_gate, 0), SUCCESS);
+    for (unsigned tries = 0; tries != 1000 && !__atomic_load_n(&context_waits, __ATOMIC_SEQ_CST); ++tries) {
+        int64_t tick = -100000ll; (void)NtWaitForSingleObject(never, 0, &tick);
+    }
+    eq("context-wait-same", "waits", __atomic_load_n(&context_waits, __ATOMIC_SEQ_CST), 1);
+    /* Another place: the wait still has to end before the thread runs there. */
+    status("context-wait-again", stop_at_gate(worker, never, &context), SUCCESS);
+    *reg(&context, CONTEXT_RIP) = (uintptr_t)context_redirected;
+    *reg(&context, CONTEXT_RSP) = (*reg(&context, CONTEXT_RSP) & ~(uint64_t)15) - 0x108;
+    *reg(&context, CONTEXT_RCX) = 0x5a;
+    status("context-wait-moved", NtSetContextThread(worker, &context), SUCCESS);
+    status("context-wait-moved-resume", NtResumeThread(worker, 0), SUCCESS);
+    status("context-wait-goes-on", NtWaitForSingleObject(worker, 0, &moment), TIMEOUT);
+    status("context-wait-moved-gate", NtSetEvent(context_gate, 0), SUCCESS);
+    status("context-wait-left", NtWaitForSingleObject(worker, 0, &timeout), SUCCESS);
+    status("context-wait-ended", NtQueryInformationThread(worker, 0, &ended, sizeof(ended), 0), SUCCESS);
+    eq("context-wait-ended", "exit", (uint32_t)ended.ExitStatus, 0x77);
+    eq("context-wait-ended", "argument", context_argument, 0x5a);
+    eq("context-wait-ended", "waits", context_waits, 1);
+    /* A thread may move itself, and does not return from the service then. */
+    RtlCaptureContext(&context);
+    if (++passes == 1) {
+        *(uint32_t *)(context.Bytes + CONTEXT_FLAGS) = CONTEXT_FULL;
+        status("context-self-returned", NtSetContextThread(CURRENT_THREAD, &context),
+               (NTSTATUS)0x103);
+    }
+    eq("context-self", "passes", passes, 2);
+    (void)NtClose(worker); (void)NtClose(never); (void)NtClose(context_gate);
+    ++completed;
+}
+
+/* One name at a time: with the handle's position, or apart from it. */
+static NTSTATUS next_name(HANDLE directory, uint32_t flags, unsigned char *record)
+{
+    IO_STATUS_BLOCK iosb; fill(record, 600, 0);
+    return NtQueryDirectoryFileEx(directory, 0, 0, 0, &iosb, record, 600, 12, flags | 2, 0);
+}
+static void directory_ex_case(void)
+{
+    uint16_t units[64]; HANDLE directory = 0; IO_STATUS_BLOCK iosb = untouched();
+    _Alignas(8) unsigned char first[600], second[600];
+    UNICODE_STRING path = string("\\SystemRoot\\System32", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    status("directory-ex-open", NtOpenFile(&directory, 1 | SYNC, &oa, &iosb, 7,
+           1 | SYNC_NONALERT), SUCCESS);
+    status("directory-ex-apart", next_name(directory, 0x10, first), SUCCESS);
+    status("directory-ex-apart-again", next_name(directory, 0x10, second), SUCCESS);
+    eq("directory-ex-apart", "same", same(first, second, 600), 1);
+    status("directory-ex-first", next_name(directory, 0, second), SUCCESS);
+    eq("directory-ex-first", "same", same(first, second, 600), 1);
+    status("directory-ex-next", next_name(directory, 0, second), SUCCESS);
+    eq("directory-ex-next", "same", same(first, second, 600), 0);
+    status("directory-ex-restart", next_name(directory, 1, second), SUCCESS);
+    eq("directory-ex-restart", "same", same(first, second, 600), 1);
+    status("directory-ex-position", next_name(directory, 4, second), BAD_PARAMETER);
+    status("directory-ex-notify-class", NtNotifyChangeDirectoryFileEx(directory, 0, 0, 0, &iosb,
+           second, 600, 1, 0, 9), (NTSTATUS)0xc0000003u);
+    (void)NtClose(directory);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -1785,8 +1956,10 @@ void NtProcessStartup(void *peb)
     segment_case();
     private_security_case();
     library_case();
+    thread_context_case();
+    directory_ex_case();
     io_object_case();
-    eq("PASS", "cases", completed, 40);
+    eq("PASS", "cases", completed, 42);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
