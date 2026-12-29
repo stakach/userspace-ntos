@@ -237,7 +237,7 @@ fn a_parked_page_is_written_once_its_section_is_released() {
 
 #[test]
 fn the_mapped_page_writer_retries_a_transient_failure() {
-    let (table, _, identity) = live_section_with_failed_page(RESOURCES);
+    let (mut table, _, identity) = live_section_with_failed_page(RESOURCES);
     let next = table.next_unmapped_page_write().unwrap();
     assert_eq!((next.via, next.ticket.page_index), (identity, 1), "MmIsRetryIoStatus");
     assert!(table.has_async_dirty_pages());

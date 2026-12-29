@@ -68,6 +68,10 @@ IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, u
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t *, uint32_t, uint32_t, HANDLE);
+IMPORT NTSTATUS NtMapViewOfSection(HANDLE, HANDLE, void **, uintptr_t, size_t, int64_t *, size_t *,
+                                  uint32_t, uint32_t, uint32_t);
+IMPORT NTSTATUS NtUnmapViewOfSection(HANDLE, void *);
 IMPORT NTSTATUS NtFlushBuffersFile(HANDLE, IO_STATUS_BLOCK *);
 IMPORT NTSTATUS NtSuspendProcess(HANDLE);
 IMPORT NTSTATUS NtResumeProcess(HANDLE);
@@ -1303,6 +1307,95 @@ static void refused_request_case(void)
     ++completed;
 }
 
+/* A file system asks the memory manager before it cuts, writes or deletes a file. */
+#define USER_MAPPED ((NTSTATUS)0xc0000243u)
+#define CANNOT_DELETE ((NTSTATUS)0xc0000121u)
+#define SHARING_VIOLATION ((NTSTATUS)0xc0000043u)
+static unsigned char image_bytes[0x40000];
+
+static NTSTATUS open_path(const char *name, HANDLE *file, uint32_t access, uint32_t disposition)
+{
+    uint16_t units[64]; IO_STATUS_BLOCK iosb;
+    UNICODE_STRING path = string(name, units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    return NtCreateFile(file, access | SYNC, &oa, &iosb, 0, 0x80, 7, disposition,
+                        NON_DIRECTORY | SYNC_NONALERT, 0, 0);
+}
+static NTSTATUS set_end(HANDLE file, int64_t size)
+{ IO_STATUS_BLOCK iosb; return NtSetInformationFile(file, &iosb, &size, sizeof(size), 20); }
+static NTSTATUS set_delete(HANDLE file)
+{ IO_STATUS_BLOCK iosb; uint8_t yes = 1; return NtSetInformationFile(file, &iosb, &yes, 1, 13); }
+static NTSTATUS map_file(HANDLE section, void **view, uint32_t protection)
+{
+    size_t size = 0; *view = 0;
+    return NtMapViewOfSection(section, CURRENT_PROCESS, view, 0, 0, 0, &size, 2, 0, protection);
+}
+static NTSTATUS image_section(HANDLE *section, HANDLE file)
+{ return NtCreateSection(section, 0xd, 0, 0, 0x20, 0x01000000u, file); }
+
+static void mapped_file_case(void)
+{
+    const char *name = "\\SystemRoot\\Fonts\\ntos-mapped.tmp";
+    HANDLE file = 0, other = 0, section = 0; void *view = 0;
+    status("mapped-create", open_path(name, &file, 0x10003, 5), SUCCESS);
+    status("mapped-size", set_end(file, 0x2000), SUCCESS);
+    status("mapped-section", NtCreateSection(&section, 0xf001f, 0, 0, 4, 0x08000000u, file), SUCCESS);
+    status("mapped-view", map_file(section, &view, 4), SUCCESS);
+    ((volatile unsigned char *)view)[0x1800] = 0x5a;
+    status("mapped-cut", set_end(file, 0x1000), USER_MAPPED);
+    status("mapped-grow", set_end(file, 0x3000), SUCCESS);
+    status("mapped-keep", set_end(file, 0x2000), SUCCESS);
+    status("mapped-overwrite", open_path(name, &other, 1, 5), USER_MAPPED);
+    status("mapped-delete", set_delete(file), CANNOT_DELETE);
+    status("mapped-write-open", open_path(name, &other, 2, 1), SUCCESS);
+    status("mapped-write-close", NtClose(other), SUCCESS);
+    status("mapped-unmap", NtUnmapViewOfSection(CURRENT_PROCESS, view), SUCCESS);
+    status("mapped-section-close", NtClose(section), SUCCESS);
+    status("mapped-cut-after", set_end(file, 0x1000), SUCCESS);
+    status("mapped-overwrite-after", open_path(name, &other, 1, 5), SUCCESS);
+    status("mapped-overwrite-close", NtClose(other), SUCCESS);
+    status("mapped-remove", set_delete(file), SUCCESS);
+    status("mapped-close", NtClose(file), SUCCESS);
+    ++completed;
+}
+
+/* This program's own file, and a copy of it that is mapped, rewritten and mapped again. */
+static void mapped_image_case(void)
+{
+    const char *self = "\\SystemRoot\\System32\\file_acceptance.exe";
+    const char *name = "\\SystemRoot\\Fonts\\ntos-image.tmp";
+    HANDLE file = 0, other = 0, section = 0; void *view = 0;
+    IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0;
+    status("image-self-open", open_path(self, &file, 1, 1), SUCCESS);
+    status("image-self-read", NtReadFile(file, 0, 0, 0, &iosb, image_bytes, sizeof(image_bytes),
+           &start, 0), SUCCESS);
+    const uint32_t length = (uint32_t)iosb.Information;
+    status("image-self-close", NtClose(file), SUCCESS);
+    status("image-self-write", open_path(self, &other, 2, 1), SHARING_VIOLATION);
+
+    status("image-create", open_path(name, &file, 2, 5), SUCCESS);
+    status("image-write", NtWriteFile(file, 0, 0, 0, &iosb, image_bytes, length, &start, 0), SUCCESS);
+    status("image-close", NtClose(file), SUCCESS);
+    status("image-open", open_path(name, &file, 0x10021, 1), SUCCESS);
+    status("image-section", image_section(&section, file), SUCCESS);
+    NTSTATUS mapped = map_file(section, &view, 0x20);
+    if (mapped == (NTSTATUS)0x40000003u) mapped = SUCCESS; /* STATUS_IMAGE_NOT_AT_BASE */
+    status("image-view", mapped, SUCCESS);
+    status("image-write-open", open_path(name, &other, 2, 1), SHARING_VIOLATION);
+    status("image-delete", set_delete(file), CANNOT_DELETE);
+    status("image-unmap", NtUnmapViewOfSection(CURRENT_PROCESS, view), SUCCESS);
+    status("image-section-close", NtClose(section), SUCCESS);
+    /* Nobody uses the image now. A longer file must not be taken for the one that was mapped. */
+    status("image-rewrite-open", open_path(name, &other, 2, 1), SUCCESS);
+    status("image-rewrite", NtWriteFile(other, 0, 0, 0, &iosb, image_bytes, length + 0x200, &start, 0),
+           SUCCESS);
+    status("image-rewrite-close", NtClose(other), SUCCESS);
+    status("image-new-section", image_section(&section, file), SUCCESS);
+    status("image-new-close", NtClose(section), SUCCESS);
+    status("image-remove", set_delete(file), SUCCESS);
+    status("image-done", NtClose(file), SUCCESS);
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1397,7 +1490,9 @@ void NtProcessStartup(void *peb)
     process_suspend_case();
     object_name_case();
     refused_request_case();
-    eq("PASS", "cases", completed, 34);
+    mapped_file_case();
+    mapped_image_case();
+    eq("PASS", "cases", completed, 35);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

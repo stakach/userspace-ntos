@@ -4175,6 +4175,7 @@ impl ExecNtHandler {
         write_field!(data_section_security, Vec::new());
         write_field!(data_section_names, Vec::new());
         write_field!(image_sections, native_image_sections::NativeImageStore::new());
+        unsafe { (*core::ptr::addr_of_mut!((*slot).image_sections)).tell_file_systems(mapped_file_checks::file_use()) };
         write_field!(process_image_owners, Vec::new());
         write_field!(native_image_views, Vec::new());
         write_field!(events, events);

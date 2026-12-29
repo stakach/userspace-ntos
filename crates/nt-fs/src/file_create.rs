@@ -349,7 +349,10 @@ impl FileSystem {
                 };
             }
         }
-        if let Err(status) = self.check_create_delete_state(&plan, options) {
+        if let Err(status) = self
+            .check_create_delete_state(&plan, options)
+            .and_then(|()| self.check_create_sections(&plan, share, options))
+        {
             return CreateResult {
                 status,
                 handle: INVALID_HANDLE,

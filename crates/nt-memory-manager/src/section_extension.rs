@@ -79,7 +79,12 @@ impl GenericSectionTable {
         let entry = &mut self.sections[section.index];
         entry.size = entry.size.max(new_size);
         entry.backing.file_extent = entry.backing.file_extent.max(end_of_file);
-        Ok(entry.size)
+        let (size, file, area) = (entry.size, entry.backing.file, entry.control_area);
+        if let Some(area) = self.control_areas.iter_mut().find(|row| row.id == area) {
+            area.segment_extent = area.segment_extent.max(size);
+        }
+        self.publish_mapped_extent(file);
+        Ok(size)
     }
 }
 

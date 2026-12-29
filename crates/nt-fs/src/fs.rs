@@ -63,6 +63,12 @@ mod file_create;
 #[path = "delete_disposition.rs"]
 mod delete_disposition;
 
+#[path = "file_sections.rs"]
+mod file_sections;
+pub use file_sections::{
+    admit_create_over_sections, admit_set_over_sections, FileSectionChecks,
+};
+
 #[path = "basic_information.rs"]
 mod basic_information;
 pub(crate) use basic_information::BasicInformationChange;
@@ -3778,6 +3784,8 @@ impl MemFs {
 pub struct FileShareAccess {
     read: bool,
     write: bool,
+    /// More than appending was asked for by name.
+    writes_data: bool,
     delete: bool,
     shared_read: bool,
     shared_write: bool,
@@ -3797,6 +3805,7 @@ impl FileShareAccess {
         Self {
             read: false,
             write: false,
+            writes_data: false,
             delete: false,
             shared_read: false,
             shared_write: false,
@@ -3819,11 +3828,16 @@ impl FileShareAccess {
                     != 0,
             write: all
                 || desired_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE) != 0,
+            writes_data: desired_access & (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL) != 0,
             delete: all || desired_access & DELETE != 0,
             shared_read: share_access & FILE_SHARE_READ != 0,
             shared_write: share_access & FILE_SHARE_WRITE != 0,
             shared_delete: share_access & FILE_SHARE_DELETE != 0,
         }
+    }
+
+    fn writes_data(self) -> bool {
+        self.writes_data
     }
 
     fn participates(self) -> bool {
@@ -4233,6 +4247,7 @@ pub struct FileSystem {
     /// Destroyed completion-bound objects whose numbers wait for the executive's release.
     retired_completion_bindings: Vec<u64>,
     file_cleanup_effects: FileCleanupEffects,
+    section_checks: Option<&'static dyn FileSectionChecks>,
     #[cfg(test)]
     create_fail_at: Option<usize>,
 }
@@ -4278,6 +4293,7 @@ impl FileSystem {
             pending_file_cleanup_count: 0,
             retired_completion_bindings: Vec::new(),
             file_cleanup_effects: FileCleanupEffects::default(),
+            section_checks: None,
             #[cfg(test)]
             create_fail_at: None,
         }
@@ -4998,7 +5014,7 @@ impl FileSystem {
         }
         if replace_if_exists
             && open_target == OpenReplaceTarget::Deny
-            && self.rename_replace_target_is_open(source_entry, root, target)
+            && self.rename_replace_target_is_in_use(source_entry, root, target)
         {
             return STATUS_ACCESS_DENIED;
         }
@@ -5115,7 +5131,7 @@ impl FileSystem {
 
     /// A replace target counts as open while any handle to its node remains; a File that has
     /// only its cleanup or in-flight I/O references left no longer holds the name.
-    fn rename_replace_target_is_open(
+    fn rename_replace_target_is_in_use(
         &self,
         source_entry: u64,
         root: FileRenameRoot,
@@ -5141,10 +5157,12 @@ impl FileSystem {
         self.volume
             .rename_replace_target(source_entry, start, target)
             .is_some_and(|node| {
-                self.handles
-                    .iter()
-                    .flatten()
-                    .any(|object| object.node_id == node && object.handle_references != 0)
+                !self.free_for_delete(node)
+                    || self
+                        .handles
+                        .iter()
+                        .flatten()
+                        .any(|object| object.node_id == node && object.handle_references != 0)
             })
     }
 
@@ -6229,6 +6247,9 @@ impl FileSystem {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let length = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                if let Err(status) = self.check_truncation(node_id, length) {
+                    return status;
+                }
                 let next_snapshot_size = if self.snapshot_budget.is_some() {
                     let next_data_cost = match self.volume.projected_end_of_file_data_cost(
                         node_id, length,
@@ -6257,6 +6278,9 @@ impl FileSystem {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let allocation_size = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                if let Err(status) = self.check_truncation(node_id, allocation_size) {
+                    return status;
+                }
                 let next_snapshot_size = if self.snapshot_budget.is_some() {
                     let next_data_cost = match self.volume.projected_allocation_data_cost(
                         node_id, allocation_size,
