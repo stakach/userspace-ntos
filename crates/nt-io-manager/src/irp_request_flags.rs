@@ -42,10 +42,7 @@ pub enum PagingTransfer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
-    Ordinary {
-        synchronous_api: bool,
-        no_intermediate_buffering: bool,
-    },
+    Ordinary { synchronous_api: bool, no_intermediate_buffering: bool },
     Paging(PagingTransfer),
     /// `FsRtlSetFileSize`, which the Memory Manager uses to grow a mapped file.
     FileSizeUpdate,
@@ -73,10 +70,7 @@ impl IrpRequestFlags {
     /// `IRP_NOCACHE` follows the File's `FO_NO_INTERMEDIATE_BUFFERING` on READ and WRITE
     /// (ReactOS iofunc.c NtReadFile/NtWriteFile).
     pub const fn api(synchronous_api: bool, no_intermediate_buffering: bool) -> Self {
-        Self(Origin::Ordinary {
-            synchronous_api,
-            no_intermediate_buffering,
-        })
+        Self(Origin::Ordinary { synchronous_api, no_intermediate_buffering })
     }
 
     /// `IoPageRead`/`IoSynchronousPageWrite`/`IoAsynchronousPageWrite` (ReactOS iofunc.c,
@@ -113,19 +107,9 @@ impl IrpRequestFlags {
 
     pub const fn bits(self) -> u32 {
         match self.0 {
-            Origin::Ordinary {
-                synchronous_api,
-                no_intermediate_buffering,
-            } => {
-                (if synchronous_api {
-                    IRP_SYNCHRONOUS_API
-                } else {
-                    0
-                }) | if no_intermediate_buffering {
-                    IRP_NOCACHE
-                } else {
-                    0
-                }
+            Origin::Ordinary { synchronous_api, no_intermediate_buffering } => {
+                (if synchronous_api { IRP_SYNCHRONOUS_API } else { 0 })
+                    | if no_intermediate_buffering { IRP_NOCACHE } else { 0 }
             }
             Origin::Paging(PagingTransfer::Read | PagingTransfer::SynchronousWrite) => {
                 IRP_PAGING_IO | IRP_NOCACHE | IRP_SYNCHRONOUS_PAGING_IO
@@ -140,10 +124,9 @@ impl IrpRequestFlags {
     pub const fn admits(self, major: u8, minor: u8) -> bool {
         use nt_io_abi::major::{IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE};
         match self.0 {
-            Origin::Ordinary {
-                no_intermediate_buffering,
-                ..
-            } => !no_intermediate_buffering || major == IRP_MJ_READ || major == IRP_MJ_WRITE,
+            Origin::Ordinary { no_intermediate_buffering, .. } => {
+                !no_intermediate_buffering || major == IRP_MJ_READ || major == IRP_MJ_WRITE
+            }
             Origin::Paging(PagingTransfer::Read) => major == IRP_MJ_READ,
             Origin::Paging(_) => major == IRP_MJ_WRITE,
             Origin::FileSizeUpdate => major == nt_io_abi::major::IRP_MJ_SET_INFORMATION,
@@ -182,31 +165,17 @@ impl IrpRequestFlags {
             return None;
         }
         let input_is_method = buffered && returns_buffered_data(major);
-        let method_mask = if buffered {
-            IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER
-        } else {
-            0
-        } | if input_is_method {
-            IRP_INPUT_OPERATION
-        } else {
-            0
-        };
+        let method_mask = if buffered { IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER } else { 0 }
+            | if input_is_method { IRP_INPUT_OPERATION } else { 0 };
         let request_bits = raw & !method_mask;
-        let shared = if input_is_method {
-            IRP_INPUT_OPERATION
-        } else {
-            0
-        };
+        let shared = if input_is_method { IRP_INPUT_OPERATION } else { 0 };
         let request = ORIGINS.into_iter().find(|candidate| {
             candidate.admits(major, minor)
                 && candidate.bits() & !shared == request_bits
                 // The implied synchronous bit must be present.
                 && candidate.bits() & shared & !raw == 0
         })?;
-        Some(DriverIrpFlags {
-            request,
-            buffer_method: raw & method_mask,
-        })
+        Some(DriverIrpFlags { request, buffer_method: raw & method_mask })
     }
 }
 
