@@ -19,6 +19,9 @@ typedef struct {
     NTSTATUS ExitStatus; void *TebBaseAddress; CLIENT_ID ClientId; uintptr_t AffinityMask;
     int32_t Priority, BasePriority;
 } THREAD_BASIC_INFORMATION;
+typedef struct {
+    uint32_t Size; HANDLE Process, Thread; CLIENT_ID ClientId; uint64_t ImageInformation[8];
+} RTL_USER_PROCESS_INFORMATION;
 typedef NTSTATUS (*THREAD_START)(void *);
 #define IMPORT __declspec(dllimport)
 IMPORT NTSTATUS NtCreateFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
@@ -65,6 +68,16 @@ IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, u
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NtSuspendProcess(HANDLE);
+IMPORT NTSTATUS NtResumeProcess(HANDLE);
+IMPORT NTSTATUS NtSuspendThread(HANDLE, uint32_t *);
+IMPORT NTSTATUS RtlCreateProcessParameters(void **, UNICODE_STRING *, UNICODE_STRING *,
+                                           UNICODE_STRING *, UNICODE_STRING *, void *,
+                                           UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *,
+                                           UNICODE_STRING *);
+IMPORT NTSTATUS RtlDestroyProcessParameters(void *);
+IMPORT NTSTATUS RtlCreateUserProcess(UNICODE_STRING *, uint32_t, void *, void *, void *, HANDLE,
+                                     uint8_t, HANDLE, HANDLE, RTL_USER_PROCESS_INFORMATION *);
 IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
@@ -1212,6 +1225,37 @@ static void shim_cache_case(void)
     ++completed;
 }
 
+/* The child is this image. Its only thread starts suspended and never runs. */
+static void process_suspend_case(void)
+{
+    uint16_t units[64]; void *parameters = 0; uint32_t previous = 0; HANDLE query_only = 0;
+    RTL_USER_PROCESS_INFORMATION child = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\file_acceptance.exe", units);
+    child.Size = sizeof(child);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        created = RtlCreateUserProcess(&image, 0x40, parameters, 0, 0, 0, 0, 0, 0, &child);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("child-create", created, SUCCESS);
+    status("child-suspend", NtSuspendProcess(child.Process), SUCCESS);
+    status("child-suspend-again", NtSuspendProcess(child.Process), SUCCESS);
+    status("child-resume", NtResumeProcess(child.Process), SUCCESS);
+    status("child-thread", NtSuspendThread(child.Thread, &previous), SUCCESS);
+    eq("child-thread", "previous", previous, 2);
+    status("child-query-handle", NtDuplicateObject(CURRENT_PROCESS, child.Process, CURRENT_PROCESS,
+           &query_only, 0x400, 0, 0), SUCCESS);
+    status("child-no-access", NtSuspendProcess(query_only), (NTSTATUS)0xc0000022u);
+    status("child-resume-no-access", NtResumeProcess(query_only), (NTSTATUS)0xc0000022u);
+    status("child-no-handle", NtSuspendProcess(0), (NTSTATUS)0xc0000008u);
+    status("child-end", NtTerminateProcess(child.Process, SUCCESS), SUCCESS);
+    status("child-wait", NtWaitForSingleObject(child.Process, 0, 0), SUCCESS);
+    status("child-ended", NtSuspendProcess(child.Process), (NTSTATUS)0xc000010au);
+    status("child-resume-ended", NtResumeProcess(child.Process), (NTSTATUS)0xc000010au);
+    (void)NtClose(query_only); (void)NtClose(child.Thread); (void)NtClose(child.Process);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1303,7 +1347,8 @@ void NtProcessStartup(void *peb)
     drive_letter_case();
     priority_case();
     shim_cache_case();
-    eq("PASS", "cases", completed, 31);
+    process_suspend_case();
+    eq("PASS", "cases", completed, 32);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

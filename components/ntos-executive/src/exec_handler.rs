@@ -285,6 +285,8 @@ mod registry_boot;
 mod license_value;
 #[path = "exec_system_hive_value_store.rs"]
 mod system_hive_value_store;
+#[path = "exec_process_suspend.rs"]
+mod process_suspend;
 #[path = "exec_shim_cache.rs"]
 mod shim_cache;
 pub(crate) use shim_cache::ShimCacheOwner;
@@ -37923,14 +37925,16 @@ impl ExecNtHandler {
             },
             NativeService::NtAdjustGroupsToken => unsafe { self.nt_adjust_groups_token(args) },
             NativeService::NtSetInformationToken => unsafe { self.nt_set_information_token(args) },
-            NativeService::NtResumeProcess | NativeService::NtSuspendProcess => {
-                let handle = args.first().copied().unwrap_or(0);
-                if self.resolve_process_handle(handle).is_some() {
-                    0
-                } else {
-                    nt_process::STATUS_INVALID_HANDLE
-                }
-            }
+            NativeService::NtSuspendProcess => unsafe {
+                self.nt_control_process_threads(
+                    args[0], nt_process::thread_suspend::ThreadSuspendOperation::Suspend,
+                )
+            },
+            NativeService::NtResumeProcess => unsafe {
+                self.nt_control_process_threads(
+                    args[0], nt_process::thread_suspend::ThreadSuspendOperation::Resume,
+                )
+            },
             NativeService::NtAllocateUuids => unsafe { self.nt_allocate_uuids(args) },
             NativeService::NtSetUuidSeed => unsafe { self.nt_set_uuid_seed(args) },
             NativeService::NtGetPlugPlayEvent => unsafe { self.nt_get_plug_play_event(args) },

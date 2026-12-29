@@ -4,10 +4,11 @@
 //! owner must retain the plan across mechanism IPC and only commit after its execution-hold ACK.
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::next_object::IterationOrder;
 use crate::{
-    NtThread, ProcessId, ProcessManager, ThreadId, ThreadLifetime, ThreadState, STATUS_DEVICE_BUSY,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_SUSPEND_COUNT_EXCEEDED,
+    NtThread, ProcessId, ProcessManager, ProcessState, ThreadId, ThreadLifetime, ThreadState,
+    STATUS_DEVICE_BUSY, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER, STATUS_PROCESS_IS_TERMINATING, STATUS_SUSPEND_COUNT_EXCEEDED,
 };
 
 pub const MAXIMUM_SUSPEND_COUNT: u32 = 0x7f;
@@ -230,6 +231,30 @@ impl ProcessManager {
             thread.user_apc_queue.clear();
         }
         Ok(())
+    }
+
+    /// The thread after `previous` on which `NtSuspendProcess` and `NtResumeProcess` act. A thread
+    /// that ended is passed over.
+    pub fn next_thread_to_control(
+        &self,
+        process: ProcessId,
+        previous: Option<ThreadId>,
+    ) -> Result<Option<ThreadId>, u32> {
+        let state = self.process(process).ok_or(STATUS_INVALID_HANDLE)?.state;
+        if matches!(state, ProcessState::Exiting | ProcessState::Terminated) {
+            return Err(STATUS_PROCESS_IS_TERMINATING);
+        }
+        let mut at = previous;
+        loop {
+            at = self.next_thread(process, at, IterationOrder::Forward);
+            let ended = |tid| {
+                self.thread(tid)
+                    .is_none_or(|thread| thread.state == ThreadState::Terminated)
+            };
+            if !at.is_some_and(ended) {
+                return Ok(at);
+            }
+        }
     }
 
     /// Host-only convenience for an already serialized, purely local count transition.
