@@ -970,6 +970,13 @@ impl ExecNtHandler {
                 return nt_process::STATUS_DEVICE_BUSY;
             }
         };
+        if let Err(status) =
+            self.install_first_thread_context(binding, start, &initial_context, initial_stack)
+        {
+            self.pm.cancel_initial_thread_creation(&plan)
+                .expect("unentered initial creation retains its exact canonical reservation");
+            return status;
+        }
         let origin = ForeignInitialCreation {
             caller,
             handle_out: args[0],

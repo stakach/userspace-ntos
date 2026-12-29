@@ -144,6 +144,8 @@ static mut RETAINED_V1_SYSTEM_CHECKPOINT_ACK: Option<RetainedV1SystemCheckpointA
 #[path = "lpc_connection_views.rs"]
 pub(crate) mod lpc_connection_views;
 
+#[path = "first_thread_context.rs"]
+mod first_thread_context;
 #[path = "initial_thread_creation.rs"]
 pub(crate) mod initial_thread_creation;
 
@@ -35346,8 +35348,7 @@ impl ExecNtHandler {
                     Err(error) => return error.status(),
                 };
                 // Existing caller VADs are validated without reservation or a second charge.
-                // Foreign additional threads validate against their resolved target below; the
-                // pre-created foreign main-thread path remains a separate activation gap.
+                // A thread of another process validates against its resolved target below.
                 if args[3] == u64::MAX {
                     if let Err(status) = unsafe {
                         self.validate_hosted_caller_stack(self.pi, start, initial_stack)
@@ -35355,9 +35356,6 @@ impl ExecNtHandler {
                         return status;
                     }
                 }
-                // Child initial-thread activation still uses a pre-created mechanism. Unlike the
-                // additional-thread route, it does not yet install the captured context/stack.
-                // Keep process access and liveness checks common while that ownership gap is open.
                 if args[3] != u64::MAX {
                     return unsafe {
                         self.create_foreign_thread(args, start, normalized, initial_stack)
