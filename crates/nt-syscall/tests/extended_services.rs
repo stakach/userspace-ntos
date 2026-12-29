@@ -29,6 +29,7 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         ),
         (NativeService::NtQueryIntervalProfile, 0x470, 2),
         (NativeService::NtQueryLicenseValue, 0x471, 5),
+        (NativeService::NtApphelpCacheControl, 19, 2),
         (NativeService::NtQuerySystemEnvironmentValue, 0x476, 4),
         (NativeService::NtSetSystemEnvironmentValue, 0x49f, 2),
         (NativeService::NtSetLdtEntries, 0x49c, 4),

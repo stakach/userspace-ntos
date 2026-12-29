@@ -72,6 +72,7 @@ IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
@@ -95,6 +96,8 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define BAD_CLASS ((NTSTATUS)0xc0000003u)
 #define BAD_LENGTH ((NTSTATUS)0xc0000004u)
 #define ACCESS_DENIED ((NTSTATUS)0xc0000022u)
+#define BAD_PARAMETER ((NTSTATUS)0xc000000du)
+#define NOT_FOUND ((NTSTATUS)0xc0000225u)
 #define NOT_DIRECTORY ((NTSTATUS)0xc0000103u)
 #define TIMEOUT ((NTSTATUS)0x102)
 #define SENTINEL ((uintptr_t)0xababababababababu)
@@ -1162,6 +1165,53 @@ static void priority_case(void)
     ++completed;
 }
 
+/* NtApphelpCacheControl: SMSS runs this image as Local System, so it may add images. */
+static NTSTATUS shim_cache(uint32_t service, UNICODE_STRING *image, HANDLE file)
+{
+    struct { UNICODE_STRING Image; HANDLE File; } lookup;
+    lookup.Image = *image; lookup.File = file;
+    return NtApphelpCacheControl(service, &lookup);
+}
+
+static void shim_cache_case(void)
+{
+    const HANDLE no_file = (HANDLE)(intptr_t)-1;
+    uint16_t units[64], upper_units[64]; HANDLE file = 0; IO_STATUS_BLOCK iosb;
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\ntdll.dll", units);
+    UNICODE_STRING upper = string("\\SYSTEMROOT\\SYSTEM32\\NTDLL.DLL", upper_units);
+    UNICODE_STRING nothing = image;
+    OBJECT_ATTRIBUTES image_attrs = attributes(0, &image);
+    nothing.Length = 0;
+    status("shim-open", NtOpenFile(&file, 0x81 | SYNC, &image_attrs, &iosb, 7,
+           NON_DIRECTORY | SYNC_NONALERT), SUCCESS);
+    status("shim-no-data", NtApphelpCacheControl(0, 0), BAD_PARAMETER);
+    status("shim-no-name", shim_cache(0, &nothing, no_file), BAD_PARAMETER);
+    status("shim-bad-service", shim_cache(999, &image, no_file), BAD_PARAMETER);
+    status("shim-flush", NtApphelpCacheControl(3, 0), SUCCESS);
+    status("shim-unknown", shim_cache(0, &image, no_file), NOT_FOUND);
+    /* An image that was added without a file does not match one. */
+    status("shim-add-name", shim_cache(2, &image, no_file), SUCCESS);
+    status("shim-find-name", shim_cache(0, &upper, no_file), SUCCESS);
+    status("shim-other-file", shim_cache(0, &image, file), NOT_FOUND);
+    status("shim-dropped", shim_cache(0, &image, no_file), NOT_FOUND);
+    status("shim-add-file", shim_cache(2, &image, file), SUCCESS);
+    status("shim-find-file", shim_cache(0, &upper, file), SUCCESS);
+    /* The registry keeps it over a flush. */
+    status("shim-write", NtApphelpCacheControl(0x101, 0), SUCCESS);
+    status("shim-flush-again", NtApphelpCacheControl(3, 0), SUCCESS);
+    status("shim-flushed", shim_cache(0, &image, no_file), NOT_FOUND);
+    status("shim-read", NtApphelpCacheControl(0x100, 0), SUCCESS);
+    status("shim-read-back", shim_cache(0, &image, file), SUCCESS);
+    status("shim-dump", NtApphelpCacheControl(4, 0), SUCCESS);
+    status("shim-bad-file", shim_cache(0, &image, 0), NOT_FOUND);
+    status("shim-add-again", shim_cache(2, &image, file), SUCCESS);
+    status("shim-remove", shim_cache(1, &upper, no_file), SUCCESS);
+    status("shim-removed", shim_cache(1, &image, no_file), NOT_FOUND);
+    status("shim-write-empty", NtApphelpCacheControl(0x101, 0), SUCCESS);
+    status("shim-close", NtClose(file), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1252,7 +1302,8 @@ void NtProcessStartup(void *peb)
     directory_watch_case();
     drive_letter_case();
     priority_case();
-    eq("PASS", "cases", completed, 30);
+    shim_cache_case();
+    eq("PASS", "cases", completed, 31);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

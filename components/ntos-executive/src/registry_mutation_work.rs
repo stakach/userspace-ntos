@@ -37,7 +37,8 @@ enum HostedCompletion {
         kind: ExistingMutationKind,
         setup_write: Option<nt_hosted_runtime::SetupWriteCandidate>,
     },
-    SystemLocale { lease: SystemHiveKeyLease, physical_path: String, locale_id: u32 },
+    /// A value of a native service; a default locale takes effect with it.
+    SystemValue { lease: SystemHiveKeyLease, physical_path: String, locale: Option<u32> },
 }
 
 /// What a committed SYSTEM mutation changed, named by the affected key's physical path.
@@ -91,7 +92,7 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
                     ExistingMutationKind::RenameKey { .. } => unreachable!("matched above"),
                 },
             )),
-            HostedCompletion::SystemLocale { physical_path, .. } =>
+            HostedCompletion::SystemValue { physical_path, .. } =>
                 Some((owned_key(physical_path)?, CommittedChange::Values)),
         },
         Caller::Provider(caller) => caller.committed_change(),
@@ -1835,14 +1836,15 @@ pub(crate) unsafe fn submit_hosted_existing(
 }
 
 /// The exact SYSTEM key lease and caller Reply remain owned until CM acknowledgement.
-pub(crate) unsafe fn submit_hosted_system_locale(
+pub(crate) unsafe fn submit_hosted_system_value(
     handler: &mut ExecNtHandler,
     lease: SystemHiveKeyLease,
     expected_generation: u64,
     path: &str,
     name: &str,
+    value_type: u32,
     data: &[u8],
-    locale_id: u32,
+    locale: Option<u32>,
 ) -> Result<(), u32> {
     let _durable = allocator::enter_durable();
     let mut physical_path = String::new();
@@ -1851,7 +1853,7 @@ pub(crate) unsafe fn submit_hosted_system_locale(
         return Err(0xC000_009Au32);
     }
     physical_path.push_str(path);
-    let mutation = SystemHiveMutation::SetValue { path, name, value_type: 1, data };
+    let mutation = SystemHiveMutation::SetValue { path, name, value_type, data };
     let (park, index, logical, reference, attempt) = match admit_hosted_mutation(
         handler, expected_generation, mutation,
     ) {
@@ -1862,7 +1864,7 @@ pub(crate) unsafe fn submit_hosted_system_locale(
         }
     };
     let caller = HostedCaller {
-        completion: HostedCompletion::SystemLocale { lease, physical_path, locale_id },
+        completion: HostedCompletion::SystemValue { lease, physical_path, locale },
         pi: handler.pi,
         tid: handler.current_tid,
         badge: handler.current_badge,
@@ -1893,7 +1895,9 @@ pub(crate) unsafe fn submit_hosted_system_locale(
         None => rows.push(work),
     }
     park.commit();
-    SYSTEM_LOCALE_PENDING.fetch_add(1, Ordering::Release);
+    if locale.is_some() {
+        SYSTEM_LOCALE_PENDING.fetch_add(1, Ordering::Release);
+    }
     PENDING.fetch_add(1, Ordering::Release);
     NEXT.store(monotonic_time_100ns(), Ordering::Release);
     assert!(!TRANSFERRED.swap(true, Ordering::AcqRel));
@@ -2321,7 +2325,7 @@ unsafe fn advance(
                         }
                     }
                 }
-                Caller::Hosted(HostedCaller { completion: HostedCompletion::SystemLocale { .. }, .. }) => {
+                Caller::Hosted(HostedCaller { completion: HostedCompletion::SystemValue { .. }, .. }) => {
                     CM_RUNTIME_SYSTEM_SET_VALUES.fetch_add(1, Ordering::Relaxed);
                 }
                 Caller::Provider(provider::ProviderCaller {
@@ -2346,7 +2350,7 @@ unsafe fn advance(
         }
         Phase::Open => {
             if matches!(&work.caller, Caller::Hosted(HostedCaller {
-                completion: HostedCompletion::Existing { .. } | HostedCompletion::SystemLocale { .. }, ..
+                completion: HostedCompletion::Existing { .. } | HostedCompletion::SystemValue { .. }, ..
             }) | Caller::Provider(provider::ProviderCaller {
                 admission: provider::ProviderAdmission::Existing(_)
                     | provider::ProviderAdmission::InterfaceRegister(_), ..
@@ -2435,7 +2439,7 @@ unsafe fn advance(
                 );
             }
             if let Caller::Hosted(HostedCaller {
-                completion: HostedCompletion::SystemLocale { locale_id, .. }, ..
+                completion: HostedCompletion::SystemValue { locale: Some(locale_id), .. }, ..
             }) = &work.caller {
                 crate::exec_handler::publish_system_default_locale(
                     *locale_id, work.receipt.unwrap().outcome().generation,
@@ -2523,10 +2527,12 @@ unsafe fn advance(
                                 handler.release_registry_key_target(target);
                             }
                         }
-                        HostedCompletion::SystemLocale { lease, .. } => {
+                        HostedCompletion::SystemValue { lease, locale, .. } => {
                             // Failed close effects remain owned by the CM lease journal.
                             let _ = config_manager_retire_system_hive_key(*lease);
-                            SYSTEM_LOCALE_PENDING.fetch_sub(1, Ordering::AcqRel);
+                            if locale.is_some() {
+                                SYSTEM_LOCALE_PENDING.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                     }
                 }

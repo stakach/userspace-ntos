@@ -25040,6 +25040,7 @@ struct ExecNtHandler {
     /// handles and ETHREAD impersonation contexts retain independent references and their storage.
     token_store: nt_security::TokenStore,
     low_box_handles: exec_handler::LowBoxHandles,
+    pub(crate) shim_cache: exec_handler::ShimCacheState,
     /// Security Reference Monitor-owned material for legacy NT5 job token restrictions. Ps keeps
     /// only the opaque JobId and authoritative flags; this store owns token/filter references.
     job_token_policies: nt_security::JobTokenPolicyStore,
@@ -26846,6 +26847,7 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, 0x428),
             (NativeService::NtQueryIntervalProfile, 0x470),
             (NativeService::NtQueryLicenseValue, 0x471),
+            (NativeService::NtApphelpCacheControl, 19),
             (NativeService::NtQuerySystemEnvironmentValue, 0x476),
             (NativeService::NtSetSystemEnvironmentValue, 0x49f),
             (NativeService::NtSetLdtEntries, 0x49c),

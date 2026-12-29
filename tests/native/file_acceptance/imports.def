@@ -46,3 +46,4 @@ EXPORTS
     NtQueryDirectoryObject
     NtOpenSymbolicLinkObject
     NtQuerySymbolicLinkObject
+    NtApphelpCacheControl
