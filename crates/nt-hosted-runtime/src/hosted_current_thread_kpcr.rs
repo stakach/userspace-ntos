@@ -3,6 +3,9 @@
 //! The KPCR holds a driver-visible value, never caller authority. The executive separately
 //! authenticates every provider request against its retained physical route and dispatch.
 
+/// `KPCR.Prcb.CurrentThread`, which every x64 driver reads by itself as `gs:[0x188]`.
+pub const KPCR_CURRENT_THREAD: u64 = 0x188;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostedCurrentThreadKpcr {
     primary_stack: u64,
@@ -97,6 +100,6 @@ impl HostedCurrentThreadKpcr {
         mut read_gs: impl FnMut(u64) -> u64,
     ) -> Option<u64> {
         let kpcr = self.bound_kpcr(rsp, &mut read_gs)?;
-        self.projected_thread(rsp, kpcr, read_gs(0x188))
+        self.projected_thread(rsp, kpcr, read_gs(KPCR_CURRENT_THREAD))
     }
 }

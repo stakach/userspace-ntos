@@ -200,7 +200,7 @@ pub use mmio_request::{MmioRequest, MmioRequestAuthority, MmioRequestBacking, Mm
     PoolOwnedRamSource};
 pub use hosted_driver_thread_object::{HostedDriverThreadObjectKey,
     HostedDriverThreadObjectRecord};
-pub use hosted_current_thread_kpcr::HostedCurrentThreadKpcr;
+pub use hosted_current_thread_kpcr::{HostedCurrentThreadKpcr, KPCR_CURRENT_THREAD};
 pub use hosted_event_projection::{HostedEventProjectionKey, HostedEventProjectionLifetime,
     HostedEventWaitDelivery};
 pub use hosted_lane_dereference::{HostedDereferenceObjectKind, HostedLaneDeferredDeletions,

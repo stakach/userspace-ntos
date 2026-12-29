@@ -16601,6 +16601,15 @@ unsafe fn hosted_irq_lane_publish_context(
     grant: nt_hosted_runtime::HostedIrqGrantIdentity,
 ) {
     let kpcr = FSD_WORKER_VADDR + FSD_WORKER_SCRATCH_OFFSET;
+    // A DPC or ISR runs in its processor's idle thread, and drivers read that from the block
+    // themselves. Zero would pass for the owner of every free lock.
+    let current_thread = crate::ps_bootstrap::idle_projection()
+        .and_then(|idle| idle.thread_body(u32::from(HOSTED_IRQ_LANE_PROCESSOR)))
+        .unwrap_or_else(|| hosted_irq_lane_protocol_fault(sequence));
+    write_volatile(
+        (kpcr + nt_hosted_runtime::KPCR_CURRENT_THREAD) as *mut u64,
+        current_thread,
+    );
     write_volatile(
         (kpcr + HOSTED_IRQ_LANE_KPCR_ARENA_OFFSET) as *mut u64,
         arena_va,
