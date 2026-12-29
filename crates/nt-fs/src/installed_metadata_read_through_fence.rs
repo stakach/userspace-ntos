@@ -55,11 +55,17 @@ impl PossibleScsiEffect {
         const IOCTL_SCSI_GET_ADDRESS: u32 = 0x0004_1018;
         const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
         const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
+        // They ask whether the medium is there; the output is an optional media change count.
+        const IOCTL_DISK_CHECK_VERIFY: u32 = 0x0007_4800;
+        const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002d_4800;
+        const IOCTL_STORAGE_CHECK_VERIFY2: u32 = 0x002d_0800;
         if (ioctl_code == IOCTL_STORAGE_QUERY_PROPERTY && input_len >= 12 && output_len >= 8)
             || (ioctl_code == IOCTL_STORAGE_GET_DEVICE_NUMBER && input_len == 0 && output_len >= 12)
             || (ioctl_code == IOCTL_SCSI_GET_ADDRESS && input_len == 0 && output_len >= 8)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY && input_len == 0 && output_len >= 24)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && input_len == 0 && output_len >= 40)
+            || (matches!(ioctl_code, IOCTL_DISK_CHECK_VERIFY | IOCTL_STORAGE_CHECK_VERIFY
+                | IOCTL_STORAGE_CHECK_VERIFY2) && input_len == 0)
         {
             Self::ProvenReadOnly
         } else {
@@ -91,6 +97,10 @@ impl PossibleScsiEffect {
         let data_len = u32::from_le_bytes(srb[0x10..0x14].try_into().unwrap());
         let cdb: &[u8; 16] = srb[0x48..0x58].try_into().unwrap();
         match cdb[0] {
+            0x00 if cdb_len == 6 && direction == 0 && data_len == 0 => {
+                // TEST UNIT READY
+                if *cdb == [0; 16] { Self::ProvenReadOnly } else { Self::PossiblyMutating }
+            }
             0x12 if cdb_len == 6 => {
                 // INQUIRY only reports standard/VPD properties. The receive buffer may exceed
                 // the six-byte CDB allocation length.
@@ -231,6 +241,36 @@ impl<D: Eq, R: Eq> InstalledMetadataReadThroughFence<D, R> {
 #[cfg(test)]
 mod tests {
     use super::PossibleScsiEffect;
+
+    /// A file system asks for it on every volume that it tries to mount.
+    #[test]
+    fn asking_whether_a_medium_is_present_changes_nothing() {
+        for code in [0x0007_4800, 0x002d_4800, 0x002d_0800] {
+            for output in [0, 4] {
+                assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, output),
+                    PossibleScsiEffect::ProvenReadOnly);
+            }
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 4, 0),
+                PossibleScsiEffect::PossiblyMutating);
+        }
+        // IOCTL_STORAGE_EJECT_MEDIA
+        assert_eq!(PossibleScsiEffect::from_disk_device_control(0x002d_4808, 0, 0),
+            PossibleScsiEffect::PossiblyMutating);
+
+        // TEST UNIT READY is six zero bytes and moves no data.
+        let mut srb = [0u8; 0x58];
+        srb[0..2].copy_from_slice(&0x58u16.to_le_bytes());
+        srb[0x0a] = 6;
+        srb[0x0c..0x10].copy_from_slice(&0x08u32.to_le_bytes());
+        assert_eq!(PossibleScsiEffect::from_legacy_srb(&srb),
+            PossibleScsiEffect::ProvenReadOnly);
+        for (offset, value) in [(0x0a, 10), (0x0c, 0x48), (0x10, 1), (0x49, 1), (0x57, 1)] {
+            let mut other = srb;
+            other[offset] = value;
+            assert_eq!(PossibleScsiEffect::from_legacy_srb(&other),
+                PossibleScsiEffect::PossiblyMutating);
+        }
+    }
 
     #[test]
     fn read_capacity_ten_with_native_policy_flags_preserves_metadata_read_through() {
