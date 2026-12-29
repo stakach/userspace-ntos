@@ -1450,7 +1450,9 @@ class InteractionRunner:
         # (Start button and search edit are close together). Move without clicking and
         # capture a baseline with the old cursor safely outside that region.
         neutral = neutral_cursor_point(target, self.script.screen)
+        travel_started_at = self.clock()
         self.perform(neutral_batches(neutral, self.script.screen))
+        travel_seconds = self.clock() - travel_started_at
         prefix = self._step_capture_prefix(step)
         if _rebaseline:
             prefix = f"{prefix}-rebaseline-{_rebaseline}"
@@ -1524,10 +1526,15 @@ class InteractionRunner:
         self._record({"event": "cursor-baseline", "step": self.index + 1,
                       "requested": list(neutral), "file": baseline})
         if (_cursor_started_at is not None
-                and self.clock() >= _cursor_started_at + _cursor_budget):
+                and self.clock() >= _cursor_started_at + travel_seconds + _cursor_budget):
             raise RuntimeError("guest cursor did not settle within bounded time")
+        travel_started_at = self.clock()
         self.perform(pointer_batches(target, self.script.screen))
-        aim_started_at = self.clock() if _cursor_started_at is None else _cursor_started_at
+        travel_seconds += self.clock() - travel_started_at
+        # The bound is for the guest to settle, not for our own paced route. One across the
+        # screen takes nearly all of it.
+        aim_started_at = (self.clock() if _cursor_started_at is None
+                          else _cursor_started_at + travel_seconds)
         settle_budget = (_cursor_budget if _cursor_budget is not None
                          else MAX_CURSOR_SETTLE_SECONDS)
         corrections = 0
