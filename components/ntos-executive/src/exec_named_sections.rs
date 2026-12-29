@@ -41,7 +41,9 @@ impl ExecNtHandler {
         };
         // Image and DATA Sections share the type but not their bodies. This lookup only chooses
         // the body's path; each path checks the name again before it opens anything.
-        let is_image = self.obj_resolve(path, root)
+        let ignores_case = named_objects::name_ignores_case(OBJ_KIND_SECTION, captured.attributes);
+        let is_image = self.obj_resolve_authorized_case(path, root, true, ignores_case, |_| Ok(()))
+            .ok().flatten()
             .is_some_and(|index| self.named_image_section(index).is_some());
         if !is_image {
             return self.open_data_section(&captured, caller, args[0], desired_access, false);
@@ -92,6 +94,7 @@ impl ExecNtHandler {
             parent: name.parent,
             parent_identity: self.obj_ns[name.parent].identity,
             leaf: name.leaf.to_vec(),
+            ignores_case: name.ignores_case,
             descriptor,
         })))
     }

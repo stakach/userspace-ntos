@@ -58,7 +58,7 @@ impl ExecNtHandler {
         let parent_descriptor = self.directory_security_descriptor(parent)?.to_vec();
         let descriptor = assign_system_named_object_security(NamedObjectType::SymbolicLink,
             &self.pm, &mut self.token_store, Some(&public), &parent_descriptor)?;
-        let name = NewObjectName { parent, leaf, parent_descriptor };
+        let name = NewObjectName { parent, leaf, ignores_case: true, parent_descriptor };
         let index = self.publish_named_object(&name, OBJ_KIND_SYMBOLIC_LINK, true, descriptor)?;
         self.obj_ns[index].bind_symbolic_link(&target, object.0);
         Ok(())

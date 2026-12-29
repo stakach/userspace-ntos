@@ -30,6 +30,8 @@ pub(super) struct NamedObject {
 pub(super) struct NewObjectName<'a> {
     pub(super) parent: usize,
     pub(super) leaf: &'a [u8],
+    /// How `leaf` was compared with the names that are there.
+    pub(super) ignores_case: bool,
     /// The parent Directory's descriptor, which the new object's inherits from.
     pub(super) parent_descriptor: Vec<u8>,
 }
@@ -39,6 +41,13 @@ pub(super) enum NamedObjectCreate<'a> {
     /// Open the existing object at this namespace index.
     Open(usize),
     Insert(NewObjectName<'a>),
+}
+
+/// Whether names of `kind` are compared without case.
+pub(super) fn name_ignores_case(kind: u8, attributes: u32) -> bool {
+    // A port is still published and sought by its folded name.
+    let always = matches!(kind, OBJ_KIND_DIRECTORY | OBJ_KIND_SYMBOLIC_LINK | OBJ_KIND_LPC_PORT);
+    object_attributes::name_ignores_case(always, attributes)
 }
 
 /// The final component of an object name; a name ending in a separator has none.
@@ -78,7 +87,7 @@ impl ExecNtHandler {
         for (index, &unit) in capture.name.iter().enumerate() {
             let byte = u8::try_from(unit).map_err(|_| BAD_NAME)?;
             if !byte.is_ascii() { return Err(BAD_NAME); }
-            name[index] = byte.to_ascii_lowercase();
+            name[index] = byte;
         }
         let name = &name[..capture.name.len()];
         let (root, name) = self.native_directory_root_and_path(
@@ -171,6 +180,7 @@ impl ExecNtHandler {
         Ok(NewObjectName {
             parent,
             leaf: named_object_leaf(path)?,
+            ignores_case: true,
             parent_descriptor: self.directory_security_descriptor(parent)?.to_vec(),
         })
     }
@@ -209,8 +219,9 @@ impl ExecNtHandler {
         root: usize,
         path: &'a [u8],
     ) -> Result<NamedObjectCreate<'a>, u32> {
+        let ignores_case = name_ignores_case(kind, attributes);
         match self.admit_named_object_directory(caller, root, path,
-            kind != OBJ_KIND_SYMBOLIC_LINK, true, attributes, true)? {
+            kind != OBJ_KIND_SYMBOLIC_LINK, ignores_case, attributes, true)? {
             NamedDirectoryAdmission::Existing(index) => {
                 let entry = &self.obj_ns[index];
                 admit_named_create(Some((entry.kind, entry.identity)), kind, attributes)?;
@@ -220,6 +231,7 @@ impl ExecNtHandler {
                 Ok(NamedObjectCreate::Insert(NewObjectName {
                     parent,
                     leaf: named_object_leaf(path)?,
+                    ignores_case,
                     parent_descriptor: descriptor,
                 })),
         }
@@ -235,7 +247,8 @@ impl ExecNtHandler {
         path: &[u8],
     ) -> Result<usize, u32> {
         let NamedDirectoryAdmission::Existing(index) = self.admit_named_object_directory(
-            caller, root, path, kind != OBJ_KIND_SYMBOLIC_LINK, true, attributes, false)? else {
+            caller, root, path, kind != OBJ_KIND_SYMBOLIC_LINK,
+            name_ignores_case(kind, attributes), attributes, false)? else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
         let entry = &self.obj_ns[index];
@@ -250,13 +263,12 @@ impl ExecNtHandler {
         kind: u8,
         permanent: bool,
     ) -> Result<usize, u32> {
-        let index = self.obj_insert(name.parent, name.leaf, kind, &[], permanent)
-            .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
         // The name resolved to nothing, but its leaf may be a symbolic link to a missing target.
-        if self.obj_ns[index].kind != kind {
+        if self.obj_child_case(name.parent, name.leaf, name.ignores_case).is_some() {
             return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
         }
-        Ok(index)
+        self.obj_ns.push_kind(name.leaf, name.parent, kind, &[], permanent)
+            .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)
     }
 
     /// The descriptor row is reserved before the name exists, so a named object is never visible

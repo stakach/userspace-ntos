@@ -4,6 +4,7 @@
 //! struct definitions stay in `main.rs`; a child module reaches an ancestor's private
 //! fields, and `impl` blocks auto-attach to the type crate-wide.
 #![allow(clippy::all)]
+use nt_object_manager::object_attributes;
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
 use nt_address_space::placeholder::PlaceholderUse;
@@ -474,16 +475,11 @@ struct CapturedNamedObjectAttributes {
     security_descriptor: u64,
     path_len: Option<usize>,
     path: [u8; NAMED_OBJECT_PATH_CAP],
-    original_path: [u8; NAMED_OBJECT_PATH_CAP],
 }
 
 impl CapturedNamedObjectAttributes {
     fn path(&self) -> Option<&[u8]> {
         self.path_len.map(|len| &self.path[..len])
-    }
-
-    fn original_path(&self) -> Option<&[u8]> {
-        self.path_len.map(|len| &self.original_path[..len])
     }
 }
 
@@ -1878,9 +1874,10 @@ fn trace_named_event_object(
             // by this bounded exact event receipt, using existing captured names.
             if op == b"set" && status == 0 && handle != 0 && existed && signaled
                 && matches!(kind, EventKind::Notification)
-                && requested_path == b"svcctrlstartevent_a3752dx"
+                && requested_path.eq_ignore_ascii_case(b"svcctrlstartevent_a3752dx")
                 && root_path.get(..root_len) == Some(&b"\\BaseNamedObjects"[..])
-                && full.get(..full_len) == Some(&b"\\BaseNamedObjects\\svcctrlstartevent_a3752dx"[..])
+                && full.get(..full_len).is_some_and(|full| full.eq_ignore_ascii_case(
+                    b"\\BaseNamedObjects\\svcctrlstartevent_a3752dx"))
             {
                 print_str(b" at_100ns=");
                 print_u64(crate::monotonic_time_100ns());
@@ -22091,7 +22088,7 @@ impl ExecNtHandler {
         let mut new_name = None;
         let mut open_existing = None;
         if let Some(named) = named_oa.as_ref() {
-            if let Some(original_path) = named.original_path() {
+            if let Some(path) = named.path() {
                 let caller = match self.native_handle_caller(previous_mode) {
                     Ok(caller) => caller,
                     Err(status) => {
@@ -22099,9 +22096,9 @@ impl ExecNtHandler {
                         return status;
                     }
                 };
-                let case_insensitive = attributes & 0x40 != 0; // OBJ_CASE_INSENSITIVE
+                let case_insensitive = named_objects::name_ignores_case(OBJ_KIND_TOKEN, attributes);
                 let directory = match self.native_directory_root_and_path(
-                    caller, named.root, original_path,
+                    caller, named.root, path,
                 ).and_then(|(root, path)| self.admit_named_object_directory(
                     caller, root, path, true, case_insensitive, attributes, true,
                 )) {
@@ -22153,7 +22150,7 @@ impl ExecNtHandler {
                     };
                     open_existing = Some((*index, snapshot));
                 } else {
-                    let leaf = original_path.rsplit(|&byte| byte == b'\\').next().unwrap_or(&[]);
+                    let leaf = path.rsplit(|&byte| byte == b'\\').next().unwrap_or(&[]);
                     if leaf.is_empty() || leaf.len() > OBJ_NAME_CAP {
                         SE_CREATE_TOKEN_LAST_STATUS.store(
                             STATUS_OBJECT_NAME_INVALID as u64, Ordering::Relaxed,
@@ -24550,13 +24547,14 @@ impl ExecNtHandler {
     ) -> Result<CapturedNamedObjectAttributes, u32> {
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-        if u32::from_le_bytes(oa[0..4].try_into().unwrap()) < 0x30 {
+        let length = u32::from_le_bytes(oa[0..4].try_into().unwrap());
+        let attributes = u32::from_le_bytes(oa[24..28].try_into().unwrap());
+        if !object_attributes::object_attributes_are_valid(length, attributes) {
             return Err(named_object_refusal::named_object_capture_refused(
                 named_object_refusal::Refusal::new(b"oa-length", STATUS_INVALID_PARAMETER, self.pi)));
         }
         let root = u64::from_le_bytes(oa[8..16].try_into().unwrap());
         let object_name = u64::from_le_bytes(oa[16..24].try_into().unwrap());
-        let attributes = u32::from_le_bytes(oa[24..28].try_into().unwrap());
         let security_descriptor = u64::from_le_bytes(oa[32..40].try_into().unwrap());
         if object_name == 0 {
             return Ok(CapturedNamedObjectAttributes {
@@ -24565,7 +24563,6 @@ impl ExecNtHandler {
                 security_descriptor,
                 path_len: None,
                 path: [0; NAMED_OBJECT_PATH_CAP],
-                original_path: [0; NAMED_OBJECT_PATH_CAP],
             });
         }
 
@@ -24591,7 +24588,6 @@ impl ExecNtHandler {
         self.process_memory_read_status(self.pi, buffer, &mut bytes[..length])?;
         let path_len = length / 2;
         let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
-        let mut original_path = [0u8; NAMED_OBJECT_PATH_CAP];
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             let unit = u16::from_le_bytes([word[0], word[1]]);
             if unit > 0x7f {
@@ -24602,14 +24598,9 @@ impl ExecNtHandler {
                         ..named_object_refusal::Refusal::new(b"name-unit", STATUS_OBJECT_NAME_INVALID, self.pi)
                     }));
             }
-            original_path[index] = unit as u8;
-            path[index] = (unit as u8).to_ascii_lowercase();
+            path[index] = unit as u8;
         }
-        let mut components = path[..path_len].split(|&byte| byte == b'\\');
-        if path.first() == Some(&b'\\') {
-            components.next();
-        }
-        if components.any(|component| component.is_empty() || component.len() > OBJ_NAME_CAP) {
+        if !object_attributes::object_path_is_well_formed(&path[..path_len], OBJ_NAME_CAP) {
             return Err(named_object_refusal::named_object_capture_refused(
                 named_object_refusal::Refusal {
                     root, name_length: length as u64, name_maximum: maximum as u64,
@@ -24623,7 +24614,6 @@ impl ExecNtHandler {
             security_descriptor,
             path_len: Some(path_len),
             path,
-            original_path,
         })
     }
 
@@ -36040,7 +36030,7 @@ impl ExecNtHandler {
                                 return 0xC000_0005; // STATUS_ACCESS_VIOLATION
                             }
                         }
-                        if self.obj_ns[index].name() == b"lsa_rpc_server_active" {
+                        if self.obj_ns[index].name().eq_ignore_ascii_case(b"lsa_rpc_server_active") {
                             LSA_RPC_SERVER_ACTIVE_SIGNALLED.store(1, Ordering::Relaxed);
                         }
                         if self.obj_ns[index].parent != OBJ_PARENT_ANONYMOUS {
