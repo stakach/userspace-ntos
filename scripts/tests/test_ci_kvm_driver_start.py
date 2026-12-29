@@ -24,6 +24,13 @@ class DriverStartTests(unittest.TestCase):
         self.assertTrue(contains_running_driver(OUTPUT.replace("SERVICE_NAME:", "SERVICE NAME;"),
                                                 DEMAND_DRIVER))
 
+    def test_a_covered_label_and_a_lost_digit_pass(self):
+        # Run 52453615589: the pointer covers the first label, and OCR drops the state's number.
+        text = ("C:\\llsers\\User>sc query kbdhid\n\nFolder\n\nSER\\\n\n(CE_NAME: kbdhid\n\nTYPE\n\n"
+                "KERNEL_DRIVER\n\nSTATE\n\nRUNNING\n\ni\n\n(STOPPABLE,NOT_PAUSABLE, IGNORES SHUTDOWN)\n")
+        self.assertTrue(contains_running_driver(text, DEMAND_DRIVER))
+        self.assertFalse(contains_running_driver(text.replace("RUNNING", "STOPPED"), DEMAND_DRIVER))
+
     def test_anything_else_fails(self):
         for text in (OUTPUT.replace("4  RUNNING", "1  STOPPED"),
                      OUTPUT.replace("SERVICE_NAME: kbdhid", "SERVICE_NAME: mouhid"),

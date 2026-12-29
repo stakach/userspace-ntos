@@ -166,9 +166,9 @@ def contains_daytime(text, address):
 
 def contains_running_driver(text, name):
     """Require the state that `sc query name` reports for a running driver."""
-    service = re.search(rf"(?im)^\s*SERVICE.?NAME[:;.]?\s+{re.escape(name)}\s*$", text)
+    service = re.search(rf"(?im)NAME[:;.]?\s+{re.escape(name)}\s*$", text)
     return service is not None and re.search(
-        r"(?i)STATE\s*[:;.]?\s*\S{1,2}\s+RUNNING\b", text[service.end():]) is not None
+        r"(?i)\bSTATE\s*[:;.]?\s*(?:\S{1,2}\s+)?RUNNING\b", text[service.end():]) is not None
 
 
 def contains_file_text(text, name, content):
