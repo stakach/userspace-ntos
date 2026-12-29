@@ -5835,6 +5835,36 @@ pub unsafe fn rtl_create_user_thread(
     thread_handle: *mut u64,
     client_id: *mut u64,
 ) -> u64 {
+    let context = |bytes: &mut [u8], stack_base| {
+        nt_thread_start::initialize_amd64_user_context(bytes, start_address, parameter, stack_base)
+    };
+    // SAFETY: the caller's contract.
+    unsafe {
+        create_thread_with_context(
+            process, thread_sd, create_suspended, stack_zero_bits, stack_reserve, stack_commit,
+            context, thread_handle, client_id,
+        )
+    }
+}
+
+/// Create a thread on a new stack in `process`. `initialize_context` fills in its CONTEXT for
+/// that stack.
+///
+/// # Safety
+/// As [`rtl_create_user_thread`].
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_thread_with_context(
+    process: u64,
+    thread_sd: u64,
+    create_suspended: u8,
+    stack_zero_bits: u32,
+    stack_reserve: usize,
+    stack_commit: usize,
+    initialize_context: impl FnOnce(&mut [u8], u64) -> bool,
+    thread_handle: *mut u64,
+    client_id: *mut u64,
+) -> u64 {
     let mut initial_teb = [0u64; 5];
     let (default_commit, default_reserve) = if process == NT_CURRENT_PROCESS {
         unsafe { current_image_stack_defaults() }
@@ -5868,12 +5898,7 @@ pub unsafe fn rtl_create_user_thread(
     // Build the CONTEXT record on the current stack (zeroed, then Rip/Rcx/Rsp set). It must live long
     // enough for the executive's stack-mirror read during the syscall — a stack local of this fn.
     let mut context = nt_thread_start::AlignedAmd64Context::zeroed();
-    let initialized = nt_thread_start::initialize_amd64_user_context(
-        context.as_bytes_mut(),
-        start_address,
-        parameter,
-        initial_teb[2],
-    );
+    let initialized = initialize_context(context.as_bytes_mut(), initial_teb[2]);
     debug_assert!(initialized);
     // NtCreateThread(&ThreadHandle, THREAD_ALL_ACCESS, ObjectAttributes=NULL, ProcessHandle,
     //                &ClientId, &Context, &InitialTeb, CreateSuspended).
@@ -12321,15 +12346,22 @@ pub unsafe fn rtl_create_user_process(
     //     PebBaseAddress, &ThreadHandle, &ClientId). ---
     // SAFETY: on-target; th_ptr/cid_ptr are the caller's out-slots.
     let st = unsafe {
-        rtl_create_user_thread(
+        create_thread_with_context(
             process_handle,
             thread_sd,
             1, // CreateSuspended = TRUE (process.c: the first thread is created suspended)
             stack_zero_bits,
             max_stack as usize,
             commit_stack as usize,
-            transfer,
-            peb_base,
+            |bytes, stack_base| {
+                nt_thread_start::initialize_amd64_process_context(
+                    bytes,
+                    crate::user_thread_start::rtl_user_thread_start as *const () as u64,
+                    transfer,
+                    peb_base,
+                    stack_base,
+                )
+            },
             th_ptr,
             cid_ptr,
         )

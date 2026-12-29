@@ -41,6 +41,16 @@ pub(crate) unsafe fn stage_frame(
     }
     let live = thread_context::LegacyThreadContext::read(caller.tcb())
         .map_err(|_| nt_status::NtStatus::UNSUCCESSFUL.raw() as u32)?;
+    // Another thread replaced the caller's registers while it waited: it does not return from
+    // its call but runs on from them.
+    let continuation = match live.call_wait {
+        Some(wait) if wait.resumes_only => UserApcContinuation::Fault {
+            resume_ip: live.registers[0],
+            resume_sp: live.registers[1],
+            resume_flags: live.registers[2],
+        },
+        _ => continuation,
+    };
     let prepared = prepare_user_apc(
         &live.registers,
         &live.floating_point,

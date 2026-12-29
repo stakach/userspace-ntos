@@ -24,6 +24,9 @@ pub const CONTEXT_R14_OFFSET: u64 = 0xe8;
 pub const CONTEXT_R15_OFFSET: u64 = 0xf0;
 pub const CONTEXT_RIP_OFFSET: u64 = 0xf8;
 pub const AMD64_CONTEXT_SIZE: usize = 0x4d0;
+/// Where the executive keeps a thread's start CONTEXT until the thread continues from it: behind
+/// the last field of its TEB.
+pub const START_CONTEXT_TEB_OFFSET: u64 = 0x1900;
 pub const AMD64_CONTEXT_ALIGNMENT: u64 = 16;
 pub const INITIAL_TEB64_SIZE: usize = 40;
 pub const INITIAL_TEB64_ALIGNMENT: u64 = 4;
@@ -307,6 +310,22 @@ pub fn initialize_amd64_user_context(
     put_u64(context, CONTEXT_RSP_OFFSET as usize, rsp);
     put_u64(context, CONTEXT_RIP_OFFSET as usize, start_address);
     true
+}
+
+/// The CONTEXT of a process's first thread, which enters the image through `RtlUserThreadStart`.
+pub fn initialize_amd64_process_context(
+    context: &mut [u8],
+    user_thread_start: u64,
+    image_entry: u64,
+    peb: u64,
+    stack_base: u64,
+) -> bool {
+    let initialized =
+        initialize_amd64_user_context(context, user_thread_start, image_entry, stack_base);
+    if initialized {
+        put_u64(context, CONTEXT_RDX_OFFSET as usize, peb);
+    }
+    initialized
 }
 
 fn put_u16(buffer: &mut [u8], offset: usize, value: u16) {
@@ -610,6 +629,17 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn a_process_context_enters_the_image_through_the_thread_start_routine() {
+        let mut bytes = [0xcc; AMD64_CONTEXT_SIZE];
+        assert!(initialize_amd64_process_context(&mut bytes, 0x7000, 0x40_1000, 0x9000, 0x2_0000));
+        let field = |offset: u64| captured_u64(&bytes, offset);
+        assert_eq!(field(CONTEXT_RIP_OFFSET), 0x7000);
+        assert_eq!(field(CONTEXT_RCX_OFFSET), 0x40_1000);
+        assert_eq!(field(CONTEXT_RDX_OFFSET), 0x9000);
+        assert_eq!(field(CONTEXT_RSP_OFFSET), 0x2_0000 - 0x38);
     }
 
     #[test]
