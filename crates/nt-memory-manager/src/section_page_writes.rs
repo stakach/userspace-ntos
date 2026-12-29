@@ -188,7 +188,8 @@ impl GenericSectionTable {
     /// FILE_OBJECT for its file data. Such a page is NT's modified-list page: the mapped page
     /// writer writes it after an unmap, and `MiCleanSection` once every section is released
     /// (`released`). A page still mapped is written by an explicit flush or after its last unmap.
-    pub fn next_unmapped_page_write(&self) -> Option<UnmappedPageWrite> {
+    pub fn next_unmapped_page_write(&mut self) -> Option<UnmappedPageWrite> {
+        self.drop_cut_pages();
         for page in &self.pages {
             if !page.live || page.writer != PageWriter::Idle {
                 continue;

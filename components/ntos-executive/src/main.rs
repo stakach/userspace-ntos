@@ -196,6 +196,7 @@ mod executive_va;
 mod fs_loader;
 mod fat_volume_information;
 mod mounted_volume;
+mod mapped_file_checks;
 mod mounted_volume_backend;
 mod mounted_create_owner_snapshot;
 mod mounted_volume_ingress_probe;
