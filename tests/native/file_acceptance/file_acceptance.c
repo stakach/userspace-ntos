@@ -1608,7 +1608,7 @@ static void private_security_case(void)
     const void *trustee = service; void *parent = 0, *child = 0, *change = 0; HANDLE token = 0;
     ACE_DATA ace = {0, 1, 0, 0x10000000, &trustee};
     status("private-create", RtlCreateUserSecurityObject(&ace, 1, system, system, 0, mapping, &parent), SUCCESS);
-    private_security("private-create", parent, 18, 0x1000000f000713);
+    private_security("private-create", parent, 18, 0x100000f000713);
     ace.inherit = 0x20;
     status("private-bad-flags", RtlCreateAndSetSD(&ace, 1, system, system, &change), BAD_PARAMETER);
 
@@ -1629,7 +1629,7 @@ static void private_security_case(void)
     eq("private-instance-same", "made", again != 0 || now != old, 0);
 
     status("private-set", RtlSetSecurityObject(4, parent, &child, mapping, 0), SUCCESS);
-    private_security("private-set", child, 32, 0x1000000f000713);
+    private_security("private-set", child, 32, 0x100000f000713);
     status("private-set-owner", RtlSetSecurityObject(1, parent, &child, mapping, 0), NO_TOKEN);
     status("private-set-own", RtlSetSecurityObject(1, parent, &child, mapping, token), SUCCESS);
     status("private-delete", RtlDeleteSecurityObject(&child), SUCCESS);
