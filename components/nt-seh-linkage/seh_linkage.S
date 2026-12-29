@@ -677,6 +677,7 @@ SehProbeAndLockPages:
     RAISING_CALL SehCcMdlWriteComplete, 7
     RAISING_CALL SehCcMapData, 8
     RAISING_CALL SehIoCreateStreamFileObjectLite, 9
+    RAISING_CALL SehFsRtlAllocatePoolWithTag, 10
 
     /* SehRaisingCallStep(number, arguments, result) answers with an NTSTATUS. The driver's
        arguments are the unbroken array that begins at its home space. A negative status is

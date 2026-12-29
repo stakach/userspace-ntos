@@ -27,6 +27,11 @@ class NtfsVolumeTests(unittest.TestCase):
     def test_the_disk_joins_the_boot_disk_s_controller(self):
         self.assertIn("ide-hd,drive=datadisk,bus=ahci0.1", qemu_arguments("x.img"))
 
+    def test_a_disc_is_in_a_drive_that_cannot_write(self):
+        drive, device = qemu_arguments("x.iso")[1::2]
+        self.assertIn("media=cdrom,readonly=on", drive)
+        self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1")
+
     def test_only_the_text_after_its_command_passes(self):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
         # Run 52265636320: OCR read the small "l" of the console font as a capital one.
@@ -68,6 +73,11 @@ class NtfsVolumeTests(unittest.TestCase):
         self.assertIn("ntfs-volume", options)
         self.assertIn(f"scripts/{SCRIPT.name}", workflow)
         self.assertIn("scripts/ci_kvm_data_disk.py --file-system", workflow)
+        self.assertIn("disc-volume", options)
+        self.assertIn(f"ntfs-volume|disc-volume) interact_args=(--interact scripts/{SCRIPT.name})",
+                      workflow)
+        self.assertIn("--data-disk native-kvm-data-disk.iso", workflow)
+        self.assertIn("xorriso", workflow)
         self.assertEqual(workflow.count('"${data_disk_args[@]}"'), 2, "both boots have the disk")
 
 

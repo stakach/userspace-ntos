@@ -17,6 +17,14 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_file_lock.rs"),
     ),
     (
+        "hosted_driver_associated_irp",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_associated_irp.rs"),
+    ),
+    (
+        "hosted_driver_removable_media",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_removable_media.rs"),
+    ),
+    (
         "hosted_driver_oplock",
         include_str!("../../../components/ntos-executive/src/hosted_driver_oplock.rs"),
     ),
@@ -84,6 +92,15 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "FsRtlDismountComplete",
+    "FsRtlGetSectorSizeInformation",
+    "IoGetDeviceToVerify",
+    "IoGetStackLimits",
+    "IoMakeAssociatedIrp",
+    "IoRaiseHardError",
+    "IoSetDeviceToVerify",
+    "IoVerifyVolume",
+    "MmQuerySystemSize",
     "CcUnpinData",
     "CcWaitForCurrentLazyWriterActivity",
     "FsRtlCheckOplock",

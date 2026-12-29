@@ -166,6 +166,14 @@ extern "win64" fn release_for_thread(resource: u64, thread: u64) {
     hand_over(resource, thread, |native| unsafe { native.release(thread) });
 }
 
+/// `VOID ExSetResourceOwnerPointer(PERESOURCE, PVOID OwnerPointer)`.
+extern "win64" fn set_owner_pointer(resource: u64, owner: u64) {
+    let thread = s_current_thread();
+    if with_lock(resource, |native| unsafe { native.set_owner(thread, owner) }).is_err() {
+        fail(resource, thread, 3);
+    }
+}
+
 /// `VOID ExConvertExclusiveToSharedLite(PERESOURCE)`.
 extern "win64" fn convert_exclusive_to_shared(resource: u64) {
     let thread = s_current_thread();
@@ -221,6 +229,7 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
         ),
         ("ExReleaseResourceLite", release as *const () as usize),
         ("ExReleaseResourceForThreadLite", release_for_thread as *const () as usize),
+        ("ExSetResourceOwnerPointer", set_owner_pointer as *const () as usize),
         ("ExConvertExclusiveToSharedLite", convert_exclusive_to_shared as *const () as usize),
         ("ExIsResourceAcquiredExclusiveLite", is_acquired_exclusive as *const () as usize),
         ("ExIsResourceAcquiredSharedLite", is_acquired_shared as *const () as usize),

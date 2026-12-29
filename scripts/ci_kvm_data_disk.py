@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a second disk for the guest: one partition that holds one text file."""
+"""Make a second disk or a disc for the guest: it holds one text file."""
 
 import argparse
 import struct
@@ -70,6 +70,15 @@ def make_disk(path, file_system):
             disk.write(volume.read_bytes())
 
 
+def make_disc(path):
+    """An ISO 9660 disc with Joliet names, which keep their case."""
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / PROOF_FILE).write_bytes(f"{PROOF_TEXT}\r\n".encode("ascii"))
+        path.unlink(missing_ok=True)
+        subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-V", "PROOF",
+                        "-o", str(path), directory], check=True)
+
+
 def check_written(path):
     """Read what the guest wrote to an exFAT disk, with the guest gone."""
     with path.open("rb") as disk:
@@ -83,20 +92,25 @@ def check_written(path):
 
 
 def qemu_arguments(path):
-    """Attach the disk behind the boot disk on the controller that `run_specs.sh` names."""
+    """Attach it behind the boot disk on the controller that `run_specs.sh` names."""
+    if Path(path).suffix == ".iso":
+        return ["-drive", f"format=raw,file={path},if=none,id=datadisk,media=cdrom,readonly=on",
+                "-device", "ide-cd,drive=datadisk,bus=ahci0.1"]
     return ["-drive", f"format=raw,file={path},if=none,id=datadisk",
             "-device", "ide-hd,drive=datadisk,bus=ahci0.1"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--file-system", choices=FORMATS, default="ntfs")
+    parser.add_argument("--file-system", choices=[*FORMATS, "disc"], default="ntfs")
     parser.add_argument("--check-written", action="store_true",
                         help="check the files on the disk instead of making it")
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.check_written:
         check_written(args.path)
+    elif args.file_system == "disc":
+        make_disc(args.path)
     else:
         make_disk(args.path, args.file_system)
 

@@ -4,7 +4,8 @@
 //! system mounted there (`IopParseDevice`). File records here hold the device their requests go
 //! to, so this record leads from that device back to the volume that names the file.
 
-use crate::{device_type_needs_vpb, DeviceId, DeviceType, IoManager};
+use crate::volume_mount_search::file_system_class;
+use crate::{device_type_needs_vpb, DeviceId, FileSystemClass, IoManager};
 use nt_status::NtStatus;
 use nt_types::NtPath;
 
@@ -87,7 +88,8 @@ impl<P> IoManager<P> {
             return Err(NtStatus::DELETE_PENDING);
         }
         if !device_type_needs_vpb(target.device_type.0)
-            || mounted.device_type != DeviceType::DISK_FILE_SYSTEM
+            || FileSystemClass::for_device_type(mounted.device_type)
+                != file_system_class(target.device_type)
         {
             return Err(NtStatus::INVALID_DEVICE_REQUEST);
         }
@@ -98,6 +100,21 @@ impl<P> IoManager<P> {
         self.device_mut(volume)
             .expect("validated volume remains live")
             .mounted_file_system = Some(file_system);
+        Ok(())
+    }
+
+    /// The volume behind `volume` is no longer the one `file_system` mounted, so the next open of
+    /// a name there looks for a file system again.
+    pub fn forget_file_system(
+        &mut self,
+        volume: DeviceId,
+        file_system: DeviceId,
+    ) -> Result<(), NtStatus> {
+        let record = self
+            .device_mut(volume)
+            .filter(|record| record.mounted_file_system == Some(file_system))
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        record.mounted_file_system = None;
         Ok(())
     }
 
@@ -141,7 +158,7 @@ impl<P> IoManager<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceCharacteristics, DeviceFlags, MockDriverBackend, MockObjectPort};
+    use crate::{DeviceCharacteristics, DeviceFlags, DeviceType, MockDriverBackend, MockObjectPort};
     use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
     const FILE_READ_DATA: u32 = 1;
@@ -232,6 +249,35 @@ mod tests {
             io.named_device_target(volume, &[], DeviceNameUse::QueryAttributes),
             fs
         );
+    }
+
+    #[test]
+    fn a_disc_takes_a_file_system_for_discs() {
+        let (mut io, [disk, disk_fs, ..]) = fixture();
+        let driver = io.device(disk).unwrap().driver_id;
+        let mut device = |device_type| {
+            let (characteristics, flags) = (DeviceCharacteristics::empty(), DeviceFlags::empty());
+            io.create_device(driver, None, device_type, characteristics, flags, 0)
+                .unwrap()
+        };
+        let disc = device(DeviceType::CD_ROM);
+        let disc_fs = device(DeviceType::CD_ROM_FILE_SYSTEM);
+        let refused = Err(NtStatus::INVALID_DEVICE_REQUEST);
+        assert_eq!(io.mount_file_system(disc, disk_fs), refused);
+        assert_eq!(io.mount_file_system(disk, disc_fs), refused);
+        assert_eq!(io.mount_file_system(disc, disc_fs), Ok(()));
+    }
+
+    #[test]
+    fn a_volume_that_was_exchanged_is_mounted_again() {
+        let (mut io, [volume, fs, ..]) = fixture();
+        let refused = Err(NtStatus::INVALID_PARAMETER);
+        assert_eq!(io.forget_file_system(volume, fs), refused);
+        io.mount_file_system(volume, fs).unwrap();
+        assert_eq!(io.forget_file_system(volume, volume), refused);
+        assert_eq!(io.forget_file_system(volume, fs), Ok(()));
+        assert_eq!(io.mounted_file_system(volume), None);
+        assert_eq!(io.mount_file_system(volume, fs), Ok(()));
     }
 
     #[test]

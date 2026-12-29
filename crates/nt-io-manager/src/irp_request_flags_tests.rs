@@ -133,7 +133,6 @@ fn wire_decode_accepts_exactly_the_admitted_words() {
     );
 }
 
-const IRP_ASSOCIATED_IRP: u32 = 0x08;
 const IRP_DEFER_IO_COMPLETION: u32 = 0x800;
 
 fn split(major: u8, raw: u32) -> Option<DriverIrpFlags> {
@@ -202,7 +201,6 @@ fn illegal_driver_words_are_refused() {
         (major::IRP_MJ_DEVICE_CONTROL, IRP_NOCACHE),
         (major::IRP_MJ_DEVICE_CONTROL, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO),
         (major::IRP_MJ_READ, IRP_DEALLOCATE_BUFFER),                  // dealloc needs a buffer
-        (major::IRP_MJ_READ, IRP_ASSOCIATED_IRP),
         (major::IRP_MJ_READ, IRP_CREATE_OPERATION),
         (major::IRP_MJ_WRITE, IRP_DEFER_IO_COMPLETION),
         (major::IRP_MJ_WRITE, IRP_INPUT_OPERATION),                   // sync bit without paging
@@ -210,6 +208,11 @@ fn illegal_driver_words_are_refused() {
     ] {
         assert_eq!(split(major, raw), None, "major={major:#x} raw={raw:#x}");
     }
+}
+
+#[test]
+fn an_associated_irp_is_the_drivers_own_affair() {
+    assert_eq!(split(major::IRP_MJ_READ, IRP_ASSOCIATED_IRP), split(major::IRP_MJ_READ, 0));
 }
 
 #[test]
@@ -236,9 +239,9 @@ fn driver_words_round_trip_through_the_request_contract() {
                     continue;
                 };
                 assert!(flags.request.admits(major, minor), "major={major:#x} raw={raw:#x}");
-                // The bit that repeats the major function is not carried on.
+                // The bit that repeats the major function and the driver's own one stay behind.
                 let raw = raw & !(IRP_CREATE_OPERATION | IRP_READ_OPERATION | IRP_WRITE_OPERATION
-                    | IRP_CLOSE_OPERATION);
+                    | IRP_CLOSE_OPERATION | IRP_ASSOCIATED_IRP);
                 let shared = flags.buffer_method & IRP_INPUT_OPERATION;
                 assert_eq!((flags.request.bits() & !shared) | flags.buffer_method, raw);
                 if raw & IRP_BUFFERED_IO == 0 {

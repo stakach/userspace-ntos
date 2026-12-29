@@ -1,42 +1,13 @@
 //! #1381: file systems hand their requests to `FsRtlCheckOplock` and `FsRtlOplockFsctrl`. Runs
 //! the production module on requests in host memory: each must complete once, in order.
 
-use std::process::Command;
+mod compiled_module;
 
 const MODULE: &str = include_str!("../../../components/ntos-executive/src/hosted_driver_oplock.rs");
 
-fn rustc(arguments: &[&str]) {
-    let compiled = Command::new(std::env::var("RUSTC").unwrap_or("rustc".into()))
-        .args(["--edition=2021", "-Awarnings"])
-        .args(arguments)
-        .output()
-        .unwrap();
-    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
-}
-
 #[test]
 fn every_request_completes_once_and_after_the_break_it_waited_for() {
-    let directory = std::env::temp_dir().join(format!("nt-oplock-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let at = |name: &str| directory.join(name).to_str().unwrap().to_string();
-    let source = |name: &str| format!("{}/../{name}", env!("CARGO_MANIFEST_DIR"));
-    let library = at("libnt_fsrtl.rlib");
-    rustc(&["--crate-type=rlib", "--crate-name=nt_fsrtl", &source("nt-fsrtl/src/lib.rs"), "-o", &library]);
-
-    let module = MODULE
-        .replace("extern \"win64\"", "extern \"C\"")
-        .replace("\nunsafe extern", "\npub unsafe extern")
-        .replace("//!", "//");
-    std::fs::write(at("fixture.rs"), format!("{SUPPORT}\nmod module {{\n{module}\n}}\n{CASES}")).unwrap();
-    rustc(&["--test", "--extern", &format!("nt_fsrtl={library}"), &at("fixture.rs"), "-o", &at("fixture")]);
-    let ran = Command::new(at("fixture")).output().unwrap();
-    std::fs::remove_dir_all(&directory).unwrap();
-    assert!(
-        ran.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&ran.stdout),
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    compiled_module::run("oplock", &["nt_fsrtl"], SUPPORT, MODULE, CASES);
 }
 
 const SUPPORT: &str = r##"

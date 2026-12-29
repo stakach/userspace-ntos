@@ -50,6 +50,8 @@ static mut CALLER_PROJECTIONS: Option<Vec<CallerProjection>> = None;
 static mut CALLER_ACKS: CallerTerminalAcks = CallerTerminalAcks::new();
 pub(super) const BIND_REQUESTOR: u64 = 17;
 pub(super) const QUERY_REQUESTOR_PROCESS: u64 = 18;
+pub(super) const SET_DEVICE_TO_VERIFY: u64 = 23;
+pub(super) const GET_DEVICE_TO_VERIFY: u64 = 24;
 pub(super) const FINISH_LOCAL_COMPLETION: u64 =
     SourceIrpLifecycleOperation::FinishLocalCompletion.wire();
 pub(super) const FREE_COMPLETED_SYSTEM_BUFFER: u64 =
@@ -2350,6 +2352,34 @@ fn set_hard_error_or_verify_device_locked(
     }
 }
 
+/// `IoSetDeviceToVerify`.
+fn store_device_to_verify(
+    inst: DriverInstance, domain: HostedDomainIdentity, thread: u64, device: u64,
+) -> Result<(), i32> {
+    hosted_device_allocations::with_live_verify_device_registration(
+        inst, domain, device,
+        |registration| unsafe {
+            crate::service_sec_image::with_provider_process_manager(|pm| {
+                crate::ps_object_backing::set_thread_device_to_verify(pm, thread, registration)
+            })
+        },
+    )
+    .map_err(nt_status::NtStatus::raw)?
+    .map_err(|status| status as i32)
+}
+
+/// `IoGetDeviceToVerify`: the pointer `domain` has for the device, or 0.
+fn load_device_to_verify(domain: HostedDomainIdentity, thread: u64) -> Result<u64, i32> {
+    let registration = unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            crate::ps_object_backing::thread_device_to_verify(pm, thread)
+        })
+    }.map_err(|status| status as i32)?;
+    Ok(registration.map_or(0, |registration| {
+        hosted_device_allocations::live_address(domain, registration.device_id()).unwrap_or(0)
+    }))
+}
+
 /// IoAllocateIrp's registration of one exact pool packet for an authenticated driver instance:
 /// its primary channel, or the IRQ lane of a DPC. Returns `(status, ticket, generation)`.
 pub(super) fn register_for(
@@ -3155,6 +3185,22 @@ pub(super) fn service(
                 return (STATUS_INVALID_HANDLE, 0, 0);
             }
             bind_current_requestor(ch, instance_index, inst, component_address, bytes)
+        }
+        SET_DEVICE_TO_VERIFY | GET_DEVICE_TO_VERIFY if stack_count == 0 => {
+            let Some(domain) = hosted_driver_caller(instance_index, inst, caller_badge)
+                .and_then(|_| instance_domain_identity(inst))
+            else {
+                return (STATUS_INVALID_HANDLE, 0, 0);
+            };
+            let result = if op == SET_DEVICE_TO_VERIFY {
+                store_device_to_verify(inst, domain, component_address, bytes).map(|()| 0)
+            } else {
+                load_device_to_verify(domain, component_address)
+            };
+            match result {
+                Ok(device) => (STATUS_SUCCESS, device, 0),
+                Err(status) => (status, 0, 0),
+            }
         }
         14 if stack_count == 0 => {
             if hosted_driver_caller(instance_index, inst, caller_badge).is_none() {

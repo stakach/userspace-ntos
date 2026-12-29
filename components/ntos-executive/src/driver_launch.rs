@@ -853,6 +853,10 @@ mod hosted_driver_requestor_session;
 mod hosted_driver_fsrtl_ecp;
 #[path = "hosted_driver_file_lock.rs"]
 mod hosted_driver_file_lock;
+#[path = "hosted_driver_associated_irp.rs"]
+mod hosted_driver_associated_irp;
+#[path = "hosted_driver_removable_media.rs"]
+mod hosted_driver_removable_media;
 #[path = "hosted_driver_oplock.rs"]
 mod hosted_driver_oplock;
 #[path = "hosted_driver_fsrtl_name.rs"]
@@ -16029,7 +16033,7 @@ unsafe fn complete_hosted_irp_with_owner(irp: u64, boost: u8) -> HostedIrpComple
             panic!("completion routine left a terminal IRP with STATUS_PENDING");
         }
         let Some(claim) = claim else {
-            finish_driver_local_irp(irp);
+            if !hosted_driver_associated_irp::finish(irp, boost) { finish_driver_local_irp(irp); }
             return HostedIrpCompletionReceipt {
                 outcome: HostedIrpUnwindOutcome::Terminal,
                 storage_owner,
@@ -39519,6 +39523,8 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_fsrtl_context::bind(reg);
     hosted_driver_file_lock::bind(reg);
     hosted_driver_oplock::bind(reg);
+    hosted_driver_associated_irp::bind(reg);
+    hosted_driver_removable_media::bind(reg);
     hosted_driver_fs_support::bind(reg);
     hosted_driver_cache::bind(reg);
     hosted_driver_cache_mdl::bind(reg);

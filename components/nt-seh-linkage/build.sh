@@ -27,7 +27,8 @@ mkdir -p "$OUT"
     /export:SehIoCreateStreamFileObject \
     /export:SehCcMdlRead /export:SehCcPrepareMdlWrite /export:SehCcZeroData \
     /export:SehCcMdlWriteComplete /export:SehCcMapData \
-    /export:SehIoCreateStreamFileObjectLite /export:SehRaisingCall \
+    /export:SehIoCreateStreamFileObjectLite \
+    /export:SehFsRtlAllocatePoolWithTag /export:SehRaisingCall \
     /export:SehRaisingCallStep,DATA \
     /export:SehUnwindEx /export:SehUnwind /export:SehResumeContext \
     /export:SehFaultEntry /export:SehRaiseDispatch,DATA \

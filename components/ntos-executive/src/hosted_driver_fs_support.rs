@@ -149,6 +149,17 @@ pub(super) unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
     u8::from(is_operation_synchronous(irp_flags, file_flags))
 }
 
+/// `VOID IoGetStackLimits(PULONG_PTR LowLimit, PULONG_PTR HighLimit)`.
+unsafe extern "win64" fn stack_limits(low: *mut u64, high: *mut u64) {
+    const _: () = assert!(FSD_STACK_FRAMES == FSD_WORKER_STACK_FRAMES);
+    let used = current_component_stack().expect("a driver runs on one of its stacks");
+    low.write_unaligned(used.end - FSD_STACK_BYTES);
+    high.write_unaligned(used.end);
+}
+
+/// `MM_SYSTEMSIZE MmQuerySystemSize(VOID)`: `MmLargeSystem`, which is any workstation with 32 MB.
+extern "win64" fn system_size() -> u32 { 2 }
+
 static VPB_SPIN_LOCK: AtomicU64 = AtomicU64::new(0);
 
 /// `VOID IoAcquireVpbSpinLock(PKIRQL)`.
@@ -199,6 +210,8 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("MmFlushImageSection", flush_image_section as *const () as usize as u64);
     reg.bind("MmCanFileBeTruncated", can_file_be_truncated as *const () as usize as u64);
     reg.bind("IoCheckEaBufferValidity", check_ea_buffer as *const () as usize as u64);
+    reg.bind("IoGetStackLimits", stack_limits as *const () as usize as u64);
+    reg.bind("MmQuerySystemSize", system_size as *const () as usize as u64);
     reg.bind("IoIsOperationSynchronous", is_synchronous as *const () as usize as u64);
     reg.bind("IoAcquireVpbSpinLock", acquire_vpb_lock as *const () as usize as u64);
     reg.bind("IoReleaseVpbSpinLock", release_vpb_lock as *const () as usize as u64);

@@ -15,7 +15,7 @@ use nt_pe_loader::{
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 33] = [
+const NAMES: [&str; 34] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -47,11 +47,12 @@ const NAMES: [&str; 33] = [
     "SehCcMdlWriteComplete",
     "SehCcMapData",
     "SehIoCreateStreamFileObjectLite",
+    "SehFsRtlAllocatePoolWithTag",
     "SehRaisingCall",
     "SehRaisingCallStep",
 ];
 /// The entries of [`NAMES`] that are data: a zeroed pointer that the loader fills.
-const SLOTS: [usize; 6] = [6, 8, 12, 16, 19, 32];
+const SLOTS: [usize; 6] = [6, 8, 12, 16, 19, 33];
 const RAISE_LEN: u32 = 0x137;
 const ACCESS_VIOLATION_LEN: u32 = 10;
 const RESUME_LEN: u32 = 0xb4;
@@ -146,7 +147,7 @@ pub const KERNEL_EXPORTS: [&str; 12] = [
 
 /// The kernel exports that raise a failure of the component's step. The step gets the place in
 /// this list.
-pub const RAISING_CALLS: [&str; 10] = [
+pub const RAISING_CALLS: [&str; 11] = [
     "CcCopyRead",
     "CcCopyWrite",
     "CcInitializeCacheMap",
@@ -157,6 +158,7 @@ pub const RAISING_CALLS: [&str; 10] = [
     "CcMdlWriteComplete",
     "CcMapData",
     "IoCreateStreamFileObjectLite",
+    "FsRtlAllocatePoolWithTag",
 ];
 
 impl SehLinkageImage {
@@ -373,7 +375,7 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception, cc_copy_read, cc_copy_write, cc_initialize_cache_map, io_create_stream_file_object, cc_mdl_read, cc_prepare_mdl_write, cc_zero_data, cc_mdl_write_complete, cc_map_data, io_create_stream_file_object_lite, _raising_call, raising_call_step_slot] =
+    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception, cc_copy_read, cc_copy_write, cc_initialize_cache_map, io_create_stream_file_object, cc_mdl_read, cc_prepare_mdl_write, cc_zero_data, cc_mdl_write_complete, cc_map_data, io_create_stream_file_object_lite, fs_rtl_allocate_pool_with_tag, _raising_call, raising_call_step_slot] =
         checked_export_rvas(
             &exports,
             pe.sections(),
@@ -399,6 +401,7 @@ pub fn admit(
         cc_mdl_write_complete,
         cc_map_data,
         io_create_stream_file_object_lite,
+        fs_rtl_allocate_pool_with_tag,
     ]) {
         *place = u16::try_from(rva).map_err(|_| SehLinkageImageError::AddressOverflow)?;
     }
@@ -512,7 +515,7 @@ mod tests {
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
             0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
-            0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x3028,
+            0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x1fc0, 0x3028,
         ];
         let exports = NAMES
             .iter()
@@ -552,7 +555,7 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x3028])
+            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x1fc0, 0x3028])
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -910,7 +913,7 @@ mod tests {
             probe_for_read_va: 0x5d00,
             probe_and_lock_pages_va: 0x5e00,
             raising_call_rvas: [
-                0x2000, 0x2010, 0x2020, 0x2030, 0x2040, 0x2050, 0x2060, 0x2070, 0x2080, 0x2090,
+                0x2000, 0x2010, 0x2020, 0x2030, 0x2040, 0x2050, 0x2060, 0x2070, 0x2080, 0x2090, 0x20a0,
             ],
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,

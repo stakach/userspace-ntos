@@ -259,6 +259,22 @@ impl NativeResource {
         Ok(Wake { shared: self.admit_sharers(), exclusive: false })
     }
 
+    /// `ExSetResourceOwnerPointer`: what `thread` holds belongs to `owner` from now on. Another
+    /// thread can release it under that name.
+    pub unsafe fn set_owner(&self, thread: u64, owner: u64) -> Result<(), NotOwned> {
+        let held = self.entry_of(thread).filter(|_| thread != 0).ok_or(NotOwned)?;
+        match self.entry_of(owner).filter(|&entry| entry != held) {
+            Some(shared) => {
+                let count = (*held).owner_count_or_table_size;
+                (*shared).owner_count_or_table_size += count;
+                (*held).owner_thread = 0;
+                self.set_active(self.active_entries() - 1);
+            }
+            None => (*held).owner_thread = owner,
+        }
+        Ok(())
+    }
+
     unsafe fn admit_sharers(&self) -> u32 {
         let waiting = self.shared_waiters();
         self.write(layout::NUMBER_OF_SHARED_WAITERS, 0u32);

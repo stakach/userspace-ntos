@@ -17,7 +17,7 @@ pub enum FileSystemClass {
 }
 
 impl FileSystemClass {
-    fn for_device_type(device_type: DeviceType) -> Self {
+    pub(crate) fn for_device_type(device_type: DeviceType) -> Self {
         match device_type {
             DeviceType::DISK_FILE_SYSTEM => Self::Disk,
             DeviceType::NETWORK_FILE_SYSTEM => Self::Network,

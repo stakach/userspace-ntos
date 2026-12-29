@@ -426,7 +426,7 @@ mod tests {
         // A filter passing down the paging READ it received keeps IoPageRead's word.
         let paging = CapturedRead::capture(3, 9, 40, StackFlags::empty(), 0x73).unwrap();
         assert!(paging.request_flags().is_paging_io());
-        for illegal in [0x02, 0x08, 0x80, 0x800] {
+        for illegal in [0x02, 0x80, 0x800] {
             assert_eq!(
                 CapturedRead::capture(3, 9, 40, StackFlags::empty(), illegal),
                 Err(NtStatus::INVALID_PARAMETER),

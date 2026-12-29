@@ -13,6 +13,7 @@ pub const IRP_NOCACHE: u32 = 0x0000_0001;
 pub const IRP_PAGING_IO: u32 = 0x0000_0002;
 pub const IRP_MOUNT_COMPLETION: u32 = 0x0000_0002;
 pub const IRP_SYNCHRONOUS_API: u32 = 0x0000_0004;
+pub const IRP_ASSOCIATED_IRP: u32 = 0x0000_0008;
 pub const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x0000_0040;
 pub const IRP_CREATE_OPERATION: u32 = 0x0000_0080;
 pub const IRP_READ_OPERATION: u32 = 0x0000_0100;
@@ -166,8 +167,9 @@ impl IrpRequestFlags {
     ///
     /// A driver may also name the operation (`IRP_READ_OPERATION` on a READ), as the I/O Manager
     /// does on its own requests. That repeats the major function, so it is checked and dropped.
+    /// `IRP_ASSOCIATED_IRP` concerns only the driver that made the IRP, which completes it.
     pub fn from_driver_irp(major: u8, minor: u8, raw: u32) -> Option<DriverIrpFlags> {
-        let raw = raw & !operation_bit(major);
+        let raw = raw & !(operation_bit(major) | IRP_ASSOCIATED_IRP);
         let buffered = raw & IRP_BUFFERED_IO != 0;
         if raw & IRP_DEALLOCATE_BUFFER != 0 && !buffered {
             return None;
