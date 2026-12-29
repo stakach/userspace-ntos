@@ -17249,7 +17249,8 @@ extern "win64" fn s_ke_set_event(event: u64, increment: i32, wait: u8) -> i32 {
         return previous as i32;
     }
     if let Some((_, identity, _, _, grant)) = unsafe { hosted_irq_lane_context() } {
-        if increment != 0 || wait != 0 {
+        // As for the other signals of a DPC: `Wait == TRUE` is illegal at DISPATCH_LEVEL.
+        if wait != 0 {
             hosted_irq_lane_protocol_fault(event);
         }
         let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];

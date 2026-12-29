@@ -72,3 +72,14 @@ fn dpc_legal_exports_request_typed_lane_services() {
             "{export} checks for the IRQ lane before any primary-channel Call");
     }
 }
+
+/// NT lets a DPC pass any increment, for example `EVENT_INCREMENT`; only `Wait` is illegal there.
+#[test]
+fn a_dpc_may_set_an_event_with_a_priority_increment() {
+    let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let set = launch.split("extern \"win64\" fn s_ke_set_event(").nth(1).unwrap()
+        .split("\n}\n").next().unwrap();
+    let fault = set.find("hosted_irq_lane_protocol_fault(event)").unwrap();
+    let guard = &set[set[..fault].rfind("if ").unwrap()..fault];
+    assert_eq!(guard.trim_end(), "if wait != 0 {");
+}

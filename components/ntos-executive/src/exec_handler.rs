@@ -36019,8 +36019,8 @@ impl ExecNtHandler {
                     Err(status) => status,
                 }
             }
-            // Set for a waiter that should run next. Priorities are not boosted here, so it is
-            // NtSetEvent without a previous state, as in Wine.
+            // NtSetEventBoostPriority: the waiter should run next, so it is lifted above the
+            // caller. There is no previous state.
             NativeService::NtSetEvent | NativeService::NtSetEventBoostPriority => {
                 let previous_state =
                     if ctx.service == NativeService::NtSetEvent { args[1] } else { 0 };
@@ -36064,7 +36064,18 @@ impl ExecNtHandler {
                             trace_pnp_no_pending_event_transition(
                                 self, b"set-before-wake", args[0], index, previous, 0,
                             );
-                            woken = unsafe { wait_wake_event_set(index, self) };
+                            let boost = if ctx.service == NativeService::NtSetEventBoostPriority {
+                                nt_process::ThreadId::try_from(self.current_tid)
+                                    .map(nt_process::WakeBoost::EventPair)
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            woken = unsafe {
+                                wait_wake_event_set_boosted(index, self, boost.unwrap_or(
+                                    nt_process::WakeBoost::Increment(
+                                        wake_boost::DISPATCHER_INCREMENT)))
+                            };
                         }
                         trace_tp_worker_event_transition(
                             self,

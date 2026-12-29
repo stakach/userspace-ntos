@@ -72,7 +72,7 @@ const SUPPORT: &str = r#"
 use object_wait::{ObjectWaiterTable,ObjectWaiterIdentity};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64,Ordering};
-mod nt_process{pub type ProcessId=u32;pub type ThreadId=u64;pub mod job{pub type JobId=u64;}}
+mod nt_process{#[derive(Clone,Copy)]pub enum WakeBoost{Increment(u8)}pub type ProcessId=u32;pub type ThreadId=u64;pub mod job{pub type JobId=u64;}}
 const WAITER_MAX_EVENTS:usize=64;
 #[derive(Clone,Copy)]
 struct ObjectWaiterRecord { sequence:u64, objects:[WaitObject;WAITER_MAX_EVENTS],
@@ -117,7 +117,7 @@ unsafe fn park(sequence:u64,objects:&[WaitObject],all:bool)->ObjectWaiterIdentit
 }
 // The arbiter itself: a selected wait is claimed and leaves every later pass.
 unsafe fn object_waiter_select_ready(handler:&mut ExecNtHandler,id:ObjectWaiterIdentity,
-    record:ObjectWaiterRecord,_:&'static [u8])->bool{
+    record:ObjectWaiterRecord,_:&'static [u8],_:Option<nt_process::WakeBoost>)->bool{
     if object_waiter_ready_selection(handler,record).is_none(){return false;}
     claim(id);handler.selected.push(record.sequence);true
 }

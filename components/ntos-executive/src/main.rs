@@ -245,6 +245,7 @@ mod ps_object_retirement;
 mod provider_ps;
 mod provider_ps_wait;
 mod native_thread_priority;
+mod wake_boost;
 mod provider_ps_projection;
 mod sec_image_diagnostic;
 mod fault_stack_diagnostics;
@@ -2978,6 +2979,7 @@ const DELAY_TIMER_SOURCE_SOURCE_PNP_CAPTURE: u64 = 65;
 const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
 const DELAY_TIMER_SOURCE_SYSTEM_SHUTDOWN: u64 = 79;
+const DELAY_TIMER_SOURCE_BOOST_SAMPLE: u64 = 80;
 const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
 /// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
 const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
@@ -17443,6 +17445,7 @@ unsafe fn delay_timer_drain_due_work(
         + subdrain!(5, user_timer_wake_due(handler, now))
         + timer_hosted_driver_wake_due(now, probe)
         + subdrain!(9, handler.job_time_sample_due(now_100ns))
+        + wake_boost::wake_due(handler, now_100ns)
         + subdrain!(
             10,
             driver_launch::hosted_acpi_pci_route_recovery_wake_due(now_100ns)
@@ -20054,12 +20057,21 @@ unsafe fn wait_recheck_after_park(handler: &mut ExecNtHandler, tid: u64) -> bool
 
 /// Complete one false-to-true Event transition across all admitted wait owners.
 unsafe fn wait_wake_event_set(index: usize, handler: &mut ExecNtHandler) -> u64 {
-    dispatcher_signal::wake(index, handler, nt_kernel_exec::EventSignalMode::Set)
+    wait_wake_event_set_boosted(index, handler,
+        nt_process::WakeBoost::Increment(wake_boost::DISPATCHER_INCREMENT))
+}
+
+/// `wait_wake_event_set` by a signaler that names its own boost.
+unsafe fn wait_wake_event_set_boosted(
+    index: usize, handler: &mut ExecNtHandler, boost: nt_process::WakeBoost,
+) -> u64 {
+    dispatcher_signal::wake(index, handler, nt_kernel_exec::EventSignalMode::Set, boost)
 }
 
 /// Complete one pulse selection before the transient Event state can reach a late waiter.
 unsafe fn wait_wake_event_pulse(index: usize, handler: &mut ExecNtHandler) -> u64 {
-    dispatcher_signal::wake(index, handler, nt_kernel_exec::EventSignalMode::Pulse)
+    dispatcher_signal::wake(index, handler, nt_kernel_exec::EventSignalMode::Pulse,
+        nt_process::WakeBoost::Increment(wake_boost::DISPATCHER_INCREMENT))
 }
 
 fn object_waiter_ready_selection(
@@ -20112,7 +20124,7 @@ unsafe fn wait_select_dispatcher_ready(handler: &mut ExecNtHandler) {
     let mut sequence = 0;
     while let Some((identity, record)) = object_waiter_next_after_sequence(sequence) {
         sequence = record.sequence;
-        let _ = object_waiter_select_ready(handler, identity, record, b"scan");
+        let _ = object_waiter_select_ready(handler, identity, record, b"scan", None);
     }
 }
 
@@ -20120,7 +20132,7 @@ unsafe fn wait_select_object_ready(handler: &mut ExecNtHandler, object: WaitObje
     let mut sequence = 0;
     while let Some((identity, record)) = object_waiter_next_naming_after_sequence(sequence, object) {
         sequence = record.sequence;
-        let _ = object_waiter_select_ready(handler, identity, record, b"object");
+        let _ = object_waiter_select_ready(handler, identity, record, b"object", None);
     }
 }
 
@@ -20129,6 +20141,7 @@ unsafe fn object_waiter_select_ready(
     identity: nt_user_host::object_wait::ObjectWaiterIdentity,
     record: ObjectWaiterRecord,
     route: &'static [u8],
+    boost: Option<nt_process::WakeBoost>,
 ) -> bool {
     let count = record.count as usize;
     let Some((selected_slot, mut wake_index)) = object_waiter_ready_selection(handler, record) else {
@@ -20202,6 +20215,9 @@ unsafe fn object_waiter_select_ready(
             print_str(b"\n");
         }
     }
+    let boost = boost.unwrap_or_else(||
+        wake_boost::of_object(handler, record.objects[selected_slot]));
+    wake_boost::apply(handler, record.tid, boost);
     true
 }
 
@@ -20209,6 +20225,7 @@ unsafe fn object_waiter_select_event_consumer(
     handler: &mut ExecNtHandler,
     event_index: usize,
     expected_sequence: u64,
+    boost: nt_process::WakeBoost,
 ) -> bool {
     if object_waiter_oldest_event_consumer_sequence(handler, event_index) != Some(expected_sequence) {
         return false;
@@ -20217,7 +20234,7 @@ unsafe fn object_waiter_select_event_consumer(
         return false;
     };
     record.sequence == expected_sequence
-        && object_waiter_select_ready(handler, identity, record, b"event")
+        && object_waiter_select_ready(handler, identity, record, b"event", Some(boost))
 }
 
 unsafe fn wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
@@ -20230,7 +20247,10 @@ unsafe fn wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot)
         {
             continue;
         }
+        let tid = record.tid;
         let _ = object_wait_reply::select(identity, 0x102);
+        wake_boost::apply(handler, tid,
+            nt_process::WakeBoost::Increment(wake_boost::NO_INCREMENT));
     }
     object_wait_reply::redrive(handler)
 }

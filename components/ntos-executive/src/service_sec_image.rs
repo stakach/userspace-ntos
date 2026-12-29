@@ -2338,6 +2338,7 @@ pub(crate) unsafe fn provider_wait_select_event_consumer<B>(
     backend: &mut B,
     id: nt_kernel_exec::EventObjectId,
     expected_sequence: u64,
+    boost: nt_process::WakeBoost,
 ) -> bool
 where
     B: nt_provider_wait::ProviderDispatcherWaitBackend<Lease = crate::exec_handler::ProviderDispatcherLease>,
@@ -2349,7 +2350,7 @@ where
     );
     (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER))
         .pop_event_ready_with(backend, object, expected_sequence, |completion| {
-            wait_selection::publish(completion)
+            wait_selection::publish(completion, Some(boost))
         })
         .expect("provider Event selection lost its exact owned continuation")
         .is_some()
@@ -2361,7 +2362,7 @@ where
 {
     let mut selected = 0;
     while (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER))
-        .pop_ready_with(backend, |completion| wait_selection::publish(completion))
+        .pop_ready_with(backend, |completion| wait_selection::publish(completion, None))
         .expect("provider readiness lost its exact owned continuation")
         .is_some()
     {
@@ -2384,7 +2385,7 @@ pub(crate) unsafe fn provider_wait_scan_timed<B: nt_user_host::provider_dispatch
     objects.scan_timed(
         &mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER),
         now,
-        |completion| wait_selection::publish(completion),
+        |completion| wait_selection::publish(completion, None),
     ).map_err(|(_, error)| error)
 }
 
@@ -2397,7 +2398,7 @@ where
 {
     let mut selected = 0;
     while (&mut *core::ptr::addr_of_mut!(PROVIDER_WAIT_ARBITER))
-        .pop_due_with(backend, now, |completion| wait_selection::publish(completion))
+        .pop_due_with(backend, now, |completion| wait_selection::publish(completion, None))
         .expect("provider timeout lost its exact owned continuation")
         .is_some()
     {
@@ -7389,11 +7390,13 @@ fn resolve_win32k_event_handle_pi(
 pub(crate) fn service_win32k_projected_event_set(
     handler: &mut ExecNtHandler,
     body: u64,
+    increment: u64,
 ) -> (i32, u64, u64, u64) {
     match handler.provider_set_event(body) {
         Ok((previous, _id, index, _kind)) => {
             if !previous {
-                let _ = unsafe { crate::wait_wake_event_set(index, handler) };
+                let boost = nt_process::WakeBoost::Increment(increment as u8);
+                let _ = unsafe { crate::wait_wake_event_set_boosted(index, handler, boost) };
                 let current = handler
                     .provider_read_event(body)
                     .expect("newly signalled provider Event lost its canonical identity");
@@ -7580,7 +7583,7 @@ pub(crate) unsafe fn service_win32k_event_request(
             .map(|count| (0, count as u64, 0, 0))
             .unwrap_or_else(|status| (status as i32, 0, 0, 0)),
         crate::win32k_subsystem::W32_EVENT_OP_SET =>
-            service_win32k_projected_event_set(handler, arg1),
+            service_win32k_projected_event_set(handler, arg1, arg2),
         crate::win32k_subsystem::W32_EVENT_OP_RESET => handler
             .provider_reset_event(arg1)
             .map(|previous| (0, u64::from(previous), 0, 0))

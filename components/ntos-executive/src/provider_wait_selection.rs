@@ -7,12 +7,14 @@ use nt_user_host::provider_wait_selection::{select_provider_wait, ProviderWaitSe
 
 pub(super) unsafe fn publish(
     completion: ProviderDispatcherWaitCompletion,
+    boost: Option<nt_process::WakeBoost>,
 ) -> Result<LaneHandle, ProviderWaitSelectionError<u32>> {
     let selected = select_provider_wait(
         &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS),
         completion,
         |lane, continuation, completion| {
             const INVALID_HANDLE: u32 = 0xC000_0008;
+            let mut boost = boost;
             match (completion.owner.caller, continuation) {
                 (SuspensionCaller::Hosted(client), ComponentNativeContinuation::Hosted(hosted)) => {
                     if matches!(hosted.destination, HostedContinuationDestination::InitialThread(_)) {
@@ -27,6 +29,7 @@ pub(super) unsafe fn publish(
                         return Err(INVALID_HANDLE);
                     };
                     let request = pending.request.validate().map_err(|_| INVALID_HANDLE)?;
+                    boost = boost.or_else(|| Some(of_wait(&request, completion.status)));
                     if request.owner != completion.owner
                         || request.wait_id != completion.wait_id
                         || pending.dispatch.lane != lane
@@ -54,8 +57,25 @@ pub(super) unsafe fn publish(
             }
             // Provider status is caller-neutral. The retained typed continuation, not a
             // fabricated hosted return target, determines the eventual execution/delivery path.
-            Ok(ComponentSuspensionCompletion::provider(completion.status))
+            Ok(ComponentSuspensionCompletion::provider_wake(completion.status, boost))
         },
     );
     selected
+}
+
+/// The boost of a wait that a scan ended: that of the object which satisfied it, and none for a
+/// time-out.
+fn of_wait(
+    request: &nt_provider_wait::ValidatedProviderWait<'_>, status: i32,
+) -> nt_process::WakeBoost {
+    use nt_provider_wait::ProviderWaitObjectType as Type;
+    let object = usize::try_from(status).ok().and_then(|slot| request.objects.get(slot));
+    let dispatcher = object.is_some_and(|object|
+        [Type::Event, Type::Semaphore, Type::Mutant].iter()
+            .any(|kind| object.object_type == *kind as u32));
+    nt_process::WakeBoost::Increment(if dispatcher {
+        crate::wake_boost::DISPATCHER_INCREMENT
+    } else {
+        crate::wake_boost::NO_INCREMENT
+    })
 }

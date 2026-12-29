@@ -10,9 +10,17 @@ const CLOCK_QUANTUM_DECREMENT: i8 = 3;
 /// The shortest quantum of NT's tables, for a thread whose process was given none yet.
 const DEFAULT_QUANTUM: u8 = 6;
 
+pub(crate) fn full_quantum(quantum_reset: u8) -> i8 {
+    match quantum_reset {
+        0 => DEFAULT_QUANTUM as i8,
+        reset => reset.min(i8::MAX as u8) as i8,
+    }
+}
+
 impl ProcessManager {
     /// Charge `elapsed_100ns` to `tid`. True when its quantum ended, however long the time was:
-    /// the quantum is full again then, and the caller puts the thread behind its peers.
+    /// the quantum is full again then, a boosted thread is one level lower, and the caller gives
+    /// the scheduler that priority, which puts the thread behind its peers.
     pub fn charge_thread_quantum(
         &mut self,
         tid: ThreadId,
@@ -23,12 +31,8 @@ impl ProcessManager {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let thread = self.threads.get_mut(&tid).ok_or(STATUS_INVALID_HANDLE)?;
-        let full = match thread.quantum_reset {
-            0 => DEFAULT_QUANTUM as i8,
-            reset => reset.min(i8::MAX as u8) as i8,
-        };
         if thread.quantum <= 0 {
-            thread.quantum = full;
+            thread.quantum = full_quantum(thread.quantum_reset);
         }
         let charge = thread.quantum_charge_100ns.saturating_add(elapsed_100ns);
         let intervals = charge / clock_interval_100ns;
@@ -39,7 +43,9 @@ impl ProcessManager {
             thread.quantum_charge_100ns = charge % clock_interval_100ns;
             return Ok(false);
         }
-        thread.quantum = full;
+        let mut state = thread.scheduling_state();
+        state.end_quantum();
+        thread.set_scheduling_state(state);
         thread.quantum_charge_100ns = 0;
         Ok(true)
     }

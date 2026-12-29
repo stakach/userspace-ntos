@@ -1061,7 +1061,7 @@ pub(super) unsafe fn service_event(
         if op == win32k_subsystem::W32_EVENT_OP_SET {
             let handler = crate::service_sec_image::registry_live_handler()?;
             return Ok(crate::service_sec_image::service_win32k_projected_event_set(
-                handler, arg1,
+                handler, arg1, arg2,
             ));
         }
         if op == win32k_subsystem::W32_EVENT_OP_DEREFERENCE {

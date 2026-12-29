@@ -35,7 +35,7 @@ impl KernelThreadPriorityPlan {
 
 impl ThreadSchedulingState {
     /// `KiComputeNewPriority`: the priority without its outstanding boost and `adjustment` more.
-    fn decayed_priority(&self, adjustment: i32) -> i32 {
+    pub(crate) fn decayed_priority(&self, adjustment: i32) -> i32 {
         if self.priority >= LOW_REALTIME_PRIORITY {
             return self.priority;
         }
