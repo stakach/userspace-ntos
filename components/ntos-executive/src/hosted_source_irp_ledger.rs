@@ -4175,7 +4175,7 @@ unsafe fn packet_transfer_buffers_unlocked(
     kind: DeviceTransferKind,
     length: u32,
 ) -> Option<SourceDeviceTransferBuffers> {
-    if kind == DeviceTransferKind::Flush {
+    if !kind.has_data() {
         return Some(SourceDeviceTransferBuffers {
             source: owner, ticket, memory: None, system_buffer: None, mdl: None, completion: None,
         });

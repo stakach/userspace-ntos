@@ -1,4 +1,4 @@
-//! Exact source ownership for a fileless READ, WRITE or FLUSH sent to a foreign lower device.
+//! Exact source ownership for a fileless READ, WRITE, FLUSH or SHUTDOWN sent to a foreign lower device.
 
 use super::*;
 use super::hosted_source_pool_memory::SourcePoolMemory;
@@ -141,9 +141,8 @@ fn source_stack_address(allocation: SourceIrpAllocation, irp: &Irp) -> Option<u6
         .checked_add(u64::try_from(cursor.next_stack_offset).ok()?)
 }
 
-/// The stack location of a FLUSH has no parameters.
 fn transfer_length(kind: DeviceTransferKind, stack: &IoStackLocation) -> u32 {
-    if kind == DeviceTransferKind::Flush { 0 } else { stack.read_write().length }
+    if kind.has_data() { stack.read_write().length } else { 0 }
 }
 
 fn request_from_packet(
