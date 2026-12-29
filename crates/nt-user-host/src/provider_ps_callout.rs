@@ -22,6 +22,11 @@ impl KernelJobWaitHeartbeat {
         Self { origin: now, reported: now }
     }
 
+    /// When the next report is due, so that a wait nobody drives still gets its report.
+    pub const fn next(&self) -> u64 {
+        self.reported.saturating_add(KERNEL_JOB_WAIT_HEARTBEAT_100NS)
+    }
+
     /// The wait's age when a further period has elapsed since the previous report.
     pub fn due(&mut self, now: u64) -> Option<u64> {
         if now.checked_sub(self.reported)? < KERNEL_JOB_WAIT_HEARTBEAT_100NS {

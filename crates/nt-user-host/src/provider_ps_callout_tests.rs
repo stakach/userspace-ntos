@@ -98,3 +98,12 @@ fn heartbeat_clock_fires_once_per_period_and_tolerates_a_stepped_clock() {
     // A clock that reads earlier than the origin reports nothing and does not underflow.
     assert_eq!(heartbeat.due(10), None);
 }
+
+#[test]
+fn the_next_report_is_due_exactly_when_it_is_announced() {
+    let mut heartbeat = KernelJobWaitHeartbeat::new(1_000);
+    let first = heartbeat.next();
+    assert_eq!(heartbeat.due(first - 1), None);
+    assert_eq!(heartbeat.due(first), Some(KERNEL_JOB_WAIT_HEARTBEAT_100NS));
+    assert_eq!(heartbeat.next(), first + KERNEL_JOB_WAIT_HEARTBEAT_100NS);
+}

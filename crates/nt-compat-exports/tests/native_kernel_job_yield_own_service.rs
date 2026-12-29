@@ -42,3 +42,18 @@ fn a_finished_terminal_is_left_to_the_job_that_awaits_it() {
     let redrive = body(IOCTL, "unsafe fn redrive_one(");
     assert!(redrive.contains("work.held_for_kernel_job()"));
 }
+
+/// #1165: such a job hung a boot, and the log only said that it had been retained.
+#[test]
+fn a_retained_yield_that_does_not_move_is_reported_without_its_owner() {
+    assert!(body(RETRY, "pub(crate) unsafe fn next_deadline(").contains("held.heartbeat.next()"),
+        "the report has its own wake");
+    assert!(body(RETRY, "pub(crate) unsafe fn wake_due(").contains("report_stalled(now_100ns)"));
+    let report = body(RETRY, "unsafe fn report_stalled(");
+    for cause in ["uncertain-restore", "running-lane", "own-source", "undriven"] {
+        assert!(report.contains(cause), "{cause}");
+    }
+    for effect in ["recipient_mut", "take_scheduler_yield", "WAKE.publish", "resume("] {
+        assert!(!report.contains(effect), "a report changes nothing: {effect}");
+    }
+}
