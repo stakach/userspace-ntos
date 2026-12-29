@@ -112,7 +112,6 @@ impl ExecNtHandler {
                 }
                 Ok(capture) => {
                     if !nt_fs::file_flush_access_allowed(capture.granted_access, true) {
-                        self.write_current_iosb(iosb, STATUS_ACCESS_DENIED, 0);
                         return STATUS_ACCESS_DENIED;
                     }
                     let route = capture.route;
@@ -120,10 +119,7 @@ impl ExecNtHandler {
                     file_id = route.file_id;
                     synchronous_file = match self.file_completion.is_synchronous(file_id) {
                         Ok(synchronous) => synchronous,
-                        Err(status) => {
-                            self.write_current_iosb(iosb, status, 0);
-                            return status;
-                        }
+                        Err(status) => return status,
                     };
                     let prepared = if REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
                         || !wait_reply_pool_has_free()
@@ -147,7 +143,6 @@ impl ExecNtHandler {
                         Ok(()) => {
                             if let Err(status) = self.file_completion.set_signaled(file_id, false) {
                                 self.release_file_reference(file_id);
-                                self.write_current_iosb(iosb, status, 0);
                                 return status;
                             }
                             let mut output = [];
@@ -217,7 +212,8 @@ impl ExecNtHandler {
                 self.pending_file_io_wait = true;
             }
         }
-        if iosb_ok && status != STATUS_PENDING && self.current_apc_handoff.is_none()
+        // The status block is the driver's answer: a request it never got leaves it alone.
+        if file_retained && status != STATUS_PENDING && self.current_apc_handoff.is_none()
             && !self.write_current_iosb(iosb, status, information)
         {
             status = STATUS_ACCESS_VIOLATION;

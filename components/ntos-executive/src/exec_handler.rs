@@ -12760,62 +12760,44 @@ impl ExecNtHandler {
         }
 
         let ioctl = nt_ulong_arg(args[5]);
-        let raw_input_len = nt_ulong_arg(args[7]) as usize;
-        let raw_output_len = nt_ulong_arg(args[9]) as usize;
-        if raw_input_len != 0 && args[6] == 0 {
-            self.write_current_iosb(iosb, STATUS_ACCESS_VIOLATION, 0);
-            return STATUS_ACCESS_VIOLATION;
-        }
-        if raw_output_len != 0 && args[8] == 0 {
-            self.write_current_iosb(iosb, STATUS_ACCESS_VIOLATION, 0);
+        let (raw_input_len, raw_output_len) = nt_io_abi::ioctl::lengths_without_missing_buffers(
+            ioctl, (args[6], nt_ulong_arg(args[7])), (args[8], nt_ulong_arg(args[9])));
+        let (raw_input_len, raw_output_len) = (raw_input_len as usize, raw_output_len as usize);
+        // The status block is the driver's answer: a request it never got leaves it alone.
+        if (raw_input_len != 0 && args[6] == 0) || (raw_output_len != 0 && args[8] == 0) {
             return STATUS_ACCESS_VIOLATION;
         }
 
         let capture = match self.capture_hosted_file(args[0]) {
             Ok(capture) => capture,
-            Err(status) => {
-                self.write_current_iosb(iosb, status, 0);
-                return status;
-            }
+            Err(status) => return status,
         };
         let route = capture.route;
         let access = capture.granted_access;
         let synchronous_file = match self.file_completion.is_synchronous(route.file_id) {
             Ok(synchronous) => synchronous,
-            Err(status) => {
-                self.write_current_iosb(iosb, status, 0);
-                return status;
-            }
+            Err(status) => return status,
         };
         if args[2] != 0 && self.file_completion.binding(route.file_id).is_some() {
-            self.write_current_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
             return STATUS_INVALID_PARAMETER;
         }
 
         if !nt_io_abi::ioctl::handle_may_send(access, ioctl) {
-            self.write_current_iosb(iosb, STATUS_ACCESS_DENIED, 0);
             return STATUS_ACCESS_DENIED;
         }
 
         let mut input = match try_zeroed_transfer_buffer(raw_input_len) {
             Ok(input) => input,
-            Err(status) => {
-                self.write_current_iosb(iosb, status, 0);
-                return status;
-            }
+            Err(status) => return status,
         };
         if raw_input_len != 0 {
             if let Err(status) = self.capture_user_into(args[6], &mut input) {
-                self.write_current_iosb(iosb, status, 0);
                 return status;
             }
         }
         let mut output = match try_zeroed_transfer_buffer(raw_output_len) {
             Ok(output) => output,
-            Err(status) => {
-                self.write_current_iosb(iosb, status, 0);
-                return status;
-            }
+            Err(status) => return status,
         };
         // A driver has the caller's buffer itself unless the control is buffered, so the bytes it
         // leaves alone must stay the caller's.
@@ -12832,7 +12814,6 @@ impl ExecNtHandler {
             Ok(())
         };
         if let Err(status) = output_captured {
-            self.write_current_iosb(iosb, status, 0);
             return status;
         }
 
@@ -12841,31 +12822,21 @@ impl ExecNtHandler {
         let event_obj_idx = match self.prepare_io_event_for_request(args[0], args[1]) {
             Ok(Some(index)) => index as u64,
             Ok(None) => u64::MAX,
-            Err(event_status) => {
-                self.write_current_iosb(iosb, event_status, 0);
-                return event_status;
-            }
+            Err(event_status) => return event_status,
         };
         if !self.reserve_pending_file_io_owner()
             || (synchronous_file
                 && (REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0 || !wait_reply_pool_has_free()))
         {
-            self.write_current_iosb(iosb, STATUS_INSUFFICIENT_RESOURCES, 0);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         match self.prepare_hosted_file_io(route, args[0], access) {
             Ok(true) => {}
             Ok(false) => return STATUS_PENDING,
-            Err(status) => {
-                if self.current_apc_handoff.is_none() {
-                    self.write_current_iosb(iosb, status, 0);
-                }
-                return status;
-            }
+            Err(status) => return status,
         }
         if let Err(status) = self.file_completion.set_signaled(route.file_id, false) {
             self.release_file_reference(route.file_id);
-            self.write_current_iosb(iosb, status, 0);
             return status;
         }
 
@@ -34073,8 +34044,9 @@ impl ExecNtHandler {
                 let completion_port_suppressed =
                     nt_io_completion::io_event_suppresses_completion_port(args[1]);
                 let is_pipe_listen = (fsctl as u32) == FSCTL_PIPE_LISTEN;
-                let raw_input_len = nt_ulong_arg(args[7]) as usize;
-                let raw_output_len = nt_ulong_arg(args[9]) as usize;
+                let (raw_input_len, raw_output_len) = nt_io_abi::ioctl::lengths_without_missing_buffers(
+                    fsctl as u32, (args[6], nt_ulong_arg(args[7])), (args[8], nt_ulong_arg(args[9])));
+                let (raw_input_len, raw_output_len) = (raw_input_len as usize, raw_output_len as usize);
                 let capture = match self.capture_hosted_file(args[0]) {
                     Ok(capture) => capture,
                     Err(status) => return status,
@@ -34162,7 +34134,8 @@ impl ExecNtHandler {
                         }
                     });
                     if let Err(capture_status) = output_captured {
-                        status = capture_status as u64;
+                        // The status block is the driver's answer.
+                        return capture_status;
                     } else {
                         let prepared = match self.prepare_hosted_file_io(
                             route, args[0], capture.granted_access,
@@ -34175,7 +34148,12 @@ impl ExecNtHandler {
                             }
                         };
                         match prepared {
-                            Err(preparation_status) => status = preparation_status as u64,
+                            Err(preparation_status) => {
+                                if generic_file_retained {
+                                    self.release_file_reference(route.file_id);
+                                }
+                                return preparation_status;
+                            }
                             Ok(()) => {
                                 match self.dispatch_hosted_file_control_for(
                                     route,

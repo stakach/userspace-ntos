@@ -103,6 +103,30 @@ pub const fn validate_access(
     }
 }
 
+/// The lengths a control request has once its missing buffers are left out: a buffered request
+/// without an output buffer returns nothing, and only METHOD_NEITHER hands a missing input
+/// buffer's length to the driver.
+#[inline]
+pub const fn lengths_without_missing_buffers(
+    code: u32,
+    (input, input_length): (u64, u32),
+    (output, output_length): (u64, u32),
+) -> (u32, u32) {
+    let method = method(code);
+    (
+        if input == 0 && method != METHOD_NEITHER {
+            0
+        } else {
+            input_length
+        },
+        if output == 0 && method == METHOD_BUFFERED {
+            0
+        } else {
+            output_length
+        },
+    )
+}
+
 #[cfg(test)]
 mod access_tests {
     use super::*;
@@ -152,5 +176,17 @@ mod access_tests {
                 Err(STATUS_INVALID_PARAMETER)
             );
         }
+    }
+
+    #[test]
+    fn a_missing_buffer_has_no_length() {
+        let lengths = |method, input, output| {
+            lengths_without_missing_buffers(ctl_code(9, 1, method, 0), (input, 4), (output, 8))
+        };
+        assert_eq!(lengths(METHOD_BUFFERED, 0, 0), (0, 0));
+        assert_eq!(lengths(METHOD_BUFFERED, 0x1000, 0x2000), (4, 8));
+        assert_eq!(lengths(METHOD_IN_DIRECT, 0, 0), (0, 8));
+        assert_eq!(lengths(METHOD_OUT_DIRECT, 0, 0x2000), (0, 8));
+        assert_eq!(lengths(METHOD_NEITHER, 0, 0), (4, 8));
     }
 }

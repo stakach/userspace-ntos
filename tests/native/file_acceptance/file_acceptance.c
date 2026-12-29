@@ -68,6 +68,7 @@ IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, u
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NtFlushBuffersFile(HANDLE, IO_STATUS_BLOCK *);
 IMPORT NTSTATUS NtSuspendProcess(HANDLE);
 IMPORT NTSTATUS NtResumeProcess(HANDLE);
 IMPORT NTSTATUS NtSuspendThread(HANDLE, uint32_t *);
@@ -1284,6 +1285,24 @@ static void object_name_case(void)
     ++completed;
 }
 
+/* The status block is a driver's answer; a request no driver got leaves it alone. */
+static void refused(const char *name, NTSTATUS returned, IO_STATUS_BLOCK *iosb)
+{
+    IO_STATUS_BLOCK before = untouched();
+    status(name, returned, (NTSTATUS)0xc0000008u);
+    eq(name, "iosb-unchanged", iosb->Status == before.Status
+       && iosb->Information == before.Information, 1);
+    *iosb = before;
+}
+static void refused_request_case(void)
+{
+    IO_STATUS_BLOCK iosb = untouched();
+    refused("refused-control", NtDeviceIoControlFile(0, 0, 0, 0, &iosb, 0x00120000u, 0, 0, 0, 0), &iosb);
+    refused("refused-fs-control", NtFsControlFile(0, 0, 0, 0, &iosb, 0x00090000u, 0, 0, 0, 0), &iosb);
+    refused("refused-flush", NtFlushBuffersFile(0, &iosb), &iosb);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1377,7 +1396,8 @@ void NtProcessStartup(void *peb)
     shim_cache_case();
     process_suspend_case();
     object_name_case();
-    eq("PASS", "cases", completed, 33);
+    refused_request_case();
+    eq("PASS", "cases", completed, 34);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
