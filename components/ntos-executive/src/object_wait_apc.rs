@@ -103,6 +103,7 @@ pub(crate) unsafe fn alert(handler: &mut ExecNtHandler, tid: u64) -> bool {
     let ended =
         object_wait_reply::select(identity, u64::from(crate::exec_handler::STATUS_ALERTED)).is_some();
     if ended {
+        crate::wake_boost::apply_alert(handler, tid);
         object_wait_reply::redrive(handler);
     }
     ended
