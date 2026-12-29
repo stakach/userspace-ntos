@@ -12224,6 +12224,25 @@ unsafe fn initialize_hosted_physical_map(
     true
 }
 
+/// Give a driver the address its device uses for a DMA window: that is what
+/// `MmGetPhysicalAddress` must answer for memory the driver hands to the device.
+unsafe fn publish_hosted_dma_window(
+    instance_index: usize,
+    window: nt_compat_exports::memory::PhysicalMapping,
+) -> bool {
+    let storage = hosted_completion_storage_instance(instance_index);
+    let Some(win) = ExecVaWindow::try_for_instance(storage) else { return false; };
+    let header = win.data_va + FSD_DATA_PHYSICAL_MAP_OFF;
+    if read_volatile(header as *const u64) != FSD_DATA_PHYSICAL_MAP_MAGIC { return false; }
+    let count_cell = &*((header + 8) as *const AtomicU32);
+    let count = count_cell.load(Ordering::Acquire) as usize;
+    let Some(count) = nt_compat_exports::memory::publish_device_window(
+        hosted_physical_mapping_slice_mut(win.data_va), count, window,
+    ) else { return false; };
+    count_cell.store(count as u32, Ordering::Release);
+    true
+}
+
 unsafe fn hosted_component_physical_mappings(
 ) -> Option<&'static [nt_compat_exports::memory::PhysicalMapping]> {
     let header = FSD_DATA_VADDR + FSD_DATA_PHYSICAL_MAP_OFF;
@@ -72066,6 +72085,17 @@ pub(crate) fn service_hosted_driver_dma_adapter(
         {
             unsafe { rollback_created_hosted_dma_adapter(binding, adapter) };
             return (STATUS_INVALID_DEVICE_REQUEST, 0, 0, 0);
+        }
+    }
+    for (target_index, ..) in target_runtimes.into_iter().flatten() {
+        let mapping = nt_compat_exports::memory::PhysicalMapping {
+            virtual_start: window.dma_va,
+            physical_start: window.dma_logical,
+            length: window.dma_len,
+        };
+        if !unsafe { publish_hosted_dma_window(target_index, mapping) } {
+            unsafe { rollback_created_hosted_dma_adapter(binding, adapter) };
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
         }
     }
     let lease_id = match unsafe { retain_hosted_dma_adapter_lease(binding, adapter.adapter_id) } {

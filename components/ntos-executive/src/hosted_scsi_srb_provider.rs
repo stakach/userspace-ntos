@@ -1,10 +1,11 @@
 //! Provider-local projection of a pointer-free SCSI SRB packet.
 //!
 //! The packet, SRB, and MDL are retained by the ordinary pending-IRP graph through terminal
-//! completion and acknowledgement. The packet allocation also owns the data and sense slices.
+//! completion and acknowledgement. The provider and its controller use the data and sense bytes
+//! in the controller's own DMA grant; completion copies them back into the packet.
 
 use super::*;
-use nt_io_manager::scsi_srb_transport::{ScsiDmaReceipt, ScsiSrbRoute,
+use nt_io_manager::scsi_srb_transport::{ScsiDmaExtent, ScsiDmaReceipt, ScsiSrbRoute,
     WDM_X64_LEGACY_SRB_SIZE};
 use nt_io_manager::scsi_srb_wire::{
     capture_scsi_completion_in_place, decode_scsi_request,
@@ -59,7 +60,8 @@ pub(super) unsafe fn prepare(
     let packet_slice = core::slice::from_raw_parts(packet as *const u8, request.input_len as usize);
     let decoded = decode_scsi_request(packet_slice, route, IrpId(request.irp_id))
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let dma_receipt = if decoded.data.is_empty() { None } else {
+    let extent = ScsiDmaExtent::new(decoded.data.len() as u64, decoded.sense.len() as u64);
+    let dma_receipt = if let Some(extent) = extent {
         let (_label, status, grant_va, grant_len, reservation_id) = call_on5(
             (FSD_SERVICE_DMA_ADAPTER_LABEL << 12) | 5,
             request.irp_id,
@@ -70,16 +72,19 @@ pub(super) unsafe fn prepare(
             return Err(STATUS_INVALID_DEVICE_REQUEST);
         }
         Some(ScsiDmaReceipt::from_authenticated_query(
-            route, IrpId(request.irp_id), grant_va, grant_len, reservation_id,
-            decoded.data.len() as u64,
+            route, IrpId(request.irp_id), grant_va, grant_len, reservation_id, extent,
         ).ok_or(STATUS_INVALID_DEVICE_REQUEST)?)
-    };
-    let data_pointer = dma_receipt.map_or(0, ScsiDmaReceipt::grant_va);
-    if !decoded.data.is_empty() {
+    } else { None };
+    let data_pointer = dma_receipt.map_or(0, ScsiDmaReceipt::data_va);
+    if data_pointer != 0 {
         core::ptr::copy_nonoverlapping(decoded.data.as_ptr(), data_pointer as *mut u8,
             decoded.data.len());
     }
-    let sense_pointer = if decoded.sense.is_empty() { 0 } else { decoded.sense.as_ptr() as u64 };
+    let sense_pointer = dma_receipt.map_or(0, ScsiDmaReceipt::sense_va);
+    if sense_pointer != 0 {
+        core::ptr::copy_nonoverlapping(decoded.sense.as_ptr(), sense_pointer as *mut u8,
+            decoded.sense.len());
+    }
     let srb = pool_alloc_zeroed(WDM_X64_LEGACY_SRB_SIZE as u64);
     if srb == 0 { return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw()); }
     core::ptr::copy_nonoverlapping(decoded.srb.as_ptr(), srb as *mut u8, WDM_X64_LEGACY_SRB_SIZE);
@@ -115,10 +120,19 @@ pub(super) unsafe fn capture_completion(
             1, srb_slice[3], read_unaligned((srb + 0x18) as *const u64),
         );
     }
-    let (data_pointer, data_capacity) = match decode_scsi_request(packet_slice, route, irp_id) {
-        Ok(decoded) => (decoded.data.as_ptr() as u64, decoded.data.len() as u64),
-        Err(_) => return false,
+    let decoded = decode_scsi_request(packet_slice, route, irp_id).map(|decoded| (
+        decoded.data.as_ptr() as u64, decoded.data.len() as u64,
+        decoded.sense.as_ptr() as u64, decoded.sense.len() as u64,
+    ));
+    let Ok((data_pointer, data_capacity, sense_pointer, sense_capacity)) = decoded else {
+        return false;
     };
+    if sense_capacity != 0 {
+        let Some(grant_va) = dma_receipt.and_then(|receipt|
+            receipt.sense_source(route, irp_id, sense_capacity)) else { return false; };
+        core::ptr::copy_nonoverlapping(grant_va as *const u8,
+            sense_pointer as *mut u8, sense_capacity as usize);
+    }
     if data_capacity != 0 {
         let transferred = read_unaligned((srb + 0x10) as *const u32) as u64;
         let Some(grant_va) = dma_receipt.and_then(|receipt| receipt.completion_source(
@@ -127,7 +141,8 @@ pub(super) unsafe fn capture_completion(
         )) else { return false; };
         core::ptr::copy_nonoverlapping(grant_va as *const u8,
             data_pointer as *mut u8, transferred as usize);
-    } else if dma_receipt.is_some()
+    } else if dma_receipt.is_some_and(|receipt| receipt.data_va() != 0)
+        || (sense_capacity == 0 && dma_receipt.is_some())
     {
         if claim {
             trace_claim_completion(

@@ -155,6 +155,33 @@ pub struct ScsiSrbRoute {
     pub provider_pdo: u64,
 }
 
+/// The memory a controller may reach for one command: its data, then the sense bytes, which an
+/// adapter with automatic request sense also writes by DMA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScsiDmaExtent {
+    data: u64,
+    sense: u64,
+}
+
+impl ScsiDmaExtent {
+    const SENSE_ALIGNMENT: u64 = 16;
+
+    /// `None` for a command that moves nothing, or whose sizes are out of range.
+    pub fn new(data: u64, sense: u64) -> Option<Self> {
+        if data == 0 && sense == 0 { return None; }
+        data.checked_next_multiple_of(Self::SENSE_ALIGNMENT)?.checked_add(sense)?;
+        Some(Self { data, sense })
+    }
+
+    pub const fn sense_offset(self) -> u64 {
+        self.data.next_multiple_of(Self::SENSE_ALIGNMENT)
+    }
+
+    pub const fn length(self) -> u64 {
+        if self.sense == 0 { self.data } else { self.sense_offset() + self.sense }
+    }
+}
+
 /// Provider-local receipt for the root reservation queried before entering a SCSI driver.
 /// The root retains the actual DMA reservation until canonical completion acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,35 +189,54 @@ pub struct ScsiDmaReceipt {
     route: ScsiSrbRoute,
     irp_id: IrpId,
     grant_va: u64,
-    grant_len: u64,
+    extent: ScsiDmaExtent,
     reservation_id: u64,
 }
 
 impl ScsiDmaReceipt {
     pub fn from_authenticated_query(
         route: ScsiSrbRoute, irp_id: IrpId, grant_va: u64,
-        grant_len: u64, reservation_id: u64, data_len: u64,
+        grant_len: u64, reservation_id: u64, extent: ScsiDmaExtent,
     ) -> Option<Self> {
         if !route.valid() || irp_id.is_null() || grant_va == 0
-            || reservation_id == 0 || grant_len == 0 || grant_len != data_len
+            || reservation_id == 0 || grant_len != extent.length()
             || grant_va.checked_add(grant_len).is_none()
         { return None; }
-        Some(Self { route, irp_id, grant_va, grant_len, reservation_id })
+        Some(Self { route, irp_id, grant_va, extent, reservation_id })
     }
 
-    pub const fn grant_va(self) -> u64 { self.grant_va }
+    /// Where the provider and its controller find the data; zero when the command has none.
+    pub const fn data_va(self) -> u64 {
+        if self.extent.data == 0 { 0 } else { self.grant_va }
+    }
+
+    /// Where the controller may write sense bytes; zero when the command asks for none.
+    pub const fn sense_va(self) -> u64 {
+        if self.extent.sense == 0 { 0 } else { self.grant_va + self.extent.sense_offset() }
+    }
+
+    fn belongs_to(self, route: ScsiSrbRoute, irp_id: IrpId) -> bool {
+        self.route == route && self.irp_id == irp_id
+    }
 
     /// Validate the retained grant and the driver's terminal SRB before touching DMA bytes.
     pub fn completion_source(
         self, route: ScsiSrbRoute, irp_id: IrpId, data_capacity: u64,
         srb_data_pointer: u64, transferred: u64,
     ) -> Option<u64> {
-        (self.route == route && self.irp_id == irp_id
-            && self.reservation_id != 0 && self.grant_va != 0
-            && self.grant_len == data_capacity && data_capacity != 0
-            && self.grant_va.checked_add(self.grant_len).is_some()
-            && srb_data_pointer == self.grant_va && transferred <= self.grant_len)
+        (self.belongs_to(route, irp_id)
+            && self.extent.data == data_capacity && data_capacity != 0
+            && srb_data_pointer == self.grant_va && transferred <= data_capacity)
             .then_some(self.grant_va)
+    }
+
+    /// The sense bytes of a completed command, whatever wrote them: driver or controller.
+    pub fn sense_source(
+        self, route: ScsiSrbRoute, irp_id: IrpId, sense_capacity: u64,
+    ) -> Option<u64> {
+        (self.belongs_to(route, irp_id)
+            && self.extent.sense == sense_capacity && sense_capacity != 0)
+            .then(|| self.sense_va())
     }
 }
 
@@ -522,11 +568,51 @@ mod tests {
         assert_eq!(scsi_failure(&srb[..8], &sense), None);
     }
 
+    fn extent(data: u64, sense: u64) -> ScsiDmaExtent {
+        ScsiDmaExtent::new(data, sense).unwrap()
+    }
+
+    #[test]
+    fn a_grant_holds_the_data_and_then_the_sense_bytes_of_a_command() {
+        assert_eq!(ScsiDmaExtent::new(0, 0), None);
+        assert_eq!(ScsiDmaExtent::new(u64::MAX, 18), None);
+        assert_eq!((extent(8, 0).length(), extent(8, 0).sense_offset()), (8, 16));
+        assert_eq!((extent(0, 18).length(), extent(0, 18).sense_offset()), (18, 0));
+        assert_eq!((extent(17, 18).length(), extent(17, 18).sense_offset()), (50, 32));
+    }
+
+    #[test]
+    fn dma_receipt_finds_the_sense_bytes_of_its_own_command() {
+        let irp = IrpId::new(2, 3);
+        let both = ScsiDmaReceipt::from_authenticated_query(
+            route(), irp, 0x3000, 34, 17, extent(8, 18),
+        ).unwrap();
+        assert_eq!((both.data_va(), both.sense_va()), (0x3000, 0x3010));
+        assert_eq!(both.completion_source(route(), irp, 8, 0x3000, 8), Some(0x3000));
+        assert_eq!(both.completion_source(route(), irp, 34, 0x3000, 8), None);
+        assert_eq!(both.sense_source(route(), irp, 18), Some(0x3010));
+        assert_eq!(both.sense_source(route(), irp, 19), None);
+        assert_eq!(both.sense_source(route(), IrpId::new(2, 4), 18), None);
+
+        let sense_only = ScsiDmaReceipt::from_authenticated_query(
+            route(), irp, 0x3000, 18, 17, extent(0, 18),
+        ).unwrap();
+        assert_eq!((sense_only.data_va(), sense_only.sense_va()), (0, 0x3000));
+        assert_eq!(sense_only.completion_source(route(), irp, 0, 0x3000, 0), None);
+        assert_eq!(sense_only.sense_source(route(), irp, 18), Some(0x3000));
+
+        let data_only = ScsiDmaReceipt::from_authenticated_query(
+            route(), irp, 0x3000, 8, 17, extent(8, 0),
+        ).unwrap();
+        assert_eq!((data_only.data_va(), data_only.sense_va()), (0x3000, 0));
+        assert_eq!(data_only.sense_source(route(), irp, 0), None);
+    }
+
     #[test]
     fn dma_receipt_admits_only_the_exact_pending_scsi_completion() {
         let irp = IrpId::new(2, 3);
         let receipt = ScsiDmaReceipt::from_authenticated_query(
-            route(), irp, 0x3000, 8, 17, 8,
+            route(), irp, 0x3000, 8, 17, extent(8, 0),
         ).unwrap();
         assert_eq!(receipt.completion_source(route(), irp, 8, 0x3000, 8), Some(0x3000));
         assert_eq!(receipt.completion_source(route(), irp, 8, 0x3000, 9), None);
@@ -543,12 +629,12 @@ mod tests {
     #[test]
     fn dma_receipt_rejects_unbound_or_inconsistent_grants() {
         let irp = IrpId::new(2, 3);
-        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0x3000, 8, 17, 9).is_none());
-        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0x3000, 8, 0, 8).is_none());
-        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0, 8, 17, 8).is_none());
-        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, u64::MAX, 8, 17, 8).is_none());
+        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0x3000, 8, 17, extent(9, 0)).is_none());
+        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0x3000, 8, 0, extent(8, 0)).is_none());
+        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, 0, 8, 17, extent(8, 0)).is_none());
+        assert!(ScsiDmaReceipt::from_authenticated_query(route(), irp, u64::MAX, 8, 17, extent(8, 0)).is_none());
         assert!(ScsiDmaReceipt::from_authenticated_query(route(), IrpId::new(0, 0),
-            0x3000, 8, 17, 8).is_none());
+            0x3000, 8, 17, extent(8, 0)).is_none());
     }
 
     fn transport() -> ScsiSrbTransport {
