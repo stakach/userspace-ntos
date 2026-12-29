@@ -1423,10 +1423,12 @@ def main():
             checks["gateway-ping"] = lambda name: prove_ping(ROOT / name, GATEWAY_ADDRESS)
             checks["udp-lookup"] = lambda name: prove_lookup(ROOT / name, LOOKUP_NAME)
             checks["tcp-daytime"] = lambda name: prove_daytime(ROOT / name, LOOPBACK_ADDRESS)
-            checks["ntfs-directory"] = lambda name: prove_listed_file(
+            checks["volume-directory"] = lambda name: prove_listed_file(
                 ROOT / name, "d", data_disk.PROOF_FILE, data_disk.PROOF_FILE_SIZE)
-            checks["ntfs-file"] = lambda name: prove_file_text(
+            checks["volume-file"] = lambda name: prove_file_text(
                 ROOT / name, data_disk.PROOF_FILE, data_disk.PROOF_TEXT)
+            checks["volume-write"] = lambda name: prove_file_text(
+                ROOT / name, data_disk.WRITTEN_FILE, data_disk.WRITTEN_TEXT)
             interaction = InteractionRunner(
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,
