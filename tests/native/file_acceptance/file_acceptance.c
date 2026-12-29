@@ -81,6 +81,14 @@ IMPORT NTSTATUS RtlNewInstanceSecurityObject(uint8_t, uint8_t, uint64_t *, uint6
                                              uint8_t, HANDLE, const uint32_t *);
 IMPORT NTSTATUS RtlSetSecurityObject(uint32_t, void *, void **, const uint32_t *, HANDLE);
 IMPORT NTSTATUS RtlDeleteSecurityObject(void **);
+IMPORT NTSTATUS NtDuplicateToken(HANDLE, uint32_t, OBJECT_ATTRIBUTES *, uint8_t, uint32_t, HANDLE *);
+IMPORT NTSTATUS RtlDefaultNpAcl(void **);
+IMPORT NTSTATUS RtlRemovePrivileges(HANDLE, const uint32_t *, uint32_t);
+IMPORT double sin(double);
+IMPORT double cos(double);
+IMPORT double floor(double);
+IMPORT double ceil(double);
+IMPORT double fabs(double);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t *, uint32_t, uint32_t, HANDLE);
@@ -1639,6 +1647,44 @@ static void private_security_case(void)
     ++completed;
 }
 
+/* ntdll's own routines, which no service answers for. */
+int _fltused;
+static uint64_t bits(double value)
+{
+    union { double value; uint64_t bits; } both = {value};
+    return both.bits;
+}
+static void library_case(void)
+{
+    eq("library-math", "sin", bits(sin(3.0)), 0x3fc210386db6d55b);
+    eq("library-math", "cos", bits(cos(100.0)), 0x3feb981dbf665fdf);
+    eq("library-math", "floor", bits(floor(1e300)), 0x7e37e43c8800759c);
+    eq("library-math", "ceil", bits(ceil(-0.5)), 0x8000000000000000);
+    eq("library-math", "fabs", bits(fabs(-0.0)), 0);
+
+    /* The third entry is the creator's: for LocalSystem, the Administrators. */
+    unsigned char *acl = 0;
+    status("library-pipe-acl", RtlDefaultNpAcl((void **)&acl), SUCCESS);
+    const unsigned char *ace = acl + 8;
+    for (int i = 0; i < 2; ++i) ace += *(const uint16_t *)(ace + 2);
+    eq("library-pipe-acl", "aces", *(const uint16_t *)(acl + 4), 5);
+    eq("library-pipe-acl", "creator", (uint64_t)*(const uint32_t *)(ace + 4) << 8 | ace[16], 0x1000000020);
+
+    static const uint32_t change_notify = 23, unknown = 37, create_token = 2;
+    HANDLE process = 0, token = 0; uint32_t left[4] = {0}, length = 0;
+    status("library-token", NtOpenProcessToken(CURRENT_PROCESS, 2, &process), SUCCESS);
+    status("library-token-copy", NtDuplicateToken(process, 0x28, 0, 0, 1, &token), SUCCESS);
+    status("library-privilege-unknown", RtlRemovePrivileges(token, &unknown, 1), BAD_PARAMETER);
+    status("library-privileges", RtlRemovePrivileges(token, &change_notify, 1), SUCCESS);
+    status("library-privileges-left", NtQueryInformationToken(token, 3, left, sizeof(left), &length), SUCCESS);
+    eq("library-privileges-left", "count", left[0], 1);
+    eq("library-privileges-left", "privilege", left[1], change_notify);
+    status("library-privilege-missing", RtlRemovePrivileges(token, &create_token, 1), (NTSTATUS)0x106);
+    status("library-token-copy-close", NtClose(token), SUCCESS);
+    status("library-token-close", NtClose(process), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1738,8 +1784,9 @@ void NtProcessStartup(void *peb)
     write_watch_case();
     segment_case();
     private_security_case();
+    library_case();
     io_object_case();
-    eq("PASS", "cases", completed, 39);
+    eq("PASS", "cases", completed, 40);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

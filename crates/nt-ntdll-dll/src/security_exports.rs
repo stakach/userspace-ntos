@@ -76,14 +76,6 @@ const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
 
 // Well-known access/privilege constants.
-const ACL_REVISION2: u32 = 2;
-const SECURITY_LOCAL_SYSTEM_RID: u32 = 18;
-const SECURITY_BUILTIN_DOMAIN_RID: u32 = 32;
-const DOMAIN_ALIAS_RID_ADMINS: u32 = 544;
-const SECURITY_ANONYMOUS_LOGON_RID: u32 = 7;
-const SECURITY_WORLD_RID: u32 = 0;
-const GENERIC_READ_MASK: u32 = 0x8000_0000;
-const GENERIC_ALL_MASK: u32 = 0x1000_0000;
 
 // ACE types.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
@@ -251,18 +243,6 @@ unsafe fn sd_dacl(sd: *const u8) -> *mut u8 {
 #[inline]
 fn round_up4(n: usize) -> usize {
     (n + 3) & !3
-}
-
-fn stack_sid(buf: &mut [u8; 16], authority: [u8; 6], sub_authorities: &[u32]) -> *mut c_void {
-    buf.fill(0);
-    buf[0] = SID_REVISION;
-    buf[1] = sub_authorities.len() as u8;
-    buf[2..8].copy_from_slice(&authority);
-    for (i, sub_authority) in sub_authorities.iter().enumerate() {
-        let start = 8 + i * 4;
-        buf[start..start + 4].copy_from_slice(&sub_authority.to_le_bytes());
-    }
-    buf.as_mut_ptr() as *mut c_void
 }
 
 fn valid_sd_offset_and_size(offset: u32, length: u32, min_length: usize) -> Option<usize> {
@@ -2125,12 +2105,11 @@ pub unsafe extern "system" fn rtl_valid_relative_security_descriptor(
     1
 }
 
-/// `RtlDefaultNpAcl(PACL*) -> NTSTATUS`.
-/// Builds the default named-pipe ACL ReactOS creates from the process token. Our executive currently
-/// models hosted processes as LocalSystem, so the owner ACE uses S-1-5-18.
+/// `RtlDefaultNpAcl(PACL*) -> NTSTATUS`: the ACL of a pipe created without security
+/// (`nt_ntdll::rtl::default_pipe_acl`), on the process heap.
 ///
 /// # Safety
-/// `acl` is a writable out-pointer; the returned ACL is process-heap allocated.
+/// `acl` is a writable out-pointer.
 #[export_name = "RtlDefaultNpAcl"]
 pub unsafe extern "system" fn rtl_default_np_acl(acl: *mut *mut c_void) -> NtStatus {
     if acl.is_null() {
@@ -2138,102 +2117,25 @@ pub unsafe extern "system" fn rtl_default_np_acl(acl: *mut *mut c_void) -> NtSta
     }
     // SAFETY: acl is writable per the contract.
     unsafe { *acl = core::ptr::null_mut() };
-
     #[cfg(target_arch = "x86_64")]
     {
-        const ACL_BYTES: usize =
-            ACL_HEADER + 5 * (ACE_HEADER + 4) + (8 + 4) + (8 + 8) + (8 + 4) + (8 + 4) + (8 + 4);
-        const NT_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 5];
-        const WORLD_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 1];
-
-        // SAFETY: process heap allocation in the hosted process.
-        let p = unsafe { crate::process_heap_alloc(ACL_BYTES) };
-        if p.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        // SAFETY: p is a writable ACL buffer of ACL_BYTES.
-        let mut status = unsafe {
-            crate::exports::rtl_create_acl(p as *mut c_void, ACL_BYTES as u32, ACL_REVISION2)
+        let bytes = match nt_ntdll::rtl::default_pipe_acl::default_pipe_acl(&mut NativeTokens) {
+            Ok(bytes) => bytes,
+            Err(status) => return status,
         };
-        let mut sid = [0u8; 16];
-        if status == STATUS_SUCCESS {
-            let local_system = stack_sid(&mut sid, NT_AUTHORITY, &[SECURITY_LOCAL_SYSTEM_RID]);
-            status = unsafe {
-                rtl_add_access_allowed_ace_ex(
-                    p as *mut c_void,
-                    ACL_REVISION2,
-                    0,
-                    GENERIC_ALL_MASK,
-                    local_system,
-                )
-            };
+        // SAFETY: the new block has room for exactly these bytes.
+        unsafe {
+            let block = crate::process_heap_alloc(bytes.len());
+            if block.is_null() {
+                return STATUS_NO_MEMORY;
+            }
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len());
+            *acl = block.cast();
         }
-        if status == STATUS_SUCCESS {
-            let administrators = stack_sid(
-                &mut sid,
-                NT_AUTHORITY,
-                &[SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS],
-            );
-            status = unsafe {
-                rtl_add_access_allowed_ace_ex(
-                    p as *mut c_void,
-                    ACL_REVISION2,
-                    0,
-                    GENERIC_ALL_MASK,
-                    administrators,
-                )
-            };
-        }
-        if status == STATUS_SUCCESS {
-            let owner = stack_sid(&mut sid, NT_AUTHORITY, &[SECURITY_LOCAL_SYSTEM_RID]);
-            status = unsafe {
-                rtl_add_access_allowed_ace_ex(
-                    p as *mut c_void,
-                    ACL_REVISION2,
-                    0,
-                    GENERIC_ALL_MASK,
-                    owner,
-                )
-            };
-        }
-        if status == STATUS_SUCCESS {
-            let anonymous = stack_sid(&mut sid, NT_AUTHORITY, &[SECURITY_ANONYMOUS_LOGON_RID]);
-            status = unsafe {
-                rtl_add_access_allowed_ace_ex(
-                    p as *mut c_void,
-                    ACL_REVISION2,
-                    0,
-                    GENERIC_READ_MASK,
-                    anonymous,
-                )
-            };
-        }
-        if status == STATUS_SUCCESS {
-            let world = stack_sid(&mut sid, WORLD_AUTHORITY, &[SECURITY_WORLD_RID]);
-            status = unsafe {
-                rtl_add_access_allowed_ace_ex(
-                    p as *mut c_void,
-                    ACL_REVISION2,
-                    0,
-                    GENERIC_READ_MASK,
-                    world,
-                )
-            };
-        }
-
-        if status == STATUS_SUCCESS {
-            // SAFETY: acl is writable per the contract.
-            unsafe { *acl = p as *mut c_void };
-        } else {
-            // SAFETY: p came from process_heap_alloc above.
-            unsafe { crate::process_heap_free(p) };
-        }
-        status
+        STATUS_SUCCESS
     }
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        STATUS_NOT_IMPLEMENTED
-    }
+    STATUS_NOT_IMPLEMENTED
 }
 
 // ---- Absolute <-> self-relative conversions ------------------------------------------------------

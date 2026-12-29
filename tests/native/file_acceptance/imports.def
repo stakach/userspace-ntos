@@ -65,6 +65,14 @@ EXPORTS
     RtlNewInstanceSecurityObject
     RtlSetSecurityObject
     RtlDeleteSecurityObject
+    NtDuplicateToken
+    RtlDefaultNpAcl
+    RtlRemovePrivileges
+    sin
+    cos
+    floor
+    ceil
+    fabs
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess

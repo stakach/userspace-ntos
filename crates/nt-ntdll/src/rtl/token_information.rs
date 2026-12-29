@@ -48,6 +48,10 @@ impl TokenInformation {
         }
     }
 
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
     pub(super) fn bytes(&self, offset: usize, length: usize) -> Result<&[u8], u32> {
         offset
             .checked_add(length)

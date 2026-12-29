@@ -4482,22 +4482,9 @@ pub unsafe extern "system" fn rtl_assert(
     }
 
     loop {
-        let mut arguments = [
-            if message.is_null() {
-                EMPTY.as_ptr() as u64
-            } else {
-                message as u64
-            },
-            failed_assertion as u64,
-            file_name as u64,
-            line_number as u64,
-        ];
-        let _ = unsafe {
-            dbg_emit_formatted(
-                core::ptr::null(),
-                ASSERT_FORMAT.as_ptr(),
-                arguments.as_mut_ptr().cast(),
-            )
+        let message = if message.is_null() { EMPTY.as_ptr().cast() } else { message };
+        unsafe {
+            dbg_print(ASSERT_FORMAT.as_ptr(), message, failed_assertion, file_name, line_number)
         };
 
         #[cfg(target_arch = "x86_64")]
@@ -4520,14 +4507,7 @@ pub unsafe extern "system" fn rtl_assert(
         match action {
             nt_ntdll::dbg::AssertAction::BreakRepeatedly
             | nt_ntdll::dbg::AssertAction::BreakOnce => {
-                let mut arguments = [context.0.as_ptr() as u64];
-                let _ = unsafe {
-                    dbg_emit_formatted(
-                        core::ptr::null(),
-                        CONTEXT_FORMAT.as_ptr(),
-                        arguments.as_mut_ptr().cast(),
-                    )
-                };
+                unsafe { dbg_print(CONTEXT_FORMAT.as_ptr(), context.0.as_ptr()) };
                 unsafe { dbg_break_point() };
                 if action == nt_ntdll::dbg::AssertAction::BreakOnce {
                     return;
@@ -4933,7 +4913,6 @@ pub unsafe extern "system" fn ldr_initialize_thunk(
 // =================================================================================================
 
 const DBG_PRINT_BUFFER_SIZE: usize = 512;
-const DBG_FORMAT_BUFFER_SIZE: usize = 256;
 const DBG_CSTR_ARGUMENT_SIZE: usize = 256;
 
 unsafe fn copy_cstr_bounded(src: *const u8, dst: &mut [u8]) -> usize {
@@ -4977,15 +4956,12 @@ unsafe fn dbg_emit_stack_bytes(bytes: &[u8]) {
     }
 }
 
-unsafe fn dbg_emit_variadic(format: *const u8, args: VaList<'_>) -> NtStatus {
+unsafe fn dbg_emit(prefix: *const u8, format: *const u8, list: VaList<'_>) -> NtStatus {
     let mut out = [0u8; DBG_PRINT_BUFFER_SIZE];
-    let mut values = VaArguments { list: args };
-    let mut output =
-        unsafe { nt_ntdll::crt_printf::BoundedOutput::new(out.as_mut_ptr(), out.len()) };
-    let overflowed =
-        unsafe { nt_ntdll::printf::format_narrow(format, &mut values, &mut output) }.is_err();
-    let emitted = nt_ntdll::dbg::finalize_print_buffer(&mut out, output.written(), overflowed);
-    unsafe { dbg_emit_stack_bytes(&out[..emitted]) };
+    let length = unsafe {
+        nt_ntdll::dbg::render_message(&mut out, prefix, format, &mut VaArguments { list })
+    };
+    unsafe { dbg_emit_stack_bytes(&out[..length]) };
     STATUS_SUCCESS
 }
 
@@ -5004,50 +4980,6 @@ fn dbg_print_filter_allows(component: u32, level: u32) -> bool {
     }
 }
 
-unsafe fn dbg_emit_formatted(
-    prefix: *const u8,
-    format: *const u8,
-    va_list: *mut c_void,
-) -> NtStatus {
-    let mut fmt = [0u8; DBG_FORMAT_BUFFER_SIZE];
-    let fmt_len = unsafe { copy_cstr_bounded(format, &mut fmt) };
-
-    let mut out = [0u8; DBG_PRINT_BUFFER_SIZE];
-    let mut out_len = unsafe { copy_cstr_bounded(prefix, &mut out) };
-    let mut overflowed = out_len == out.len();
-    let mut arg_index = 0usize;
-    let mut next_arg = || {
-        if va_list.is_null() {
-            return 0;
-        }
-        let arg = unsafe { core::ptr::read((va_list as *const u64).add(arg_index)) };
-        arg_index += 1;
-        arg
-    };
-    let mut read_cstr = |ptr: u64, dst: &mut [u8]| -> usize {
-        let capped = dst.len().min(DBG_CSTR_ARGUMENT_SIZE);
-        unsafe { copy_cstr_bounded(ptr as *const u8, &mut dst[..capped]) }
-    };
-
-    nt_kernel_exec::dbg::format_dbg(
-        &fmt[..fmt_len],
-        &mut next_arg,
-        &mut read_cstr,
-        &mut |byte| {
-            if out_len < out.len() {
-                out[out_len] = byte;
-                out_len += 1;
-            } else {
-                overflowed = true;
-            }
-        },
-    );
-
-    let emitted = nt_ntdll::dbg::finalize_print_buffer(&mut out, out_len, overflowed);
-    unsafe { dbg_emit_stack_bytes(&out[..emitted]) };
-    STATUS_SUCCESS
-}
-
 /// `DbgPrint(PCSTR Format, ...) -> ULONG` — render the Win64 variadic arguments through the shared
 /// NT printf engine and emit the bounded result through ntdll's DebugService path.
 ///
@@ -5055,7 +4987,7 @@ unsafe fn dbg_emit_formatted(
 /// Called with the C DbgPrint ABI; every argument must match its format conversion.
 #[export_name = "DbgPrint"]
 pub unsafe extern "C" fn dbg_print(format: *const u8, args: ...) -> NtStatus {
-    unsafe { dbg_emit_variadic(format, args) }
+    unsafe { dbg_emit(core::ptr::null(), format, args) }
 }
 
 /// `DbgBreakPoint()` — `int 3`. On x86_64 issue the breakpoint; a no-op elsewhere.
@@ -8585,52 +8517,6 @@ pub extern "C" fn iswctype(c: u32, mask: u16) -> i32 {
     i32::from(nt_ntdll::crt::wide_ctype(c, mask))
 }
 
-/// `sin(double) -> double`. Minimal Taylor/CORDIC-free reduction — the Win32 boot path uses these
-/// only in cosmetic float paths; a real range-reduced Taylor series is accurate for the small
-/// arguments seen. (No libm in `no_std`.)
-#[export_name = "sin"]
-pub extern "C" fn sin(x: f64) -> f64 {
-    poly_sin(reduce_pi(x))
-}
-
-/// `cos(double) -> double`.
-#[export_name = "cos"]
-pub extern "C" fn cos(x: f64) -> f64 {
-    poly_sin(reduce_pi(x + core::f64::consts::FRAC_PI_2))
-}
-
-/// `fabs(double) -> double`.
-#[export_name = "fabs"]
-pub extern "C" fn fabs(x: f64) -> f64 {
-    if x < 0.0 {
-        -x
-    } else {
-        x
-    }
-}
-
-/// `floor(double) -> double`.
-#[export_name = "floor"]
-pub extern "C" fn floor(x: f64) -> f64 {
-    let t = x as i64 as f64;
-    if t > x {
-        t - 1.0
-    } else {
-        t
-    }
-}
-
-/// `ceil(double) -> double`.
-#[export_name = "ceil"]
-pub extern "C" fn ceil(x: f64) -> f64 {
-    let t = x as i64 as f64;
-    if t < x {
-        t + 1.0
-    } else {
-        t
-    }
-}
-
 /// `_lfind(const void* key, const void* base, unsigned int* num, unsigned int width, cmp) -> void*`.
 ///
 /// # Safety
@@ -8686,26 +8572,6 @@ pub unsafe extern "C" fn local_unwind(frame: *mut c_void, target: *mut c_void) {
 #[export_name = "VerSetConditionMask"]
 pub extern "C" fn ver_set_condition_mask(mask: u64, type_bit_mask: u32, condition: u8) -> u64 {
     rtl::status::version_condition_set(mask, type_bit_mask, condition)
-}
-
-// ---- math helpers for sin/cos (no libm) ----------------------------------------------------------
-fn reduce_pi(x: f64) -> f64 {
-    // reduce to [-pi, pi] WITHOUT the `%` operator (which lowers to a libm `fmod` call, absent in
-    // no_std): subtract k*2pi where k = round(x / 2pi), computed via integer truncation.
-    let two_pi = 2.0 * core::f64::consts::PI;
-    let k = (x / two_pi + if x >= 0.0 { 0.5 } else { -0.5 }) as i64 as f64;
-    let mut r = x - k * two_pi;
-    if r > core::f64::consts::PI {
-        r -= two_pi;
-    } else if r < -core::f64::consts::PI {
-        r += two_pi;
-    }
-    r
-}
-fn poly_sin(x: f64) -> f64 {
-    // 7th-order Taylor, accurate on [-pi,pi] to ~1e-4.
-    let x2 = x * x;
-    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0)))
 }
 
 /// Count bytes up to `n` or a NUL (whichever first).
@@ -27455,7 +27321,7 @@ pub unsafe extern "C" fn dbg_print_ex(
     if !dbg_print_filter_allows(component, level) {
         return STATUS_SUCCESS;
     }
-    unsafe { dbg_emit_variadic(format, args) }
+    unsafe { dbg_emit(core::ptr::null(), format, args) }
 }
 
 /// `DbgPrintReturnControlC(PCSTR Format, ...) -> ULONG`. Checked-build variadic print helper.
@@ -27464,7 +27330,7 @@ pub unsafe extern "C" fn dbg_print_ex(
 /// Called with the C DbgPrint ABI; every argument must match its format conversion.
 #[export_name = "DbgPrintReturnControlC"]
 pub unsafe extern "C" fn dbg_print_return_control_c(format: *const u8, args: ...) -> NtStatus {
-    unsafe { dbg_emit_variadic(format, args) }
+    unsafe { dbg_emit(core::ptr::null(), format, args) }
 }
 
 /// `DbgQueryDebugFilterState(ULONG ComponentId, ULONG Level) -> NTSTATUS/BOOLEAN`.
@@ -27523,8 +27389,7 @@ pub unsafe extern "system" fn dbg_set_debug_filter_state(
 }
 
 /// `vDbgPrintEx(ULONG ComponentId, ULONG Level, PCSTR Format, va_list) -> ULONG`.
-/// Renders the bounded printf-lite subset through the shared debug formatter and emits it via
-/// ntdll's DebugService path.
+/// `DbgPrintEx` for a caller that already has its argument list.
 ///
 /// # Safety
 /// `args` is the caller's Win64 `va_list` argument cursor.
@@ -27533,12 +27398,12 @@ pub unsafe extern "C" fn vdbg_print_ex(
     component: u32,
     level: u32,
     format: *const u8,
-    args: *mut c_void,
+    args: VaList<'_>,
 ) -> NtStatus {
     if !dbg_print_filter_allows(component, level) {
         return STATUS_SUCCESS;
     }
-    unsafe { dbg_emit_formatted(core::ptr::null(), format, args) }
+    unsafe { dbg_emit(core::ptr::null(), format, args) }
 }
 
 /// `vDbgPrintExWithPrefix(PCSTR Prefix, ULONG ComponentId, ULONG Level, PCSTR Format, va_list)
@@ -27553,12 +27418,12 @@ pub unsafe extern "C" fn vdbg_print_ex_with_prefix(
     component: u32,
     level: u32,
     format: *const u8,
-    args: *mut c_void,
+    args: VaList<'_>,
 ) -> NtStatus {
     if !dbg_print_filter_allows(component, level) {
         return STATUS_SUCCESS;
     }
-    unsafe { dbg_emit_formatted(prefix, format, args) }
+    unsafe { dbg_emit(prefix, format, args) }
 }
 
 /// `DbgPrompt(PCSTR Prompt, PCH Response, ULONG Length) -> ULONG` — issue the native
@@ -29290,11 +29155,11 @@ pub unsafe extern "C" fn export_anchor() {
         iswspace as *const () as usize,
         iswxdigit as *const () as usize,
         iswctype as *const () as usize,
-        sin as *const () as usize,
-        cos as *const () as usize,
-        fabs as *const () as usize,
-        floor as *const () as usize,
-        ceil as *const () as usize,
+        crate::crt_math::sin as *const () as usize,
+        crate::crt_math::cos as *const () as usize,
+        crate::crt_math::fabs as *const () as usize,
+        crate::crt_math::floor as *const () as usize,
+        crate::crt_math::ceil as *const () as usize,
         lfind as *const () as usize,
         crate::crt_sort::bsearch as *const () as usize,
         crate::crt_sort::qsort as *const () as usize,

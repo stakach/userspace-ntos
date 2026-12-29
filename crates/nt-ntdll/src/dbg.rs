@@ -3,7 +3,7 @@
 //! Two families:
 //!
 //! * **Debug print** — `DbgPrint` / `DbgPrintEx` / `vDbgPrintEx` / `vDbgPrintExWithPrefix` /
-//!   `DbgPrompt`. These format a message (reusing the 2b `_snprintf`-core, [`crate::crt::format`])
+//!   `DbgPrompt`. These format a message ([`render_message`])
 //!   and hand it to the kernel's debug service. On our kernel that path is the **`int 0x2d`
 //!   DebugService** (`DbgPrint` → `DebugPrint` with the message in registers), which the executive
 //!   forwards to serial (see `project_smss_sec_image`). `DbgPrintEx` adds a **component-id + level**
@@ -20,7 +20,8 @@
 
 use alloc::vec::Vec;
 
-use crate::crt::{format, FmtArg};
+use crate::crt_printf::BoundedOutput;
+use crate::printf::{format_narrow, Arguments};
 
 /// `DEBUGLEVEL` values used by `DbgPrintEx` (the `Level` argument, WinDbg's mask semantics). A level
 /// `< 32` is a bit index into the component's filter mask; `>= 32` is a raw importance value where
@@ -41,20 +42,29 @@ pub mod level {
 pub use nt_compat_exports::debug_filter::{enabled as debug_filter_state,
     level_mask as debug_filter_level_mask};
 
-/// Render a `DbgPrint`-style message: `format` + `args` → the bytes that would be emitted to the
-/// debug service. Pure; the target-side `emit` hands these to `int 0x2d`.
-pub fn render(fmt: &[u8], args: &[FmtArg]) -> Vec<u8> {
-    format(fmt, args)
-}
-
-/// Render a `vDbgPrintExWithPrefix` message: `prefix` prepended to the formatted body (the exact
-/// shape `vDbgPrintExWithPrefix(Prefix, ComponentId, Level, Format, ap)` produces before it hits the
-/// filter + the debug service).
-pub fn render_with_prefix(prefix: &[u8], fmt: &[u8], args: &[FmtArg]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(prefix.len() + fmt.len());
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(&format(fmt, args));
-    out
+/// Render `prefix` (which may be null) and then the formatted message into `out`, and return the
+/// length to emit. ReactOS `sdk/lib/rtl/debug.c` `vDbgPrintExWithPrefixInternal`.
+///
+/// # Safety
+/// `prefix` is null or NUL-terminated; `format` and `args` satisfy the C printf contract.
+pub unsafe fn render_message<A: Arguments>(
+    out: &mut [u8],
+    prefix: *const u8,
+    format: *const u8,
+    args: &mut A,
+) -> usize {
+    let mut length = 0;
+    // SAFETY: reads up to the terminator, and formats into the rest of `out`.
+    let (written, result) = unsafe {
+        while !prefix.is_null() && length < out.len() && *prefix.add(length) != 0 {
+            out[length] = *prefix.add(length);
+            length += 1;
+        }
+        let mut rest = BoundedOutput::new(out[length..].as_mut_ptr(), out.len() - length);
+        let result = format_narrow(format, args, &mut rest);
+        (rest.written(), result)
+    };
+    finalize_print_buffer(out, length + written, result.is_err())
 }
 
 /// Apply the native fixed-buffer overflow policy used by the DbgPrint family.
@@ -540,13 +550,40 @@ mod tests {
         assert!(!debug_filter_state(0, 0, level::TRACE));
     }
 
+    struct Values(alloc::vec::IntoIter<u64>);
+
+    impl Arguments for Values {
+        unsafe fn next(&mut self, _kind: crate::printf::ArgumentKind) -> u64 {
+            self.0.next().unwrap()
+        }
+    }
+
+    fn message(size: usize, prefix: Option<&[u8]>, format: &[u8], values: &[u64]) -> Vec<u8> {
+        let mut out = alloc::vec![0; size];
+        let prefix = prefix.map_or(core::ptr::null(), <[u8]>::as_ptr);
+        let mut values = Values(values.to_vec().into_iter());
+        let length =
+            unsafe { render_message(&mut out, prefix, format.as_ptr(), &mut values) };
+        out.truncate(length);
+        out
+    }
+
     #[test]
-    fn render_and_prefix() {
-        assert_eq!(render(b"pid=%d", &[FmtArg::Int(4)]), b"pid=4");
+    fn a_message_is_its_prefix_and_every_kind_of_argument() {
+        let name: Vec<u16> = "csrss\0".encode_utf16().collect();
         assert_eq!(
-            render_with_prefix(b"[smss] ", b"start %s", &[FmtArg::Str(b"csrss\0")]),
-            b"[smss] start csrss"
+            message(64, Some(b"[smss] \0"), b"%ws|%-4d|%04X|%.2s|%I64u\0",
+                &[name.as_ptr() as u64, 7, 0xab, b"abc\0".as_ptr() as u64, u64::MAX]),
+            b"[smss] csrss|7   |00AB|ab|18446744073709551615"
         );
+        assert_eq!(message(64, None, b"100%%\0", &[]), b"100%");
+    }
+
+    #[test]
+    fn a_message_too_long_for_the_buffer_ends_its_line() {
+        assert_eq!(message(8, Some(b"ab\0"), b"cdefgh\0", &[]), b"abcdefgh");
+        assert_eq!(message(8, Some(b"ab\0"), b"cdefghi\0", &[]), b"abcdef\n");
+        assert_eq!(message(4, Some(b"abcdef\0"), b"x\0", &[]), b"ab\n");
     }
 
     #[test]

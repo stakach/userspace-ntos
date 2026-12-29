@@ -1,7 +1,6 @@
 //! Additional released ntdll security/SID entry points.
 //!
-//! Keep SID shape checks here and leave token mutation unavailable until the native security
-//! service can own its effects.
+//! Token policy is in `nt_ntdll::rtl`; the shapes of SIDs are checked here.
 
 use core::ffi::c_void;
 use nt_ntdll_layout::UnicodeString;
@@ -313,13 +312,36 @@ pub unsafe extern "system" fn rtl_get_app_container_parent(
     if sid.is_null() || parent.is_null() { STATUS_INVALID_PARAMETER } else { STATUS_NOT_IMPLEMENTED }
 }
 
+/// `token` needs query and adjust access.
+///
+/// # Safety
+/// `keep` holds `count` privilege numbers.
 #[export_name = "RtlRemovePrivileges"]
 pub unsafe extern "system" fn rtl_remove_privileges(
-    _token: *mut c_void,
+    token: *mut c_void,
     keep: *const u32,
     count: u32,
 ) -> u32 {
-    if count != 0 && keep.is_null() { STATUS_INVALID_PARAMETER } else { STATUS_NOT_IMPLEMENTED }
+    let keep = match (keep.is_null(), count) {
+        (_, 0) => &[][..],
+        (true, _) => return STATUS_INVALID_PARAMETER,
+        // SAFETY: the caller's array.
+        (false, _) => unsafe { core::slice::from_raw_parts(keep, count as usize) },
+    };
+    let request = nt_ntdll::rtl::privilege_removal::privileges_without(
+        &mut crate::security_exports::NativeTokens,
+        token as u64,
+        keep,
+    );
+    match request {
+        // SAFETY: the request is a whole TOKEN_PRIVILEGES, and no previous state is asked for.
+        Ok(request) => unsafe {
+            nt_ntdll::trap_stubs::nt_adjust_privileges_token(
+                token as u64, 0, request.as_ptr() as u64, request.len() as u64, 0, 0,
+            ) as u32
+        },
+        Err(status) => status,
+    }
 }
 
 /// Match a UTF-16 filename against NT/DOS wildcard tokens. The case-insensitive

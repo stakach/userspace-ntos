@@ -14,6 +14,7 @@ use nt_security::{
     OWNER_SECURITY_INFORMATION, SACL_SECURITY_INFORMATION,
 };
 
+use super::acl_builder::{append, AclBuilder};
 use super::security_grant::{TokenAccess, SE_SECURITY_PRIVILEGE};
 use super::token_information::{TokenInformation, TokenQuery};
 
@@ -262,47 +263,28 @@ pub fn descriptor_from_aces(
 ) -> Result<Vec<u8>, u32> {
     const INHERIT_FLAGS: u8 = 0x1f;
     const AUDIT_FLAGS: u8 = 0xc0;
-    const PRESENT: [u16; 2] = [0x10, 0x04];
-    let mut acls: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
-    let mut counts = [0u16; 2];
+    const DACL_PRESENT: u16 = 0x04;
+    const SACL_PRESENT: u16 = 0x10;
+    let (mut sacl, mut dacl) = (AclBuilder::default(), AclBuilder::default());
     for ace in aces {
         let (list, flags) = match ace.kind {
-            0 | 1 => (1, 0),
-            2 => (0, AUDIT_FLAGS),
+            0 | 1 => (&mut dacl, 0),
+            2 => (&mut sacl, AUDIT_FLAGS),
             _ => return Err(STATUS_INVALID_PARAMETER),
         };
         if ace.inherit_flags & !INHERIT_FLAGS != 0 || ace.ace_flags & !flags != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let acl = &mut acls[list];
-        let length = 8 + ace.sid.len();
-        if acl.is_empty() {
-            append(acl, &[2, 0, 0, 0, 0, 0, 0, 0])?;
-        }
-        let total = u16::try_from(acl.len() + length).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        append(acl, &[ace.kind, ace.inherit_flags | ace.ace_flags])?;
-        append(acl, &(length as u16).to_le_bytes())?;
-        append(acl, &ace.mask.to_le_bytes())?;
-        append(acl, ace.sid)?;
-        counts[list] += 1;
-        acl[2..4].copy_from_slice(&total.to_le_bytes());
-        acl[4..6].copy_from_slice(&counts[list].to_le_bytes());
+        list.push(ace.kind, ace.inherit_flags | ace.ace_flags, ace.mask, ace.sid)?;
     }
+    let (sacl, dacl) = (sacl.finish(), dacl.finish());
     let mut block = Vec::new();
     append(&mut block, &[0; ABSOLUTE_LENGTH])?;
     block[0] = 1;
-    let mut control = 0;
-    let [sacl, dacl] = &acls;
-    for (list, acl) in [sacl, dacl].into_iter().enumerate() {
-        control |= if acl.is_empty() { 0 } else { PRESENT[list] };
-    }
+    let control = if sacl.is_some() { SACL_PRESENT } else { 0 }
+        | if dacl.is_some() { DACL_PRESENT } else { 0 };
     block[2..4].copy_from_slice(&control.to_le_bytes());
-    let parts = [
-        owner,
-        group,
-        Some(sacl.as_slice()).filter(|acl| !acl.is_empty()),
-        Some(dacl.as_slice()).filter(|acl| !acl.is_empty()),
-    ];
+    let parts = [owner, group, sacl.as_deref(), dacl.as_deref()];
     for (pointer, part) in ABSOLUTE_POINTERS.into_iter().zip(parts) {
         // SIDs and ACLs are whole ULONGs, so each part starts aligned for the next.
         if let Some(part) = part {
@@ -312,12 +294,6 @@ pub fn descriptor_from_aces(
         }
     }
     Ok(block)
-}
-
-fn append(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), u32> {
-    output.try_reserve(bytes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    output.extend_from_slice(bytes);
-    Ok(())
 }
 
 /// Make the pointers of a block from [`descriptor_from_aces`] count from `address`.
