@@ -46,7 +46,7 @@ fn checked(status: u64) -> Result<(), u32> {
 }
 
 /// `RtlUserThreadStart`, which the DLL crate exports. ntdll is at the same address in the child.
-#[cfg(all(target_arch = "x86_64", feature = "native_transport"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "native_transport"))]
 fn user_thread_start() -> u64 {
     unsafe extern "system" {
         fn RtlUserThreadStart(start_address: *mut core::ffi::c_void, parameter: *mut core::ffi::c_void);
@@ -54,7 +54,7 @@ fn user_thread_start() -> u64 {
     RtlUserThreadStart as *const () as u64
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "native_transport")))]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "native_transport")))]
 fn user_thread_start() -> u64 {
     unreachable!("only the DLL creates processes")
 }
