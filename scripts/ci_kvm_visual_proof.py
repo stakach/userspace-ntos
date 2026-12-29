@@ -173,9 +173,14 @@ def contains_running_driver(text, name):
     return service is not None and re.search(r"\bRUNNING\b", text[service.end():]) is not None
 
 
+def _file_name(name):
+    """Match a file name; text recognition can put a space after its dot."""
+    return r"\.\s?".join(map(re.escape, name.split(".")))
+
+
 def contains_file_text(text, name, content):
     """Require `content` below the command that types the file `name`."""
-    command = re.search(rf"(?i)type\s+[a-z]:\s*\S?\s*{re.escape(name)}", text)
+    command = re.search(rf"(?i)type\s+[a-z]:\s*\S?\s*{_file_name(name)}", text)
     words = r"(?i)" + r"\s+".join(map(re.escape, content.split()))
     return command is not None and re.search(words, text[command.end():]) is not None
 
@@ -183,7 +188,8 @@ def contains_file_text(text, name, content):
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
     command = re.search(rf"(?i)Directory\s+of\s+{drive}:", text)
-    entry = rf"(?i)\b{size}\s+{re.escape(name)}"
+    # The gap between the columns can be read as an underscore.
+    entry = rf"(?i)\b{size}[\s_]+{_file_name(name)}"
     return command is not None and re.search(entry, text[command.end():]) is not None
 
 

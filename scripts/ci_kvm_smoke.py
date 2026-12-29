@@ -28,7 +28,7 @@ if __package__:
                                      neutral_cursor_point, screenshot_name)
     from . import ci_kvm_data_disk as data_disk
     from .ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
-    from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
+    from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, change_disc, guest_shutdown_paused,
                                      read_run_state, request_quit)
     from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
                                  WIN32K_RETIRED_RECORD, InteractionOutcome, boot_verdict)
@@ -61,7 +61,7 @@ else:
                                     neutral_cursor_point, screenshot_name)
     import ci_kvm_data_disk as data_disk
     from ci_kvm_guest_end import POWER_OFF_TRACE_ARGUMENTS, await_orderly_end, host_log
-    from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
+    from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, change_disc, guest_shutdown_paused,
                                     read_run_state, request_quit)
     from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
                                  WIN32K_RETIRED_RECORD, InteractionOutcome, boot_verdict)
@@ -1433,6 +1433,10 @@ def main():
                 ROOT / name, "d", data_disk.PROOF_FILE, data_disk.PROOF_FILE_SIZE)
             checks["volume-file"] = lambda name: prove_file_text(
                 ROOT / name, data_disk.PROOF_FILE, data_disk.PROOF_TEXT)
+            checks["changed-directory"] = lambda name: prove_listed_file(
+                ROOT / name, "d", data_disk.SECOND_DISC_FILE, data_disk.SECOND_DISC_FILE_SIZE)
+            checks["changed-file"] = lambda name: prove_file_text(
+                ROOT / name, data_disk.SECOND_DISC_FILE, data_disk.SECOND_DISC_TEXT)
             checks["volume-write"] = lambda name: prove_file_text(
                 ROOT / name, data_disk.WRITTEN_FILE, data_disk.WRITTEN_TEXT)
             interaction = InteractionRunner(
@@ -1451,6 +1455,7 @@ def main():
                 start_dispatch_receiver=lambda start, end, through, position:
                     prove_start_dispatch(LOG, start, end, through, position),
                 start_menu_pending=lambda start, through: start_menu_pending(LOG, start, through),
+                change_disc=lambda name: change_disc(QMP_SOCKET, ROOT / name),
                 command_prompt_click_receiver=lambda start, end, through, position:
                     prove_preexisting_console_click(LOG, start, end, through, position),
                 focus_observer_ready=(None if focus_observer is None else

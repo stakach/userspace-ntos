@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, driver-start, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, disc-change, driver-start, restart, power-off]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice
@@ -446,6 +446,7 @@ jobs:
               gateway-ping) interact_args=(--interact scripts/kvm_gateway_ping_interaction_steps.json) ;;
               tcp-exchange) interact_args=(--interact scripts/kvm_tcp_exchange_interaction_steps.json) ;;
               ntfs-volume|disc-volume) interact_args=(--interact scripts/kvm_ntfs_volume_interaction_steps.json) ;;
+              disc-change) interact_args=(--interact scripts/kvm_disc_change_interaction_steps.json) ;;
               exfat-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
               driver-start) interact_args=(--interact scripts/kvm_driver_start_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
@@ -459,8 +460,9 @@ jobs:
               python3 scripts/ci_kvm_data_disk.py --file-system "${INTERACTION_PROFILE%-volume}" native-kvm-data-disk.img
               data_disk_args=(--data-disk native-kvm-data-disk.img)
               ;;
-            disc-volume)
+            disc-volume|disc-change)
               python3 scripts/ci_kvm_data_disk.py --file-system disc native-kvm-data-disk.iso
+              python3 scripts/ci_kvm_data_disk.py --file-system second-disc native-kvm-second-disc.iso
               data_disk_args=(--data-disk native-kvm-data-disk.iso)
               ;;
           esac

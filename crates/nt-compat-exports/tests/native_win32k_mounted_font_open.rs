@@ -54,7 +54,9 @@ fn win32k_absolute_names_resolve_only_through_the_object_manager_to_a_registered
     let capture = function_calls(INGRESS, "capture_win32k_bytes");
     assert!(capture.iter().any(|call| call == "resolve_request"));
     let request = function_calls(INGRESS, "resolve_request");
-    assert!(request.iter().any(|call| call == "resolve_named_file"));
+    assert!(request.iter().any(|call| call == "open_target"));
+    let target = function_calls(INGRESS, "open_target");
+    assert!(target.iter().any(|call| call == "resolve_named_file"));
     let absolute = function_calls(INGRESS, "resolve_named_file");
     assert!(absolute.iter().any(|call| call.ends_with("object_manager_resolve_file_target_owned"))
         && absolute.iter().any(|call| call == "from_resolved_file_target"));

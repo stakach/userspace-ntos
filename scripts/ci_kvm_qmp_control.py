@@ -10,10 +10,12 @@ import socket
 
 # A guest reset or power-off leaves the VM paused here rather than exiting QEMU.
 QEMU_SHUTDOWN_ACTION = ["-action", "shutdown=pause"]
+# The name of the guest's disc drive.
+DISC_DRIVE = "discdrive"
 
 
-def qmp_execute(socket_path, execute, timeout=3):
-    """Run one argument-free QMP command and return its `return` value."""
+def qmp_execute(socket_path, execute, arguments=None, timeout=3):
+    """Run one QMP command and return its `return` value."""
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(timeout)
         connection.connect(str(socket_path))
@@ -21,9 +23,12 @@ def qmp_execute(socket_path, execute, timeout=3):
             greeting = json.loads(stream.readline())
             if "QMP" not in greeting:
                 raise RuntimeError("QMP greeting missing")
-            for command_id, command in (("capabilities", "qmp_capabilities"),
-                                        ("command", execute)):
-                stream.write((json.dumps({"execute": command, "id": command_id}) + "\n").encode())
+            for command_id, command, given in (("capabilities", "qmp_capabilities", None),
+                                               ("command", execute, arguments)):
+                request = {"execute": command, "id": command_id}
+                if given is not None:
+                    request["arguments"] = given
+                stream.write((json.dumps(request) + "\n").encode())
                 while True:
                     line = stream.readline()
                     if not line:
@@ -37,6 +42,14 @@ def qmp_execute(socket_path, execute, timeout=3):
                         raise RuntimeError(f"QMP {command}: {reply['error']}")
                     break
             return reply.get("return")
+
+
+def change_disc(socket_path, path):
+    """Open the drive's tray, put the disc image `path` in and close it again. A drive that the
+    guest locked refuses."""
+    qmp_execute(socket_path, "blockdev-change-medium",
+                {"id": DISC_DRIVE, "filename": str(path), "format": "raw",
+                 "read-only-mode": "read-only"})
 
 
 def guest_shutdown_paused(status):

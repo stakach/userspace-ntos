@@ -790,3 +790,18 @@ fn native_request_refusal_identifies_the_first_different_wire_word() {
         Ok(()),
     );
 }
+
+#[test]
+fn a_parked_unknown_syscall_is_issued_again_from_the_registers_of_its_thread() {
+    let context: [u64; 20] = core::array::from_fn(|index| 0x100 + index as u64);
+    let reply = SyscallRetryReply::parked_unknown_syscall(&context, 0x7ff0_1002, 0x20_0000, 0x246)
+        .unwrap();
+    assert_eq!(reply.length(), UNKNOWN_SYSCALL_REPLY_WORDS);
+    let words = reply.words();
+    // RAX, RBX, RCX, RDX, RSI, RDI, RBP, R8-R15 follow each other in both layouts.
+    for index in 0..15 {
+        assert_eq!(words[index], 0x103 + index as u64);
+    }
+    assert_eq!(words[15..], [0x7ff0_1000, 0x20_0000, 0x246]);
+    assert_eq!(SyscallRetryReply::parked_unknown_syscall(&context, 1, 0, 0), None);
+}

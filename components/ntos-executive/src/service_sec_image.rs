@@ -19676,7 +19676,17 @@ unsafe fn pending_file_io_redrive_pass(
             let completed = completed.expect("pending process-visible CREATE has no completion");
             if delivery_state & nt_io_manager::IO_DELIVERY_CREATE_COMMITTED == 0 {
                 let reservation = ExecNtHandler::pending_create_reservation(create);
-                let publication = if (completed.status as i32) < 0 {
+                let publication = if nt_io_manager::create_remount::asks_for_remount(
+                    completed.status, completed.information)
+                {
+                    nt_handler.cancel_hosted_create_publication(file_id, reservation);
+                    HostedCreatePublication {
+                        status: nt_io_manager::create_remount::OPEN_AGAIN,
+                        information: 0,
+                        handle: 0,
+                        wake_server_fid: 0,
+                    }
+                } else if (completed.status as i32) < 0 {
                     nt_handler.cancel_hosted_create_publication(file_id, reservation);
                     HostedCreatePublication {
                         status: completed.status,
@@ -20025,9 +20035,13 @@ unsafe fn pending_file_io_redrive_pass(
                 .claim_reply_cap_exact(slot, pending.irp_id)
                 .expect("pending File reply owner disappeared")
                 .expect("pending File reply cap was claimed without publication");
-            let replied = reply_parked_syscall(
-                cap, pending.owned_syscall_status().unwrap_or(terminal_status) as u64,
-            );
+            let replied = if terminal_status == nt_io_manager::create_remount::OPEN_AGAIN {
+                crate::pending_file_create::reply_open_again(nt_handler, &pending, cap)
+            } else {
+                reply_parked_syscall(
+                    cap, pending.owned_syscall_status().unwrap_or(terminal_status) as u64,
+                )
+            };
             if !replied {
                 pending_device_control_trace::stage(identity, pending.irp_id,
                     pending_device_control_trace::Stage::ReplyFailed, None);
