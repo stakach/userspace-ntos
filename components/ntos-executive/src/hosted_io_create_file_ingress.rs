@@ -5,7 +5,7 @@ use nt_io_manager::io_create_file_wire::{decode, IoCreateFileWireError};
 
 const STATUS_OBJECT_NAME_INVALID: u32 = 0xc000_0033;
 
-fn copy_name(name: &[u16]) -> Result<Vec<u16>, u32> {
+pub(super) fn copy_name(name: &[u16]) -> Result<Vec<u16>, u32> {
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(name.len())
@@ -61,6 +61,28 @@ pub(super) fn from_resolved_file_target(
     }
     let device_id = io.named_device_target(named, &target.remaining_name, name_use);
     Ok(NamedFile::Device(device_id.raw(), target.remaining_name))
+}
+
+/// Where an open goes: the device with the rest of the name, or the volume itself and a wait for
+/// its file system.
+pub(super) struct OpenTarget {
+    pub device_id: u64,
+    pub mounting: Option<VolumeNameWait>,
+    pub relative_name: Vec<u16>,
+}
+
+pub(super) fn open_target(
+    name: &[u16],
+    case_insensitive: bool,
+    desired_access: u32,
+) -> Result<OpenTarget, u32> {
+    Ok(match resolve_named_file(name, case_insensitive, DeviceNameUse::Open { desired_access })? {
+        NamedFile::Device(device_id, relative_name) =>
+            OpenTarget { device_id, mounting: None, relative_name },
+        NamedFile::Mounting(wait) => OpenTarget {
+            device_id: wait.volume(), mounting: Some(wait), relative_name: Vec::new(),
+        },
+    })
 }
 
 pub(super) struct CapturedCreate {
@@ -132,17 +154,8 @@ fn resolve_request(
     request: nt_io_manager::io_create_file::OwnedIoCreateFileRequest,
 ) -> Result<CapturedCreate, u32> {
     let case_insensitive = request.object_attributes & 0x40 != 0;
-    let mut mounting = None;
-    let (device_id, related_file_id, related_file, relative_name) = if request.root_directory == 0 {
-        let name_use = DeviceNameUse::Open { desired_access: request.desired_access };
-        match resolve_named_file(&request.name, case_insensitive, name_use)? {
-            NamedFile::Device(device_id, relative_name) => (device_id, None, None, relative_name),
-            NamedFile::Mounting(wait) => {
-                let volume = wait.volume();
-                mounting = Some(wait);
-                (volume, None, None, Vec::new())
-            }
-        }
+    let (target, related_file_id, related_file) = if request.root_directory == 0 {
+        (open_target(&request.name, case_insensitive, request.desired_access)?, None, None)
     } else {
         let (file_id, device_id) = unsafe {
             crate::service_sec_image::with_provider_process_manager(|pm| {
@@ -153,8 +166,12 @@ fn resolve_request(
             return Err(STATUS_OBJECT_NAME_INVALID as u32);
         }
         let related_file = crate::driver_launch::hosted_file_capture::capture(file_id, device_id, 0)?;
-        (device_id, Some(file_id), Some(related_file), copy_name(&request.name)?)
+        let target = OpenTarget {
+            device_id, mounting: None, relative_name: copy_name(&request.name)?,
+        };
+        (target, Some(file_id), Some(related_file))
     };
+    let OpenTarget { device_id, mounting, relative_name } = target;
     Ok(CapturedCreate {
         origin,
         caller,
