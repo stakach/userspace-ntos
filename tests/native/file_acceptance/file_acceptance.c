@@ -66,6 +66,8 @@ IMPORT NTSTATUS NtNotifyChangeDirectoryFile(HANDLE, HANDLE, void *, void *, IO_S
 IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, uint32_t, void *,
                                                    size_t, size_t *);
 IMPORT NTSTATUS NtClose(HANDLE);
+IMPORT NTSTATUS NtGetWriteWatch(HANDLE, uint32_t, void *, size_t, void **, uintptr_t *, uint32_t *);
+IMPORT NTSTATUS NtResetWriteWatch(HANDLE, void *, size_t);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t *, uint32_t, uint32_t, HANDLE);
@@ -1430,6 +1432,85 @@ static void mapped_image_case(void)
     status("image-done", NtClose(file), SUCCESS);
 }
 
+/* Which pages of an allocation were written, by this program or by the system for it. */
+static unsigned char *written_base;
+static NTSTATUS written_query(uint32_t flags, void *base, size_t size, uintptr_t capacity, uint64_t *mask)
+{
+    void *pages[8]; uintptr_t count = capacity; uint32_t granularity = 0;
+    NTSTATUS result = NtGetWriteWatch(CURRENT_PROCESS, flags, base, size, pages, &count, &granularity);
+    *mask = 0;
+    if (result == SUCCESS && (granularity != 4096 || count > capacity)) return AV;
+    for (uintptr_t i = 0; result == SUCCESS && i != count; ++i)
+        *mask |= (uint64_t)1 << (((unsigned char *)pages[i] - written_base) / 4096);
+    return result;
+}
+static void written_pages(const char *name, uint32_t flags, size_t offset, size_t size,
+                          uintptr_t capacity, uint64_t expected)
+{
+    uint64_t mask;
+    status(name, written_query(flags, written_base + offset, size, capacity, &mask), SUCCESS);
+    eq(name, "pages", mask, expected);
+}
+static void written_refused(const char *name, uint32_t flags, void *base, size_t size, uintptr_t capacity)
+{ uint64_t mask; status(name, written_query(flags, base, size, capacity, &mask), BAD_PARAMETER); }
+static void written_touch(unsigned page, unsigned char value)
+{ *(volatile unsigned char *)(written_base + page * 4096 + 9) = value; }
+static void write_watch_case(void)
+{
+    void *base = 0; size_t size = 8 * 4096; HANDLE file = 0;
+    IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0;
+    status("written-allocate", NtAllocateVirtualMemory(CURRENT_PROCESS, &base, 0, &size, 0x203000, PAGE_RW),
+           SUCCESS);
+    written_base = base;
+    eq("written-zero", "byte", *(volatile unsigned char *)(written_base + 2 * 4096), 0);
+    written_pages("written-new", 0, 0, size, 8, 0);
+    written_touch(3, 3); written_touch(1, 1);
+    status("written-file-open", open_path("\\SystemRoot\\System32\\file_acceptance.exe", &file, 1, 1), SUCCESS);
+    status("written-file-read", NtReadFile(file, 0, 0, 0, &iosb, written_base + 5 * 4096, 2, &start, 0), SUCCESS);
+    status("written-file-close", NtClose(file), SUCCESS);
+    eq("written-file-read", "bytes", written_base[5 * 4096] | written_base[5 * 4096 + 1] << 8, 0x5a4d);
+    written_pages("written-first", 0, 0, size, 8, 0x2a);
+    written_pages("written-reset", 1, 0, size, 8, 0x2a);
+    written_pages("written-after-reset", 0, 0, size, 8, 0);
+    written_touch(3, 4);
+    eq("written-kept", "bytes", written_base[4096 + 9] | written_base[3 * 4096 + 9] << 8, 0x0401);
+    written_pages("written-again", 0, 0, size, 8, 0x08);
+    /* Bytes 16 of page 2 to 15 of page 3, so both pages. */
+    written_pages("written-part", 0, 2 * 4096 + 16, 4096, 8, 0x08);
+    written_pages("written-other-part", 0, 4 * 4096, 4 * 4096, 8, 0);
+    written_touch(0, 1); written_touch(1, 1);
+    written_pages("written-limited", 1, 0, size, 1, 0x01);
+    written_pages("written-rest", 0, 0, size, 8, 0x0a);
+    status("written-reset-all", NtResetWriteWatch(CURRENT_PROCESS, base, size), SUCCESS);
+    written_pages("written-none", 0, 0, size, 8, 0);
+    /* Changing protection writes nothing, and does not lose the next write. */
+    eq("written-protect", "old", protect(written_base + 6 * 4096, 2), PAGE_RW);
+    eq("written-unprotect", "old", protect(written_base + 6 * 4096, PAGE_RW), 2);
+    written_pages("written-protected", 0, 0, size, 8, 0);
+    written_touch(6, 1);
+    written_pages("written-after-protect", 0, 0, size, 8, 0x40);
+
+    written_refused("written-bad-flags", 2, base, size, 8);
+    written_refused("written-no-room", 0, base, size, 0);
+    written_refused("written-empty", 0, base, 0, 8);
+    written_refused("written-past-end", 0, base, size + 1, 8);
+    void *plain = 0; size_t plain_size = 4096;
+    status("written-plain", NtAllocateVirtualMemory(CURRENT_PROCESS, &plain, 0, &plain_size, 0x3000, PAGE_RW),
+           SUCCESS);
+    written_refused("written-unwatched", 0, plain, 4096, 8);
+    status("written-reset-unwatched", NtResetWriteWatch(CURRENT_PROCESS, plain, 4096), BAD_PARAMETER);
+    status("written-plain-free", NtFreeVirtualMemory(CURRENT_PROCESS, &plain, &plain_size, 0x8000), SUCCESS);
+
+    void *half = written_base + 4 * 4096; size_t half_size = 4 * 4096;
+    written_touch(2, 1);
+    status("written-half-free", NtFreeVirtualMemory(CURRENT_PROCESS, &half, &half_size, 0x8000), SUCCESS);
+    written_pages("written-half", 0, 0, 4 * 4096, 8, 0x04);
+    written_refused("written-half-end", 0, base, 5 * 4096, 8);
+    size = 0;
+    status("written-free", NtFreeVirtualMemory(CURRENT_PROCESS, &base, &size, 0x8000), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1526,8 +1607,9 @@ void NtProcessStartup(void *peb)
     refused_request_case();
     mapped_file_case();
     mapped_image_case();
+    write_watch_case();
     io_object_case();
-    eq("PASS", "cases", completed, 36);
+    eq("PASS", "cases", completed, 37);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

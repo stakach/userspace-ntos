@@ -266,6 +266,9 @@ pub(crate) mod native_io_attribution;
 #[path = "exec_virtual_memory_protect.rs"]
 mod virtual_memory_protect;
 
+#[path = "exec_write_watch.rs"]
+pub(crate) mod write_watch;
+
 #[path = "exec_virtual_memory_query.rs"]
 mod virtual_memory_query;
 #[path = "exec_mapped_files.rs"]
@@ -17586,9 +17589,7 @@ impl ExecNtHandler {
             }
             return Err(STATUS_INVALID_PARAMETER);
         }
-        if allocation_type & (nt_address_space::MEM_PHYSICAL | nt_address_space::MEM_WRITE_WATCH)
-            != 0
-        {
+        if allocation_type & nt_address_space::MEM_PHYSICAL != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let copy_on_write = matches!(
@@ -17740,6 +17741,13 @@ impl ExecNtHandler {
         })?;
         let mut page = plan.base;
         let mut map_status = 0u32;
+        // The pages this request maps already follow the watch. Write watch needs a reservation.
+        let watched = allocation_type & nt_address_space::MEM_WRITE_WATCH != 0;
+        if watched {
+            if let Err(status) = write_watch::watch(target_pi, plan.base, plan.size) {
+                return Err(hosted_private_allocation_prefix::fail(self, status).status());
+            }
+        }
         'commit: while page < region_end {
             let old = before.extent_at(page);
             let new = after.extent_at(page);
@@ -17820,6 +17828,10 @@ impl ExecNtHandler {
             // The VAD and commit charge remain those before this request. A rollback that has not
             // settled stays retained and fences this process's VM changes and retirement.
             let outcome = hosted_private_allocation_prefix::fail(self, map_status);
+            if watched {
+                // The region is whole, so nothing has to be allocated to drop it.
+                let _ = write_watch::release(target_pi, plan.base, plan.size);
+            }
             return Err(outcome.status());
         }
         hosted_private_allocation_prefix::commit();
@@ -18208,6 +18220,9 @@ impl ExecNtHandler {
                 self.drain_job_notifications();
                 return Err(status);
             }
+        }
+        if free_type & nt_address_space::MEM_RELEASE != 0 {
+            write_watch::release(target_pi, plan.base, plan.size)?;
         }
         let _ = vm_page_lock_retire_range(target_pi as u64, plan.base, plan.size);
         let mut page = plan.base;
@@ -37368,6 +37383,8 @@ impl ExecNtHandler {
             NativeService::NtExtendSection | NativeService::NtCreatePagingFile => {
                 nt_status::NtStatus::DEVICE_BUSY.raw() as u32
             }
+            NativeService::NtGetWriteWatch => unsafe { self.nt_get_write_watch(args) },
+            NativeService::NtResetWriteWatch => unsafe { self.nt_reset_write_watch(args) },
             NativeService::NtLockVirtualMemory => unsafe {
                 self.nt_lock_virtual_memory_with_user_memory(
                     args,

@@ -54,6 +54,8 @@ EXPORTS
     NtSuspendProcess
     NtResumeProcess
     NtSuspendThread
+    NtGetWriteWatch
+    NtResetWriteWatch
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess

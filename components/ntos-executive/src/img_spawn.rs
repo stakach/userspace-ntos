@@ -1828,7 +1828,8 @@ unsafe fn with_recorded_frame_alias(
     access: impl FnOnce(u64),
 ) -> bool {
     if crate::temporary_frame_alias::drain().is_err()
-        || (!page_checked && hosted_thread_memory_access(pi, page, 0x1000).is_err()) {
+        || (!page_checked && hosted_thread_memory_access(pi, page, 0x1000).is_err())
+        || (writable && crate::write_watch::record_write(pi, page).is_err()) {
         return false;
     }
     let backing = if let Some(process) = process {
