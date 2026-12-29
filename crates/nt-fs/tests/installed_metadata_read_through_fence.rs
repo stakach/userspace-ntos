@@ -259,7 +259,7 @@ fn source_backed_scsi_inquiry_shapes_do_not_mutate_installed_media() {
     for changed in [
         { let mut x = vpd; x[0x0a] = 10; x },
         { let mut x = vpd; x[0x0c..0x10].copy_from_slice(&0x80u32.to_le_bytes()); x },
-        { let mut x = vpd; x[0x0c..0x10].copy_from_slice(&0x248u32.to_le_bytes()); x },
+        { let mut x = vpd; x[0x0c..0x10].copy_from_slice(&0x448u32.to_le_bytes()); x },
         { let mut x = vpd; x[0x10..0x14].fill(0); x },
         { let mut x = vpd; x[0x49] = 2; x },
         { let mut x = vpd; x[0x4b] = 1; x },
@@ -381,6 +381,25 @@ fn exact_write_10_and_16_report_checked_physical_ranges() {
     write16[0x52..0x56].copy_from_slice(&1u32.to_be_bytes());
     assert_eq!(PossibleScsiEffect::from_legacy_srb(&write16),
         PossibleScsiEffect::Write { lba: u32::MAX as u64 + 1, sectors: 1 });
+}
+
+#[test]
+fn a_disk_with_tagged_queuing_keeps_its_commands_apart() {
+    // ClassPnP sets QUEUE_ACTION_ENABLE for a disk whose INQUIRY data report command queuing.
+    let mut read = srb(10, 0x28, 0x20_0342, 512);
+    read[0x4f..0x51].copy_from_slice(&1u16.to_be_bytes());
+    let mut sense = srb(6, 0x1a, 0x20_014a, 192);
+    sense[0x4c] = 192;
+    for harmless in [read, sense, srb(10, 0x25, 0x20_014a, 8), srb(10, 0x35, 0x20_0102, 0)] {
+        assert_eq!(PossibleScsiEffect::from_legacy_srb(&harmless),
+            PossibleScsiEffect::ProvenReadOnly, "{harmless:?}");
+    }
+
+    let mut write = srb(10, 0x2a, 0x20_0382, 512);
+    write[0x4a..0x4e].copy_from_slice(&4096u32.to_be_bytes());
+    write[0x4f..0x51].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(PossibleScsiEffect::from_legacy_srb(&write),
+        PossibleScsiEffect::Write { lba: 4096, sectors: 1 });
 }
 
 #[test]

@@ -7,7 +7,7 @@
 use core::ptr::{read_unaligned, write_unaligned};
 use nt_compat_exports::rtl::classpnp::{
     format_guid_utf16, write_version_info, GUID_STRING_CAPACITY_BYTES,
-    GUID_STRING_LENGTH_BYTES, VERSION_INFO_BASE_BYTES, VERSION_INFO_EXTENDED_BYTES,
+    GUID_STRING_LENGTH_BYTES, VERSION_INFO_EXTENDED_BYTES, VERSION_INFO_FIELDS_BYTES,
 };
 
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
@@ -15,16 +15,13 @@ const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
 
 /// `NTSTATUS RtlGetVersion(PRTL_OSVERSIONINFOW)`.
 ///
-/// A bad size is rejected before forming a slice or writing past the caller's
-/// declared layout. The size itself must be readable at the supplied pointer.
+/// Only a caller that declares the extended layout has more than the basic fields written.
 pub extern "win64" fn rtl_get_version(version_information: *mut u8) -> i32 {
     if version_information.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let size = unsafe { read_unaligned(version_information as *const u32) } as usize;
-    if !matches!(size, VERSION_INFO_BASE_BYTES | VERSION_INFO_EXTENDED_BYTES) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    let size = if size == VERSION_INFO_EXTENDED_BYTES { size } else { VERSION_INFO_FIELDS_BYTES };
     let output = unsafe { core::slice::from_raw_parts_mut(version_information, size) };
     if write_version_info(output).is_some() {
         0

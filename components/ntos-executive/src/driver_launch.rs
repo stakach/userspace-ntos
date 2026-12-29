@@ -47318,18 +47318,7 @@ pub(crate) fn registered_dos_drive_type(target: &[u8]) -> Option<u8> {
     let io = io_manager_mut();
     let (device_id, _) = io.device_prefix_for_file_name(&wide, true)?;
     let device = io.device(device_id)?;
-    if !matches!(device.device_type, DeviceType::DISK | DeviceType::DISK_FILE_SYSTEM) {
-        return Some(0);
-    }
-    Some(if device
-        .characteristics
-        .contains(DeviceCharacteristics::REMOVABLE_MEDIA)
-    {
-        2
-    } else {
-        nt_fs::DOS_DRIVE_FIXED
-        },
-    )
+    Some(nt_io_manager::dos_drive::drive_type(device.device_type, device.characteristics))
 }
 
 pub(crate) use nt_io_manager::volume_mount::DeviceNameUse;
