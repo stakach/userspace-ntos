@@ -83364,11 +83364,12 @@ pub(crate) fn discarded_no_entry_sequence() -> u64 {
     hosted_file_owners::discarded_no_entry_sequence()
 }
 
-pub(crate) fn one_discarded_no_entry_since(
+pub(crate) fn discarded_no_entry_since(
     before: u64,
+    refused: u64,
     epoch: u64,
 ) -> Option<nt_driver_start::RefusedFileChild> {
-    hosted_file_owners::one_discarded_no_entry_since(before, epoch)
+    hosted_file_owners::discarded_no_entry_since(before, refused, epoch)
 }
 
 /// Advanced whenever a hosted lane becomes admissible again (#427): a request refused

@@ -382,23 +382,33 @@ pub(super) fn current_admission_observation_for_provider(
 
 static DISCARDED_NO_ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // File settlement and root child selection run on the serialized executive turn, as do ROWS.
-static mut LAST_DISCARDED_NO_ENTRY: Option<(u64, NoEntryWitness)> = None;
+static mut LAST_DISCARDED_NO_ENTRY: Option<DiscardedNoEntry> = None;
+
+/// The discards `first..=last`, which all named the same lane.
+#[derive(Clone, Copy)]
+struct DiscardedNoEntry {
+    first: u64,
+    last: u64,
+    witness: NoEntryWitness,
+}
 
 pub(super) fn discarded_no_entry_sequence() -> u64 {
     DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Acquire)
 }
 
-/// Read the one successful discard made during this root child pass. More than one
-/// refusal, a replaced physical domain, or a changed route is ambiguous and gives no
-/// authority to advance another retained parent.
-pub(super) fn one_discarded_no_entry_since(
+/// The lane that refused this root child pass, which made `refused` refusals. A refusal that
+/// was not a certain discard, refusals of different lanes, a replaced physical domain, or a
+/// changed route gives no authority to advance another retained parent.
+pub(super) fn discarded_no_entry_since(
     before: u64,
+    refused: u64,
     epoch: u64,
 ) -> Option<nt_driver_start::RefusedFileChild> {
     let after = discarded_no_entry_sequence();
-    if after != before.checked_add(1)? { return None; }
-    let (sequence, witness) = unsafe { *core::ptr::addr_of!(LAST_DISCARDED_NO_ENTRY) }?;
-    if sequence != after || witness.irp_id.raw() == 0 { return None; }
+    if refused == 0 || after != before.checked_add(refused)? { return None; }
+    let DiscardedNoEntry { first, last, witness } =
+        unsafe { *core::ptr::addr_of!(LAST_DISCARDED_NO_ENTRY) }?;
+    if last != after || first > before + 1 || witness.irp_id.raw() == 0 { return None; }
     let authority = Authority::capture(witness.instance)?;
     if authority.domain != witness.domain || !authority.live()
         || hosted_ingress_sources::primary_route(witness.instance) != Some(witness.route)
@@ -431,7 +441,12 @@ fn capture_no_entry_refusal(id: u64, irp_id: IrpId) -> Option<NoEntryWitness> {
 fn publish_discarded_no_entry_refusal(witness: Option<NoEntryWitness>) {
     let Some(witness) = witness else { return; };
     let sequence = DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Relaxed).wrapping_add(1);
-    unsafe { *core::ptr::addr_of_mut!(LAST_DISCARDED_NO_ENTRY) = Some((sequence, witness)); }
+    let discarded = unsafe { &mut *core::ptr::addr_of_mut!(LAST_DISCARDED_NO_ENTRY) };
+    let first = (*discarded)
+        .filter(|earlier| (earlier.witness.instance, earlier.witness.domain, earlier.witness.route)
+            == (witness.instance, witness.domain, witness.route))
+        .map_or(sequence, |earlier| earlier.first);
+    *discarded = Some(DiscardedNoEntry { first, last: sequence, witness });
     DISCARDED_NO_ENTRY_SEQUENCE.store(sequence, Ordering::Release);
 }
 
