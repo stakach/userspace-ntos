@@ -2,7 +2,8 @@
 //!
 //! `hosted_driver_preload` holds the drivers that boot needs. Any other image is read through the
 //! mounted volume, with every image it imports, before its load begins. The service call that
-//! wants to load it waits here and is issued again when the images are in memory.
+//! wants to load it waits here and is issued again when the images are in memory. A driver that
+//! loads another one asks again itself.
 
 use super::*;
 use crate::mounted_system_image_read::{MountedSystemImageRead, SnapshotStep};
@@ -14,6 +15,8 @@ use nt_syscall_abi::SyscallRetryReply;
 const RESOURCES: u32 = 0xc000_009a;
 const IO_ERROR: u32 = nt_memory_manager::data_section::STATUS_IO_DEVICE_ERROR;
 const INVALID: u32 = nt_fs::STATUS_INVALID_PARAMETER;
+/// A driver's call that has to be made again. No load ends with it.
+pub(super) const STATUS_RETRY: u32 = 0xc000_022d;
 /// The disk answers within milliseconds.
 const RETRY_DELAY: u64 = 100_000;
 /// A caller that was told to load the driver now does so at once, or never.
@@ -51,28 +54,66 @@ unsafe fn canonical(path: &[u8]) -> Option<Vec<u8>> {
     crate::registry_ascii_path(core::str::from_utf8(path).ok()?)
 }
 
+/// Whether the driver image at the canonical `path` can be loaded now, or still has to be read.
+unsafe fn available(path: &[u8]) -> Result<bool, u32> {
+    if crate::boot_storage_dma_handoff::boot_disk_reads_admitted()
+        || hosted_driver_preload::holds(path)
+    {
+        return Ok(true);
+    }
+    match position(path).and_then(|index| fetches()[index].closure.outcome()) {
+        Some(Ok(())) => Ok(true),
+        Some(Err(status)) => {
+            discard(path);
+            Err(status)
+        }
+        None => Ok(false),
+    }
+}
+
 /// Whether the driver image at `path` can be loaded now. When it still has to be read, the
 /// returned status is only used if the caller cannot wait: [`park`] then holds the call back.
 pub(crate) unsafe fn admit(tid: u64, path: &[u8]) -> Result<(), u32> {
     let _durable = crate::allocator::enter_durable();
     let path = canonical(path).ok_or(INVALID)?;
-    if crate::boot_storage_dma_handoff::boot_disk_reads_admitted()
-        || hosted_driver_preload::holds(&path)
-    {
+    if available(&path)? {
         return Ok(());
-    }
-    if let Some(index) = position(&path) {
-        match fetches()[index].closure.outcome() {
-            Some(Ok(())) => return Ok(()),
-            Some(Err(status)) => {
-                discard(&path);
-                return Err(status);
-            }
-            None => {}
-        }
     }
     *core::ptr::addr_of_mut!(WANTED) = Some((tid, path));
     Err(RESOURCES)
+}
+
+/// [`admit`] for a driver, which asks again while the answer is [`STATUS_RETRY`].
+pub(super) unsafe fn admit_driver(path: &[u8]) -> Result<(), u32> {
+    let _durable = crate::allocator::enter_durable();
+    let path = canonical(path).ok_or(INVALID)?;
+    if available(&path)? {
+        return Ok(());
+    }
+    begin(&path).ok_or(RESOURCES)?;
+    Err(STATUS_RETRY)
+}
+
+/// The fetch of the image at the canonical `path`, begun if there is none.
+unsafe fn begin(path: &[u8]) -> Option<&'static mut Fetch> {
+    let index = match position(path) {
+        Some(index) => index,
+        None => {
+            let fetches = fetches();
+            // A row never moves: another call may arrive while one is driven.
+            if fetches.len() == MAX_FETCHES
+                || (fetches.capacity() < MAX_FETCHES
+                    && fetches.try_reserve_exact(MAX_FETCHES).is_err())
+            {
+                return None;
+            }
+            let closure = ImageClosure::new(path).ok()?;
+            fetches.push(Fetch { closure, read: None, waiters: Vec::new(), keep_until: None });
+            NEXT.store(monotonic_time_100ns(), Ordering::Release);
+            fetches.len() - 1
+        }
+    };
+    Some(&mut fetches()[index])
 }
 
 /// Whether the service call of `tid` was refused only because an image has to be read first.
@@ -89,23 +130,8 @@ pub(crate) unsafe fn take_wanted(tid: u64) -> Option<Vec<u8>> {
 /// False leaves the call to be answered with its own status.
 pub(crate) unsafe fn park(handler: &ExecNtHandler, path: &[u8], retry: SyscallRetryReply) -> bool {
     let _durable = crate::allocator::enter_durable();
-    let index = match position(path) {
-        Some(index) => index,
-        None => {
-            let fetches = fetches();
-            // A row never moves: another call may arrive while one is driven.
-            if fetches.len() == MAX_FETCHES
-                || (fetches.capacity() < MAX_FETCHES
-                    && fetches.try_reserve_exact(MAX_FETCHES).is_err())
-            {
-                return false;
-            }
-            let Ok(closure) = ImageClosure::new(path) else { return false };
-            fetches.push(Fetch { closure, read: None, waiters: Vec::new(), keep_until: None });
-            fetches.len() - 1
-        }
-    };
-    let waiters = &mut fetches()[index].waiters;
+    let Some(fetch) = begin(path) else { return false };
+    let waiters = &mut fetch.waiters;
     if waiters.try_reserve(1).is_err() {
         return false;
     }
