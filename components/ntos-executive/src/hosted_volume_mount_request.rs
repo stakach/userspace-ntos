@@ -14,14 +14,13 @@ use super::component_scheduler::service_continuation::RootRow;
 use super::hosted_foreign_device::ForeignDevice;
 use nt_io_manager::volume_mount_search::{MountQuestion, MountRequest, MountWaiter, VolumeMounts};
 use nt_io_manager::DeviceId;
+use nt_io_abi::file_system_minor::{IRP_MN_LOAD_FILE_SYSTEM, IRP_MN_MOUNT_VOLUME};
 use nt_status::NtStatus;
 
 const OP_QUESTION: u64 = 1;
 const OP_BIND: u64 = 2;
 const OP_ANSWER: u64 = 3;
 
-const IRP_MN_MOUNT_VOLUME: u8 = 1;
-const IRP_MN_LOAD_FILE_SYSTEM: u8 = 4;
 const IRP_MOUNT_COMPLETION: u32 = 0x02;
 const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x40;
 const DEVICE_VPB: u64 = 0x38;
