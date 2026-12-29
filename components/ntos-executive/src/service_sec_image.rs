@@ -13964,6 +13964,7 @@ unsafe fn lpc_receive_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
             .begin_reply(slot, status) else {
             continue;
         };
+        wake_boost::apply_lpc(nt_handler, wait.continuation.tid, status);
         let replied = reply_parked_syscall(
             wait.continuation.reply_cap,
             status as u64,
@@ -14105,6 +14106,7 @@ unsafe fn lpc_request_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
             .begin_reply(slot, status) else {
             continue;
         };
+        wake_boost::apply_lpc(nt_handler, wait.continuation.tid, status);
         let replied = reply_parked_syscall(
             wait.continuation.reply_cap,
             status as u64,
@@ -14277,6 +14279,7 @@ unsafe fn lpc_connect_wait_complete(
         LPC_CONNECT_WAIT_FAILURES.fetch_add(1, Ordering::Relaxed);
         return false;
     }
+    wake_boost::apply_lpc(nt_handler, wait.continuation.tid, status);
     let replied = reply_parked_syscall(
         wait.continuation.reply_cap,
         status as u64,
