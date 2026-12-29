@@ -102,6 +102,7 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
                      "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_driver_start_interaction_steps.json",
                      "kvm_restart_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
@@ -130,6 +131,7 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
                      "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_driver_start_interaction_steps.json",
                      "kvm_restart_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             search = next(step for step in script.steps

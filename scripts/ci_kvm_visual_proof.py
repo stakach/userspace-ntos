@@ -108,6 +108,8 @@ ATTRIB_HELP_TAIL = re.compile(
     r"(?im)^Type ATTRIB without a parameter to display the attributes of all files\.[ \t]*$"
 )
 
+# Starts on demand and imports another driver. Nothing in the image starts it.
+DEMAND_DRIVER = "kbdhid"
 LOOPBACK_ADDRESS = "127.0.0.1"
 # QEMU's user network answers echo requests to its gateway itself.
 GATEWAY_ADDRESS = "10.0.2.2"
@@ -160,6 +162,13 @@ def contains_daytime(text, address):
     host = "[.,]".join(address.split("."))
     command = re.search(rf"(?i)telnet\s+{host}\s+13\b", text)
     return command is not None and DAYTIME.search(text, command.end()) is not None
+
+
+def contains_running_driver(text, name):
+    """Require the state that `sc query name` reports for a running driver."""
+    service = re.search(rf"(?im)^\s*SERVICE.?NAME[:;.]?\s+{re.escape(name)}\s*$", text)
+    return service is not None and re.search(
+        r"(?i)STATE\s*[:;.]?\s*\S{1,2}\s+RUNNING\b", text[service.end():]) is not None
 
 
 def contains_file_text(text, name, content):
@@ -1692,6 +1701,12 @@ def prove_ping(image, address):
     """Require four answered echo requests to `address`."""
     return _prove_console_text(image, lambda text: contains_ping(text, address), "ping",
                                f"answered ping of {address} not visible")
+
+
+def prove_running_driver(image, name):
+    """Require that the service controller finds the driver `name` running."""
+    return _prove_console_text(image, lambda text: contains_running_driver(text, name), "driver",
+                               f"running driver {name} not visible")
 
 
 def prove_lookup(image, name):

@@ -1279,11 +1279,17 @@ pub(super) unsafe fn syscall_tail(
     let plain_status_reply = !redirected_user_control && reply_main != 0
         && native_load_reply_status.is_none() && live_action_reply.is_none()
         && start_device_reply.is_none() && !inspect_component_lpc_after_reply;
-    if let nt_syscall::input_pagein::InputPageInSettlement::PageInAndRetry(input) =
-        nt_syscall::input_pagein::settle_input_pagein(
-            sc.input_pagein.take(), nt_handler.current_tid, sc.result as u32,
-            plain_status_reply)
+    // A driver image that has to be read first holds its call back in the same way: nothing of
+    // the load has begun, so the call can be issued again.
+    let driver_image = driver_launch::hosted_driver_image_fetch::take_wanted(nt_handler.current_tid)
+        .filter(|_| reply_main != 0 && !redirected_user_control);
+    let input_pagein = match nt_syscall::input_pagein::settle_input_pagein(
+        sc.input_pagein.take(), nt_handler.current_tid, sc.result as u32, plain_status_reply)
     {
+        nt_syscall::input_pagein::InputPageInSettlement::PageInAndRetry(input) => Some(input),
+        _ => None,
+    };
+    if input_pagein.is_some() || driver_image.is_some() {
         let retry = if native_call_transport {
             Some(nt_syscall_abi::SyscallRetryReply::native_call([0; 5]))
         } else {
@@ -1295,7 +1301,7 @@ pub(super) unsafe fn syscall_tail(
                         registers[0], registers, retry_ip, sp, flags)
                 })
         };
-        if retry.is_some_and(|retry| match input.source {
+        let parked = if let Some(input) = input_pagein { retry.is_some_and(|retry| match input.source {
             nt_syscall::input_pagein::InputPageSource::Image =>
                 crate::native_image_pagein_work::submit_syscall_retry(
                     &mut nt_handler, input, retry, sc.result as u32),
@@ -1305,14 +1311,19 @@ pub(super) unsafe fn syscall_tail(
             nt_syscall::input_pagein::InputPageSource::PagingFile =>
                 crate::service_sec_image::pagefile_work::submit_syscall_retry(
                     &mut nt_handler, input, retry, sc.result as u32),
-        })
-        {
+        }) } else {
+            driver_image.zip(retry).is_some_and(|(path, retry)| {
+                driver_launch::hosted_driver_image_fetch::park(&nt_handler, &path, retry)
+            })
+        };
+        if parked {
             thread_wait_state_park_badge_waiting(&mut nt_handler, lp.msg.badge);
             {
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::native_image_pagein_work::redrive(&mut nt_handler, lp.dispatcher);
                 crate::section_pagein_work::redrive(&mut nt_handler);
                 crate::service_sec_image::pagefile_work::redrive(&mut nt_handler);
+                driver_launch::hosted_driver_image_fetch::redrive(&mut nt_handler);
             }
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);

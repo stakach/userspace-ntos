@@ -164,8 +164,17 @@ unsafe fn stage_pe_closure(
     if already {
         return Some(());
     }
+    for dependency in dependency_paths(path, source.va, source.len)? {
+        stage_pe_closure(fs, catalog, prior, generation, &dependency, depth + 1)?;
+    }
+    Some(())
+}
+
+/// The files that the image at `path` imports, without those that already run in a domain.
+pub(super) unsafe fn dependency_paths(path: &[u8], va: u64, len: u32) -> Option<Vec<Vec<u8>>> {
+    let mut paths = Vec::new();
     let mut dependencies = Vec::<HostedAscii<HOSTED_DEP_PROVIDER_MAX>>::new();
-    preload_or_fail!(raw_pe_collect_hosted_dependencies(source.va, source.len, &mut dependencies), b"pe-imports", path);
+    preload_or_fail!(raw_pe_collect_hosted_dependencies(va, len, &mut dependencies), b"pe-imports", path);
     for dependency in dependencies {
         if let Some((_index, singleton)) = find_hosted_provider_singleton(&dependency) {
             if singleton.image_frames == 0 || singleton.image_frames > FSD_IMAGE_MAX_FRAMES {
@@ -179,9 +188,10 @@ unsafe fn stage_pe_closure(
         }
         let mut dep_path = [0; HOSTED_DEP_PATH_MAX];
         let len = preload_or_fail!(hosted_dependency_path(dependency.as_str(), &mut dep_path), b"pe-import-path", dependency.as_str().as_bytes());
-        stage_pe_closure(fs, catalog, prior, generation, &dep_path[..len], depth + 1)?;
+        paths.try_reserve(1).ok()?;
+        paths.push(dep_path[..len].to_vec());
     }
-    Some(())
+    Some(paths)
 }
 
 unsafe fn stage_service(
@@ -320,26 +330,35 @@ pub(super) unsafe fn stage_registry_boot_sources(fs: &Fat32, generation: u64) ->
     receipt_is_current(receipt).then_some(receipt)
 }
 
-/// The boot controller may not issue a late source read once it begins draining. Native block
-/// routing will replace this loader path after the real controller stack is active.
-pub(super) unsafe fn source_for_launch(fs: &Fat32, path: &[u8]) -> Option<(u64, u32)> {
-    let canonical = crate::registry_ascii_path(core::str::from_utf8(path).ok()?)?;
+/// Whether the image at `canonical` was read ahead, and so every image it imports.
+pub(super) unsafe fn holds(canonical: &[u8]) -> bool {
+    pinned_source(canonical).is_some()
+}
+
+unsafe fn pinned_source(canonical: &[u8]) -> Option<(u64, u32)> {
     let epoch = crate::fs_loader::POOL_EPOCH.load(Ordering::Acquire);
     let watermark = crate::fs_loader::POOL_NEXT.load(Ordering::Acquire);
+    (*core::ptr::addr_of!(SOURCES)).as_ref()
+        .filter(|catalog| catalog.receipt().is_some_and(|receipt| {
+            resident_catalog_receipt_is_valid(catalog, receipt)
+        }))
+        .and_then(|catalog| catalog.get_pinned(canonical, epoch, watermark))
+        .map(|source| (source.va, source.len))
+}
+
+/// The bytes of an image that a load needs now. Once the boot disk is handed over, nothing can be
+/// read here: the image was read ahead or fetched before the load began.
+pub(super) unsafe fn source_for_launch(fs: &Fat32, path: &[u8]) -> Option<(u64, u32)> {
+    let canonical = crate::registry_ascii_path(core::str::from_utf8(path).ok()?)?;
     let boot_reads = crate::boot_storage_dma_handoff::boot_disk_reads_admitted();
     // While the boot disk is still available, a new CM generation must first recheck the
     // selected closure and every file identity. After drain, only already pinned bytes can serve.
     let refreshed = !boot_reads || current_receipt().is_some();
-    if let Some(source) = refreshed.then(|| (*core::ptr::addr_of!(SOURCES)).as_ref()).flatten()
-        .filter(|catalog| catalog.receipt().is_some_and(|receipt| {
-            resident_catalog_receipt_is_valid(catalog, receipt)
-        }))
-        .and_then(|catalog| catalog.get_pinned(&canonical, epoch, watermark))
-    {
-        return Some((source.va, source.len));
+    if let Some(source) = refreshed.then(|| pinned_source(&canonical)).flatten() {
+        return Some(source);
     }
     if !boot_reads {
-        return None;
+        return hosted_driver_image_fetch::source(&canonical);
     }
     load_file_to_pool(fs, &canonical)
 }

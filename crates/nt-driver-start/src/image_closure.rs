@@ -47,6 +47,16 @@ impl ImageClosure {
         &self.images[0].path
     }
 
+    /// How many files the load names.
+    pub fn count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// How many bytes were read.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The file to read next. `None` when everything was read or is missing.
     pub fn next(&self) -> Option<&[u8]> {
         self.wanted()

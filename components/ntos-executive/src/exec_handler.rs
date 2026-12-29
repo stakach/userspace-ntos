@@ -6994,9 +6994,12 @@ impl ExecNtHandler {
     }
 
     unsafe fn nt_load_driver(&mut self, service_name_ustr: u64) -> u32 {
+        let status = self.nt_load_driver_inner(service_name_ustr);
+        if driver_launch::hosted_driver_image_fetch::wanted_by(self.current_tid) {
+            return status; // The call comes again once the image was read.
+        }
         self.native_driver_load_report.load_calls =
             self.native_driver_load_report.load_calls.saturating_add(1);
-        let status = self.nt_load_driver_inner(service_name_ustr);
         if self.pending_native_driver_wall_transfer.is_none() {
             self.native_driver_load_report.record_terminal(status);
         }
@@ -7025,6 +7028,11 @@ impl ExecNtHandler {
         if driver_launch::driver_id_by_name(&spec.driver_object_path).is_some() {
             return STATUS_IMAGE_ALREADY_LOADED;
         }
+        if let Err(status) = driver_launch::hosted_driver_image_fetch::admit(
+            self.current_tid, &spec.image_path,
+        ) {
+            return status;
+        }
 
         let Some(fs) = exec_fs() else {
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -7044,6 +7052,8 @@ impl ExecNtHandler {
             &spec.driver_object_path,
             caller,
         );
+        // The load copied what it needs before it entered the driver.
+        driver_launch::hosted_driver_image_fetch::discard(&spec.image_path);
         match driver_launch::PendingDriverOperation::try_load(load) {
             Ok(owner) => {
                 self.pending_native_driver_wall_transfer = Some(prepared.into_transfer(
@@ -19198,6 +19208,27 @@ impl ExecNtHandler {
         nt_status::NtStatus::PENDING.raw() as u32
     }
 
+    /// The driver of a device that is about to start may have to be read first. Everything else
+    /// about the device is checked by the start itself.
+    #[inline(never)]
+    unsafe fn pnp_admit_start_image(&self, instance: &str) -> Result<(), u32> {
+        if !matches!(Self::pnp_device_exists(instance), Ok(true))
+            || !matches!(
+                nt_pnp_manager::existing_device_start_disposition(
+                    driver_launch::hosted_pnp_device_state_for_instance(instance),
+                ),
+                nt_pnp_manager::ExistingDeviceStartDisposition::RequiresAction
+            )
+        {
+            return Ok(());
+        }
+        match live_config_existing_device_start_service(instance, SERVICE_DEMAND_START, false) {
+            Ok(spec) if driver_launch::driver_id_by_name(&spec.driver_object_path).is_none() =>
+                driver_launch::hosted_driver_image_fetch::admit(self.current_tid, &spec.image_path),
+            _ => Ok(()),
+        }
+    }
+
     #[inline(never)]
     unsafe fn pnp_control_start_device(&mut self, buffer: u64, buffer_len: usize) -> u32 {
         if self.pending_driver_start_entering || self.pending_driver_start_transfer.is_some() {
@@ -19210,6 +19241,9 @@ impl ExecNtHandler {
             Ok(instance) => instance,
             Err(status) => return status,
         };
+        if let Err(status) = self.pnp_admit_start_image(&instance) {
+            return status;
+        }
         let caller_pid = self.pm_pid_for_pi(self.pi).map(u64::from).unwrap_or(0);
         let caller_generation = self.hosted_process_generation(self.pi).unwrap_or(0);
         let request = match self.pnp_start_device_calls.begin_with_caller(

@@ -66,10 +66,23 @@ impl MountedSystemImageRead {
     pub(crate) fn new(name: &str) -> Result<Self, u32> {
         let name = nt_pe_loader::module_namespace::module_leaf(name).map_err(|_| INVALID)?;
         let path = make_path(&name, false)?;
-        Ok(Self {
+        Ok(Self::reading(name, path, false))
+    }
+
+    /// Read exactly the file at `path` of the boot volume.
+    pub(crate) fn at_path(path: &[u8]) -> Result<Self, u32> {
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(path.len()).map_err(|_| RESOURCES)?;
+        owned.extend_from_slice(path);
+        Ok(Self::reading(String::new(), owned, true))
+    }
+
+    /// `last_path` keeps a missing file from being looked for in the driver directory.
+    fn reading(name: String, path: Vec<u8>, last_path: bool) -> Self {
+        Self {
             name,
             path,
-            drivers_path: false,
+            drivers_path: last_path,
             device: 0,
             driver: 0,
             file: None,
@@ -78,7 +91,7 @@ impl MountedSystemImageRead {
             phase: Phase::Allocate,
             cancelled: false,
             cancel_sent: false,
-        })
+        }
     }
 
     pub(crate) unsafe fn request_cancel(&mut self) {
