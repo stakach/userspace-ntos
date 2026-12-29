@@ -74,6 +74,30 @@ pub fn failed_legacy_srb(
     Ok(failed)
 }
 
+/// What a provider reported for a command that did not succeed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScsiFailure {
+    pub operation: u8,
+    pub srb_status: u8,
+    pub scsi_status: u8,
+    /// Sense key, additional sense code and its qualifier, when the SRB says they are valid.
+    pub sense: Option<(u8, u8, u8)>,
+}
+
+/// The failure a completed SRB carries, or `None` when the command succeeded.
+pub fn scsi_failure(srb: &[u8], sense: &[u8]) -> Option<ScsiFailure> {
+    const STATUS_MASK: u8 = 0x3f;
+    const SUCCESS: u8 = 1;
+    const AUTOSENSE_VALID: u8 = 0x80;
+    let (srb_status, scsi_status, operation) = (*srb.get(3)?, *srb.get(4)?, *srb.get(0x48)?);
+    if srb_status & STATUS_MASK == SUCCESS { return None; }
+    let valid = srb_status & AUTOSENSE_VALID != 0 && sense.len() >= 14;
+    Some(ScsiFailure {
+        operation, srb_status, scsi_status,
+        sense: valid.then(|| (sense[2] & 0xf, sense[12], sense[13])),
+    })
+}
+
 /// Merge provider completion into the retained source SRB without importing its address-space
 /// pointers. Data and sense bytes are copied through their separately bounded allocations.
 pub fn merge_provider_legacy_srb(
@@ -477,6 +501,25 @@ mod tests {
             relation_generation: 5,
             provider_pdo: 0x1500,
         }
+    }
+
+    #[test]
+    fn a_failed_command_names_its_sense_only_when_the_srb_says_it_is_valid() {
+        let mut srb = [0u8; WDM_X64_LEGACY_SRB_SIZE];
+        let mut sense = [0u8; 18];
+        (sense[0], sense[2], sense[12], sense[13]) = (0xf0, 0x26, 0x28, 0x01);
+        srb[3] = 1;
+        assert_eq!(scsi_failure(&srb, &sense), None);
+        (srb[3], srb[4]) = (0x84, 2);
+        let failure = ScsiFailure {
+            operation: 0, srb_status: 0x84, scsi_status: 2, sense: Some((6, 0x28, 1)),
+        };
+        assert_eq!(scsi_failure(&srb, &sense), Some(failure));
+        assert_eq!(scsi_failure(&srb, &sense[..13]), Some(ScsiFailure { sense: None, ..failure }));
+        srb[3] = 0x04;
+        assert_eq!(scsi_failure(&srb, &sense),
+            Some(ScsiFailure { srb_status: 4, sense: None, ..failure }));
+        assert_eq!(scsi_failure(&srb[..8], &sense), None);
     }
 
     #[test]
