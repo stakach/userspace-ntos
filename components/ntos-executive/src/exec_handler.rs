@@ -218,6 +218,9 @@ mod hosted_file_set;
 
 #[path = "exec_file_acquisition.rs"]
 mod exec_file_acquisition;
+#[path = "exec_segmented_transfer.rs"]
+pub(crate) mod segmented_transfer;
+
 #[path = "exec_file_transfer.rs"]
 mod exec_file_transfer;
 #[path = "exec_file_mode.rs"]
@@ -12906,6 +12909,7 @@ impl ExecNtHandler {
                     output_va: args[8],
                     output_len: raw_output_len as u32,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: args[2],
                     apc_context: args[3],
@@ -13376,6 +13380,7 @@ impl ExecNtHandler {
                 output_va: buffer,
                 output_len: buffer_length,
                 output_offset: 0,
+                output_segments: None,
                 iosb_va: iosb,
                 apc_routine,
                 apc_context,
@@ -13451,6 +13456,7 @@ impl ExecNtHandler {
                 output_va: buffer,
                 output_len: buffer_length,
                 output_offset: 0,
+                output_segments: None,
                 iosb_va: iosb,
                 apc_routine,
                 apc_context,
@@ -13646,6 +13652,7 @@ impl ExecNtHandler {
                         output_va: 0,
                         output_len: 0,
                         output_offset: 0,
+                        output_segments: None,
                         iosb_va: iosb,
                         apc_routine,
                         apc_context,
@@ -13725,6 +13732,7 @@ impl ExecNtHandler {
                     output_va: 0,
                     output_len: 0,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine,
                     apc_context,
@@ -13870,6 +13878,7 @@ impl ExecNtHandler {
                 output_va: 0,
                 output_len: 0,
                 output_offset: 0,
+                output_segments: None,
                 iosb_va: iosb,
                 apc_routine: 0,
                 apc_context: 0,
@@ -27734,6 +27743,7 @@ impl ExecNtHandler {
                 output_va: 0,
                 output_len: 0,
                 output_offset: 0,
+                output_segments: None,
                 iosb_va,
                 apc_routine: 0,
                 apc_context: 0,
@@ -28400,6 +28410,7 @@ impl ExecNtHandler {
                     output_va,
                     output_len: output_capacity as u32,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -28524,6 +28535,7 @@ impl ExecNtHandler {
                     output_va: 0,
                     output_len: 0,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -28611,6 +28623,7 @@ impl ExecNtHandler {
                     output_va,
                     output_len: output_capacity as u32,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -28712,6 +28725,7 @@ impl ExecNtHandler {
                     output_va: 0,
                     output_len: 0,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -28859,6 +28873,7 @@ impl ExecNtHandler {
                     output_va,
                     output_len: output_capacity as u32,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -28960,6 +28975,7 @@ impl ExecNtHandler {
                     output_va: 0,
                     output_len: 0,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,
@@ -34297,6 +34313,7 @@ impl ExecNtHandler {
                             output_va: args[8],
                             output_len: raw_output_len as u32,
                             output_offset: 0,
+                            output_segments: None,
                             iosb_va: iosb,
                             apc_routine: args[2],
                             apc_context: args[3],
@@ -39888,9 +39905,8 @@ impl ExecNtHandler {
             // with the caller's actual bytes. Hosted drivers receive the full ULONG-sized buffer
             // through the banked component transport. Driver status + Information are returned
             // verbatim.
-            NativeService::NtWriteFile => unsafe {
+            NativeService::NtWriteFile | NativeService::NtWriteFileGather => unsafe {
                 let iosb = args[4];
-                let buffer = args[5];
                 let len = nt_ulong_arg(args[6]) as usize;
                 let byte_offset = args[7];
                 let key = args[8];
@@ -39938,6 +39954,14 @@ impl ExecNtHandler {
                     },
                     None => None,
                 };
+                let buffer = match self.transfer_buffer(
+                    ctx.service == NativeService::NtWriteFileGather, local_write_route.as_ref(),
+                    hosted_write_capture.as_ref().and_then(|capture| capture.as_ref().ok()),
+                    args[5], len,
+                ) {
+                    Ok(buffer) => buffer,
+                    Err(status) => return status,
+                };
                 let trace = NT_WRITE_FILE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 8;
                 let retained_parameters = match self.retained_file_transfer_parameters(
                     fh, hosted_write_capture.as_ref().and_then(|capture| capture.as_ref().ok())
@@ -39952,7 +39976,7 @@ impl ExecNtHandler {
                     if let Err(status) = self.probe_file_io_output(iosb, None) {
                         return status;
                     }
-                    if let Err(status) = exec_file_transfer::validate_transfer_input_extent(buffer, len, 1) {
+                    if let Err(status) = self.check_transfer_input(&buffer, len) {
                         return status;
                     }
                 }
@@ -40068,7 +40092,7 @@ impl ExecNtHandler {
                                                         }
                                                     }
                                                 };
-                                                if let Err(status) = self.process_memory_read_status(self.pi, buffer, &mut payload) {
+                                                if let Err(status) = self.read_transfer_input(&buffer, &mut payload) {
                                                     self.release_local_file_io_reference(route.file_object);
                                                     return status;
                                                 }
@@ -40178,7 +40202,7 @@ impl ExecNtHandler {
                                                 }
                                             }
                                         };
-                                        if let Err(status) = self.process_memory_read_status(self.pi, buffer, &mut payload) {
+                                        if let Err(status) = self.read_transfer_input(&buffer, &mut payload) {
                                             self.release_file_reference(file_id);
                                             return status;
                                         }
@@ -40258,6 +40282,7 @@ impl ExecNtHandler {
                         output_va: 0,
                         output_len: 0,
                         output_offset: 0,
+                        output_segments: None,
                         iosb_va: iosb,
                         apc_routine,
                         apc_context,
@@ -40445,10 +40470,9 @@ impl ExecNtHandler {
             // ApcContext=args[3], *IoStatusBlock=args[4], Buffer=args[5], Length=args[6],
             // ByteOffset=args[7], Key=args[8]. Route a typed pipe through npfs with output capacity
             // (not input bytes), then copy synchronous data back.
-            NativeService::NtReadFile => unsafe {
+            NativeService::NtReadFile | NativeService::NtReadFileScatter => unsafe {
                 let read_entered = diagnostic_time_100ns();
                 let iosb = args[4];
-                let buffer = args[5];
                 let len = nt_ulong_arg(args[6]) as usize;
                 let byte_offset = args[7];
                 let key = args[8];
@@ -40502,6 +40526,18 @@ impl ExecNtHandler {
                     },
                     None => None,
                 };
+                let buffer = match self.transfer_buffer(
+                    ctx.service == NativeService::NtReadFileScatter, local_read_route.as_ref(),
+                    hosted_read_capture.as_ref().and_then(|capture| capture.as_ref().ok()),
+                    args[5], len,
+                ) {
+                    Ok(buffer) => buffer,
+                    Err(status) => return status,
+                };
+                let output_segments = match self.retain_output_segments(&buffer) {
+                    Ok(segments) => segments,
+                    Err(status) => return status,
+                };
                 let retained_parameters = match self.retained_file_transfer_parameters(
                     fh, hosted_read_capture.as_ref().and_then(|capture| capture.as_ref().ok())
                         .map(|(capture, _)| capture.route),
@@ -40513,7 +40549,7 @@ impl ExecNtHandler {
                     if let Err(status) = self.probe_file_io_output(iosb, None) {
                         return status;
                     }
-                    if let Err(status) = self.probe_copy_output(self.pi, buffer, len as u64) {
+                    if let Err(status) = self.probe_transfer_output(&buffer, len) {
                         return status;
                     }
                 }
@@ -40849,8 +40885,8 @@ impl ExecNtHandler {
                                                         driver_status, completed, output.len(),
                                                     );
                                                     if copy_len != 0
-                                                        && self.xas_try_write_buf(
-                                                        buffer,
+                                                        && self.write_transfer_output(
+                                                        &buffer,
                                                         &output[..copy_len],
                                                     ) {
                                                         self.observe_completed_npfs_read(
@@ -40903,9 +40939,10 @@ impl ExecNtHandler {
                         busy: None,
                         badge: self.current_badge,
                         consumer_abandoned: false,
-                        output_va: buffer,
+                        output_va: args[5],
                         output_len: len as u32,
                         output_offset: 0,
+                        output_segments,
                         iosb_va: iosb,
                         apc_routine,
                         apc_context,
@@ -40952,8 +40989,10 @@ impl ExecNtHandler {
                     self.stage_terminal_local_buffered_io(
                         request_id, nt_io_abi::major::IRP_MJ_READ, file_object,
                         synchronous, event_obj_idx, apc_routine, apc_context, iosb,
-                        status, information, completion_port_suppressed, buffer, output_len,
+                        status, information, completion_port_suppressed, args[5], output_len,
                     );
+                    self.pending_file_io_transfer.as_mut()
+                        .expect("local read lost its delivery owner").output_segments = output_segments;
                 }
                 if routed
                     && status != STATUS_PENDING

@@ -26611,6 +26611,8 @@ fn build_nt_table() -> NativeServiceTable {
             ),
             (NativeService::NtWriteFile, 284),
             (NativeService::NtReadFile, 191),
+            (NativeService::NtReadFileScatter, 192),
+            (NativeService::NtWriteFileGather, 285),
             (
                 NativeService::NtQueryInformationFile,
                 SSN_NT_QUERY_INFORMATION_FILE as u32,

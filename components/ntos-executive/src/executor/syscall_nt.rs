@@ -668,7 +668,8 @@ pub(super) unsafe fn syscall_nt_route(
         crate::hot_service_cost_census::record_dispatch(
             service, res.status, elapsed_ticks, dispatch_serial_bytes);
         let requested_file_bytes = match service {
-            Some(nt_syscall::NativeService::NtReadFile | nt_syscall::NativeService::NtWriteFile)
+            Some(nt_syscall::NativeService::NtReadFile | nt_syscall::NativeService::NtWriteFile
+                | nt_syscall::NativeService::NtReadFileScatter | nt_syscall::NativeService::NtWriteFileGather)
                 if n > 6 => Some(argv[6] as u32 as u64),
             _ => None,
         };

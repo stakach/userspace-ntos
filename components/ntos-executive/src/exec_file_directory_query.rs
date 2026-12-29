@@ -137,6 +137,7 @@ impl ExecNtHandler {
                 output_va: output,
                 output_len: length as u32,
                 output_offset: 0,
+                output_segments: None,
                 iosb_va: iosb,
                 apc_routine,
                 apc_context,
