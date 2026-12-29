@@ -178,6 +178,21 @@ impl<P> IoManager<P> {
             .map(|row| row.pointer)
     }
 
+    /// The devices that hear of a shutdown for the registered file systems of local media.
+    pub fn file_systems_to_shut_down(&self) -> Result<Vec<DeviceId>, NtStatus> {
+        let mut devices = Vec::new();
+        devices
+            .try_reserve_exact(self.hosted_file_systems.rows.len())
+            .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+        for class in [FileSystemClass::Disk, FileSystemClass::CdRom, FileSystemClass::Tape] {
+            devices.extend(
+                self.registered_file_systems(class)
+                    .filter_map(|(device, _)| self.top_of_device_stack(device).ok()),
+            );
+        }
+        Ok(devices)
+    }
+
     pub fn file_system_registration_operations(&self) -> u64 {
         self.hosted_file_systems.operations
     }
@@ -284,6 +299,22 @@ mod tests {
         assert_eq!(io.device_reference_count(low), 1);
         assert_eq!(io.file_system_registration_operations(), 4);
         io.retire_hosted_device_pointer(registration).unwrap();
+    }
+
+    #[test]
+    fn local_file_systems_hear_of_a_shutdown_at_the_top_of_their_stacks() {
+        let (mut io, driver, domain) = setup();
+        let mut register = |address, device_type| {
+            let id = device(&mut io, driver, domain, address, device_type);
+            io.register_hosted_file_system(domain, address, false).unwrap();
+            id
+        };
+        let cd = register(0x1000, DeviceType::CD_ROM_FILE_SYSTEM);
+        register(0x2000, DeviceType::NETWORK_FILE_SYSTEM);
+        let disk = register(0x3000, DeviceType::DISK_FILE_SYSTEM);
+        let filter = device(&mut io, driver, domain, 0x4000, DeviceType::DISK_FILE_SYSTEM);
+        io.attach_device_to_stack(filter, disk).unwrap();
+        assert_eq!(io.file_systems_to_shut_down().unwrap(), [filter, cd]);
     }
 
     #[test]
