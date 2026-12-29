@@ -140,7 +140,7 @@ unsafe extern "win64" fn check_ea_buffer(list: *const u8, length: u32, error: *m
 }
 
 /// `BOOLEAN IoIsOperationSynchronous(PIRP)`.
-unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
+pub(super) unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
     let irp_flags = read_unaligned((irp + 0x10) as *const u32);
     let stack = read_unaligned((irp + 0xB8) as *const u64);
     let file = read_unaligned((stack + 0x30) as *const u64);

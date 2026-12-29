@@ -17,6 +17,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_file_lock.rs"),
     ),
     (
+        "hosted_driver_oplock",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_oplock.rs"),
+    ),
+    (
         "hosted_driver_fs_support",
         include_str!("../../../components/ntos-executive/src/hosted_driver_fs_support.rs"),
     ),
@@ -76,6 +80,12 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "FsRtlCheckOplock",
+    "FsRtlCurrentBatchOplock",
+    "FsRtlInitializeOplock",
+    "FsRtlOplockFsctrl",
+    "FsRtlOplockIsFastIoPossible",
+    "FsRtlUninitializeOplock",
     "CcCanIWrite",
     "CcFlushCache",
     "CcMdlReadComplete",

@@ -851,6 +851,8 @@ mod hosted_driver_requestor_session;
 mod hosted_driver_fsrtl_ecp;
 #[path = "hosted_driver_file_lock.rs"]
 mod hosted_driver_file_lock;
+#[path = "hosted_driver_oplock.rs"]
+mod hosted_driver_oplock;
 #[path = "hosted_driver_fsrtl_name.rs"]
 mod hosted_driver_fsrtl_name;
 #[path = "hosted_driver_fsrtl_notify.rs"]
@@ -39514,6 +39516,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_fsrtl_ecp::bind(reg);
     hosted_driver_fsrtl_context::bind(reg);
     hosted_driver_file_lock::bind(reg);
+    hosted_driver_oplock::bind(reg);
     hosted_driver_fs_support::bind(reg);
     hosted_driver_cache::bind(reg);
     hosted_driver_cache_mdl::bind(reg);
