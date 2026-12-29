@@ -7404,10 +7404,8 @@ mod tests {
         assert_eq!(request.target_domain_cookie, target.cookie);
         assert_eq!(request.provider_domain_id, provider.domain_id.raw());
         assert_eq!(request.provider_cookie, provider.cookie);
-        assert_eq!(
-            request.create_desired_access,
-            AccessMask::GENERIC_READ.bits()
-        );
+        // A driver is told the file's own rights, never a generic one.
+        assert_eq!(request.create_desired_access, 0x0012_0089);
         assert_eq!(request.create_share_access, ShareAccess::READ.bits());
         assert_eq!(request.create_disposition, 0);
         assert_eq!(request.create_options, 0);
