@@ -40,6 +40,7 @@ pub mod start_io_selection;
 pub mod start_io_native_transaction;
 pub mod device_power;
 pub mod power_irp_request;
+pub mod directory_listing;
 pub mod link_changes;
 pub mod lower_control_cancel;
 pub mod lower_control_turn;
@@ -3667,6 +3668,29 @@ mod tests {
         om.create_symbolic_link(&path("\\??\\Test0"), &path("\\Device\\Test0"))
             .unwrap();
         client
+    }
+
+    #[test]
+    fn a_directory_lists_its_drivers_and_devices() {
+        let mut om = IoManager::new(MockObjectPort::new());
+        setup_device(&mut om);
+        let driver = om
+            .create_driver(&path("\\FileSystem\\Fs"), Box::new(MockDriverBackend::new()))
+            .unwrap();
+        // A device without a name, and one a level deeper.
+        for name in [None, Some(path("\\Device\\Harddisk0\\DR0"))] {
+            om.create_device(driver, name.as_ref(), DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(), DeviceFlags::BUFFERED_IO, 0).unwrap();
+        }
+        let list = |om: &IoManager<MockObjectPort>, directory: &str| -> Vec<(alloc::string::String, &'static str)> {
+            om.directory_objects(&path(directory)).unwrap().into_iter()
+                .map(|(name, kind)| (alloc::string::String::from_utf16(name.as_units()).unwrap(), kind)).collect()
+        };
+        assert_eq!(list(&om, "\\Driver"), [("Test".into(), "Driver")]);
+        assert_eq!(list(&om, "\\FILESYSTEM"), [("Fs".into(), "Driver")]);
+        assert_eq!(list(&om, "\\Device"), [("Test0".into(), "Device")]);
+        assert_eq!(list(&om, "\\Device\\Harddisk0"), [("DR0".into(), "Device")]);
+        assert_eq!(list(&om, "\\"), []);
     }
 
     #[test]
