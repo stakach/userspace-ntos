@@ -1761,7 +1761,8 @@ def main():
                 if debug_ring is not None:
                     debug_ring.stop()
                     if (interaction is not None
-                            and interaction_failed(interaction, len(interaction_script.steps))):
+                            and interaction_failed(interaction, len(interaction_script.steps),
+                                                   end_missing=bool(awaited_end and not ended))):
                         save_guest_memory(GUEST_MEMORY, KEPT_GUEST_MEMORY)
                     GUEST_MEMORY.unlink(missing_ok=True)
             if args.trace_interrupts and INTERRUPT_TRACE.is_file():
