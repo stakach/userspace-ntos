@@ -298,6 +298,8 @@ mod cancellation_tests;
 #[cfg(test)]
 mod rename_tests;
 #[cfg(test)]
+mod subtree_tests;
+#[cfg(test)]
 mod write_time_tests;
 #[cfg(test)]
 pub(super) mod test_support;

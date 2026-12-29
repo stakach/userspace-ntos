@@ -1136,6 +1136,10 @@ fn install_root_pnp_fixture(hive: &mut Hive, fixture: GeneratedRootPnpFixture<'_
     }
 }
 
+/// Off when absent, as shipped.
+const LAST_KNOWN_GOOD_POLICY: &str =
+    r"ControlSet001\Control\Session Manager\Configuration Manager\LastKnownGood";
+
 fn build_hive_with_configuration(
     network_adapters: Vec<GeneratedNetworkAdapter>,
     display_mode: GeneratedDisplayMode,
@@ -1151,6 +1155,9 @@ fn build_hive_with_configuration(
         let manager = hive.create_key(r"ControlSet001\Control\Session Manager");
         hive.set_value(manager, "BootExecute", RegistryValueType::MultiSz,
             encode_multi_sz(&["file_acceptance"]));
+        // The accepted boot saves its control set, which the next boot's test finds.
+        let policy = hive.create_key(LAST_KNOWN_GOOD_POLICY);
+        hive.set_dword(policy, "Enabled", 1);
     }
     if profile == GeneratedHiveProfile::FontCleanup {
         let manager = hive.create_key(r"ControlSet001\Control\Session Manager");
@@ -1540,6 +1547,9 @@ mod tests {
             Some((RegistryValueType::MultiSz, encode_multi_sz(&["file_acceptance"]).as_slice())));
         assert!(hive.open_key(r"ControlSet001\Services\SourceIrpProbeTarget").is_none());
         assert!(hive.open_key(r"ControlSet001\Services\NtosMupProviderTest").is_none());
+        assert!(production.open_key(LAST_KNOWN_GOOD_POLICY).is_none());
+        let policy = hive.open_key(LAST_KNOWN_GOOD_POLICY).unwrap();
+        assert_eq!(hive.query_dword(policy, "Enabled"), Some(1));
     }
 
     #[test]

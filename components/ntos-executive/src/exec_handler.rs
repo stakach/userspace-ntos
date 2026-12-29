@@ -37945,7 +37945,7 @@ impl ExecNtHandler {
                 }
             }
             NativeService::NtInitializeRegistry => {
-                unsafe { registry_boot::nt_initialize_registry(args[0]) }
+                unsafe { self.nt_initialize_registry(args[0]) }
             }
             NativeService::NtSetDefaultLocale => {
                 self.nt_set_default_locale(nt_boolean_arg(args[0]), nt_ulong_arg(args[1]))
