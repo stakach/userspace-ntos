@@ -46,3 +46,10 @@ EXPORTS
     NtQueryDirectoryObject
     NtOpenSymbolicLinkObject
     NtQuerySymbolicLinkObject
+    NtApphelpCacheControl
+    NtSuspendProcess
+    NtResumeProcess
+    NtSuspendThread
+    RtlCreateProcessParameters
+    RtlDestroyProcessParameters
+    RtlCreateUserProcess

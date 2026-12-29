@@ -288,3 +288,28 @@ fn forged_expected_count_or_lifetime_cannot_consume_pending_admission() {
     assert!(pm.has_thread_suspend_control(tid));
     assert_eq!(pm.commit_thread_suspend_control(&plan), Ok(0));
 }
+
+#[test]
+fn a_process_is_suspended_thread_by_thread_without_the_ended_ones() {
+    let (mut pm, pid, first) = setup();
+    let ended = pm.create_thread(pid, 0x2000, 0, false).unwrap();
+    let last = pm.create_thread(pid, 0x3000, 0, false).unwrap();
+    let other = pm.create_process("other.exe", None, None);
+    pm.create_thread(other, 0x1000, 0, false).unwrap();
+    pm.exit_thread(ended, 0).unwrap();
+    assert_eq!(pm.next_thread_to_control(pid, None), Ok(Some(first)));
+    assert_eq!(pm.next_thread_to_control(pid, Some(first)), Ok(Some(last)));
+    assert_eq!(pm.next_thread_to_control(pid, Some(last)), Ok(None));
+}
+
+#[test]
+fn an_ending_process_is_not_suspended() {
+    let (mut pm, pid, _) = setup();
+    pm.terminate_process(pid, 0).unwrap();
+    let ending = Err(STATUS_PROCESS_IS_TERMINATING);
+    assert_eq!(pm.next_thread_to_control(pid, None), ending);
+    assert_eq!(
+        pm.next_thread_to_control(pid + 400, None),
+        Err(STATUS_INVALID_HANDLE)
+    );
+}

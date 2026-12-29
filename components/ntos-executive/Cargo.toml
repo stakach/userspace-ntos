@@ -120,6 +120,7 @@ nt-exe-image = { path = "../../crates/nt-exe-image" }
 nt-loader-trace = { path = "../../crates/nt-loader-trace" }
 nt-user-timer = { path = "../../crates/nt-user-timer" }
 nt-delay-execution = { path = "../../crates/nt-delay-execution" }
+nt-shim-cache = { path = "../../crates/nt-shim-cache" }
 nt-time = { path = "../../crates/nt-time" }
 nt-persistent-clock = { path = "../../crates/nt-persistent-clock" }
 nt-thread-start = { path = "../../crates/nt-thread-start" }

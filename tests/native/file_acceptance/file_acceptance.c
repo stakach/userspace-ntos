@@ -19,6 +19,9 @@ typedef struct {
     NTSTATUS ExitStatus; void *TebBaseAddress; CLIENT_ID ClientId; uintptr_t AffinityMask;
     int32_t Priority, BasePriority;
 } THREAD_BASIC_INFORMATION;
+typedef struct {
+    uint32_t Size; HANDLE Process, Thread; CLIENT_ID ClientId; uint64_t ImageInformation[8];
+} RTL_USER_PROCESS_INFORMATION;
 typedef NTSTATUS (*THREAD_START)(void *);
 #define IMPORT __declspec(dllimport)
 IMPORT NTSTATUS NtCreateFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
@@ -65,6 +68,16 @@ IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, u
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NtSuspendProcess(HANDLE);
+IMPORT NTSTATUS NtResumeProcess(HANDLE);
+IMPORT NTSTATUS NtSuspendThread(HANDLE, uint32_t *);
+IMPORT NTSTATUS RtlCreateProcessParameters(void **, UNICODE_STRING *, UNICODE_STRING *,
+                                           UNICODE_STRING *, UNICODE_STRING *, void *,
+                                           UNICODE_STRING *, UNICODE_STRING *, UNICODE_STRING *,
+                                           UNICODE_STRING *);
+IMPORT NTSTATUS RtlDestroyProcessParameters(void *);
+IMPORT NTSTATUS RtlCreateUserProcess(UNICODE_STRING *, uint32_t, void *, void *, void *, HANDLE,
+                                     uint8_t, HANDLE, HANDLE, RTL_USER_PROCESS_INFORMATION *);
 IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
@@ -72,6 +85,7 @@ IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
@@ -95,6 +109,8 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define BAD_CLASS ((NTSTATUS)0xc0000003u)
 #define BAD_LENGTH ((NTSTATUS)0xc0000004u)
 #define ACCESS_DENIED ((NTSTATUS)0xc0000022u)
+#define BAD_PARAMETER ((NTSTATUS)0xc000000du)
+#define NOT_FOUND ((NTSTATUS)0xc0000225u)
 #define NOT_DIRECTORY ((NTSTATUS)0xc0000103u)
 #define TIMEOUT ((NTSTATUS)0x102)
 #define SENTINEL ((uintptr_t)0xababababababababu)
@@ -1162,6 +1178,84 @@ static void priority_case(void)
     ++completed;
 }
 
+/* NtApphelpCacheControl: SMSS runs this image as Local System, so it may add images. */
+static NTSTATUS shim_cache(uint32_t service, UNICODE_STRING *image, HANDLE file)
+{
+    struct { UNICODE_STRING Image; HANDLE File; } lookup;
+    lookup.Image = *image; lookup.File = file;
+    return NtApphelpCacheControl(service, &lookup);
+}
+
+static void shim_cache_case(void)
+{
+    const HANDLE no_file = (HANDLE)(intptr_t)-1;
+    uint16_t units[64], upper_units[64]; HANDLE file = 0; IO_STATUS_BLOCK iosb;
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\ntdll.dll", units);
+    UNICODE_STRING upper = string("\\SYSTEMROOT\\SYSTEM32\\NTDLL.DLL", upper_units);
+    UNICODE_STRING nothing = image;
+    OBJECT_ATTRIBUTES image_attrs = attributes(0, &image);
+    nothing.Length = 0;
+    status("shim-open", NtOpenFile(&file, 0x81 | SYNC, &image_attrs, &iosb, 7,
+           NON_DIRECTORY | SYNC_NONALERT), SUCCESS);
+    status("shim-no-data", NtApphelpCacheControl(0, 0), BAD_PARAMETER);
+    status("shim-no-name", shim_cache(0, &nothing, no_file), BAD_PARAMETER);
+    status("shim-bad-service", shim_cache(999, &image, no_file), BAD_PARAMETER);
+    status("shim-flush", NtApphelpCacheControl(3, 0), SUCCESS);
+    status("shim-unknown", shim_cache(0, &image, no_file), NOT_FOUND);
+    /* An image that was added without a file does not match one. */
+    status("shim-add-name", shim_cache(2, &image, no_file), SUCCESS);
+    status("shim-find-name", shim_cache(0, &upper, no_file), SUCCESS);
+    status("shim-other-file", shim_cache(0, &image, file), NOT_FOUND);
+    status("shim-dropped", shim_cache(0, &image, no_file), NOT_FOUND);
+    status("shim-add-file", shim_cache(2, &image, file), SUCCESS);
+    status("shim-find-file", shim_cache(0, &upper, file), SUCCESS);
+    /* The registry keeps it over a flush. */
+    status("shim-write", NtApphelpCacheControl(0x101, 0), SUCCESS);
+    status("shim-flush-again", NtApphelpCacheControl(3, 0), SUCCESS);
+    status("shim-flushed", shim_cache(0, &image, no_file), NOT_FOUND);
+    status("shim-read", NtApphelpCacheControl(0x100, 0), SUCCESS);
+    status("shim-read-back", shim_cache(0, &image, file), SUCCESS);
+    status("shim-dump", NtApphelpCacheControl(4, 0), SUCCESS);
+    status("shim-bad-file", shim_cache(0, &image, 0), NOT_FOUND);
+    status("shim-add-again", shim_cache(2, &image, file), SUCCESS);
+    status("shim-remove", shim_cache(1, &upper, no_file), SUCCESS);
+    status("shim-removed", shim_cache(1, &image, no_file), NOT_FOUND);
+    status("shim-write-empty", NtApphelpCacheControl(0x101, 0), SUCCESS);
+    status("shim-close", NtClose(file), SUCCESS);
+    ++completed;
+}
+
+/* The child is this image. Its only thread starts suspended and never runs. */
+static void process_suspend_case(void)
+{
+    uint16_t units[64]; void *parameters = 0; uint32_t previous = 0; HANDLE query_only = 0;
+    RTL_USER_PROCESS_INFORMATION child = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\file_acceptance.exe", units);
+    child.Size = sizeof(child);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        created = RtlCreateUserProcess(&image, 0x40, parameters, 0, 0, 0, 0, 0, 0, &child);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("child-create", created, SUCCESS);
+    status("child-suspend", NtSuspendProcess(child.Process), SUCCESS);
+    status("child-suspend-again", NtSuspendProcess(child.Process), SUCCESS);
+    status("child-resume", NtResumeProcess(child.Process), SUCCESS);
+    status("child-thread", NtSuspendThread(child.Thread, &previous), SUCCESS);
+    eq("child-thread", "previous", previous, 2);
+    status("child-query-handle", NtDuplicateObject(CURRENT_PROCESS, child.Process, CURRENT_PROCESS,
+           &query_only, 0x400, 0, 0), SUCCESS);
+    status("child-no-access", NtSuspendProcess(query_only), (NTSTATUS)0xc0000022u);
+    status("child-resume-no-access", NtResumeProcess(query_only), (NTSTATUS)0xc0000022u);
+    status("child-no-handle", NtSuspendProcess(0), (NTSTATUS)0xc0000008u);
+    status("child-end", NtTerminateProcess(child.Process, SUCCESS), SUCCESS);
+    status("child-wait", NtWaitForSingleObject(child.Process, 0, 0), SUCCESS);
+    status("child-ended", NtSuspendProcess(child.Process), (NTSTATUS)0xc000010au);
+    status("child-resume-ended", NtResumeProcess(child.Process), (NTSTATUS)0xc000010au);
+    (void)NtClose(query_only); (void)NtClose(child.Thread); (void)NtClose(child.Process);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1252,7 +1346,9 @@ void NtProcessStartup(void *peb)
     directory_watch_case();
     drive_letter_case();
     priority_case();
-    eq("PASS", "cases", completed, 30);
+    shim_cache_case();
+    process_suspend_case();
+    eq("PASS", "cases", completed, 32);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

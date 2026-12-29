@@ -110,6 +110,15 @@ pub struct PendingObjectNameQuery {
     pub return_length_va: u64,
 }
 
+/// `NtApphelpCacheControl` waits for the size and write time of an image that a driver serves.
+/// The delivery owner answers it like an [`PendingObjectNameQuery`]; the image's name waits with
+/// the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingShimCacheQuery {
+    /// Whether the image is added, instead of looked up.
+    pub update: bool,
+}
+
 /// A security request on a File whose driver pended the IRP. The driver's status is not the
 /// caller's and there is no IO_STATUS_BLOCK, so the delivery owner forms the answer itself and
 /// then settles the row as [`PendingFileIoOperation::OwnedInline`].
@@ -203,6 +212,7 @@ pub enum PendingFileIoOperation {
     SetFileName(PendingSetFileNameOperation),
     AttributeQuery(PendingFileAttributeQuery),
     ObjectNameQuery(PendingObjectNameQuery),
+    ShimCacheQuery(PendingShimCacheQuery),
     Security(PendingSecurityRequest),
     LocalByteLock(PendingLocalByteLock),
     LocalDirectoryNotify(PendingLocalDirectoryNotify),
@@ -331,6 +341,7 @@ impl PendingFileIo {
                 Operation::Transfer
                 | Operation::Create(_)
                 | Operation::ObjectNameQuery(_)
+                | Operation::ShimCacheQuery(_)
                 | Operation::Security(_) => true,
                 Operation::AttributeQuery(query) => query.inline_terminal.is_none(),
                 _ => false,
@@ -858,7 +869,9 @@ impl PendingFileIoTable {
                     && operation.information == 0
                     && pending.iosb_va != 0
             }
-            PendingFileIoOperation::ObjectNameQuery(_) | PendingFileIoOperation::Security(_) => {
+            PendingFileIoOperation::ObjectNameQuery(_)
+            | PendingFileIoOperation::ShimCacheQuery(_)
+            | PendingFileIoOperation::Security(_) => {
                 pending.major == match pending.operation {
                     PendingFileIoOperation::Security(request) => request.major(),
                     _ => nt_io_abi::major::IRP_MJ_QUERY_INFORMATION,
@@ -1360,7 +1373,9 @@ impl PendingFileIoTable {
         let pending = self.get_exact(identity)?;
         if pending.irp_id != irp_id
             || !matches!(pending.operation,
-                PendingFileIoOperation::ObjectNameQuery(_) | PendingFileIoOperation::Security(_))
+                PendingFileIoOperation::ObjectNameQuery(_)
+                    | PendingFileIoOperation::ShimCacheQuery(_)
+                    | PendingFileIoOperation::Security(_))
             || pending.delivery_state != 0
             || status == nt_status::NtStatus::PENDING.raw() as u32
             || self.apc_owned_slot(identity.slot)
