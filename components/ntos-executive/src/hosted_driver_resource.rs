@@ -137,7 +137,7 @@ extern "win64" fn delete(resource: u64) -> i32 {
 }
 
 /// `BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE, BOOLEAN Wait)`.
-extern "win64" fn acquire_exclusive(resource: u64, wait: u8) -> u8 {
+pub(super) extern "win64" fn acquire_exclusive(resource: u64, wait: u8) -> u8 {
     acquire(resource, Request::Exclusive, wait)
 }
 

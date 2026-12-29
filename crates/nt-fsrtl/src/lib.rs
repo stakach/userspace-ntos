@@ -10,8 +10,8 @@
 extern crate std;
 
 pub mod byte_range;
-pub mod copy_read;
 pub mod ecp;
+pub mod fast_io;
 pub mod file_lock;
 pub mod file_name;
 pub mod filter_context;

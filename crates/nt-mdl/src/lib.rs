@@ -49,6 +49,12 @@ pub const MDL_OFF_BYTE_OFFSET: u64 = 44;
 /// [`pfn`]; its capacity is fixed by the MDL's own `Size` field.
 pub const MDL_SIZE: usize = 48;
 
+/// `MmSizeOfMdl`: the bytes of an MDL and its page numbers for any buffer.
+pub const fn size_of_mdl(base: u64, length: u64) -> u64 {
+    let pages = (base % 0x1000 + length % 0x1000).div_ceil(0x1000) + length / 0x1000;
+    MDL_SIZE as u64 + pages * 8
+}
+
 /// Bytes needed for the public MDL header and one PFN slot per spanned page.
 /// `MDL.Size` is a signed 16-bit field; reject layouts it cannot describe.
 pub fn mdl_allocation_size(virtual_address: u64, length: u32) -> Option<u16> {

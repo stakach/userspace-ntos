@@ -531,3 +531,163 @@ fn threads_share_a_small_cache_without_losing_a_byte() {
     assert!(disk.most_views <= 4);
     assert_eq!((disk.views, disk.closed.len()), (0, 2));
 }
+
+#[test]
+fn zeros_reach_the_file_and_stop_at_its_end() {
+    let file = contents(2 * VIEW + 100);
+    let cache = cache(file.clone(), 8);
+    assert_eq!(
+        cache.zero(STREAM, 10, VIEW as u64 + 20, true, false),
+        Ok(true)
+    );
+    let got = read(&cache, 0, file.len());
+    assert!(got[..10] == file[..10] && got[VIEW + 20..] == file[VIEW + 20..]);
+    assert!(got[10..VIEW + 20].iter().all(|byte| *byte == 0));
+    // Beyond the end there is nothing to clear.
+    assert_eq!(
+        cache.zero(STREAM, 2 * VIEW as u64 + 50, u64::MAX, true, true),
+        Ok(true)
+    );
+    let disk = cache.host.disk();
+    assert!(disk.files[&FILE][2 * VIEW + 50..2 * VIEW + 100]
+        .iter()
+        .all(|byte| *byte == 0));
+    assert!(disk.files[&FILE][2 * VIEW..2 * VIEW + 50] == file[2 * VIEW..2 * VIEW + 50]);
+}
+
+fn bytes(piece: &Piece) -> &[u8] {
+    unsafe { core::slice::from_raw_parts(piece.data, piece.length as usize) }
+}
+
+#[test]
+fn a_range_is_read_in_place_and_stays_until_it_is_given_back() {
+    let file = contents(6 * VIEW);
+    let cache = cache(file.clone(), 8);
+    let pieces = cache.pieces_to_read(STREAM, VIEW as u64 - 7, 20).unwrap();
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(bytes(&pieces[0]), &file[VIEW - 7..VIEW]);
+    assert_eq!(bytes(&pieces[1]), &file[VIEW..VIEW + 13]);
+    // More data than the cache holds goes through; the pieces keep their views.
+    for _ in 0..3 {
+        assert!(read(&cache, 0, file.len()) == file);
+    }
+    assert_eq!(bytes(&pieces[0]), &file[VIEW - 7..VIEW]);
+    assert_eq!(
+        cache.release(STREAM, pieces.iter().copied(), false, false),
+        Ok(())
+    );
+    assert_eq!(cache.host.disk().writes, []);
+}
+
+#[test]
+fn a_read_in_place_ends_with_the_file() {
+    let cache = cache(contents(PAGE + 5), 8);
+    let pieces = cache.pieces_to_read(STREAM, PAGE as u64, 4096).unwrap();
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].length, 5);
+    cache
+        .release(STREAM, pieces.iter().copied(), false, false)
+        .unwrap();
+    assert_eq!(
+        cache.pieces_to_read(STREAM, PAGE as u64 + 5, 9),
+        Ok(Vec::new())
+    );
+}
+
+#[test]
+fn a_range_filled_in_place_is_written_once_it_is_given_back() {
+    let file = contents(3 * PAGE);
+    let cache = cache(file.clone(), 8);
+    let offset = PAGE as u64 - 3;
+    let pieces = cache
+        .pieces_to_write(STREAM, offset, PAGE as u32 + 6)
+        .unwrap();
+    assert_eq!(pieces.len(), 1);
+    unsafe { pieces[0].data.write_bytes(0x5A, PAGE + 6) };
+    assert_eq!(cache.host.disk().writes, []);
+    assert_eq!(
+        cache.release(STREAM, pieces.iter().copied(), true, true),
+        Ok(())
+    );
+    let disk = cache.host.disk();
+    let now = &disk.files[&FILE];
+    assert!(now[..PAGE - 3] == file[..PAGE - 3] && now[2 * PAGE + 3..] == file[2 * PAGE + 3..]);
+    assert!(now[PAGE - 3..2 * PAGE + 3].iter().all(|byte| *byte == 0x5A));
+}
+
+#[test]
+fn data_in_place_takes_at_most_a_quarter_of_the_views() {
+    let cache = cache(contents(6 * VIEW), 8);
+    let too_much = cache.pieces_to_read(STREAM, 0, 2 * VIEW as u32 + 1);
+    assert_eq!(too_much, Err(STATUS_INSUFFICIENT_RESOURCES));
+    let first = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
+    let second = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
+    assert_eq!(
+        cache.pieces_to_read(STREAM, 0, 1),
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    );
+    cache
+        .release(STREAM, first.iter().copied(), false, false)
+        .unwrap();
+    cache
+        .release(STREAM, second.iter().copied(), false, false)
+        .unwrap();
+    assert_eq!(
+        cache
+            .pieces_to_read(STREAM, 0, 1)
+            .map(|pieces| pieces.len()),
+        Ok(1)
+    );
+}
+
+#[test]
+fn a_failed_read_in_place_leaves_nothing_held() {
+    let cache = cache(contents(6 * VIEW), 8);
+    read(&cache, 0, 10);
+    cache.host.disk().fail_reads = true;
+    assert_eq!(
+        cache.pieces_to_read(STREAM, VIEW as u64 - 1, 2),
+        Err(FAILED)
+    );
+    cache.host.disk().fail_reads = false;
+    let pieces = cache.pieces_to_read(STREAM, 0, 2 * VIEW as u32).unwrap();
+    cache
+        .release(STREAM, pieces.iter().copied(), false, false)
+        .unwrap();
+    assert!(cache.close(STREAM, FILE, None, None));
+    assert_eq!(cache.host.disk().views, 0);
+}
+
+#[test]
+fn a_write_in_place_must_lie_inside_the_file() {
+    let cache = cache(contents(PAGE), 8);
+    assert_eq!(
+        cache.pieces_to_write(STREAM, 0, PAGE as u32 + 1),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+}
+
+#[test]
+fn whole_pages_filled_in_place_are_not_read_first() {
+    let cache = cache(contents(3 * PAGE), 8);
+    let pieces = cache
+        .pieces_to_write(STREAM, PAGE as u64, 2 * PAGE as u32)
+        .unwrap();
+    assert_eq!(cache.host.disk().reads, []);
+    assert!(bytes(&pieces[0]).iter().all(|byte| *byte == 0));
+    cache
+        .release(STREAM, pieces.iter().copied(), true, false)
+        .unwrap();
+    assert!(read(&cache, PAGE, PAGE).iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn a_stream_without_a_cache_map_has_no_data_in_place() {
+    let cache = cache(contents(PAGE), 8);
+    let refused = Err(STATUS_INVALID_PARAMETER);
+    assert_eq!(cache.pieces_to_read(STREAM + 8, 0, 1), refused);
+    assert_eq!(
+        cache.zero(STREAM + 8, 0, 1, true, false),
+        Err(STATUS_INVALID_PARAMETER)
+    );
+}

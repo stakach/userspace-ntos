@@ -137,13 +137,55 @@ fn a_failed_device_ends_the_search_and_a_failed_block_does_not() {
 }
 
 #[test]
-fn a_recognizer_whose_driver_does_not_mount_leaves_the_volume_unrecognized() {
+fn a_recognizer_loads_its_driver_which_then_mounts_the_volume() {
+    let mut f = Fixture::new();
+    let volume = f.device(DeviceType::DISK);
+    let recognizer = f.file_system(0x1000, DeviceType::DISK_FILE_SYSTEM);
+    let waiter = f.mounts.join(volume).unwrap();
+    let question = f.ask().unwrap();
+    assert_eq!(question.request, MountRequest::Mount);
+    f.mounts.answered(&question, NtStatus::FS_DRIVER_REQUIRED);
+
+    let load = f.ask().unwrap();
+    assert_eq!(load.request, MountRequest::LoadFileSystem);
+    assert_eq!(load.file_system.device_id(), recognizer);
+    assert_eq!(f.ask(), None, "nobody is asked while the driver loads");
+    let driver = f.file_system(0x2000, DeviceType::DISK_FILE_SYSTEM);
+    f.io.unregister_hosted_file_system(f.domain, 0x1000).unwrap();
+    f.mounts.answered(&load, NtStatus::SUCCESS);
+
+    let question = f.ask().unwrap();
+    assert_eq!(question.request, MountRequest::Mount);
+    assert_eq!(question.file_system.device_id(), driver);
+    f.mounts.answered(&question, NtStatus::SUCCESS);
+    assert_eq!(f.mounts.answer(&waiter), Some(Ok(())));
+}
+
+#[test]
+fn a_recognizer_that_cannot_load_its_driver_leaves_the_volume_unrecognized() {
+    for status in [NtStatus::SUCCESS, NtStatus::NO_SUCH_DEVICE] {
+        let mut f = Fixture::new();
+        let volume = f.device(DeviceType::DISK);
+        f.file_system(0x1000, DeviceType::DISK_FILE_SYSTEM);
+        let waiter = f.mounts.join(volume).unwrap();
+        let question = f.ask().unwrap();
+        f.mounts.answered(&question, NtStatus::FS_DRIVER_REQUIRED);
+        let load = f.ask().unwrap();
+        f.mounts.answered(&load, status);
+        assert_eq!(f.ask(), None, "the same recognizer is not asked twice");
+        assert_eq!(f.mounts.answer(&waiter), Some(Err(REFUSED)));
+    }
+}
+
+#[test]
+fn a_recognizer_that_went_away_loads_nothing() {
     let mut f = Fixture::new();
     let volume = f.device(DeviceType::DISK);
     f.file_system(0x1000, DeviceType::DISK_FILE_SYSTEM);
     let waiter = f.mounts.join(volume).unwrap();
     let question = f.ask().unwrap();
     f.mounts.answered(&question, NtStatus::FS_DRIVER_REQUIRED);
+    f.io.unregister_hosted_file_system(f.domain, 0x1000).unwrap();
     assert_eq!(f.ask(), None);
     assert_eq!(f.mounts.answer(&waiter), Some(Err(REFUSED)));
 }

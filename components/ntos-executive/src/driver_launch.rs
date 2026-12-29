@@ -814,6 +814,10 @@ mod hosted_driver_device_enumeration;
 mod hosted_driver_fs_support;
 #[path = "hosted_driver_cache.rs"]
 mod hosted_driver_cache;
+#[path = "hosted_driver_cache_mdl.rs"]
+mod hosted_driver_cache_mdl;
+#[path = "hosted_driver_fast_io.rs"]
+mod hosted_driver_fast_io;
 #[path = "hosted_driver_file_request.rs"]
 mod hosted_driver_file_request;
 #[path = "hosted_driver_stream_file.rs"]
@@ -39529,6 +39533,8 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_file_lock::bind(reg);
     hosted_driver_fs_support::bind(reg);
     hosted_driver_cache::bind(reg);
+    hosted_driver_cache_mdl::bind(reg);
+    hosted_driver_fast_io::bind(reg);
     reg.bind(
         "IoBuildAsynchronousFsdRequest",
         hosted_synchronous_fsd_request::build_asynchronous as *const () as usize as u64,
