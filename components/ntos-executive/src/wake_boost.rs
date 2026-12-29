@@ -8,6 +8,8 @@ use nt_process::{BoostWatch, ThreadId, ThreadState, WakeBoost};
 
 /// `EVENT_INCREMENT`, `SEMAPHORE_INCREMENT` and `MUTANT_INCREMENT`.
 pub(crate) const DISPATCHER_INCREMENT: u8 = 1;
+/// `THREAD_ALERT_INCREMENT`.
+const ALERT_INCREMENT: u8 = 2;
 /// `IO_NO_INCREMENT`: timers, time-outs and ended processes and threads.
 pub(crate) const NO_INCREMENT: u8 = 0;
 
@@ -40,6 +42,19 @@ pub(crate) unsafe fn apply(handler: &mut ExecNtHandler, tid: u64, boost: WakeBoo
         let _durable = allocator::enter_durable();
         watch().watch(id, monotonic_time_100ns());
     }
+}
+
+/// An alert ended the wait of `tid`.
+pub(crate) unsafe fn apply_alert(handler: &mut ExecNtHandler, tid: u64) {
+    apply(handler, tid, WakeBoost::Increment(ALERT_INCREMENT));
+}
+
+/// The port wait of `tid` ended. A message, reply or connection releases the port's or the
+/// thread's semaphore; a time-out or failure releases nothing.
+pub(crate) unsafe fn apply_lpc(handler: &mut ExecNtHandler, tid: u64, status: u32) {
+    let released = status == nt_syscall::STATUS_SUCCESS;
+    let increment = if released { DISPATCHER_INCREMENT } else { NO_INCREMENT };
+    apply(handler, tid, WakeBoost::Increment(increment));
 }
 
 /// A request of `tid` completed with `increment`. Its APC boosts a thread that waits, for the

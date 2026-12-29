@@ -129,6 +129,7 @@ pub(crate) unsafe fn complete(handler: &mut ExecNtHandler, caller: Binding) -> T
         return TimerReturn::Status(0);
     };
     let Interruption::Apc(logical, mut apc) = interruption else {
+        crate::wake_boost::apply_alert(handler, caller.tid);
         return TimerReturn::Status(crate::exec_handler::STATUS_ALERTED);
     };
     let installed =
