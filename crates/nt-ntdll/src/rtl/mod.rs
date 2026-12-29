@@ -56,6 +56,7 @@ pub mod resource_module;
 pub mod prefix;
 pub mod private_object_security;
 pub mod privilege;
+pub mod privilege_removal;
 pub mod process_launch;
 pub mod process_params;
 pub mod propvariant;

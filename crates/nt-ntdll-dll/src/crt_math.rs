@@ -32,3 +32,28 @@ pub extern "C" fn sqrt(value: f64) -> f64 {
 pub extern "C" fn tan(value: f64) -> f64 {
     libm::tan(value)
 }
+
+#[export_name = "sin"]
+pub extern "C" fn sin(value: f64) -> f64 {
+    libm::sin(value)
+}
+
+#[export_name = "cos"]
+pub extern "C" fn cos(value: f64) -> f64 {
+    libm::cos(value)
+}
+
+#[export_name = "fabs"]
+pub extern "C" fn fabs(value: f64) -> f64 {
+    libm::fabs(value)
+}
+
+#[export_name = "floor"]
+pub extern "C" fn floor(value: f64) -> f64 {
+    libm::floor(value)
+}
+
+#[export_name = "ceil"]
+pub extern "C" fn ceil(value: f64) -> f64 {
+    libm::ceil(value)
+}

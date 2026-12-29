@@ -8585,52 +8585,6 @@ pub extern "C" fn iswctype(c: u32, mask: u16) -> i32 {
     i32::from(nt_ntdll::crt::wide_ctype(c, mask))
 }
 
-/// `sin(double) -> double`. Minimal Taylor/CORDIC-free reduction — the Win32 boot path uses these
-/// only in cosmetic float paths; a real range-reduced Taylor series is accurate for the small
-/// arguments seen. (No libm in `no_std`.)
-#[export_name = "sin"]
-pub extern "C" fn sin(x: f64) -> f64 {
-    poly_sin(reduce_pi(x))
-}
-
-/// `cos(double) -> double`.
-#[export_name = "cos"]
-pub extern "C" fn cos(x: f64) -> f64 {
-    poly_sin(reduce_pi(x + core::f64::consts::FRAC_PI_2))
-}
-
-/// `fabs(double) -> double`.
-#[export_name = "fabs"]
-pub extern "C" fn fabs(x: f64) -> f64 {
-    if x < 0.0 {
-        -x
-    } else {
-        x
-    }
-}
-
-/// `floor(double) -> double`.
-#[export_name = "floor"]
-pub extern "C" fn floor(x: f64) -> f64 {
-    let t = x as i64 as f64;
-    if t > x {
-        t - 1.0
-    } else {
-        t
-    }
-}
-
-/// `ceil(double) -> double`.
-#[export_name = "ceil"]
-pub extern "C" fn ceil(x: f64) -> f64 {
-    let t = x as i64 as f64;
-    if t < x {
-        t + 1.0
-    } else {
-        t
-    }
-}
-
 /// `_lfind(const void* key, const void* base, unsigned int* num, unsigned int width, cmp) -> void*`.
 ///
 /// # Safety
@@ -8686,26 +8640,6 @@ pub unsafe extern "C" fn local_unwind(frame: *mut c_void, target: *mut c_void) {
 #[export_name = "VerSetConditionMask"]
 pub extern "C" fn ver_set_condition_mask(mask: u64, type_bit_mask: u32, condition: u8) -> u64 {
     rtl::status::version_condition_set(mask, type_bit_mask, condition)
-}
-
-// ---- math helpers for sin/cos (no libm) ----------------------------------------------------------
-fn reduce_pi(x: f64) -> f64 {
-    // reduce to [-pi, pi] WITHOUT the `%` operator (which lowers to a libm `fmod` call, absent in
-    // no_std): subtract k*2pi where k = round(x / 2pi), computed via integer truncation.
-    let two_pi = 2.0 * core::f64::consts::PI;
-    let k = (x / two_pi + if x >= 0.0 { 0.5 } else { -0.5 }) as i64 as f64;
-    let mut r = x - k * two_pi;
-    if r > core::f64::consts::PI {
-        r -= two_pi;
-    } else if r < -core::f64::consts::PI {
-        r += two_pi;
-    }
-    r
-}
-fn poly_sin(x: f64) -> f64 {
-    // 7th-order Taylor, accurate on [-pi,pi] to ~1e-4.
-    let x2 = x * x;
-    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0)))
 }
 
 /// Count bytes up to `n` or a NUL (whichever first).
@@ -29290,11 +29224,11 @@ pub unsafe extern "C" fn export_anchor() {
         iswspace as *const () as usize,
         iswxdigit as *const () as usize,
         iswctype as *const () as usize,
-        sin as *const () as usize,
-        cos as *const () as usize,
-        fabs as *const () as usize,
-        floor as *const () as usize,
-        ceil as *const () as usize,
+        crate::crt_math::sin as *const () as usize,
+        crate::crt_math::cos as *const () as usize,
+        crate::crt_math::fabs as *const () as usize,
+        crate::crt_math::floor as *const () as usize,
+        crate::crt_math::ceil as *const () as usize,
         lfind as *const () as usize,
         crate::crt_sort::bsearch as *const () as usize,
         crate::crt_sort::qsort as *const () as usize,
