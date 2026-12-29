@@ -23,6 +23,7 @@ PARTITION_TYPE = 0x07
 PROOF_FILE = "proof.txt"
 PROOF_TEXT = "This line was read from the second disk"
 PROOF_FILE_SIZE = len(PROOF_TEXT) + len("\r\n")
+DRIVE_EVENTS = ("ide_atapi_cmd_packet", "ide_atapi_cmd_error", "ahci_reset_port")
 # The disc that replaces the first one while the guest runs.
 SECOND_DISC_FILE = "changed.txt"
 SECOND_DISC_TEXT = "This line was read after the disc was changed"
@@ -101,7 +102,10 @@ def qemu_arguments(path):
     """Attach it behind the boot disk on the controller that `run_specs.sh` names."""
     if Path(path).suffix == ".iso":
         return ["-drive", f"format=raw,file={path},if=none,id=datadisk,media=cdrom,readonly=on",
-                "-device", f"ide-cd,drive=datadisk,bus=ahci0.1,id={DISC_DRIVE}"]
+                "-device", f"ide-cd,drive=datadisk,bus=ahci0.1,id={DISC_DRIVE}",
+                # What the drive is asked and what it refuses, in QEMU's log with the time.
+                "-msg", "timestamp=on",
+                *(part for event in DRIVE_EVENTS for part in ("-trace", event))]
     return ["-drive", f"format=raw,file={path},if=none,id=datadisk",
             "-device", "ide-hd,drive=datadisk,bus=ahci0.1"]
 

@@ -28,7 +28,7 @@ class NtfsVolumeTests(unittest.TestCase):
         self.assertIn("ide-hd,drive=datadisk,bus=ahci0.1", qemu_arguments("x.img"))
 
     def test_a_disc_is_in_a_drive_that_cannot_write(self):
-        drive, device = qemu_arguments("x.iso")[1::2]
+        drive, device = qemu_arguments("x.iso")[1:4:2]
         self.assertIn("media=cdrom,readonly=on", drive)
         self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1,id=discdrive")
 

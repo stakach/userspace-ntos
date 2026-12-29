@@ -46,7 +46,9 @@ class DiscChangeTests(unittest.TestCase):
         self.assertEqual((changed, sent, runner.failures), ([SECOND_DISC], [], 0))
 
     def test_qemu_is_asked_to_change_the_drive_the_guest_has(self):
-        self.assertTrue(qemu_arguments("x.iso")[-1].endswith(f",id={DISC_DRIVE}"))
+        self.assertIn(f",id={DISC_DRIVE}", qemu_arguments("x.iso")[3])
+        self.assertIn("ide_atapi_cmd_error", qemu_arguments("x.iso"))
+        self.assertNotIn("-trace", qemu_arguments("x.img"))
         requests = []
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             path = Path(directory) / "qmp"
