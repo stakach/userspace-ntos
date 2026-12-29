@@ -78,8 +78,13 @@ class ExfatVolumeTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<H", entries, 2)[0], set_checksum(entries))
         self.assertEqual(name_hash("abc"), name_hash("ABC"))
 
-    def test_the_profile_adds_a_write_to_the_ntfs_steps(self):
-        steps = json.loads(SCRIPT.read_text())["steps"]
+    def test_the_profile_adds_a_write_and_a_power_off_to_the_ntfs_steps(self):
+        # exfat.sys keeps directory entries in memory until it is told to shut down.
+        script = json.loads(SCRIPT.read_text())
+        power_off = json.loads(DEFAULT_SCRIPT.with_name("kvm_power_off_interaction_steps.json").read_text())
+        self.assertEqual((script["end"], script["steps"][-1]),
+                         (power_off["end"], power_off["steps"][-1]))
+        steps = script["steps"][:-1]
         self.assertEqual(steps[:-1], json.loads(NTFS_SCRIPT.read_text())["steps"])
         written = steps[-1]
         self.assertEqual(written["name"], "volume-write")

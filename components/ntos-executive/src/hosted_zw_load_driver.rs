@@ -11,6 +11,20 @@ const STATUS_IMAGE_ALREADY_LOADED_LOCAL: i32 = 0xC000_010Eu32 as i32;
 /// A Zw call is from KernelMode, so no user token privilege check applies. The executive must
 /// still authenticate the physical hosted sender before it reads either caller pointer.
 pub(super) extern "win64" fn s_zw_load_driver(service_name: u64) -> i32 {
+    loop {
+        let status = zw_load_driver(service_name);
+        if status as u32 != hosted_driver_image_fetch::STATUS_RETRY {
+            return status;
+        }
+        // The image is being read from its volume. Nothing of the load has begun.
+        let interval = -IMAGE_POLL_100NS;
+        s_ke_delay_execution_thread(0, 0, &interval as *const i64 as u64);
+    }
+}
+
+const IMAGE_POLL_100NS: i64 = 100_000;
+
+fn zw_load_driver(service_name: u64) -> i32 {
     let (label, status, _, _, _) = unsafe {
         call_on4(
             (FSD_SERVICE_ZW_LOAD_DRIVER_LABEL << 12) | 1,
@@ -185,6 +199,9 @@ pub(super) unsafe fn service(
     if driver_id_by_name(&spec.driver_object_path).is_some() {
         return Some(STATUS_IMAGE_ALREADY_LOADED_LOCAL);
     }
+    if let Err(status) = hosted_driver_image_fetch::admit_driver(&spec.image_path) {
+        return Some(status as i32);
+    }
     let _reservation = match DriverTransitionReservation::acquire(&spec.driver_object_path) {
         Ok(reservation) => reservation,
         Err(status) => return Some(status),
@@ -223,6 +240,8 @@ pub(super) unsafe fn service(
         &spec.driver_object_path,
         system_caller,
     );
+    // The load copied what it needs before it entered the driver.
+    hosted_driver_image_fetch::discard(&spec.image_path);
     let pending = match outcome {
         DriverLoad::Done(result) => {
             let owner = RetainedZwLoad {
