@@ -226,8 +226,8 @@ pub(super) unsafe fn capture(
         { return Err(CaptureError::Unsupported); }
         let system_address = irp.associated_irp_system_buffer.0;
         let capacity = control.input_buffer_length.max(control.output_buffer_length);
+        // Without a buffer the field means nothing, and a driver may leave anything in it.
         let identity = if capacity == 0 {
-            if system_address != 0 { return Err(CaptureError::InvalidSource); }
             None
         } else {
             Some(hosted_source_irp_ledger::pool_range_identity_unlocked(inst, system_address, u64::from(capacity))

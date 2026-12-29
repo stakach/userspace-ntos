@@ -428,6 +428,18 @@ impl MdlRegistry {
         virtual_address: u64,
         length: u32,
     ) -> Result<(), MdlError> {
+        let allocated = self.find_key(key).ok_or(MdlError::StaleId)?.allocated_bytes;
+        self.describe_key(key, virtual_address, length, allocated)
+    }
+
+    /// As [`Self::update_key`], for a descriptor that now has `allocated` bytes.
+    fn describe_key(
+        &mut self,
+        key: MdlKey,
+        virtual_address: u64,
+        length: u32,
+        allocated: Option<u16>,
+    ) -> Result<(), MdlError> {
         let id = self.id_for(key).ok_or(MdlError::StaleId)?;
         if self.has_read_lease(id) {
             return Err(MdlError::ActiveReadLeases);
@@ -441,15 +453,12 @@ impl MdlRegistry {
             return Err(MdlError::ActiveMappings);
         }
         let required = mdl_allocation_size(virtual_address, length).ok_or(MdlError::OutOfRange)?;
-        if self
-            .find(id)
-            .and_then(|record| record.allocated_bytes)
-            .is_none_or(|allocated| required > allocated)
-        {
+        if allocated.is_none_or(|allocated| required > allocated) {
             return Err(MdlError::OutOfRange);
         }
         self.invalidate_partial_dependents(id, generation);
         let record = self.find_mut(id).ok_or(MdlError::StaleId)?;
+        record.allocated_bytes = allocated;
         record.virtual_address = virtual_address;
         record.byte_count = length;
         record.byte_offset = (virtual_address & 0xFFF) as u32;

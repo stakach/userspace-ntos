@@ -152,7 +152,7 @@ impl CapturedLowerControl {
     pub(super) fn release_after_native_completion(&mut self) -> Result<(), CaptureError> {
         self.validate_source()?;
         if matches!(self.allocation.owner, SourceIrpOwner::HostedDriver(_))
-            && hosted_source_irp_ledger::deferred_free_requested(self.ticket) {
+            && hosted_source_irp_ledger::driver_finished(self.ticket) {
             self.release_terminal()
         } else {
             self.release()

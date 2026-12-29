@@ -25,10 +25,24 @@ fn current_apc_environment() -> u8 {
     index
 }
 
+/// Far more root turns than the retirement of a completed forward takes.
+const RECLAIM_ATTEMPTS: u32 = 1 << 16;
+
 fn commit(operation: u64, irp: u64, third: u64, fourth: u64) {
-    let (label, status, _, _, _) = unsafe {
-        call_on4((FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
-            operation, irp, third, fourth)
+    let mut attempts = 0;
+    let (label, status) = loop {
+        let (label, status, _, _, _) = unsafe {
+            call_on4((FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4,
+                operation, irp, third, fourth)
+        };
+        // The driver kept a completed IRP, and root has yet to retire that forward.
+        attempts += 1;
+        if label != 0 || status as u32 as i32 != nt_status::NtStatus::DEVICE_BUSY.raw()
+            || attempts == RECLAIM_ATTEMPTS
+        {
+            break (label, status);
+        }
+        crate::yield_now();
     };
     if label != 0 || status as u32 as i32 != STATUS_SUCCESS {
         unsafe { crate::provider_bugcheck::report(0xc4,

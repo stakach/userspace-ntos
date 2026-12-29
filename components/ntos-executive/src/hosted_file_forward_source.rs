@@ -156,7 +156,7 @@ pub(super) fn completion_finished(
 ) -> bool {
     match allocation.owner {
         SourceIrpOwner::HostedDriver(_) => {
-            hosted_source_irp_ledger::deferred_free_requested(source)
+            hosted_source_irp_ledger::driver_finished(source)
         }
         SourceIrpOwner::HostedCaller(_) => {
             hosted_source_irp_ledger::caller_terminal_ready(source, allocation)

@@ -2151,6 +2151,10 @@ fn mutate_local_irp_packet_inner(
             {
                 return (STATUS_INVALID_HANDLE, 0, 0);
             }
+            if ledger().reclaim_completed_forward(ticket, owner) {
+                // The forward lets go in the next root turn. Nothing has changed yet.
+                return (nt_status::NtStatus::DEVICE_BUSY.raw(), 0, 0);
+            }
             diagnostic.stage = b"mutation-ready";
             let mutation = ledger().mutation_ready(ticket, owner);
             diagnostic.mutation_error = match mutation {
@@ -4666,7 +4670,7 @@ fn release_pending_terminal_inner(
         Err(SourceIrpAuxiliaryError::NotFound) => {}
         _ => return false,
     }
-    if forward_terminal {
+    if forward_terminal || ledger().driver_kept_irp(ticket) {
         match ledger().finish_driver_forward_after_terminal(ticket, allocation) {
             Ok(SourceIrpForwardTerminalRelease::KeepAllocation) => return true,
             Ok(SourceIrpForwardTerminalRelease::RetireAllocation) => {}
@@ -4774,6 +4778,12 @@ fn release_pending_scsi_terminal_inner(
         }
     }
     true
+}
+
+/// The driver has finished with a completed forward: it freed the IRP, or it uses it again.
+pub(super) fn driver_finished(ticket: SourceIrpTicket) -> bool {
+    let _guard = lock();
+    ledger().deferred_free_requested(ticket) || ledger().driver_kept_irp(ticket)
 }
 
 pub(super) fn arm_deferred_free(ticket: SourceIrpTicket) -> bool {
