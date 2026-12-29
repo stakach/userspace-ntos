@@ -342,6 +342,11 @@ enum PersistenceAdmitBoundary {
 }
 
 impl PersistenceAdmitBoundary {
+    /// Admission stopped because another owner has the snapshot reserve.
+    fn awaits_reserve(self) -> bool {
+        matches!(self, Self::BatchHoldsReserve | Self::BatchFrameDrain | Self::NativeRecheckBegin)
+    }
+
     fn label(self) -> &'static [u8] {
         match self {
             Self::Unobserved => b"unobserved",
@@ -1329,6 +1334,19 @@ pub(crate) unsafe fn print_quiesce_owners() {
     if omitted != 0 {
         print_str(b"[quiesce-registry-owner] omitted="); print_u64(omitted as u64);
         print_str(b"\n");
+    }
+}
+
+/// A driver's registry write waits for the reserve that another owner has. The frame that holds
+/// the driver's Call may be keeping the outer loop out, so that owner must not wait for it (#494).
+pub(crate) fn provider_write_awaits_reserve() -> bool {
+    unsafe {
+        !ACTIVE.load(Ordering::Acquire)
+            && (&*core::ptr::addr_of!(WORK)).iter().flatten().any(|work| {
+                matches!(&work.phase, Phase::Admit)
+                    && matches!(&work.caller, Caller::Provider(_))
+                    && work.persistence.last_admit_boundary.awaits_reserve()
+            })
     }
 }
 

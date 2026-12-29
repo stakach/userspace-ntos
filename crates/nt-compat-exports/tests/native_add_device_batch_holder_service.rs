@@ -90,6 +90,7 @@ static RESERVE: AtomicBool = AtomicBool::new(true);
 static ENTERABLE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
 static SECTOR_KNOWN: AtomicBool = AtomicBool::new(true);
+static WRITE_WAITS: AtomicBool = AtomicBool::new(false);
 static SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RUNNING_LANE: AtomicBool = AtomicBool::new(false);
 static mut PENDING: Option<()> = None;
@@ -111,6 +112,11 @@ impl ParkedTurns { fn note_budget_remaining(&mut self) {} }
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod native_disk_relation {
     pub fn native_storage_route() -> Option<()> { super::ROUTE.load(super::Ordering::Relaxed).then_some(()) }
+}
+mod registry_mutation_work {
+    pub fn provider_write_awaits_reserve() -> bool {
+        crate::WRITE_WAITS.load(crate::Ordering::Acquire)
+    }
 }
 mod mounted_volume {
     pub fn mounted_sector_claimable() -> Option<bool> {
@@ -181,7 +187,7 @@ const CASES: &str = r#"
 fn reset() {
     ROUTE.store(true, Ordering::Relaxed); RESERVE.store(true, Ordering::Relaxed);
     ENTERABLE.store(true, Ordering::Relaxed); SECTOR.store(false, Ordering::Relaxed);
-    SECTOR_KNOWN.store(true, Ordering::Relaxed);
+    SECTOR_KNOWN.store(true, Ordering::Relaxed); WRITE_WAITS.store(false, Ordering::Relaxed);
     SERVICE_ACTIVE.store(false, Ordering::Relaxed); unsafe { PENDING = None; }
     RUNNING_LANE.store(false, Ordering::Relaxed);
     HOLDER.store(0, Ordering::Relaxed); SCHEDULER.store(0, Ordering::Relaxed);

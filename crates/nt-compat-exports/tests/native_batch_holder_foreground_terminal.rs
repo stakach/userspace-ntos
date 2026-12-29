@@ -84,6 +84,8 @@ static RESERVE: AtomicBool = AtomicBool::new(true);
 static ENTERABLE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
 static SECTOR_KNOWN: AtomicBool = AtomicBool::new(true);
+/// A driver's registry write waits for the reserve that the holder has.
+static WRITE_WAITS: AtomicBool = AtomicBool::new(false);
 static RUNNING_LANE: AtomicBool = AtomicBool::new(false);
 static NATIVE_PENDING_IRP: AtomicU64 = AtomicU64::new(0);
 static IO_MANAGER_PUMPS: AtomicU64 = AtomicU64::new(0);
@@ -203,6 +205,11 @@ mod native_disk_relation {
 unsafe fn registry_storage_route() -> Option<(native_disk_relation::NativeStorageRoute, Option<()>)> {
     native_disk_relation::native_storage_route().map(|route| (route, None))
 }
+mod registry_mutation_work {
+    pub fn provider_write_awaits_reserve() -> bool {
+        crate::WRITE_WAITS.load(crate::Ordering::Acquire)
+    }
+}
 mod mounted_volume {
     pub fn mounted_sector_claimable() -> Option<bool> {
         use super::*;
@@ -269,7 +276,8 @@ fn reset() {
         counter.store(0, Ordering::Relaxed);
     }
     serial_records::RECORDS.lock().unwrap().clear();
-    for flag in [&SERVICE_ACTIVE, &SECTOR, &ACK_REFUSED, &BAD_IDENTITY, &RUNNING_LANE] { flag.store(false, Ordering::Release); }
+    for flag in [&SERVICE_ACTIVE, &SECTOR, &ACK_REFUSED, &BAD_IDENTITY, &RUNNING_LANE,
+        &WRITE_WAITS] { flag.store(false, Ordering::Release); }
     for flag in [&ROUTE, &RESERVE, &ENTERABLE, &SECTOR_KNOWN] { flag.store(true, Ordering::Release); }
     NODE_CANONICAL.store(IRP, Ordering::Release);
     NODE_STATE.store(0x100, Ordering::Release);
@@ -388,6 +396,34 @@ fn scoped_root_holder_enters_only_after_vacancy_and_known_sector() {
     assert!(SECTOR.load(Ordering::Acquire));
     assert_eq!(foreground_receipts().last().unwrap(),
         "[native-holder-parked-retry-parent] queued-sector=1 progress=1");
+}
+#[test]
+fn a_driver_write_waiting_for_the_reserve_takes_the_holder_past_a_queued_sector() {
+    // cdrom's DriverEntry wrote a registry value while a batch held the reserve and a process's
+    // file open had a sector queued. The sector's owner runs only after DriverEntry returns.
+    let scope = BackgroundHolderScope::YieldToOuter;
+    reset();
+    unsafe { PENDING = None; }
+    NATIVE_PENDING_IRP.store(0, Ordering::Release);
+    SECTOR.store(true, Ordering::Release);
+    assert!(!unsafe { background_holder_ready(scope) }, "nobody waits: the sector goes first");
+    assert_eq!(unsafe { service_background_holder(scope) }, 0);
+    WRITE_WAITS.store(true, Ordering::Release);
+    assert!(unsafe { background_holder_ready(scope) }, "the write and the sector wait for good");
+    assert_eq!(unsafe { service_background_holder(scope) }, 1);
+    assert_eq!(DISPATCHED.load(Ordering::Relaxed), 1);
+    assert!(SECTOR.load(Ordering::Acquire), "the sector stays with its own owner");
+    // The write is no reason to look past a volume that is borrowed, or a taken slot.
+    reset();
+    WRITE_WAITS.store(true, Ordering::Release);
+    SECTOR_KNOWN.store(false, Ordering::Release);
+    unsafe { PENDING = None; }
+    NATIVE_PENDING_IRP.store(0, Ordering::Release);
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::ParkedTurn) });
+    reset();
+    WRITE_WAITS.store(true, Ordering::Release);
+    SECTOR.store(true, Ordering::Release);
+    assert!(!unsafe { background_holder_ready(scope) });
 }
 #[test]
 fn scoped_root_holder_rechecks_known_sector_running_lane_and_reserve() {

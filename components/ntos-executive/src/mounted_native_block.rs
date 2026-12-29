@@ -1436,10 +1436,14 @@ unsafe fn pending_settleable_for_holder() -> bool {
 }
 
 /// A mounted sector the outer owner would serve before the background holder. None can be
-/// served while the route is hidden, so a queued one does not hold the holder back.
+/// served while the route is hidden, so a queued one does not hold the holder back. Nor does it
+/// while a driver's registry write waits for the holder's reserve: the frame with that write can
+/// be the one that keeps the outer owner out, as a DriverEntry does, and all three would wait for
+/// good (#494).
 fn sector_ahead_of_holder() -> Option<bool> {
     if native_disk_relation::native_storage_route().is_none() { return Some(false); }
     crate::mounted_volume::mounted_sector_claimable()
+        .map(|queued| queued && !crate::registry_mutation_work::provider_write_awaits_reserve())
 }
 
 /// What a nested frame may do for the background snapshot owner that holds the reserve.
