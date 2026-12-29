@@ -25,9 +25,13 @@ pub(super) fn service_branch(name: &str) -> syn::Block {
     impl<'ast> Visit<'ast> for Find<'_> {
         fn visit_expr_match(&mut self, expression: &'ast syn::ExprMatch) {
             for arm in &expression.arms {
-                if matches!(&arm.pat, syn::Pat::Path(path)
-                    if path.path.segments.last().is_some_and(|part| part.ident == self.name))
-                {
+                let names = |pattern: &syn::Pat| matches!(pattern, syn::Pat::Path(path)
+                    if path.path.segments.last().is_some_and(|part| part.ident == self.name));
+                // A segmented service shares the arm of its flat one.
+                if match &arm.pat {
+                    syn::Pat::Or(either) => either.cases.iter().any(names),
+                    pattern => names(pattern),
+                } {
                     let syn::Expr::Unsafe(body) = &*arm.body else {
                         panic!("native transfer service must have its explicit unsafe boundary");
                     };
@@ -52,7 +56,8 @@ fn assert_admission_before_user_effects(service: &str, capture: &str, local_guar
     }).collect();
     let first_effect = statements.iter().position(|paths| paths.iter().any(|path| matches!(
         path.as_str(), "probe_file_io_output" | "probe_copy_output" | "xas_read"
-            | "try_zeroed_transfer_buffer"
+            | "try_zeroed_transfer_buffer" | "transfer_buffer" | "probe_transfer_output"
+            | "read_transfer_input"
     ))).expect("transfer probes or copies user memory");
     let capture_position = statements.iter().position(|paths|
         paths.iter().any(|path| path == "capture_hosted_file_transfer")
@@ -89,12 +94,18 @@ fn read_file_admission_precedes_iosb_buffer_offset_and_key_probes() {
     assert_admission_before_user_effects(
         "NtReadFile", "hosted_read_capture", &["disk_file", "overlay_read_access"],
     );
+    assert_admission_before_user_effects(
+        "NtReadFileScatter", "hosted_read_capture", &["disk_file", "overlay_read_access"],
+    );
 }
 
 #[test]
 fn write_file_admission_precedes_iosb_buffer_offset_and_key_probes() {
     assert_admission_before_user_effects(
         "NtWriteFile", "hosted_write_capture", &["overlay_write_access"],
+    );
+    assert_admission_before_user_effects(
+        "NtWriteFileGather", "hosted_write_capture", &["overlay_write_access"],
     );
 }
 

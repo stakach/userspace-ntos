@@ -194,6 +194,7 @@ impl ExecNtHandler {
                     output_va: 0,
                     output_len: 0,
                     output_offset: 0,
+                    output_segments: None,
                     iosb_va: iosb,
                     apc_routine: 0,
                     apc_context: 0,

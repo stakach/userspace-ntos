@@ -68,6 +68,10 @@ IMPORT NTSTATUS RtlQueryInformationActivationContext(uint32_t, void *, void *, u
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtGetWriteWatch(HANDLE, uint32_t, void *, size_t, void **, uintptr_t *, uint32_t *);
 IMPORT NTSTATUS NtResetWriteWatch(HANDLE, void *, size_t);
+IMPORT NTSTATUS NtReadFileScatter(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void **, uint32_t,
+                                 int64_t *, uint32_t *);
+IMPORT NTSTATUS NtWriteFileGather(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void **, uint32_t,
+                                 int64_t *, uint32_t *);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t *, uint32_t, uint32_t, HANDLE);
@@ -1511,6 +1515,66 @@ static void write_watch_case(void)
     ++completed;
 }
 
+/* One transfer to and from separate pages, for a file opened unbuffered and asynchronous. */
+static NTSTATUS segment_open(HANDLE *file, uint32_t disposition, uint32_t options)
+{
+    uint16_t units[64]; UNICODE_STRING name = string("\\SystemRoot\\Fonts\\ntos-segments.tmp", units);
+    OBJECT_ATTRIBUTES attrs = attributes(0, &name); IO_STATUS_BLOCK iosb = untouched();
+    return NtCreateFile(file, 0x110003, &attrs, &iosb, 0, 0, 7, disposition, NON_DIRECTORY | options, 0, 0);
+}
+static void segment_done(const char *name, NTSTATUS returned, HANDLE event, IO_STATUS_BLOCK *iosb)
+{
+    if (returned == (NTSTATUS)0x103) returned = NtWaitForSingleObject(event, 0, 0);
+    status(name, returned, SUCCESS);
+    eq(name, "iosb", (uint32_t)iosb->Status, 0);
+    eq(name, "bytes", iosb->Information, 0x2200);
+}
+static void segment_case(void)
+{
+    void *base = 0; size_t size = 8 * 4096; HANDLE file = 0, other = 0, event = 0;
+    IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0;
+    status("segments-memory", NtAllocateVirtualMemory(CURRENT_PROCESS, &base, 0, &size, 0x203000, PAGE_RW), SUCCESS);
+    unsigned char *pages = written_base = base;
+    status("segments-event", NtCreateEvent(&event, 0x1f0003, 0, 0, 0), SUCCESS);
+    status("segments-create", segment_open(&file, 2, 8), SUCCESS);
+    fill(pages, 4096, 0x10); fill(pages + 4096, 4096, 0x11); fill(pages + 2 * 4096, 4096, 0x12);
+    void *gather[] = {pages + 2 * 4096, pages, pages + 4096};
+    segment_done("segments-gather", NtWriteFileGather(file, event, 0, 0, &iosb, gather, 0x2200, &start, 0),
+                 event, &iosb);
+    unsigned char *flat = pages + 5 * 4096;
+    segment_done("segments-flat", NtReadFile(file, event, 0, 0, &iosb, flat, 0x2200, &start, 0), event, &iosb);
+    eq("segments-flat", "order", (uint64_t)flat[0] << 32 | (uint64_t)flat[0xfff] << 24 | flat[0x1000] << 16
+       | flat[0x1fff] << 8 | flat[0x21ff], 0x1212101011u);
+    fill(pages, 4 * 4096, 0xee);
+    status("segments-watch-reset", NtResetWriteWatch(CURRENT_PROCESS, base, size), SUCCESS);
+    void *scatter[] = {pages + 3 * 4096, pages + 4096, pages};
+    segment_done("segments-scatter", NtReadFileScatter(file, event, 0, 0, &iosb, scatter, 0x2200, &start, 0),
+                 event, &iosb);
+    written_pages("segments-written", 0, 0, size, 8, 0x0b);
+    eq("segments-scatter", "order", (uint64_t)pages[3 * 4096] << 32 | (uint64_t)pages[3 * 4096 + 0xfff] << 24
+       | pages[4096] << 16 | pages[4096 + 0xfff] << 8 | pages[0x1ff], 0x1212101011u);
+    eq("segments-scatter", "rest", pages[0x200] << 8 | pages[2 * 4096], 0xeeee);
+
+    void *bent[] = {pages, pages + 4096 + 8};
+    status("segments-bent", NtReadFileScatter(file, event, 0, 0, &iosb, bent, 0x2000, &start, 0), BAD_PARAMETER);
+    void *closed[] = {pages, pages + 4 * 4096};
+    eq("segments-protect", "old", protect(pages + 4 * 4096, 2), PAGE_RW);
+    status("segments-readonly", NtReadFileScatter(file, event, 0, 0, &iosb, closed, 0x2000, &start, 0), AV);
+    status("segments-no-list", NtWriteFileGather(file, event, 0, 0, &iosb, 0, 0x1000, &start, 0), AV);
+    status("segments-buffered-open", segment_open(&other, 1, 0), SUCCESS);
+    status("segments-buffered", NtReadFileScatter(other, event, 0, 0, &iosb, scatter, 0x1000, &start, 0), BAD_PARAMETER);
+    status("segments-buffered-close", NtClose(other), SUCCESS);
+    status("segments-waiting-open", segment_open(&other, 1, 8 | SYNC_NONALERT), SUCCESS);
+    status("segments-waiting", NtWriteFileGather(other, event, 0, 0, &iosb, gather, 0x1000, &start, 0), BAD_PARAMETER);
+    status("segments-waiting-close", NtClose(other), SUCCESS);
+    status("segments-remove", set_delete(file), SUCCESS);
+    status("segments-close", NtClose(file), SUCCESS);
+    status("segments-event-close", NtClose(event), SUCCESS);
+    size = 0;
+    status("segments-free", NtFreeVirtualMemory(CURRENT_PROCESS, &base, &size, 0x8000), SUCCESS);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -1608,8 +1672,9 @@ void NtProcessStartup(void *peb)
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
+    segment_case();
     io_object_case();
-    eq("PASS", "cases", completed, 37);
+    eq("PASS", "cases", completed, 38);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

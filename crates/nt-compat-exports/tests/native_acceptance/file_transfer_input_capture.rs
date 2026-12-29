@@ -47,7 +47,10 @@ fn assert_checked_scalars(service: &str) -> Calls {
                 if let (syn::Pat::TupleStruct(pattern), syn::Expr::MethodCall(call)) =
                     (&*condition.pat, &*condition.expr)
                 {
-                    if pattern.path.is_ident("Err") && call.method == "process_memory_read_status" {
+                    let payload = call.method == "read_transfer_input";
+                    if pattern.path.is_ident("Err")
+                        && (payload || call.method == "process_memory_read_status")
+                    {
                         let Some(syn::Pat::Ident(status)) = pattern.elems.first() else {
                             panic!("capture binds exact fault status");
                         };
@@ -56,9 +59,7 @@ fn assert_checked_scalars(service: &str) -> Calls {
                                 if matches!(return_.expr.as_deref(), Some(syn::Expr::Path(path))
                                     if path.path.is_ident(&status.ident)))),
                             "capture returns original exception without IOSB publication");
-                        if matches!(call.args.iter().nth(1), Some(syn::Expr::Path(path))
-                            if path.path.is_ident("buffer"))
-                        {
+                        if payload {
                             let mut cleanup = Calls::default();
                             cleanup.visit_block(&expression.then_branch);
                             assert!(cleanup.0.iter().any(|(method, _)| matches!(method.as_str(),
@@ -91,9 +92,8 @@ fn read_offset_and_key_use_checked_capture_before_event_reset() {
 fn buffered_write_copy_follows_event_and_file_acquisition_before_dispatch() {
     let calls = assert_checked_scalars("NtWriteFile");
     let event = calls.0.iter().position(|(method, _)| method == "prepare_transfer_event").unwrap();
-    let copies: Vec<_> = calls.0.iter().enumerate().filter_map(|(index, (method, input))|
-        (method == "process_memory_read_status" && input.as_deref() == Some("buffer"))
-            .then_some(index)).collect();
+    let copies: Vec<_> = calls.0.iter().enumerate().filter_map(|(index, (method, _))|
+        (method == "read_transfer_input").then_some(index)).collect();
     assert_eq!(copies.len(), 2, "local and hosted buffered writes each capture once");
     let local = calls.0.iter().position(|(method, _)| method == "begin_referenced_local_file_io").unwrap();
     let provider = calls.0.iter().position(|(method, _)| method == "dispatch_hosted_file_read_write_for").unwrap();
@@ -108,8 +108,9 @@ fn buffered_write_copy_follows_event_and_file_acquisition_before_dispatch() {
     for (index, statement) in block.stmts.iter().enumerate() {
         let mut calls = Calls::default();
         calls.visit_stmt(statement);
-        if calls.0.iter().any(|(method, input)| method == "validate_transfer_input_extent"
-            && input.as_deref() == Some("buffer")) { extent.get_or_insert(index); }
+        if calls.0.iter().any(|(method, _)| method == "check_transfer_input") {
+            extent.get_or_insert(index);
+        }
         if calls.0.iter().any(|(method, input)|
             method == "process_memory_read_status" && input.as_deref() == Some("byte_offset"))
         { scalar.get_or_insert(index); }

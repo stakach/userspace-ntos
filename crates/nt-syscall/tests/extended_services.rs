@@ -48,6 +48,8 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtWaitForMultipleObjects32, 0x4ae, 5),
         (NativeService::NtGetWriteWatch, 92, 7),
         (NativeService::NtResetWriteWatch, 211, 3),
+        (NativeService::NtReadFileScatter, 192, 9),
+        (NativeService::NtWriteFileGather, 285, 9),
     ];
     let pairs = services.map(|(service, number, _)| (service, number));
     let table = NativeServiceTable::from_numbers(UserlandAbiProfile::Windows7, &pairs);

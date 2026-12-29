@@ -19792,7 +19792,10 @@ unsafe fn pending_file_io_redrive_pass(
                 .output_offset;
             let mut copy_failed = false;
             while offset < delivery_len {
-                let chunk = ((delivery_len - offset) as usize).min(4096);
+                let (address, available) = crate::exec_handler::segmented_transfer::pending_output_piece(
+                    &pending, offset, (delivery_len - offset) as usize,
+                ).expect("admitted output address overflow");
+                let chunk = available.min(4096);
                 let work = &mut *core::ptr::addr_of_mut!(FILE_IO_COPY_WORK);
                 let copy_result = match pending.operation {
                     nt_io_manager::PendingFileIoOperation::OwnedInline(_)
@@ -19818,7 +19821,7 @@ unsafe fn pending_file_io_redrive_pass(
                         break;
                     }
                 };
-                if !nt_handler.xas_try_write_buf(pending.output_va + offset as u64, &work[..copied])
+                if !nt_handler.xas_try_write_buf(address, &work[..copied])
                 {
                     copy_failed = true;
                     break;
