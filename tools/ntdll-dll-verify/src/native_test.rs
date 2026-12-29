@@ -98,6 +98,7 @@ const FILE_IMPORTS: &[&str] = &[
     "RtlCreateUserThread",
     "NtOpenKey",
     "NtQueryKey",
+    "NtQueryValueKey",
     "NtQueryInformationProcess",
     "NtOpenDirectoryObject",
     "NtQueryDirectoryObject",

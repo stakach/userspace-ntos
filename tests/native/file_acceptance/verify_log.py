@@ -433,7 +433,11 @@ REQUIRED = {
     ("directory-ex-restart", "same"): 1,
     ("directory-ex-position", "status"): 0xC000000D,
     ("directory-ex-notify-class", "status"): 0xC0000003,
-    ("PASS", "cases"): 42,
+    ("last-known-good-select", "status"): 0,
+    ("last-known-good-value", "status"): 0,
+    ("last-known-good-value", "type"): 4,
+    ("last-known-good-service", "status"): 0,
+    ("PASS", "cases"): 43,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):

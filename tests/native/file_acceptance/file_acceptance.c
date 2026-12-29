@@ -121,6 +121,7 @@ IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
@@ -1490,6 +1491,29 @@ static void directory_ex_case(void)
     ++completed;
 }
 
+/* This image saves the control set of every accepted boot, so from its second boot on the number
+ * here is a copy that the kernel made. */
+static void last_known_good_case(void)
+{
+    uint16_t units[96], value_units[16]; HANDLE key = 0; uint32_t length = 0;
+    _Alignas(8) unsigned char value[16];
+    UNICODE_STRING path = string("\\Registry\\Machine\\System\\Select", units);
+    UNICODE_STRING name = string("LastKnownGood", value_units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    status("last-known-good-select", NtOpenKey(&key, 1, &oa), SUCCESS);
+    status("last-known-good-value", NtQueryValueKey(key, &name, 2, value, 16, &length), SUCCESS);
+    eq("last-known-good-value", "type", u32(value + 4), 4);
+    close_handle(key);
+    uint32_t number = u32(value + 12);
+    if (number == 0 || number > 999) fail();
+    emit("last-known-good-value", "number", number, number);
+    path = string("\\Registry\\Machine\\System\\ControlSet000\\Services\\Eventlog", units);
+    for (size_t digit = 37; number; number /= 10) units[digit--] += (uint16_t)(number % 10);
+    status("last-known-good-service", NtOpenKey(&key, 1, &oa), SUCCESS);
+    close_handle(key);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -1958,8 +1982,9 @@ void NtProcessStartup(void *peb)
     library_case();
     thread_context_case();
     directory_ex_case();
+    last_known_good_case();
     io_object_case();
-    eq("PASS", "cases", completed, 42);
+    eq("PASS", "cases", completed, 43);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -39,6 +39,7 @@ EXPORTS
     RtlCreateUserThread
     NtOpenKey
     NtQueryKey
+    NtQueryValueKey
     NtQueryInformationProcess
     NtSetInformationProcess
     NtQueryInformationThread
