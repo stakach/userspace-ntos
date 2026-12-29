@@ -38,6 +38,8 @@ pub(crate) mod hosted_driver_frame_capture;
 mod hosted_source_retirement;
 #[path = "hosted_driver_preload.rs"]
 mod hosted_driver_preload;
+#[path = "hosted_driver_image_fetch.rs"]
+pub(crate) mod hosted_driver_image_fetch;
 pub(crate) use hosted_driver_preload::PreloadReceipt;
 
 pub(crate) unsafe fn boot_driver_preload_receipt_is_current(receipt: PreloadReceipt) -> bool {

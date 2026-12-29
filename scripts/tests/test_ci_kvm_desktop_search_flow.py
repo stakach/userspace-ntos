@@ -18,6 +18,7 @@ class DesktopSearchFlowTests(unittest.TestCase):
             "kvm_processor_route_interaction_steps.json",
             "kvm_class_output_interaction_steps.json",
             "kvm_loopback_ping_interaction_steps.json",
+            "kvm_driver_start_interaction_steps.json",
             "kvm_restart_interaction_steps.json",
         ):
             with self.subTest(profile=name):

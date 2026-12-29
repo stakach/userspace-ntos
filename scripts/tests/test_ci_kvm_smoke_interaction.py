@@ -2101,6 +2101,7 @@ class ParseScriptTests(unittest.TestCase):
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
                      "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_driver_start_interaction_steps.json",
                      "kvm_restart_interaction_steps.json"):
             with self.subTest(profile=name):
                 script = load_script(Path(__file__).resolve().parents[1] / name)
@@ -2131,6 +2132,7 @@ class ParseScriptTests(unittest.TestCase):
                      "kvm_processor_route_interaction_steps.json",
                      "kvm_class_output_interaction_steps.json",
                      "kvm_loopback_ping_interaction_steps.json",
+                     "kvm_driver_start_interaction_steps.json",
                      "kvm_restart_interaction_steps.json"):
             with self.subTest(profile=name):
                 profile = Path(__file__).resolve().parents[1] / name

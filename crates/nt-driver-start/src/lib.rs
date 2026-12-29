@@ -8,6 +8,7 @@ mod add_device_child_wait;
 mod add_device_root_policy;
 mod add_device_selection;
 mod add_device_start_prerequisite;
+pub mod image_closure;
 mod parked_turn_call;
 mod parked_turn_wake;
 pub mod preload_catalog;

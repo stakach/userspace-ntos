@@ -42,7 +42,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -75,7 +75,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_ping, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -1426,6 +1426,7 @@ def main():
                 checks["ver"] = lambda name: prove_ver_result(ROOT / name)
             checks["loopback-ping"] = lambda name: prove_ping(ROOT / name, LOOPBACK_ADDRESS)
             checks["gateway-ping"] = lambda name: prove_ping(ROOT / name, GATEWAY_ADDRESS)
+            checks["driver-start"] = lambda name: prove_running_driver(ROOT / name, DEMAND_DRIVER)
             checks["udp-lookup"] = lambda name: prove_lookup(ROOT / name, LOOKUP_NAME)
             checks["tcp-daytime"] = lambda name: prove_daytime(ROOT / name, LOOPBACK_ADDRESS)
             checks["volume-directory"] = lambda name: prove_listed_file(

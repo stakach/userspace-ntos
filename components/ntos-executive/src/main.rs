@@ -2981,6 +2981,7 @@ const DELAY_TIMER_SOURCE_SOURCE_IOCTL_CAPTURE: u64 = 66;
 const DELAY_TIMER_SOURCE_SOURCE_FSD_CAPTURE: u64 = 67;
 const DELAY_TIMER_SOURCE_SYSTEM_SHUTDOWN: u64 = 79;
 const DELAY_TIMER_SOURCE_BOOST_SAMPLE: u64 = 80;
+const DELAY_TIMER_SOURCE_DRIVER_IMAGE: u64 = 81;
 const DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY: u64 = 68;
 /// Bounded shared ingress while an acknowledged Receive child waits for its page holder's Call.
 const DELAY_TIMER_SOURCE_RECEIVE_PAGE_HOLDER_CALL: u64 = 69;
@@ -17399,6 +17400,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(25, service_sec_image::section_extend_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::pagefile_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::pagefile_create_work::wake_due(now_100ns))
+        + subdrain!(25, driver_launch::hosted_driver_image_fetch::wake_due(now_100ns))
         + subdrain!(19, provider_section_broker::wake_due(now_100ns))
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
         + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
@@ -19607,6 +19609,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_extend_work::has_thread(tid)
         || service_sec_image::pagefile_work::has_thread(tid)
         || service_sec_image::pagefile_create_work::has_thread(tid)
+        || driver_launch::hosted_driver_image_fetch::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
         return false;
@@ -19676,6 +19679,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_extend_work::has_thread(tid)
         || service_sec_image::pagefile_work::has_thread(tid)
         || service_sec_image::pagefile_create_work::has_thread(tid)
+        || driver_launch::hosted_driver_image_fetch::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
         return false;
@@ -19834,6 +19838,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         || service_sec_image::section_extend_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::pagefile_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::pagefile_create_work::has_process(
+            process_index as usize, preserve_tid)
+        || driver_launch::hosted_driver_image_fetch::has_process(
             process_index as usize, preserve_tid)
     {
         return 0;
