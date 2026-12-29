@@ -16275,31 +16275,6 @@ extern "win64" fn s_rtl_find_unicode_prefix(tbl: u64, full: u64, ci: u64) -> u64
     }
 }
 
-/// `void RtlInitializeGenericTable(PRTL_GENERIC_TABLE, ...)` — zero the 0x48-byte control struct +
-/// stash the callbacks (the FSD's EventTable is only exercised on pipe-state-change notify — no live
-/// consumer in bring-up, so a zeroing init suffices for it to be enumerable-empty).
-extern "win64" fn s_rtl_init_generic_table(tbl: u64, cmp: u64, alloc: u64, free: u64, ctx: u64) {
-    if tbl != 0 {
-        unsafe {
-            let mut i = 0u64;
-            while i < 0x48 {
-                write_unaligned((tbl + i) as *mut u64, 0);
-                i += 8;
-            }
-            // RTL_GENERIC_TABLE: CompareRoutine@0x28, AllocateRoutine@0x30, FreeRoutine@0x38, Context@0x40.
-            write_unaligned((tbl + 0x28) as *mut u64, cmp);
-            write_unaligned((tbl + 0x30) as *mut u64, alloc);
-            write_unaligned((tbl + 0x38) as *mut u64, free);
-            write_unaligned((tbl + 0x40) as *mut u64, ctx);
-        }
-    }
-}
-
-/// `BOOLEAN RtlDeleteElementGenericTable(PRTL_GENERIC_TABLE, PVOID)`.
-extern "win64" fn s_rtl_delete_element_generic_table(_tbl: u64, _buffer: u64) -> u8 {
-    0
-}
-
 /// `VOID RtlRemoveUnicodePrefix(PUNICODE_PREFIX_TABLE, PUNICODE_PREFIX_TABLE_ENTRY)`.
 extern "win64" fn s_rtl_remove_unicode_prefix(tbl: u64, entry: u64) {
     if tbl == 0 || entry == 0 {
@@ -39267,6 +39242,7 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("RtlGetVersion", crate::ntoskrnl_classpnp_rtl::rtl_get_version as *const () as usize as u64);
     reg.bind("RtlTimeToTimeFields", crate::ntoskrnl_shared::s_rtl_time_to_time_fields as *const () as usize as u64);
     crate::rtl_avl_exports::bind_rtl_avl_exports(reg);
+    crate::rtl_generic_table_exports::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);
     reg.bind(
         "RtlCopyUnicodeString",
@@ -39919,14 +39895,6 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "RtlRemoveUnicodePrefix",
         s_rtl_remove_unicode_prefix as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlInitializeGenericTable",
-        s_rtl_init_generic_table as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlDeleteElementGenericTable",
-        s_rtl_delete_element_generic_table as *const () as usize as u64,
     );
     hosted_driver_resource::bind(reg);
     hosted_driver_affinity::bind(reg);
