@@ -30,7 +30,7 @@ class NtfsVolumeTests(unittest.TestCase):
     def test_a_disc_is_in_a_drive_that_cannot_write(self):
         drive, device = qemu_arguments("x.iso")[1::2]
         self.assertIn("media=cdrom,readonly=on", drive)
-        self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1")
+        self.assertEqual(device, "ide-cd,drive=datadisk,bus=ahci0.1,id=discdrive")
 
     def test_only_the_text_after_its_command_passes(self):
         self.assertTrue(contains_file_text(COMMAND + PROOF_TEXT + "\n", PROOF_FILE, PROOF_TEXT))
