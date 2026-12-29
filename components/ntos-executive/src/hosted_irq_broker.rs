@@ -3653,6 +3653,25 @@ impl HostedIrqRootSession {
         values_result(status, &[count])
     }
 
+    /// ObfReferenceObject from the lane's DPC.
+    unsafe fn reference_service(
+        &mut self,
+        lane_index: usize,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        let [object, kind, ..] = command.arguments;
+        let Some(kind) = nt_hosted_runtime::HostedDereferenceObjectKind::from_raw(kind) else {
+            return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
+        };
+        match self.lane_driver(lane_index, command, hosted_lane_dereference::service_id(kind)) {
+            Ok((_, inst)) => {
+                let (status, count) = hosted_lane_dereference::reference_for(inst, object, kind);
+                values_result(status, &[count])
+            }
+            Err(refused) => refused,
+        }
+    }
+
     /// IoWMIWriteEvent from the lane's DPC.
     unsafe fn wmi_write_event_service(
         &mut self,
@@ -3993,6 +4012,9 @@ impl HostedIrqRootSession {
             }
             nt_hosted_runtime::HostedIrqServiceKind::DeferredDereference => {
                 self.deferred_dereference_service(lane_index, service, command)
+            }
+            nt_hosted_runtime::HostedIrqServiceKind::Reference => {
+                self.reference_service(lane_index, command)
             }
             nt_hosted_runtime::HostedIrqServiceKind::PciConfig => {
                 self.pci_config_service(lane_index, command)

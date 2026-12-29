@@ -19634,6 +19634,9 @@ unsafe fn reference_file_object(object: u64) -> Result<(), i32> {
     if hosted_driver_stream_file::retain_if_stream(object) {
         return Ok(());
     }
+    if reference_from_lane(object, nt_hosted_runtime::HostedDereferenceObjectKind::File).is_some() {
+        return Ok(());
+    }
     let (info, status, reference, _, _) =
         call_on4_raw((FSD_SERVICE_FILE_LABEL << 12) | 4, 6, object, 0, 0);
     let status = status as u32 as i32;
@@ -19694,9 +19697,32 @@ unsafe fn hosted_device_pointer_count_mutation(object: u64, op: u64) -> u64 {
     }
 }
 
+/// The reference of a DPC, which has no service channel but its lane. `None` on any other thread.
+unsafe fn reference_from_lane(
+    object: u64,
+    kind: nt_hosted_runtime::HostedDereferenceObjectKind,
+) -> Option<u64> {
+    let service_id = hosted_lane_dereference::service_id(kind);
+    let result = hosted_irq_lane_request(
+        nt_hosted_runtime::HostedIrqServiceKind::Reference, service_id, &[object, kind as u64],
+    )?;
+    if result.value_count != 1 {
+        hosted_irq_lane_protocol_fault(object);
+    }
+    if result.status != STATUS_SUCCESS {
+        s_ke_bug_check_ex(0xc4, service_id, kind as u64, object, result.status as u32 as u64);
+        hosted_irq_lane_protocol_fault(object);
+    }
+    Some(result.values[0])
+}
+
 extern "win64" fn s_obf_reference_object(object: u64) -> u64 {
     unsafe {
         if consumer_device_object_in_local_pool(object) {
+            let kind = nt_hosted_runtime::HostedDereferenceObjectKind::Device;
+            if let Some(count) = reference_from_lane(object, kind) {
+                return count;
+            }
             return hosted_device_pointer_count_mutation(
                 object,
                 HOSTED_DEVICE_OP_REFERENCE_POINTER,

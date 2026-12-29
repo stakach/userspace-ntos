@@ -220,6 +220,9 @@ pub enum HostedIrqServiceKind {
     /// are `(adapter, operation, map token, three operands)`; the root owns the operation's
     /// meaning and answers with a status and three values.
     DmaMapping = 36,
+    /// `ObfReferenceObject(Object)` as `(Object, HostedDereferenceObjectKind)`, for the kinds that
+    /// are counted for each request: a device or a file.
+    Reference = 37,
 }
 
 impl HostedIrqServiceKind {
@@ -261,6 +264,7 @@ impl HostedIrqServiceKind {
             34 => Some(Self::FreeCompletedSystemBuffer),
             35 => Some(Self::DmaGateWait),
             36 => Some(Self::DmaMapping),
+            37 => Some(Self::Reference),
             _ => None,
         }
     }
@@ -785,6 +789,17 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 2
                         && self.arguments[0] != 0
                         && crate::HostedDereferenceObjectKind::from_raw(self.arguments[1]).is_some()
+                        && self.arguments[2..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::Reference => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 2
+                        && self.arguments[0] != 0
+                        && matches!(
+                            crate::HostedDereferenceObjectKind::from_raw(self.arguments[1]),
+                            Some(crate::HostedDereferenceObjectKind::Device
+                                | crate::HostedDereferenceObjectKind::File)
+                        )
                         && self.arguments[2..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::CurrentIdentity => {
@@ -3118,7 +3133,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(38), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3373,6 +3388,32 @@ mod tests {
         dereference.argument_count = 2;
         dereference.authority_cookie = 1;
         assert!(!dereference.valid(), "unexpected authority cookie");
+    }
+
+    #[test]
+    fn irq_reference_is_for_devices_and_files() {
+        // ObfReferenceObject: IRQL <= DISPATCH_LEVEL. The driver framework references its device
+        // in a DPC.
+        use crate::HostedDereferenceObjectKind as Kind;
+        assert_eq!(HostedIrqServiceKind::from_raw(37), Some(HostedIrqServiceKind::Reference));
+        let mut reference = service();
+        reference.kind = HostedIrqServiceKind::Reference;
+        reference.authority_cookie = 0;
+        reference.argument_count = 2;
+        reference.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+        reference.arguments[0] = 0x9000;
+        for (kind, valid) in
+            [(Kind::Device, true), (Kind::File, true), (Kind::Event, false), (Kind::Object, false)]
+        {
+            reference.arguments[1] = kind as u64;
+            assert_eq!(reference.valid(), valid, "{kind:?}");
+        }
+        reference.arguments[1] = Kind::Device as u64;
+        reference.arguments[2] = 1;
+        assert!(!reference.valid(), "trailing argument");
+        reference.arguments[2] = 0;
+        reference.arguments[0] = 0;
+        assert!(!reference.valid(), "the object is required");
     }
 
     #[test]
@@ -3683,7 +3724,7 @@ mod tests {
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
         assert_eq!(HostedIrqServiceKind::from_raw(35),
             Some(HostedIrqServiceKind::DmaGateWait));
-        assert_eq!(HostedIrqServiceKind::from_raw(37), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(38), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();
         control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;

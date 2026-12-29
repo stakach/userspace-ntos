@@ -555,8 +555,18 @@ pub(super) unsafe fn reference_pointer(
     reply_cap: u64,
     address: u64,
 ) -> (i32, u64) {
+    match authenticate(ch, reply_cap) {
+        Ok((_, domain)) => reference_pointer_for(domain, address),
+        Err(status) => (status, 0),
+    }
+}
+
+/// ObfReferenceObject of the authenticated domain, from its primary channel or a DPC's lane.
+pub(super) unsafe fn reference_pointer_for(
+    domain: HostedDomainIdentity,
+    address: u64,
+) -> (i32, u64) {
     let result = (|| -> Result<u64, i32> {
-        let (_, domain) = authenticate(ch, reply_cap)?;
         let Some(id) = row_for_pointer(domain, address) else {
             super::hosted_own_file_references::retain(domain, address)?;
             return Ok(address);
