@@ -43,6 +43,8 @@ mod native_object_handle_flags;
 mod native_peb_state;
 mod native_priority_class;
 mod native_priority_by_class;
+mod boost_watch;
+pub use boost_watch::BoostWatch;
 mod thread_boost;
 mod thread_quantum;
 pub use thread_boost::WakeBoost;

@@ -163,6 +163,9 @@ pub(crate) unsafe fn run_hosted(
             PROVIDER_WAIT_SUCCESSFUL_RESUMES.fetch_add(1, Ordering::Relaxed);
         }
     }
+    if let Some(boost) = resume.completion.boost.filter(|_| !resume.cancelled) {
+        crate::wake_boost::apply(&mut *nt_handler, continuation.pending.client().tid, boost);
+    }
     clock.pump_started(match continuation.pending {
         PendingComponentDispatch::Provider(_) => crate::hosted_resume_census::Kind::Provider,
         PendingComponentDispatch::Lpc(_) => crate::hosted_resume_census::Kind::Lpc,

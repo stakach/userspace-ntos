@@ -47,6 +47,8 @@ pub(crate) struct ComponentSuspensionCompletion {
     pub(super) lpc_message_id: u32,
     pub(super) lpc_reply_len: u32,
     pub(super) lpc_reply: [u8; nt_lpc_abi::PORT_MESSAGE_MAX_LEN],
+    /// The boost of the hosted thread whose dispatcher wait ended.
+    pub(super) boost: Option<nt_process::WakeBoost>,
 }
 
 impl ComponentSuspensionCompletion {
@@ -55,7 +57,12 @@ impl ComponentSuspensionCompletion {
         Self::provider(0)
     }
     pub(super) const fn provider(status: i32) -> Self {
+        Self::provider_wake(status, None)
+    }
+
+    pub(super) const fn provider_wake(status: i32, boost: Option<nt_process::WakeBoost>) -> Self {
         Self {
+            boost,
             status,
             lpc_message_id: 0,
             lpc_reply_len: 0,
@@ -68,6 +75,7 @@ impl ComponentSuspensionCompletion {
             return None;
         }
         let mut completion = Self {
+            boost: None,
             status,
             lpc_message_id: message_id,
             lpc_reply_len: reply.len() as u32,

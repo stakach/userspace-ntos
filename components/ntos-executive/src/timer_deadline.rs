@@ -48,7 +48,7 @@ pub(super) struct OwnerDeadlines {
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 76;
+pub(super) const OWNER_COUNT: usize = 77;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -85,6 +85,7 @@ pub(super) unsafe fn owners(
         ),
         (owner.user_timer, DELAY_TIMER_SOURCE_USER_TIMER),
         (thread_alert::next_deadline(now), DELAY_TIMER_SOURCE_THREAD_ALERT),
+        (wake_boost::next_deadline(), DELAY_TIMER_SOURCE_BOOST_SAMPLE),
         (service_sec_image::lpc_receive_wait_next_deadline(now), DELAY_TIMER_SOURCE_LPC_RECEIVE),
         (
             service_sec_image::provider_wait_next_deadline(now),

@@ -10,6 +10,7 @@ struct Selector<'a> {
     index: usize,
     event: Option<EventObjectId>,
     deferred_selected: u64,
+    boost: nt_process::WakeBoost,
 }
 
 impl EventSignalSelector for Selector<'_> {
@@ -37,7 +38,7 @@ impl EventSignalSelector for Selector<'_> {
         let selected = unsafe {
             match source {
                 DispatcherWaitSource::Native => {
-                    object_waiter_select_event_consumer(self.handler, self.index, sequence)
+                    object_waiter_select_event_consumer(self.handler, self.index, sequence, self.boost)
                 }
                 DispatcherWaitSource::Gui => unreachable!("no root GUI wait consumer"),
                 DispatcherWaitSource::Provider => {
@@ -46,6 +47,7 @@ impl EventSignalSelector for Selector<'_> {
                         self.event
                             .expect("provider selection requires a canonical Event"),
                         sequence,
+                        self.boost,
                     )
                 }
                 DispatcherWaitSource::HostedDriver => {
@@ -71,7 +73,9 @@ impl EventSignalSelector for Selector<'_> {
     }
 }
 
-pub(super) unsafe fn wake(index: usize, handler: &mut ExecNtHandler, mode: EventSignalMode) -> u64 {
+pub(super) unsafe fn wake(
+    index: usize, handler: &mut ExecNtHandler, mode: EventSignalMode, boost: nt_process::WakeBoost,
+) -> u64 {
     let event = handler.event_id_for_index(index);
     let operation = event.map(|id| {
         handler
@@ -85,6 +89,7 @@ pub(super) unsafe fn wake(index: usize, handler: &mut ExecNtHandler, mode: Event
             index,
             event,
             deferred_selected: 0,
+            boost,
         };
         nt_kernel_exec::select_event_signal(&mut selector, mode);
         selector.deferred_selected
