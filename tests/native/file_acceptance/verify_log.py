@@ -212,7 +212,13 @@ REQUIRED = {
     ("name-taken", "status"): 0xC0000035,
     ("name-other-case", "status"): 0,
     ("name-without-case", "status"): 0x40000000,
-    ("PASS", "cases"): 33,
+    ("refused-control", "status"): 0xC0000008,
+    ("refused-control", "iosb-unchanged"): 1,
+    ("refused-fs-control", "status"): 0xC0000008,
+    ("refused-fs-control", "iosb-unchanged"): 1,
+    ("refused-flush", "status"): 0xC0000008,
+    ("refused-flush", "iosb-unchanged"): 1,
+    ("PASS", "cases"): 34,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
