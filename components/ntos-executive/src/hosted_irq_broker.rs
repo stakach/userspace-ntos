@@ -4958,23 +4958,10 @@ unsafe fn dispatch_next_dpc(
     lanes
         .try_reserve_exact(1)
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    // The DPC stays queued while a stopped holder owns its instance's pool: at DISPATCH_LEVEL
-    // the lane's allocator could otherwise only wait on a thread that cannot run.
-    if instance(lane.projection_instance)
-        .is_some_and(|inst| !super::hosted_instance_pool_quiescent(inst.exec_pool_va))
-    {
-        return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
-    }
-    // Nor over a lane holding the device-reply lock across a root Call: the DPC's own device
-    // services would wait on it. The holder's release wakes root for the next pass (#420).
-    if instance(lane.projection_instance)
-        .is_some_and(|inst| !super::hosted_device_reply_dpc_may_start(inst.exec_pool_va))
-    {
-        return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
-    }
-    // The domain is one processor: no DPC starts while one of its lanes is stopped at
-    // DISPATCH_LEVEL holding a spin lock across a root call (#423).
-    if !super::hosted_domain_dpc_may_start(owner.domain_id, owner.domain_cookie) {
+    if !super::hosted_dpc_fence::may_start(HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId(owner.domain_id),
+        cookie: owner.domain_cookie,
+    }) {
         return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
     }
     let arena = lane.arena();
