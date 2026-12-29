@@ -95,7 +95,7 @@ impl CapturedConnect {
     pub(super) fn completion_finished(&self) -> bool {
         match self.source_allocation.owner {
             nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedDriver(_) => {
-                hosted_source_irp_ledger::deferred_free_requested(self.source_ticket)
+                hosted_source_irp_ledger::driver_finished(self.source_ticket)
             }
             nt_io_manager::source_irp_ledger::SourceIrpOwner::HostedCaller(_) => {
                 hosted_source_irp_ledger::caller_terminal_ready(

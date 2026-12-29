@@ -175,7 +175,7 @@ impl CapturedLowerFileLifecycle {
     pub(super) fn completion_finished(&self) -> bool {
         match self.allocation.owner {
             SourceIrpOwner::HostedDriver(_) =>
-                hosted_source_irp_ledger::deferred_free_requested(self.source),
+                hosted_source_irp_ledger::driver_finished(self.source),
             SourceIrpOwner::HostedCaller(_) =>
                 hosted_source_irp_ledger::caller_terminal_ready(self.source, self.allocation),
             SourceIrpOwner::Win32k => false,

@@ -107,3 +107,62 @@ fn the_row_keeps_the_room_of_the_descriptor() {
         Some(MDL_SIZE as u16 + 24)
     );
 }
+
+/// The descriptor of [`header`] with `flags` in it.
+fn flagged(virtual_address: u64, length: u32, flags: i16) -> MdlDescription {
+    let size = mdl_allocation_size(virtual_address, length).unwrap();
+    let mut mdl = header(virtual_address, length, size);
+    mdl[crate::MDL_OFF_FLAGS as usize..][..2].copy_from_slice(&flags.to_le_bytes());
+    MdlDescription::read(&mdl).unwrap()
+}
+
+#[test]
+fn a_descriptor_initialized_again_describes_its_new_range() {
+    // `MmInitializeMdl` over one long-lived block: a small transfer first, then a larger one.
+    let mut registry = MdlRegistry::new();
+    registry
+        .adopt(key(), BLOCK, || Some(description(0x7000, 0x200)))
+        .unwrap();
+    registry.build_for_nonpaged_key(key()).unwrap();
+    let id = registry.id_for(key()).unwrap();
+    assert_eq!(
+        registry.adopt(key(), BLOCK, || Some(description(0xa000, 0x3000))),
+        Ok(true)
+    );
+    assert_eq!(registry.id_for(key()), Some(id));
+    assert_eq!(
+        (registry.virtual_address(id), registry.byte_count(id)),
+        (Some(0xa000), Some(0x3000))
+    );
+    assert_eq!(
+        registry.allocated_bytes_for_key(key()),
+        mdl_allocation_size(0xa000, 0x3000)
+    );
+    assert!(!registry.is_locked(id), "its pages are not known yet");
+}
+
+#[test]
+fn only_a_descriptor_that_names_pages_of_its_own_moves_its_row() {
+    let mut registry = MdlRegistry::new();
+    registry
+        .adopt(key(), BLOCK, || Some(description(0x7000, 0x1000)))
+        .unwrap();
+    registry.build_for_nonpaged_key(key()).unwrap();
+    let id = registry.id_for(key()).unwrap();
+    // A driver may trim the count of locked pages. `IoBuildPartialMdl` binds its target itself.
+    for flags in [crate::MDL_PAGES_LOCKED, crate::MDL_PARTIAL] {
+        assert_eq!(
+            registry.adopt(key(), BLOCK, || Some(flagged(0x7000, 0x800, flags))),
+            Ok(false)
+        );
+        assert_eq!(registry.byte_count(id), Some(0x1000));
+        assert!(registry.is_locked(id));
+    }
+    // Somebody still reads the old range.
+    registry.add_mapping(id).unwrap();
+    assert_eq!(
+        registry.adopt(key(), BLOCK, || Some(description(0xa000, 0x20))),
+        Ok(false)
+    );
+    assert_eq!(registry.virtual_address(id), Some(0x7000));
+}

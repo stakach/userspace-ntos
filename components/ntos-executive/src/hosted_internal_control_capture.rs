@@ -81,7 +81,7 @@ impl CapturedSourceInternalControl {
     }
 
     pub(super) fn completion_finished(&self) -> bool {
-        hosted_source_irp_ledger::deferred_free_requested(self.source)
+        hosted_source_irp_ledger::driver_finished(self.source)
     }
 
     pub(super) fn validate_source(&self) -> Result<(), CaptureError> {
