@@ -1,4 +1,4 @@
-//! `IoCreateStreamFileObject`: a file object a file system makes for itself, without an open.
+//! `IoCreateStreamFileObject[Lite]`: a file object a file system makes for itself, without an open.
 //!
 //! It lives in the driver's own pool and only that driver knows it, so its reference count is
 //! kept here. The last reference sends `IRP_MJ_CLOSE`.
@@ -88,7 +88,8 @@ unsafe fn count_volume_block(vpb: u64, up: bool) {
 }
 
 /// `PFILE_OBJECT IoCreateStreamFileObject(PFILE_OBJECT, PDEVICE_OBJECT)`; a failure is raised.
-pub(super) unsafe fn create(related: u64, device: u64) -> Result<u64, i32> {
+/// `IoCreateStreamFileObjectLite` does the same without the cleanup request.
+pub(super) unsafe fn create(related: u64, device: u64, cleanup: bool) -> Result<u64, i32> {
     let device = if related != 0 { read_unaligned((related + 0x08) as *const u64) } else { device };
     if hosted_synchronous_fsd_request::device_contract(device).is_none() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -112,6 +113,7 @@ pub(super) unsafe fn create(related: u64, device: u64) -> Result<u64, i32> {
     flags.write_unaligned(FO_STREAM_FILE | FO_HANDLE_CREATED);
     s_obf_reference_object(device);
     count_volume_block(read_unaligned((device + DEVICE_VPB) as *const u64), true);
+    if !cleanup { return Ok(file); }
     // The handle NT makes and closes at once ends in this request.
     let cleanup = FileRequest::new(file, major::IRP_MJ_CLEANUP, IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
     let _ = cleanup.send();

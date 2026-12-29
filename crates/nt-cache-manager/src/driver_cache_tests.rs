@@ -691,3 +691,48 @@ fn a_stream_without_a_cache_map_has_no_data_in_place() {
         Err(STATUS_INVALID_PARAMETER)
     );
 }
+
+#[test]
+fn a_mapped_range_is_one_piece_of_the_cache() {
+    let file = contents(2 * VIEW + 5);
+    let cache = cache(file.clone(), 8);
+    let at = VIEW as u64 + 2048;
+    assert_eq!(cache.map(STREAM, at, 2048, false), Ok(Mapping::WouldBlock));
+    let Ok(Mapping::InPlace(piece)) = cache.map(STREAM, at, 2048, true) else {
+        panic!("the range is inside one view");
+    };
+    assert_eq!(bytes(&piece), &file[VIEW + 2048..VIEW + 4096]);
+    // Others see and change the same data.
+    write(&cache, VIEW + 2048, b"new").unwrap();
+    assert_eq!(&bytes(&piece)[..3], b"new");
+    assert_eq!(
+        cache.map(STREAM, at, 1, false),
+        Ok(Mapping::InPlace(Piece { length: 1, ..piece }))
+    );
+    // Two pieces are a quarter of the views.
+    assert_eq!(cache.map(STREAM, at, 1, true), Ok(Mapping::Copy));
+    for _ in 0..2 {
+        cache.release(STREAM, [piece], false, false).unwrap();
+    }
+    assert_eq!(
+        cache.map(STREAM, VIEW as u64 - 1, 2, true),
+        Ok(Mapping::Copy)
+    );
+}
+
+#[test]
+fn a_mapping_ends_with_the_last_page_of_the_file() {
+    let cache = cache(contents(PAGE + 5), 8);
+    let refused = Err(STATUS_INVALID_PARAMETER);
+    assert_eq!(
+        cache.map(STREAM, PAGE as u64, PAGE as u32 + 1, true),
+        refused
+    );
+    assert_eq!(cache.map(STREAM, 0, 0, true), refused);
+    assert_eq!(cache.map(STREAM + 8, 0, 1, true), refused);
+    let Ok(Mapping::InPlace(piece)) = cache.map(STREAM, PAGE as u64, PAGE as u32, true) else {
+        panic!("the page exists");
+    };
+    assert!(bytes(&piece)[5..].iter().all(|byte| *byte == 0));
+    cache.release(STREAM, [piece], false, false).unwrap();
+}

@@ -175,7 +175,7 @@ fn filesystem_paging_and_noncached_reads_keep_their_request_flags() {
     }, buffered).unwrap();
     assert!(admitted.request_flags.is_paging_io());
     // Words NT never issues for READ, or I/O Manager completion state, are refused.
-    for raw in [0x02, 0x03, 0x08, 0x80, 0x800] {
+    for raw in [0x02, 0x03, 0x80, 0x800] {
         assert!(admit(
             SourceDeviceTransferRequest { irp_flags: raw, ..request(neither) }, neither,
         ).is_none(), "{raw:#x}");

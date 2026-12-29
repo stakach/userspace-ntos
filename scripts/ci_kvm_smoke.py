@@ -1295,7 +1295,7 @@ def main():
                         help="diagnostic profile: require the no-window observer READY receipt "
                              "before Start-menu input")
     parser.add_argument("--data-disk", type=Path,
-                        help="attach this raw image as the guest's second disk")
+                        help="attach this raw image as the guest's second disk, or an .iso as a disc")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
                             metavar="STEPS_JSON",
                         help="after the sealed Explorer desktop, drive guest input from a step "

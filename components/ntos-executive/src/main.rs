@@ -143,6 +143,7 @@ mod video_device;
 mod win32k_pe;
 mod ex_rundown_exports;
 mod rtl_avl_exports;
+mod rtl_generic_table_exports;
 mod kernel_frame_capture;
 mod win32k_frame_capture;
 mod win32k_seh_image;
@@ -24245,6 +24246,7 @@ const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
 const MUTANT_QUERY_STATE: u32 = 0x0001;
 const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 const DELETE_ACCESS: u32 = 0x0001_0000;
+const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 
 const OBJ_KIND_DIRECTORY: u8 = 0;
 const OBJ_KIND_SYMBOLIC_LINK: u8 = 1;

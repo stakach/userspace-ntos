@@ -19,6 +19,8 @@ const COMPLETE_IDLE_STATE: u64 = 11;
 const COMPLETE_POWER_NOT_REQUIRED: u64 = 12;
 const REPORT_POWERED_ON: u64 = 13;
 const POWER_CONTROL: u64 = 14;
+const START: u64 = 15;
+const SET_IDLE_TIMEOUT: u64 = 16;
 const MAX_COMPONENTS: u32 = 0xffff;
 const MAX_IDLE_STATES: u32 = 64;
 const MAX_PROVIDERS: u32 = 64;
@@ -63,6 +65,8 @@ struct Registration {
     callbacks: Callbacks,
     components: Vec<Option<ComponentDescription>>,
     core: Option<PofxHandle>,
+    /// How long the device stays idle before its power may go, in 100 ns units.
+    idle_timeout: u64,
 }
 
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(0);
@@ -176,6 +180,16 @@ pub(super) extern "win64" fn idle(handle: u64, component: u32, flags: u32) {
 
 pub(super) extern "win64" fn unregister_device(handle: u64) {
     must_complete(UNREGISTER, handle, 0, 0);
+}
+
+/// `VOID PoFxStartDevicePowerManagement(POHANDLE)`. It cannot fail, so a refusal stops here.
+pub(super) extern "win64" fn start_device_power_management(handle: u64) {
+    must_complete(START, handle, 0, 0);
+}
+
+/// `VOID PoFxSetDeviceIdleTimeout(POHANDLE, ULONGLONG)`.
+pub(super) extern "win64" fn set_device_idle_timeout(handle: u64, timeout: u64) {
+    must_complete(SET_IDLE_TIMEOUT, handle, 0, timeout);
 }
 
 pub(super) extern "win64" fn set_latency(handle: u64, component: u32, latency: u64) {
@@ -320,7 +334,8 @@ pub(crate) fn service(
             Err(_) => return (STATUS_INSUFFICIENT_RESOURCES, 0),
         };
         rows.push(Registration { cookie, domain, instance: index, driver_id: inst.driver_id,
-            pdo: pdo_id.raw(), count: b as u32, callbacks, components, core: None });
+            pdo: pdo_id.raw(), count: b as u32, callbacks, components, core: None,
+            idle_timeout: 0 });
         return (STATUS_SUCCESS, cookie);
     }
     let Some(position) = rows.iter().position(|row| row.cookie == a && row.domain == domain
@@ -391,6 +406,14 @@ pub(crate) fn service(
         rows.remove(position);
         return (STATUS_SUCCESS, 0);
     }
+    if op == START {
+        // From here on the driver expects its callbacks, and this broker makes none.
+        return (STATUS_NOT_SUPPORTED, 0);
+    }
+    if op == SET_IDLE_TIMEOUT {
+        row.idle_timeout = c;
+        return (STATUS_SUCCESS, 0);
+    }
     if op == POWER_CONTROL {
         // No platform extension has registered a power-control provider.
         // The request has no effect and must not report synthetic success.
@@ -404,8 +427,7 @@ pub(crate) fn service(
     if matches!(op, ACTIVATE | IDLE)
         && unsafe { manager() }.started(row.cookie, core) != Ok(false)
     {
-        // No runtime-start export is bound for the pinned dxgkrnl image.
-        // A future starter must add callback tickets before any count edge.
+        // START is refused. A future starter must add callback tickets before any count edge.
         return (STATUS_INVALID_DEVICE_REQUEST, 0);
     }
     match op {

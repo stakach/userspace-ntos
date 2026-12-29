@@ -339,6 +339,11 @@ impl Drop for HostedDmaAllocationGuard {
 }
 fn token() -> u64 { core::ptr::addr_of!(TOKEN) as u64 }
 struct HostedDmaAdapterMetadata { adapter_id: u64 }
+mod hosted_dma_bounce {
+    pub unsafe fn collect(source: u64, bounce: u64, length: u64) {
+        super::dma_copy_bytes(source, bounce, length);
+    }
+}
 unsafe fn dma_adapter_metadata(adapter: u64) -> Option<HostedDmaAdapterMetadata> {
     (adapter == 7).then_some(HostedDmaAdapterMetadata { adapter_id: 7 })
 }

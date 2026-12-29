@@ -140,7 +140,7 @@ unsafe extern "win64" fn check_ea_buffer(list: *const u8, length: u32, error: *m
 }
 
 /// `BOOLEAN IoIsOperationSynchronous(PIRP)`.
-unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
+pub(super) unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
     let irp_flags = read_unaligned((irp + 0x10) as *const u32);
     let stack = read_unaligned((irp + 0xB8) as *const u64);
     let file = read_unaligned((stack + 0x30) as *const u64);
@@ -148,6 +148,17 @@ unsafe extern "win64" fn is_synchronous(irp: u64) -> u8 {
     let file_flags = if file == 0 { 0 } else { read_unaligned((file + 0x50) as *const u32) };
     u8::from(is_operation_synchronous(irp_flags, file_flags))
 }
+
+/// `VOID IoGetStackLimits(PULONG_PTR LowLimit, PULONG_PTR HighLimit)`.
+unsafe extern "win64" fn stack_limits(low: *mut u64, high: *mut u64) {
+    const _: () = assert!(FSD_STACK_FRAMES == FSD_WORKER_STACK_FRAMES);
+    let used = current_component_stack().expect("a driver runs on one of its stacks");
+    low.write_unaligned(used.end - FSD_STACK_BYTES);
+    high.write_unaligned(used.end);
+}
+
+/// `MM_SYSTEMSIZE MmQuerySystemSize(VOID)`: `MmLargeSystem`, which is any workstation with 32 MB.
+extern "win64" fn system_size() -> u32 { 2 }
 
 static VPB_SPIN_LOCK: AtomicU64 = AtomicU64::new(0);
 
@@ -199,6 +210,8 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("MmFlushImageSection", flush_image_section as *const () as usize as u64);
     reg.bind("MmCanFileBeTruncated", can_file_be_truncated as *const () as usize as u64);
     reg.bind("IoCheckEaBufferValidity", check_ea_buffer as *const () as usize as u64);
+    reg.bind("IoGetStackLimits", stack_limits as *const () as usize as u64);
+    reg.bind("MmQuerySystemSize", system_size as *const () as usize as u64);
     reg.bind("IoIsOperationSynchronous", is_synchronous as *const () as usize as u64);
     reg.bind("IoAcquireVpbSpinLock", acquire_vpb_lock as *const () as usize as u64);
     reg.bind("IoReleaseVpbSpinLock", release_vpb_lock as *const () as usize as u64);

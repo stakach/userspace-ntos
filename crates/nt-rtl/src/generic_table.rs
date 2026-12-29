@@ -7,7 +7,7 @@
 use core::ffi::c_void;
 use core::ptr::{copy_nonoverlapping, null_mut};
 
-use super::splay::{self, SplayLinks};
+use crate::splay::{self, SplayLinks};
 
 /// `TABLE_SEARCH_RESULT`.
 #[repr(u32)]
@@ -48,13 +48,23 @@ impl ListEntry {
     }
 }
 
-/// `RTL_GENERIC_TABLE` compare callback.
-pub type CompareRoutine =
-    unsafe extern "system" fn(*mut RtlGenericTable, *mut c_void, *mut c_void) -> u32;
-/// `RTL_GENERIC_TABLE` allocate callback.
-pub type AllocateRoutine = unsafe extern "system" fn(*mut RtlGenericTable, u32) -> *mut c_void;
-/// `RTL_GENERIC_TABLE` free callback.
-pub type FreeRoutine = unsafe extern "system" fn(*mut RtlGenericTable, *mut c_void);
+/// Callers are Windows images, also where this crate is built for another system.
+macro_rules! callback_types {
+    ($abi:literal) => {
+        /// `RTL_GENERIC_TABLE` compare callback.
+        pub type CompareRoutine =
+            unsafe extern $abi fn(*mut RtlGenericTable, *mut c_void, *mut c_void) -> u32;
+        /// `RTL_GENERIC_TABLE` allocate callback.
+        pub type AllocateRoutine =
+            unsafe extern $abi fn(*mut RtlGenericTable, u32) -> *mut c_void;
+        /// `RTL_GENERIC_TABLE` free callback.
+        pub type FreeRoutine = unsafe extern $abi fn(*mut RtlGenericTable, *mut c_void);
+    };
+}
+#[cfg(target_arch = "x86_64")]
+callback_types!("win64");
+#[cfg(not(target_arch = "x86_64"))]
+callback_types!("system");
 
 /// `RTL_GENERIC_TABLE` on x64.
 #[repr(C)]
@@ -508,33 +518,41 @@ mod tests {
     use core::alloc::Layout;
     use std::alloc::alloc;
 
-    unsafe extern "system" fn compare_i32(
-        _table: *mut RtlGenericTable,
-        first: *mut c_void,
-        second: *mut c_void,
-    ) -> u32 {
-        let a = unsafe { *(first as *const i32) };
-        let b = unsafe { *(second as *const i32) };
-        if a < b {
-            GENERIC_LESS_THAN
-        } else if a > b {
-            GENERIC_GREATER_THAN
-        } else {
-            GENERIC_EQUAL
-        }
-    }
+    macro_rules! callbacks {
+        ($abi:literal) => {
+            unsafe extern $abi fn compare_i32(
+                _table: *mut RtlGenericTable,
+                first: *mut c_void,
+                second: *mut c_void,
+            ) -> u32 {
+                let a = unsafe { *(first as *const i32) };
+                let b = unsafe { *(second as *const i32) };
+                if a < b {
+                    GENERIC_LESS_THAN
+                } else if a > b {
+                    GENERIC_GREATER_THAN
+                } else {
+                    GENERIC_EQUAL
+                }
+            }
 
-    unsafe extern "system" fn allocate_node(
-        _table: *mut RtlGenericTable,
-        byte_size: u32,
-    ) -> *mut c_void {
-        let layout = Layout::from_size_align(byte_size as usize, 8).unwrap();
-        unsafe { alloc(layout) as *mut c_void }
-    }
+            unsafe extern $abi fn allocate_node(
+                _table: *mut RtlGenericTable,
+                byte_size: u32,
+            ) -> *mut c_void {
+                let layout = Layout::from_size_align(byte_size as usize, 8).unwrap();
+                unsafe { alloc(layout) as *mut c_void }
+            }
 
-    unsafe extern "system" fn free_node(_table: *mut RtlGenericTable, _buffer: *mut c_void) {
-        // The tests leak the tiny allocations; production callers provide the matching free routine.
+            unsafe extern $abi fn free_node(_table: *mut RtlGenericTable, _buffer: *mut c_void) {
+                // The tests leak the tiny allocations; production callers provide the matching free routine.
+            }
+        };
     }
+    #[cfg(target_arch = "x86_64")]
+    callbacks!("win64");
+    #[cfg(not(target_arch = "x86_64"))]
+    callbacks!("system");
 
     #[test]
     fn insert_lookup_duplicate_and_delete() {

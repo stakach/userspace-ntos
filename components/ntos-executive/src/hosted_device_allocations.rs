@@ -1989,6 +1989,19 @@ pub(super) fn retire_canonical_pointer(
     Ok(())
 }
 
+/// The pointer `domain` has for a device, its own or that of a copy.
+pub(super) fn live_address(
+    domain: HostedDomainIdentity,
+    device: nt_io_manager::DeviceId,
+) -> Option<u64> {
+    let _guard = lock();
+    rows().iter()
+        .filter(|row| row.canonical_live && !row.retirement_pending)
+        .filter_map(|row| row.registration)
+        .find(|registration| registration.domain() == domain && registration.device_id() == device)
+        .map(|registration| registration.address())
+}
+
 /// The source owner is already locked. Acquire the allocation catalog before the pool, matching
 /// the physical retirement order, and hold both through the requestor ETHREAD write.
 pub(super) fn with_live_verify_device_registration<T>(

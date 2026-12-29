@@ -20,11 +20,22 @@ fn guid_formatter_preserves_windows_mixed_endian_layout_and_nul() {
 }
 
 #[test]
-fn version_writer_rejects_wrong_size_before_touching_output() {
+fn a_caller_that_did_not_set_the_size_gets_the_version() {
     for declared in [0, 1, 0x113, 0x115, 0x11b, 0x11d, u32::MAX] {
         let mut output = [0xa5; 0x11c];
         output[..4].copy_from_slice(&declared.to_le_bytes());
-        let before = output;
+        assert_eq!(write_version_info(&mut output), Some(()));
+        assert_eq!(u32::from_le_bytes(output[4..8].try_into().unwrap()), 5);
+        assert_eq!(&output[20..], &[0xa5; 0x11c - 20]);
+    }
+}
+
+#[test]
+fn a_buffer_shorter_than_its_layout_is_refused() {
+    for (declared, length) in [(0u32, 19), (0x11c, 0x11b)] {
+        let mut output = vec![0xa5; length];
+        output[..4].copy_from_slice(&declared.to_le_bytes());
+        let before = output.clone();
         assert_eq!(write_version_info(&mut output), None);
         assert_eq!(output, before);
     }
@@ -34,7 +45,7 @@ fn version_writer_rejects_wrong_size_before_touching_output() {
 fn version_writer_populates_only_declared_base_or_extended_layout() {
     let mut base = [0xa5; 0x11c];
     base[..4].copy_from_slice(&0x114u32.to_le_bytes());
-    assert_eq!(write_version_info(&mut base), Some(0x114));
+    assert_eq!(write_version_info(&mut base), Some(()));
     assert_eq!(u32::from_le_bytes(base[4..8].try_into().unwrap()), 5);
     assert_eq!(u32::from_le_bytes(base[8..12].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(base[12..16].try_into().unwrap()), 3790);
@@ -44,7 +55,7 @@ fn version_writer_populates_only_declared_base_or_extended_layout() {
 
     let mut extended = [0xa5; 0x11c];
     extended[..4].copy_from_slice(&0x11cu32.to_le_bytes());
-    assert_eq!(write_version_info(&mut extended), Some(0x11c));
+    assert_eq!(write_version_info(&mut extended), Some(()));
     assert_eq!(&extended[0x114..0x11a], &[0; 6]);
     assert_eq!(extended[0x11a], 1);
     assert_eq!(extended[0x11b], 0);
@@ -77,10 +88,10 @@ fn native_guid_string_is_owned_by_supplied_pool_and_releasable() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn native_version_guard_prevents_bad_size_overwrite() {
+fn native_version_writes_only_the_basic_fields_for_an_unknown_size() {
     let mut output = [0xa5u8; 0x11c];
     output[..4].copy_from_slice(&0x11du32.to_le_bytes());
-    let before = output;
-    assert_eq!(native::rtl_get_version(output.as_mut_ptr()) as u32, 0xc000000d);
-    assert_eq!(output, before);
+    assert_eq!(native::rtl_get_version(output.as_mut_ptr()), 0);
+    assert_eq!(u32::from_le_bytes(output[4..8].try_into().unwrap()), 5);
+    assert_eq!(&output[20..], &[0xa5; 0x11c - 20]);
 }

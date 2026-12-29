@@ -18,6 +18,8 @@ impl DeviceType {
     pub const MASS_STORAGE: DeviceType = DeviceType(0x0000_002d);
     pub const DISK_FILE_SYSTEM: DeviceType = DeviceType(0x0000_0008);
     pub const CD_ROM_FILE_SYSTEM: DeviceType = DeviceType(0x0000_0003);
+    pub const FILE_SYSTEM: DeviceType = DeviceType(0x0000_0009);
+    pub const NETWORK: DeviceType = DeviceType(0x0000_0012);
     pub const NETWORK_FILE_SYSTEM: DeviceType = DeviceType(0x0000_0014);
     pub const TAPE_FILE_SYSTEM: DeviceType = DeviceType(0x0000_0020);
     pub const KEYBOARD: DeviceType = DeviceType(0x0000_000b);

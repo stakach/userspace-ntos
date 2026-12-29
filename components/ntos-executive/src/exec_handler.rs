@@ -1963,7 +1963,7 @@ fn trace_winlogon_post_lsa_registry(
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RegistryKeyStats {
-    subkeys: u32,
+    pub(crate) subkeys: u32,
     max_subkey_name_bytes: u32,
     max_subkey_class_bytes: u32,
     values: u32,

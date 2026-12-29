@@ -1,5 +1,5 @@
 //! The file cache of one driver domain: what `CcInitializeCacheMap`, `CcCopyRead`, `CcCopyWrite`,
-//! `CcZeroData`, `CcMdlRead`, `CcPrepareMdlWrite`, `CcFlushCache`, `CcPurgeCacheSection`,
+//! `CcZeroData`, `CcMdlRead`, `CcPrepareMdlWrite`, `CcMapData`, `CcFlushCache`, `CcPurgeCacheSection`,
 //! `CcSetFileSizes` and `CcUninitializeCacheMap` do.
 //!
 //! A stream is keyed by its `SECTION_OBJECT_POINTERS`, which every file object of the stream
@@ -114,6 +114,15 @@ struct Stream {
 pub struct Piece {
     pub data: *mut u8,
     pub length: u32,
+}
+
+/// The answer to [`DriverCache::map`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapping {
+    InPlace(Piece),
+    /// The range spans views, or enough of them are handed out. A copy has to do.
+    Copy,
+    WouldBlock,
 }
 
 /// Where a write takes its bytes from.
@@ -604,7 +613,41 @@ impl<H: CacheHost> DriverCache<H> {
         }
     }
 
-    /// `CcMdlReadComplete`, and with `written` `CcMdlWriteComplete`: the caller is done with
+    /// `CcMapData`: one unbroken range to look at, until [`Self::release`]. It may reach to the
+    /// end of the file's last page.
+    pub fn map(&self, stream: u64, offset: u64, length: u32, wait: bool) -> Result<Mapping, i32> {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held at every use.
+            unsafe {
+                let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
+                let end = offset
+                    .checked_add(u64::from(length))
+                    .filter(|end| length != 0 && *end <= pages_up(size))
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+                let index = offset / VIEW_BYTES;
+                loop {
+                    let enough = self.state().pieces >= self.maximum_views / 4;
+                    if enough || index != (end - 1) / VIEW_BYTES {
+                        return Ok(Mapping::Copy);
+                    }
+                    match self.ready(stream, index, pages_in_view(index, offset, end), wait)? {
+                        Ready::Yes => break,
+                        Ready::Again => {}
+                        Ready::WouldBlock => return Ok(Mapping::WouldBlock),
+                    }
+                }
+                self.state().pieces += 1;
+                let data = self.enter(stream, index, 0);
+                Ok(Mapping::InPlace(Piece {
+                    data: data.add((offset % VIEW_BYTES) as usize),
+                    length,
+                }))
+            }
+        })
+        .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+    }
+
+    /// `CcMdlReadComplete`, `CcUnpinData`, and with `written` `CcMdlWriteComplete`: the caller is done with
     /// pieces of `stream`. It takes them one after the other with the lock held.
     pub fn release(
         &self,

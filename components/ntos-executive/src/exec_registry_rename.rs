@@ -6,7 +6,6 @@ use crate::mutable_hive_edit_route::{EditOwner, STATUS_DEVICE_NOT_READY};
 use crate::mutable_hive_prepared_edit::PreparedEdit;
 
 const KEY_WRITE: u32 = 0x0002_0006;
-const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 
 impl ExecNtHandler {
     /// `NtRenameKey(KeyHandle[0], NewName[1])`. As in Wine, an unreadable or empty name is refused

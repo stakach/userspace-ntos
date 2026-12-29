@@ -20,11 +20,15 @@ use nt_status::NtStatus;
 const OP_QUESTION: u64 = 1;
 const OP_BIND: u64 = 2;
 const OP_ANSWER: u64 = 3;
+const OP_FORGET: u64 = 4;
 
 const IRP_MOUNT_COMPLETION: u32 = 0x02;
 const IRP_SYNCHRONOUS_PAGING_IO: u32 = 0x40;
 const DEVICE_VPB: u64 = 0x38;
+const VPB_FLAGS: u64 = 0x04;
+const VPB_MOUNTED: u16 = 1;
 const VPB_MOUNTED_DEVICE: u64 = 0x08;
+const VPB_REFERENCE_COUNT: u64 = 0x1C;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -61,7 +65,7 @@ pub(super) unsafe fn component_dispatch() -> (i32, u64) {
         core::ptr::read_volatile(hosted_lane_window::component_arg() as *const Question)
     };
     if question.load != 0 {
-        let status = send(question.file_system, IRP_MN_LOAD_FILE_SYSTEM, None);
+        let status = send(question.file_system, IRP_MN_LOAD_FILE_SYSTEM, None, 0);
         return (call(OP_ANSWER, status as u32 as u64, 0), 0);
     }
     let volume = question.volume.address_or_copy(|copy| call(OP_BIND, copy, 0) == STATUS_SUCCESS);
@@ -79,8 +83,10 @@ unsafe fn mount(file_system: u64, volume: u64) -> (i32, u64) {
     if vpb == 0 {
         return (STATUS_INVALID_DEVICE_REQUEST, 0);
     }
-    let status = send(file_system, IRP_MN_MOUNT_VOLUME, Some((vpb, volume)));
+    let status = send(file_system, IRP_MN_MOUNT_VOLUME, Some((vpb, volume)), 0);
     let mounted = if status >= 0 {
+        *((vpb + VPB_FLAGS) as *mut u16) |= VPB_MOUNTED;
+        *((vpb + VPB_REFERENCE_COUNT) as *mut u32) += 1;
         read_unaligned((vpb + VPB_MOUNTED_DEVICE) as *const u64)
     } else {
         0
@@ -88,8 +94,15 @@ unsafe fn mount(file_system: u64, volume: u64) -> (i32, u64) {
     (status, mounted)
 }
 
-/// Send a file system control request about `volume`, which is a VPB and its device.
-unsafe fn send(file_system: u64, minor: u8, volume: Option<(u64, u64)>) -> i32 {
+/// `file_system` no longer has its volume on `volume`; both are this driver's pointers.
+pub(super) unsafe fn forget(volume: u64, file_system: u64) -> i32 {
+    call(OP_FORGET, volume, file_system)
+}
+
+/// Send a file system control request about `volume`, which is a VPB and a device.
+pub(super) unsafe fn send(
+    file_system: u64, minor: u8, volume: Option<(u64, u64)>, stack_flags: u8,
+) -> i32 {
     let stack = |device| hosted_synchronous_fsd_request::device_contract(device)
         .map(|(stack_count, _)| stack_count);
     let stack_count = match (stack(file_system), volume.map(|(_, device)| stack(device))) {
@@ -114,8 +127,9 @@ unsafe fn send(file_system: u64, minor: u8, volume: Option<(u64, u64)>) -> i32 {
         device_object: file_system,
         ..Default::default()
     }).expect("the slice is one stack location");
+    *((next + 2) as *mut u8) = stack_flags;
     if let Some((vpb, device)) = volume {
-        // Parameters.MountVolume
+        // Parameters.MountVolume and Parameters.VerifyVolume
         write_unaligned((next + 0x08) as *mut u64, vpb);
         write_unaligned((next + 0x10) as *mut u64, device);
     }
@@ -292,6 +306,14 @@ unsafe fn serve(
     let (index, inst) = instance_for_pump_channel(channel, reply_cap)
         .ok_or(NtStatus::ACCESS_DENIED)?;
     let domain = instance_domain_identity(inst).ok_or(NtStatus::ACCESS_DENIED)?;
+    if operation == OP_FORGET && a3 == 0 {
+        hosted_driver_caller(index, inst, badge).ok_or(NtStatus::ACCESS_DENIED)?;
+        let io = io_manager_mut();
+        let device = |address| io.hosted_device_by_identity(domain, address)
+            .ok_or(NtStatus::INVALID_PARAMETER);
+        let (volume, file_system) = (device(a1)?, device(a2)?);
+        return io.forget_file_system(volume, file_system);
+    }
     let running = (*core::ptr::addr_of_mut!(RUNNING)).as_mut()
         .filter(|running| running.question.file_system.domain() == domain
             && running.answer.is_none())

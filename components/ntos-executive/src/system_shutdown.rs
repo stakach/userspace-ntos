@@ -75,6 +75,8 @@ struct Owner {
     /// The devices that this step has yet to tell, the next one at the end.
     listed: Option<Vec<DeviceId>>,
     flush: Option<DurableRegistryRequest>,
+    /// The routines of `\Callback\PowerState` have been given their call.
+    callbacks_owed: bool,
     /// When to look again, while a step waits.
     retry_at: Option<u64>,
     running: bool,
@@ -86,6 +88,7 @@ static mut OWNER: Owner = Owner {
     notification: None,
     listed: None,
     flush: None,
+    callbacks_owed: false,
     retry_at: None,
     running: false,
 };
@@ -129,6 +132,7 @@ pub(crate) unsafe fn drive(handler: &mut crate::ExecNtHandler) {
     owner.running = true;
     while let Some(step) = owner.shutdown.step() {
         let finished = match step {
+            ShutdownStep::PowerStateCallbacks => power_state_callbacks(owner),
             ShutdownStep::FirstChance => notify(owner, |_| registered(ShutdownStage::FirstChance)),
             ShutdownStep::LastChance => notify(owner, |_| registered(ShutdownStage::LastChance)),
             ShutdownStep::FileSystems => notify_listed(owner, file_systems, Told::Shutdown),
@@ -148,6 +152,15 @@ pub(crate) unsafe fn drive(handler: &mut crate::ExecNtHandler) {
         owner.shutdown.finish_step();
     }
     owner.running = false;
+}
+
+/// The service loop delivers the calls between two looks at them.
+unsafe fn power_state_callbacks(owner: &mut Owner) -> bool {
+    use crate::driver_launch::hosted_driver_callback_object as callbacks;
+    if !core::mem::replace(&mut owner.callbacks_owed, true) {
+        callbacks::system_leaves_working_state();
+    }
+    callbacks::all_told()
 }
 
 unsafe fn registered(stage: ShutdownStage) -> Option<(DeviceId, Told)> {

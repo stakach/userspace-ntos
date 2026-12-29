@@ -4,13 +4,13 @@
 
 use nt_io_manager::{WDM_X64_IRP_APC_ENVIRONMENT_OFFSET, WDM_X64_IRP_THREAD_OFFSET};
 use nt_kernel_abi::ps_hosted_x64::{
-    ETHREAD_BODY_BYTES, KTHREAD_APC_STATE_PROCESS, KTHREAD_PROCESS,
+    EPROCESS_BODY_BYTES, EPROCESS_UNIQUE_PROCESS_ID, ETHREAD_BODY_BYTES, KTHREAD_APC_STATE_PROCESS, KTHREAD_PROCESS,
 };
 use std::cell::RefCell;
 
 #[path = "../../../components/ntos-executive/src/hosted_driver_requestor_process.rs"]
 mod hosted_driver_requestor_process;
-use hosted_driver_requestor_process::requestor_process;
+use hosted_driver_requestor_process::{requestor_process, requestor_process_id};
 
 const OWN: u64 = 0xffff_8000_1111_0000;
 const ATTACHED: u64 = 0xffff_8000_2222_0000;
@@ -64,4 +64,15 @@ fn an_attached_packet_asks_root() {
     let irp = packet.0.as_ptr() as u64;
     assert_eq!(requestor_process(irp), ATTACHED);
     assert_eq!(ASKED.take(), [irp]);
+}
+
+#[test]
+fn the_process_of_a_packet_names_its_id() {
+    let mut process = [0u64; EPROCESS_BODY_BYTES / 8];
+    process[EPROCESS_UNIQUE_PROCESS_ID / 8] = 0x1c4;
+    let mut body = thread();
+    body[KTHREAD_PROCESS / 8] = process.as_ptr() as u64;
+    let sent = packet(body.as_ptr() as u64, 0);
+    assert_eq!(requestor_process_id(sent.0.as_ptr() as u64), 0x1c4);
+    assert_eq!(requestor_process_id(packet(0, 0).0.as_ptr() as u64), 0);
 }

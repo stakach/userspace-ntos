@@ -234,3 +234,26 @@ fn random_traffic_never_breaks_exclusion_or_loses_a_waiter() {
         }
     }
 }
+
+#[test]
+fn an_owner_pointer_takes_over_what_a_thread_holds() {
+    let mut resource = Resource::new();
+    assert_eq!(resource.ask(8, Exclusive, false), Acquired);
+    unsafe { resource.native().set_owner(8, 0x1003) }.unwrap();
+    assert_eq!((resource.held(8), resource.held(0x1003)), (0, 1));
+    assert_eq!(resource.ask(16, Exclusive, true), WaitExclusive);
+    assert_eq!(resource.release(0x1003), EXCLUSIVE);
+    unsafe { resource.native().finish_exclusive(16) };
+    assert_eq!(resource.release(16), NOBODY);
+    // Two threads share, and give their part to the same owner.
+    for thread in [8, 16] {
+        assert_eq!(resource.ask(thread, Shared, false), Acquired);
+        unsafe { resource.native().set_owner(thread, 0x1003) }.unwrap();
+    }
+    assert_eq!(resource.held(0x1003), 2);
+    assert_eq!(resource.release(0x1003), NOBODY);
+    assert_eq!(resource.ask(24, Exclusive, false), Refused);
+    assert_eq!(resource.release(0x1003), NOBODY);
+    assert_eq!(resource.ask(24, Exclusive, false), Acquired);
+    assert_eq!(unsafe { resource.native().set_owner(8, 0x1003) }, Err(NotOwned));
+}

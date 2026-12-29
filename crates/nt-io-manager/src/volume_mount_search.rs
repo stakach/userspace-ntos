@@ -65,7 +65,8 @@ pub struct MountQuestion {
     pub file_system: HostedDevicePointerRegistration,
 }
 
-fn file_system_class(volume: DeviceType) -> FileSystemClass {
+/// The kind of file system that `volume` can have.
+pub(crate) fn file_system_class(volume: DeviceType) -> FileSystemClass {
     match volume {
         DeviceType::DISK | DeviceType::VIRTUAL_DISK => FileSystemClass::Disk,
         DeviceType::CD_ROM => FileSystemClass::CdRom,

@@ -1,11 +1,11 @@
-//! Deferred SYSTEM value requests for driver-host registry service lanes.
+//! Deferred SYSTEM value and key requests for driver-host registry service lanes.
 
 use super::*;
 use crate::mutable_hive_mutation_work::{
     provider_edit_admission, submit_provider_edit, ProviderEditAdmission, PROVIDER_EDIT_NOT_READY,
 };
 use crate::registry_mutation_work::{
-    DeferredRegistryExisting, ProviderRegistryResult, ProviderValueMutation,
+    DeferredRegistryExisting, ProviderRegistryResult, ProviderKeyMutation,
 };
 
 pub(super) unsafe fn route(
@@ -21,6 +21,7 @@ pub(super) unsafe fn route(
         HOSTED_REGISTRY_OP_SET_HANDLE_VALUE
             | HOSTED_REGISTRY_OP_COMMIT_SET_HANDLE_VALUE
             | HOSTED_REGISTRY_OP_DELETE_HANDLE_VALUE
+            | HOSTED_REGISTRY_OP_DELETE_KEY
     ) {
         return None;
     }
@@ -35,7 +36,8 @@ pub(super) unsafe fn route(
         Ok(caller) => caller,
         Err(status) => return Some(ProviderRegistryResult::Ready((status as i32, 0, 0))),
     };
-    let slot = match driver_registry_handles::driver_registry_handle_slot(caller, handle, 2) {
+    let access = if op == HOSTED_REGISTRY_OP_DELETE_KEY { crate::DELETE_ACCESS } else { 2 };
+    let slot = match driver_registry_handles::driver_registry_handle_slot(caller, handle, access) {
         Ok(slot) => slot,
         Err(status) => return Some(ProviderRegistryResult::Ready((status, 0, 0))),
     };
@@ -75,7 +77,7 @@ pub(super) unsafe fn route(
             }
             data.extend_from_slice(source);
             (
-                ProviderValueMutation::Set {
+                ProviderKeyMutation::Set {
                     name: String::from(name.as_str()), value_type, data,
                 },
                 None,
@@ -92,7 +94,7 @@ pub(super) unsafe fn route(
                 Err(status) => return Some(ProviderRegistryResult::Ready((status, 0, 0))),
             };
             (
-                ProviderValueMutation::Set {
+                ProviderKeyMutation::Set {
                     name: transfer.name, value_type: transfer.value_type, data: transfer.data,
                 },
                 Some(transfer.identity),
@@ -104,8 +106,9 @@ pub(super) unsafe fn route(
             ) else {
                 return Some(ProviderRegistryResult::Ready((STATUS_INVALID_PARAMETER, 0, 0)));
             };
-            (ProviderValueMutation::Delete { name: String::from(name.as_str()) }, None)
+            (ProviderKeyMutation::Delete { name: String::from(name.as_str()) }, None)
         }
+        HOSTED_REGISTRY_OP_DELETE_KEY => (ProviderKeyMutation::DeleteKey, None),
         _ => unreachable!(),
     };
     let result = match mutable {

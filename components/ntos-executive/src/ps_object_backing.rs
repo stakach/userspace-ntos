@@ -344,20 +344,39 @@ pub(super) fn set_thread_device_to_verify(
     let _borrow = Borrow::for_change()?;
     let arena = unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }.as_mut().ok_or(INVALID)?;
     arena.validate(pm)?;
-    let tid = pm.tid_for_kernel_thread_object(ethread).ok_or(INVALID)?;
-    let lifetime = pm.thread_lifetime(tid).ok_or(INVALID)?;
-    let identity = ThreadVerifyIdentity {
-        body: ethread,
-        process_id: lifetime.process_id(),
-        thread_id: lifetime.thread_id(),
-        generation: lifetime.generation(),
-    };
+    let (lifetime, identity) = thread_verify_identity(pm, ethread)?;
     arena.verify_devices.reserve_write(identity, registration)
         .map_err(|status| status.raw() as u32)?;
     let device = registration.map_or(0, HostedDevicePointerRegistration::address);
     set_thread_device_to_verify_unlocked(arena, pm, ethread, lifetime, device)?;
     arena.verify_devices.commit_write(identity, registration);
     Ok(())
+}
+
+fn thread_verify_identity(
+    pm: &ProcessManager,
+    ethread: u64,
+) -> Result<(ThreadLifetime, ThreadVerifyIdentity), u32> {
+    let tid = pm.tid_for_kernel_thread_object(ethread).ok_or(INVALID)?;
+    let lifetime = pm.thread_lifetime(tid).ok_or(INVALID)?;
+    Ok((lifetime, ThreadVerifyIdentity {
+        body: ethread,
+        process_id: lifetime.process_id(),
+        thread_id: lifetime.thread_id(),
+        generation: lifetime.generation(),
+    }))
+}
+
+/// `IoGetDeviceToVerify`, as the registration the thread was given.
+pub(super) fn thread_device_to_verify(
+    pm: &ProcessManager,
+    ethread: u64,
+) -> Result<Option<HostedDevicePointerRegistration>, u32> {
+    let _borrow = Borrow::for_change()?;
+    let arena = unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }.as_mut().ok_or(INVALID)?;
+    arena.validate(pm)?;
+    let (_, identity) = thread_verify_identity(pm, ethread)?;
+    Ok(arena.verify_devices.device_of(identity))
 }
 
 fn set_thread_device_to_verify_unlocked(

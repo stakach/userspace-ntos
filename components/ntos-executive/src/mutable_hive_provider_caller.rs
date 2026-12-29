@@ -12,7 +12,7 @@ use crate::driver_launch::driver_registry_handles::{
     reserve_driver_registry_publication, OwnedDriverRegistryPublication,
     RegistryPublicationDispatch,
 };
-use crate::registry_mutation_work::{ProviderRegistryResult, ProviderValueMutation};
+use crate::registry_mutation_work::{ProviderRegistryResult, ProviderKeyMutation};
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use crate::mutable_hive_edit_route::{EditOwner, STATUS_DEVICE_NOT_READY};
 use nt_process::native_handle::NativeHandleCaller;
@@ -62,7 +62,7 @@ pub(crate) unsafe fn submit_provider_edit(
     dispatch: RegistryPublicationDispatch,
     key_ref: KeyRef,
     key: ResolvedHiveKey,
-    mutation: ProviderValueMutation,
+    mutation: ProviderKeyMutation,
 ) -> ProviderRegistryResult {
     let ready = |status: u32| ProviderRegistryResult::Ready((status as i32, 0, 0));
     let _durable = allocator::enter_durable();
@@ -71,13 +71,18 @@ pub(crate) unsafe fn submit_provider_edit(
         Err(status) => return ready(status),
     };
     let edit = match mutation {
-        ProviderValueMutation::Set { name, value_type, data } => {
+        ProviderKeyMutation::Set { name, value_type, data } => {
             let Some(value_type) = RegistryValueType::from_u32(value_type) else {
                 return ready(nt_fs::STATUS_INVALID_PARAMETER);
             };
             ExistingEdit::SetValue { name, value_type, data }
         }
-        ProviderValueMutation::Delete { name } => ExistingEdit::DeleteValue { name },
+        ProviderKeyMutation::Delete { name } => ExistingEdit::DeleteValue { name },
+        ProviderKeyMutation::DeleteKey => match handler.registry_key_stats(key_ref) {
+            Ok(stats) if stats.subkeys == 0 => ExistingEdit::DeleteKey,
+            Ok(_) => return ready(STATUS_CANNOT_DELETE),
+            Err(status) => return ready(status),
+        },
     };
     let (pending, log_path) = match pending_existing_edit(handler, key, edit) {
         Ok(parts) => parts,

@@ -37,6 +37,14 @@ pub enum PossibleScsiEffect {
     PossiblyMutating,
 }
 
+/// `SRB_FLAGS_*` that say how a request is queued, moved and reported, never what the command does
+/// to the medium: QUEUE_ACTION_ENABLE, DISABLE_SYNCH_TRANSFER, NO_QUEUE_FREEZE,
+/// ADAPTER_CACHE_ENABLE and PORT_DRIVER_ALLOCSENSE. The class driver picks them by what the device
+/// reports, such as tagged queuing.
+const SRB_POLICY_FLAGS: u32 = 0x02 | 0x08 | 0x100 | 0x200 | 0x20_0000;
+const DATA_IN: u32 = 0x40;
+const DATA_OUT: u32 = 0x80;
+
 impl PossibleScsiEffect {
     /// Classify proven read-only external disk controls from their canonical request shapes.
     /// The caller must first authenticate the physical disk stack; other controls may mutate
@@ -64,7 +72,6 @@ impl PossibleScsiEffect {
     /// buffers. Any unfamiliar command or malformed scalar is a possible media mutation.
     pub fn from_legacy_srb(srb: &[u8]) -> Self {
         const LEGACY_BYTES: usize = 0x58;
-        const DATA_IN: u32 = 0x40;
         if srb.len() != LEGACY_BYTES
             || u16::from_le_bytes([srb[0], srb[1]]) as usize != LEGACY_BYTES
         {
@@ -79,17 +86,15 @@ impl PossibleScsiEffect {
         }
         if srb[2] != 0 { return Self::PossiblyMutating; } // SRB_FUNCTION_EXECUTE_SCSI
         let cdb_len = srb[0x0a];
-        let flags = u32::from_le_bytes(srb[0x0c..0x10].try_into().unwrap());
+        let direction = u32::from_le_bytes(srb[0x0c..0x10].try_into().unwrap())
+            & !SRB_POLICY_FLAGS;
         let data_len = u32::from_le_bytes(srb[0x10..0x14].try_into().unwrap());
         let cdb: &[u8; 16] = srb[0x48..0x58].try_into().unwrap();
         match cdb[0] {
             0x12 if cdb_len == 6 => {
-                // INQUIRY only reports standard/VPD properties. LiberNT uses data-in plus
-                // optional synchronous-transfer, queue-freeze and port allocation policy
-                // flags; its receive buffer may exceed the six-byte CDB allocation length.
-                let inquiry_flags = DATA_IN | 0x08 | 0x100 | 0x20_0000;
-                if flags & DATA_IN != 0
-                    && flags & !inquiry_flags == 0
+                // INQUIRY only reports standard/VPD properties. The receive buffer may exceed
+                // the six-byte CDB allocation length.
+                if direction == DATA_IN
                     && data_len != 0
                     && cdb[1] <= 1
                     && (cdb[1] == 1 || cdb[2] == 0)
@@ -101,10 +106,8 @@ impl PossibleScsiEffect {
             0x1a if cdb_len == 6 => {
                 // MODE SENSE(6) returns mode-page data without changing media. The page
                 // and subpage select reported data; the receive buffer must cover the
-                // CDB allocation. Admit only DATA_IN and observed port policy bits.
-                const MODE_SENSE_FLAGS: u32 = DATA_IN | 0x08 | 0x100 | 0x20_0000;
-                if flags & DATA_IN != 0
-                    && flags & !MODE_SENSE_FLAGS == 0
+                // CDB allocation.
+                if direction == DATA_IN
                     && cdb[1] & !0x08 == 0 // DBD; no reserved or LUN bits
                     && cdb[4] != 0
                     && data_len >= u32::from(cdb[4])
@@ -114,28 +117,27 @@ impl PossibleScsiEffect {
             0x28 | 0x2a if cdb_len == 10 => {
                 let lba = u32::from_be_bytes(cdb[2..6].try_into().unwrap()) as u64;
                 let sectors = u16::from_be_bytes(cdb[7..9].try_into().unwrap()) as u32;
-                Self::checked_transfer(*cdb, flags, data_len, lba, sectors, false)
+                Self::checked_transfer(*cdb, direction, data_len, lba, sectors, false)
             }
             0x88 | 0x8a if cdb_len == 16 => {
                 let lba = u64::from_be_bytes(cdb[2..10].try_into().unwrap());
                 let sectors = u32::from_be_bytes(cdb[10..14].try_into().unwrap());
-                Self::checked_transfer(*cdb, flags, data_len, lba, sectors, true)
+                Self::checked_transfer(*cdb, direction, data_len, lba, sectors, true)
             }
-            0x25 if cdb_len == 10 && flags == 0x20_0148 && data_len == 8 => {
-                // READ CAPACITY(10), with only LiberNT's observed receive and
-                // port policy flags. PMI/LBA and control bytes must be zero.
+            0x25 if cdb_len == 10 && direction == DATA_IN && data_len == 8 => {
+                // READ CAPACITY(10). PMI/LBA and control bytes must be zero.
                 let mut expected = [0; 16];
                 expected[0] = 0x25;
                 if *cdb == expected { Self::ProvenReadOnly } else { Self::PossiblyMutating }
             }
-            0x9e if cdb_len == 16 && flags == DATA_IN && data_len == 32 => {
+            0x9e if cdb_len == 16 && direction == DATA_IN && data_len == 32 => {
                 let mut expected = [0; 16];
                 expected[0] = 0x9e;
                 expected[1] = 0x10; // READ CAPACITY(16) service action
                 expected[10..14].copy_from_slice(&32u32.to_be_bytes());
                 if *cdb == expected { Self::ProvenReadOnly } else { Self::PossiblyMutating }
             }
-            0x35 if cdb_len == 10 && flags == 0 && data_len == 0 => {
+            0x35 if cdb_len == 10 && direction == 0 && data_len == 0 => {
                 let mut expected = [0; 16];
                 expected[0] = 0x35; // SYNCHRONIZE CACHE(10)
                 if *cdb == expected { Self::ProvenReadOnly } else { Self::PossiblyMutating }
@@ -145,7 +147,7 @@ impl PossibleScsiEffect {
     }
 
     fn checked_transfer(
-        cdb: [u8; 16], flags: u32, data_len: u32, lba: u64, sectors: u32,
+        cdb: [u8; 16], direction: u32, data_len: u32, lba: u64, sectors: u32,
         sixteen_byte: bool,
     ) -> Self {
         if sectors == 0
@@ -155,13 +157,7 @@ impl PossibleScsiEffect {
             return Self::PossiblyMutating;
         }
         let write = matches!(cdb[0], 0x2a | 0x8a);
-        // ClassPnP carries queue, adapter-cache and port-sense policy on
-        // reads. These bits do not change the command's media effect; require
-        // DATA_IN and reject every unknown or write-direction bit.
-        const READ_POLICY_FLAGS: u32 = 0x20_0348;
-        if (write && flags != 0x80)
-            || (!write && (flags & 0x40 == 0 || flags & !READ_POLICY_FLAGS != 0))
-        {
+        if direction != if write { DATA_OUT } else { DATA_IN } {
             return Self::PossiblyMutating;
         }
         let mut expected = [0; 16];

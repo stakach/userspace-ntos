@@ -10,7 +10,7 @@ use nt_unwind::{
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 31] = [
+const EXPORTS: [&str; 34] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -40,6 +40,9 @@ const EXPORTS: [&str; 31] = [
     "SehCcPrepareMdlWrite",
     "SehCcZeroData",
     "SehCcMdlWriteComplete",
+    "SehCcMapData",
+    "SehIoCreateStreamFileObjectLite",
+    "SehFsRtlAllocatePoolWithTag",
     "SehRaisingCall",
     "SehRaisingCallStep",
 ];
@@ -106,7 +109,7 @@ const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
     ],
 };
 /// The exports that enter SehRaisingCall, by their number.
-const RAISING_CALLS: [&str; 8] = [
+const RAISING_CALLS: [&str; 11] = [
     "SehCcCopyRead",
     "SehCcCopyWrite",
     "SehCcInitializeCacheMap",
@@ -115,6 +118,9 @@ const RAISING_CALLS: [&str; 8] = [
     "SehCcPrepareMdlWrite",
     "SehCcZeroData",
     "SehCcMdlWriteComplete",
+    "SehCcMapData",
+    "SehIoCreateStreamFileObjectLite",
+    "SehFsRtlAllocatePoolWithTag",
 ];
 // Reviewed homing of the arguments, step callback and raise of a refusal.
 const RAISING_CALL: ReviewedEntry = ReviewedEntry {
@@ -125,9 +131,9 @@ const RAISING_CALL: ReviewedEntry = ReviewedEntry {
     unwind_codes: &[24, 0x62],
     length: 85,
     sha256: [
-        0x2a, 0x22, 0x95, 0xa5, 0x47, 0x4c, 0xcc, 0xd9, 0xc3, 0x59, 0xc5, 0x93, 0xad, 0x64, 0xe2,
-        0x1c, 0x65, 0x40, 0xcd, 0xfb, 0x51, 0x10, 0x18, 0xec, 0x42, 0x26, 0x41, 0x26, 0x7d, 0xf8,
-        0x47, 0x46,
+        0x7f, 0x2c, 0xb4, 0x11, 0xb7, 0x3a, 0xa6, 0xdc, 0x60, 0x13, 0x64, 0x7a, 0x4c, 0xe3, 0x17,
+        0x15, 0x7a, 0xf2, 0x30, 0x11, 0x1f, 0x8e, 0xc0, 0x1e, 0x5d, 0x26, 0x8e, 0x1a, 0x66, 0x29,
+        0xf9, 0xa2,
     ],
 };
 const RESUME_CODE_SHA256: [u8; 32] = [

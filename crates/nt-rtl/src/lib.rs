@@ -6,3 +6,5 @@ extern crate alloc;
 
 pub mod compression;
 pub mod dos8dot3;
+pub mod generic_table;
+pub mod splay;

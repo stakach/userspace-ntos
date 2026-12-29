@@ -240,7 +240,7 @@ pub(crate) fn retain_hosted_existing(handler: &mut ExecNtHandler, key: KeyRef) -
 mod provider;
 pub(crate) use provider::{
     submit_provider, submit_provider_existing, submit_provider_interface, DeferredRegistryExisting, ProviderRegistryResult,
-    ProviderValueMutation,
+    ProviderKeyMutation,
 };
 
 enum Caller {
@@ -2331,11 +2331,14 @@ unsafe fn advance(
                 Caller::Provider(provider::ProviderCaller {
                     admission: provider::ProviderAdmission::Existing(admission), ..
                 }) => match &admission.mutation {
-                    provider::ProviderValueMutation::Set { .. } => {
+                    provider::ProviderKeyMutation::Set { .. } => {
                         CM_RUNTIME_SYSTEM_SET_VALUES.fetch_add(1, Ordering::Relaxed);
                     }
-                    provider::ProviderValueMutation::Delete { .. } => {
+                    provider::ProviderKeyMutation::Delete { .. } => {
                         CM_RUNTIME_SYSTEM_DELETE_VALUES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    provider::ProviderKeyMutation::DeleteKey => {
+                        CM_RUNTIME_SYSTEM_DELETE_KEYS.fetch_add(1, Ordering::Relaxed);
                     }
                 },
                 _ => { CM_RUNTIME_SYSTEM_CREATE_KEYS.fetch_add(1, Ordering::Relaxed); }

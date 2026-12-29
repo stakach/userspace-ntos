@@ -57,6 +57,11 @@ impl VerifyDeviceBindings {
         }
     }
 
+    /// The device `thread` was told to verify.
+    pub fn device_of(&self, thread: ThreadVerifyIdentity) -> Option<HostedDevicePointerRegistration> {
+        self.rows.iter().find(|row| row.thread == thread).map(|row| row.registration)
+    }
+
     pub fn next_for_retirement(
         &self,
         registration: HostedDevicePointerRegistration,

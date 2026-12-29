@@ -465,7 +465,7 @@ mod tests {
             Some(crate::irp_request_flags::PagingTransfer::SynchronousWrite));
         assert_eq!(lazy.request_flags().paging_transfer(),
             Some(crate::irp_request_flags::PagingTransfer::AsynchronousWrite));
-        for illegal in [0x02, 0x40, 0x08, 0x100] {
+        for illegal in [0x02, 0x40, 0x100] {
             assert_eq!(
                 CapturedWrite::capture(&bytes, 3, 0, 0, StackFlags::empty(), illegal).unwrap_err(),
                 NtStatus::INVALID_PARAMETER

@@ -175,6 +175,8 @@ statuses! {
     LPC_REPLY_LOST = 0xC000_0253u32;
     /// The end of the file / device stream was reached.
     END_OF_FILE = 0xC000_0011u32;
+    /// Another volume is in the device than the one that was mounted.
+    WRONG_VOLUME = 0xC000_0012u32;
     /// A view size (e.g. an ALPC section view) exceeds the underlying section.
     INVALID_VIEW_SIZE = 0xC000_0027u32;
 }

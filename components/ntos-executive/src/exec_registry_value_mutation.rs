@@ -265,8 +265,6 @@ impl ExecNtHandler {
 
     /// `NtDeleteKey`: delete a leaf key (`references/reactos/ntoskrnl/config/ntapi.c`).
     pub(super) unsafe fn nt_delete_key_admitted(&mut self, args: &[u64]) -> u32 {
-        const DELETE_ACCESS: u32 = 0x0001_0000;
-        const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
         let key = match self.resolve_registry_key(args[0], DELETE_ACCESS) {
             Ok(key) => key,
             Err(status) => return status,
@@ -304,18 +302,6 @@ impl ExecNtHandler {
         if stats.subkeys != 0 {
             return STATUS_CANNOT_DELETE;
         }
-        if let Some(index) = overlay_key_idx(key) {
-            let Some(path) = self.overlay.path(index).map(alloc::string::String::from)
-            else {
-                return 0xC000_0034;
-            };
-            if self.overlay.detach_subtree(&path) == 0 {
-                return 0xC000_0034;
-            }
-            self.registry_key_deleted(&path);
-            return 0;
-        }
-        let key_path = self.registry_target_path(key);
         if let Some(mutable_key) = self.mutable_registry_key(key) {
             if mutable_key.hive == HIVE_SEL_SYSTEM {
                 return STATUS_INVALID_HANDLE;
@@ -332,6 +318,32 @@ impl ExecNtHandler {
                 }
                 EditOwner::BootWal | EditOwner::LegacyJournal => {}
             }
+        }
+        self.delete_registry_key(key)
+    }
+
+    /// Delete a leaf key whose store finishes at once.
+    pub(crate) unsafe fn delete_registry_key(&mut self, key: KeyRef) -> u32 {
+        let stats = match self.registry_key_stats(key) {
+            Ok(stats) => stats,
+            Err(status) => return status,
+        };
+        if stats.subkeys != 0 {
+            return STATUS_CANNOT_DELETE;
+        }
+        if let Some(index) = overlay_key_idx(key) {
+            let Some(path) = self.overlay.path(index).map(alloc::string::String::from)
+            else {
+                return 0xC000_0034;
+            };
+            if self.overlay.detach_subtree(&path) == 0 {
+                return 0xC000_0034;
+            }
+            self.registry_key_deleted(&path);
+            return 0;
+        }
+        let key_path = self.registry_target_path(key);
+        if let Some(mutable_key) = self.mutable_registry_key(key) {
             return match self.journal_delete_mutable_key(mutable_key) {
                 Ok(()) => {
                     if let Some(path) = key_path.as_deref() {

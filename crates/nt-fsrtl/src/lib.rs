@@ -19,6 +19,8 @@ mod list;
 mod locked_slot;
 pub mod name_expression;
 pub mod notify;
+pub mod oplock;
+pub mod sector_size;
 pub mod tunnel;
 pub mod volume_event;
 pub use locked_slot::with_locked_slot;

@@ -41,28 +41,28 @@ fn lower_hex(nibble: u8) -> u16 {
     (if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 }) as u16
 }
 
-/// The only two layouts safely accepted by the native `RtlGetVersion` export.
-pub const VERSION_INFO_BASE_BYTES: usize = 0x114;
+/// What every caller of `RtlGetVersion` has: the size, and the four fields it always fills.
+pub const VERSION_INFO_FIELDS_BYTES: usize = 0x14;
+/// `sizeof(RTL_OSVERSIONINFOEXW)`.
 pub const VERSION_INFO_EXTENDED_BYTES: usize = 0x11c;
 
-/// Populate a sized `RTL_OSVERSIONINFO[EX]W` byte buffer in little-endian form.
-/// Returns the number of bytes required, or `None` without modifying the buffer
-/// when the declared size is unsupported or its backing storage is too short.
-pub fn write_version_info(output: &mut [u8]) -> Option<usize> {
+/// Fill an `RTL_OSVERSIONINFO[EX]W`. As in NT, the declared size only tells whether the extended
+/// fields are there; a caller that never set it gets the version all the same. Returns `None`
+/// and changes nothing when `output` is too short for what it declares.
+pub fn write_version_info(output: &mut [u8]) -> Option<()> {
     let declared = u32::from_le_bytes(output.get(..4)?.try_into().ok()?) as usize;
-    if !matches!(declared, VERSION_INFO_BASE_BYTES | VERSION_INFO_EXTENDED_BYTES)
-        || output.len() < declared
-    {
+    let extended = declared == VERSION_INFO_EXTENDED_BYTES;
+    if output.len() < if extended { declared } else { VERSION_INFO_FIELDS_BYTES } {
         return None;
     }
     output[4..8].copy_from_slice(&NT_VERSION.major.to_le_bytes());
     output[8..12].copy_from_slice(&NT_VERSION.minor.to_le_bytes());
     output[12..16].copy_from_slice(&NT_VERSION.build.to_le_bytes());
     output[16..20].copy_from_slice(&NT_VERSION.platform_id.to_le_bytes());
-    if declared == VERSION_INFO_EXTENDED_BYTES {
+    if extended {
         output[0x114..0x11a].fill(0);
         output[0x11a] = 1; // VER_NT_WORKSTATION
         output[0x11b] = 0;
     }
-    Some(declared)
+    Some(())
 }

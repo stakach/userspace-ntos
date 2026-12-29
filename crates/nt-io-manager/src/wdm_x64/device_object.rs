@@ -8,6 +8,8 @@ use crate::device_queue::{
 
 const DEVICE_QUEUE_OFFSET: usize = 0xa0;
 const QUEUE_LIST_OFFSET: usize = 0x50;
+const DEVICE_LOCK_OFFSET: usize = 0x118;
+const SECTOR_SIZE_OFFSET: usize = 0x130;
 pub const WDM_X64_DEVICE_OBJECT_EXTENSION_SIZE: usize = 0x50;
 
 /// ReactOS x64 pool alignment; logical DEVICE_OBJECT.Size excludes this padding and kernel body.
@@ -177,6 +179,17 @@ pub(super) fn commit_device_object(bytes: &mut [u8], prepared: PreparedDeviceObj
     put_u64(bytes, kernel_offset + 8, init.device_object_address);
     put_u32(bytes, 0x48, init.device_type);
     put_u8(bytes, 0x4c, init.stack_size);
+    // DeviceLock is a synchronization event that is set, and SectorSize follows the type.
+    let lock = init.device_object_address + DEVICE_LOCK_OFFSET as u64;
+    bytes[DEVICE_LOCK_OFFSET..DEVICE_LOCK_OFFSET + 3].copy_from_slice(&[1, 0, 6]);
+    put_u32(bytes, DEVICE_LOCK_OFFSET + 4, 1);
+    put_u64(bytes, DEVICE_LOCK_OFFSET + 8, lock + 8);
+    put_u64(bytes, DEVICE_LOCK_OFFSET + 16, lock + 8);
+    put_u16(bytes, SECTOR_SIZE_OFFSET, match init.device_type {
+        0x07 | 0x08 | 0x24 => 512,
+        0x02 | 0x03 => 2048,
+        _ => 0,
+    });
     match prepared.queue {
         QueueInitialization::Device(queue) => {
             bytes[DEVICE_QUEUE_OFFSET..DEVICE_QUEUE_OFFSET + DEVICE_QUEUE_SIZE]
