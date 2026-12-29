@@ -48,6 +48,9 @@ EXPORTS
     NtQuerySymbolicLinkObject
     NtApphelpCacheControl
     NtFlushBuffersFile
+    NtCreateSection
+    NtMapViewOfSection
+    NtUnmapViewOfSection
     NtSuspendProcess
     NtResumeProcess
     NtSuspendThread

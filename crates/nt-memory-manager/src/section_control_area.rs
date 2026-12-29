@@ -168,8 +168,31 @@ impl GenericSectionTable {
             .iter()
             .any(|page| page.live && page.control_area == id));
         if let Some(area) = self.control_areas.iter_mut().find(|area| area.id == id) {
+            let file = area.file;
             *area = ControlArea::empty();
+            self.publish_mapped_extent(file);
         }
+    }
+
+    /// Let file systems ask about the files mapped in this table. Set it before the first section.
+    pub fn tell_file_systems(&mut self, file_use: &'static crate::file_section_use::FileSectionUse) {
+        debug_assert!(self.control_areas.iter().all(|area| area.id == 0));
+        self.file_use = Some(file_use);
+    }
+
+    /// Publish the size `file` must keep, after any change to its control areas.
+    pub(super) fn publish_mapped_extent(&self, file: Option<SectionFileIdentity>) {
+        let (Some(file_use), Some(file)) = (self.file_use, file) else {
+            return;
+        };
+        file_use.set_data(
+            file,
+            self.control_areas
+                .iter()
+                .filter(|area| area.id != 0 && area.file == Some(file))
+                .map(|area| area.segment_extent)
+                .max(),
+        );
     }
 }
 

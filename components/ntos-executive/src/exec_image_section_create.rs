@@ -133,6 +133,39 @@ impl ExecNtHandler {
         }
     }
 
+    /// Forget the image kept for `file` once a file system let the file be written: the next
+    /// Section reads what the file holds now.
+    pub(crate) unsafe fn drop_outdated_image(&mut self, file: nt_memory_manager::SectionFileIdentity) {
+        struct NoFurtherCache;
+        impl nt_memory_manager::image_section::ImageSectionPurge for NoFurtherCache {
+            fn purge_image(
+                &mut self,
+                _area: nt_memory_manager::image_section::ImageAreaId,
+                _file: nt_memory_manager::SectionFileIdentity,
+            ) -> Result<(), u32> {
+                Ok(())
+            }
+        }
+        if !mapped_file_checks::file_use().image_outdated(file) {
+            return;
+        }
+        let Some(area) = self.image_sections.kept_area(file) else {
+            return;
+        };
+        // A page that is still being given back keeps the image; the caller's reservation then
+        // reports it.
+        let Ok(Some(source)) = self.image_sections.flush_for_write(file, &mut NoFurtherCache) else {
+            return;
+        };
+        if let Some(lease) = source.backing.routed_lease {
+            crate::hosted_routed_image_capture::release(lease, area)
+                .expect("a purged image's File capture");
+        }
+        if let Some(local) = source.local_file {
+            local.release(self);
+        }
+    }
+
     /// Observe only the exact executable registration attached to this admitted File handle.
     pub(crate) fn capture_native_image_observation(
         &self,
@@ -160,6 +193,7 @@ impl ExecNtHandler {
         if admission.metadata.is_directory {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
+        self.drop_outdated_image(admission.metadata.file);
         let mut image = self
             .image_sections
             .reserve(admission.metadata.file)

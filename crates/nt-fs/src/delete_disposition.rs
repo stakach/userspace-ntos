@@ -88,6 +88,9 @@ impl FileSystem {
             if status != STATUS_SUCCESS {
                 return status;
             }
+            if !self.free_for_delete(node_id) {
+                return STATUS_CANNOT_DELETE;
+            }
         }
         self.mark_entry_delete_pending(entry_id, node_id, delete);
         STATUS_SUCCESS

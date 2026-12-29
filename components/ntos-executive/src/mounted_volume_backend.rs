@@ -132,6 +132,23 @@ fn capture_manager_owned_query_fields(
     Ok(())
 }
 
+/// A writable copy is about to take the place of an installed file: whoever maps that file is
+/// protected from it as from any change to the file.
+fn admit_installed_create(
+    installed: &FatOpenMetadata,
+    parameters: &nt_io_manager::CreateParameters,
+) -> Result<(), NtStatus> {
+    nt_fs::admit_create_over_sections(
+        crate::mapped_file_checks::installed_files(),
+        installed.metadata.file_id,
+        nt_fs::FileShareAccess::new(parameters.desired_access.bits(), parameters.share_access.bits()),
+        matches!(parameters.create_disposition,
+            nt_fs::FILE_OVERWRITE | nt_fs::FILE_OVERWRITE_IF | nt_fs::FILE_SUPERSEDE),
+        parameters.create_options.bits(),
+    )
+    .map_err(status)
+}
+
 #[derive(Clone, Copy)]
 struct MountedBinding {
     context: nt_fs::LayeredOpenContextId,
@@ -150,11 +167,17 @@ struct MountedBinding {
     create_options: u32,
     installed_directory_cluster: Option<u32>,
     directory_query: nt_fs::DirectoryQueryState,
-    /// An installed entry also exists under this open's name. The writable entry shadows it, so
-    /// moving the name away would let the installed entry reappear.
-    shadows_installed: bool,
+    /// The installed entry that also exists under this open's name, by its file id. The writable
+    /// entry shadows it, so moving the name away would let the installed entry reappear.
+    installed_file_id: Option<u64>,
     /// Set on the parent File of an `SL_OPEN_TARGET_DIRECTORY` CREATE.
     rename_target: Option<RenameTarget>,
+}
+
+impl MountedBinding {
+    fn shadows_installed(&self) -> bool {
+        self.installed_file_id.is_some()
+    }
 }
 
 pub(crate) struct MountedVolumeBackend {
@@ -458,7 +481,7 @@ impl MountedVolumeBackend {
             create_options: options,
             installed_directory_cluster: None,
             directory_query: nt_fs::DirectoryQueryState::default(),
-            shadows_installed: false,
+            installed_file_id: None,
             rename_target: None,
         });
         Ok(DispatchOutcome::Completed {
@@ -843,7 +866,7 @@ impl MountedVolumeBackend {
                         .filter(|source| captured.spec.is_directory && source.metadata.is_directory)
                         .map(|source| source.first_cluster),
                     directory_query: nt_fs::DirectoryQueryState::default(),
-                    shadows_installed: captured.spec.installed.is_some(),
+                    installed_file_id: captured.spec.installed.map(|entry| entry.metadata.file_id),
                     rename_target: captured.spec.target.map(TargetDirectory::rename_target),
                 });
                 self.complete_create(captured.owner, NtStatus::SUCCESS, information,
@@ -879,6 +902,7 @@ impl MountedVolumeBackend {
                 self.shares.check_share(relative, source.metadata,
                     owner.parameters.desired_access.bits(), owner.parameters.share_access.bits())
                     .map_err(status)?;
+                admit_installed_create(&source, &owner.parameters)?;
             }
         }
         let parent = relative.iter().rposition(|byte| *byte == b'\\')
@@ -1064,7 +1088,7 @@ impl MountedVolumeBackend {
             create_options: options,
             installed_directory_cluster: Some(installed.first_cluster),
             directory_query: nt_fs::DirectoryQueryState::default(),
-            shadows_installed: true,
+            installed_file_id: Some(installed.metadata.file_id),
             rename_target: None,
         });
         Ok(DispatchOutcome::Completed {
@@ -1135,7 +1159,7 @@ impl MountedVolumeBackend {
             create_options: options,
             installed_directory_cluster: None,
             directory_query: nt_fs::DirectoryQueryState::default(),
-            shadows_installed: true,
+            installed_file_id: Some(installed.metadata.file_id),
             rename_target: None,
         });
         Ok(DispatchOutcome::Completed {
@@ -1168,9 +1192,15 @@ impl MountedVolumeBackend {
         let share = parameters.share_access.bits();
         let options = parameters.create_options.bits();
         if let Some(source) = installed {
-            if let Err(error) = self.shares.check_share(relative, source.metadata, access, share) {
+            let admitted = self.shares.check_share(relative, source.metadata, access, share)
+                .map_err(status)
+                .and_then(|()| match is_directory {
+                    true => Ok(()),
+                    false => admit_installed_create(&source, parameters),
+                });
+            if let Err(error) = admitted {
                 self.opens.cancel(context, file_id).expect("unpublished overlay context");
-                return Err(status(error));
+                return Err(error);
             }
         }
         let result = (|| -> Result<(u64, u64), NtStatus> {
@@ -1258,7 +1288,7 @@ impl MountedVolumeBackend {
                 .filter(|source| is_directory && source.metadata.is_directory)
                 .map(|source| source.first_cluster),
             directory_query: nt_fs::DirectoryQueryState::default(),
-            shadows_installed: installed.is_some(),
+            installed_file_id: installed.map(|entry| entry.metadata.file_id),
             rename_target: None,
         });
         Ok(CreateDecision::Dispatch(DispatchOutcome::Completed {

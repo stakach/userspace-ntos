@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::file_section_use::{FileSectionUse, ImageUse};
 use crate::SectionFileIdentity;
 
 #[path = "image_section/mapped_view.rs"]
@@ -143,6 +144,8 @@ pub struct ImageSectionTable {
     areas: Vec<Option<Area>>,
     references: Vec<Option<Reference>>,
     mapped_views: Vec<mapped_view::ManagedView>,
+    /// Where file systems see which images are in use.
+    file_use: Option<&'static FileSectionUse>,
 }
 
 impl Default for ImageSectionTable {
@@ -159,7 +162,30 @@ impl ImageSectionTable {
             areas: Vec::new(),
             references: Vec::new(),
             mapped_views: Vec::new(),
+            file_use: None,
         }
+    }
+
+    /// Let file systems ask about the images in this table. Set it before the first image.
+    pub fn tell_file_systems(&mut self, file_use: &'static FileSectionUse) {
+        debug_assert!(self.areas.is_empty());
+        self.file_use = Some(file_use);
+    }
+
+    /// Publish what `area` is used for now, after any change to it or its references.
+    fn publish_use(&self, area: ImageAreaId) {
+        let (Some(file_use), Ok(index)) = (self.file_use, self.area_index(area)) else {
+            return;
+        };
+        let row = self.areas[index].as_ref().unwrap();
+        let used = row.state == AreaState::Creating
+            || self.references.iter().flatten().any(|entry| entry.area == area);
+        file_use.set_image(row.file, if used { ImageUse::InUse } else { ImageUse::Kept });
+    }
+
+    fn drop_reference(&mut self, area: ImageAreaId, index: usize) {
+        self.references[index] = None;
+        self.publish_use(area);
     }
 
     fn next_generation(&mut self) -> Result<u64, ImageSectionError> {
@@ -210,6 +236,9 @@ impl ImageSectionTable {
             };
         }
         let slot = reserve_slot(&mut self.areas)?;
+        if self.file_use.is_some_and(|file_use| !file_use.reserve()) {
+            return Err(ImageSectionError::InsufficientResources);
+        }
         let generation = self.next_generation()?;
         let id = ImageAreaId {
             owner: self.owner,
@@ -224,6 +253,7 @@ impl ImageSectionTable {
                 state: AreaState::Creating,
             },
         );
+        self.publish_use(id);
         Ok(ImageAcquire::Create(ImageCreation(id)))
     }
 
@@ -245,6 +275,7 @@ impl ImageSectionTable {
     pub fn abort(&mut self, creation: ImageCreation) -> Result<(), ImageSectionError> {
         let index = self.creating_index(creation)?;
         self.areas[index].as_mut().unwrap().state = AreaState::PurgeRequired;
+        self.publish_use(creation.0);
         Ok(())
     }
 
@@ -272,6 +303,7 @@ impl ImageSectionTable {
                 kind,
             },
         );
+        self.publish_use(area);
         Ok(generation)
     }
 
@@ -342,7 +374,7 @@ impl ImageSectionTable {
             permanent.generation,
             ReferenceKind::Permanent,
         )?;
-        self.references[index] = None;
+        self.drop_reference(permanent.area, index);
         Ok(())
     }
 
@@ -363,7 +395,7 @@ impl ImageSectionTable {
     pub fn close_section(&mut self, section: ImageSectionRef) -> Result<(), ImageSectionError> {
         let index =
             self.reference_index(section.area, section.generation, ReferenceKind::Section)?;
-        self.references[index] = None;
+        self.drop_reference(section.area, index);
         Ok(())
     }
 
@@ -374,7 +406,7 @@ impl ImageSectionTable {
             return Err(ImageSectionError::InvalidReference);
         }
         let index = self.reference_index(view.area, view.generation, ReferenceKind::View)?;
-        self.references[index] = None;
+        self.drop_reference(view.area, index);
         Ok(())
     }
 
@@ -406,6 +438,9 @@ impl ImageSectionTable {
         io.purge_image(area.id, file)
             .map_err(ImageFlushError::PurgeFailed)?;
         self.areas[index] = None;
+        if let Some(file_use) = self.file_use {
+            file_use.set_image(file, ImageUse::None);
+        }
         Ok(())
     }
 }
