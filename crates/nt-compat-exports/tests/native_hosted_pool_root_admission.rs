@@ -117,9 +117,9 @@ fn root_never_yield_spins_on_a_component_pool_lock() {
     assert!(handoff.calls.iter().any(|name| name == "handoff_exact_component_once"));
     assert!(!handoff.calls.iter().any(|name| name == "yield_now"));
 
-    // A DPC never runs over a stopped holder of its instance's pool.
-    assert!(functions.0.iter().any(|(file, name, effects)| file == "hosted_irq_broker.rs"
-        && name == "dispatch_next_dpc"
+    // A DPC never runs over a stopped holder of a pool it can need.
+    assert!(functions.0.iter().any(|(file, name, effects)| file == "hosted_dpc_fence.rs"
+        && name == "may_start"
         && effects.calls.iter().any(|call| call == "hosted_instance_pool_quiescent")));
 
     // The only waiting acquisition of the shared word is the component's own view.

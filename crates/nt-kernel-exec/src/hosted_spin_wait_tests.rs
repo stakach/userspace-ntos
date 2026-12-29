@@ -167,15 +167,37 @@ fn a_port_dpc_waits_for_the_class_domain_its_callback_enters() {
     assert!(dpc_may_start(reachable(&[&port_held, &class_held])));
 }
 
+const NDIS: u8 = 1;
+const E1000: u8 = 2;
+const TCPIP: u8 = 3;
+const DISK: u8 = 4;
+const DRIVERS: [u8; 4] = [NDIS, E1000, TCPIP, DISK];
+
+/// ndis.sys calls back the drivers that registered with it, and they call its exports.
+fn network(from: u8, to: u8) -> bool {
+    matches!((from, to), (NDIS, E1000 | TCPIP) | (E1000 | TCPIP, NDIS))
+}
+
+fn reach(owner: u8) -> alloc::vec::Vec<u8> {
+    dpc_reach(owner, DRIVERS.into_iter(), network).unwrap()
+}
+
 /// Network probe 51914093812: the e1000 Send held its lock when its own register write raised the
-/// interrupt. ndis.sys owns the DPC that then entered e1000, so its own count was zero.
+/// interrupt. ndis.sys owns the DPC that then entered e1000. KVM 52411883237: the same DPC entered
+/// tcpip's receive handler while a stopped thread of tcpip held its pool lock (#1358).
 #[test]
-fn a_lock_held_in_any_domain_the_dpc_enters_keeps_it_queued() {
-    const NDIS: u8 = 1;
-    const E1000: u8 = 2;
-    const OTHER: u8 = 3;
-    let enters = |domain| domain == E1000;
-    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 0), (E1000, 1), (OTHER, 0)]), Some((E1000, 1)));
-    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 2), (E1000, 0)]), Some((NDIS, 2)));
-    assert_eq!(dpc_fence(NDIS, enters, [(NDIS, 0), (E1000, 0), (OTHER, 4)]), None);
+fn a_dpc_reaches_every_driver_its_owner_calls() {
+    assert_eq!(reach(NDIS), [NDIS, E1000, TCPIP]);
+}
+
+/// A timer DPC of tcpip sends a packet: ndis.sys passes it to e1000.
+#[test]
+fn a_dpc_reaches_drivers_over_more_than_one_call() {
+    assert_eq!(reach(TCPIP), [TCPIP, NDIS, E1000]);
+    assert_eq!(reach(DISK), [DISK]);
+}
+
+#[test]
+fn an_owner_that_is_not_listed_still_reaches_itself() {
+    assert_eq!(dpc_reach(9, DRIVERS.into_iter(), network).unwrap(), [9]);
 }
