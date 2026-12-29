@@ -43,13 +43,17 @@ pub(crate) unsafe fn apply(handler: &mut ExecNtHandler, tid: u64, boost: WakeBoo
 }
 
 /// A request of `tid` completed with `increment`. Its APC boosts a thread that waits, for the
-/// request or for anything else, and leaves one that runs alone.
-pub(crate) unsafe fn apply_if_waiting(handler: &mut ExecNtHandler, tid: u64, increment: u8) {
+/// request or for anything else, and leaves one that runs alone. Returns
+/// whether it waited.
+pub(crate) unsafe fn apply_if_waiting(
+    handler: &mut ExecNtHandler, tid: u64, increment: u8,
+) -> bool {
     let waits = ThreadId::try_from(tid).ok().and_then(|id| handler.pm.thread(id))
         .is_some_and(|thread| thread.state == ThreadState::Waiting);
     if waits {
         apply(handler, tid, WakeBoost::Increment(increment));
     }
+    waits
 }
 
 /// Charge time to a thread. When its quantum ends, the thread is one level lower if it was
