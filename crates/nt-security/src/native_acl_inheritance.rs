@@ -32,7 +32,14 @@ pub struct NativeAclInheritance<'a> {
     pub server_owner: Option<&'a Sid>,
     pub server_group: Option<&'a Sid>,
     pub mapping: &'a GenericMapping,
-    pub object_type: Option<&'a ObjectTypeGuid>,
+    /// The types of the new object that object-specific ACEs can name.
+    pub object_types: &'a [ObjectTypeGuid],
+}
+
+impl NativeAclInheritance<'_> {
+    fn names_type(&self, required: &[u8]) -> bool {
+        self.object_types.iter().any(|actual| actual.as_slice() == required)
+    }
 }
 
 struct ParsedAce<'a> {
@@ -201,10 +208,7 @@ fn effective_ace(
     filter_object_type: bool,
 ) -> Result<Option<(Vec<u8>, bool)>, u32> {
     if let Some(required) = ace.inherited_guid.filter(|_| filter_object_type) {
-        if !options
-            .object_type
-            .is_some_and(|actual| actual.as_slice() == required)
-        {
+        if !options.names_type(required) {
             return Ok(None);
         }
     }
@@ -327,8 +331,7 @@ pub(crate) fn inherit_native_acl_with_provenance(
         let propagate = options.is_container && flags & (OI | CI) != 0 && flags & NP == 0;
         let effective = if flags & (if options.is_container { CI } else { OI }) != 0 {
             // NT5 records a matched inheritance type even when mapped rights discard the ACE.
-            object_specific |= ace.inherited_guid.is_some_and(|required|
-                options.object_type.is_some_and(|actual| actual.as_slice() == required));
+            object_specific |= ace.inherited_guid.is_some_and(|required| options.names_type(required));
             effective_ace(&ace, options, propagate, true)?
         } else {
             None

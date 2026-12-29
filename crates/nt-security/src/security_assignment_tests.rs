@@ -1,6 +1,13 @@
-use super::super::{SE_DACL_DEFAULTED, SE_SACL_DEFAULTED};
+use super::super::{
+    build_self_relative_descriptor, parse_self_relative_descriptor, DescriptorBuild,
+    SE_DACL_AUTO_INHERITED, SE_DACL_DEFAULTED, SE_DACL_PROTECTED, SE_SACL_AUTO_INHERITED,
+    SE_SACL_DEFAULTED,
+};
+use super::rules::{sid_bytes, STATUS_NOT_SUPPORTED};
 use super::*;
-use crate::{Luid, NativeAcl, TokenGroup, TokenPrivilege, GENERIC_ALL, STATUS_INVALID_ACL};
+use crate::Sid;
+use crate::{Luid, NativeAcl, TokenGroup, TokenPrivilege, GENERIC_ALL, STATUS_INVALID_ACL,
+    STATUS_INVALID_PRIMARY_GROUP};
 use alloc::vec;
 
 fn mapping() -> GenericMapping {

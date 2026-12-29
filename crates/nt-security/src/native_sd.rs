@@ -66,6 +66,7 @@ mod security_access_bytes_tests;
 #[path = "security_assignment.rs"]
 mod security_assignment;
 pub use security_assignment::{
+    assign_descriptor, AssignmentChecks, AssignmentDefaults, DescriptorAssignment,
     assign_object_security, assign_object_security_with_audit, ObjectSecurityAssignment,
     SecurityAssignmentAudit, SecurityAssignmentClient, SecurityAssignmentInheritance,
     SecurityAssignmentPrivilegeOutcome, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK,

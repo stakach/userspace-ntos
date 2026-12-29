@@ -96,7 +96,7 @@ fn transform(parent: &NativeAcl, container: bool) -> NativeAcl {
             server_owner: None,
             server_group: None,
             mapping: &mapping(),
-            object_type: None,
+            object_types: &[],
         },
     )
     .unwrap()
@@ -123,7 +123,7 @@ fn full_flag_matrix_covers_leaf_container_and_legacy_automatic_inheritance() {
                             server_owner: None,
                             server_group: None,
                             mapping: &mapping(),
-                            object_type: None,
+                            object_types: &[],
                         },
                     )
                     .unwrap();
@@ -209,7 +209,7 @@ fn creator_owner_group_and_server_identities_replace_only_effective_sids() {
                 server_owner: Some(&server_owner),
                 server_group: Some(&server_group),
                 mapping: &mapping(),
-                object_type: None,
+                object_types: &[],
             },
         )
         .unwrap();
@@ -339,7 +339,7 @@ fn object_guid_filter_controls_effective_ace_but_preserves_container_propagation
                     server_owner: None,
                     server_group: None,
                     mapping: &mapping(),
-                    object_type: supplied.as_ref(),
+                    object_types: supplied.as_slice(),
                 },
             )
             .unwrap();
@@ -379,7 +379,7 @@ fn matching_leaf_guid_is_removed_and_object_only_inheritance_converts_to_base_ty
                     server_owner: None,
                     server_group: None,
                     mapping: &mapping(),
-                    object_type: Some(&required),
+                    object_types: core::slice::from_ref(&required),
                 },
             )
             .unwrap();
@@ -426,7 +426,7 @@ fn matching_container_guid_remains_on_merged_unmapped_ace() {
             server_owner: None,
             server_group: None,
             mapping: &mapping(),
-            object_type: Some(&required),
+            object_types: core::slice::from_ref(&required),
         },
     )
     .unwrap();
@@ -458,7 +458,7 @@ fn matching_container_guid_is_removed_only_from_mapped_effective_half() {
                 server_owner: None,
                 server_group: None,
                 mapping: &mapping(),
-                object_type: Some(&required),
+                object_types: core::slice::from_ref(&required),
             },
         )
         .unwrap();
@@ -488,7 +488,7 @@ fn compound_replaces_both_sids_and_keeps_original_propagation_payload() {
             server_owner: Some(&server),
             server_group: None,
             mapping: &mapping(),
-            object_type: None,
+            object_types: &[],
         },
     )
     .unwrap();
@@ -564,7 +564,7 @@ fn unsupported_types_fail_explicitly_even_when_not_inheritable() {
                     server_owner: None,
                     server_group: None,
                     mapping: &mapping(),
-                    object_type: None,
+                    object_types: &[],
                 }
             ),
             Err(STATUS_NOT_SUPPORTED)
@@ -584,7 +584,7 @@ fn unsupported_types_fail_explicitly_even_when_not_inheritable() {
                 server_owner: None,
                 server_group: None,
                 mapping: &mapping(),
-                object_type: None,
+                object_types: &[],
             }
         ),
         Err(STATUS_INVALID_ACL)
@@ -601,7 +601,7 @@ fn compound_and_audit_object_payloads_are_validated_beyond_native_storage_header
         server_owner: None,
         server_group: None,
         mapping: &mapping(),
-        object_type: None,
+        object_types: &[],
     };
     for kind in [4, 7, 8] {
         assert_eq!(
@@ -674,7 +674,7 @@ fn expansion_cannot_overflow_native_acl_size_or_mutate_parent() {
                 server_owner: None,
                 server_group: None,
                 mapping: &mapping(),
-                object_type: None,
+                object_types: &[],
             }
         ),
         Err(STATUS_BAD_INHERITANCE_ACL)
@@ -700,7 +700,7 @@ fn invalid_child_and_server_sids_fail_before_inheritance() {
                     server_owner: (index == 2).then_some(&invalid),
                     server_group: (index == 3).then_some(&invalid),
                     mapping: &mapping(),
-                    object_type: None,
+                    object_types: &[],
                 }
             ),
             Err(STATUS_INVALID_SID)
