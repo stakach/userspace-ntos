@@ -404,12 +404,11 @@ impl ExecNtHandler {
         };
         let mut work = [0u8; 4096];
         while pending.output_offset < length {
-            let address = pending
-                .output_va
-                .checked_add(u64::from(pending.output_offset))
-                .expect("admitted local buffer address overflow");
-            let chunk =
-                ((length - pending.output_offset) as usize).min(4096 - (address as usize & 4095));
+            let (address, available) = segmented_transfer::pending_output_piece(
+                &pending, pending.output_offset, (length - pending.output_offset) as usize,
+            )
+            .expect("admitted local buffer address overflow");
+            let chunk = available.min(4096 - (address as usize & 4095));
             let copied = (&*core::ptr::addr_of!(PENDING_FILE_IO))
                 .copy_local_output_bytes_exact(
                     slot,

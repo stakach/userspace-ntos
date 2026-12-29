@@ -29,6 +29,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtSuspendThread",
     "NtGetWriteWatch",
     "NtResetWriteWatch",
+    "NtReadFileScatter",
+    "NtWriteFileGather",
     "RtlCreateProcessParameters",
     "RtlDestroyProcessParameters",
     "RtlCreateUserProcess",

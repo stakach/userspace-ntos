@@ -23,7 +23,8 @@ impl Family {
             Some(NativeService::NtCreateFile | NativeService::NtOpenFile
                 | NativeService::NtCancelIoFile | NativeService::NtLockFile
                 | NativeService::NtUnlockFile | NativeService::NtReadFile
-                | NativeService::NtWriteFile | NativeService::NtDeviceIoControlFile
+                | NativeService::NtWriteFile | NativeService::NtReadFileScatter
+                | NativeService::NtWriteFileGather | NativeService::NtDeviceIoControlFile
                 | NativeService::NtCreateNamedPipeFile | NativeService::NtFsControlFile
                 | NativeService::NtQueryDirectoryFile | NativeService::NtNotifyChangeDirectoryFile
                 | NativeService::NtQueryEaFile | NativeService::NtQueryInformationFile

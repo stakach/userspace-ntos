@@ -259,6 +259,8 @@ pub struct PendingFileIo {
     /// Optional caller output buffer and its byte capacity.
     pub output_va: u64,
     pub output_len: u32,
+    /// The pages of a scattered read. `output_va` is then the caller's array, not its memory.
+    pub output_segments: Option<crate::user_transfer_buffer::UserSegmentsId>,
     /// Bytes already copied from the retained completion output.
     pub output_offset: u32,
     /// Caller IO_STATUS_BLOCK.
@@ -2155,6 +2157,7 @@ mod tests {
             output_va: 0x1000,
             output_len: 64,
             output_offset: 0,
+            output_segments: None,
             iosb_va: 0x2000,
             apc_routine: 0x3000,
             apc_context: 0x4000,
