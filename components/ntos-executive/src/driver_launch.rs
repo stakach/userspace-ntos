@@ -55368,6 +55368,18 @@ struct HostedUpperFilterTypeProof {
     lower: nt_io_manager::HostedDevicePointerRegistration,
 }
 
+/// Whether a device's DriverObject is the one of its driver: its own, or that of a framework
+/// library in its address space, whose devices are the driver's too.
+fn device_driver_object_is(
+    domain: HostedDomainIdentity,
+    found: u64,
+    driver: DriverId,
+    driver_object: u64,
+) -> bool {
+    found == driver_object
+        || io_manager_mut().hosted_driver_by_identity(domain, found) == Some(driver)
+}
+
 unsafe fn validate_and_sync_hosted_device_projection(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
@@ -55435,7 +55447,10 @@ unsafe fn validate_and_sync_hosted_device_projection_with_type(
         || hosted_instance_pool_allocation_is_free_unlocked(inst, device_object) != Some(false)
         || read_unaligned(device_exec as *const i16) != WDM_X64_IO_TYPE_DEVICE
         || read_unaligned((device_exec + 2) as *const u16) != expected_size
-        || read_unaligned((device_exec + 0x08) as *const u64) != expected_driver_object
+        || !device_driver_object_is(
+            domain, read_unaligned((device_exec + 0x08) as *const u64),
+            expected_driver, expected_driver_object,
+        )
         || read_unaligned((device_exec + 0x40) as *const u64) != expected_extension
         || read_unaligned((device_exec + 0x138) as *const u64) != device_object + kernel_offset
         || read_unaligned((device_exec + kernel_offset) as *const u16) != 13
@@ -70937,11 +70952,18 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
                 )
             };
             if let Err(status) = preflight {
-                print_str(b"[driver-launch] hosted domain preflight rejected inst=");
-                print_u64(i as u64);
-                print_str(b" status=0x");
-                print_hex(status.raw() as u32);
-                print_str(b"\n");
+                // A retained retirement comes here again on every pass.
+                static REJECTED: AtomicU64 = AtomicU64::new(0);
+                let n = REJECTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    print_str(b"[driver-launch] hosted domain preflight rejected inst=");
+                    print_u64(i as u64);
+                    print_str(b" n=");
+                    print_u64(n);
+                    print_str(b" status=0x");
+                    print_hex(status.raw() as u32);
+                    print_str(b"\n");
+                }
                 return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
         }
