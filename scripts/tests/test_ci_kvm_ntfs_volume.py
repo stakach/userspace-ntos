@@ -44,6 +44,15 @@ class NtfsVolumeTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(contains_file_text(text, PROOF_FILE, PROOF_TEXT))
 
+    def test_a_gap_that_the_text_recognition_got_wrong_is_still_a_gap(self):
+        # As read from the listing in run 52590148737.
+        for entry in ("47_changed.txt", "47 changed. txt"):
+            text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
+            self.assertTrue(contains_listed_file(text, "d", "changed.txt", 47), entry)
+        for entry in ("47changed.txt", "47_unchanged.txt", "147_changed.txt", "47 changed txt"):
+            text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
+            self.assertFalse(contains_listed_file(text, "d", "changed.txt", 47), entry)
+
     def test_a_listing_must_name_the_file_with_its_size(self):
         heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"
         line = f"12/28/2026  02:01 AM                {PROOF_FILE_SIZE} {PROOF_FILE}\n"
