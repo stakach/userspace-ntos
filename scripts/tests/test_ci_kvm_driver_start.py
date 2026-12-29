@@ -31,6 +31,13 @@ class DriverStartTests(unittest.TestCase):
         self.assertTrue(contains_running_driver(text, DEMAND_DRIVER))
         self.assertFalse(contains_running_driver(text.replace("RUNNING", "STOPPED"), DEMAND_DRIVER))
 
+    def test_a_covered_state_label_passes(self):
+        # Run 52457977256: the pointer covers "STATE", and OCR moves it below its value.
+        text = ("C:\\Users\\User>sc query kbdhid\n\nSERVICE NAME: kbdhid\n\nTYPE\n\n1\n\nKERNEL_DRIVER\n\n"
+                "4\n\nRUNNING\n\nSRATE\n\n(STOPPABLE,NOT PAUSABLE, IGNORES SHUTDOWN)\n")
+        self.assertTrue(contains_running_driver(text, DEMAND_DRIVER))
+        self.assertFalse(contains_running_driver(text.replace("RUNNING", "STOPPED"), DEMAND_DRIVER))
+
     def test_anything_else_fails(self):
         for text in (OUTPUT.replace("4  RUNNING", "1  STOPPED"),
                      OUTPUT.replace("SERVICE_NAME: kbdhid", "SERVICE_NAME: mouhid"),
