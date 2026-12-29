@@ -26,7 +26,7 @@ fn route_and_hosted_domain_namespaces_remain_distinct() {
         "{SUPPORT}\nmod native {{\nuse super::*;\n{}\n{}\n{}\n{}\n{CASES}\n}}",
         between(
             FILE_OWNERS,
-            "pub(super) fn one_discarded_no_entry_since(",
+            "pub(super) fn discarded_no_entry_since(",
             "fn capture_no_entry_refusal("
         ),
         between(
@@ -160,7 +160,9 @@ mod hosted_ingress_sources {
 struct NoEntryWitness { irp_id: IrpId, instance: usize,
     domain: HostedDomainIdentity, route: PeerRoute }
 static DISCARDED_NO_ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static mut LAST_DISCARDED_NO_ENTRY: Option<(u64, NoEntryWitness)> = None;
+static mut LAST_DISCARDED_NO_ENTRY: Option<DiscardedNoEntry> = None;
+#[derive(Clone, Copy)]
+struct DiscardedNoEntry { first: u64, last: u64, witness: NoEntryWitness }
 fn discarded_no_entry_sequence() -> u64 {
     DISCARDED_NO_ENTRY_SEQUENCE.load(Ordering::Acquire)
 }
@@ -196,7 +198,7 @@ fn fresh_source_ids_differ_from_hosted_ids_and_still_match() {
     assert_eq!(witness.route, ROUTE);
     assert!(start_matches_route(&start(), ROUTE, 5));
     publish_discarded_no_entry_refusal(Some(witness));
-    assert_eq!(one_discarded_no_entry_since(0, 5),
+    assert_eq!(discarded_no_entry_since(0, 1, 5),
         Some(nt_driver_start::RefusedFileChild::NoEntry {
             irp_id: 101, route: ROUTE, epoch: 5,
         }));
@@ -210,7 +212,7 @@ fn stale_hosted_generation_rejects_both_saved_owners() {
     state().lock().unwrap().current.domain.cookie += 1;
     assert!(capture_no_entry_refusal(46, IrpId(101)).is_none());
     assert!(!start_matches_route(&start(), ROUTE, 5));
-    assert_eq!(one_discarded_no_entry_since(0, 5), None);
+    assert_eq!(discarded_no_entry_since(0, 1, 5), None);
 }
 
 #[test]
@@ -220,7 +222,7 @@ fn replaced_route_or_executor_rejects_saved_refusal_and_start() {
     publish_discarded_no_entry_refusal(Some(witness));
     state().lock().unwrap().route = Some(PeerRoute { badge: 82, ..ROUTE });
     assert!(!start_matches_route(&start(), ROUTE, 5));
-    assert_eq!(one_discarded_no_entry_since(0, 5), None);
+    assert_eq!(discarded_no_entry_since(0, 1, 5), None);
 
     reset();
     state().lock().unwrap().route = Some(PeerRoute {
@@ -228,5 +230,38 @@ fn replaced_route_or_executor_rejects_saved_refusal_and_start() {
     });
     assert!(capture_no_entry_refusal(46, IrpId(101)).is_none());
     assert!(!start_matches_route(&start(), ROUTE, 5));
+}
+
+fn refuse(irp: u64, route: PeerRoute) {
+    publish_discarded_no_entry_refusal(Some(NoEntryWitness {
+        irp_id: IrpId(irp), instance: 14, domain: HOSTED, route,
+    }));
+}
+
+/// KVM 52593095533: two requests for one disk were refused in one pass. The START that held
+/// the disk driver's lane was ready, but nothing named it, and the boot stood still.
+#[test]
+fn several_refusals_on_one_lane_name_that_lane() {
+    reset();
+    refuse(101, ROUTE);
+    refuse(102, ROUTE);
+    refuse(103, ROUTE);
+    let named = Some(nt_driver_start::RefusedFileChild::NoEntry {
+        irp_id: 103, route: ROUTE, epoch: 5,
+    });
+    assert_eq!(discarded_no_entry_since(0, 3, 5), named);
+    assert_eq!(discarded_no_entry_since(1, 2, 5), named);
+    assert_eq!(discarded_no_entry_since(3, 0, 5), None, "nothing was refused in this pass");
+    assert_eq!(discarded_no_entry_since(1, 3, 5), None, "one refusal is not certain");
+}
+
+#[test]
+fn refusals_on_different_lanes_name_none() {
+    reset();
+    refuse(101, PeerRoute { badge: 82, ..ROUTE });
+    refuse(102, ROUTE);
+    refuse(103, ROUTE);
+    assert_eq!(discarded_no_entry_since(0, 3, 5), None);
+    assert!(discarded_no_entry_since(1, 2, 5).is_some(), "the other lane was an earlier pass");
 }
 "#;
