@@ -387,6 +387,16 @@ class BootProgressWatchdogTests(unittest.TestCase):
             "stats": {"rd_bytes": read_bytes, "wr_bytes": written_bytes},
         }]}
 
+    def test_a_guest_that_was_told_to_end_gets_time_for_it(self):
+        # Run 52455983668: the script took longer than the idle limit, and the machine was
+        # stopped 1.5 s after the last step had typed the shutdown command.
+        watchdog = smoke.BootProgressWatchdog(started=0, idle_seconds=180)
+        watchdog.armed = True
+        self.assertIsNotNone(watchdog.idle_reason(312))
+        watchdog.end_requested(311)
+        self.assertIsNone(watchdog.idle_reason(490))
+        self.assertIn("asked the guest to end", watchdog.idle_reason(491))
+
     def test_duplicate_milestone_and_serial_chatter_do_not_reset_idle_clock(self):
         watchdog = self.watchdog()
         self.assertEqual(

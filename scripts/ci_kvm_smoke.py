@@ -518,6 +518,11 @@ class BootProgressWatchdog:
         return (self.disk_extensions < self.max_disk_extensions
                 or total - self.disk_checkpoint >= SUSTAINED_DISK_PROGRESS_BYTES)
 
+    def end_requested(self, now):
+        """The script has told the guest to end, which it needs time for."""
+        self.last_progress = now
+        self.last_milestone = "asked the guest to end"
+
     def idle_reason(self, now):
         if not self.armed or now - self.last_progress < self.idle_seconds:
             return None
@@ -1618,6 +1623,8 @@ def main():
                             break
                     if interaction.finished:
                         print(f"Interaction finished: {interaction.summary()}", flush=True)
+                        if awaited_end:
+                            progress_watchdog.end_requested(time.monotonic())
                     if stop_kind == "checkpoint":
                         remaining = max(0, deadline - time.monotonic() - 20)
                         busy_pointer_probe = BusyPointerObservation.from_failed_interaction(
