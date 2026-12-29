@@ -13,11 +13,18 @@
 use super::*;
 pub(super) use super::bootstrap::RetainedKernelYield as RetainedYield;
 use nt_time::CoalescedRetryWake;
+use nt_user_host::provider_ps_callout::KernelJobWaitHeartbeat;
 
 const RETRY_100NS: u64 = 1_600_000;
 static WAKE: CoalescedRetryWake = CoalescedRetryWake::new();
 /// The jobs with a retained yield. The recipient row is the authority; this only lists them.
-static mut RETAINED: alloc::vec::Vec<KernelProviderCaller> = alloc::vec::Vec::new();
+static mut RETAINED: alloc::vec::Vec<Held> = alloc::vec::Vec::new();
+
+struct Held {
+    caller: KernelProviderCaller,
+    /// Paces the reports about a yield that does not move (#1165).
+    heartbeat: KernelJobWaitHeartbeat,
+}
 
 pub(super) enum YieldsEnd {
     Received(spawn_hosts::PumpResult),
@@ -45,11 +52,16 @@ pub(super) unsafe fn retain(
         .expect("entered kernel activation must retain its scheduler yield")
         .retain_scheduler_yield(caller, attempt, channel, previous, step, capture);
     let retained = &mut *core::ptr::addr_of_mut!(RETAINED);
-    if !retained.contains(&caller) {
-        retained.try_reserve(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-        retained.push(caller);
+    let now = crate::monotonic_time_100ns();
+    let heartbeat = KernelJobWaitHeartbeat::new(now);
+    match retained.iter_mut().find(|held| held.caller == caller) {
+        Some(held) => held.heartbeat = heartbeat,
+        None => {
+            retained.try_reserve(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
+            retained.push(Held { caller, heartbeat });
+        }
     }
-    WAKE.publish(crate::monotonic_time_100ns().saturating_add(RETRY_100NS));
+    WAKE.publish(now.saturating_add(RETRY_100NS));
     trace(b"retained", caller, step.retryable());
     Ok(YieldsEnd::Retained)
 }
@@ -63,7 +75,7 @@ unsafe fn retryable(caller: KernelProviderCaller, wait: bool) -> bool {
 /// Whether a job with a retained yield is suspended on this exact service Call. Its retry takes
 /// the result, so no other owner may move it.
 pub(crate) unsafe fn awaits_service(wait: crate::win32k_glue::ServiceWaitYield) -> bool {
-    (&*core::ptr::addr_of!(RETAINED)).iter().any(|caller| {
+    (&*core::ptr::addr_of!(RETAINED)).iter().map(|held| &held.caller).any(|caller| {
         caller.dispatch() == wait.dispatch
             && (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(*caller).is_ok_and(|recipient|
                 recipient.ps_retirement().is_some() && recipient.retained_yield().is_some())
@@ -73,16 +85,22 @@ pub(crate) unsafe fn awaits_service(wait: crate::win32k_glue::ServiceWaitYield) 
 }
 
 unsafe fn has_work() -> bool {
-    (&*core::ptr::addr_of!(RETAINED)).iter().any(|caller| {
+    (&*core::ptr::addr_of!(RETAINED)).iter().map(|held| &held.caller).any(|caller| {
         (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(*caller).ok()
             .and_then(KernelJobRecipient::retained_yield)
             .is_some_and(|(retryable, _)| retryable)
     })
 }
 
-pub(crate) unsafe fn next_deadline() -> Option<u64> { WAKE.next_deadline(has_work()) }
+/// The next retry or report. A job whose owner never comes back has no retry left, so the
+/// report needs its own wake.
+pub(crate) unsafe fn next_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(RETAINED)).iter().map(|held| held.heartbeat.next())
+        .chain(WAKE.next_deadline(has_work())).min()
+}
 
 pub(crate) unsafe fn wake_due(now_100ns: u64) -> u64 {
+    report_stalled(now_100ns);
     u64::from(WAKE.wake_due(now_100ns, has_work()))
 }
 
@@ -126,7 +144,42 @@ pub(super) unsafe fn resume(caller: KernelProviderCaller) -> Result<Option<Resum
 }
 
 unsafe fn forget(caller: KernelProviderCaller) {
-    (&mut *core::ptr::addr_of_mut!(RETAINED)).retain(|retained| *retained != caller);
+    (&mut *core::ptr::addr_of_mut!(RETAINED)).retain(|held| held.caller != caller);
+}
+
+/// Name what keeps each retained yield where it is. Read-only.
+unsafe fn report_stalled(now_100ns: u64) {
+    for held in (&mut *core::ptr::addr_of_mut!(RETAINED)).iter_mut() {
+        let Some(age) = held.heartbeat.due(now_100ns) else { continue };
+        if !super::ps_callout::trace_admitted(true) { continue; }
+        let caller = held.caller;
+        let running = spawn_hosts::shared_ingress::owner::runtime::running_lane();
+        let own = super::source_work::own_service_wait(caller);
+        let (retryable, wait) = (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(caller).ok()
+            .and_then(KernelJobRecipient::retained_yield).unwrap_or((false, false));
+        print_str(b"[kernel-yield-retry] stage=stalled blocked-by=");
+        print_str(if !retryable {
+            b"uncertain-restore"
+        } else if running.is_some() {
+            b"running-lane"
+        } else if super::source_work::own_source_unfinished(caller) {
+            b"own-source"
+        } else {
+            b"undriven"
+        });
+        print_str(if wait { b" entry=wait-resume" } else { b" entry=initial" });
+        print_str(b" executor/dispatch/lane/lane-phase/age-ms/running-lane/own-reply/own-token=");
+        for value in [
+            caller.executor_id(), caller.owner().dispatch_id,
+            u64::from(caller.dispatch().lane().index), super::ps_callout::lane_phase(caller),
+            age / 10_000, running.map_or(u64::MAX, |lane| u64::from(lane.index)),
+            own.map_or(0, |own| own.reply), own.map_or(0, |own| own.token),
+        ] {
+            print_str(b"/");
+            print_hex_u64(value);
+        }
+        print_str(b"\n");
+    }
 }
 
 /// Boot owner of an initial DriverEntry yield: the bootstrap receive loop services IRQ, timer
@@ -153,12 +206,12 @@ pub(crate) unsafe fn owns_execution() -> bool { has_work() }
 /// whether any made progress. Initial-entry yields belong to their runner.
 pub(crate) unsafe fn redrive_waits() -> bool {
     let Some((attempt, now)) = WAKE.begin_redrive_with_clock(
-        (&*core::ptr::addr_of!(RETAINED)).iter().any(|caller| retryable(*caller, true)),
+        (&*core::ptr::addr_of!(RETAINED)).iter().any(|held| retryable(held.caller, true)),
         crate::monotonic_time_100ns,
     ) else { return false };
     let _ = attempt.retry_at(now.saturating_add(RETRY_100NS));
     let callers: alloc::vec::Vec<KernelProviderCaller> = (&*core::ptr::addr_of!(RETAINED))
-        .iter().copied().filter(|caller| retryable(*caller, true)).collect();
+        .iter().map(|held| held.caller).filter(|caller| retryable(*caller, true)).collect();
     let mut progressed = false;
     for caller in callers {
         match resume(caller) {

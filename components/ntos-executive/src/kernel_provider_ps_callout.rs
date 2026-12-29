@@ -190,7 +190,7 @@ unsafe fn redrive_refused_thread_exit(handler: &mut ExecNtHandler) {
 
 /// Lifecycle lines are capped. Heartbeats have their own budget: the first eight, then
 /// power-of-two samples, so one stuck job cannot hide a later callout's lifecycle.
-fn trace_admitted(heartbeat: bool) -> bool {
+pub(super) fn trace_admitted(heartbeat: bool) -> bool {
     if heartbeat {
         let sample = HEARTBEATS.fetch_add(1, Ordering::Relaxed) + 1;
         sample <= 8 || sample.is_power_of_two()
@@ -211,7 +211,7 @@ fn stop_name(stop: Result<Stop, u32>) -> &'static [u8] {
     }
 }
 
-unsafe fn lane_phase(caller: KernelProviderCaller) -> u64 {
+pub(super) unsafe fn lane_phase(caller: KernelProviderCaller) -> u64 {
     match (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).phase(caller.dispatch().lane()) {
         Ok(nt_component_suspension::LanePhase::Running) => 1,
         Ok(nt_component_suspension::LanePhase::Suspended) => 2,
