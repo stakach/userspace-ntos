@@ -15648,7 +15648,7 @@ type HeldScsiError = nt_io_manager::held_scsi_completion::HeldScsiError;
 /// each component's private DATA arena; no pointer in this state refers into a component heap.
 #[repr(C)]
 struct HostedHeldPnpCompletions {
-    lock: AtomicBool,
+    lock: AtomicU64,
     table: HeldPnpTable,
     scsi: HeldScsiTable,
 }
@@ -15656,7 +15656,7 @@ struct HostedHeldPnpCompletions {
 impl HostedHeldPnpCompletions {
     const fn new() -> Self {
         Self {
-            lock: AtomicBool::new(false), table: HeldPnpTable::new(),
+            lock: AtomicU64::new(0), table: HeldPnpTable::new(),
             scsi: HeldScsiTable::new(),
         }
     }
@@ -15664,33 +15664,26 @@ impl HostedHeldPnpCompletions {
 
 const _: () = assert!(core::mem::size_of::<HostedHeldPnpCompletions>() <= 0x1000);
 
-unsafe fn with_held_pnp_completions<R>(f: impl FnOnce(&mut HeldPnpTable) -> R) -> R {
+/// Run `f` on the tables under their lock. A DPC can interrupt the holder, so this is a hosted spin
+/// lock: a waiting lane lets the holder run, and root starts no DPC while the lock is held.
+unsafe fn with_held_completions<R>(f: impl FnOnce(*mut HostedHeldPnpCompletions) -> R) -> R {
     let state = (FSD_DATA_VADDR + FSD_DATA_HELD_PNP_COMPLETIONS_OFF)
         as *mut HostedHeldPnpCompletions;
-    let lock = &(*state).lock;
-    while lock
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    let result = f(&mut (*state).table);
-    lock.store(false, Ordering::Release);
+    let lock = core::ptr::addr_of!((*state).lock) as u64;
+    hosted_driver_spin_lock::acquire_word(lock);
+    let result = f(state);
+    hosted_driver_spin_lock::release_word(lock);
     result
+}
+
+unsafe fn with_held_pnp_completions<R>(f: impl FnOnce(&mut HeldPnpTable) -> R) -> R {
+    with_held_completions(|state| f(&mut (*state).table))
 }
 
 unsafe fn with_held_scsi_completions<R>(
     f: impl FnOnce(&mut HeldScsiTable) -> R,
 ) -> R {
-    let state = (FSD_DATA_VADDR + FSD_DATA_HELD_PNP_COMPLETIONS_OFF)
-        as *mut HostedHeldPnpCompletions;
-    let lock = &(*state).lock;
-    while lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    let result = f(&mut (*state).scsi);
-    lock.store(false, Ordering::Release);
-    result
+    with_held_completions(|state| f(&mut (*state).scsi))
 }
 
 unsafe fn reserve_held_scsi_completion(irp: u64) -> bool {
@@ -15758,8 +15751,8 @@ unsafe fn acknowledge_held_scsi_on_reuse(irp: u64) {
 
 /// Inspect the source component's own terminal event while its private table is locked.
 /// READY in the source-IRP ledger is only a pending-node packet, not completion-unwind proof.
-/// `None` means a component thread holds the table: root attempts once, because that holder
-/// cannot run until root returns.
+/// `None` means a component thread holds the table. It cannot run until root returns, and neither
+/// can another one take the lock meanwhile, so root only looks at it.
 pub(super) unsafe fn start_fdo_terminal_evidence(
     instance_index: usize, irp: u64, token: u64, operation: u64,
 ) -> Option<bool> {
@@ -15768,11 +15761,8 @@ pub(super) unsafe fn start_fdo_terminal_evidence(
         return Some(false);
     };
     let state = address as *const HostedHeldPnpCompletions;
-    let lock = &(*state).lock;
-    lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
-    let proven = (*state).table.start_terminal_evidence(HeldPnpIdentity { irp, token }, operation);
-    lock.store(false, Ordering::Release);
-    Some(proven)
+    if (*state).lock.load(Ordering::Acquire) != 0 { return None; }
+    Some((*state).table.start_terminal_evidence(HeldPnpIdentity { irp, token }, operation))
 }
 
 unsafe fn mark_direct_start_terminal(irp: u64, token: u64) {

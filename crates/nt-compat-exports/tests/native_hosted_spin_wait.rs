@@ -27,6 +27,18 @@ fn every_hosted_spin_lock_family_parks_instead_of_spinning() {
     assert!(wait.contains("holder-lane="), "contention traces name the holder lane");
 }
 
+// KVM 52416611273: a DPC interrupted a thread inside the held-completion table and spun on its flag,
+// so the thread never ran again on the only processor.
+#[test]
+fn the_held_completion_table_is_guarded_by_a_hosted_spin_lock() {
+    let launch = native("driver_launch.rs");
+    let owner = launch.split("struct HostedHeldPnpCompletions {").nth(1).unwrap()
+        .split("unsafe fn mark_direct_start_terminal(").next().unwrap();
+    assert!(!owner.contains("spin_loop"), "a waiting lane must let the holder run");
+    assert_eq!(owner.matches("hosted_driver_spin_lock::acquire_word(lock)").count(), 1);
+    assert_eq!(owner.matches("hosted_driver_spin_lock::release_word(lock)").count(), 1);
+}
+
 // #423 (boots 44717077667, 44735317922): a DPC lane has no provider wait owner, so a DPC started
 // while a lane of its domain holds a spin lock across a root call spins on a holder the root
 // cannot answer. The root refuses to start the DPC first; it stays queued for the next pass.
