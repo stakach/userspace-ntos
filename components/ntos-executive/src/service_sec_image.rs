@@ -16194,9 +16194,8 @@ unsafe fn run_add_device_child(epoch: u64) -> AddDeviceChildRun {
     // A Waiting pass reports NoReady (#427); only its refusal tells it from "nothing ready".
     if !step.ran_child() && after.refusals != before.refusals {
         trace_add_device_child_wait(b"refused", epoch);
-        let witness = (before.refusals.checked_add(1) == Some(after.refusals))
-            .then(|| crate::driver_launch::one_discarded_no_entry_since(before_discard, epoch))
-            .flatten();
+        let witness = crate::driver_launch::discarded_no_entry_since(
+            before_discard, after.refusals.wrapping_sub(before.refusals), epoch);
         trace_add_device_prerequisite(1, epoch, [
             before.refusals, after.refusals, before_discard,
             crate::driver_launch::discarded_no_entry_sequence(),
