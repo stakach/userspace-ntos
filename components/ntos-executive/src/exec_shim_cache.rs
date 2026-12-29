@@ -9,6 +9,8 @@ const VALUE: &str = "AppCompatCache";
 const REG_BINARY: u32 = 3;
 const STATUS_NOT_FOUND: u32 = 0xC000_0225;
 const NO_FILE: u64 = u64::MAX;
+const FILE_NETWORK_OPEN_INFORMATION_CLASS: u64 = 34;
+const FILE_NETWORK_OPEN_INFORMATION_BYTES: usize = 56;
 
 const LOOKUP: u32 = 0;
 const REMOVE: u32 = 1;
@@ -18,8 +20,20 @@ const DUMP: u32 = 4;
 const READ_REGISTRY: u32 = 0x100;
 const WRITE_REGISTRY: u32 = 0x101;
 
+pub(crate) struct ShimCacheOwner {
+    state: ShimCacheState,
+    /// The image that each thread asked about while the image's driver answers.
+    waiting: alloc::collections::BTreeMap<u64, alloc::vec::Vec<u16>>,
+}
+
+impl ShimCacheOwner {
+    pub(crate) const fn new() -> Self {
+        Self { state: ShimCacheState::Unread, waiting: alloc::collections::BTreeMap::new() }
+    }
+}
+
 /// The cache is read from the registry by the first call; without a valid value it stays off.
-pub(crate) enum ShimCacheState {
+enum ShimCacheState {
     Unread,
     Off,
     On(ShimCache),
@@ -58,13 +72,13 @@ impl ExecNtHandler {
     }
 
     fn shim_cache(&mut self) -> Result<&mut ShimCache, u32> {
-        if matches!(self.shim_cache, ShimCacheState::Unread) {
-            self.shim_cache = match read_registry()? {
+        if matches!(self.shim_cache.state, ShimCacheState::Unread) {
+            self.shim_cache.state = match read_registry()? {
                 Some(cache) => ShimCacheState::On(cache),
                 None => ShimCacheState::Off,
             };
         }
-        match &mut self.shim_cache {
+        match &mut self.shim_cache.state {
             ShimCacheState::On(cache) => Ok(cache),
             _ => Err(STATUS_INVALID_PARAMETER),
         }
@@ -80,13 +94,17 @@ impl ExecNtHandler {
         match service {
             LOOKUP => {
                 let subject = self.capture_shim_subject(data)?;
-                let known = self.shim_cache()?.contains(&subject.name);
-                let found = known
-                    && (subject.file == NO_FILE || {
-                        let stamp = self.shim_file_stamp(subject.file).ok();
-                        self.shim_cache()?.validate(&subject.name, stamp)
-                    });
-                Ok(if found { 0 } else { STATUS_NOT_FOUND })
+                if !self.shim_cache()?.contains(&subject.name) {
+                    return Err(STATUS_NOT_FOUND);
+                }
+                if subject.file == NO_FILE {
+                    return Ok(0);
+                }
+                let stamp = match self.shim_file_stamp(&subject, false) {
+                    Err(STATUS_PENDING) => return Err(STATUS_PENDING),
+                    stamp => stamp,
+                };
+                self.answer_shim_query(&subject.name, false, stamp)
             }
             REMOVE => {
                 let subject = self.capture_shim_subject(data)?;
@@ -103,13 +121,9 @@ impl ExecNtHandler {
                 let stamp = if subject.file == NO_FILE {
                     FileStamp::default()
                 } else {
-                    self.shim_file_stamp(subject.file)?
+                    self.shim_file_stamp(&subject, true)?
                 };
-                let _durable = allocator::enter_durable();
-                self.shim_cache()?
-                    .update(&subject.name, stamp)
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                Ok(0)
+                self.answer_shim_query(&subject.name, true, Ok(stamp))
             }
             FLUSH => {
                 self.shim_cache()?.clear();
@@ -176,19 +190,85 @@ impl ExecNtHandler {
         Ok(Subject { name, file })
     }
 
-    /// The handle needs no particular access. A file that a hosted driver serves would need a
-    /// request to that driver, which this service does not make.
-    unsafe fn shim_file_stamp(&mut self, handle: u64) -> Result<FileStamp, u32> {
-        if self
-            .capture_hosted_file_unless_local_with_access(handle, |_| true)?
-            .is_some()
-        {
-            return Err(STATUS_NOT_SUPPORTED);
+    fn answer_shim_query(
+        &mut self,
+        name: &[u16],
+        update: bool,
+        stamp: Result<FileStamp, u32>,
+    ) -> Result<u32, u32> {
+        let cache = self.shim_cache()?;
+        if update {
+            let _durable = allocator::enter_durable();
+            cache.update(name, stamp?).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            return Ok(0);
         }
-        let metadata = self.local_file_query_state(handle, false)?.metadata;
-        Ok(FileStamp {
-            last_write_time: metadata.last_write_time as i64,
-            size: metadata.end_of_file as i64,
-        })
+        Ok(if cache.validate(name, stamp.ok()) { 0 } else { STATUS_NOT_FOUND })
     }
+
+    /// The handle needs no particular access. When the file's driver takes its time the error is
+    /// `STATUS_PENDING`, and [`Self::finish_shim_cache_query`] ends the call.
+    unsafe fn shim_file_stamp(&mut self, subject: &Subject, update: bool) -> Result<FileStamp, u32> {
+        let Some(capture) =
+            self.capture_hosted_file_unless_local_with_access(subject.file, |_| true)?
+        else {
+            let metadata = self.local_file_query_state(subject.file, false)?.metadata;
+            return Ok(FileStamp {
+                last_write_time: metadata.last_write_time as i64,
+                size: metadata.end_of_file as i64,
+            });
+        };
+        let mut output = [0; FILE_NETWORK_OPEN_INFORMATION_BYTES];
+        let operation = nt_io_manager::PendingFileIoOperation::ShimCacheQuery(
+            nt_io_manager::PendingShimCacheQuery { update },
+        );
+        let asked = self.query_routed_file(
+            subject.file, &capture, FILE_NETWORK_OPEN_INFORMATION_CLASS, &mut output, operation,
+        );
+        let answer = match asked {
+            Ok(answer) => answer,
+            Err(status) => {
+                if status == STATUS_PENDING && self.pending_file_io_wait {
+                    let _durable = allocator::enter_durable();
+                    self.shim_cache.waiting.insert(self.current_tid, subject.name.clone());
+                }
+                return Err(status);
+            }
+        };
+        let status = answer.status;
+        self.finish_routed_file_query(answer, status);
+        file_stamp(status, &output)
+    }
+
+    /// The thread is gone, or its request.
+    pub(crate) fn forget_shim_cache_query(&mut self, tid: u64) {
+        self.shim_cache.waiting.remove(&tid);
+    }
+
+    /// The driver answered the query of a call that [`Self::shim_file_stamp`] left waiting.
+    pub(crate) fn finish_shim_cache_query(
+        &mut self,
+        tid: u64,
+        query: nt_io_manager::PendingShimCacheQuery,
+        status: u32,
+        information: &[u8],
+    ) -> u32 {
+        let Some(name) = self.shim_cache.waiting.remove(&tid) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        match self.answer_shim_query(&name, query.update, file_stamp(status, information)) {
+            Ok(status) | Err(status) => status,
+        }
+    }
+}
+
+/// From a FILE_NETWORK_OPEN_INFORMATION.
+fn file_stamp(status: u32, information: &[u8]) -> Result<FileStamp, u32> {
+    if status & 0x8000_0000 != 0 {
+        return Err(status);
+    }
+    let field = |at: usize| {
+        let bytes = information.get(at..at + 8).ok_or(nt_fs::STATUS_DATA_ERROR)?;
+        Ok::<i64, u32>(i64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+    };
+    Ok(FileStamp { last_write_time: field(16)?, size: field(40)? })
 }

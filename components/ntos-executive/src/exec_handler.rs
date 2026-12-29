@@ -287,7 +287,7 @@ mod license_value;
 mod system_hive_value_store;
 #[path = "exec_shim_cache.rs"]
 mod shim_cache;
-pub(crate) use shim_cache::ShimCacheState;
+pub(crate) use shim_cache::ShimCacheOwner;
 #[path = "exec_system_environment.rs"]
 mod system_environment;
 #[path = "exec_reserve_objects.rs"]
@@ -312,6 +312,8 @@ mod power_information;
 #[path = "exec_registry_change_notify.rs"]
 pub(crate) mod registry_change_notify;
 
+#[path = "exec_routed_file_query.rs"]
+mod routed_file_query;
 #[path = "exec_object_name_query.rs"]
 mod object_name_query;
 
@@ -4329,7 +4331,7 @@ impl ExecNtHandler {
         write_field!(desktop_observations, DesktopObservations::new());
         write_field!(token_store, token_store);
         write_field!(low_box_handles, LowBoxHandles::default());
-        write_field!(shim_cache, ShimCacheState::Unread);
+        write_field!(shim_cache, ShimCacheOwner::new());
         write_field!(job_token_policies, nt_security::JobTokenPolicyStore::new());
         write_field!(anonymous_logon_tokens, anonymous_logon_tokens);
         write_field!(overlay, nt_hive_core::RegistryOverlay::with_capacity(64).stamped_by(nt_system_time_100ns));

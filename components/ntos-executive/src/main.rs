@@ -25040,7 +25040,7 @@ struct ExecNtHandler {
     /// handles and ETHREAD impersonation contexts retain independent references and their storage.
     token_store: nt_security::TokenStore,
     low_box_handles: exec_handler::LowBoxHandles,
-    pub(crate) shim_cache: exec_handler::ShimCacheState,
+    pub(crate) shim_cache: exec_handler::ShimCacheOwner,
     /// Security Reference Monitor-owned material for legacy NT5 job token restrictions. Ps keeps
     /// only the opaque JobId and authoritative flags; this store owns token/filter references.
     job_token_policies: nt_security::JobTokenPolicyStore,

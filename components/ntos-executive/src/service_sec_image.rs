@@ -19235,6 +19235,7 @@ unsafe fn pending_file_io_redrive_pass(
         }
         let mut backend_ack_required = completed.is_some();
         if let operation @ (nt_io_manager::PendingFileIoOperation::ObjectNameQuery(_)
+            | nt_io_manager::PendingFileIoOperation::ShimCacheQuery(_)
             | nt_io_manager::PendingFileIoOperation::Security(_)) = pending.operation
         {
             // A request the driver pended whose output is not the caller's record: form the
@@ -19247,6 +19248,7 @@ unsafe fn pending_file_io_redrive_pass(
             } else if let nt_io_manager::PendingFileIoOperation::Security(request) = operation {
                 crate::exec_handler::file_security_output_bytes(request)
             } else {
+                // More than any other query's answer.
                 let scratch = nt_io_manager::file_object_name::FILE_OBJECT_NAME_SCRATCH_BYTES;
                 usize::try_from(completion.information).map_or(scratch, |used| used.min(scratch))
             };
@@ -19273,6 +19275,7 @@ unsafe fn pending_file_io_redrive_pass(
                 continue;
             }
             let status = if pending.consumer_abandoned {
+                nt_handler.forget_shim_cache_query(pending.tid);
                 nt_status::NtStatus::CANCELLED.raw() as u32
             } else {
                 match operation {
@@ -19292,6 +19295,10 @@ unsafe fn pending_file_io_redrive_pass(
                             query.return_length_va,
                         )
                     }
+                    nt_io_manager::PendingFileIoOperation::ShimCacheQuery(query) => nt_handler
+                        .finish_shim_cache_query(
+                            pending.tid, query, completion.status as u32, &file_information,
+                        ),
                     _ => unreachable!("only formatted File queries reach here"),
                 }
             };
@@ -20203,7 +20210,9 @@ unsafe fn pending_file_io_redrive_pass(
             // Settlement turns the row into an owned inline result, which releases its File
             // reference before retiring. A row that retires unsettled still holds it.
             nt_io_manager::PendingFileIoOperation::ObjectNameQuery(_)
+            | nt_io_manager::PendingFileIoOperation::ShimCacheQuery(_)
             | nt_io_manager::PendingFileIoOperation::Security(_) => {
+                nt_handler.forget_shim_cache_query(finished.tid);
                 nt_handler.release_file_reference(finished.route.hosted_file_id().expect("formatted File query lost its File route"));
             }
             nt_io_manager::PendingFileIoOperation::LocalByteLock(_)
