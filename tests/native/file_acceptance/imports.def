@@ -89,3 +89,4 @@ EXPORTS
     RtlCreateUserProcess
     NtInitializeRegistry
     NtQuerySystemInformation
+    NtQuerySystemInformationEx
