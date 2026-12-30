@@ -68,6 +68,10 @@ fn section_owners_are_searched_only_while_one_is_retiring() {
     let source = include_str!("../../../components/ntos-executive/src/provider_mm_section_objects.rs");
     let pass = body(source, "pub(crate) unsafe fn redrive(");
     assert!(pass.find("!CLEANUP.load(").unwrap() < pass.find("OBJECTS").unwrap());
+    // An object that waits for its last user is no reason to search on every pass, and a refused
+    // retirement is one.
+    assert!(pass.contains(".any(|row| row.has_cleanup())"));
+    assert!(body(source, "unsafe fn retire_object(").contains("BusyNoEffect) => {\n                note_cleanup();"));
     // Every place that makes a section object or a view retire must leave the note.
     for owner in ["(*row).retiring = true;", "(*mapping).retiring = true;"] {
         let mut rest = source;

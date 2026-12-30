@@ -83,6 +83,20 @@ struct Object {
     uncertain: bool,
 }
 
+impl Object {
+    /// A retiring object that is still mapped or referenced waits for its last user, and that
+    /// user's release retires it.
+    fn can_retire(&self) -> bool {
+        self.retiring && !self.uncertain && self.references.is_empty()
+            && self.maps.is_empty() && self.clients.is_empty()
+    }
+
+    /// Whether [`redrive`] can do anything for this object.
+    fn has_cleanup(&self) -> bool {
+        self.can_retire() || self.maps.iter().any(|mapping| mapping.retiring && !mapping.uncertain)
+    }
+}
+
 static mut OBJECTS: Vec<Box<Object>> = Vec::new();
 /// Whether a section object or a view may have cleanup left for [`redrive`].
 static CLEANUP: AtomicBool = AtomicBool::new(false);
@@ -927,17 +941,17 @@ pub(crate) unsafe fn unmap(
 }
 
 unsafe fn retire_object(row: *mut Object) -> Result<(), u32> {
-    if !(*row).retiring || (*row).uncertain || !(*row).references.is_empty()
-        || !(*row).maps.is_empty() || !(*row).clients.is_empty() {
-        return Err(BUSY);
-    }
+    if !(*row).can_retire() { return Err(BUSY); }
     (*row).uncertain = true;
     retire_cap(&mut (*row).vspace)?;
     (*row).uncertain = false;
     if let Some(allocation) = (*row).allocation {
         match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
             Ok(()) => {},
-            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return Err(BUSY),
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                note_cleanup();
+                return Err(BUSY);
+            }
             Err(_) => { (*row).uncertain = true; return Err(FAILED); }
         }
         (*row).allocation = None;
@@ -966,7 +980,6 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
         }
         if retire_object(row).is_err() { cursor += 1; }
     }
-    let left = (&*core::ptr::addr_of!(OBJECTS)).iter()
-        .any(|row| row.retiring || row.maps.iter().any(|mapping| mapping.retiring));
+    let left = (&*core::ptr::addr_of!(OBJECTS)).iter().any(|row| row.has_cleanup());
     CLEANUP.store(left, Ordering::Release);
 }
