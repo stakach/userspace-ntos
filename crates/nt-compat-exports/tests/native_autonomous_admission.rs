@@ -223,7 +223,7 @@ pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, Par
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveOutcome {
     Empty, RetainedFailure(ReceiveRetention), AutonomousContained,
-    Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope), HeldRootCall,
+    Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope), SelectionDue,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveRetention { AutonomousRetirement }
