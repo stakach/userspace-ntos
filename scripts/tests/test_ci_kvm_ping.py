@@ -4,9 +4,11 @@ import unittest
 from pathlib import Path
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
-from scripts.ci_kvm_visual_proof import GATEWAY_ADDRESS, LOOPBACK_ADDRESS, contains_ping
+from scripts.ci_kvm_visual_proof import (
+    GATEWAY_ADDRESS, LOOPBACK_ADDRESS, SECOND_GATEWAY_ADDRESS, contains_ping)
 
-PROFILES = {"loopback-ping": LOOPBACK_ADDRESS, "gateway-ping": GATEWAY_ADDRESS}
+PROFILES = {"loopback-ping": LOOPBACK_ADDRESS, "gateway-ping": GATEWAY_ADDRESS,
+            "second-card": SECOND_GATEWAY_ADDRESS}
 
 
 def reply(address):
