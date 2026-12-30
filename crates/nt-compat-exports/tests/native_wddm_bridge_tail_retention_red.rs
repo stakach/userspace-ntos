@@ -120,7 +120,7 @@ struct HostedProviderSingleton { instance: u64 }
 struct DriverInstance;
 fn complete_provider_export_marshal(
     _: HostedProviderExportMarshalPolicy, _: &ProviderMarshalState, _: u64,
-    _: DriverInstance, _: u64, _: &mut u64, _: bool,
+    _: &mut u64, _: bool,
 ) { COPYOUTS.fetch_add(1, Ordering::Relaxed); }
 unsafe fn trace(_: &[u8], _: u64, _: u64, _: &[u64], _: u64) {}
 unsafe fn reject(_: &[u8], _: u64, status: i32) -> (i32, u64) {

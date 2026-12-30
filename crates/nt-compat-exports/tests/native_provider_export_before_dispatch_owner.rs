@@ -1,7 +1,6 @@
 //! #477: certified provider worker refusal owns the prepared marshal until a
 //! no-entry abort; a possible-entry error owns the distinct uncertainty path.
-//! The production worker preflight, marshal pointer capture, ledger release,
-//! context/lease guards, actual dispatch/tail arm, and failure finish are extracted.
+//! The production worker preflight, context/lease guards, actual dispatch/tail arm, and failure finish are extracted.
 //! This fixture does not enter a guest or establish nested IRQ park/recovery.
 
 use std::process::Command;
@@ -34,9 +33,6 @@ fn block<'a>(source: &'a str, marker: &str) -> &'a str {
 
 #[test]
 fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
-    let pointer = between(DRIVER,
-        "#[derive(Clone, Copy)]\nstruct HostedProviderPointerAllocation {",
-        "\nfn hosted_provider_object_owner_for_pair(");
     let lease = between(DRIVER, "struct HostedProviderDependencyDispatchLease {",
         "\nunsafe fn begin_hosted_provider_dependency_retirement_for_instance(");
     let guard = between(DRIVER, "#[derive(Clone, Copy)]\nstruct HostedDeviceDispatchContext {",
@@ -68,16 +64,12 @@ fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
         "extern crate alloc;\nextern crate self as nt_user_host;\n\
          #[path={retained_path:?}] mod retained_owner_table;\n\
          #[path={context_path:?}] mod durable_context_lease;\n{SUPPORT}\n\
-         {pointer}\n{lease}\n{guard}\n{guard_storage}\n{dependency}\n{contexts}\n{tail}\n{prepared_struct}\n{prepared_impl}\n\
+         {lease}\n{guard}\n{guard_storage}\n{dependency}\n{contexts}\n{tail}\n{prepared_struct}\n{prepared_impl}\n\
          {export_dispatch}\n{finish}\nresult\n}}\n}}\n\
          unsafe fn refused_worker(selection: Selection) -> ExportDispatch {{\n\
          {preflight}\npanic!(\"fixture must stop before publishing a provider request\")\n}}\n"
     );
     for marker in [
-        "unsafe fn hosted_provider_pointer_allocation(",
-        "unsafe fn release_hosted_provider_pointer_allocation_by_dependent(",
-        "unsafe fn provider_marshal_owned_allocation(",
-        "fn provider_marshal_add_deferred_free(",
         "unsafe fn abort_provider_export_marshal_before_dispatch(",
         "unsafe fn abort_provider_export_marshal_after_possible_dispatch(",
     ] {
@@ -139,13 +131,8 @@ const STATUS_INVALID_PARAMETER: i32 = -3;
 const STATUS_DEVICE_NOT_READY: i32 = -4;
 const STATUS_INSUFFICIENT_RESOURCES: i32 = -5;
 const HOSTED_PROVIDER_EXPORT_ARG_CAP: usize = 8;
-const PROVIDER_MARSHAL_FREE_ALWAYS: u8 = 1;
 type HostedDomainIdentity = u64;
 type HostedIrqGrantIdentity = u64;
-type HostedProviderObjectOwner = u64;
-const EMPTY_HOSTED_PROVIDER_OBJECT_OWNER: u64 = 0;
-#[derive(Clone, Copy)] struct HostedProviderReleaseProgress;
-impl HostedProviderReleaseProgress { const fn new(_: u64) -> Self { Self } }
 
 mod nt_status {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub struct NtStatus(pub i32);
@@ -183,17 +170,7 @@ const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2
 #[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisSendComplete }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
-#[derive(Clone, Copy)] struct ProviderMarshalDeferredFree { dependent_instance: usize, component_va: u64, condition: u8 }
 struct ProviderMarshalState {
-    pointer_allocation_dependent_instance: usize,
-    pointer_allocation_dependent_component_va: u64,
-    pointer_allocation_provider_output_exec_va: u64,
-    pointer_free_dependent_instance: usize,
-    pointer_free_dependent_component_va: u64,
-    pointer_free_provider_instance: usize,
-    pointer_free_provider_component_va: u64,
-    deferred_frees: [ProviderMarshalDeferredFree; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    deferred_free_count: usize,
     miniport_interrupt_construction_index: usize,
     miniport_timer_construction_index: usize,
     ndis_work_item_construction_index: usize,
@@ -205,15 +182,6 @@ struct ProviderMarshalState {
 }
 fn marshal_state() -> ProviderMarshalState {
     ProviderMarshalState {
-        pointer_allocation_dependent_instance: usize::MAX,
-        pointer_allocation_dependent_component_va: 0,
-        pointer_allocation_provider_output_exec_va: 0,
-        pointer_free_dependent_instance: usize::MAX,
-        pointer_free_dependent_component_va: 0,
-        pointer_free_provider_instance: usize::MAX,
-        pointer_free_provider_component_va: 0,
-        deferred_frees: [ProviderMarshalDeferredFree { dependent_instance: 0, component_va: 0, condition: 0 }; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-        deferred_free_count: 0,
         miniport_interrupt_construction_index: usize::MAX,
         miniport_timer_construction_index: usize::MAX,
         ndis_work_item_construction_index: usize::MAX,
@@ -225,38 +193,13 @@ fn marshal_state() -> ProviderMarshalState {
     }
 }
 const COOKIE: u64 = 110;
-const DEPENDENT_POINTER: u64 = 0x1000;
-const PROVIDER_POINTER: u64 = 0x2000;
-static HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS: AtomicU64 = AtomicU64::new(0);
-static RELEASES: AtomicU64 = AtomicU64::new(0);
 static TIMER_ROLLBACK: AtomicU64 = AtomicU64::new(0);
 static TIMER_UNCERTAIN: AtomicU64 = AtomicU64::new(0);
-static mut RECORDS: [HostedProviderPointerAllocation; 1] = [HostedProviderPointerAllocation {
-    present: true, owner: 11, release_progress: HostedProviderReleaseProgress::new(0),
-    dependent_instance: 3, dependent_component_va: DEPENDENT_POINTER,
-    provider_instance: 2, provider_component_va: PROVIDER_POINTER, bytes: 64,
-}];
 static mut DEPENDENCIES: [HostedProviderDomainDependency; 1] = [HostedProviderDomainDependency {
     present: true, retiring: false, in_flight: 0, dependent_instance: 3, provider_instance: 2,
     dependent_domain: 19, provider_domain: 18, provider_publication_cookie: COOKIE,
     dependent_lane_generation: 21, provider_lane_generation: 22, dependent_grant: 31, provider_grant: 32,
 }];
-unsafe fn hosted_provider_pointer_allocations() -> Option<&'static [HostedProviderPointerAllocation]> {
-    Some(&*core::ptr::addr_of!(RECORDS))
-}
-unsafe fn hosted_provider_pointer_allocations_mut() -> &'static mut [HostedProviderPointerAllocation] {
-    &mut *core::ptr::addr_of_mut!(RECORDS)
-}
-fn hosted_provider_object_owner_is_live(owner: u64, provider: usize, dependent: usize) -> bool {
-    owner == 11 && provider == 2 && dependent == 3
-}
-unsafe fn release_hosted_provider_pointer_allocation_record(record: &mut HostedProviderPointerAllocation, override_va: u64) -> bool {
-    assert_eq!(record.provider_component_va, PROVIDER_POINTER);
-    assert_eq!(override_va, 0);
-    assert_live_owners();
-    RELEASES.fetch_add(1, Ordering::Relaxed);
-    true
-}
 unsafe fn hosted_provider_domain_dependencies_mut() -> &'static mut [HostedProviderDomainDependency] {
     &mut *core::ptr::addr_of_mut!(DEPENDENCIES)
 }
@@ -340,7 +283,7 @@ unsafe fn assert_live_owners() {
 "#;
 
 const PREPARE_FIXTURE: &str = r#"
-unsafe fn prepare(pointer_free: bool, irq_source: bool) -> Result<PreparedProviderExport, ProviderExportService> {
+unsafe fn prepare(irq_source: bool) -> Result<PreparedProviderExport, ProviderExportService> {
     let singleton = SINGLETON;
     let provider_inst = INSTANCE;
     let dependent_index = BINDING.instance;
@@ -374,35 +317,22 @@ unsafe fn prepare(pointer_free: bool, irq_source: bool) -> Result<PreparedProvid
         Some(guard)
     } else { None };
     let mut marshal_state = marshal_state();
-    if pointer_free {
-        args[0] = provider_marshal_owned_allocation(&mut marshal_state, singleton.instance,
-            dependent_index, DEPENDENT_POINTER, 16).unwrap();
-        assert_eq!(args[0], PROVIDER_POINTER);
-        assert_eq!(marshal_state.deferred_free_count, 1);
-    } else {
-        // A distinct fixture supplies the already prepared timer construction. Tests execute
-        // the actual abort selection; no timer creation/native dispatch is modeled.
-        marshal_state.miniport_timer_construction_index = 7;
-    }
+    // The prepared owner is a timer construction. The tests execute the actual abort
+    // selection; no timer creation or native dispatch is modeled.
+    marshal_state.miniport_timer_construction_index = 7;
 "#;
 
 const CASES: &str = r#"
-unsafe fn run<F>(pointer_free: bool, dispatch: F) -> ProviderExportService
+unsafe fn run<F>(dispatch: F) -> ProviderExportService
 where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], u64, Option<Selection>) -> ExportDispatch {
-    match prepare(pointer_free, false) {
+    match prepare(false) {
         Ok(prepared) => prepared.dispatch(dispatch),
         Err(service) => service,
     }
 }
 unsafe fn reset() {
     HOSTED_DEVICE_DISPATCH_CONTEXTS = None;
-    RECORDS[0] = HostedProviderPointerAllocation {
-        present: true, owner: 11, release_progress: HostedProviderReleaseProgress::new(0),
-        dependent_instance: 3, dependent_component_va: DEPENDENT_POINTER,
-        provider_instance: 2, provider_component_va: PROVIDER_POINTER, bytes: 64,
-    };
     assert_eq!(DEPENDENCIES[0].in_flight, 0);
-    RELEASES.store(0, Ordering::Relaxed);
     TIMER_ROLLBACK.store(0, Ordering::Relaxed);
     TIMER_UNCERTAIN.store(0, Ordering::Relaxed);
     MISSING_WORKER.store(false, Ordering::Relaxed);
@@ -413,15 +343,18 @@ unsafe fn assert_replied(result: ProviderExportService) {
     assert_eq!(DEPENDENCIES[0].in_flight, 0);
     assert_eq!(hosted_device_dispatch_contexts_mut().active_len(), 0);
 }
+unsafe fn assert_construction(rolled_back: u64, uncertain: u64) {
+    assert_eq!(TIMER_ROLLBACK.load(Ordering::Relaxed), rolled_back);
+    assert_eq!(TIMER_UNCERTAIN.load(Ordering::Relaxed), uncertain);
+}
 #[test]
-fn all_certified_worker_refusals_preserve_the_existing_pointer_allocation() {
+fn every_certified_worker_refusal_rolls_the_construction_back() {
     unsafe {
         for reason in 0..3 {
             reset();
-            let result = run(true, |_, _, _, args, _, selected| {
+            let result = run(|_, _, _, _, _, selected| {
                 assert_live_owners();
-                assert_eq!(args[0], PROVIDER_POINTER);
-                assert!(RECORDS[0].present);
+                assert_construction(0, 0);
                 let mut selection = selected.unwrap();
                 match reason {
                     0 => selection.route += 1,
@@ -431,49 +364,26 @@ fn all_certified_worker_refusals_preserve_the_existing_pointer_allocation() {
                 refused_worker(selection)
             });
             assert_replied(result);
-            assert!(RECORDS[0].present, "certified refusal before request publication must not retire a live pointer");
-            assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
+            assert_construction(1, 0);
         }
-    }
-}
-#[test]
-fn certified_no_entry_refusal_rolls_back_timer_construction() {
-    unsafe {
-        reset();
-        let result = run(false, |_, _, _, _, _, selected| {
-            assert_live_owners();
-            let mut selection = selected.unwrap(); selection.route += 1;
-            refused_worker(selection)
-        });
-        assert_replied(result);
-        assert_eq!(TIMER_ROLLBACK.load(Ordering::Relaxed), 1);
-        assert_eq!(TIMER_UNCERTAIN.load(Ordering::Relaxed), 0);
     }
 }
 #[test]
 fn returned_possible_entry_error_keeps_the_existing_uncertain_cleanup() {
     unsafe {
         reset();
-        let returned = run(true, |_, _, _, _, _, _| {
+        let returned = run(|_, _, _, _, _, _| {
             assert_live_owners(); ExportDispatch::Returned(Err(STATUS_INVALID_HANDLE))
         });
         assert_replied(returned);
-        assert!(!RECORDS[0].present);
-        assert_eq!(RELEASES.load(Ordering::Relaxed), 1);
-        reset();
-        let returned = run(false, |_, _, _, _, _, _| {
-            assert_live_owners(); ExportDispatch::Returned(Err(STATUS_INVALID_HANDLE))
-        });
-        assert_replied(returned);
-        assert_eq!(TIMER_UNCERTAIN.load(Ordering::Relaxed), 1);
-        assert_eq!(TIMER_ROLLBACK.load(Ordering::Relaxed), 0);
+        assert_construction(0, 1);
     }
 }
 #[test]
 fn prepared_owner_retains_both_irq_contexts_and_refuses_in_reverse_order() {
     unsafe {
         reset();
-        let prepared = match prepare(true, true) {
+        let prepared = match prepare(true) {
             Ok(prepared) => prepared,
             Err(_) => panic!("preparation did not produce the owned tail"),
         };
@@ -481,21 +391,21 @@ fn prepared_owner_retains_both_irq_contexts_and_refuses_in_reverse_order() {
         assert_eq!(hosted_device_dispatch_contexts_mut().active_len(), 2);
         let result = prepared.refuse_before_dispatch(STATUS_INVALID_HANDLE);
         assert_replied(ProviderExportService::Replied(result));
-        assert!(RECORDS[0].present);
-        assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
+        assert_construction(1, 0);
     }
 }
 #[test]
 fn kept_dispatch_moves_the_actual_tail_and_its_two_leases() {
     unsafe {
         reset();
-        let kept = run(true, |_, _, _, _, _, _| {
+        let kept = run(|_, _, _, _, _, _| {
             assert_live_owners(); ExportDispatch::Kept(KeptExport)
         });
         let ProviderExportService::Kept(PendingProviderExport { tail, .. }) = kept else { panic!("lost entered tail") };
         assert_live_owners();
-        assert!(RECORDS[0].present);
+        assert_construction(0, 0);
         assert_eq!(tail.finish(Err(STATUS_INVALID_HANDLE)), hosted_provider_export_failure(STATUS_INVALID_HANDLE));
+        assert_construction(0, 1);
         assert_eq!(DEPENDENCIES[0].in_flight, 0);
         assert_eq!(hosted_device_dispatch_contexts_mut().active_len(), 0);
     }
