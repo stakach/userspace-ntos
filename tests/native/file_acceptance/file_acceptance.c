@@ -1530,6 +1530,14 @@ static void direct_device_case(void)
     eq("direct-pipes-device", "beyond", words[2], 0xeeeeeeeeu);
     status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), (NTSTATUS)0xc0000010u);
     status("direct-pipes-close", NtClose(pipes), SUCCESS);
+    /* With a separator behind it the name is the root directory's, and the driver answers:
+       the pipe file system calls itself "NPFS". */
+    path = string("\\Device\\NamedPipe\\", units);
+    status("pipes-root-open", open_bare(&path, &pipes, 0x80), SUCCESS);
+    status("pipes-root-name", query_volume(pipes, &iosb, words, 5), SUCCESS);
+    eq("pipes-root-name", "information", iosb.Information, 20);
+    eq("pipes-root-name", "name-bytes", words[2], 8);
+    status("pipes-root-close", NtClose(pipes), SUCCESS);
 
     /* The position of a synchronous handle belongs to the handle, whatever its driver knows. */
     uint64_t position = UINT64_MAX;

@@ -27108,27 +27108,6 @@ impl ExecNtHandler {
         Some(out_len)
     }
 
-    pub(crate) fn is_named_pipe_root_path(name16: &[u16]) -> bool {
-        let mut end = name16.len();
-        while end > 1 && name16[end - 1] == b'\\' as u16 {
-            end -= 1;
-        }
-        let path = &name16[..end];
-        [
-            b"\\??\\pipe" as &[u8],
-            b"\\dosdevices\\pipe",
-            b"\\device\\namedpipe",
-        ]
-        .iter()
-        .any(|candidate| {
-            path.len() == candidate.len()
-                && path
-                    .iter()
-                    .zip(*candidate)
-                    .all(|(&unit, &byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
-        })
-    }
-
     unsafe fn create_registered_kernel_file(
         &mut self,
         root: FileParseRoot,
@@ -32253,7 +32232,7 @@ impl ExecNtHandler {
             }
         };
         if matches!(parse_root, FileParseRoot::Absolute)
-            && !Self::is_named_pipe_root_path(name16)
+            && nt_fs::named_pipe_root_name(name16).is_none()
             && !nt_fs::is_named_pipe_path(name16)
         {
             let resolved = driver_launch::resolve_hosted_device_file_name(
@@ -32451,7 +32430,8 @@ impl ExecNtHandler {
             return status;
         }
         // One exact Object Manager resolution serves peer classification and the mounted route.
-        let named_pipe = Self::is_named_pipe_root_path(name16) || nt_fs::is_named_pipe_path(name16);
+        let named_pipe = nt_fs::named_pipe_root_name(name16).is_some()
+            || nt_fs::is_named_pipe_path(name16);
         let owned_resolution = (!named_pipe && resolved.is_none()).then(||
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0,
@@ -32484,25 +32464,21 @@ impl ExecNtHandler {
             }
         }
         // Named-pipe root and endpoint opens both cross the canonical NPFS CREATE boundary. The root
-        // path opens a real RootDcb FILE_OBJECT; a leaf path connects to its FCB endpoint.
+        // path opens a real RootDcb FILE_OBJECT, the bare device its VCB, and a leaf path connects
+        // to its FCB endpoint.
         {
-            let is_pipe_root = Self::is_named_pipe_root_path(name16);
-            if is_pipe_root || nt_fs::is_named_pipe_path(name16) {
+            let root_name = nt_fs::named_pipe_root_name(name16);
+            if root_name.is_some() || nt_fs::is_named_pipe_path(name16) {
                 let mut leaf_buf = [0u16; FILE_OBJECT_NAME_CAP + 1];
-                let leaf_len = if is_pipe_root {
-                    leaf_buf[0] = b'\\' as u16;
-                    1
-                } else {
-                    let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
-                        return STATUS_OBJECT_NAME_INVALID;
-                    };
-                    len
-                };
-                let leaf = &leaf_buf[..leaf_len];
-                let provider_context = if is_pipe_root {
-                    0
-                } else {
-                    nt_io_manager::pipe_name_hash(&leaf)
+                let (leaf, provider_context) = match root_name {
+                    Some(name) => (name, 0),
+                    None => {
+                        let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
+                            return STATUS_OBJECT_NAME_INVALID;
+                        };
+                        let leaf = &leaf_buf[..len];
+                        (leaf, nt_io_manager::pipe_name_hash(leaf))
+                    }
                 };
                 let dispatch = self.npfs_create_file(
                     nt_io_manager::CreateEndpoint::File,
