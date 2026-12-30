@@ -35,6 +35,9 @@ pub use delete::{
 #[path = "hive_last_write_time.rs"]
 mod hive_last_write_time;
 pub use hive_last_write_time::{LastWriteTimeError, OwnedPreparedLastWriteTime};
+#[path = "hive_subtree.rs"]
+mod subtree;
+pub use subtree::SubtreeEditError;
 #[path = "hive_rename.rs"]
 mod rename;
 pub use rename::{

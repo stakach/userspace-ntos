@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn classes_without_a_backing_fact_stay_invalid() {
-        for class in [5, 8, 16, 21, 23, 37, 0x47, 73, 0x1000] {
+        for class in [8, 16, 21, 23, 37, 0x47, 73, 0x1000] {
             assert_eq!(
                 query_plan(class, 0x1000).map(|plan| plan.kind),
                 Err(QueryError { status: STATUS_INVALID_INFO_CLASS, return_length: 0 })
@@ -201,13 +201,17 @@ mod tests {
     }
 
     #[test]
-    fn probed_classes_are_exactly_the_planned_classes_and_the_module_list() {
+    fn probed_classes_are_exactly_the_planned_classes_and_the_lists() {
         for class in 0..0x200 {
             let planned = query_plan(class, 0).map_or_else(
                 |error| error.status != STATUS_INVALID_INFO_CLASS, |_| true);
             assert_eq!(
                 supports_query_output(class),
-                planned || matches!(class, SYSTEM_MODULE_INFORMATION_CLASS | SYSTEM_PAGE_FILE_INFORMATION_CLASS),
+                planned || matches!(class, SYSTEM_MODULE_INFORMATION_CLASS
+                    | SYSTEM_PAGE_FILE_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_PROCESS_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_PROCESS_ID_INFORMATION_CLASS),
                 "class {class}"
             );
         }

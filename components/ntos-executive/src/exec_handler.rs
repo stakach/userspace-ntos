@@ -154,6 +154,9 @@ pub(crate) mod initial_thread_creation;
 #[path = "exec_file_flush.rs"]
 mod file_flush;
 
+#[path = "exec_process_list.rs"]
+mod process_list;
+
 #[path = "exec_device_open.rs"]
 mod exec_device_open;
 #[path = "exec_file_security.rs"]
@@ -208,6 +211,8 @@ mod event_terminal_receipt;
 #[path = "file_image_section.rs"]
 pub(crate) mod file_image_section;
 
+#[path = "exec_file_position.rs"]
+mod file_position;
 #[path = "exec_file_query.rs"]
 mod file_query;
 
@@ -15407,23 +15412,6 @@ impl ExecNtHandler {
         }
     }
 
-    fn process_virtual_footprint(&self, pid: nt_process::ProcessId) -> u64 {
-        if self.pm_pid_for_pi(self.pi) == Some(pid) {
-            if let Some(ctx) = self.loop_ctx {
-                return ctx.img_end.saturating_sub(ctx.img_base).max(0x1000);
-            }
-        }
-        let section = self
-            .pm
-            .process(pid)
-            .and_then(|process| process.image_section)
-            .and_then(|section| self.pm.image_section(section));
-        section
-            .map(|section| section.size_of_image() as u64)
-            .unwrap_or(0x1000)
-            .max(0x1000)
-    }
-
     unsafe fn current_process_image_information(&self) -> Option<[u8; 0x40]> {
         let ctx = self.loop_ctx?;
         let pe = ctx.main_image()?;
@@ -15616,18 +15604,7 @@ impl ExecNtHandler {
                     handle,
                     nt_process::PROCESS_QUERY_INFORMATION,
                 )?;
-                let virtual_size = self.process_virtual_footprint(pid);
-                let working_set = virtual_size.max(0x4000);
-                put_u64(&mut output, 0x00, virtual_size);
-                put_u64(&mut output, 0x08, virtual_size);
-                put_u32(&mut output, 0x10, 0);
-                put_u64(&mut output, 0x18, working_set);
-                put_u64(&mut output, 0x20, working_set);
-                put_u64(&mut output, 0x48, virtual_size);
-                put_u64(&mut output, 0x50, virtual_size);
-                if information_length == 0x60 {
-                    put_u64(&mut output, 0x58, virtual_size);
-                }
+                output.copy_from_slice(&self.process_vm_counters(pid).encode());
                 information_length
             }
             4 => {
@@ -25885,6 +25862,13 @@ impl ExecNtHandler {
     /// Preserve the final scheduler snapshot during teardown without firing a
     /// second policy action for an object that is already terminating.
     fn sample_hosted_process_scheduler_times(&mut self, pid: nt_process::ProcessId) {
+        self.sample_scheduler_times_where(|owner| owner == pid);
+    }
+
+    fn sample_scheduler_times_where(
+        &mut self,
+        wanted: impl Fn(nt_process::ProcessId) -> bool,
+    ) {
         let records = self.thread_runtime.record_count();
         for index in 0..records {
             let Some(runtime) = self.thread_runtime.executable_by_index(index) else {
@@ -25893,7 +25877,7 @@ impl ExecNtHandler {
             let Ok(tid) = nt_process::ThreadId::try_from(runtime.tid) else {
                 continue;
             };
-            if self.pm.thread(tid).map(|thread| thread.process_id) != Some(pid) {
+            if !self.pm.thread(tid).is_some_and(|thread| wanted(thread.process_id)) {
                 continue;
             }
             let (kernel_time, user_time) = match Self::scheduler_runtime_100ns(runtime) {
@@ -27104,27 +27088,6 @@ impl ExecNtHandler {
         }
         out[index..index + leaf.len()].copy_from_slice(leaf);
         Some(out_len)
-    }
-
-    pub(crate) fn is_named_pipe_root_path(name16: &[u16]) -> bool {
-        let mut end = name16.len();
-        while end > 1 && name16[end - 1] == b'\\' as u16 {
-            end -= 1;
-        }
-        let path = &name16[..end];
-        [
-            b"\\??\\pipe" as &[u8],
-            b"\\dosdevices\\pipe",
-            b"\\device\\namedpipe",
-        ]
-        .iter()
-        .any(|candidate| {
-            path.len() == candidate.len()
-                && path
-                    .iter()
-                    .zip(*candidate)
-                    .all(|(&unit, &byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
-        })
     }
 
     unsafe fn create_registered_kernel_file(
@@ -28672,6 +28635,36 @@ impl ExecNtHandler {
             }
             Ok(())
         })();
+        self.release_file_reference(route.file_id);
+        result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
+    }
+
+    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent.
+    unsafe fn service_hosted_query_device_information(
+        &mut self,
+        handle: u64,
+        iosb: u64,
+        output: u64,
+        capture: &file_capture::HostedFileCapture,
+        device: nt_io_manager::DeviceId,
+        mounted: bool,
+    ) -> u32 {
+        let route = capture.route;
+        match self.prepare_hosted_file_io(route, handle, capture.granted_access) {
+            Ok(true) => {}
+            Ok(false) => return STATUS_PENDING,
+            Err(status) => return status,
+        }
+        // Inline queries own Busy/reference retirement, but never change the File event.
+        let result = driver_launch::device_information(device, mounted).and_then(|bytes| {
+            if self.xas_try_write_buf(output, &bytes)
+                && self.write_current_iosb(iosb, nt_fs::STATUS_SUCCESS, bytes.len() as u64)
+            {
+                Ok(())
+            } else {
+                Err(STATUS_ACCESS_VIOLATION)
+            }
+        });
         self.release_file_reference(route.file_id);
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
@@ -32221,7 +32214,7 @@ impl ExecNtHandler {
             }
         };
         if matches!(parse_root, FileParseRoot::Absolute)
-            && !Self::is_named_pipe_root_path(name16)
+            && nt_fs::named_pipe_root_name(name16).is_none()
             && !nt_fs::is_named_pipe_path(name16)
         {
             let resolved = driver_launch::resolve_hosted_device_file_name(
@@ -32419,7 +32412,8 @@ impl ExecNtHandler {
             return status;
         }
         // One exact Object Manager resolution serves peer classification and the mounted route.
-        let named_pipe = Self::is_named_pipe_root_path(name16) || nt_fs::is_named_pipe_path(name16);
+        let named_pipe = nt_fs::named_pipe_root_name(name16).is_some()
+            || nt_fs::is_named_pipe_path(name16);
         let owned_resolution = (!named_pipe && resolved.is_none()).then(||
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0,
@@ -32452,25 +32446,21 @@ impl ExecNtHandler {
             }
         }
         // Named-pipe root and endpoint opens both cross the canonical NPFS CREATE boundary. The root
-        // path opens a real RootDcb FILE_OBJECT; a leaf path connects to its FCB endpoint.
+        // path opens a real RootDcb FILE_OBJECT, the bare device its VCB, and a leaf path connects
+        // to its FCB endpoint.
         {
-            let is_pipe_root = Self::is_named_pipe_root_path(name16);
-            if is_pipe_root || nt_fs::is_named_pipe_path(name16) {
+            let root_name = nt_fs::named_pipe_root_name(name16);
+            if root_name.is_some() || nt_fs::is_named_pipe_path(name16) {
                 let mut leaf_buf = [0u16; FILE_OBJECT_NAME_CAP + 1];
-                let leaf_len = if is_pipe_root {
-                    leaf_buf[0] = b'\\' as u16;
-                    1
-                } else {
-                    let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
-                        return STATUS_OBJECT_NAME_INVALID;
-                    };
-                    len
-                };
-                let leaf = &leaf_buf[..leaf_len];
-                let provider_context = if is_pipe_root {
-                    0
-                } else {
-                    nt_io_manager::pipe_name_hash(&leaf)
+                let (leaf, provider_context) = match root_name {
+                    Some(name) => (name, 0),
+                    None => {
+                        let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
+                            return STATUS_OBJECT_NAME_INVALID;
+                        };
+                        let leaf = &leaf_buf[..len];
+                        (leaf, nt_io_manager::pipe_name_hash(leaf))
+                    }
                 };
                 let dispatch = self.npfs_create_file(
                     nt_io_manager::CreateEndpoint::File,
@@ -34519,7 +34509,9 @@ impl ExecNtHandler {
                     SystemKernelDebuggerInformation, SystemPerformanceInformation,
                     SystemTimeAdjustmentInformation, SystemTimeOfDayInformation,
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
-                    SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_RANGE_START,
+                    SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
+                    SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+                    SYSTEM_PROCESS_INFORMATION_CLASS, SYSTEM_RANGE_START,
                 };
 
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -34575,6 +34567,15 @@ impl ExecNtHandler {
                         return STATUS_ACCESS_VIOLATION;
                     }
                     return status;
+                }
+
+                if matches!(class, SYSTEM_PROCESS_INFORMATION_CLASS
+                    | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
+                {
+                    return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_PROCESS_ID_INFORMATION_CLASS {
+                    return self.query_process_id_name(buf, len, retlen_ptr);
                 }
 
                 if class == SYSTEM_PAGE_FILE_INFORMATION_CLASS {
@@ -37803,7 +37804,7 @@ impl ExecNtHandler {
                 }
             }
             NativeService::NtInitializeRegistry => {
-                unsafe { registry_boot::nt_initialize_registry(args[0]) }
+                unsafe { self.nt_initialize_registry(args[0]) }
             }
             NativeService::NtSetDefaultLocale => {
                 self.nt_set_default_locale(nt_boolean_arg(args[0]), nt_ulong_arg(args[1]))
@@ -38469,6 +38470,21 @@ impl ExecNtHandler {
                     access,
                 )) {
                     return STATUS_ACCESS_DENIED;
+                }
+
+                if let Some(capture) = hosted_capture.as_ref() {
+                    use nt_io_manager::direct_device_open::VolumeQueryRoute;
+                    match driver_launch::hosted_volume_query_route(
+                        capture.route.file_id, information_class,
+                    ) {
+                        Ok(VolumeQueryRoute::Driver) => {}
+                        Ok(VolumeQueryRoute::Device { device, mounted }) => {
+                            return self.service_hosted_query_device_information(
+                                args[0], iosb, output, capture, device, mounted,
+                            );
+                        }
+                        Err(status) => return status,
+                    }
                 }
 
                 if information_class == nt_fs::FILE_FS_DRIVER_PATH_INFORMATION {

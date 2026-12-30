@@ -1,6 +1,6 @@
 import unittest
 
-from verify_log import REQUIRED, REPEATED, TOKEN_REQUIRED, verify
+from verify_log import AFTER_EXIT, REQUIRED, REPEATED, TOKEN_REQUIRED, verify
 
 
 def record(case, field, actual, expected=None):
@@ -35,9 +35,10 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 42), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 45), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] object retired pi=23 pid=413 generation=7 threads=2"]
+    lines += [record(case, field, value) for (case, field), value in AFTER_EXIT.items()]
     return "\n".join(lines)
 
 
@@ -62,6 +63,19 @@ class AcceptanceParserTests(unittest.TestCase):
         lines[b_park], lines[b_timeout] = lines[b_timeout], lines[b_park]
         with self.assertRaisesRegex(ValueError, "keyed.*receipt"):
             verify("\n".join(lines))
+
+    def test_the_accepted_boot_is_required_after_the_fixture(self):
+        baseline = accepted_log()
+        self.assertEqual(verify(baseline), (413, 7))
+        for (case, field), value in AFTER_EXIT.items():
+            with self.subTest(case=case, field=field):
+                line = record(case, field, value)
+                with self.assertRaises(ValueError):
+                    verify(baseline.replace(line, ""))
+                moved = baseline.replace(line, "").replace(
+                    record("PASS", "cases", 45), line + "\n" + record("PASS", "cases", 45))
+                with self.assertRaisesRegex(ValueError, "before the fixture ended"):
+                    verify(moved)
 
     def test_named_token_live_receipts_are_required_exactly_once(self):
         baseline = accepted_log()
@@ -269,14 +283,15 @@ class AcceptanceParserTests(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 verify(accepted_log().replace(old, new))
         lines = accepted_log().splitlines()
-        lines[-1], lines[-2] = lines[-2], lines[-1]
+        terminal = next(at for at, line in enumerate(lines) if "[process-terminal-committed]" in line)
+        lines[terminal], lines[terminal + 1] = lines[terminal + 1], lines[terminal]
         with self.assertRaises(ValueError):
             verify("\n".join(lines))
 
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 42),
+                    text + "\n" + record("PASS", "cases", 45),
                     text.replace("signaled=1", "signaled=0"),
                     text.replace(" expected=0x000000000000001c", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):

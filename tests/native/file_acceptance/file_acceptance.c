@@ -72,6 +72,7 @@ IMPORT NTSTATUS NtReadFileScatter(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOC
                                  int64_t *, uint32_t *);
 IMPORT NTSTATUS NtWriteFileGather(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void **, uint32_t,
                                  int64_t *, uint32_t *);
+IMPORT NTSTATUS NtQueryVolumeInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, uint32_t, uint32_t);
 IMPORT NTSTATUS NtOpenProcessToken(HANDLE, uint32_t, HANDLE *);
 IMPORT NTSTATUS RtlCreateAndSetSD(const void *, uint32_t, const void *, const void *, void **);
 IMPORT NTSTATUS RtlCreateUserSecurityObject(const void *, uint32_t, const void *, const void *, uint8_t,
@@ -121,11 +122,14 @@ IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtQuerySystemInformation(uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtInitializeRegistry(uint16_t);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
 IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
@@ -1130,10 +1134,19 @@ static void drive_letter_case(void)
     if (device_units > 127) fail();
     target.bytes = (uint16_t)(device_units * 2);
     for (size_t i = 0; i != device_units; ++i) target.name[i] = object.name.Buffer[i];
-    fill(&paths, sizeof(paths), 0);
-    /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end. */
-    status("drive-letter-query", NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
-           &target, 2 + target.bytes, &paths, sizeof(paths)), SUCCESS);
+    /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end.
+       NT assigns letters before it starts the first process. Here that can still be under way
+       (#1405), and the answer is the volume's own name until then. */
+    NTSTATUS queried;
+    for (unsigned attempt = 0;; ++attempt) {
+        fill(&paths, sizeof(paths), 0);
+        queried = NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
+                                        &target, 2 + target.bytes, &paths, sizeof(paths));
+        if (queried != SUCCESS || paths.text[0] != '\\' || attempt == 60) break;
+        int64_t half_second = -5000000;
+        (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
+    }
+    status("drive-letter-query", queried, SUCCESS);
     eq("drive-letter-query", "list-bytes", paths.bytes, 8);
     eq("drive-letter-query", "information", iosb.Information, 12);
     eq("drive-letter-query", "letter", paths.text[0] >= 'A' && paths.text[0] <= 'Z', 1);
@@ -1384,6 +1397,8 @@ static void child_context(void)
     (void)NtClose(child.Thread); (void)NtClose(child.Process);
 }
 
+void NtProcessStartup(void *);
+
 static HANDLE context_gate;
 static unsigned context_waits, context_argument;
 __attribute__((noinline)) static NTSTATUS context_waiter(void *opaque)
@@ -1490,6 +1505,160 @@ static void directory_ex_case(void)
     ++completed;
 }
 
+/* A control set `Select` names. */
+static NTSTATUS selected_set(const char *name, uint32_t *number)
+{
+    uint16_t units[96], value_units[16]; HANDLE key = 0; uint32_t length = 0;
+    _Alignas(8) unsigned char value[16];
+    UNICODE_STRING path = string("\\Registry\\Machine\\System\\Select", units);
+    UNICODE_STRING value_name = string(name, value_units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    NTSTATUS result = NtOpenKey(&key, 1, &oa);
+    if (result != SUCCESS) return result;
+    result = NtQueryValueKey(key, &value_name, 2, value, 16, &length);
+    (void)NtClose(key);
+    if (result == SUCCESS && u32(value + 4) != 4) return BAD_PARAMETER;
+    *number = u32(value + 12);
+    return result;
+}
+/* A service key inside control set `number`. */
+static NTSTATUS service_in_set(uint32_t number)
+{
+    uint16_t units[96]; HANDLE key = 0;
+    UNICODE_STRING path = string("\\Registry\\Machine\\System\\ControlSet000\\Services\\Eventlog", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    if (number == 0 || number > 999) return BAD_PARAMETER;
+    for (size_t digit = 37; number; number /= 10) units[digit--] += (uint16_t)(number % 10);
+    NTSTATUS result = NtOpenKey(&key, 1, &oa);
+    if (result == SUCCESS) (void)NtClose(key);
+    return result;
+}
+
+/* A child runs this once the first session has its window station directory. smss starts sessions
+ * after it has initialized the registry, which is when the kernel reads the policy. The child then
+ * accepts the boot, and the kernel saves the current control set. */
+static void accept_boot(void *peb)
+{
+    (void)peb;
+    uint16_t units[40]; HANDLE stations = 0;
+    UNICODE_STRING path = string("\\Sessions\\1\\Windows\\WindowStations", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    int64_t half_second = -5000000;
+    for (unsigned attempt = 0; NtOpenDirectoryObject(&stations, 1, &oa) != SUCCESS; ++attempt) {
+        if (attempt == 1200) fail();
+        (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
+    }
+    uint32_t before = 0, current = 0, saved = 0;
+    status("boot-accept-before", selected_set("LastKnownGood", &before), SUCCESS);
+    status("boot-accept-current", selected_set("Current", &current), SUCCESS);
+    /* STATUS_RETRY: another registry change came in between. */
+    NTSTATUS accepted = (NTSTATUS)0xc000022du;
+    for (unsigned attempt = 0; accepted == (NTSTATUS)0xc000022du && attempt != 100; ++attempt)
+        accepted = NtInitializeRegistry(2);
+    status("boot-accept", accepted, SUCCESS);
+    status("boot-accept-again", NtInitializeRegistry(2), (NTSTATUS)0xc0000022u);
+    status("boot-accept-saved", selected_set("LastKnownGood", &saved), SUCCESS);
+    eq("boot-accept-saved", "is-new", saved != before && saved != current, 1);
+    emit("boot-accept-saved", "number", saved, saved);
+    status("boot-accept-service", service_in_set(saved), SUCCESS);
+    eq("boot-accept-replaced", "gone", before == current || service_in_set(before) != SUCCESS, 1);
+    (void)NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
+    fail();
+}
+
+/* From this image's second boot on, the set `Select` names is the copy that `accept_boot` had the
+ * kernel make in the boot before. */
+static void last_known_good_case(void)
+{
+    uint32_t number = 0; uint16_t units[64]; void *parameters = 0; CONTEXT context;
+    status("last-known-good-value", selected_set("LastKnownGood", &number), SUCCESS);
+    emit("last-known-good-value", "number", number, number);
+    status("last-known-good-service", service_in_set(number), SUCCESS);
+
+    RTL_USER_PROCESS_INFORMATION child = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\file_acceptance.exe", units);
+    child.Size = sizeof(child);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        created = RtlCreateUserProcess(&image, 0x40, parameters, 0, 0, 0, 0, 0, 0, &child);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("boot-accept-child", created, SUCCESS);
+    status("boot-accept-child-get", get_context(child.Thread, &context), SUCCESS);
+    *reg(&context, CONTEXT_RCX) += (uintptr_t)accept_boot - (uintptr_t)NtProcessStartup;
+    status("boot-accept-child-set", NtSetContextThread(child.Thread, &context), SUCCESS);
+    status("boot-accept-child-start", NtResumeThread(child.Thread, 0), SUCCESS);
+    (void)NtClose(child.Thread); (void)NtClose(child.Process);
+    ++completed;
+}
+
+/* SystemProcessInformation: the Idle process, System and this process, with its thread. */
+static uint64_t field(const unsigned char *record, uint32_t offset, uint32_t bytes)
+{
+    uint64_t value = 0;
+    while (bytes != 0) value = value << 8 | record[offset + --bytes];
+    return value;
+}
+static int ends_with(const uint16_t *units, uint32_t count, const char *tail)
+{
+    uint32_t length = 0;
+    while (tail[length] != 0) ++length;
+    if (count < length) return 0;
+    for (uint32_t i = 0; i < length; ++i)
+        if (units[count - length + i] != (uint16_t)tail[i]) return 0;
+    return 1;
+}
+static int process_named(const unsigned char *record, const char *name)
+{
+    uint32_t length = 0;
+    while (name[length] != 0) ++length;
+    return field(record, 0x38, 2) == length * 2
+        && ends_with((const uint16_t *)(uintptr_t)field(record, 0x40, 8), length, name);
+}
+static void process_list_case(void)
+{
+    static unsigned char list[0x40000];
+    static uint16_t name[256];
+    uint64_t basic[6]; uint32_t need = 0, used = 0, at = 0, threads = 0;
+    const unsigned char *system = 0, *self = 0;
+    status("process-list-basic", NtQueryInformationProcess(CURRENT_PROCESS, 0, basic, sizeof(basic), 0), SUCCESS);
+    status("process-list-length", NtQuerySystemInformation(5, 0, 0, &need), (NTSTATUS)0xc0000004u);
+    eq("process-list-length", "sufficient", need > 0x100 && need <= sizeof(list), 1);
+    status("process-list", NtQuerySystemInformation(5, list, sizeof(list), &used), SUCCESS);
+    eq("process-list-idle", "first", field(list, 0x50, 8) == 0 && field(list, 0x38, 2) == 0
+       && field(list, 4, 4) != 0, 1);
+    for (;;) {
+        const unsigned char *record = list + at;
+        if (field(record, 0x50, 8) == 4) system = record;
+        if (field(record, 0x50, 8) == basic[4]) self = record;
+        if (field(record, 0, 4) == 0) break;
+        at += (uint32_t)field(record, 0, 4);
+        if (at + 0x100 > used) { fail(); }
+    }
+    eq("process-list-system", "named", system != 0 && process_named(system, "System"), 1);
+    eq("process-list-self", "named", self != 0 && process_named(self, "file_acceptance.exe"), 1);
+    eq("process-list-self", "parent", field(self, 0x58, 8), basic[5]);
+    eq("process-list-self", "memory", field(self, 0x78, 8) != 0 && field(self, 0x90, 8) != 0, 1);
+    eq("process-list-self", "created", field(self, 0x20, 8) != 0, 1);
+    for (uint32_t i = 0; i < field(self, 4, 4); ++i)
+        threads += field(self + 0x100 + i * 0x50, 0x28, 8) == basic[4]
+            && field(self + 0x100 + i * 0x50, 0x30, 8) != 0;
+    eq("process-list-self", "threads", threads != 0 && threads == field(self, 4, 4), 1);
+    status("process-list-extended", NtQuerySystemInformation(57, list, sizeof(list), &need), SUCCESS);
+    eq("process-list-extended", "longer", need > used, 1);
+
+    struct { uint64_t process; UNICODE_STRING name; } id = { basic[4], { 0, 0, 0 } };
+    status("process-id-name-length", NtQuerySystemInformation(88, &id, sizeof(id), 0), (NTSTATUS)0xc0000004u);
+    eq("process-id-name-length", "sufficient", id.name.MaximumLength > 2
+       && id.name.MaximumLength <= sizeof(name), 1);
+    id.name.Buffer = name;
+    status("process-id-name", NtQuerySystemInformation(88, &id, sizeof(id), 0), SUCCESS);
+    eq("process-id-name", "same", ends_with(name, id.name.Length / 2u, "file_acceptance.exe"), 1);
+    id.process = 2; id.name.Length = 0;
+    status("process-id-unknown", NtQuerySystemInformation(88, &id, sizeof(id), 0), (NTSTATUS)0xc000000bu);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -1533,6 +1702,87 @@ static void refused_request_case(void)
     refused("refused-control", NtDeviceIoControlFile(0, 0, 0, 0, &iosb, 0x00120000u, 0, 0, 0, 0), &iosb);
     refused("refused-fs-control", NtFsControlFile(0, 0, 0, 0, &iosb, 0x00090000u, 0, 0, 0, 0), &iosb);
     refused("refused-flush", NtFlushBuffersFile(0, &iosb), &iosb);
+    ++completed;
+}
+
+/* A handle that names only a device answers for that device and for nothing else. */
+static NTSTATUS open_bare(UNICODE_STRING *path, HANDLE *file, uint32_t access)
+{
+    IO_STATUS_BLOCK iosb;
+    OBJECT_ATTRIBUTES oa = attributes(0, path);
+    return NtOpenFile(file, access | SYNC, &oa, &iosb, 7, SYNC_NONALERT);
+}
+static NTSTATUS query_volume(HANDLE file, IO_STATUS_BLOCK *iosb, uint32_t *words, uint32_t class_id)
+{
+    *iosb = untouched();
+    fill(words, 64, 0xee);
+    return NtQueryVolumeInformationFile(file, iosb, words, class_id == 4 ? 8 : 64, class_id);
+}
+static void direct_device_case(void)
+{
+    uint16_t units[64]; _Alignas(8) uint32_t words[16]; uint32_t used = 0; IO_STATUS_BLOCK iosb;
+    struct { UNICODE_STRING name; uint16_t text[256]; } object;
+    HANDLE pipes = 0, folder = 0, volume = 0;
+    UNICODE_STRING path = string("\\Device\\NamedPipe", units);
+    status("direct-pipes-open", open_bare(&path, &pipes, 0x80), SUCCESS);
+    status("direct-pipes-device", query_volume(pipes, &iosb, words, 4), SUCCESS);
+    eq("direct-pipes-device", "information", iosb.Information, 8);
+    eq("direct-pipes-device", "type", words[0], 0x11);
+    eq("direct-pipes-device", "mounted", words[1] & 0x20, 0);
+    eq("direct-pipes-device", "beyond", words[2], 0xeeeeeeeeu);
+    status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), (NTSTATUS)0xc0000010u);
+    status("direct-pipes-close", NtClose(pipes), SUCCESS);
+    /* With a separator behind it the name is the root directory's, and the driver answers:
+       the pipe file system calls itself "NPFS". */
+    path = string("\\Device\\NamedPipe\\", units);
+    status("pipes-root-open", open_bare(&path, &pipes, 0x80), SUCCESS);
+    status("pipes-root-name", query_volume(pipes, &iosb, words, 5), SUCCESS);
+    eq("pipes-root-name", "information", iosb.Information, 20);
+    eq("pipes-root-name", "name-bytes", words[2], 8);
+    status("pipes-root-close", NtClose(pipes), SUCCESS);
+
+    /* The position of a synchronous handle belongs to the handle, whatever its driver knows. */
+    uint64_t position = UINT64_MAX;
+    path = string("\\Device\\NamedPipe\\", units);
+    status("position-pipes-open", open_bare(&path, &pipes, 0x81), SUCCESS);
+    status("position-first", NtQueryInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-first", "offset", position, 0);
+    position = 0x123;
+    status("position-set", NtSetInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-set", "information", iosb.Information, 0);
+    position = UINT64_MAX; iosb = untouched();
+    status("position-negative", NtSetInformationFile(pipes, &iosb, &position, 8, 14),
+           (NTSTATUS)0xc000000du);
+    eq("position-negative", "iosb-unchanged", iosb.Status == untouched().Status
+       && iosb.Information == untouched().Information, 1);
+    status("position-again", NtQueryInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-again", "information", iosb.Information, 8);
+    eq("position-again", "offset", position, 0x123);
+    status("position-pipes-close", NtClose(pipes), SUCCESS);
+
+    path = string("\\SystemRoot\\Fonts", units);
+    status("direct-folder-open", open_bare(&path, &folder, 0x80), SUCCESS);
+    status("direct-folder-name", NtQueryObject(folder, 1, &object, sizeof(object), &used), SUCCESS);
+    status("direct-folder-device", query_volume(folder, &iosb, words, 4), SUCCESS);
+    eq("direct-folder-device", "type", words[0], 7);
+    eq("direct-folder-device", "mounted", words[1] & 0x20, 0x20);
+    uint32_t characteristics = words[1];
+    status("direct-folder-size", query_volume(folder, &iosb, words, 3), SUCCESS);
+    status("direct-folder-close", NtClose(folder), SUCCESS);
+
+    /* The volume itself: the first two components, "\Device\<volume>". */
+    uint16_t bytes = 0;
+    for (unsigned separators = 0; bytes != object.name.Length; bytes += 2)
+        if (object.name.Buffer[bytes / 2] == '\\' && ++separators == 3) break;
+    object.name.Length = bytes;
+    status("direct-volume-open", open_bare(&object.name, &volume, 0x80), SUCCESS);
+    status("direct-volume-device", query_volume(volume, &iosb, words, 4), SUCCESS);
+    eq("direct-volume-device", "type", words[0], 7);
+    eq("direct-volume-device", "same-characteristics", words[1] == characteristics, 1);
+    status("direct-volume-size", query_volume(volume, &iosb, words, 3), (NTSTATUS)0xc0000010u);
+    eq("direct-volume-size", "iosb-unchanged", iosb.Status == untouched().Status
+       && iosb.Information == untouched().Information, 1);
+    status("direct-volume-close", NtClose(volume), SUCCESS);
     ++completed;
 }
 
@@ -1950,6 +2200,7 @@ void NtProcessStartup(void *peb)
     process_suspend_case();
     object_name_case();
     refused_request_case();
+    direct_device_case();
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
@@ -1958,8 +2209,10 @@ void NtProcessStartup(void *peb)
     library_case();
     thread_context_case();
     directory_ex_case();
+    last_known_good_case();
+    process_list_case();
     io_object_case();
-    eq("PASS", "cases", completed, 42);
+    eq("PASS", "cases", completed, 45);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

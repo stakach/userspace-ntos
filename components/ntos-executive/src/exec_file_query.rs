@@ -18,6 +18,9 @@ impl ExecNtHandler {
             Ok(synchronous) => synchronous,
             Err(status) => return status,
         };
+        if self.file_position_is_local(file_id, synchronous_file, class) {
+            return self.query_file_position(handle, iosb, output, capture);
+        }
         let inline = matches!(
             class,
             nt_fs::FILE_ACCESS_INFORMATION

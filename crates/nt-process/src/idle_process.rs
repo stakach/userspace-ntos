@@ -7,8 +7,7 @@
 //! thread's id is 0. They are therefore kept here, outside the CID-keyed process and thread
 //! tables. No CID lookup, handle open, state change, suspend or termination can name them, and
 //! they are never deleted. NT's `SystemProcessInformation` lists this process first, as process
-//! id 0 with session 0, no handles and its idle threads; that class is not implemented yet, and
-//! must enumerate [`ProcessManager::idle_process`] and [`ProcessManager::idle_threads`] first.
+//! id 0 with session 0, no handles and its idle threads (see `process_list`).
 use crate::{ProcessId, ProcessManager, ThreadId, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_PARAMETER};
 use alloc::vec::Vec;

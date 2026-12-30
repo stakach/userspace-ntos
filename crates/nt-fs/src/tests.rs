@@ -853,6 +853,22 @@ fn named_pipe_path_classification_is_exact() {
 }
 
 #[test]
+fn the_pipe_device_and_its_root_directory_are_different_names() {
+    let root = |path: &str| {
+        let units: alloc::vec::Vec<u16> = path.encode_utf16().collect();
+        named_pipe_root_name(&units).map(alloc::string::String::from_utf16_lossy)
+    };
+    assert_eq!(root(r"\Device\NamedPipe").as_deref(), Some(""));
+    assert_eq!(root(r"\??\PIPE").as_deref(), Some(""));
+    assert_eq!(root(r"\Device\NamedPipe\").as_deref(), Some("\\"));
+    assert_eq!(root(r"\DosDevices\pipe\\").as_deref(), Some("\\"));
+    assert_eq!(root(r"\Device\NamedPipe\lsarpc"), None);
+    assert_eq!(root(r"\Device\NamedPipes"), None);
+    assert_eq!(root("\\"), None);
+    assert_eq!(root(""), None);
+}
+
+#[test]
 fn local_nt_paths_resolve_to_the_fat_volume() {
     let utf16 = |path: &str| path.encode_utf16().collect::<alloc::vec::Vec<_>>();
     for path in [

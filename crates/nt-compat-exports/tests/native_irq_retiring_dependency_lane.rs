@@ -119,13 +119,6 @@ struct Binding { projection_instance: usize, projection_domain: u64 }
 struct Rundown;
 impl Rundown { fn disposition(&self) -> InterruptConnectionDisposition { InterruptConnectionDisposition::Active } }
 struct Connection { binding: Binding, lane_generation: u64, rundown: Rundown }
-struct Held { connection: Connection }
-struct Scan;
-impl Scan { fn leases(&self) -> &[Held] { &[] } }
-struct Broker;
-impl Broker { fn references_lane(&self, _: LaneIdentity) -> bool { false } }
-struct ActiveIrq { scan: Scan, broker: Broker }
-static ACTIVE_DMA_GATE_IRQS: Vec<ActiveIrq> = Vec::new();
 fn hosted_irq_connections() -> Option<&'static [Connection]> { None }
 struct HostedDpcOwner;
 impl HostedDpcOwner { fn new(_: u64, _: u64, _: u64) -> Option<Self> { Some(Self) } }

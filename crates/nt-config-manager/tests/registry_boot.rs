@@ -46,3 +46,12 @@ fn only_an_enabled_policy_owes_a_saved_control_set() {
 fn the_flag_is_the_low_word() {
     assert_eq!(RegistryBoot::flag(0xFFFF_0002), 2);
 }
+
+#[test]
+fn a_boot_that_could_not_be_saved_can_be_accepted_again() {
+    let boot = RegistryBoot::new();
+    assert_eq!(boot.enter(2), Ok(Step::NothingToSave));
+    boot.withdraw_acceptance();
+    assert_eq!(boot.enter(2), Ok(Step::NothingToSave));
+    assert_eq!(boot.enter(2), Err(DENIED));
+}

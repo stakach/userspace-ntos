@@ -58,6 +58,11 @@ impl RegistryBoot {
         Ok(step)
     }
 
+    /// The accepted boot could not be saved: the caller may accept it again.
+    pub fn withdraw_acceptance(&self) {
+        self.accepted.store(false, Ordering::Release);
+    }
+
     /// The policy key's `Enabled` value, `None` when the key or the value is absent.
     pub fn set_last_known_good_policy(&self, enabled: Option<u32>) {
         self.last_known_good

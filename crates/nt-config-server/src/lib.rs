@@ -105,6 +105,7 @@ const STATUS_KEY_DELETED: i32 = 0xC000_017Cu32 as i32;
 const STATUS_REVISION_MISMATCH: i32 = 0xC000_0059u32 as i32;
 const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
 const STATUS_DEVICE_NOT_READY: i32 = 0xC000_00A3u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
 const STATUS_CANNOT_DELETE: i32 = 0xC000_0121u32 as i32;
 const STATUS_INVALID_SYSTEM_SERVICE: i32 = 0xC000_001Cu32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
@@ -377,6 +378,18 @@ fn apply_system_hive_mutation(
                 nt_hive_core::RenameKeyError::RetainedPublication => STATUS_DEVICE_BUSY,
             })
         }
+        HiveMutation::CopyKey { path, name } => {
+            let key = transaction
+                .open_key(&relative(&path)?)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            transaction.copy_key(key, name).map(|_| ()).map_err(subtree_edit_status)
+        }
+        HiveMutation::DeleteSubtree { path } => {
+            let key = transaction
+                .open_key(&relative(&path)?)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            transaction.delete_subtree(key).map_err(subtree_edit_status)
+        }
         HiveMutation::SetKeyClass { path, class_name } => {
             let key = transaction
                 .open_key(&relative(&path)?)
@@ -409,6 +422,18 @@ fn apply_system_hive_mutation(
                 .ok_or(STATUS_INVALID_PARAMETER)
         }
         HiveMutation::PublishDeviceAction { .. } => Ok(()),
+    }
+}
+
+fn subtree_edit_status(error: nt_hive_core::SubtreeEditError) -> i32 {
+    use nt_hive_core::SubtreeEditError as Error;
+    match error {
+        Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+        Error::InvalidName | Error::MustBeDurable => STATUS_INVALID_PARAMETER,
+        Error::NameTaken => STATUS_OBJECT_NAME_COLLISION,
+        Error::Root => STATUS_CANNOT_DELETE,
+        Error::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
+        Error::RetainedPublication => STATUS_DEVICE_BUSY,
     }
 }
 
@@ -459,8 +484,18 @@ fn semantic_system_registry_path(
     Ok(Some((semantic, affects_enum)))
 }
 
+/// Whether the mirror holds the key at hive-relative `path`, or a key directly below it: Control
+/// itself is not mirrored, but some of its subkeys are.
+fn mirror_reaches(path: &str, current: &CurrentControlSet) -> Result<bool, i32> {
+    let control = path.trim_matches('\\').split_once('\\').is_some_and(|(set, key)|
+        set.eq_ignore_ascii_case(current.as_str()) && key.eq_ignore_ascii_case("Control"));
+    let absolute = alloc::format!(r"{SYSTEM_HIVE_PATH}\{path}");
+    Ok(control || semantic_system_registry_path(&absolute, current)?.is_some())
+}
+
 /// Whether `mutations` can only be mirrored by importing the hive again: the selected control set
-/// changed, or a rename moved a key into or out of the subtrees the mirror holds.
+/// changed, a rename moved a key into or out of the subtrees the mirror holds, or a whole subtree
+/// came or went there.
 fn mirror_needs_import(
     previous: &CurrentControlSet,
     current: &CurrentControlSet,
@@ -470,9 +505,25 @@ fn mirror_needs_import(
         return Ok(true);
     }
     for mutation in mutations {
-        let HiveMutation::RenameKey { path, name } = mutation else { continue };
+        let (path, name) = match mutation {
+            HiveMutation::RenameKey { path, name } | HiveMutation::CopyKey { path, name } => (path, name),
+            HiveMutation::DeleteSubtree { path } => {
+                let gone = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
+                if mirror_reaches(&gone, current)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            _ => continue,
+        };
         let old = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
         let parent = old.trim_matches('\\').rsplit_once('\\').map_or("", |(parent, _)| parent);
+        if matches!(mutation, HiveMutation::CopyKey { .. }) {
+            if mirror_reaches(&alloc::format!(r"{parent}\{name}"), current)? {
+                return Ok(true);
+            }
+            continue;
+        }
         // Control itself is not mirrored, but some of its subkeys are.
         let holds_mirrored = |name: &str| {
             parent.eq_ignore_ascii_case(current.as_str()) && name.eq_ignore_ascii_case("Control")
@@ -510,6 +561,8 @@ fn project_system_hive_mutations(
             | HiveMutation::RenameKey { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
+            // [`mirror_needs_import`] answers for the subtrees that the mirror holds.
+            HiveMutation::CopyKey { .. } | HiveMutation::DeleteSubtree { .. } => continue,
             // The mirror has no key times.
             HiveMutation::WriteTime { .. }
             | HiveMutation::SetLastWriteTime { .. }
@@ -569,7 +622,9 @@ fn project_system_hive_mutations(
                 let key = registry.open_key(&path).ok_or(STATUS_REGISTRY_CORRUPT)?;
                 if !registry.set_key_class(key, class_name.as_deref()) { return Err(STATUS_REGISTRY_CORRUPT); }
             }
-            HiveMutation::WriteTime { .. }
+            HiveMutation::CopyKey { .. }
+            | HiveMutation::DeleteSubtree { .. }
+            | HiveMutation::WriteTime { .. }
             | HiveMutation::SetLastWriteTime { .. }
             | HiveMutation::PublishDeviceAction { .. } => unreachable!(),
         }
@@ -2196,6 +2251,8 @@ impl CmServer {
             | HiveMutation::DeleteValue { path, .. }
             | HiveMutation::DeleteKey { path }
             | HiveMutation::RenameKey { path, .. }
+            | HiveMutation::CopyKey { path, .. }
+            | HiveMutation::DeleteSubtree { path }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetLastWriteTime { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
@@ -2240,6 +2297,8 @@ impl CmServer {
             },
             HiveMutation::DeleteKey { .. } => HiveLogOp::DeleteKey { path: &relative },
             HiveMutation::RenameKey { name, .. } => HiveLogOp::RenameKey { path: &relative, name },
+            HiveMutation::CopyKey { name, .. } => HiveLogOp::CopyKey { path: &relative, name },
+            HiveMutation::DeleteSubtree { .. } => HiveLogOp::DeleteSubtree { path: &relative },
             HiveMutation::SetKeyClass { class_name, .. } => HiveLogOp::SetKeyClass {
                 path: &relative,
                 class_name: class_name.as_deref(),

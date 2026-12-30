@@ -421,6 +421,44 @@ REQUIRED = {
     ("context-wait-ended", "argument"): 0x5a,
     ("context-wait-ended", "waits"): 1,
     ("context-self", "passes"): 2,
+    ("direct-pipes-open", "status"): 0,
+    ("direct-pipes-device", "status"): 0,
+    ("direct-pipes-device", "information"): 8,
+    ("direct-pipes-device", "type"): 0x11,
+    ("direct-pipes-device", "mounted"): 0,
+    ("direct-pipes-device", "beyond"): 0xeeeeeeee,
+    ("direct-pipes-name", "status"): 0xc0000010,
+    ("direct-pipes-close", "status"): 0,
+    ("pipes-root-open", "status"): 0,
+    ("pipes-root-name", "status"): 0,
+    ("pipes-root-name", "information"): 20,
+    ("pipes-root-name", "name-bytes"): 8,
+    ("pipes-root-close", "status"): 0,
+    ("position-pipes-open", "status"): 0,
+    ("position-first", "status"): 0,
+    ("position-first", "offset"): 0,
+    ("position-set", "status"): 0,
+    ("position-set", "information"): 0,
+    ("position-negative", "status"): 0xc000000d,
+    ("position-negative", "iosb-unchanged"): 1,
+    ("position-again", "status"): 0,
+    ("position-again", "information"): 8,
+    ("position-again", "offset"): 0x123,
+    ("position-pipes-close", "status"): 0,
+    ("direct-folder-open", "status"): 0,
+    ("direct-folder-name", "status"): 0,
+    ("direct-folder-device", "status"): 0,
+    ("direct-folder-device", "type"): 7,
+    ("direct-folder-device", "mounted"): 0x20,
+    ("direct-folder-size", "status"): 0,
+    ("direct-folder-close", "status"): 0,
+    ("direct-volume-open", "status"): 0,
+    ("direct-volume-device", "status"): 0,
+    ("direct-volume-device", "type"): 7,
+    ("direct-volume-device", "same-characteristics"): 1,
+    ("direct-volume-size", "status"): 0xc0000010,
+    ("direct-volume-size", "iosb-unchanged"): 1,
+    ("direct-volume-close", "status"): 0,
     ("directory-ex-open", "status"): 0,
     ("directory-ex-apart", "status"): 0,
     ("directory-ex-apart-again", "status"): 0,
@@ -433,7 +471,30 @@ REQUIRED = {
     ("directory-ex-restart", "same"): 1,
     ("directory-ex-position", "status"): 0xC000000D,
     ("directory-ex-notify-class", "status"): 0xC0000003,
-    ("PASS", "cases"): 42,
+    ("last-known-good-value", "status"): 0,
+    ("last-known-good-service", "status"): 0,
+    ("boot-accept-child", "status"): 0,
+    ("boot-accept-child-get", "status"): 0,
+    ("boot-accept-child-set", "status"): 0,
+    ("boot-accept-child-start", "status"): 0,
+    ("process-list-basic", "status"): 0,
+    ("process-list-length", "status"): 0xC0000004,
+    ("process-list-length", "sufficient"): 1,
+    ("process-list", "status"): 0,
+    ("process-list-idle", "first"): 1,
+    ("process-list-system", "named"): 1,
+    ("process-list-self", "named"): 1,
+    ("process-list-self", "memory"): 1,
+    ("process-list-self", "created"): 1,
+    ("process-list-self", "threads"): 1,
+    ("process-list-extended", "status"): 0,
+    ("process-list-extended", "longer"): 1,
+    ("process-id-name-length", "status"): 0xC0000004,
+    ("process-id-name-length", "sufficient"): 1,
+    ("process-id-name", "status"): 0,
+    ("process-id-name", "same"): 1,
+    ("process-id-unknown", "status"): 0xC000000B,
+    ("PASS", "cases"): 45,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -703,6 +764,17 @@ TOKEN_REQUIRED = {
     ("token-create-privilege-restore", "prior-state"): 1,
 }
 REQUIRED.update(TOKEN_REQUIRED)
+# From the child that accepts the boot, long after the fixture has ended.
+AFTER_EXIT = {
+    ("boot-accept-before", "status"): 0,
+    ("boot-accept-current", "status"): 0,
+    ("boot-accept", "status"): 0,
+    ("boot-accept-again", "status"): 0xC0000022,
+    ("boot-accept-saved", "status"): 0,
+    ("boot-accept-saved", "is-new"): 1,
+    ("boot-accept-service", "status"): 0,
+    ("boot-accept-replaced", "gone"): 1,
+}
 TOKEN_SEQUENCE = tuple(key for key in TOKEN_REQUIRED if key[1] == "status")
 
 
@@ -735,7 +807,7 @@ def verify(text):
             if int(key, 16) == KEYED_FIXTURE_KEY:
                 keyed_native.append((number, operation, int(object_id, 16),
                                      int(pid), int(generation), int(hosted), action))
-    for key, expected in REQUIRED.items():
+    for key, expected in (REQUIRED | AFTER_EXIT).items():
         values = observations.get(key, [])
         if len(values) != 1 or values[0][1] != expected:
             raise ValueError(f"missing, duplicate or incorrect observation {key}")
@@ -787,6 +859,8 @@ def verify(text):
     exit_request = observations[("EXIT-REQUEST", "status")][0][0]
     if not begin < pids[0][0] < passed < exit_request:
         raise ValueError("fixture milestones out of order")
+    if any(observations[key][0][0] < exit_request for key in AFTER_EXIT):
+        raise ValueError("the boot was accepted before the fixture ended")
     for key in REQUIRED:
         if key not in {("BEGIN", "version"), ("EXIT-REQUEST", "status")}:
             if not begin < observations[key][0][0] <= passed:

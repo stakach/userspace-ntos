@@ -25,7 +25,7 @@ impl ExecNtHandler {
             None => match driver_launch::device_id_by_name("\\Device\\NamedPipe") {
                 Some(device) => self.authorize_named_device_open(
                     device,
-                    Self::is_named_pipe_root_path(name) && name.last() != Some(&(b'\\' as u16)),
+                    nt_fs::named_pipe_root_name(name).is_some_and(<[u16]>::is_empty),
                     name,
                     desired_access,
                     previous_mode,

@@ -131,9 +131,8 @@ pub use hosted_dpc::{
 pub use interrupt::{
     InterruptConnectError, InterruptConnection, InterruptMode, InterruptScan,
     InterruptScanBuildError, InterruptScanProgress, InterruptTable, ReadyIsr,
-    RetainedInterruptScanError, RetainedInterruptScanOwner, SYNTHETIC_DIRQL,
+    SYNTHETIC_DIRQL,
     rescan_after_acknowledgement,
-    take_next_retained_interrupt_row,
 };
 pub use interrupt_lock::{
     InterruptActualLockError, InterruptActualLockIdentity, InterruptActualLockLease,

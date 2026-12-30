@@ -39,6 +39,7 @@ EXPORTS
     RtlCreateUserThread
     NtOpenKey
     NtQueryKey
+    NtQueryValueKey
     NtQueryInformationProcess
     NtSetInformationProcess
     NtQueryInformationThread
@@ -58,6 +59,7 @@ EXPORTS
     NtResetWriteWatch
     NtReadFileScatter
     NtWriteFileGather
+    NtQueryVolumeInformationFile
     NtOpenProcessToken
     RtlCreateAndSetSD
     RtlCreateUserSecurityObject
@@ -85,3 +87,5 @@ EXPORTS
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess
+    NtInitializeRegistry
+    NtQuerySystemInformation
