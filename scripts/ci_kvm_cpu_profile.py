@@ -90,6 +90,9 @@ def call_chain(pointer, stack, calls, name):
     address was written by the latest call of its function, though. So the chain is followed
     from the outermost frame inwards, each time to the frame of the function that was called.
     It ends where that one has none yet, or where it is not known which one it was.
+
+    Only the stack of the executive itself has a chain. A driver's code keeps no frame
+    pointers, so the frames in a component's stack do not lead to where its thread began.
     """
     end = pointer + 8 * len(stack)
     inner, outermost = {}, None
@@ -99,8 +102,7 @@ def call_chain(pointer, stack, calls, name):
             continue
         if stack[at + 1] not in calls:
             continue
-        # The frame of the outermost function holds a zero, and nothing called that function.
-        if outer == 0 or stack[(outer - pointer) // 8] == 0:
+        if name(stack[at + 1] - 1) == "_start":
             outermost = at
         inner.setdefault(outer, []).append(at)
     chain, at = [], outermost

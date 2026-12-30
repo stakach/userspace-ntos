@@ -14,7 +14,7 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
              "CR0=80050033 CR2=00007ff000000000 CR3=000000007db73000 CR4=000006f8\r\n")
 
 
-EXECUTIVE = Symbols("100005b1000 T outer\n100005b2000 T middle\n100005bf000 T leaf\n")
+EXECUTIVE = Symbols("100005b1000 T _start\n100005b2000 T middle\n100005bf000 T leaf\n")
 CALLS = {0x100005b2005: 0x100005bf000, 0x100005b1016: 0x100005b2000}
 
 
@@ -51,7 +51,7 @@ class FakeGuest:
 
 def chain(stack, calls):
     """The names on a call chain. `stack` lies at 0x1000; `calls` maps return addresses."""
-    symbols = Symbols("1000 T loop\n2000 T maintain\n3000 T copy\n4000 T serve\n5000 T scan\n")
+    symbols = Symbols("1000 T _start\n2000 T maintain\n3000 T copy\n4000 T serve\n5000 T scan\n")
     return [symbols.name(at) for at in call_chain(0x1000, stack, calls, symbols.name)]
 
 
@@ -102,26 +102,31 @@ class CpuProfileTests(unittest.TestCase):
 
     def test_a_call_chain_follows_the_frame_pointers_from_the_outermost_frame(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer
-        # frame, one local, and the frame of the function that nothing called.
+        # frame, one local, and the frame of `_start`, that nothing called.
         stack = [7, 8, 0x1028, 0x2005, 9, 0x1040, 0x1016, 7, 0, 14]
-        self.assertEqual(chain(stack, {0x1016: 0x2000, 0x2005: 0x3000}), ["copy", "maintain", "loop"])
+        self.assertEqual(chain(stack, {0x1016: 0x2000, 0x2005: 0x3000}), ["copy", "maintain", "_start"])
         # What is below a call that does not say what it enters can be left over.
-        self.assertEqual(chain(stack, {0x1016: 0, 0x2005: 0x3000}), ["loop"])
+        self.assertEqual(chain(stack, {0x1016: 0, 0x2005: 0x3000}), ["_start"])
         self.assertEqual(chain([5, 6, 7, 8], {}), [])
 
     def test_frames_of_functions_that_returned_are_not_followed(self):
-        # The loop called `maintain`, which called `copy`; both returned. Then it called `serve`,
+        # `_start` called `maintain`, which called `copy`; both returned. Then it called `serve`,
         # which called `scan`. Their frames lie above the old ones and lead to the same place.
         calls = {0x1016: 0x4000, 0x4010: 0x5000, 0x2005: 0x3000, 0x3007: 0x5000}
         old = [0x1010, 0x3007, 0x1040, 0x2005]
         live = [0x1040, 0x4010, 1, 2, 0x1050, 0x1016, 0, 14]
-        self.assertEqual(chain(old + live, calls), ["scan", "serve", "loop"])
+        self.assertEqual(chain(old + live, calls), ["scan", "serve", "_start"])
         # `serve` has not made a call yet: only the old frames are below it.
-        self.assertEqual(chain(old + [3, 4] + live[2:], calls), ["serve", "loop"])
+        self.assertEqual(chain(old + [3, 4] + live[2:], calls), ["serve", "_start"])
+
+    def test_the_stack_of_another_thread_has_no_chain(self):
+        # A component's stack does not begin in `_start`, and its driver keeps no frame pointers.
+        stack = [0x1010, 0x3007, 0, 0x2005]
+        self.assertEqual(chain(stack, {0x3007: 0x5000, 0x2005: 0x3000}), [])
 
     def test_a_leftover_frame_that_ends_in_a_zero_is_not_the_outermost_one(self):
         stack = [0, 0x2005, 0x1028, 0x2005, 9, 0, 0x1016]
-        self.assertEqual(chain(stack, {0x1016: 0x2000, 0x2005: 0x3000}), ["copy", "maintain", "loop"])
+        self.assertEqual(chain(stack, {0x1016: 0x2000, 0x2005: 0x3000}), ["copy", "maintain", "_start"])
 
     def test_a_stack_is_copied_once(self):
         class Memory:
@@ -147,7 +152,7 @@ class CpuProfileTests(unittest.TestCase):
                          "# boot\n0.000 100005bf100 7db73000 0 100005bf000,100005b2004,100005b1015\n")
         text = "\n".join(report(output.getvalue().splitlines(), Symbols(""), EXECUTIVE))
         called = text.split("with everything they called:")[1]
-        for name in ("outer", "middle", "leaf"):
+        for name in ("_start", "middle", "leaf"):
             self.assertIn(f"100.0%  {name}", called)
 
     def test_samples_are_counted_by_function_for_each_boot(self):
