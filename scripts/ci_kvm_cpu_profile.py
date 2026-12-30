@@ -48,33 +48,72 @@ def parse_registers(text):
 
 
 def read_calls(disassembly):
-    """What every call of a program enters, by return address, from `objdump -d -M intel`.
+    """What every call of a program can enter, by return address, from `objdump -d -M intel`.
 
-    0 stands for a call whose target is not in the code. The executive (code model `large`)
-    loads the address of a function into a register before it calls it, often well before.
+    That is the function called, 0 if it can be one of several, then the others: those and the
+    ones they end in a jump to, which take over their frame. It is empty for a call whose target
+    is not in the code.
     """
-    calls, loaded, pending = {}, {}, None
+    calls, jumps, function = {}, {}, None
     for line in disassembly:
         found = INSTRUCTION.match(line)
-        if not found:
-            if line.rstrip().endswith(">:"):  # the next function
-                loaded, pending = {}, None
-            continue
-        address, operation, operands = int(found[1], 16), found[2], found[3].strip()
-        if pending is not None:
-            calls[address], pending = pending, None
-        first, _, second = operands.partition(",")
-        if operation == "call":
-            direct = DIRECT.match(operands)
-            pending = int(direct[1], 16) if direct else loaded.get(operands, 0)
-            # The function that is called keeps only these.
-            loaded = {name: at for name, at in loaded.items() if name in KEPT_REGISTERS}
-        elif operation == "movabs" and second.startswith("0x"):
-            loaded[first] = int(second, 16)
-        elif operation not in ("cmp", "test", "push"):
-            for register in [name for name in loaded if first in REGISTER_PARTS[name]]:
-                del loaded[register]
-    return calls
+        if found:
+            function.append((int(found[1], 16), found[2], found[3].strip()))
+        elif line.rstrip().endswith(">:"):
+            if function:
+                read_function(function, calls, jumps)
+            function = []
+    if function:
+        read_function(function, calls, jumps)
+    entered = {(): ()}
+    for called in set(calls.values()) - {()}:
+        found = list(called)
+        for at in found:  # it grows
+            found += [to for to in jumps.get(at, ()) if to not in found]
+        entered[called] = tuple(found if len(called) == 1 else [0, *found])
+    return {address: entered[called] for address, called in calls.items()}
+
+
+def read_function(instructions, calls, jumps):
+    """Add the calls of one function, and the functions it ends in a jump to.
+
+    The executive (code model `large`) loads the address of a function into a register before
+    it calls it, often well before and on several ways that lead to the same call.
+    """
+    start, end = instructions[0][0], instructions[-1][0]
+    arriving, left = {}, set()
+    for _ in range(2):  # the second time with what the jumps backwards bring
+        loaded = {}  # by register, the addresses it can hold
+        for index, (address, operation, operands) in enumerate(instructions):
+            for register, addresses in arriving.get(address, {}).items():
+                loaded[register] = loaded.get(register, frozenset()) | addresses
+            first, _, second = operands.partition(",")
+            if operation[0] == "j" or operation == "call":
+                direct = DIRECT.match(operands)
+                targets = {int(direct[1], 16)} if direct else loaded.get(operands, ())
+                if operation == "call":
+                    if index + 1 < len(instructions):
+                        calls[instructions[index + 1][0]] = tuple(sorted(targets))
+                    # The function that is called keeps only these.
+                    loaded = {name: at for name, at in loaded.items() if name in KEPT_REGISTERS}
+                    continue
+                for target in targets:
+                    if not start <= target <= end:
+                        left.add(target)
+                        continue
+                    there = arriving.setdefault(target, {})
+                    for register, addresses in loaded.items():
+                        there[register] = there.get(register, frozenset()) | addresses
+                if operation == "jmp":
+                    loaded = {}
+            elif operation in ("ret", "ud2"):
+                loaded = {}
+            elif operation == "movabs" and second.startswith("0x"):
+                loaded[first] = frozenset([int(second, 16)])
+            elif operation not in ("cmp", "test", "push"):
+                for register in [name for name in loaded if first in REGISTER_PARTS[name]]:
+                    del loaded[register]
+    jumps[start] = sorted(left)
 
 
 def call_chain(pointer, stack, calls, name):
@@ -95,7 +134,7 @@ def call_chain(pointer, stack, calls, name):
     pointers, so the frames in a component's stack do not lead to where its thread began.
     """
     end = pointer + 8 * len(stack)
-    inner, outermost = {}, None
+    inner, first = {}, []
     for at in range(len(stack) - 1):
         outer = stack[at]
         if outer % 8 or not (outer == 0 or pointer + 8 * at + 16 <= outer < end):
@@ -103,17 +142,19 @@ def call_chain(pointer, stack, calls, name):
         if stack[at + 1] not in calls:
             continue
         if name(stack[at + 1] - 1) == "_start":
-            outermost = at
+            first.append((outer or end, at))
         inner.setdefault(outer, []).append(at)
-    chain, at = [], outermost
+    # An argument that points to a local variable can pass for a saved frame. The frame of
+    # `_start` itself lies above its variables.
+    chain, at = [], max(first)[1] if first else None
     while at is not None:
         chain.append(stack[at + 1] - 1)  # it can be the first address after its function
         entered = calls[stack[at + 1]]
         callees = [callee for callee in inner.get(pointer + 8 * at, ())
-                   if entered and name(stack[callee + 1] - 1) == name(entered)]
+                   if name(stack[callee + 1] - 1) in map(name, entered)]
         at = max(callees, default=None)
-    if chain and entered:
-        chain.append(entered)
+    if chain and entered and entered[0]:
+        chain.append(entered[0])
     return chain[::-1]
 
 
