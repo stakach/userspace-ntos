@@ -56,7 +56,7 @@ MAX_CURSOR_SETTLE_SECONDS = 30
 MAX_CURSOR_SAMPLES = 48
 MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before remeasuring
 # A changing desktop can invalidate the neutral frame while a pointing arrow
-# remains off target. Re-pin once and require fresh measurements before a press.
+# remains off target. Re-pin once, whatever repaints did before, and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
 # At Start and at the first desktop click, each further repaint that settles to a new scene may re-pin again.
 MAX_START_REPAINT_REBASELINES = 4
@@ -1450,7 +1450,7 @@ class InteractionRunner:
         return True
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
-                        _rebaseline=0, _cursor_started_at=None,
+                        _rebaseline=0, _arrows_lost=0, _cursor_started_at=None,
                         _cursor_budget=None, _samples_used=0, _settled_sha=None,
                         _busy_wait=False):
         if self.last_capture is None or self.cursor_probe is None:
@@ -1690,7 +1690,7 @@ class InteractionRunner:
                   and last_off_target is not None):
                 missing_after_off_target += 1
                 if (missing_after_off_target >= CURSOR_REBASELINE_MISSES
-                        and _rebaseline < MAX_CURSOR_REBASELINES):
+                        and _arrows_lost < MAX_CURSOR_REBASELINES):
                     measured_file, measured_sha, measured_position, measured_footprint = last_off_target
                     self._record({"event": "cursor-rebaseline", "step": self.index + 1,
                                   "prior_baseline_file": baseline,
@@ -1702,6 +1702,7 @@ class InteractionRunner:
                     return self._verified_click(
                         step, target, skip_if_ready=skip_if_ready,
                         text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                        _arrows_lost=_arrows_lost + 1,
                         _cursor_started_at=aim_started_at,
                         _cursor_budget=settle_budget,
                         _samples_used=total_samples)
@@ -1740,6 +1741,7 @@ class InteractionRunner:
                         return self._verified_click(
                             step, target, skip_if_ready=skip_if_ready,
                             text_edit=text_edit, _rebaseline=_rebaseline + 1,
+                            _arrows_lost=_arrows_lost,
                             _cursor_started_at=aim_started_at,
                             _cursor_budget=settle_budget,
                             _samples_used=total_samples,
