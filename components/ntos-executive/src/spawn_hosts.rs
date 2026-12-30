@@ -7042,7 +7042,7 @@ unsafe fn component_pump_loop(
             && ch.caps.kind == ReqKind::Irp
         {
             let result = crate::driver_launch::service_hosted_provider_callback(
-                ch, *reply_cap, msg.m0, msg.m1,
+                ch, *reply_cap, msg.m0, msg.m1, msg.m2 != 0,
             );
             let Some(result) = result else {
                 outcome.provider_wait_suspended = true;

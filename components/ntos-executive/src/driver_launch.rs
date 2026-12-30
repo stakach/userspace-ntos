@@ -72,6 +72,8 @@ mod hosted_ndis6;
 mod hosted_ndis6_lists;
 #[path = "hosted_packet_dma.rs"]
 mod hosted_packet_dma;
+#[path = "hosted_driver_provider_callback.rs"]
+mod hosted_driver_provider_callback;
 #[path = "hosted_driver_receive.rs"]
 mod hosted_driver_receive;
 #[path = "hosted_provider_call_frame.rs"]
@@ -37584,6 +37586,7 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     reply_cap: u64,
     callback_cookie: u64,
     frame: u64,
+    last_attempt: bool,
 ) -> Option<u64> {
     let Some((provider_instance, inst)) = hosted_provider_call_instance(provider_channel.shared_va)
     else {
@@ -37595,7 +37598,7 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     };
     let source = hosted_provider_call_source(provider_channel, provider_instance);
     service_hosted_provider_callback_explicit(
-        provider_channel, reply_cap, callback_cookie, frame.arguments, source)
+        provider_channel, reply_cap, callback_cookie, frame.arguments, source, last_attempt)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
@@ -37604,6 +37607,7 @@ unsafe fn service_hosted_provider_callback_explicit(
     callback_cookie: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     marshal_window_source: HostedProviderMarshalWindowSource,
+    last_attempt: bool,
 ) -> Option<u64> {
     use component_scheduler::service_continuation::CallbackQuarantineSlot;
     let caller = match crate::provider_registry_caller::resolve(provider_channel) {
@@ -37627,6 +37631,7 @@ unsafe fn service_hosted_provider_callback_explicit(
         marshal_window_source,
         &mut dispatch,
         true,
+        last_attempt,
     );
     let pending = match service {
         provider_callback_continuation::CallbackService::Replied(value) => return Some(value),
@@ -37691,7 +37696,7 @@ unsafe fn service_hosted_provider_callback_with_dispatch(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
 ) -> u64 {
     match service_hosted_provider_callback_service(
-        provider_channel, callback_cookie, args, marshal_window_source, dispatch, false,
+        provider_channel, callback_cookie, args, marshal_window_source, dispatch, false, true,
     ) {
         provider_callback_continuation::CallbackService::Replied(value) => value,
         // Keep mode is off, so no dispatch can be kept.
@@ -37727,6 +37732,7 @@ unsafe fn service_hosted_provider_callback_service(
     marshal_window_source: HostedProviderMarshalWindowSource,
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     keeps: bool,
+    last_attempt: bool,
 ) -> provider_callback_continuation::CallbackService {
     use provider_callback_continuation::CallbackService;
     let hosted_provider_callback_failure =
@@ -37790,6 +37796,9 @@ unsafe fn service_hosted_provider_callback_service(
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
     if keeps && !component_target_free(record.dependent_instance) {
+        if !last_attempt {
+            return CallbackService::Replied(hosted_driver_provider_callback::BUSY);
+        }
         trace_provider_callback_busy(record);
         hosted_ndis6::undelivered(record, marshal_window_source, provider_inst, arg0, arg1,
             nt_status::NtStatus::DEVICE_BUSY.raw());
@@ -41331,19 +41340,7 @@ extern "win64" fn s_hosted_provider_callback_gate_body(
             return result.values[0];
         }
         let frame = ProviderCallFrame { arguments, caller_rsp };
-        let (_label, mut result, _, _, _) = call_on4(
-            (FSD_SERVICE_PROVIDER_CALLBACK_LABEL << 12) | 4,
-            callback_cookie,
-            core::ptr::addr_of!(frame) as u64,
-            0,
-            0,
-        );
-        while result == FSD_DISPATCH_LABEL {
-            component_dispatch_provider_callback_wait_request();
-            let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
-            result = next;
-        }
-        result
+        hosted_driver_provider_callback::call(callback_cookie, &frame)
     }
 }
 
