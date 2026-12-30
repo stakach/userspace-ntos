@@ -944,7 +944,8 @@ pub struct HostedIrqArenaControl {
     transaction_next: AtomicU64,
     active_transaction: AtomicU64,
     active_transaction_class: AtomicU32,
-    reserved_transaction: AtomicU32,
+    /// The processor that the active transaction runs on.
+    processor: AtomicU32,
     dispatch_mask: AtomicU32,
     service_mask: AtomicU32,
     dispatch_running_mask: AtomicU32,
@@ -1012,7 +1013,7 @@ impl HostedIrqArenaControl {
             transaction_next: AtomicU64::new(0),
             active_transaction: AtomicU64::new(0),
             active_transaction_class: AtomicU32::new(0),
-            reserved_transaction: AtomicU32::new(0),
+            processor: AtomicU32::new(0),
             dispatch_mask: AtomicU32::new(0),
             service_mask: AtomicU32::new(0),
             dispatch_running_mask: AtomicU32::new(0),
@@ -1208,6 +1209,27 @@ impl HostedIrqArenaControl {
         transaction: HostedIrqTransaction,
     ) -> Result<(), HostedIrqArenaError> {
         self.check_transaction(identity, transaction)
+    }
+
+    /// Say on which processor the lane runs the dispatches of a transaction. Only before the
+    /// first one: a lane does not change its processor under a running routine.
+    pub fn root_place_transaction(
+        &self,
+        identity: HostedIrqLaneIdentity,
+        transaction: HostedIrqTransaction,
+        processor: u8,
+    ) -> Result<(), HostedIrqArenaError> {
+        self.check_transaction(identity, transaction)?;
+        if self.dispatch_mask.load(Ordering::Acquire) != 0 {
+            return Err(HostedIrqArenaError::Busy);
+        }
+        self.processor.store(u32::from(processor), Ordering::Release);
+        Ok(())
+    }
+
+    /// The processor that this lane's current transaction runs on.
+    pub fn worker_processor(&self) -> u32 {
+        self.processor.load(Ordering::Acquire)
     }
 
     pub fn root_finish_transaction(
@@ -4011,6 +4033,30 @@ mod tests {
             HostedIrqArenaLayout::dispatch_marshal_offset(HOSTED_IRQ_ARENA_DEPTH),
             None
         );
+    }
+
+    #[test]
+    fn a_lane_gets_its_processor_before_its_first_dispatch() {
+        let control = active_control();
+        let page = HostedIrqDispatchPage::new(identity());
+        let transaction = control
+            .root_begin_transaction(identity(), HostedIrqTransactionClass::Dpc)
+            .unwrap();
+        control.root_place_transaction(identity(), transaction, 3).unwrap();
+        assert_eq!(control.worker_processor(), 3);
+        page.root_publish(
+            &control,
+            identity(),
+            transaction,
+            0,
+            dispatch(HostedIrqDispatchKind::DeferredProcedure),
+        )
+        .unwrap();
+        assert_eq!(
+            control.root_place_transaction(identity(), transaction, 1),
+            Err(HostedIrqArenaError::Busy)
+        );
+        assert_eq!(control.worker_processor(), 3);
     }
 
     #[test]

@@ -54,24 +54,22 @@ pub(super) extern "win64" fn query_node_active_affinity(
 }
 
 /// `NTSTATUS KeSetTargetProcessorDpcEx(PKDPC, PPROCESSOR_NUMBER)`.
-/// The only boot processor is group zero, number zero. Preserve the explicit
-/// target marker in KDPC.Number even though root's one-CPU queue needs no route.
+/// The root reads the target from KDPC.Number when it dispatches the DPC.
 pub(super) extern "win64" fn set_target_processor_dpc_ex(dpc: u64, number: u64) -> i32 {
     if dpc == 0 || number == 0 || dpc.checked_add(KDPC_SIZE).is_none()
         || number.checked_add(4).is_none()
-        || crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire) != 1
     {
         return STATUS_INVALID_PARAMETER;
     }
+    let count = crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire);
     let encoded = unsafe { read_unaligned(number as *const u32) };
-    if encoded != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
+    let Some(target) = nt_kernel_exec::processor_topology::dpc_number_for_target(count, encoded)
+        else { return STATUS_INVALID_PARAMETER; };
     let object_type = unsafe { read_unaligned((dpc + KDPC_TYPE_OFFSET) as *const u8) };
     if object_type != KDPC_OBJECT_TYPE && object_type != KDPC_THREADED_OBJECT_TYPE {
         return STATUS_INVALID_PARAMETER;
     }
-    unsafe { write_unaligned((dpc + 2) as *mut u16, 64); }
+    unsafe { write_unaligned((dpc + KDPC_NUMBER_OFFSET) as *mut u16, target); }
     STATUS_SUCCESS
 }
 

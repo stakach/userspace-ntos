@@ -5,6 +5,8 @@
 
 /// `KPCR.Prcb.CurrentThread`, which every x64 driver reads by itself as `gs:[0x188]`.
 pub const KPCR_CURRENT_THREAD: u64 = 0x188;
+/// `KPCR.Prcb.Number`, which `KeGetCurrentProcessorNumber` reads in the driver itself.
+pub const KPCR_PROCESSOR_NUMBER: u64 = 0x1a4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostedCurrentThreadKpcr {

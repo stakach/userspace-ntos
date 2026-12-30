@@ -116,6 +116,8 @@ enum IrqProviderImportProgress {
 
 struct HostedIrqRootSession {
     lanes: Vec<HostedIrqActiveLane>,
+    /// The processor that every lane of this session runs on.
+    processor: u8,
     call_frames: Vec<nt_hosted_runtime::HostedIrqCallFrame>,
     pending_imports: Vec<PendingIrqProviderImport>,
     outer_lock: Option<InterruptActualLockLease>,
@@ -917,6 +919,16 @@ impl HostedIrqRootSession {
             .control
             .root_begin_transaction(target.identity, class)
             .map_err(arena_status)?;
+        if let Err(status) =
+            place_hosted_irq_lane(target.arena(), target.identity, transaction, self.processor)
+        {
+            target
+                .arena()
+                .control
+                .root_finish_transaction(target.identity, transaction)
+                .map_err(arena_status)?;
+            return Err(status);
+        }
         let lane_index = self.lanes.len();
         self.lanes.push(HostedIrqActiveLane {
             lane: target,
@@ -2582,8 +2594,7 @@ impl HostedIrqRootSession {
     }
 
     /// PsGetCurrentThreadId and the other current-identity queries from the lane's DPC or ISR.
-    /// The lane runs on HOSTED_IRQ_LANE_PROCESSOR, so its current thread is that processor's
-    /// idle thread in PsIdleProcess, as for an NT DPC that interrupted no other thread.
+    /// The lane's current thread is its processor's idle thread in PsIdleProcess, as for an NT DPC that interrupted no other thread.
     unsafe fn current_identity_service(
         &mut self,
         lane_index: usize,
@@ -2595,7 +2606,7 @@ impl HostedIrqRootSession {
             Ok(driver) => driver,
             Err(refused) => return refused,
         };
-        match driver_ps_context::project_idle(inst, u32::from(HOSTED_IRQ_LANE_PROCESSOR)) {
+        match driver_ps_context::project_idle(inst, u32::from(self.processor)) {
             Ok((pid, tid, process, thread, teb)) => {
                 let value = match command.arguments[0] {
                     1 => tid,
@@ -4129,6 +4140,12 @@ pub(super) unsafe fn dispatch_interrupt(
             return Err(arena_status(error));
         }
     };
+    let processor = HOSTED_IRQ_LANE_PROCESSOR;
+    if let Err(status) = place_hosted_irq_lane(arena, lane.identity, transaction, processor) {
+        let _ = arena.control.root_finish_transaction(lane.identity, transaction);
+        release_hosted_irq_actual_lock_lease(outer_lock)?;
+        return Err(status);
+    }
     let command = nt_hosted_runtime::HostedIrqDispatchCommand {
         kind: nt_hosted_runtime::HostedIrqDispatchKind::InterruptService,
         work_id: connection.route.tokens.interrupt_id,
@@ -4164,6 +4181,7 @@ pub(super) unsafe fn dispatch_interrupt(
     });
     let mut session = HostedIrqRootSession {
         lanes,
+        processor,
         call_frames: Vec::new(),
         pending_imports: Vec::new(),
         outer_lock: Some(outer_lock),
@@ -4600,6 +4618,23 @@ unsafe fn dispatch_next_dpc(
         abort_dpc_before_dispatch(lane, transaction, activation, exec_dpc)?;
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
+    let placed = nt_kernel_exec::processor_topology::dpc_processor(
+        crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire),
+        read_unaligned((exec_dpc + KDPC_NUMBER_OFFSET) as *const u16),
+        HOSTED_IRQ_LANE_PROCESSOR,
+    )
+    .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+    .and_then(|processor| {
+        place_hosted_irq_lane(arena, lane.identity, transaction, processor).map(|()| processor)
+    });
+    let processor = match placed {
+        Ok(processor) => processor,
+        Err(status) => {
+            trace_hosted_dpc_failure_stage(lane, activation, b"processor", status);
+            abort_dpc_before_dispatch(lane, transaction, activation, exec_dpc)?;
+            return Err(status);
+        }
+    };
     let Some(grant) = nt_hosted_runtime::HostedIrqGrantIdentity::for_lane(
         lane.identity,
         activation.identity.generation,
@@ -4654,6 +4689,7 @@ unsafe fn dispatch_next_dpc(
     });
     let mut session = HostedIrqRootSession {
         lanes,
+        processor,
         call_frames: Vec::new(),
         pending_imports: Vec::new(),
         outer_lock: None,

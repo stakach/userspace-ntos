@@ -290,7 +290,14 @@ impl DispatchPage {
 }
 
 struct HostedIrqActiveLane { lane: HostedIrqLaneView, transaction: HostedIrqTransaction, owns_transaction: bool, bank: Option<HostedDeviceBinding>, parked_services: Vec<HostedIrqArenaToken> }
+/// The import's lane runs where the DPC that called it runs.
+unsafe fn place_hosted_irq_lane(_: &Arena, identity: HostedIrqLaneIdentity, transaction: HostedIrqTransaction, processor: u8) -> Result<(), nt_status::NtStatus> {
+    assert_eq!((identity, transaction, processor), (TARGET_ID, TARGET_TX, SESSION_PROCESSOR));
+    assert!(!PUBLISHED.load(Ordering::SeqCst)); Ok(())
+}
+const SESSION_PROCESSOR: u8 = 3;
 struct Session {
+    processor: u8,
     lanes: Vec<HostedIrqActiveLane>, call_frames: Vec<HostedIrqCallFrame>,
     pending_imports: PendingImports,
     deferred_class_step: Option<HostedIrqServiceStep>, wall: Option<()>,
@@ -506,7 +513,7 @@ unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
     REFUSE_SUSPEND.store(false, Ordering::SeqCst); FENCED.store(0, Ordering::SeqCst);
     PARK.store(park, Ordering::SeqCst);
     let cursor = HostedIrqServiceCursor::new(SOURCE_ID, SOURCE_TX, SOURCE_DISPATCH, SOURCE_SERVICE).unwrap();
-    (Session { lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, bank: None, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), deferred_class_step: None, wall: None, dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
+    (Session { processor: SESSION_PROCESSOR, lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, bank: None, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), deferred_class_step: None, wall: None, dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
      HostedIrqServiceStep { lane_index: 0, cursor, route: SOURCE_ROUTE, reply: SOURCE_REPLY, command: COMMAND })
 }
 #[test]

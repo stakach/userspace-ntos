@@ -31,7 +31,6 @@ pub use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 pub static LANE: AtomicU64 = AtomicU64::new(0);
 pub fn lane() -> u64 { LANE.load(Ordering::Relaxed) }
 pub const FSD_WORKER_SCRATCH_OFFSET: u64 = 0;
-pub const HOSTED_IRQ_LANE_PROCESSOR: u8 = 1;
 pub fn hosted_irq_lane_protocol_fault(_: u64) -> ! { panic!("protocol fault") }
 pub mod ps_bootstrap {
     pub struct IdleProjection;
@@ -44,6 +43,7 @@ pub mod ps_bootstrap {
 }
 pub mod nt_hosted_runtime {
     pub const KPCR_CURRENT_THREAD: u64 = 0x188;
+    pub const KPCR_PROCESSOR_NUMBER: u64 = 0x1a4;
     #[derive(Clone, Copy)]
     pub struct HostedIrqLaneIdentity { pub domain_id: u64, pub domain_cookie: u64, pub lane_generation: u64 }
     #[derive(Clone, Copy)]
@@ -62,6 +62,7 @@ fn the_block_names_the_idle_thread_of_the_lanes_processor() {
     unsafe {
         module::hosted_irq_lane_publish_context(
             0x1234,
+            1,
             HostedIrqLaneIdentity { domain_id: 5, domain_cookie: 6, lane_generation: 7 },
             HostedIrqTransaction { transaction: 8, class: 2 },
             0,
@@ -69,6 +70,7 @@ fn the_block_names_the_idle_thread_of_the_lanes_processor() {
             HostedIrqGrantIdentity { grant_id: 10, grant_generation: 11 },
         );
         assert_eq!(block.as_ptr().add(0x188 / 8).read_volatile(), 0x8000);
+        assert_eq!(block.as_ptr().cast::<u32>().add(0x1a4 / 4).read_volatile(), 1);
         assert_eq!(block.as_ptr().add(0x10 / 8).read_volatile(), 5);
         // After the DPC the lane still runs in the idle thread, never in thread 0.
         module::hosted_irq_lane_clear_context();

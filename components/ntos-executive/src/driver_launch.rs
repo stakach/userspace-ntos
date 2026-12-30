@@ -13380,6 +13380,22 @@ extern "win64" fn s_dma_allocate_common_buffer(
             let Some(candidate_logical) = metadata.grant_logical.checked_add(aligned) else {
                 return 0;
             };
+            // The driver's own records come first: a miniport that takes a buffer for each of its
+            // receive descriptors would otherwise ask the root about every one it already has.
+            let known = {
+                let _allocation_guard = HostedDmaAllocationGuard::acquire();
+                dma_allocation_range_overlaps(
+                    FSD_SHARED_VADDR,
+                    metadata.adapter_id,
+                    metadata.grant_logical,
+                    aligned,
+                    requested,
+                )
+            };
+            if let Some(next_offset) = known {
+                offset = next_offset;
+                continue;
+            }
             match dma_root_conflict_next(adapter, candidate_logical, requested) {
                 Ok(Some(next_logical)) => {
                     let Some(next_offset) = next_logical.checked_sub(metadata.grant_logical) else {
@@ -16526,6 +16542,7 @@ unsafe fn hosted_irq_lane_context() -> Option<(
 
 unsafe fn hosted_irq_lane_publish_context(
     arena_va: u64,
+    processor: u32,
     identity: nt_hosted_runtime::HostedIrqLaneIdentity,
     transaction: nt_hosted_runtime::HostedIrqTransaction,
     depth: u8,
@@ -16536,12 +16553,13 @@ unsafe fn hosted_irq_lane_publish_context(
     // A DPC or ISR runs in its processor's idle thread, and drivers read that from the block
     // themselves. Zero would pass for the owner of every free lock.
     let current_thread = crate::ps_bootstrap::idle_projection()
-        .and_then(|idle| idle.thread_body(u32::from(HOSTED_IRQ_LANE_PROCESSOR)))
+        .and_then(|idle| idle.thread_body(processor))
         .unwrap_or_else(|| hosted_irq_lane_protocol_fault(sequence));
     write_volatile(
         (kpcr + nt_hosted_runtime::KPCR_CURRENT_THREAD) as *mut u64,
         current_thread,
     );
+    write_volatile((kpcr + nt_hosted_runtime::KPCR_PROCESSOR_NUMBER) as *mut u32, processor);
     write_volatile(
         (kpcr + HOSTED_IRQ_LANE_KPCR_ARENA_OFFSET) as *mut u64,
         arena_va,
@@ -16758,6 +16776,7 @@ unsafe fn hosted_irq_lane_execute_dispatch(
         .unwrap_or_else(|_| hosted_irq_lane_protocol_fault(sequence));
     hosted_irq_lane_publish_context(
         arena_va,
+        arena.control.worker_processor(),
         identity,
         transaction_state,
         token.depth,
@@ -16796,6 +16815,7 @@ unsafe fn hosted_irq_lane_execute_dispatch(
     {
         hosted_irq_lane_publish_context(
             arena_va,
+            arena.control.worker_processor(),
             parent_identity,
             parent_transaction,
             parent_depth,
@@ -18489,6 +18509,7 @@ extern "win64" fn s_ke_query_system_time(out: u64) {
 
 const KDPC_TYPE_OFFSET: u64 = 0;
 const KDPC_IMPORTANCE_OFFSET: u64 = 1;
+const KDPC_NUMBER_OFFSET: u64 = 2;
 const KDPC_OBJECT_TYPE: u8 = 19;
 const KDPC_THREADED_OBJECT_TYPE: u8 = 24;
 const KDPC_DEFERRED_ROUTINE_OFFSET: u64 = 0x18;
@@ -55649,6 +55670,8 @@ struct HostedIrqLaneRuntime {
     tcb: u64,
     tcb_resumed: bool,
     sched_context: u64,
+    /// The processor that `sched_context` is configured for.
+    processor: u8,
     raw_cnode: u64,
     cnode: u64,
     cspace_pml4: bool,
@@ -55695,6 +55718,7 @@ impl HostedIrqLaneRuntime {
             tcb: 0,
             tcb_resumed: false,
             sched_context: 0,
+            processor: HOSTED_IRQ_LANE_PROCESSOR,
             raw_cnode: 0,
             cnode: 0,
             cspace_pml4: false,
@@ -61822,9 +61846,32 @@ unsafe fn release_hosted_irq_lane_mechanism(lane: &mut HostedIrqLaneRuntime) -> 
     failures
 }
 
-/// The processor whose SchedControl configures every IRQ lane's scheduling context, so the
-/// processor each DPC and ISR runs on.
+/// The processor that every ISR, and each DPC without a target processor of its own, runs on. Its
+/// SchedControl configures the scheduling context of a new IRQ lane.
 pub(crate) const HOSTED_IRQ_LANE_PROCESSOR: u8 = 0;
+
+/// Let a lane run the dispatches of the caller's new transaction on `processor`.
+unsafe fn place_hosted_irq_lane(
+    arena: &nt_hosted_runtime::HostedIrqArena,
+    identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    transaction: nt_hosted_runtime::HostedIrqTransaction,
+    processor: u8,
+) -> Result<(), nt_status::NtStatus> {
+    let lane = hosted_irq_lanes_mut()
+        .iter_mut()
+        .find(|lane| lane.identity == identity && lane.state == HostedIrqLaneState::Ready)
+        .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
+    arena
+        .control
+        .root_place_transaction(identity, transaction, processor)
+        .map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    if lane.processor != processor {
+        crate::thread_sched_context::move_sched_context(lane.sched_context, processor)
+            .map_err(|_| nt_status::NtStatus::UNSUCCESSFUL)?;
+        lane.processor = processor;
+    }
+    Ok(())
+}
 
 unsafe fn attach_hosted_irq_lane_sched_context(lane: &mut HostedIrqLaneRuntime) -> Result<(), u64> {
     let Some(sc) = try_alloc_slot() else {
