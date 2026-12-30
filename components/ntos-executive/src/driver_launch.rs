@@ -63568,6 +63568,7 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false)?;
     let outcome = hosted_irq_broker::dispatch_interrupt(connection);
+    hosted_driver_spin_wait::wake_released();
     match outcome {
         Err(status) => {
             refresh_hosted_device_resource_state(binding, irq_shared);

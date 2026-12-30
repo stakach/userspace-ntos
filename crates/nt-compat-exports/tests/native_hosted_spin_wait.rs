@@ -131,3 +131,26 @@ fn the_dpc_gate_looks_at_every_lock_of_every_driver_the_dpc_reaches() {
         assert!(!dispatch.contains(single), "{single} is only looked at for one driver");
     }
 }
+
+// A DPC lane has no way to ask root for a wake: a call other than a lane service stops the system.
+// A thread on another processor can wait for the lock that such a lane holds.
+#[test]
+fn a_lock_that_a_dpc_releases_wakes_its_waiters_after_the_dpc() {
+    let wait = native("hosted_driver_spin_wait.rs");
+    let body = |source: &str, name: &str| {
+        let rest = source.split(name).nth(1).unwrap_or_else(|| panic!("{name}")).to_owned();
+        rest[..rest.find("\n}\n").unwrap()].to_owned()
+    };
+    let wake = body(&wait, "fn wake(");
+    let lane = wake.find("hosted_irq_lane_context() }.is_some()").expect("a lane does not call root");
+    assert!(lane < wake.find("call_on4(").unwrap());
+    assert!(wake[lane..wake.find("call_on4(").unwrap()].contains("return;"));
+
+    let released = body(&wait, "fn wake_released(");
+    assert!(released.contains("row.observed"), "only a lock that changed wakes its waiters");
+    let drain = body(&native("hosted_irq_broker.rs"), "unsafe fn drain_dpcs(");
+    assert!(drain.rfind("dispatch_next_dpc(").unwrap() < drain.rfind("wake_released()").unwrap());
+    let launch = native("driver_launch.rs");
+    let interrupt = launch.split("hosted_irq_broker::dispatch_interrupt(connection);").nth(1).unwrap();
+    assert!(interrupt.trim_start().starts_with("hosted_driver_spin_wait::wake_released();"));
+}

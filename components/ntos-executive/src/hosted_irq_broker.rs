@@ -5034,6 +5034,7 @@ pub(super) unsafe fn drain_dpcs(owner: HostedDpcOwner) -> Result<u64, nt_status:
             HostedDpcRootDispatchOutcome::DeferredBusy => break,
         }
     }
+    hosted_driver_spin_wait::wake_released();
     Ok(delivered)
 }
 
