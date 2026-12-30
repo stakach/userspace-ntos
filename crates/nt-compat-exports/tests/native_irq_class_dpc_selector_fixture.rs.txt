@@ -47,7 +47,7 @@ impl Cursor {
 const DISPATCH: Cursor = Cursor { sequence: 21115, depth: 0 };
 const SERVICE: Cursor = Cursor { sequence: 212, depth: 0 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind { ClassServiceRequest, DmaGateWait, ProviderImport }
+enum Kind { ClassServiceRequest, ProviderImport }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Grant { owner_domain_id: u64, owner_domain_cookie: u64, grant_generation: u64 }
 const GRANT: Grant = Grant { owner_domain_id: 24, owner_domain_cookie: 37, grant_generation: 43 };
@@ -145,7 +145,7 @@ mod hosted_class_callback_thunk {
 struct ActiveLane { lane: HostedIrqLaneView, transaction: Transaction, parked_services: Vec<Cursor> }
 struct HostedIrqRootSession {
     lanes: Vec<ActiveLane>, call_frames: Vec<()>, pending_imports: Vec<()>, wall: Option<()>,
-    dma_gate_wait: Option<HostedIrqServiceStep>, deferred_class_step: Option<HostedIrqServiceStep>,
+    deferred_class_step: Option<HostedIrqServiceStep>,
     dpc_grant: Option<(LaneIdentity, Grant)>,
 }
 impl HostedIrqRootSession {
@@ -162,7 +162,7 @@ unsafe fn reset() {
     RETAINED_CLASS_DPCS = vec![RetainedClassDpcSession {
         session: HostedIrqRootSession { lanes: vec![ActiveLane { lane: LANE, transaction: TRANSACTION,
             parked_services: vec![SERVICE] }], call_frames: vec![], pending_imports: vec![], wall: None,
-            dma_gate_wait: None, deferred_class_step: Some(STEP), dpc_grant: Some((SOURCE, GRANT)) },
+            deferred_class_step: Some(STEP), dpc_grant: Some((SOURCE, GRANT)) },
         activation: ACTIVATION, dispatch: DISPATCH,
         continuation: nt_hosted_runtime::HostedIrqServiceContinuation::retain_no_effect(SERVICE, COMMAND, witness()).unwrap(),
     }];
