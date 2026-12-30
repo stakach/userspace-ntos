@@ -2,27 +2,31 @@
 ///
 /// A driver can call its provider while the provider's own lane is suspended inside a call to
 /// that driver: NDIS runs a miniport's interrupt handler, and the handler indicates its frames
-/// back to NDIS. The suspended parent still owns the bank, so such a call only borrows it.
+/// back to NDIS. The suspended parent cannot look at the bank until the nested call has ended,
+/// so the call may put its own device there if the parent's is put back before that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedIrqTargetBank<Device> {
     /// The call began the lane's transaction and prepares the bank for itself.
     Owned,
-    /// A suspended parent on the same lane holds the bank, with this device projected into it.
-    Borrowed { projected: Option<Device> },
+    /// A suspended parent on the same lane prepared the bank, and it serves this call as it is.
+    Borrowed,
+    /// The call prepares the bank for its own device. The parent had `replaced` there.
+    Lent { replaced: Option<Device> },
 }
 
 impl<Device: Copy + Eq> HostedIrqTargetBank<Device> {
-    pub fn is_owned(self) -> bool {
-        self == Self::Owned
+    /// The bank for a call about `device` that nests in a parent whose device is `held`.
+    pub fn nested(held: Option<Device>, device: Option<Device>) -> Self {
+        if device.is_none() || device == held {
+            Self::Borrowed
+        } else {
+            Self::Lent { replaced: held }
+        }
     }
 
-    /// Whether a call for `device` can run with the bank as it is. A borrowed bank is never
-    /// rewritten, so it serves only the device it already holds, or a call that needs none.
-    pub fn admits(self, device: Option<Device>) -> bool {
-        match self {
-            Self::Owned => true,
-            Self::Borrowed { projected } => device.is_none() || device == projected,
-        }
+    /// Whether the call writes its device into the bank before it enters.
+    pub fn is_prepared_by_call(self) -> bool {
+        self != Self::Borrowed
     }
 }
 
@@ -31,26 +35,21 @@ mod tests {
     use super::HostedIrqTargetBank as Bank;
 
     #[test]
-    fn an_owned_bank_serves_every_call() {
-        for device in [None, Some(7)] {
-            assert!(Bank::<u64>::Owned.admits(device));
+    fn a_nested_call_uses_the_bank_as_it_is_for_the_same_device_or_none() {
+        for (held, device) in [(Some(7), Some(7)), (Some(7), None), (None, None)] {
+            let bank = Bank::nested(held, device);
+            assert_eq!(bank, Bank::Borrowed);
+            assert!(!bank.is_prepared_by_call());
         }
-        assert!(Bank::<u64>::Owned.is_owned());
     }
 
     #[test]
-    fn a_borrowed_bank_serves_its_own_device_or_none() {
-        let bank = Bank::Borrowed { projected: Some(7) };
-        assert!(!bank.is_owned());
-        assert!(bank.admits(None));
-        assert!(bank.admits(Some(7)));
-        assert!(!bank.admits(Some(8)));
-    }
-
-    #[test]
-    fn a_borrowed_bank_without_a_device_serves_no_device() {
-        let bank = Bank::<u64>::Borrowed { projected: None };
-        assert!(bank.admits(None));
-        assert!(!bank.admits(Some(7)));
+    fn a_nested_call_for_another_device_remembers_what_it_replaced() {
+        for held in [None, Some(8)] {
+            let bank = Bank::nested(held, Some(7));
+            assert_eq!(bank, Bank::Lent { replaced: held });
+            assert!(bank.is_prepared_by_call());
+        }
+        assert!(Bank::<u64>::Owned.is_prepared_by_call());
     }
 }

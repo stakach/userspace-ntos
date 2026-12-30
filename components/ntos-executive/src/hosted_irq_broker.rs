@@ -1257,13 +1257,7 @@ impl HostedIrqRootSession {
             Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
         };
         let selected_target = self.lanes[target.lane_index].lane;
-        let target_bank = if target.owns_transaction {
-            self.lanes[target.lane_index].bank = resource_binding
-                .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
-            nt_hosted_runtime::HostedIrqTargetBank::Owned
-        } else {
-            nt_hosted_runtime::HostedIrqTargetBank::Borrowed { projected: self.lanes[target.lane_index].bank }
-        };
+        let target_bank = self.enter_target_bank(target, resource_binding);
         let resources = HostedIrqProviderExportResources {
             source_instance: source_lane.projection_instance, source_identity: source_lane.identity,
             source_shared: source_lane.shared_va,
@@ -1375,9 +1369,39 @@ impl HostedIrqRootSession {
         let target = row.target;
         if let Some(prepared) = row.prepared.take() { prepared.refuse_before_dispatch(status); }
         drop(row.contexts.take());
+        let resources = row.resources;
         // Refused target finish retains the exact transaction and authority lease.
+        self.return_target_bank(target, resources)?;
         self.finish_target_lane(target)?;
         self.pending_imports.pop();
+        Ok(())
+    }
+
+    /// The bank that a call about `binding` enters `target` with. The lane records the device.
+    unsafe fn enter_target_bank(
+        &mut self, target: HostedIrqPreparedTarget, binding: Option<HostedDeviceBinding>,
+    ) -> nt_hosted_runtime::HostedIrqTargetBank<HostedDeviceBinding> {
+        let device = binding.and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
+        let held = &mut self.lanes[target.lane_index].bank;
+        let bank = if target.owns_transaction {
+            nt_hosted_runtime::HostedIrqTargetBank::Owned
+        } else {
+            nt_hosted_runtime::HostedIrqTargetBank::nested(*held, device)
+        };
+        if bank.is_prepared_by_call() {
+            *held = device;
+        }
+        bank
+    }
+
+    /// Put back what the suspended parent had in its bank. An uncertain effect keeps the call.
+    unsafe fn return_target_bank(
+        &mut self, target: HostedIrqPreparedTarget, resources: HostedIrqProviderExportResources,
+    ) -> Result<(), nt_status::NtStatus> {
+        if let nt_hosted_runtime::HostedIrqTargetBank::Lent { replaced } = resources.target_bank {
+            project_device_into_irq_lane(replaced, resources.target_shared, resources.target_cnode)?;
+            self.lanes[target.lane_index].bank = replaced;
+        }
         Ok(())
     }
 
@@ -1479,8 +1503,10 @@ impl HostedIrqRootSession {
             Err(status) => fatal_service_result(status),
         };
         row.terminal = Some(result);
+        let resources = row.resources;
         drop(row.contexts.take());
         self.pop_call_frame(frame)?;
+        self.return_target_bank(target, resources)?;
         self.finish_target_lane(target)?;
         self.pending_imports.last_mut().expect("terminal import owner").target_finished = true;
         Ok(result)

@@ -34734,16 +34734,6 @@ unsafe fn prepare_hosted_provider_export_call(
                 }
                 None => None,
             };
-            // The depth-local marshal slot does not isolate the resource projection or port
-            // capabilities of a target's entered, suspended parent. A nested call runs with
-            // them as they are, so it can bring no other device.
-            if !resources.target_bank.admits(binding) {
-                trace_hosted_provider_export_rejection(
-                    &singleton.provider, provider_publication_cookie, provider_export_rva,
-                    STATUS_POSSIBLE_DEADLOCK, b"borrowed-bank",
-                );
-                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
-            }
             binding
         }
         None => current_hosted_device_dispatch_binding(dependent_index)
@@ -34830,7 +34820,7 @@ unsafe fn prepare_hosted_provider_export_call(
     } else {
         None
     };
-    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_owned());
+    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_prepared_by_call());
     if dependent_binding.is_none() && marshal_state.resource_projection_required {
         trace_hosted_provider_export_rejection(
             &singleton.provider,
