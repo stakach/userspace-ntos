@@ -17,14 +17,17 @@ struct Entry<K> {
 /// mutation and before transferring write authority to another provider. Snapshot/WAL sectors
 /// and writable file data do not belong in this cache.
 pub struct InstalledMetadataSectorCache<K: Copy + Eq, const N: usize> {
-    // Oldest to newest. Every slot before `len` is occupied.
+    /// Every slot before `len` is occupied. An entry keeps its slot until it is evicted.
     entries: [Option<Entry<K>>; N],
+    /// The occupied slots, least recently used first.
+    order: [u16; N],
     len: usize,
 }
 
 impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
     pub const fn new() -> Self {
-        Self { entries: [const { None }; N], len: 0 }
+        const { assert!(N <= 1 << 16, "a slot number must fit the order list") };
+        Self { entries: [const { None }; N], order: [0; N], len: 0 }
     }
 
     /// Drop all bytes before mount replacement or any possible installed-layer mutation.
@@ -41,9 +44,8 @@ impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
 
     /// Return only a copied sector from the caller-authenticated mounted route.
     pub fn lookup(&mut self, identity: K, sector: u32) -> Option<&[u8; 512]> {
-        let index = self.position(identity, sector)?;
-        self.promote(index);
-        self.entries[self.len - 1].as_ref().map(|entry| &entry.bytes)
+        let slot = self.used_now(identity, sector)?;
+        self.entries[slot].as_ref().map(|entry| &entry.bytes)
     }
 
     /// Return a copied sector; fetch exactly once on a miss. The caller's fetch closure must
@@ -66,37 +68,31 @@ impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
     /// Returns true only when a different sector was evicted to make room.
     pub fn publish(&mut self, identity: K, sector: u32, bytes: &[u8; 512]) -> bool {
         if N == 0 { return false; }
-        if let Some(index) = self.position(identity, sector) {
-            self.promote(index);
-            self.entries[self.len - 1].as_mut().unwrap().bytes.copy_from_slice(bytes);
+        if let Some(slot) = self.used_now(identity, sector) {
+            self.entries[slot].as_mut().unwrap().bytes.copy_from_slice(bytes);
             return false;
         }
         let evicted = self.len == N;
         if evicted {
-            for index in 0..self.len - 1 {
-                self.entries[index] = self.entries[index + 1].take();
-            }
+            self.order.rotate_left(1);
         } else {
+            self.order[self.len] = self.len as u16;
             self.len += 1;
         }
-        self.entries[self.len - 1] = Some(Entry { identity, sector, bytes: *bytes });
+        let slot = usize::from(self.order[self.len - 1]);
+        self.entries[slot] = Some(Entry { identity, sector, bytes: *bytes });
         evicted
     }
 
-    /// Newest first: look-ups come in runs over the same few sectors.
-    fn position(&self, identity: K, sector: u32) -> Option<usize> {
-        self.entries[..self.len].iter().rposition(|entry| {
-            entry.as_ref().is_some_and(|entry| entry.identity == identity && entry.sector == sector)
-        })
-    }
-
-    fn promote(&mut self, index: usize) {
-        if index + 1 == self.len { return; }
-        let entry = self.entries[index].take().expect("occupied metadata cache slot");
-        for slot in index..self.len - 1 {
-            self.entries[slot] = self.entries[slot + 1].take();
-        }
-        self.entries[self.len - 1] = Some(entry);
+    /// Find a sector's slot and make it the most recently used. The search starts with the
+    /// newest: look-ups come in runs over the same few sectors.
+    fn used_now(&mut self, identity: K, sector: u32) -> Option<usize> {
+        let position = self.order[..self.len].iter().rposition(|&slot| {
+            self.entries[usize::from(slot)].as_ref()
+                .is_some_and(|entry| entry.identity == identity && entry.sector == sector)
+        })?;
+        self.order[position..self.len].rotate_left(1);
+        Some(usize::from(self.order[self.len - 1]))
     }
 }
 
@@ -107,6 +103,49 @@ impl<K: Copy + Eq, const N: usize> Default for InstalledMetadataSectorCache<K, N
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_moves_no_sector_bytes() {
+        let mut cache = InstalledMetadataSectorCache::<u64, 8>::new();
+        for sector in 0..8 {
+            cache.publish(1, sector, &[sector as u8; 512]);
+        }
+        let place = |cache: &mut InstalledMetadataSectorCache<u64, 8>, sector| {
+            cache.lookup(1, sector).unwrap().as_ptr() as usize
+        };
+        let before: [usize; 8] = core::array::from_fn(|sector| place(&mut cache, sector as u32));
+        let after: [usize; 8] = core::array::from_fn(|n| place(&mut cache, (n as u32 * 3) % 8));
+        for n in 0..8 {
+            assert_eq!(after[n], before[(n * 3) % 8]);
+        }
+    }
+
+    #[test]
+    fn the_least_recently_used_sector_leaves_first() {
+        let mut cache = InstalledMetadataSectorCache::<u64, 8>::new();
+        let mut model = alloc::vec::Vec::<u32>::new();
+        let mut seed = 7u32;
+        for step in 0..4000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let sector = (seed >> 16) % 13;
+            let cached = model.iter().position(|&known| known == sector);
+            let expected = [sector as u8; 512];
+            assert_eq!(cache.lookup(1, sector), cached.map(|_| &expected), "step {step}");
+            if let Some(index) = cached {
+                model.remove(index);
+            } else {
+                assert_eq!(cache.publish(1, sector, &expected), model.len() == 8);
+                if model.len() == 8 {
+                    model.remove(0);
+                }
+            }
+            model.push(sector);
+            if step % 997 == 0 {
+                cache.invalidate();
+                model.clear();
+            }
+        }
+    }
 
     #[test]
     fn copied_metadata_requires_the_exact_mount_and_provider_generation() {
