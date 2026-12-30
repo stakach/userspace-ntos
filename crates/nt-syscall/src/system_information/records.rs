@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn classes_without_a_backing_fact_stay_invalid() {
-        for class in [16, 21, 23, 37, 0x47, 0x1000] {
+        for class in [21, 23, 37, 0x47, 0x1000] {
             assert_eq!(
                 query_plan(class, 0x1000).map(|plan| plan.kind),
                 Err(QueryError { status: STATUS_INVALID_INFO_CLASS, return_length: 0 })
@@ -217,6 +217,8 @@ mod tests {
                     | crate::system_information::SYSTEM_PROCESS_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_PROCESS_ID_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_HANDLE_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_NUMA_PROCESSOR_MAP_CLASS
                     | crate::system_information::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS

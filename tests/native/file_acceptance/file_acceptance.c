@@ -1734,6 +1734,52 @@ static void processor_time_case(void)
     ++completed;
 }
 
+/* An inheritable event of this process is in both lists of handles, under the type number that
+ * NtQueryObject gives, here and in its list of all types. */
+static void handle_list_case(void)
+{
+    static unsigned char list[0x100000];
+    static unsigned char types[0x2000];
+    uint64_t basic[6]; unsigned char type[0x100]; uint32_t need = 0, used = 0, at = 8, found = 0;
+    HANDLE event = 0; OBJECT_ATTRIBUTES oa = attributes(0, 0);
+    oa.Attributes = 2;
+    status("handle-list-basic", NtQueryInformationProcess(CURRENT_PROCESS, 0, basic, sizeof(basic), 0), SUCCESS);
+    status("handle-list-event", NtCreateEvent(&event, 0x00100002, &oa, 0, 0), SUCCESS);
+    status("handle-list-type", NtQueryObject(event, 2, type, sizeof(type), &used), SUCCESS);
+    status("handle-list-types", NtQueryObject(0, 3, types, sizeof(types), &used), SUCCESS);
+    for (uint32_t i = 0; i < field(types, 0, 4) && at + 0x68 <= used; ++i) {
+        const unsigned char *record = types + at;
+        found += record[0x5a] == type[0x5a] && field(record, 0, 2) == 10
+              && ((const uint16_t *)(record + 0x68))[0] == 'E' && ((const uint16_t *)(record + 0x68))[1] == 'v';
+        at = (at + 0x68 + (uint32_t)field(record, 2, 2) + 7) & ~7u;
+    }
+    eq("handle-list-types", "event", found, 1);
+
+    status("handle-list-length", NtQuerySystemInformation(16, 0, 0, &need), (NTSTATUS)0xc0000004u);
+    status("handle-list", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
+    eq("handle-list", "length", need > 8 && used == 8 + field(list, 0, 4) * 24, 1);
+    found = 0;
+    for (at = 8; at < used; at += 24)
+        found += field(list + at, 0, 2) == basic[4] && field(list + at, 6, 2) == (uint64_t)event
+              && list[at + 4] == type[0x5a] && list[at + 5] == 2 && field(list + at, 16, 4) == 0x00100002;
+    eq("handle-list", "event", found, 1);
+    status("handle-list-extended", NtQuerySystemInformation(64, list, sizeof(list), &used), SUCCESS);
+    eq("handle-list-extended", "length", used == 16 + field(list, 0, 8) * 40, 1);
+    found = 0;
+    for (at = 16; at < used; at += 40)
+        found += field(list + at, 8, 8) == basic[4] && field(list + at, 16, 8) == (uint64_t)event
+              && field(list + at, 30, 2) == type[0x5a] && field(list + at, 32, 4) == 2
+              && field(list + at, 24, 4) == 0x00100002;
+    eq("handle-list-extended", "event", found, 1);
+    (void)NtClose(event);
+    status("handle-list-closed", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
+    found = 0;
+    for (at = 8; at < used; at += 24)
+        found += field(list + at, 0, 2) == basic[4] && field(list + at, 6, 2) == (uint64_t)event;
+    eq("handle-list-closed", "gone", found, 0);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2288,8 +2334,9 @@ void NtProcessStartup(void *peb)
     process_list_case();
     processor_topology_case();
     processor_time_case();
+    handle_list_case();
     io_object_case();
-    eq("PASS", "cases", completed, 47);
+    eq("PASS", "cases", completed, 48);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -156,6 +156,8 @@ mod file_flush;
 
 #[path = "exec_process_list.rs"]
 mod process_list;
+#[path = "exec_handle_list.rs"]
+mod handle_list;
 #[path = "exec_processor_information.rs"]
 mod processor_information;
 
@@ -16605,67 +16607,6 @@ impl ExecNtHandler {
         0
     }
 
-    fn query_object_type_name(
-        &self,
-        object: nt_process::HandleObject,
-        namespace_kind: Option<u8>,
-    ) -> &'static [u8] {
-        match namespace_kind {
-            Some(0) => b"Directory",
-            Some(1) => b"SymbolicLink",
-            Some(2) => b"Event",
-            Some(3) => b"Semaphore",
-            Some(4) => b"Mutant",
-            Some(OBJ_KIND_TIMER) => b"Timer",
-            Some(OBJ_KIND_IO_COMPLETION) => b"IoCompletion",
-            _ => match object {
-                nt_process::HandleObject::Process(_) => b"Process",
-                nt_process::HandleObject::Thread(_) => b"Thread",
-                nt_process::HandleObject::Section(_) => b"Section",
-                nt_process::HandleObject::Event(_) => b"Event",
-                nt_process::HandleObject::File(_)
-                | nt_process::HandleObject::RoutedFile { .. }
-                | nt_process::HandleObject::DiskFile { .. }
-                | nt_process::HandleObject::OverlayFile(_) => b"File",
-                nt_process::HandleObject::IoCompletion(_) => b"IoCompletion",
-                nt_process::HandleObject::Reserve { kind, .. } => kind.type_name(),
-                nt_process::HandleObject::RegistryKey(_) => b"Key",
-                nt_process::HandleObject::ObjectDirectory(_) => b"Directory",
-                // The provider type's registered name is not yet projected for either.
-                nt_process::HandleObject::DynamicObject { .. }
-                | nt_process::HandleObject::UserObject(_) => b"Object",
-                nt_process::HandleObject::Token(_) | nt_process::HandleObject::TokenObject(_) => {
-                    b"Token"
-                }
-                nt_process::HandleObject::DebugObject(_) => b"DebugObject",
-                nt_process::HandleObject::Job(_) => b"Job",
-                nt_process::HandleObject::AlpcPort { .. } => b"ALPC Port",
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & SEMAPHORE_HANDLE_TAG_MASK == SEMAPHORE_HANDLE_TAG =>
-                {
-                    b"Semaphore"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & MUTANT_HANDLE_TAG_MASK == MUTANT_HANDLE_TAG =>
-                {
-                    b"Mutant"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & TIMER_HANDLE_TAG_MASK == TIMER_HANDLE_TAG =>
-                {
-                    b"Timer"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & OBJECT_NAMESPACE_HANDLE_TAG_MASK == SYMBOLIC_LINK_HANDLE_TAG =>
-                {
-                    b"SymbolicLink"
-                }
-                nt_process::HandleObject::KeyedEvent(_) => b"KeyedEvent",
-                nt_process::HandleObject::Opaque(_) => b"Object",
-            },
-        }
-    }
-
     fn query_object_namespace_index(
         &self,
         object: nt_process::HandleObject,
@@ -16932,47 +16873,6 @@ impl ExecNtHandler {
         n
     }
 
-    fn query_object_type_catalog() -> &'static [&'static [u8]] {
-        &[
-            b"Directory",
-            b"SymbolicLink",
-            b"Event",
-            b"Semaphore",
-            b"Mutant",
-            b"Timer",
-            b"Process",
-            b"Thread",
-            b"Section",
-            b"File",
-            b"IoCompletion",
-            b"Key",
-            b"Token",
-            b"DebugObject",
-            b"KeyedEvent",
-            b"UserApcReserve",
-            b"IoCompletionReserve",
-            b"Object",
-        ]
-    }
-
-    fn align_query_object_offset(value: usize) -> Option<usize> {
-        value.checked_add(7).map(|v| v & !7)
-    }
-
-    fn query_object_type_record_size(type_name: &[u8]) -> Option<usize> {
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
-        let bytes = type_name.len().checked_mul(2)?.checked_add(2)?;
-        Self::align_query_object_offset(OBJECT_TYPE_INFORMATION_SIZE.checked_add(bytes)?)
-    }
-
-    fn query_object_all_types_size() -> Option<usize> {
-        let mut size = Self::align_query_object_offset(4)?;
-        for type_name in Self::query_object_type_catalog() {
-            size = size.checked_add(Self::query_object_type_record_size(type_name)?)?;
-        }
-        Some(size)
-    }
-
     unsafe fn write_query_object_return_length(
         &mut self,
         memory: SyscallUserMemory,
@@ -16988,68 +16888,6 @@ impl ExecNtHandler {
         Ok(())
     }
 
-    unsafe fn write_query_object_type_record(
-        &mut self,
-        memory: SyscallUserMemory,
-        record_va: u64,
-        type_name: &[u8],
-        total_objects: u32,
-        total_handles: u32,
-    ) -> bool {
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
-        let type_bytes = type_name.len() * 2;
-        let Some(record_len) = Self::query_object_type_record_size(type_name) else {
-            return false;
-        };
-        let mut output = [0u8; 160];
-        if record_len > output.len() {
-            return false;
-        }
-        let string_va = record_va + OBJECT_TYPE_INFORMATION_SIZE as u64;
-        output[0..2].copy_from_slice(&(type_bytes as u16).to_le_bytes());
-        output[2..4].copy_from_slice(&((type_bytes + 2) as u16).to_le_bytes());
-        output[8..16].copy_from_slice(&string_va.to_le_bytes());
-        output[16..20].copy_from_slice(&total_objects.to_le_bytes());
-        output[20..24].copy_from_slice(&total_handles.to_le_bytes());
-        output[84..88].copy_from_slice(&0x001F_FFFFu32.to_le_bytes());
-        output[89] = 1; // MaintainHandleCount
-        Self::write_ascii_utf16le(type_name, &mut output[OBJECT_TYPE_INFORMATION_SIZE..]);
-        self.user_memory_write(memory, record_va, &output[..record_len])
-    }
-
-    unsafe fn write_query_object_all_types(
-        &mut self,
-        memory: SyscallUserMemory,
-        information: u64,
-    ) -> bool {
-        let type_names = Self::query_object_type_catalog();
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&(type_names.len() as u32).to_le_bytes());
-        if !self.user_memory_write(memory, information, &header) {
-            return false;
-        }
-        let mut offset = 8usize;
-        for type_name in type_names {
-            if !self.write_query_object_type_record(
-                memory,
-                information + offset as u64,
-                type_name,
-                0,
-                0,
-            ) {
-                return false;
-            }
-            let Some(record_len) = Self::query_object_type_record_size(type_name) else {
-                return false;
-            };
-            let Some(next) = offset.checked_add(record_len) else {
-                return false;
-            };
-            offset = next;
-        }
-        true
-    }
-
     pub(crate) unsafe fn nt_query_object_with_user_memory(
         &mut self,
         args: &[u64],
@@ -17059,7 +16897,6 @@ impl ExecNtHandler {
         const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
         const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
         const OBJECT_BASIC_INFORMATION_SIZE: usize = 56;
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
         const OBJECT_HANDLE_FLAG_INFORMATION_SIZE: usize = 2;
         use nt_object_manager::name_query;
 
@@ -17080,9 +16917,9 @@ impl ExecNtHandler {
             );
         }
         if class == 3 {
-            let Some(needed) = Self::query_object_all_types_size() else {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            };
+            let _transient = crate::allocator::enter_transient();
+            let types = nt_object_manager::type_catalog::all_types_information(information);
+            let needed = types.len();
             if self
                 .write_query_object_return_length(
                     memory,
@@ -17096,7 +16933,7 @@ impl ExecNtHandler {
             if length < needed || !self.user_memory_probe_output(memory, information, needed) {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if self.write_query_object_all_types(memory, information) {
+            if self.user_memory_write(memory, information, &types) {
                 return 0;
             }
             return STATUS_ACCESS_VIOLATION;
@@ -17108,7 +16945,7 @@ impl ExecNtHandler {
         };
         let namespace_kind =
             namespace_index.and_then(|index| self.obj_ns.get(index).map(|e| e.kind));
-        let type_name = self.query_object_type_name(object, namespace_kind);
+        let object_type = self.native_object_type(object, namespace_kind);
 
         match class {
             0 => {
@@ -17117,7 +16954,7 @@ impl ExecNtHandler {
                     .query_object_namespace_index(object, namespace_index)
                     .map(|index| self.query_object_namespace_path(index, &mut name_ascii))
                     .unwrap_or(0);
-                let type_info_len = (OBJECT_TYPE_INFORMATION_SIZE + type_name.len() * 2 + 2) as u32;
+                let type_info_len = object_type.information(0, 0, 0).len() as u32;
                 let name_info_len = name_query::basic_name_info_size(&name_ascii[..name_len]);
                 if self
                     .write_query_object_return_length(
@@ -17168,7 +17005,7 @@ impl ExecNtHandler {
                         target, information, length.min(u32::MAX as usize) as u32, return_length,
                     );
                 }
-                let name = match name_query::header_object_name(type_name, &name_ascii[..name_len])
+                let name = match name_query::header_object_name(object_type.name().as_bytes(), &name_ascii[..name_len])
                 {
                     Ok(name) => name,
                     Err(status) => return status.raw() as u32,
@@ -17200,8 +17037,9 @@ impl ExecNtHandler {
                 }
             }
             2 => {
-                let type_bytes = type_name.len() * 2;
-                let needed = OBJECT_TYPE_INFORMATION_SIZE + type_bytes + 2;
+                // One object and one handle: the totals are not counted by type.
+                let output = object_type.information(information, 1, 1);
+                let needed = output.len();
                 if self
                     .write_query_object_return_length(
                         memory,
@@ -17215,17 +17053,7 @@ impl ExecNtHandler {
                 if length < needed || !self.user_memory_probe_output(memory, information, needed) {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
-                let mut output = [0u8; OBJECT_TYPE_INFORMATION_SIZE + 64];
-                let string_va = information + OBJECT_TYPE_INFORMATION_SIZE as u64;
-                output[0..2].copy_from_slice(&(type_bytes as u16).to_le_bytes());
-                output[2..4].copy_from_slice(&((type_bytes + 2) as u16).to_le_bytes());
-                output[8..16].copy_from_slice(&string_va.to_le_bytes());
-                output[16..20].copy_from_slice(&1u32.to_le_bytes()); // TotalNumberOfObjects
-                output[20..24].copy_from_slice(&1u32.to_le_bytes()); // TotalNumberOfHandles
-                output[84..88].copy_from_slice(&0x001F_FFFFu32.to_le_bytes());
-                output[89] = 1; // MaintainHandleCount
-                Self::write_ascii_utf16le(type_name, &mut output[OBJECT_TYPE_INFORMATION_SIZE..]);
-                if self.user_memory_write(memory, information, &output[..needed]) {
+                if self.user_memory_write(memory, information, &output) {
                     0
                 } else {
                     STATUS_ACCESS_VIOLATION
@@ -34504,6 +34332,7 @@ impl ExecNtHandler {
                     SystemTimeAdjustmentInformation, SystemTimeOfDayInformation,
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
                     SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
+                    SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS, SYSTEM_HANDLE_INFORMATION_CLASS,
                     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, SYSTEM_NUMA_PROCESSOR_MAP_CLASS,
                     SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
                     SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS,
@@ -34570,6 +34399,11 @@ impl ExecNtHandler {
                     | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
                 {
                     return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if matches!(class, SYSTEM_HANDLE_INFORMATION_CLASS
+                    | SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS)
+                {
+                    return self.query_handle_list(class, buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS {
                     return self.query_processor_performance(buf, len, retlen_ptr);

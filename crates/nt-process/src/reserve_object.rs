@@ -27,13 +27,6 @@ impl ReserveKind {
             _ => None,
         }
     }
-
-    pub fn type_name(self) -> &'static [u8] {
-        match self {
-            Self::UserApc => b"UserApcReserve",
-            Self::IoCompletion => b"IoCompletionReserve",
-        }
-    }
 }
 
 impl ProcessManager {
