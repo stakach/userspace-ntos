@@ -330,12 +330,31 @@ fn a_letter_request_that_the_driver_keeps_is_followed_to_its_end() {
         bind_boot_volume();
         assert_eq!(hosted_drive_letter::redrive(), 1);
         assert_eq!(hosted_drive_letter::redrive(), 0, "the driver still has it");
+        assert!(!hosted_volume_mount::letters_assigned(true), "the first process waits for it");
         world(|world| world.completed = Some((MOUNT_MANAGER, Vec::new())));
         assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert!(!hosted_volume_mount::letters_assigned(true), "the other volumes have none yet");
         assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert!(hosted_volume_mount::letters_assigned(false), "whatever other drivers still do");
         assert_eq!(hosted_drive_letter::redrive(), 0);
     }
     world(|world| assert_eq!((world.sent_to.len(), world.acks), (3, 1)));
+}
+
+#[test]
+fn a_system_without_the_boot_volume_waits_for_its_boot_drivers_only() {
+    let _serial = start(vec![Send::Refuse(NtStatus::DEVICE_BUSY), Send::Return(gpt([9; 16]))]);
+    unsafe {
+        assert!(!hosted_volume_mount::letters_assigned(false), "a driver may still bring it");
+        assert!(hosted_volume_mount::letters_assigned(true));
+        arrive(12);
+        assert!(!hosted_volume_mount::letters_assigned(true), "this one may be it");
+        assert_eq!(hosted_volume_mount::redrive(), 0);
+        assert!(!hosted_volume_mount::letters_assigned(true));
+        assert_eq!(hosted_volume_mount::redrive(), 1);
+        assert!(hosted_volume_mount::letters_assigned(true), "it was another one");
+        assert!(!hosted_volume_mount::letters_assigned(false));
+    }
 }
 
 #[test]
@@ -344,7 +363,9 @@ fn a_system_without_a_mount_manager_keeps_the_letter_it_made() {
     unsafe {
         bind_boot_volume();
         world(|world| world.no_mount_manager = true);
+        assert!(!hosted_volume_mount::letters_assigned(true));
         assert_eq!(hosted_drive_letter::redrive(), 1);
+        assert!(hosted_volume_mount::letters_assigned(false));
         assert_eq!(hosted_drive_letter::redrive(), 0);
     }
     world(|world| assert_eq!(world.sent_to, [DeviceId(12)]));

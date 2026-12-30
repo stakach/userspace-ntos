@@ -34,6 +34,14 @@ pub(super) unsafe fn interface_enabled(
     Ok(())
 }
 
+/// Whether NT's drive letter assignment is over, which it is before the first user process runs.
+/// A boot volume that no boot driver brought gets no letter, and nobody waits for it.
+pub(super) unsafe fn letters_assigned(boot_drivers_settled: bool) -> bool {
+    hosted_drive_letter::assigned()
+        || (boot_drivers_settled && !hosted_drive_letter::pending()
+            && (*core::ptr::addr_of!(ARRIVALS)).is_empty())
+}
+
 /// Root boundary only. Returns how many arrivals moved on.
 pub(super) unsafe fn redrive() -> usize {
     if (*core::ptr::addr_of!(ARRIVALS)).is_empty() || RootRow::current().is_none() { return 0; }

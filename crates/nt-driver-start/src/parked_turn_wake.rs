@@ -85,6 +85,8 @@ pub enum WakeSource {
     PlainFileRestore,
     /// A kept backend dispatch whose provider's next Call is already held.
     KeptReceive,
+    /// The first user process can start.
+    FirstProcess,
     /// A time-gated nested runner's deadline is due.
     NestedRunner,
     /// The parked AddDevice's child at the cursor is ready to run.
@@ -113,6 +115,7 @@ impl WakeSource {
             Self::KeptPump => b"kept-pump",
             Self::PlainFileRestore => b"plain-file-restore",
             Self::KeptReceive => b"kept-receive",
+            Self::FirstProcess => b"first-process",
             Self::NestedRunner => b"nested-runner",
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
@@ -146,6 +149,8 @@ pub struct ReadyNow {
     pub plain_file_restore: Option<u64>,
     /// Kept backend dispatches ready to receive, keyed by their exact retained identity.
     pub kept_receive: Option<u64>,
+    /// The first user process waits for its start, and the system is ready for it (#1405).
+    pub first_process: Option<u64>,
 }
 
 impl ReadyNow {
@@ -159,6 +164,7 @@ impl ReadyNow {
         ps_exit_retry: None,
         plain_file_restore: None,
         kept_receive: None,
+        first_process: None,
     };
 
     /// The first kind of ready work, if any.
@@ -179,6 +185,8 @@ impl ReadyNow {
             Some(WakeSource::PlainFileRestore)
         } else if self.kept_receive.is_some() {
             Some(WakeSource::KeptReceive)
+        } else if self.first_process.is_some() {
+            Some(WakeSource::FirstProcess)
         } else {
             None
         }
@@ -382,6 +390,7 @@ pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> b
         || ready.ps_exit_retry.is_some()
         || ready.plain_file_restore.is_some()
         || ready.kept_receive.is_some()
+        || ready.first_process.is_some()
 }
 
 /// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake

@@ -1141,18 +1141,10 @@ static void drive_letter_case(void)
     target.bytes = (uint16_t)(device_units * 2);
     for (size_t i = 0; i != device_units; ++i) target.name[i] = object.name.Buffer[i];
     /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end.
-       NT assigns letters before it starts the first process. Here that can still be under way
-       (#1405), and the answer is the volume's own name until then. */
-    NTSTATUS queried;
-    for (unsigned attempt = 0;; ++attempt) {
-        fill(&paths, sizeof(paths), 0);
-        queried = NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
-                                        &target, 2 + target.bytes, &paths, sizeof(paths));
-        if (queried != SUCCESS || paths.text[0] != '\\' || attempt == 60) break;
-        int64_t half_second = -5000000;
-        (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
-    }
-    status("drive-letter-query", queried, SUCCESS);
+       NT assigns letters before it starts the first process, so the first answer has one. */
+    fill(&paths, sizeof(paths), 0);
+    status("drive-letter-query", NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
+           &target, 2 + target.bytes, &paths, sizeof(paths)), SUCCESS);
     eq("drive-letter-query", "list-bytes", paths.bytes, 8);
     eq("drive-letter-query", "information", iosb.Information, 12);
     eq("drive-letter-query", "letter", paths.text[0] >= 'A' && paths.text[0] <= 'Z', 1);

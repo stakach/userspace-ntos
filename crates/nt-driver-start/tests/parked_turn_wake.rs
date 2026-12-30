@@ -117,6 +117,14 @@ fn with_nothing_held_root_owned_settlement_work_consults_the_record() {
             ..ReadyNow::NONE
         }
     ));
+    // No process runs yet, so nothing else need ever wake the root (#1405).
+    assert!(wake_record_consulted(
+        None,
+        ReadyNow {
+            first_process: Some(0),
+            ..ReadyNow::NONE
+        }
+    ));
 }
 
 /// KVM 47825354837 (main): a parked AddDevice refused its parent restore on every pass. Without
@@ -363,7 +371,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
 }
 
 /// Every kind of work the root can run now, each alone with its identity.
-fn ready_now_states() -> [(ReadyNow, WakeSource); 8] {
+fn ready_now_states() -> [(ReadyNow, WakeSource); 9] {
     [
         (
             ReadyNow {
@@ -420,6 +428,13 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 8] {
                 ..ReadyNow::NONE
             },
             WakeSource::KeptReceive,
+        ),
+        (
+            ReadyNow {
+                first_process: Some(0),
+                ..ReadyNow::NONE
+            },
+            WakeSource::FirstProcess,
         ),
     ]
 }
@@ -487,6 +502,7 @@ fn ready_work_polls_once_per_identity() {
             ps_exit_retry: ready.ps_exit_retry.map(|identity| identity + 1),
             plain_file_restore: ready.plain_file_restore.map(|identity| identity + 1),
             kept_receive: ready.kept_receive.map(|identity| identity + 1),
+            first_process: ready.first_process.map(|identity| identity + 1),
         };
         assert_eq!(
             wake.before_receive(epochs, progressed),
