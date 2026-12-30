@@ -1321,6 +1321,7 @@ use nt_video_miniport::{
 use crate::ntoskrnl_shared::{
     s_ex_query_depth_slist, s_exp_interlocked_flush_slist, s_exp_interlocked_pop_entry_slist, s_exp_interlocked_push_entry_slist,
     s_initialize_slist_head,
+    copy_component_bytes, zero_component_bytes,
     s_memcmp, s_memcpy, s_memmove, s_memset, s_rtl_compare_memory, s_rtl_integer_to_unicode_string,
     s_rtl_downcase_unicode_char, s_rtl_init_unicode_string_ex, s_rtl_valid_sid,
     s_rtl_unicode_string_to_integer, s_rtl_upcase_unicode_char, s_strnicmp, s_stricmp, s_wcschr, s_wcsicmp,
@@ -2839,12 +2840,7 @@ unsafe fn pool_push_request_bytes(transfer_id: u64, src: u64, len: u64) -> bool 
     let mut copied = 0u64;
     while copied < len {
         let chunk = (len - copied).min(FSD_ARG_BYTES);
-        let mut index = 0u64;
-        while index < chunk {
-            let byte = read_volatile((src + copied + index) as *const u8);
-            write_volatile((arg + index) as *mut u8, byte);
-            index += 1;
-        }
+        core::ptr::copy((src + copied) as *const u8, arg as *mut u8, chunk as usize);
         let (_, status, _, _, _) = call_on4(
             (FSD_SERVICE_PUSH_IRP_OUTPUT_LABEL << 12) | 3,
             transfer_id,
@@ -13830,12 +13826,7 @@ pub(crate) unsafe fn retire_dma_alias_pt_if_empty(
 }
 
 unsafe fn dma_copy_bytes(dst: u64, src: u64, len: u64) {
-    let mut offset = 0u64;
-    while offset < len {
-        let byte = read_volatile((src + offset) as *const u8);
-        write_volatile((dst + offset) as *mut u8, byte);
-        offset += 1;
-    }
+    core::ptr::copy(src as *const u8, dst as *mut u8, len as usize);
 }
 
 unsafe fn dma_allocate_private_graph(
@@ -19109,23 +19100,6 @@ extern "win64" fn s_rtl_are_bits_clear(bm: u64, start: u32, count: u32) -> u8 {
 
 fn round_up4(value: usize) -> Option<usize> {
     value.checked_add(3).map(|v| v & !3)
-}
-
-unsafe fn zero_component_bytes(dst: u64, len: usize) {
-    let mut i = 0usize;
-    while i < len {
-        write_volatile((dst + i as u64) as *mut u8, 0);
-        i += 1;
-    }
-}
-
-unsafe fn copy_component_bytes(dst: u64, src: u64, len: usize) {
-    let mut i = 0usize;
-    while i < len {
-        let byte = read_volatile((src + i as u64) as *const u8);
-        write_volatile((dst + i as u64) as *mut u8, byte);
-        i += 1;
-    }
 }
 
 unsafe fn sid_len_from_ptr(sid: u64) -> Option<usize> {

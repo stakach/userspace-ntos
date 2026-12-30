@@ -862,15 +862,13 @@ pub(crate) unsafe fn spawn_pe_thread(
 /// bootstrap paths. NT allocation/query protection is tracked separately through
 /// [`image_rva_protection`].
 pub(crate) unsafe fn fill_image_page(pe: &nt_pe_loader::PeFile, rva: u32, dst: u64) -> u64 {
-    for j in 0..0x1000u64 {
-        core::ptr::write_volatile((dst + j) as *mut u8, 0);
-    }
+    let page = core::slice::from_raw_parts_mut(dst as *mut u8, 0x1000);
+    page.fill(0);
     let file = pe.bytes();
-    let put = |off: u32, avail: u32| {
-        for j in 0..avail.min(0x1000) as usize {
-            let b = file.get(off as usize + j).copied().unwrap_or(0);
-            core::ptr::write_volatile((dst + j as u64) as *mut u8, b);
-        }
+    let mut put = |off: u32, avail: u32| {
+        let source = file.get(off as usize..).unwrap_or_default();
+        let length = source.len().min(avail.min(0x1000) as usize);
+        page[..length].copy_from_slice(&source[..length]);
     };
     let soh = pe.headers().size_of_headers;
     let page_up = |n: u32| (n + 0xFFF) & !0xFFFu32;
