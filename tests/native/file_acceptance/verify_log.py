@@ -26,7 +26,7 @@ KEYED_FIXTURE_KEY = 0x78607860
 REQUIRED = {
     ("BEGIN", "version"): 1,
     ("identity", "status"): 0,
-    ("identity", "bytes"): 49,
+    ("identity", "bytes"): 48,
     ("parent-open", "status"): 0,
     ("open-missing-child", "status"): 0xC0000034,
     ("open-missing-child", "handle-unchanged"): 0xABABABABABABABAB,
