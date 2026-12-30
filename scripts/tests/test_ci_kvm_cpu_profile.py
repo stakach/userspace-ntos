@@ -169,6 +169,13 @@ class CpuProfileTests(unittest.TestCase):
         calls = {0x1016: (0x4000, 0x2000), 0x2005: 0x3000}
         self.assertEqual(chain(stack, calls), ["copy", "maintain", "_start"])
 
+    def test_an_argument_on_the_stack_does_not_make_an_older_call_the_outermost(self):
+        # `_start` called `copy`, whose return address stayed. Below it went an argument, the
+        # address of a local variable, and then the call of `maintain`.
+        stack = [0x1040, 0x1016, 0x1030, 0x1020, 8, 9, 0, 7, 0, 14]
+        calls = {0x1016: (0x2000,), 0x1020: (0x3000,)}
+        self.assertEqual(chain(stack, calls), ["maintain", "_start"])
+
     def test_the_stack_of_another_thread_has_no_chain(self):
         # A component's stack does not begin in `_start`, and its driver keeps no frame pointers.
         stack = [0x1010, 0x3007, 0, 0x2005]

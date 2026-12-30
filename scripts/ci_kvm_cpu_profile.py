@@ -134,7 +134,7 @@ def call_chain(pointer, stack, calls, name):
     pointers, so the frames in a component's stack do not lead to where its thread began.
     """
     end = pointer + 8 * len(stack)
-    inner, outermost = {}, None
+    inner, first = {}, []
     for at in range(len(stack) - 1):
         outer = stack[at]
         if outer % 8 or not (outer == 0 or pointer + 8 * at + 16 <= outer < end):
@@ -142,9 +142,11 @@ def call_chain(pointer, stack, calls, name):
         if stack[at + 1] not in calls:
             continue
         if name(stack[at + 1] - 1) == "_start":
-            outermost = at
+            first.append((outer or end, at))
         inner.setdefault(outer, []).append(at)
-    chain, at = [], outermost
+    # An argument that points to a local variable can pass for a saved frame. The frame of
+    # `_start` itself lies above its variables.
+    chain, at = [], max(first)[1] if first else None
     while at is not None:
         chain.append(stack[at + 1] - 1)  # it can be the first address after its function
         entered = calls[stack[at + 1]]
