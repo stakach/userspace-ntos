@@ -453,6 +453,9 @@ unsafe fn map_ready_neighbours(
     view: NativeImageViewDescriptor,
     fault: u64,
 ) -> u64 {
+    use nt_address_space::image_fault_cluster::{
+        image_fault_cluster, untouched_image_page_protection,
+    };
     let Ok(_borrow) = Borrow::acquire() else { return 0; };
     // With a hard limit every page takes the place of one that was used.
     if (&*core::ptr::addr_of!(PROCESS_WORKING_SETS)).limits(view.pi as u64)
@@ -460,11 +463,8 @@ unsafe fn map_ready_neighbours(
     {
         return 0;
     }
-    let Some(region) = process_committed_mapping_basic_information(view.pi as u64, fault)
-        .filter(|region| region.allocation_base == view.base)
-    else { return 0; };
     let mut mapped = 0;
-    for page in nt_address_space::image_fault_cluster::image_fault_cluster(fault, &region)
+    for page in image_fault_cluster(fault, view.base, view.size)
         .step_by(nt_address_space::PAGE_SIZE as usize)
     {
         let resident = (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY))
@@ -478,8 +478,10 @@ unsafe fn map_ready_neighbours(
         let source = view.section_offset.checked_add(page - view.base)
             .and_then(|rva| u32::try_from(rva).ok())
             .and_then(|rva| ready_source_frame(view.view.area(), rva).ok());
-        let Some(source) = source else { continue; };
-        let target = ViewPage { view, page, protection: region.protect };
+        let protection = process_committed_mapping_basic_information(view.pi as u64, page)
+            .and_then(|info| untouched_image_page_protection(view.base, &info));
+        let (Some(source), Some(protection)) = (source, protection) else { continue; };
+        let target = ViewPage { view, page, protection };
         if install_view_page(handler, target, source, &mut "neighbour").is_err() {
             break;
         }
