@@ -506,8 +506,8 @@ fn trace_add_device_admission_refusal(id: u64, irp: IrpId, major: u8) {
 /// Advanced when a worker lane frees or a never-admitted queue head retires (#427).
 static LANE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// A worker claim ended, so that lane may now admit a queued IRP. A lane returning to Idle
-/// advances the lanes' own idle epoch.
+/// A worker claim ended, so that lane may now admit a queued IRP; or a transfer gave back its part
+/// of the DMA window. A lane returning to Idle advances the lanes' own idle epoch.
 pub(super) fn lane_freed(instance_index: usize, domain: HostedDomainIdentity) {
     let table = unsafe { driver_instances_mut() };
     let Some(inst) = table.get_mut(instance_index)

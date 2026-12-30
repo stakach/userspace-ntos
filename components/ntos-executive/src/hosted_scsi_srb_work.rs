@@ -231,6 +231,7 @@ fn capture_status(error: hosted_scsi_srb_capture::CaptureError) -> i32 {
         CaptureError::InvalidCaller | CaptureError::InvalidSource => INVALID_HANDLE,
         CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
         CaptureError::InvalidSrb => INVALID_PARAMETER,
+        CaptureError::PoolBusy => DEVICE_BUSY,
     }
 }
 
@@ -699,6 +700,27 @@ impl Work {
         self.trace_terminal();
     }
 
+    /// No provider got the request. Its class driver still completes it as one the port driver
+    /// failed, and looks for the reason in the SRB. `false` asks for another turn.
+    unsafe fn fail_unentered_source(&mut self, status: i32) -> bool {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        if matches!(
+            self.source.write_error_completion(status),
+            Err(hosted_scsi_srb_capture::CaptureError::PoolBusy)
+        ) {
+            return false;
+        }
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            print_str(b"[scsi-failure] refused before the port driver n/status=");
+            print_u64(n);
+            print_str(b"/");
+            print_hex(status as u32);
+            print_str(b"\n");
+        }
+        true
+    }
+
     unsafe fn poll_provider(&mut self) {
         let Some(irp) = self.canonical_irp else {
             return;
@@ -950,6 +972,8 @@ impl Work {
             self.source_published = true;
             trace_scsi_progress(5, &self.source, self.provider_irp, status,
                 self.terminal_information, 0);
+        } else if !self.fail_unentered_source(status) {
+            return false;
         }
         self.reply_entered = true;
         let disposition = if self.source_published {

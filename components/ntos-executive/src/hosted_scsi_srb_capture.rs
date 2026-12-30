@@ -52,6 +52,8 @@ pub(super) enum CaptureError {
     InvalidSource,
     InvalidTarget,
     InvalidSrb,
+    /// Another holder of the source's pool lock is at work; the same call can succeed later.
+    PoolBusy,
 }
 
 #[must_use = "retain through provider terminal, ACK and source-local completion"]
@@ -157,7 +159,7 @@ impl CapturedSourceScsi {
         project_claim_source_alias(&mut merged, claim_result, self.source_pdo_alias)
             .map_err(|_| CaptureError::InvalidSrb)?;
         let inst = instance(self.instance_index).ok_or(CaptureError::InvalidSource)?;
-        let memory = SourcePoolMemory::new(inst).ok_or(CaptureError::InvalidSource)?;
+        let memory = SourcePoolMemory::new(inst).ok_or(CaptureError::PoolBusy)?;
         let sense_address = match self.children.sense {
             Some(identity @ nt_io_manager::source_irp_auxiliary::SourceMemoryIdentity::Pool {
                 component_address, ..
@@ -234,11 +236,12 @@ impl CapturedSourceScsi {
         }
     }
 
-    /// A malformed provider terminal is projected as an explicit failed SRB
-    /// and IRP status. No provider bytes or pointers enter the source domain.
+    /// A malformed provider terminal, or a request that no provider got, is projected as an
+    /// explicit failed SRB and IRP status. No provider bytes or pointers enter the source domain.
     pub(super) unsafe fn write_error_completion(&self, status: i32) -> Result<(), CaptureError> {
         let failed = failed_legacy_srb(
             &self.srb, self.data.len(), self.sense.as_ref().map_or(0, Vec::len),
+            status,
         ).map_err(|_| CaptureError::InvalidSrb)?;
         self.write_completion(
             &failed, &self.data, self.sense.as_deref().unwrap_or(&[]), false, status,

@@ -64577,7 +64577,8 @@ fn hosted_dma_status(error: DmaError) -> nt_status::NtStatus {
             nt_status::NtStatus::INVALID_DEVICE_REQUEST
         }
         DmaError::AdapterConflict => nt_status::NtStatus::CONFLICTING_ADDRESSES,
-        DmaError::AdapterBusy => nt_status::NtStatus::DEVICE_BUSY,
+        DmaError::AdapterBusy | DmaError::WindowBusy => nt_status::NtStatus::DEVICE_BUSY,
+        DmaError::WindowExhausted => nt_status::NtStatus::INSUFFICIENT_RESOURCES,
         DmaError::Quarantined => nt_status::NtStatus::DEVICE_NOT_READY,
     }
 }
@@ -82419,9 +82420,12 @@ impl FileIrpPumpContinuation {
     drop(active_dispatch);
     if major == FSD_DISPATCH_ACK_COMPLETION
         && pr.completed && !guarded_abort && pr.status == STATUS_SUCCESS
-        && hosted_scsi_dma_reservation::release_after_ack(canonical_irp_id).is_err()
     {
-        hosted_scsi_dma_reservation::quarantine(canonical_irp_id);
+        match (hosted_scsi_dma_reservation::release(canonical_irp_id), instance_domain_identity(d)) {
+            (Ok(true), Some(domain)) => hosted_file_owners::lane_freed(dispatch_index, domain),
+            (Ok(_), _) => {}
+            (Err(_), _) => hosted_scsi_dma_reservation::quarantine(canonical_irp_id),
+        }
     }
     if trace_dispatch {
         print_str(b"[fsd-svc] EXIT inst=");

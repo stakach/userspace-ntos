@@ -87,16 +87,18 @@ pub(super) unsafe fn for_source(
     found
 }
 
-pub(super) unsafe fn release_after_ack(irp_id: u64) -> Result<(), nt_status::NtStatus> {
+/// Give the slice of a transfer back. `true` says that there was one, so that a transfer which
+/// waits for room may try again.
+pub(super) unsafe fn release(irp_id: u64) -> Result<bool, nt_status::NtStatus> {
     let Some(index) = reservations().iter().position(|row| row.irp_id == irp_id) else {
-        return Ok(());
+        return Ok(false);
     };
     let row = reservations()[index];
     hosted_dma_manager_mut().release_coherent_reservation(
         row.owner, row.window, row.reservation_id,
     ).map_err(hosted_dma_status)?;
     reservations().swap_remove(index);
-    Ok(())
+    Ok(true)
 }
 
 pub(super) unsafe fn quarantine(irp_id: u64) {
@@ -227,6 +229,7 @@ unsafe fn controller_for_scsi_child(
 
 /// Reserve one non-overlapping grant slice under root ownership before a native SCSI entry.
 /// The returned identity must be retained through provider completion and canonical ACK.
+/// `DEVICE_BUSY` is a wait for the slice of another transfer; its acknowledgement ends the wait.
 pub(super) unsafe fn reserve_scsi_dma_data(
     request: &IrpDispatchRequest,
     provider_pdo: u64,
@@ -246,40 +249,50 @@ pub(super) unsafe fn reserve_scsi_dma_data(
         owner, window, controller.grant_logical,
         controller.grant_length, controller.broker_va,
     ).map_err(hosted_dma_status)?;
-    let mut offset = 0u64;
-    loop {
-        let aligned = align_up(offset, HOSTED_DMA_COMMON_ALIGNMENT)
-            .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-        if aligned > controller.grant_length
-            || length > controller.grant_length - aligned
-        { return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES); }
-        let provider_va = controller.grant_va.checked_add(aligned)
-            .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-        let broker_va = controller.broker_va.checked_add(aligned)
-            .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-        let logical = controller.grant_logical.checked_add(aligned)
-            .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-        match hosted_dma_manager_mut().register_coherent_reservation_at(
-            owner, window, logical, length, broker_va,
-        ) {
-            Ok(reservation) => return Ok(HostedScsiDmaReservation {
-                irp_id: request.irp_id,
-                controller_device_id: binding.device_id,
-                child_pdo: request.device_id,
-                relation_generation: request.scsi_relation_generation,
-                owner, window, reservation_id: reservation.reservation_id,
-                provider_va, broker_va, logical, length,
-                provider_domain: HostedDomainIdentity {
-                    domain_id: nt_io_manager::HostedDomainId(request.target_domain_id),
-                    cookie: request.target_domain_cookie,
-                },
-                provider_pdo,
-            }),
-            Err(DmaError::LogicalViolation) => {
-                offset = aligned.checked_add(HOSTED_DMA_COMMON_ALIGNMENT)
-                    .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-            }
-            Err(error) => return Err(hosted_dma_status(error)),
+    let slice = match hosted_dma_manager_mut().reserve_coherent_slice(
+        owner, window, length, HOSTED_DMA_COMMON_ALIGNMENT,
+    ) {
+        Ok(slice) => slice,
+        Err(error) => {
+            trace_no_slice(error, length, controller.grant_length);
+            return Err(hosted_dma_status(error));
         }
+    };
+    let offset = slice.logical_base - controller.grant_logical;
+    Ok(HostedScsiDmaReservation {
+        irp_id: request.irp_id,
+        controller_device_id: binding.device_id,
+        child_pdo: request.device_id,
+        relation_generation: request.scsi_relation_generation,
+        owner, window, reservation_id: slice.reservation_id,
+        provider_va: controller.grant_va + offset,
+        broker_va: controller.broker_va + offset,
+        logical: slice.logical_base, length,
+        provider_domain: HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(request.target_domain_id),
+            cookie: request.target_domain_cookie,
+        },
+        provider_pdo,
+    })
+}
+
+unsafe fn trace_no_slice(error: DmaError, length: u64, window: u64) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    print_str(b"[scsi-dma-window] ");
+    print_str(match error {
+        DmaError::WindowBusy => b"busy".as_slice(),
+        DmaError::WindowExhausted => b"exhausted",
+        _ => b"refused",
+    });
+    print_str(b" n/length/window/transfers/held=");
+    let held = reservations().iter().map(|row| row.length).sum();
+    for (index, value) in [n, length, window, reservations().len() as u64, held]
+        .into_iter().enumerate()
+    {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
     }
+    print_str(b"\n");
 }
