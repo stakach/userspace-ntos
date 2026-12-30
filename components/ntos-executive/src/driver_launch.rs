@@ -35391,6 +35391,30 @@ unsafe fn prepare_hosted_provider_export_call(
         // These fields live only within one driver service, and the suspended parent is in a
         // provider call. Everything else in the bank is still the parent's.
         clear_provider_dma_request_state(provider_shared);
+    } else if irq_resources.is_some() {
+        // The lane's bank comes from the device's canonical record: the caller's own page has no
+        // DMA records. Without a device the lane loses what an earlier call left in it.
+        if let Err(status) = project_device_into_irq_lane(
+            dependent_binding, provider_shared, provider_cnode,
+        ) {
+            trace_hosted_provider_export_rejection(
+                &singleton.provider, provider_publication_cookie, provider_export_rva,
+                status.raw(), b"resource",
+            );
+            abort_provider_export_marshal_before_dispatch(&marshal_state);
+            if dependent_binding.is_none()
+                || hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
+                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
+                })
+            {
+                // A provider child has not entered, but a failed native port-cap
+                // delete/copy may still own the exact target CNode. Preserve the
+                // broker's target transaction and authority lease until reconciled.
+                return Err(ProviderExportService::Fenced);
+            }
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status.raw())));
+        }
+        clear_provider_dma_request_state(provider_shared);
     } else if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
             binding,
@@ -35406,35 +35430,8 @@ unsafe fn prepare_hosted_provider_export_call(
                 b"resource",
             );
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            if irq_resources.is_some()
-                && hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
-                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
-                })
-            {
-                // A provider child has not entered, but a failed native port-cap
-                // delete/copy may still own the exact target CNode. Preserve the
-                // broker's target transaction and authority lease until reconciled.
-                return Err(ProviderExportService::Fenced);
-            }
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
-    } else if irq_resources.is_some() {
-        // A new private transaction can reuse the lane from an earlier resource-bearing
-        // call. Clear its physical port caps and previous device fields before entry.
-        // The earlier projection's canonical allocation/graph leases remain owned.
-        if let Err(status) = prepare_hosted_dpc_resource_projection(
-            None, singleton.instance, provider_shared, provider_cnode,
-        ) {
-            trace_hosted_provider_export_rejection(
-                &singleton.provider, provider_publication_cookie, provider_export_rva,
-                status.raw(), b"resource-clear",
-            );
-            abort_provider_export_marshal_before_dispatch(&marshal_state);
-            // The CNode ledger may own an uncertain delete. Retain the exact IRQ
-            // session and its target transaction; no normal service Reply is safe.
-            return Err(ProviderExportService::Fenced);
-        }
-        clear_provider_dma_request_state(provider_shared);
     }
     let image_frames = if provider_inst.image_frames == 0 {
         singleton.image_frames

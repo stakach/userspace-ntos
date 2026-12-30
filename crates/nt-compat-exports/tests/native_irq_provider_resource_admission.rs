@@ -110,8 +110,12 @@ unsafe fn provider_dma_allocation_records_valid(_: HostedDeviceBinding, _: u64) 
 unsafe fn hosted_dpc_binding_for_resource(_: HostedDpcResourceIdentity, _: usize) -> Option<HostedDeviceBinding> {
     panic!("resource-free import must not resolve a DPC device")
 }
-unsafe fn restore_hosted_device_resource_state(_: HostedDeviceBinding, _: u64, _: u64, _: bool) -> Result<(), Status> {
-    panic!("resource-free import must not restore a device")
+static mut RESTORES: usize = 0;
+/// The device's canonical record. The page of an interrupt lane has no DMA records to read.
+unsafe fn restore_hosted_device_resource_state(binding: HostedDeviceBinding, shared: u64, cnode: u64, _: bool) -> Result<(), Status> {
+    assert_eq!((binding, shared, cnode), (RESOURCE_BINDING, 0x4000, 5));
+    RESTORES += 1;
+    Ok(())
 }
 unsafe fn clear_hosted_io_port_caps(cnode: u64) -> Result<(), Status> {
     assert_eq!(cnode, 5); CLEAR_ATTEMPTS += 1;
@@ -177,7 +181,7 @@ unsafe fn trace_hosted_provider_export_rejection(_: &u32, _: u64, _: u64, _: i32
 unsafe fn abort_provider_export_marshal_before_dispatch(_: &MarshalState) { ABORTS += 1; }
 unsafe fn reset(canonical: Option<HostedDeviceBinding>, row: bool, ambient: Option<HostedDeviceBinding>) {
     CANONICAL = canonical; RESOURCE_ROW = row; AMBIENT = ambient;
-    PREPARES = 0; GUARDS = 0; PROJECTS = 0; ABORTS = 0; REJECTED = 0;
+    PREPARES = 0; GUARDS = 0; PROJECTS = 0; RESTORES = 0; ABORTS = 0; REJECTED = 0;
     CLEAR_FAILS = false; CLEAR_ATTEMPTS = 0; ADDRESS_CLEARS = 0; WRITES = 0; DMA_FIELDS_CLEARED = 0;
 }
 unsafe fn counts() -> (usize, usize, usize, usize) { (PREPARES, GUARDS, PROJECTS, ABORTS) }
@@ -216,7 +220,8 @@ fn nested_call_brings_its_device_into_a_bank_without_one() {
     unsafe {
         reset(Some(RESOURCE_BINDING), true, None);
         assert_eq!(prepare(irq(Some(RESOURCE_BINDING), false), false), Ok(()));
-        assert_eq!(counts(), (1, 2, 1, 0));
+        assert_eq!(counts(), (1, 2, 0, 0));
+        assert_eq!(RESTORES, 1);
     }
 }
 #[test]
@@ -247,7 +252,8 @@ fn nested_call_for_another_device_replaces_the_parents() {
         let other = HostedDeviceBinding { device_id: 8, ..RESOURCE_BINDING };
         reset(Some(RESOURCE_BINDING), true, None);
         assert_eq!(prepare(nested(Some(RESOURCE_BINDING), other), false), Ok(()));
-        assert_eq!(counts(), (1, 2, 1, 0));
+        assert_eq!(counts(), (1, 2, 0, 0));
+        assert_eq!(RESTORES, 1);
         assert_eq!(REJECTED, 0);
     }
 }
@@ -281,8 +287,9 @@ fn fresh_exact_resource_bank_preserves_projection() {
     unsafe {
         reset(Some(RESOURCE_BINDING), true, None);
         assert_eq!(prepare(irq(Some(RESOURCE_BINDING), true), true), Ok(()));
-        assert_eq!(counts(), (1, 2, 1, 0));
-        assert_eq!(clear_counts(), (0, 0, 0));
+        assert_eq!(counts(), (1, 2, 0, 0));
+        assert_eq!(RESTORES, 1);
+        assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
     }
 }
 #[test]
