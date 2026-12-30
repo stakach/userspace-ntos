@@ -74,6 +74,8 @@ mod hosted_ndis6_lists;
 mod hosted_packet_dma;
 #[path = "hosted_driver_provider_callback.rs"]
 mod hosted_driver_provider_callback;
+#[path = "hosted_port_string_io.rs"]
+pub(crate) mod hosted_port_string_io;
 #[path = "hosted_driver_receive.rs"]
 mod hosted_driver_receive;
 #[path = "hosted_provider_call_frame.rs"]
@@ -94,6 +96,10 @@ mod hosted_wmi_reginfo;
 mod hosted_wmi_event;
 #[path = "hosted_driver_ndis_memory.rs"]
 mod hosted_driver_ndis_memory;
+#[path = "hosted_driver_ndis_interrupt.rs"]
+mod hosted_driver_ndis_interrupt;
+#[path = "hosted_ndis_shutdown.rs"]
+mod hosted_ndis_shutdown;
 #[path = "hosted_driver_net_buffers.rs"]
 mod hosted_driver_net_buffers;
 #[path = "hosted_driver_wmi.rs"]
@@ -1903,6 +1909,7 @@ const HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM: u8 = 4;
 const HOSTED_PROVIDER_CALLBACK_KIND_DXG: u8 = 5;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT: u8 = 6;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT: u8 = 7;
+const HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN: u8 = 8;
 const NDIS_MINIPORT_TIMER_DPC_OFFSET_X64: u64 = 0x40;
 const NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64: u64 = 0x80;
 const NDIS_WORK_ITEM_CONTEXT_OFFSET_X64: u64 = 0x00;
@@ -2225,6 +2232,10 @@ const HOSTED_INTERRUPT_OP_CONNECT: u64 = 1;
 const HOSTED_INTERRUPT_OP_DISCONNECT: u64 = 2;
 const HOSTED_INTERRUPT_OP_ACQUIRE_LOCK: u64 = 3;
 const HOSTED_INTERRUPT_OP_RELEASE_LOCK: u64 = 4;
+/// The same for the interrupt a library connected for this driver, named by the driver's
+/// `NDIS_MINIPORT_INTERRUPT`.
+const HOSTED_INTERRUPT_OP_ACQUIRE_LIBRARY_LOCK: u64 = 5;
+const HOSTED_INTERRUPT_OP_RELEASE_LIBRARY_LOCK: u64 = 6;
 const HOSTED_MDL_OP_BUILD_NONPAGED: u64 = 2;
 const HOSTED_MDL_OP_BIND_PARTIAL: u64 = 3;
 const HOSTED_MDL_OP_UNLOCK: u64 = 4;
@@ -18831,25 +18842,38 @@ extern "win64" fn s_ke_acquire_interrupt_spin_lock(interrupt: u64) -> u8 {
             );
             state.store(HOSTED_KINTERRUPT_ACQUIRE_LANE, Ordering::Release);
         } else {
-            let (_, status, _, _, _) = call_on4(
-                (FSD_SERVICE_INTERRUPT_LABEL << 12) | 3,
-                HOSTED_INTERRUPT_OP_ACQUIRE_LOCK,
-                interrupt,
-                old_irql as u64,
-                0,
-            );
-            let status = status as u32 as i32;
-            if status != STATUS_SUCCESS {
-                hosted_lower_irql(old_irql);
-                hosted_interrupt_lock_fault(
-                    HOSTED_INTERRUPT_OP_ACQUIRE_LOCK,
-                    interrupt,
-                    status as u32 as u64,
-                );
-            }
+            take_interrupt_lock_for_thread(HOSTED_INTERRUPT_OP_ACQUIRE_LOCK, interrupt, old_irql);
         }
         old_irql
     }
+}
+
+/// Have root give this thread the lock of `interrupt`, waiting for it when another holds it. Root
+/// starts no interrupt routine of that lock while the thread has it. It counts as a spin lock as
+/// well: a DPC that needs the lock could not wait for a thread that has to finish first (#1444).
+fn take_interrupt_lock_for_thread(operation: u64, interrupt: u64, old_irql: u8) {
+    hosted_driver_spin_wait::note_acquired();
+    let (_, status, _, _, _) = unsafe {
+        call_on4((FSD_SERVICE_INTERRUPT_LABEL << 12) | 3, operation, interrupt, old_irql.into(), 0)
+    };
+    let status = status as u32 as i32;
+    if status != STATUS_SUCCESS {
+        unsafe {
+            hosted_lower_irql(old_irql);
+            hosted_interrupt_lock_fault(operation, interrupt, status as u32 as u64);
+        }
+    }
+}
+
+fn give_interrupt_lock_for_thread(operation: u64, interrupt: u64, old_irql: u8) {
+    let (_, status, _, _, _) = unsafe {
+        call_on4((FSD_SERVICE_INTERRUPT_LABEL << 12) | 3, operation, interrupt, old_irql.into(), 0)
+    };
+    let status = status as u32 as i32;
+    if status != STATUS_SUCCESS {
+        unsafe { hosted_interrupt_lock_fault(operation, interrupt, status as u32 as u64) };
+    }
+    hosted_driver_spin_wait::note_released(interrupt);
 }
 
 /// `VOID KeReleaseInterruptSpinLock(PKINTERRUPT, KIRQL)`.
@@ -18912,21 +18936,7 @@ extern "win64" fn s_ke_release_interrupt_spin_lock(interrupt: u64, old_irql: u8)
             );
             state.store(HOSTED_KINTERRUPT_ACQUIRE_IDLE, Ordering::Release);
         } else {
-            let (_, status, _, _, _) = call_on4(
-                (FSD_SERVICE_INTERRUPT_LABEL << 12) | 3,
-                HOSTED_INTERRUPT_OP_RELEASE_LOCK,
-                interrupt,
-                old_irql as u64,
-                0,
-            );
-            let status = status as u32 as i32;
-            if status != STATUS_SUCCESS {
-                hosted_interrupt_lock_fault(
-                    HOSTED_INTERRUPT_OP_RELEASE_LOCK,
-                    interrupt,
-                    status as u32 as u64,
-                );
-            }
+            give_interrupt_lock_for_thread(HOSTED_INTERRUPT_OP_RELEASE_LOCK, interrupt, old_irql);
         }
         hosted_lower_irql(old_irql);
     }
@@ -22925,6 +22935,7 @@ const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_MINIPORT: u8 = 1;
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_PROTOCOL: u8 = 2;
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_DXG: u8 = 3;
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS6_INTERRUPT: u8 = 4;
+const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS_SHUTDOWN: u8 = 5;
 
 struct HostedProviderCallbackParent {
     present: bool,
@@ -23911,6 +23922,7 @@ fn print_hosted_provider_callback_kind_name(kind: u8) {
         HOSTED_PROVIDER_CALLBACK_KIND_DXG => print_str(b"dxg"),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT => print_str(b"ndis6-miniport"),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => print_str(b"ndis6-interrupt"),
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN => print_str(b"ndis-shutdown"),
         _ => print_str(b"unknown"),
     }
 }
@@ -24649,6 +24661,7 @@ unsafe fn reserve_hosted_provider_callback_parent(
             | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_PROTOCOL
             | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_DXG
             | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS6_INTERRUPT
+            | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS_SHUTDOWN
     ) {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -33012,6 +33025,8 @@ unsafe fn prepare_provider_export_marshal(
                     HostedProviderExportSideEffect::NdisMiniportRegistration
                         | HostedProviderExportSideEffect::NdisTerminateWrapper
                         | HostedProviderExportSideEffect::NdisProtocolDeregistration
+                        | HostedProviderExportSideEffect::NdisShutdownRegistration
+                        | HostedProviderExportSideEffect::NdisShutdownDeregistration
                         | HostedProviderExportSideEffect::Ndis6(
                             Ndis6Effect::DriverDeregistration
                                 | Ndis6Effect::InterruptDeregistration)
@@ -33426,6 +33441,16 @@ unsafe fn prepare_provider_export_marshal(
                     arg,
                 )?
             }
+            HostedProviderArgumentMarshal::CallerInShutdownHandler { context_arg } => {
+                hosted_ndis_shutdown::prepare(
+                    &mut state,
+                    provider_instance,
+                    dependent_index,
+                    args[0],
+                    args[usize::from(context_arg)],
+                    arg,
+                )?
+            }
             HostedProviderArgumentMarshal::CallerInOutNdisWorkItem => {
                 let Some(provider_inst) = instance(provider_instance) else {
                     return Err(STATUS_DEVICE_NOT_READY);
@@ -33656,7 +33681,8 @@ unsafe fn complete_provider_export_marshal(
                     .map_or(0, |route| route.provider_driver_object);
                 (success && handle != 0, handle)
             }
-            HostedProviderExportSideEffect::NdisMiniportRegistration => (
+            HostedProviderExportSideEffect::NdisMiniportRegistration
+            | HostedProviderExportSideEffect::NdisShutdownRegistration => (
                 success && state.callback_parent_input_provider_handle != 0,
                 state.callback_parent_input_provider_handle,
             ),
@@ -33751,6 +33777,14 @@ unsafe fn complete_provider_export_marshal(
             }
         }
         index += 1;
+    }
+    if success && state.miniport_interrupt_construction_index != usize::MAX {
+        // Without it the driver cannot synchronize with the interrupt, but it has the interrupt.
+        if let Err(status) = publish_library_interrupt_irql(state.miniport_interrupt_construction_index) {
+            print_str(b"[ndis-interrupt] no synchronization level, status=0x");
+            print_hex(status as u32);
+            print_str(b"\n");
+        }
     }
     if success
         && state.miniport_interrupt_free_on_success
@@ -33877,7 +33911,11 @@ unsafe fn complete_provider_export_side_effects(
             }
         }
         HostedProviderExportSideEffect::NdisScatterGatherDma => Ok(()),
-        HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration => Ok(()),
+        HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration
+        | HostedProviderExportSideEffect::NdisShutdownRegistration => Ok(()),
+        HostedProviderExportSideEffect::NdisShutdownDeregistration =>
+            hosted_ndis_shutdown::deregistered(provider_instance, dependent_instance,
+                state.callback_parent_input_provider_handle),
         HostedProviderExportSideEffect::NdisPacketFree
         | HostedProviderExportSideEffect::NdisSendComplete => Ok(()),
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
@@ -37571,6 +37609,9 @@ unsafe fn hosted_provider_callback_device_binding(
         | HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => {
             Some(hosted_ndis6::callback_device(record, args[0], inherited)?)
         }
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN => {
+            Some(hosted_ndis_shutdown::callback_device(record, args[0])?)
+        }
         _ => return Err(STATUS_INVALID_PARAMETER),
     };
     if inherited.is_some_and(|binding| {
@@ -37782,7 +37823,8 @@ unsafe fn service_hosted_provider_callback_service(
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_DXG
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
-            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT)
+            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT
+            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN)
         || dependent_inst.fault_ep == 0
         || dependent_inst.pml4 == 0
         || dependent_inst.reply_cap == 0
@@ -37864,6 +37906,10 @@ unsafe fn service_hosted_provider_callback_service(
             Err(status)
         } else {
             match record.callback_kind {
+                HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN => {
+                    hosted_ndis_shutdown::service_callback(
+                        dispatch, record, dependent_inst, exec_code_va, callback_args[0])
+                }
                 HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
                 | HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => hosted_ndis6::service_callback(
                     dispatch,
@@ -40310,6 +40356,7 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
             if unsafe { hosted_provider_is_shared(request.dll) } {
                 if let Some(address) = hosted_driver_net_buffers::export(request.dll, request.name)
                     .or_else(|| hosted_driver_ndis_memory::export(request.dll, request.name))
+                    .or_else(|| hosted_driver_ndis_interrupt::export(request.dll, request.name))
                 {
                     return Some(DriverImportResolution::DirectVa(address));
                 }
@@ -72105,23 +72152,65 @@ unsafe fn hosted_interrupt_connection_for_thread_lock(
     Ok(connection)
 }
 
+/// The interrupt that the library behind `miniport_interrupt` connected for this driver. The
+/// library's own copy of the structure says which one, not the driver's.
+unsafe fn library_interrupt_connection_for_thread_lock(
+    instance_index: usize,
+    miniport_interrupt: u64,
+) -> Result<HostedIrqConnection, i32> {
+    let library = hosted_provider_miniport_interrupt_shadows()
+        .into_iter()
+        .flatten()
+        .find(|shadow| shadow.present
+            && shadow.dependent_instance == instance_index
+            && shadow.dependent_component_va == miniport_interrupt)
+        .map(|shadow| shadow.provider_instance)
+        .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    let (_, shadow) = find_hosted_provider_miniport_interrupt_shadow(
+        library, instance_index, miniport_interrupt,
+    ).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    interrupt_connection_of_shadow(shadow)
+}
+
+unsafe fn interrupt_connection_of_shadow(
+    shadow: HostedProviderMiniportInterruptShadow,
+) -> Result<HostedIrqConnection, i32> {
+    let library = instance(shadow.provider_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
+    let domain = instance_domain_identity(library).ok_or(STATUS_DEVICE_NOT_READY)?;
+    let object = component_to_exec_va_for_instance(
+        shadow.provider_instance, library, shadow.provider_component_va, 8,
+    ).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+    hosted_interrupt_connection_for_thread_lock(
+        shadow.provider_instance, domain, read_unaligned(object as *const u64),
+    )
+}
+
+/// `NdisMRegisterInterrupt` has succeeded: tell the driver at which IRQL it synchronizes with the
+/// interrupt.
+unsafe fn publish_library_interrupt_irql(shadow_index: usize) -> Result<(), i32> {
+    let shadow = hosted_provider_miniport_interrupt_shadows()
+        .and_then(|shadows| shadows.get(shadow_index))
+        .copied()
+        .ok_or(STATUS_DEVICE_NOT_READY)?;
+    let connection = interrupt_connection_of_shadow(shadow)?;
+    let driver = instance(shadow.dependent_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
+    let irql = shadow
+        .dependent_component_va
+        .checked_add(hosted_driver_ndis_interrupt::SYNCHRONIZE_IRQL)
+        .and_then(|address| component_to_exec_va_for_instance(
+            shadow.dependent_instance, driver, address, 8))
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    write_unaligned(irql as *mut u64, connection.route.tokens.synchronize_irql.into());
+    Ok(())
+}
+
 unsafe fn hosted_interrupt_thread_irql_matches(
-    inst: DriverInstance,
     connection: HostedIrqConnection,
     irql_address: u64,
 ) -> bool {
-    let Some(projection) = hosted_pool_allocation_exec_va(
-        inst.exec_pool_va,
-        connection.interrupt_object,
-        HOSTED_KINTERRUPT_SIZE,
-    ) else {
-        return false;
-    };
-    let synchronize_irql =
-        read_unaligned((projection + HOSTED_KINTERRUPT_SYNCHRONIZE_IRQL) as *const u8);
     // The calling lane's own IRQL, never the primary's (#427, #1260).
     nt_hosted_runtime::interrupt_lock_irql_matches(
-        synchronize_irql,
+        connection.route.tokens.synchronize_irql,
         read_volatile(irql_address as *const u8),
     )
 }
@@ -72189,9 +72278,6 @@ unsafe fn wake_hosted_interrupt_lock_waiter(actual_lock: InterruptActualLockIden
         connections.iter().copied().any(|connection| {
             connection.rundown.identity() == waiter.connection
                 && connection.actual_lock == waiter.actual_lock
-                && connection.interrupt_object == waiter.interrupt_object
-                && connection.binding.projection_instance == waiter.instance
-                && connection.binding.projection_domain == waiter.domain
                 && hosted_irq_connection_active(connection)
                 && hosted_irq_projection_matches(connection)
                 && validate_hosted_irq_actual_lock(connection).is_ok()
@@ -72230,7 +72316,6 @@ unsafe fn wake_hosted_interrupt_lock_waiter(actual_lock: InterruptActualLockIden
 
 unsafe fn acquire_hosted_interrupt_lock_for_thread(
     instance_index: usize,
-    inst: DriverInstance,
     domain: HostedDomainIdentity,
     caller: HostedDriverCaller,
     connection: HostedIrqConnection,
@@ -72239,7 +72324,7 @@ unsafe fn acquire_hosted_interrupt_lock_for_thread(
     irql_address: u64,
 ) -> HostedDriverInterruptServiceResult {
     if old_irql > connection.route.tokens.synchronize_irql
-        || !hosted_interrupt_thread_irql_matches(inst, connection, irql_address)
+        || !hosted_interrupt_thread_irql_matches(connection, irql_address)
     {
         return HostedDriverInterruptServiceResult::Reply {
             status: STATUS_INVALID_DEVICE_REQUEST,
@@ -72397,14 +72482,13 @@ unsafe fn acquire_hosted_interrupt_lock_for_thread(
 
 unsafe fn release_hosted_interrupt_lock_for_thread(
     instance_index: usize,
-    inst: DriverInstance,
     domain: HostedDomainIdentity,
     caller: HostedDriverCaller,
     connection: HostedIrqConnection,
     old_irql: u8,
     irql_address: u64,
 ) -> i32 {
-    if !hosted_interrupt_thread_irql_matches(inst, connection, irql_address) {
+    if !hosted_interrupt_thread_irql_matches(connection, irql_address) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     let Some(holder_index) = (*core::ptr::addr_of!(HOSTED_INTERRUPT_LOCK_HOLDERS))
@@ -72502,8 +72586,15 @@ pub(crate) fn service_hosted_driver_interrupt(
     };
     if matches!(
         operation,
-        HOSTED_INTERRUPT_OP_ACQUIRE_LOCK | HOSTED_INTERRUPT_OP_RELEASE_LOCK
+        HOSTED_INTERRUPT_OP_ACQUIRE_LOCK
+            | HOSTED_INTERRUPT_OP_RELEASE_LOCK
+            | HOSTED_INTERRUPT_OP_ACQUIRE_LIBRARY_LOCK
+            | HOSTED_INTERRUPT_OP_RELEASE_LIBRARY_LOCK
     ) {
+        let library = matches!(
+            operation,
+            HOSTED_INTERRUPT_OP_ACQUIRE_LIBRARY_LOCK | HOSTED_INTERRUPT_OP_RELEASE_LIBRARY_LOCK
+        );
         if old_irql > u8::MAX as u64 {
             return HostedDriverInterruptServiceResult::Reply {
                 status: STATUS_INVALID_PARAMETER,
@@ -72528,7 +72619,11 @@ pub(crate) fn service_hosted_driver_interrupt(
             };
         };
         let connection = match unsafe {
-            hosted_interrupt_connection_for_thread_lock(instance_index, domain, interrupt_object)
+            if library {
+                library_interrupt_connection_for_thread_lock(instance_index, interrupt_object)
+            } else {
+                hosted_interrupt_connection_for_thread_lock(instance_index, domain, interrupt_object)
+            }
         } {
             Ok(connection) => connection,
             Err(status) => {
@@ -72539,11 +72634,13 @@ pub(crate) fn service_hosted_driver_interrupt(
                 }
             }
         };
-        return if operation == HOSTED_INTERRUPT_OP_ACQUIRE_LOCK {
+        return if matches!(
+            operation,
+            HOSTED_INTERRUPT_OP_ACQUIRE_LOCK | HOSTED_INTERRUPT_OP_ACQUIRE_LIBRARY_LOCK
+        ) {
             unsafe {
                 acquire_hosted_interrupt_lock_for_thread(
                     instance_index,
-                    inst,
                     domain,
                     caller,
                     connection,
@@ -72557,7 +72654,6 @@ pub(crate) fn service_hosted_driver_interrupt(
                 status: unsafe {
                     release_hosted_interrupt_lock_for_thread(
                         instance_index,
-                        inst,
                         domain,
                         caller,
                         connection,
@@ -75362,17 +75458,6 @@ unsafe fn hosted_dpc_binding_for_resource(
     Some(binding)
 }
 
-/// The same device, for the driver that owns it rather than the one that took its interrupt.
-/// A provider such as NDIS queues the DPC and calls the device's driver from it.
-unsafe fn hosted_dpc_binding_for_driver(
-    resource: HostedDpcResourceIdentity,
-    instance: usize,
-) -> Option<HostedDeviceBinding> {
-    hosted_device_binding_by_device_id(resource.device_id).filter(|binding| {
-        binding.instance == instance && hosted_dpc_resource_for_binding(*binding) == Some(resource)
-    })
-}
-
 unsafe fn prepare_hosted_dpc_resource_projection(
     resource: Option<HostedDpcResourceIdentity>,
     projection_instance: usize,
@@ -75382,6 +75467,19 @@ unsafe fn prepare_hosted_dpc_resource_projection(
     let binding = resource.and_then(|resource| {
         hosted_dpc_binding_for_resource(resource, projection_instance)
     });
+    project_device_into_irq_lane(binding, shared_va, cnode)?;
+    if resource.is_some() && binding.is_none() {
+        return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+    }
+    Ok(())
+}
+
+/// Give an interrupt or DPC lane the resources and port caps of `binding`, and no other's.
+unsafe fn project_device_into_irq_lane(
+    binding: Option<HostedDeviceBinding>,
+    shared_va: u64,
+    cnode: u64,
+) -> Result<(), nt_status::NtStatus> {
     if binding.is_none() {
         // A DPC without a valid device must lose the previous callback's physical port cap.
         clear_hosted_io_port_caps(cnode)?;
@@ -75415,9 +75513,6 @@ unsafe fn prepare_hosted_dpc_resource_projection(
     write_volatile((shared_va + SH_DMA_COMMON_LOGICAL) as *mut u64, 0);
     write_volatile((shared_va + SH_DMA_ADAPTER_ID) as *mut u64, 0);
     write_volatile((shared_va + SH_DMA_ADAPTER_BLOB) as *mut u64, 0);
-    if resource.is_some() && binding.is_none() {
-        return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
-    }
     if let Some(binding) = binding {
         if let Err(status) = restore_hosted_device_resource_state(binding, shared_va, cnode, false) {
             // Restore can refuse before its copy step; never retain the prior callback's cap.

@@ -1170,6 +1170,10 @@ pub enum HostedProviderArgumentMarshal {
         allow_create: bool,
     },
     CallerInMiniportTimerFunction,
+    /// The routine for the moment the system stops, called with the context in `context_arg`.
+    CallerInShutdownHandler {
+        context_arg: u8,
+    },
     CallerInPointerArray {
         count_arg: u8,
     },
@@ -1226,6 +1230,8 @@ pub enum HostedProviderExportSideEffect {
     /// The export gives the card a DMA adapter, or takes it away.
     NdisScatterGatherDma,
     NdisMiniportInterruptDeregistration,
+    NdisShutdownRegistration,
+    NdisShutdownDeregistration,
     NdisPacketFree,
     NdisSendComplete,
     Ndis6(Ndis6Effect),
@@ -1597,6 +1603,25 @@ pub fn hosted_provider_export_marshal_policy(
             },
             Scalar,
         ]),
+        "NdisMAllocateMapRegisters" => export_policy_with_side_effect(
+            &[ProviderHandle, Scalar, Scalar, Scalar, Scalar],
+            HostedProviderExportSideEffect::NdisScatterGatherDma,
+        ),
+        "NdisMFreeMapRegisters" => export_policy_with_effect_and_result(
+            &[ProviderHandle],
+            HostedProviderExportSideEffect::NdisScatterGatherDma,
+            HostedProviderExportResultSemantics::Void,
+        ),
+        "NdisMRegisterAdapterShutdownHandler" => export_policy_with_effect_and_result(
+            &[ProviderHandle, CallerContext, CallerInShutdownHandler { context_arg: 1 }],
+            HostedProviderExportSideEffect::NdisShutdownRegistration,
+            HostedProviderExportResultSemantics::Void,
+        ),
+        "NdisMDeregisterAdapterShutdownHandler" => export_policy_with_effect_and_result(
+            &[ProviderHandle],
+            HostedProviderExportSideEffect::NdisShutdownDeregistration,
+            HostedProviderExportResultSemantics::Void,
+        ),
         "NdisMDeregisterInterrupt" => export_policy_with_effect_and_result(
             &[CallerInOutMiniportInterrupt],
             HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration,

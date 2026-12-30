@@ -73,11 +73,9 @@ fn irq_broker_provides_exact_transaction_bank_ownership() {
 #[test]
 fn a_call_from_the_interrupting_devices_driver_carries_that_device() {
     let binding = between(IRQ, "unsafe fn provider_import_resource_binding(", "unsafe fn provider_import_service(");
-    assert!(binding.contains("hosted_dpc_binding_for_driver(resource, source.projection_instance)"));
-    let driver = between(DRIVER, "unsafe fn hosted_dpc_binding_for_driver(", "\n}\n");
-    assert!(driver.contains("binding.instance == instance"), "only the device's own driver");
-    assert!(driver.contains("hosted_dpc_resource_for_binding(*binding) == Some(resource)"),
-        "a removed or restarted device lends nothing");
+    let lane = binding.find("self.active_lane_index(source.identity)").expect("the driver's own lane");
+    assert!(binding[lane..].contains("self.lanes[index].bank"));
+    assert!(lane < binding.find("current_hosted_device_dispatch_binding_for_projection(").unwrap());
 }
 
 const SUPPORT: &str = r#"

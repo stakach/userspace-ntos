@@ -11,6 +11,8 @@ use crate::Refusal;
 pub enum ContextKind {
     Adapter,
     Interrupt,
+    /// What the shutdown routine is called with.
+    Shutdown,
 }
 
 /// A miniport driver as one `ndis.sys` knows it.

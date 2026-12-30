@@ -227,7 +227,6 @@ const TARGET: HostedIrqLaneView = HostedIrqLaneView { identity: TARGET_ID, chann
 struct HostedDeviceBinding { device_id: u64, used: bool, projection_instance: usize, projection_domain: HostedDomainIdentity, pdo_device_id: u64 }
 const BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 107, used: true, projection_instance: 1, projection_domain: SOURCE_DOMAIN, pdo_device_id: 179 };
 const TARGET_BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 187, used: true, projection_instance: 2, projection_domain: TARGET_DOMAIN, pdo_device_id: 181 };
-fn hosted_dpc_binding_for_driver(_: u64, _: usize) -> Option<HostedDeviceBinding> { panic!("the DPC's own lane holds its grant") }
 fn hosted_dpc_binding_for_resource(resource: u64, instance: usize) -> Option<HostedDeviceBinding> {
     assert_eq!((resource, instance), (109, SOURCE.projection_instance)); Some(BINDING)
 }
