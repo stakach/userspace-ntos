@@ -75478,6 +75478,19 @@ unsafe fn prepare_hosted_dpc_resource_projection(
     let binding = resource.and_then(|resource| {
         hosted_dpc_binding_for_resource(resource, projection_instance)
     });
+    project_device_into_irq_lane(binding, shared_va, cnode)?;
+    if resource.is_some() && binding.is_none() {
+        return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+    }
+    Ok(())
+}
+
+/// Give an interrupt or DPC lane the resources and port caps of `binding`, and no other's.
+unsafe fn project_device_into_irq_lane(
+    binding: Option<HostedDeviceBinding>,
+    shared_va: u64,
+    cnode: u64,
+) -> Result<(), nt_status::NtStatus> {
     if binding.is_none() {
         // A DPC without a valid device must lose the previous callback's physical port cap.
         clear_hosted_io_port_caps(cnode)?;
@@ -75511,9 +75524,6 @@ unsafe fn prepare_hosted_dpc_resource_projection(
     write_volatile((shared_va + SH_DMA_COMMON_LOGICAL) as *mut u64, 0);
     write_volatile((shared_va + SH_DMA_ADAPTER_ID) as *mut u64, 0);
     write_volatile((shared_va + SH_DMA_ADAPTER_BLOB) as *mut u64, 0);
-    if resource.is_some() && binding.is_none() {
-        return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
-    }
     if let Some(binding) = binding {
         if let Err(status) = restore_hosted_device_resource_state(binding, shared_va, cnode, false) {
             // Restore can refuse before its copy step; never retain the prior callback's cap.
