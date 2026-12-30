@@ -113,7 +113,7 @@ static KEYED_RELEASE_WAITERS: KeyedTable = KeyedTable { retained: AtomicBool::ne
 /* PRODUCTION_KEYED_GATE */
 fn pending_owned_file_work_outstanding() -> bool { OWNED.load(Ordering::Relaxed) }
 static DEVICE_CONTROL: AtomicBool = AtomicBool::new(false);
-fn pending_device_control_outstanding() -> bool { DEVICE_CONTROL.load(Ordering::Relaxed) }
+fn driver_ended_request_outstanding() -> bool { DEVICE_CONTROL.load(Ordering::Relaxed) }
 
 /* PRODUCTION_GATE */
 

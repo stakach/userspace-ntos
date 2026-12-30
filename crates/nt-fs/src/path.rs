@@ -183,6 +183,26 @@ pub fn is_named_pipe_path(path: &[u16]) -> bool {
         || starts_ascii_case_insensitive(path, DEVICE_PIPE)
 }
 
+/// What an NT object path that names the pipe device or its root leaves for the driver's CREATE:
+/// nothing for the device itself, a separator for the root directory. `None` for any other path.
+pub fn named_pipe_root_name(path: &[u16]) -> Option<&[u16]> {
+    const SEPARATOR: u16 = b'\\' as u16;
+    const DEVICE: [&[u8]; 3] = [b"\\??\\pipe", b"\\dosdevices\\pipe", b"\\device\\namedpipe"];
+
+    let end = path.iter().rposition(|unit| *unit != SEPARATOR)? + 1;
+    let (device, rest) = path.split_at(end);
+    DEVICE
+        .iter()
+        .any(|name| {
+            name.len() == device.len()
+                && device
+                    .iter()
+                    .zip(*name)
+                    .all(|(&unit, &byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
+        })
+        .then(|| &rest[..rest.len().min(1)])
+}
+
 /// Translate the local NT/DOS path forms used by user-mode file opens into a lowercase,
 /// root-relative path for the executive's mounted FAT volume.
 fn push_relative_component(out: &mut [u8], len: &mut usize, component: &[u8]) -> Option<()> {

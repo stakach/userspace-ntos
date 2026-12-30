@@ -33,6 +33,8 @@ mod completion_unwind;
 mod device;
 pub mod create_remount;
 pub mod user_transfer_buffer;
+pub mod direct_device_open;
+pub mod file_position;
 pub mod dos_drive;
 pub mod device_queue;
 pub mod start_io;
@@ -8531,6 +8533,7 @@ mod tests {
             WdmFileObjectInit {
                 file_object_address: 0x3000,
                 opened_case_sensitive: false,
+                direct_device_open: false,
                 create_options: 0,
                 device_object: 0x4444,
                 fs_context: 0x5555,

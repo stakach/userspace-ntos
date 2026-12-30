@@ -64,7 +64,12 @@ impl PartitionIdentity {
 pub(crate) fn names_device_itself(remaining: &[u16], name_use: DeviceNameUse) -> bool {
     remaining.is_empty()
         && matches!(name_use, DeviceNameUse::Open { desired_access }
-            if desired_access & !DEVICE_ONLY_ACCESS == 0)
+            if only_looks_at_device(desired_access))
+}
+
+/// Whether this access asks for nothing a file system would have to answer.
+pub(crate) fn only_looks_at_device(desired_access: u32) -> bool {
+    desired_access & !DEVICE_ONLY_ACCESS == 0
 }
 
 fn unique_id(answer: &[u8], information: u64) -> Option<&[u8]> {

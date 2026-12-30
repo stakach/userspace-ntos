@@ -127,6 +127,8 @@ pub struct WdmFileObjectInit {
     /// Original canonical CREATE options, excluding the disposition byte.
     pub create_options: u32,
     pub opened_case_sensitive: bool,
+    /// Opened directly on the device: `FO_DIRECT_DEVICE_OPEN`.
+    pub direct_device_open: bool,
     pub device_object: u64,
     pub fs_context: u64,
     pub related_file_object: u64,
@@ -364,6 +366,9 @@ pub fn write_wdm_file_object(
     if init.opened_case_sensitive {
         flags |= 0x0002_0000;
     }
+    if init.direct_device_open {
+        flags |= crate::direct_device_open::FO_DIRECT_DEVICE_OPEN;
+    }
     zero(bytes);
     put_i16(bytes, 0x00, WDM_X64_IO_TYPE_FILE);
     put_u16(bytes, 0x02, WDM_X64_FILE_OBJECT_SIZE as u16);
@@ -504,6 +509,7 @@ pub fn write_wdm_open_device_projection(
             file_object_address: init.file_object_address,
             create_options: init.file_create_options,
             opened_case_sensitive: init.file_opened_case_sensitive,
+            direct_device_open: false,
             device_object: init.device_object,
             fs_context: init.file_object_context,
             related_file_object: init.file_related_file_object,
