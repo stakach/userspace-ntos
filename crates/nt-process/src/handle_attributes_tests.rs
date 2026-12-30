@@ -40,3 +40,26 @@ fn a_cancelled_inheritable_reservation_leaves_no_flags_for_the_next_handle() {
     let plain = bound(&mut pm, pid, 0, 0x30);
     assert_eq!(pm.handle_flags(pid, plain), Some(HandleFlags::default()));
 }
+
+#[test]
+fn an_inserted_handle_has_the_attributes_of_its_request() {
+    let mut pm = ProcessManager::new();
+    let pid = pm.create_process("cmd.exe", None, None);
+    for (attributes, inherit) in [
+        (0, false),
+        (OBJ_CASE_INSENSITIVE, false),
+        (OBJ_INHERIT, true),
+        (OBJ_INHERIT | OBJ_CASE_INSENSITIVE, true),
+    ] {
+        let handle = pm
+            .insert_handle_for_attributes(pid, HandleObject::Opaque(0x40), 0x3, attributes)
+            .unwrap();
+        assert_eq!(
+            pm.handle_flags(pid, handle),
+            Some(HandleFlags { inherit, protect_from_close: false }),
+        );
+        pm.set_requested_handle_attributes(pid, handle, attributes ^ OBJ_INHERIT).unwrap();
+        assert_eq!(pm.handle_flags(pid, handle).unwrap().inherit, !inherit);
+    }
+    assert!(pm.insert_handle_for_attributes(0xdead, HandleObject::Opaque(1), 0, 2).is_err());
+}

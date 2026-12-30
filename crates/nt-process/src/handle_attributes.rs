@@ -4,9 +4,13 @@
 //! (`ObpCreateHandle`), so `GetHandleInformation` reports `HANDLE_FLAG_INHERIT` and
 //! `ObInitProcess` copies it into a child created with inheritance.
 
-use crate::{HandleFlags, HandleReservation, ProcessId, ProcessManager};
+use crate::{Handle, HandleFlags, HandleObject, HandleReservation, ProcessId, ProcessManager};
 
 const OBJ_INHERIT: u32 = 0x2;
+
+fn handle_flags(attributes: u32) -> HandleFlags {
+    HandleFlags { inherit: attributes & OBJ_INHERIT != 0, protect_from_close: false }
+}
 
 impl ProcessManager {
     /// Reserve a handle slot for an object opened with `attributes`
@@ -17,9 +21,30 @@ impl ProcessManager {
         pid: ProcessId,
         attributes: u32,
     ) -> Result<HandleReservation, u32> {
-        self.try_reserve_handle_slot_with_flags(pid, HandleFlags {
-            inherit: attributes & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        })
+        self.try_reserve_handle_slot_with_flags(pid, handle_flags(attributes))
+    }
+
+    /// Insert a handle to `object` for a request with `attributes`.
+    pub fn insert_handle_for_attributes(
+        &mut self,
+        pid: ProcessId,
+        object: HandleObject,
+        granted_access: u32,
+        attributes: u32,
+    ) -> Result<Handle, u32> {
+        let handle = self.insert_handle(pid, object, granted_access)?;
+        self.set_requested_handle_attributes(pid, handle, attributes)?;
+        Ok(handle)
+    }
+
+    /// Give a handle that is not yet known to its process the attributes of the request it
+    /// answers.
+    pub fn set_requested_handle_attributes(
+        &mut self,
+        pid: ProcessId,
+        handle: Handle,
+        attributes: u32,
+    ) -> Result<(), u32> {
+        self.set_handle_flags(pid, handle, handle_flags(attributes))
     }
 }
