@@ -694,7 +694,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 parameters.related_file = file.related_file;
                 request.user_data = 0;
             } else {
-                request.user_data = file.driver_context.unwrap_or(0);
+                request.user_data = file.request_context();
             }
         }
         let mut record = if exact_device {

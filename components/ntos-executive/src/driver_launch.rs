@@ -83079,7 +83079,7 @@ pub(crate) fn hosted_file_route(file_id: u64) -> Option<(u64, u64)> {
     if file.client_id != ClientId(IO_MANAGER_COMPONENT_ID) || !file.state.is_open() {
         return None;
     }
-    Some((file.device_id.raw(), file.driver_context.unwrap_or(0)))
+    Some((file.device_id.raw(), file.request_context()))
 }
 
 /// Diagnostic spelling of a canonical File's name; nothing is printed for an absent File.

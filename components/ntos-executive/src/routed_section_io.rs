@@ -227,7 +227,7 @@ pub(crate) fn read_retained(
     let Some(file) = driver_launch::io_manager_mut().file(FileId(file_id)) else {
         return (nt_fs::STATUS_INVALID_HANDLE, 0);
     };
-    if file.device_id.raw() != device_id || file.driver_context != Some(file_context) {
+    if file.device_id.raw() != device_id || file.request_context() != file_context {
         return (nt_fs::STATUS_INVALID_HANDLE, 0);
     }
     read(file_id, device_id, offset, output)
