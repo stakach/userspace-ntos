@@ -71,6 +71,23 @@ pub(super) unsafe fn component_address(
     bank.checked_add(SH_HOSTED_CURRENT_IRQL)
 }
 
+/// Whether a lane of the driver runs at DISPATCH_LEVEL or above. Interrupt lanes, whose DPCs ask
+/// this, are not among them.
+pub(super) unsafe fn at_dispatch_level(index: usize, inst: DriverInstance) -> bool {
+    let raised = |byte: u64| read_volatile(byte as *const u8) >= DISPATCH_LEVEL;
+    if inst.exec_shared_va != 0 && raised(inst.exec_shared_va + SH_HOSTED_CURRENT_IRQL) {
+        return true;
+    }
+    let runtimes = &*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES);
+    runtimes.iter().flatten().filter(|runtime| runtime.instance == index).any(|runtime| {
+        match runtime.shared_bank {
+            Some(bank) => raised(bank.executive + SH_HOSTED_CURRENT_IRQL),
+            None => hosted_worker_kpcr(*runtime)
+                .is_some_and(|(_, kpcr)| raised(kpcr + nt_hosted_runtime::KPCR_IRQL)),
+        }
+    })
+}
+
 /// The IRQL a provider's lane calls back at. Its channel's bank holds it, except for a system
 /// thread, whose channel names the primary's bank.
 pub(super) unsafe fn provider_callback_irql(

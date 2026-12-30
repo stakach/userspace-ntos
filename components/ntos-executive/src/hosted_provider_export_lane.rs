@@ -503,9 +503,8 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         write_volatile((bank.executive + offset) as *mut u64,
             read_volatile((inst.exec_shared_va + offset) as *const u64));
     }
-    let initial_irql = read_volatile((inst.exec_shared_va + SH_HOSTED_CURRENT_IRQL) as *const u8);
-    if initial_irql > 15 { return Err(STATUS_INVALID_HANDLE as u32); }
-    write_volatile((bank.executive + SH_HOSTED_CURRENT_IRQL) as *mut u8, initial_irql);
+    // Whatever level the library's other lanes are at now, nobody would lower this one's again.
+    write_volatile((bank.executive + SH_HOSTED_CURRENT_IRQL) as *mut u8, PASSIVE_LEVEL);
     run_startup(index, || {
         let startup = runtime::start_bootstrap(route, spawn.cnode, spawn.sched_context)
             .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
