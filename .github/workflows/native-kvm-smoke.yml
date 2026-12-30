@@ -43,6 +43,11 @@ on:
         type: choice
         default: desktop
         options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, disc-change, driver-start, programs, restart, power-off]
+      second_card:
+        description: The network card that the second-card profile adds
+        type: choice
+        default: e1000e
+        options: [e1000e, pcnet, ne2k_pci]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice
@@ -423,6 +428,7 @@ jobs:
           QEMU_CPU_MODEL: host,invtsc=on
           INTERACT: ${{ inputs.interact && '1' || '' }}
           INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
+          SECOND_CARD: ${{ inputs.second_card || 'e1000e' }}
           FILEBASIC_DISK_STATE: ${{ inputs.filebasic_disk_state || 'fresh' }}
           REQUIRE_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
@@ -477,7 +483,7 @@ jobs:
               data_disk_args=(--data-disk native-kvm-data-disk.img)
               ;;
             second-card)
-              data_disk_args=(--second-card)
+              data_disk_args=(--second-card "$SECOND_CARD")
               ;;
             disc-volume|disc-change)
               python3 scripts/ci_kvm_data_disk.py --file-system disc native-kvm-data-disk.iso

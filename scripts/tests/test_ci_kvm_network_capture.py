@@ -18,16 +18,18 @@ class NetworkCaptureTests(unittest.TestCase):
                       (ROOT / "rust-micro/scripts/run_specs.sh").read_text())
 
     def test_a_second_card_has_a_network_and_a_capture_of_its_own(self):
-        arguments = ci_kvm_smoke.second_card_arguments("/evidence/second.pcap")
+        arguments = ci_kvm_smoke.second_card_arguments("pcnet", "/evidence/second.pcap")
         self.assertEqual(arguments[::2], ["-netdev", "-device", "-object"])
         network, card, capture = arguments[1::2]
         self.assertEqual(network, "user,id=ntnet1,net=10.0.3.0/24")
         self.assertTrue(SECOND_GATEWAY_ADDRESS.startswith("10.0.3."))
-        self.assertEqual(card, "e1000e,netdev=ntnet1")
+        self.assertEqual(card, "pcnet,netdev=ntnet1")
         self.assertEqual(
             capture, "filter-dump,id=netcapture1,netdev=ntnet1,file=/evidence/second.pcap")
         workflow = (ROOT / ".github/workflows/native-kvm-smoke.yml").read_text()
-        self.assertRegex(workflow, r"second-card\)\s+data_disk_args=\(--second-card\)")
+        self.assertRegex(workflow, r'second-card\)\s+data_disk_args=\(--second-card "\$SECOND_CARD"\)')
+        offered = f"options: [{', '.join(ci_kvm_smoke.SECOND_CARDS)}]"
+        self.assertIn(offered, workflow)
 
     def test_each_boot_keeps_its_own_capture(self):
         workflow = (ROOT / ".github/workflows/native-kvm-smoke.yml").read_text()

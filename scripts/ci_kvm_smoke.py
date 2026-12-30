@@ -1023,10 +1023,14 @@ def network_capture_arguments(path):
     return ["-object", f"filter-dump,id=netcapture,netdev=ntnet0,file={path}"]
 
 
-def second_card_arguments(path):
-    """A card with an NDIS 6 driver, on a network of its own."""
+# Cards that the guest has a driver for: NDIS 6, NDIS 5 with DMA, NDIS 5 with port transfers.
+SECOND_CARDS = ("e1000e", "pcnet", "ne2k_pci")
+
+
+def second_card_arguments(card, path):
+    """A second card, on a network of its own."""
     return ["-netdev", "user,id=ntnet1,net=10.0.3.0/24",
-            "-device", "e1000e,netdev=ntnet1",
+            "-device", f"{card},netdev=ntnet1",
             "-object", f"filter-dump,id=netcapture1,netdev=ntnet1,file={path}"]
 
 
@@ -1314,8 +1318,8 @@ def main():
                              "before Start-menu input")
     parser.add_argument("--data-disk", type=Path,
                         help="attach this raw image as the guest's second disk, or an .iso as a disc")
-    parser.add_argument("--second-card", action="store_true",
-                        help="attach a second network card, on 10.0.3.0/24")
+    parser.add_argument("--second-card", choices=SECOND_CARDS,
+                        help="attach this as a second network card, on 10.0.3.0/24")
     parser.add_argument("--record-disk", type=Path,
                         help="record the boot disk's writes and flushes in this file")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
@@ -1387,7 +1391,7 @@ def main():
     if args.data_disk is not None:
         command += data_disk.qemu_arguments(args.data_disk.resolve())
     if args.second_card:
-        command += second_card_arguments(SECOND_NETWORK_CAPTURE)
+        command += second_card_arguments(args.second_card, SECOND_NETWORK_CAPTURE)
     if args.record_disk is not None:
         command += disk_recording_arguments(args.record_disk.resolve())
     if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
