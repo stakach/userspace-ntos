@@ -1213,9 +1213,9 @@ impl HostedIrqRootSession {
         if lane_has_connection_grant(source, command.grant) {
             return connection_for_service(source, command).map(|connection| Some(connection.binding));
         }
-        // The interrupted provider calls the device's driver, and the driver calls it back.
-        if let Some(binding) = self.dpc_resource
-            .and_then(|resource| hosted_dpc_binding_for_driver(resource, source.projection_instance))
+        // A library called this driver about one of its devices, and the driver calls it back.
+        if let Some(binding) = self.active_lane_index(source.identity)
+            .and_then(|index| self.lanes[index].bank)
         {
             return Ok(Some(binding));
         }
@@ -1526,19 +1526,6 @@ impl HostedIrqRootSession {
             Ok(target) => target,
             Err(status) => return fatal_service_result(status.raw()),
         };
-        // A driver that is already running further down the chain keeps the device it has.
-        if target.owns_transaction {
-            let device = self.provider_callback_device(
-                lane_index, source_lane, command, target_lane.projection_instance,
-            );
-            if let Err(status) =
-                project_device_into_irq_lane(device, target_lane.shared_va, target_lane.cnode)
-            {
-                let _ = self.finish_target_lane(target);
-                return fatal_service_result(status.raw());
-            }
-            self.lanes[target.lane_index].bank = device;
-        }
         let marshal_window_source =
             match self.target_marshal_window(source_lane, target, service.depth) {
             Ok(window) => window,
@@ -1566,15 +1553,19 @@ impl HostedIrqRootSession {
             let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
             arguments[..4].copy_from_slice(&args);
             arguments[4..].copy_from_slice(&stack_args);
-            match self.drive_provider_dispatch(
-                lane_index,
-                service,
-                target,
-                record.callback_cookie,
-                record.target,
-                dependency.dependent_grant,
-                arguments,
-            ) {
+            let driven = match self.project_callback_device(target, record.dependent_instance) {
+                Ok(()) => self.drive_provider_dispatch(
+                    lane_index,
+                    service,
+                    target,
+                    record.callback_cookie,
+                    record.target,
+                    dependency.dependent_grant,
+                    arguments,
+                ),
+                Err(status) => Err(status),
+            };
+            match driven {
                 Ok(value) => Ok(value),
                 Err(status) => {
                     dispatch_error = Some(status);
@@ -1599,23 +1590,24 @@ impl HostedIrqRootSession {
         service_result(STATUS_SUCCESS, Some(value))
     }
 
-    /// The device of `driver` whose interrupt or DPC the library is serving when it calls back.
-    unsafe fn provider_callback_device(
-        &self,
-        lane_index: usize,
-        source: HostedIrqLaneView,
-        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    /// Put the device that a library calls `driver` about into the driver's lane. The callback
+    /// service took it from the arguments of the callback and made it the driver's current one.
+    unsafe fn project_callback_device(
+        &mut self,
+        target: HostedIrqPreparedTarget,
         driver: usize,
-    ) -> Option<HostedDeviceBinding> {
-        let device = if let Some(resource) = self.dpc_resource {
-            hosted_dpc_binding_for_driver(resource, driver)
-        } else if lane_has_connection_grant(source, command.grant) {
-            connection_for_service(source, command).ok().map(|connection| connection.binding)
-        } else {
-            self.lanes[lane_index].bank
-        }?;
-        hosted_resource_binding_by_device_id(device.device_id)
-            .filter(|binding| binding.instance == driver)
+    ) -> Result<(), nt_status::NtStatus> {
+        let active = &mut self.lanes[target.lane_index];
+        // The driver already runs with a device further down the chain. It reaches the ports of
+        // its other devices from there too.
+        if active.bank.is_some() {
+            return Ok(());
+        }
+        let device = current_hosted_device_dispatch_binding(driver)
+            .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
+        project_device_into_irq_lane(device, active.lane.shared_va, active.lane.cnode)?;
+        active.bank = device;
+        Ok(())
     }
 
     unsafe fn class_callback_service(
@@ -4208,7 +4200,7 @@ pub(super) unsafe fn dispatch_interrupt(
         lane,
         transaction,
         owns_transaction: false,
-        bank: None,
+        bank: Some(connection.binding),
         parked_services: Vec::new(),
     });
     let mut session = HostedIrqRootSession {

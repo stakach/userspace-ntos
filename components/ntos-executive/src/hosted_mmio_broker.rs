@@ -376,10 +376,7 @@ pub(super) unsafe fn retire_binding(
         let next = (*core::ptr::addr_of!(REQUESTS)).as_ref()
             .and_then(|ledger| ledger.owner_rows(owner)
                 .find_map(|(request, va, _, _)| va.map(|va| (va, request.length))));
-        let Some((base, length)) = next else {
-            requests_mut().retire_completed_pnp_owner(owner);
-            return Ok(());
-        };
+        let Some((base, length)) = next else { return Ok(()); };
         unmap_assigned(binding, base, length)?;
     }
 }

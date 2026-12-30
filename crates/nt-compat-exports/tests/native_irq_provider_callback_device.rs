@@ -12,10 +12,10 @@ fn method(name: &str) -> &'static str {
 }
 
 #[test]
-fn the_driver_gets_the_device_that_is_being_served() {
+fn the_driver_gets_the_device_that_the_callback_is_about() {
     let module = format!(
         "use super::*;\nimpl Session {{\n{}\n}}\n",
-        method("provider_callback_device").replacen("unsafe fn", "pub unsafe fn", 1)
+        method("project_callback_device").replacen("unsafe fn", "pub unsafe fn", 1)
     );
     compiled_module::run("irq-callback-device", &[], SUPPORT, &module, CASES);
 }
@@ -23,69 +23,88 @@ fn the_driver_gets_the_device_that_is_being_served() {
 #[test]
 fn the_device_is_in_the_lane_before_the_driver_runs() {
     let service = method("provider_callback_service");
-    let at = |text: &str| service.find(text).unwrap_or_else(|| panic!("{text}"));
-    assert!(at("if target.owns_transaction {") < at("project_device_into_irq_lane("));
-    assert!(at("project_device_into_irq_lane(") < at("service_hosted_provider_callback_with_dispatch("));
+    let project = service.find("self.project_callback_device(target, record.dependent_instance)").unwrap();
+    assert!(project < service.find("self.drive_provider_dispatch(").unwrap());
 }
 
 const SUPPORT: &str = r#"
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HostedDeviceBinding { pub device_id: u64, pub instance: usize }
+pub struct HostedDeviceBinding { pub device_id: u64 }
 #[derive(Clone, Copy)]
-pub struct HostedIrqLaneView;
-pub mod nt_hosted_runtime {
-    #[derive(Clone, Copy)]
-    pub struct HostedIrqServiceCommand { pub grant: u64 }
+pub struct HostedIrqLaneView { pub shared_va: u64, pub cnode: u64 }
+pub struct Lane { pub lane: HostedIrqLaneView, pub bank: Option<HostedDeviceBinding> }
+pub struct HostedIrqPreparedTarget { pub lane_index: usize }
+pub struct Session { pub lanes: Vec<Lane> }
+pub mod nt_status {
+    #[derive(Debug, PartialEq)]
+    pub struct NtStatus;
 }
-pub struct Lane { pub bank: Option<HostedDeviceBinding> }
-pub struct Session { pub dpc_resource: Option<u64>, pub lanes: Vec<Lane> }
-pub struct Connection { pub binding: HostedDeviceBinding }
-/// Device 7 belongs to driver 3, device 8 to driver 4. Device 9 has no resources.
+pub const DRIVER: usize = 3;
+thread_local! {
+    /// The device that the callback service made current, and what root put into the lane.
+    pub static CURRENT: std::cell::Cell<Option<u64>> = std::cell::Cell::new(None);
+    pub static PROJECTED: std::cell::RefCell<Vec<Option<u64>>> = std::cell::RefCell::new(Vec::new());
+    pub static REFUSE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+pub fn current_hosted_device_dispatch_binding(driver: usize) -> Option<HostedDeviceBinding> {
+    assert_eq!(driver, DRIVER);
+    CURRENT.with(|current| current.get()).map(|device_id| HostedDeviceBinding { device_id })
+}
+/// Device 9 has no resources.
 pub fn hosted_resource_binding_by_device_id(device_id: u64) -> Option<HostedDeviceBinding> {
-    match device_id {
-        7 => Some(HostedDeviceBinding { device_id, instance: 3 }),
-        8 => Some(HostedDeviceBinding { device_id, instance: 4 }),
-        _ => None,
-    }
+    (device_id != 9).then_some(HostedDeviceBinding { device_id })
 }
-pub unsafe fn hosted_dpc_binding_for_driver(resource: u64, driver: usize) -> Option<HostedDeviceBinding> {
-    Some(HostedDeviceBinding { device_id: resource, instance: driver })
-}
-/// A grant is the device whose interrupt it stands for; 0 is the library's own.
-pub unsafe fn lane_has_connection_grant(_: HostedIrqLaneView, grant: u64) -> bool { grant != 0 }
-pub unsafe fn connection_for_service(
-    _: HostedIrqLaneView, command: nt_hosted_runtime::HostedIrqServiceCommand,
-) -> Result<Connection, ()> {
-    Ok(Connection { binding: HostedDeviceBinding { device_id: command.grant, instance: 99 } })
+pub unsafe fn project_device_into_irq_lane(
+    device: Option<HostedDeviceBinding>, shared_va: u64, cnode: u64,
+) -> Result<(), nt_status::NtStatus> {
+    assert_eq!((shared_va, cnode), (0x4000, 5));
+    if REFUSE.with(|refuse| refuse.get()) { return Err(nt_status::NtStatus); }
+    PROJECTED.with(|projected| projected.borrow_mut().push(device.map(|device| device.device_id)));
+    Ok(())
 }
 "#;
 
 const CASES: &str = r#"
-fn device(dpc_resource: Option<u64>, grant: u64, bank: Option<u64>, driver: usize) -> Option<u64> {
-    let bank = bank.map(|device_id| HostedDeviceBinding { device_id, instance: 0 });
-    let session = Session { dpc_resource, lanes: vec![Lane { bank }] };
-    let command = nt_hosted_runtime::HostedIrqServiceCommand { grant };
-    unsafe { session.provider_callback_device(0, HostedIrqLaneView, command, driver) }
-        .map(|binding| binding.device_id)
+fn call(session: &mut Session, current: Option<u64>) -> (Result<(), nt_status::NtStatus>, Vec<Option<u64>>) {
+    CURRENT.with(|cell| cell.set(current));
+    let target = HostedIrqPreparedTarget { lane_index: 0 };
+    let result = unsafe { session.project_callback_device(target, DRIVER) };
+    (result, PROJECTED.with(|projected| projected.take()))
+}
+fn session() -> Session {
+    Session { lanes: vec![Lane { lane: HostedIrqLaneView { shared_va: 0x4000, cnode: 5 }, bank: None }] }
+}
+
+/// Whatever DPC runs: TCP/IP sends from a timer of its own, which belongs to no device.
+#[test]
+fn it_comes_from_the_callback() {
+    let mut session = session();
+    assert_eq!(call(&mut session, Some(7)), (Ok(()), vec![Some(7)]));
+    assert_eq!(session.lanes[0].bank, Some(HostedDeviceBinding { device_id: 7 }));
 }
 
 #[test]
-fn an_interrupt_a_dpc_and_a_nested_call_each_name_it() {
-    assert_eq!(device(None, 7, None, 3), Some(7));
-    assert_eq!(device(Some(7), 0, None, 3), Some(7));
-    assert_eq!(device(None, 0, Some(7), 3), Some(7));
+fn a_lane_that_has_a_device_keeps_it() {
+    let mut session = session();
+    call(&mut session, Some(7)).0.unwrap();
+    assert_eq!(call(&mut session, Some(8)), (Ok(()), vec![]));
+    assert_eq!(session.lanes[0].bank, Some(HostedDeviceBinding { device_id: 7 }));
 }
 
 #[test]
-fn a_driver_never_gets_the_device_of_another() {
-    assert_eq!(device(None, 8, None, 3), None);
-    assert_eq!(device(Some(8), 0, None, 3), None);
-    assert_eq!(device(None, 0, Some(8), 3), None);
+fn without_one_the_lane_loses_what_an_earlier_callback_left() {
+    for current in [None, Some(9)] {
+        let mut session = session();
+        assert_eq!(call(&mut session, current), (Ok(()), vec![None]));
+        assert_eq!(session.lanes[0].bank, None);
+    }
 }
 
 #[test]
-fn there_may_be_no_device() {
-    assert_eq!(device(None, 0, None, 3), None);
-    assert_eq!(device(Some(9), 0, None, 3), None);
+fn a_refused_projection_leaves_no_device() {
+    let mut session = session();
+    REFUSE.with(|refuse| refuse.set(true));
+    assert_eq!(call(&mut session, Some(7)).0, Err(nt_status::NtStatus));
+    assert_eq!(session.lanes[0].bank, None);
 }
 "#;

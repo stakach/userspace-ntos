@@ -75459,17 +75459,6 @@ unsafe fn hosted_dpc_binding_for_resource(
     Some(binding)
 }
 
-/// The same device, for the driver that owns it rather than the one that took its interrupt.
-/// A provider such as NDIS queues the DPC and calls the device's driver from it.
-unsafe fn hosted_dpc_binding_for_driver(
-    resource: HostedDpcResourceIdentity,
-    instance: usize,
-) -> Option<HostedDeviceBinding> {
-    hosted_device_binding_by_device_id(resource.device_id).filter(|binding| {
-        binding.instance == instance && hosted_dpc_resource_for_binding(*binding) == Some(resource)
-    })
-}
-
 unsafe fn prepare_hosted_dpc_resource_projection(
     resource: Option<HostedDpcResourceIdentity>,
     projection_instance: usize,
