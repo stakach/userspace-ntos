@@ -33,6 +33,13 @@ class ProgramsTests(unittest.TestCase):
     def test_words_read_column_by_column_still_name_the_program(self):
         text = 'Close\n\nsent to\n\nof\n\nmessage\n\nprocess\n\n\u201cnotepad.exe" with PID 956.\n'
         self.assertTrue(contains_closed_programs(text, ["notepad.exe"]))
+
+    def test_a_lost_last_letter_before_the_process_id_is_no_missing_program(self):
+        # Run 52683804094.
+        text = "of process\n\n'winver . ex\n\nwith PID 1128.\n\nClose"
+        self.assertTrue(contains_closed_programs(text, ["winver.exe"]))
+        self.assertFalse(contains_closed_programs("start winver . ex\n\nPID 1128.", ["winver.exe"]))
+        self.assertFalse(contains_closed_programs(text, ["ver.exe"]))
         self.assertFalse(contains_closed_programs("taskkill /im notepad.exe\n", ["notepad.exe"]))
 
     def test_a_process_has_an_id_and_memory(self):

@@ -202,9 +202,11 @@ def contains_closed_programs(text, names):
     """Require that taskkill found each program and asked its windows to close.
 
     Only that message names a program together with its id. Text recognition can read the words
-    before the name, which stand below each other in the console, in any order.
+    before the name, which stand below each other in the console, in any order, and it can lose
+    the last letter of the name.
     """
-    return all(re.search(rf"(?i){_file_name(name)}\W+with\s+PID\s+\d+", text) for name in names)
+    return all(re.search(rf"(?i)\b{re.escape(name[:-4])}\s?\.\s?exe?\W+with\s+PID\s+\d+", text)
+               for name in names)
 
 
 def contains_process_list(text, names):
