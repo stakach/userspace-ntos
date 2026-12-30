@@ -5,7 +5,7 @@ import json
 import unittest
 
 from scripts.ci_kvm_cpu_profile import (
-    Guest, Symbols, call_chain, called_address, parse_registers, report, sample_boot)
+    Guest, Symbols, call_chain, parse_registers, read_calls, report, sample_boot)
 from scripts.ci_kvm_smoke import profile_socket_arguments
 
 REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
@@ -15,6 +15,7 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
 
 
 EXECUTIVE = Symbols("100005b1000 T outer\n100005b2000 T middle\n100005bf000 T leaf\n")
+CALLS = {0x100005b2005: 0x100005bf000, 0x100005b1016: 0x100005b2000}
 
 
 class FakeQemu:
@@ -39,9 +40,7 @@ class FakeQemu:
 
 
 class FakeGuest:
-    """Stacks by address space, and what the calls in front of two return addresses enter."""
-
-    CALLS = {0x100005b2005: 0x100005bf000, 0x100005b1016: 0}
+    """Stacks by address space."""
 
     def __init__(self, stacks):
         self.stacks = stacks
@@ -49,14 +48,11 @@ class FakeGuest:
     def stack(self, space, _pointer):
         return self.stacks.get(space, [])
 
-    def called(self, space, address):
-        return self.CALLS.get(address) if space == 0x7db73000 else None
-
 
 def chain(stack, calls):
     """The names on a call chain. `stack` lies at 0x1000; `calls` maps return addresses."""
     symbols = Symbols("1000 T loop\n2000 T maintain\n3000 T copy\n4000 T serve\n5000 T scan\n")
-    return [symbols.name(at) for at in call_chain(0x1000, stack, calls.get, symbols.name)]
+    return [symbols.name(at) for at in call_chain(0x1000, stack, calls, symbols.name)]
 
 
 class CpuProfileTests(unittest.TestCase):
@@ -74,36 +70,43 @@ class CpuProfileTests(unittest.TestCase):
     def test_a_boot_is_sampled_until_qemu_ends(self):
         output, qemu = io.StringIO(), FakeQemu(2)
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, FakeGuest({}), EXECUTIVE.name, clock=lambda: 7.0, sleep=lambda _: None)
+            sample_boot(qemu, output, 50, FakeGuest({}), CALLS, EXECUTIVE.name, clock=lambda: 7.0, sleep=lambda _: None)
         self.assertEqual(output.getvalue(),
                          "# boot\n" + "0.000 100005bf100 7db73000 0\n" * 2)
         self.assertEqual(qemu.commands, ["qmp_capabilities"] + ["human-monitor-command"] * 3)
 
-    def test_a_return_address_follows_a_call(self):
-        def called(code):
-            return called_address((b"\x90" * 7 + code)[-7:], 0x5000, {0x5010: 0x1234, 0x50e8: 0x5678}.get)
+    def test_the_calls_of_a_program_are_read_from_its_disassembly(self):
+        listing = """
+0000000000001000 <loop>:
+    1000:\tmovabs rax,0x2000
+    100a:\tlea    rdi,[rbp-0x40]
+    100e:\tcall   rax
+    1010:\tcall   0x3000 <copy>
+    1015:\tcall   rax
+    1017:\tmovabs rbx,0x4000
+    1021:\tcall   rbx
+    1023:\ttest   rbx,rbx
+    1026:\tcall   rbx
+    1028:\tmov    ebx,DWORD PTR [rdi]
+    102a:\tcall   rbx
+    102c:\tcall   QWORD PTR [rax+0x18]
+    102f:\tmovabs r11,0x5000
 
-        # Relative to the return address, or read from the table the instruction names.
-        self.assertEqual(called(b"\xe8\x10\0\0\0"), 0x5010)
-        self.assertEqual(called(b"\xe8\xf0\xff\xff\xff"), 0x4ff0)
-        self.assertEqual(called(b"\xff\x15\x10\0\0\0"), 0x1234)
-        self.assertEqual(called(b"\xff\x15\xe8\0\0\0"), 0x5678)  # no relative call at the 0xe8
-        self.assertEqual(called(b"\xff\x15\x20\0\0\0"), 0)  # not readable
-        # Where a register points is not known any more.
-        calls = (b"\xff\xd0", b"\x41\xff\xd3", b"\xff\x50\x08", b"\xff\x54\x24\x60",
-                 b"\xff\x94\x24\x01\x02\x03\x04")
-        for call in calls:
-            self.assertEqual(called(call), 0, call.hex())
-        for other in (b"\x90" * 7, b"\x90" * 5 + b"\xff\xe0", b"\0" * 7, b"", b"\xd0"):
-            self.assertIsNone(called_address(other, 0x5000, {}.get), other.hex())
+0000000000002000 <maintain>:
+    2000:\tcall   r11
+    2003:\tret
+"""
+        self.assertEqual(read_calls(listing.splitlines()), {
+            0x1010: 0x2000, 0x1015: 0x3000, 0x1017: 0, 0x1023: 0x4000, 0x1028: 0x4000,
+            0x102c: 0, 0x102f: 0, 0x2003: 0})
 
     def test_a_call_chain_follows_the_frame_pointers_from_the_outermost_frame(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer
         # frame, one local, and the frame of the function that nothing called.
         stack = [7, 8, 0x1028, 0x2005, 9, 0x1040, 0x1016, 7, 0, 14]
         self.assertEqual(chain(stack, {0x1016: 0x2000, 0x2005: 0x3000}), ["copy", "maintain", "loop"])
-        # A call through a register does not say what it enters.
-        self.assertEqual(chain(stack, {0x1016: 0, 0x2005: 0}), ["maintain", "loop"])
+        # What is below a call that does not say what it enters can be left over.
+        self.assertEqual(chain(stack, {0x1016: 0, 0x2005: 0x3000}), ["loop"])
         self.assertEqual(chain([5, 6, 7, 8], {}), [])
 
     def test_frames_of_functions_that_returned_are_not_followed(self):
@@ -138,7 +141,7 @@ class CpuProfileTests(unittest.TestCase):
         stacks = {0x7db73000: [0x10006ffe010, 0x100005b2005, 0, 0x100005b1016]}
         output, qemu = io.StringIO(), FakeQemu(1)
         with self.assertRaises(EOFError):
-            sample_boot(qemu, output, 50, FakeGuest(stacks), EXECUTIVE.name,
+            sample_boot(qemu, output, 50, FakeGuest(stacks), CALLS, EXECUTIVE.name,
                         clock=lambda: 7.0, sleep=lambda _: None)
         self.assertEqual(output.getvalue(),
                          "# boot\n0.000 100005bf100 7db73000 0 100005bf000,100005b2004,100005b1015\n")
