@@ -80,6 +80,8 @@ mod mounted_completion_pass;
 mod retained_system_fold_phase;
 mod driver_load_receipt;
 mod dxg_registration;
+mod ndis6_export_policy;
+pub use ndis6_export_policy::{Ndis6Argument, Ndis6Effect};
 mod contiguous_ram;
 mod provider_export_worker;
 pub mod retained_dispatch_context;
@@ -1202,6 +1204,8 @@ pub enum HostedProviderArgumentMarshal {
     CallerInOutFixed {
         bytes: u16,
     },
+    /// A structure of the NDIS 6 miniport interface.
+    Ndis6(Ndis6Argument),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1217,10 +1221,12 @@ pub enum HostedProviderExportSideEffect {
     NdisMiniportAttributes,
     NdisProtocolRegistration,
     NdisProtocolDeregistration,
-    NdisScatterGatherDmaInitialization,
+    /// The export gives the card a DMA adapter, or takes it away.
+    NdisScatterGatherDma,
     NdisMiniportInterruptDeregistration,
     NdisPacketFree,
     NdisSendComplete,
+    Ndis6(Ndis6Effect),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1495,7 +1501,7 @@ pub fn hosted_provider_export_marshal_policy(
     match export_name {
         "NdisMInitializeScatterGatherDma" => export_policy_with_side_effect(
             &[ProviderHandle, Scalar, Scalar],
-            HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization,
+            HostedProviderExportSideEffect::NdisScatterGatherDma,
         ),
         "NdisInitializeWrapper" => export_policy_with_effect_and_result(
             &[
@@ -1774,7 +1780,7 @@ pub fn hosted_provider_export_marshal_policy(
             Scalar,
         ]),
         "NdisReturnPackets" => void_export_policy(&[CallerInPointerArray { count_arg: 1 }, Scalar]),
-        _ => None,
+        _ => ndis6_export_policy::policy(export_name),
     }
 }
 
@@ -2392,7 +2398,7 @@ mod tests {
             hosted_provider_export_marshal_policy("ndis.sys", "NdisMInitializeScatterGatherDma")
                 .unwrap()
                 .side_effect,
-            HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization
+            HostedProviderExportSideEffect::NdisScatterGatherDma
         );
     }
 

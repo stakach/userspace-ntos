@@ -44,6 +44,12 @@ fn request(memory: &impl Domain, address: u64) -> Result<Request, Refusal> {
     })
 }
 
+/// How much room [`carry_oid_request`] needs for the request at `address`.
+pub fn oid_request_bytes(source: &impl Domain, address: u64) -> Result<u64, Refusal> {
+    let Request { buffer, capacity, .. } = request(source, address)?;
+    Ok(BYTES + if buffer == 0 { 0 } else { u64::from(capacity) })
+}
+
 /// Copy the request at `address` and its buffer to `to`, which has `room` bytes. Returns how many
 /// were used.
 ///
@@ -64,7 +70,7 @@ pub fn carry_oid_request(
         return Err(Refusal::BadRevision);
     }
     let Request { buffer, capacity, .. } = request(source, address)?;
-    let used = BYTES + if buffer == 0 { 0 } else { u64::from(capacity) };
+    let used = oid_request_bytes(source, address)?;
     if used > room {
         return Err(Refusal::NoRoom);
     }

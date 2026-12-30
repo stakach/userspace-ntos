@@ -66,6 +66,8 @@ mod hosted_completion_boost;
 mod hosted_dxg_registration;
 #[path = "hosted_ndis_send_shadow.rs"]
 mod hosted_ndis_send_shadow;
+#[path = "hosted_ndis6.rs"]
+mod hosted_ndis6;
 #[path = "hosted_provider_call_frame.rs"]
 mod hosted_provider_call_frame;
 use hosted_provider_call_frame::ProviderCallFrame;
@@ -1242,6 +1244,7 @@ use nt_hosted_runtime::{
     HostedProviderDomainError, HostedProviderDomainStatus, HostedProviderExportCallPlan,
     HostedProviderExportMarshalPolicy, HostedProviderExportResultSemantics,
     HostedProviderExportSideEffect, HostedProviderImportBinding, HostedProviderImportBindingError,
+    Ndis6Effect,
     HostedProviderImportThunkError, HostedProviderImportThunkPlan, HostedProviderObjectOwner,
     HostedProviderReleaseProgress, HostedThunkLeaseRelease, HostedThunkReservation,
     HostedThunkSlotKey, HostedThunkSlotRegistry, HostedThunkSlotToken,
@@ -1883,6 +1886,8 @@ const HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL: u8 = 2;
 const HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER: u8 = 3;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM: u8 = 4;
 const HOSTED_PROVIDER_CALLBACK_KIND_DXG: u8 = 5;
+const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT: u8 = 6;
+const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT: u8 = 7;
 const NDIS_MINIPORT_TIMER_DPC_OFFSET_X64: u64 = 0x40;
 const NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64: u64 = 0x80;
 const NDIS_WORK_ITEM_CONTEXT_OFFSET_X64: u64 = 0x00;
@@ -22620,6 +22625,7 @@ struct ProviderMarshalState {
     ndis_packet_array_copyback_count: u64,
     ndis_packet_free_on_success: bool,
     ndis_packet_free_dependent_component_va: u64,
+    ndis6_context: Option<hosted_ndis6::NamedContext>,
 }
 
 impl ProviderMarshalState {
@@ -22697,6 +22703,7 @@ impl ProviderMarshalState {
             ndis_packet_array_copyback_count: 0,
             ndis_packet_free_on_success: false,
             ndis_packet_free_dependent_component_va: 0,
+            ndis6_context: None,
         }
     }
 }
@@ -22865,6 +22872,7 @@ struct HostedExecutableThunkAddress {
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_MINIPORT: u8 = 1;
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_PROTOCOL: u8 = 2;
 const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_DXG: u8 = 3;
+const HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS6_INTERRUPT: u8 = 4;
 
 struct HostedProviderCallbackParent {
     present: bool,
@@ -23849,6 +23857,8 @@ fn print_hosted_provider_callback_kind_name(kind: u8) {
         HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER => print_str(b"miniport-timer"),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM => print_str(b"ndis-work-item"),
         HOSTED_PROVIDER_CALLBACK_KIND_DXG => print_str(b"dxg"),
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT => print_str(b"ndis6-miniport"),
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => print_str(b"ndis6-interrupt"),
         _ => print_str(b"unknown"),
     }
 }
@@ -23869,6 +23879,11 @@ fn print_hosted_provider_callback_name(record: HostedProviderCallbackRecord) {
             NDIS_WORK_ITEM_ROUTINE_CALLBACK_OFFSET_X64 => print_str(b"WorkItemRoutine"),
             _ => print_str(b"unknown"),
         },
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+        | HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => {
+            print_str(b"routine@");
+            print_u64(record.callback_offset);
+        }
         _ => print_str(b"unknown"),
     }
 }
@@ -24581,6 +24596,7 @@ unsafe fn reserve_hosted_provider_callback_parent(
         HOSTED_PROVIDER_CALLBACK_PARENT_KIND_MINIPORT
             | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_PROTOCOL
             | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_DXG
+            | HOSTED_PROVIDER_CALLBACK_PARENT_KIND_NDIS6_INTERRUPT
     ) {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -25578,6 +25594,9 @@ unsafe fn complete_hosted_provider_driver_registration(
 }
 
 unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalState) {
+    if let Some(context) = state.ndis6_context {
+        context.withdraw();
+    }
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(
             state.miniport_interrupt_construction_index,
@@ -32939,6 +32958,9 @@ unsafe fn prepare_provider_export_marshal(
                     HostedProviderExportSideEffect::NdisMiniportRegistration
                         | HostedProviderExportSideEffect::NdisTerminateWrapper
                         | HostedProviderExportSideEffect::NdisProtocolDeregistration
+                        | HostedProviderExportSideEffect::Ndis6(
+                            Ndis6Effect::DriverDeregistration
+                                | Ndis6Effect::InterruptDeregistration)
                 ) {
                     state.callback_parent_input_provider_handle = provider_handle;
                 }
@@ -32947,7 +32969,8 @@ unsafe fn prepare_provider_export_marshal(
             HostedProviderArgumentMarshal::CallerInDriverObject => {
                 if matches!(policy.side_effect,
                     HostedProviderExportSideEffect::NdisInitializeWrapper
-                        | HostedProviderExportSideEffect::DxgRegistration) {
+                        | HostedProviderExportSideEffect::DxgRegistration
+                        | HostedProviderExportSideEffect::Ndis6(Ndis6Effect::DriverRegistration)) {
                     provider_marshal_driver_object_shadow(
                         &mut state,
                         provider_instance,
@@ -33001,7 +33024,10 @@ unsafe fn prepare_provider_export_marshal(
                         .component_to_exec(provider_arg, bytes)
                         .unwrap_or(0);
                 }
-                if policy.side_effect == HostedProviderExportSideEffect::NdisProtocolRegistration
+                if matches!(policy.side_effect,
+                    HostedProviderExportSideEffect::NdisProtocolRegistration
+                        | HostedProviderExportSideEffect::Ndis6(
+                            Ndis6Effect::DriverRegistration | Ndis6Effect::InterruptRegistration))
                     && matches!(
                         policy.args[index],
                         HostedProviderArgumentMarshal::CallerOutHandle
@@ -33469,13 +33495,29 @@ unsafe fn prepare_provider_export_marshal(
                     true,
                 )?
             }
+            HostedProviderArgumentMarshal::Ndis6(argument) => hosted_ndis6::prepare_argument(
+                &mut state,
+                argument,
+                provider_instance,
+                dependent_index,
+                dependent_inst,
+                marshal_window,
+                args,
+                index,
+            )?,
             _ => return Err(STATUS_NOT_SUPPORTED),
         };
         index += 1;
     }
-    if policy.side_effect == HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization {
+    if policy.side_effect == HostedProviderExportSideEffect::NdisScatterGatherDma {
         state.resource_projection_required = true;
         state.dma_state_copyback = true;
+    }
+    if matches!(policy.side_effect, HostedProviderExportSideEffect::Ndis6(
+        Ndis6Effect::InterruptRegistration | Ndis6Effect::InterruptDeregistration))
+    {
+        state.resource_projection_required = true;
+        state.resource_state_copyback = true;
     }
     preparation_guard.disarm();
     Ok(state)
@@ -33576,6 +33618,10 @@ unsafe fn complete_provider_export_marshal(
                     read_unaligned(state.callback_parent_handle_exec_va as *const u64)
                 };
                 (status == STATUS_SUCCESS && handle != 0, handle)
+            }
+            HostedProviderExportSideEffect::Ndis6(_) if state.callback_parent_handle_exec_va != 0 => {
+                let handle = read_unaligned(state.callback_parent_handle_exec_va as *const u64);
+                (success && handle != 0, handle)
             }
             _ => (false, 0),
         };
@@ -33708,7 +33754,8 @@ unsafe fn complete_provider_export_side_effects(
         HostedProviderExportSideEffect::DxgVidPnMethod =>
             hosted_dxg_registration::vidpn::complete_method(provider_instance,
                 dependent_instance, provider_publication_cookie, state, result),
-        HostedProviderExportSideEffect::DxgRegistration => {
+        HostedProviderExportSideEffect::DxgRegistration
+        | HostedProviderExportSideEffect::Ndis6(Ndis6Effect::DriverRegistration) => {
             if result != STATUS_SUCCESS as u64 { return Ok(()); }
             let route = hosted_provider_dispatch_route(state.ndis_route_index)
                 .ok_or(STATUS_DEVICE_NOT_READY)?;
@@ -33734,7 +33781,8 @@ unsafe fn complete_provider_export_side_effects(
             }
             set_hosted_provider_route_wrapper(state.ndis_route_index, provider_wrapper_handle)
         }
-        HostedProviderExportSideEffect::NdisTerminateWrapper => {
+        HostedProviderExportSideEffect::NdisTerminateWrapper
+        | HostedProviderExportSideEffect::Ndis6(Ndis6Effect::DriverDeregistration) => {
             if retire_hosted_provider_callback_parent_by_handle(
                 provider_instance,
                 dependent_instance,
@@ -33774,10 +33822,27 @@ unsafe fn complete_provider_export_side_effects(
                 Err(STATUS_DEVICE_NOT_READY)
             }
         }
-        HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization => Ok(()),
+        HostedProviderExportSideEffect::NdisScatterGatherDma => Ok(()),
         HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration => Ok(()),
         HostedProviderExportSideEffect::NdisPacketFree
         | HostedProviderExportSideEffect::NdisSendComplete => Ok(()),
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
+            if result == STATUS_SUCCESS as u64 {
+                hosted_ndis6::attributes_set(state)
+            } else {
+                Ok(())
+            }
+        }
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::InterruptRegistration) => {
+            if let Some(context) = state.ndis6_context.filter(|_| result != STATUS_SUCCESS as u64) {
+                context.withdraw();
+            }
+            Ok(())
+        }
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::InterruptDeregistration) =>
+            hosted_ndis6::interrupt_deregistered(provider_instance, dependent_instance,
+                state.callback_parent_input_provider_handle),
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion) => Ok(()),
     }
 }
 
@@ -35322,6 +35387,15 @@ impl PreparedProviderExport {
                 self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
             );
         }
+        if self.tail.policy.side_effect
+            == HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion)
+        {
+            hosted_ndis6::oid_request_completes(
+                self.tail.singleton.instance,
+                self.tail.dependent_index,
+                self.tail.original_args[1],
+            );
+        }
     }
 
     unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
@@ -35507,7 +35581,9 @@ impl ProviderExportTail {
             print_str(b"\n");
             if (matches!(policy.side_effect,
                 HostedProviderExportSideEffect::NdisMiniportRegistration
-                    | HostedProviderExportSideEffect::DxgRegistration)
+                    | HostedProviderExportSideEffect::DxgRegistration
+                    | HostedProviderExportSideEffect::Ndis6(
+                        Ndis6Effect::DriverRegistration | Ndis6Effect::AdapterAttributesSet))
                     && result == STATUS_SUCCESS as u64)
                 || (matches!(policy.side_effect,
                     HostedProviderExportSideEffect::DxgVidPnInterfaceQuery
@@ -37417,6 +37493,10 @@ unsafe fn hosted_provider_callback_device_binding(
             }
         }
         HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL | HOSTED_PROVIDER_CALLBACK_KIND_DXG => inherited,
+        HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+        | HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => {
+            Some(hosted_ndis6::callback_device(record, args[0], inherited)?)
+        }
         _ => return Err(STATUS_INVALID_PARAMETER),
     };
     if inherited.is_some_and(|binding| {
@@ -37622,7 +37702,9 @@ unsafe fn service_hosted_provider_callback_service(
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM
-            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_DXG)
+            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_DXG
+            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT)
         || dependent_inst.fault_ep == 0
         || dependent_inst.pml4 == 0
         || dependent_inst.reply_cap == 0
@@ -37699,6 +37781,19 @@ unsafe fn service_hosted_provider_callback_service(
             Err(status)
         } else {
             match record.callback_kind {
+                HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+                | HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT => hosted_ndis6::service_callback(
+                    dispatch,
+                    marshal_window,
+                    marshal_window_source,
+                    provider_instance,
+                    provider_inst,
+                    record,
+                    dependent_inst,
+                    exec_code_va,
+                    callback_args,
+                    provider_stack,
+                ),
                 HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT => match record.callback_offset {
                     NDIS_MINIPORT_INITIALIZE_CALLBACK_OFFSET_X64 => {
                         service_ndis_initialize_callback(
@@ -69692,6 +69787,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             shadow_failures += clear_hosted_provider_ndis_work_item_shadows_for_instance(i, domain);
             shadow_failures +=
                 clear_hosted_provider_ndis_miniport_block_mirrors_for_instance(i, domain);
+            hosted_ndis6::forget_instance(i);
             shadow_failures += locked_pages::release_domain(domain);
             if shadow_failures == 0
                 && hosted_mdl_registry_mut()

@@ -22,13 +22,15 @@ fn driver_characteristics_keep_every_routine_of_their_revision() {
     for (revision, size) in [(1, 136), (2, 152), (3, 160)] {
         let (driver, ndis) = spaces();
         driver.object(FROM, 0x8A, revision, size);
-        for offset in (16..u64::from(size)).step_by(8) {
+        // One with a SetOptions routine, at 16, is refused.
+        for offset in (24..u64::from(size)).step_by(8) {
             driver.put_u64(FROM + offset, 0xAA00 + offset);
         }
         assert_eq!(carry(&Shape::DRIVER, &driver, FROM, &ndis, TO, ROOM), Ok(160));
         assert_eq!(ndis.bytes(TO, 4), [0x8A, revision, size as u8, 0]);
         for &handler in DriverHandler::ALL {
-            let expected = if handler.offset() < size.into() { 0xAA00 + handler.offset() } else { 0 };
+            let given = handler.offset() < size.into() && handler != DriverHandler::SetOptions;
+            let expected = if given { 0xAA00 + handler.offset() } else { 0 };
             assert_eq!(handler.get(&ndis, TO), Ok(expected), "{handler:?}");
             assert_eq!(DriverHandler::from_offset(handler.offset()), Some(handler));
         }
