@@ -113,7 +113,9 @@ INTERACTION_ACTION_RESERVE_SECONDS = 15
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
 MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next motion or button
-MOUSE_MOTION_TRAIN_TIMEOUT = 30  # bound a whole pin/aim train, not 10s per packet
+# Bound a whole pin/aim train, not 10s per packet. Its 260 packets take 24 to 30 seconds while the
+# desktop still loads (KVM 52668616420); a guest that stops is caught by the packet's own limit.
+MOUSE_MOTION_TRAIN_TIMEOUT = 60
 
 
 def advance_interaction_within_bound(interaction, now, deadline, bound_stop):
