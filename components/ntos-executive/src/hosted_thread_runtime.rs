@@ -1200,10 +1200,10 @@ impl HostedThreadRuntimeTable {
             .find(|entry| entry.is_live() && entry.pi == pi && entry.role == role)
     }
 
-    pub(crate) fn get_by_badge(&self, badge: u64) -> Option<HostedThreadRuntime> {
+    pub(crate) fn get_by_badge(&self, badge: u64) -> Option<&HostedThreadRuntime> {
         self.find_slot(&self.by_badge, badge, |slot| slot.owner().is_some_and(|entry| entry.is_live() && entry.badge == badge))
             .and_then(RuntimeSlot::owner)
-            .map(|entry| entry.runtime)
+            .map(|entry| &entry.runtime)
     }
 
     pub(crate) fn set_lpc_server_context(&mut self, badge: u64, port: u64, process: u32) -> bool {
@@ -1377,14 +1377,14 @@ impl HostedThreadRuntimes {
         &self,
         badge: u64,
         current_process: Option<nt_user_host::process_identity::ProcessIdentity>,
-    ) -> Result<HostedThreadRuntime, nt_user_host::thread_slot::ThreadIngressError> {
+    ) -> Result<&HostedThreadRuntime, nt_user_host::thread_slot::ThreadIngressError> {
         use nt_user_host::thread_slot::ThreadIngressError;
         let table = unsafe { &*self.table };
         let slot = table
             .find_slot(&table.by_badge, badge, |slot|
                 slot.owner().is_some_and(|runtime| runtime.badge == badge))
             .ok_or(ThreadIngressError::UnknownBadge)?;
-        slot.admit_ingress(badge, current_process).map(|entry| entry.runtime)
+        slot.admit_ingress(badge, current_process).map(|entry| &entry.runtime)
     }
 
     pub(crate) fn executable_by_tid(&self, tid: u64) -> Option<HostedThreadRuntime> {
@@ -1719,7 +1719,7 @@ impl HostedThreadRuntimes {
         unsafe { (&*self.table).get_by_role(pi, role) }
     }
 
-    pub(crate) fn get_by_badge(&self, badge: u64) -> Option<HostedThreadRuntime> {
+    pub(crate) fn get_by_badge(&self, badge: u64) -> Option<&HostedThreadRuntime> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).get_by_badge(badge) }
     }

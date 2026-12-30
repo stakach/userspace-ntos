@@ -17651,7 +17651,7 @@ fn thread_wait_state_set_badge(
 
 #[track_caller]
 fn thread_wait_state_park_badge_waiting(handler: &mut ExecNtHandler, badge: u64) {
-    let caller = handler.admit_hosted_thread_ingress(badge).ok().and_then(|runtime|
+    let caller = handler.admitted_hosted_thread(badge).ok().and_then(|runtime|
         handler.capture_provider_logical_caller(
             runtime.pi, runtime.tid, runtime.badge, runtime.tcb,
         ));
@@ -18293,7 +18293,7 @@ unsafe fn keyed_wait_identity(
         return None;
     }
     let hosted = if runtime::owns_hosted_reply(cap) {
-        let binding = handler.admit_hosted_thread_ingress(caller.badge()).ok()?.binding();
+        let binding = handler.admitted_hosted_thread(caller.badge()).ok()?.binding();
         Some(runtime::current_hosted_call_key(binding, cap, info, raw_ssn)?)
     } else {
         if runtime::owns_ingress_reply(cap) { return None; }

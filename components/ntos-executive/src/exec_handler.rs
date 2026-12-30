@@ -8309,10 +8309,20 @@ impl ExecNtHandler {
         self.thread_runtime.reserve(pi, process, tid, badge, role, reservations).is_some()
     }
 
+    /// [`Self::admitted_hosted_thread`] for a caller that keeps the record while it changes the
+    /// tables. The record is large; a caller that only reads it now should borrow it.
     pub(crate) fn admit_hosted_thread_ingress(
         &self,
         badge: u64,
     ) -> Result<HostedThreadRuntime, nt_user_host::thread_slot::ThreadIngressError> {
+        self.admitted_hosted_thread(badge).copied()
+    }
+
+    /// The live thread that owns an ingress badge, if its process attachment is current.
+    pub(crate) fn admitted_hosted_thread(
+        &self,
+        badge: u64,
+    ) -> Result<&HostedThreadRuntime, nt_user_host::thread_slot::ThreadIngressError> {
         use nt_user_host::thread_slot::ThreadIngressError;
         let owner = self.thread_runtime
             .get_by_badge(badge)
@@ -8338,7 +8348,7 @@ impl ExecNtHandler {
         badge: u64,
         tcb: u64,
     ) -> Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller> {
-        let runtime = self.admit_hosted_thread_ingress(badge).ok()?;
+        let runtime = self.admitted_hosted_thread(badge).ok()?;
         if (runtime.pi, runtime.tid, runtime.tcb) != (pi, tid, tcb) {
             return None;
         }
@@ -8353,7 +8363,7 @@ impl ExecNtHandler {
         caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
     ) -> bool {
         caller.validate(
-            self.admit_hosted_thread_ingress(caller.badge()).ok().map(|runtime| runtime.binding()),
+            self.admitted_hosted_thread(caller.badge()).ok().map(|runtime| runtime.binding()),
             self.pm.thread_lifetime(caller.thread().thread_id()),
         ).is_ok() || unsafe {
             initial_thread_creation::validate_process_create_provider_caller(self, caller)
