@@ -4,8 +4,8 @@ mod memory;
 
 use memory::Space;
 use nt_ndis_miniport::{
-    buffer_lengths, carry_list, complete_list, link_list, next_list, BufferPlace, Refusal,
-    MAX_BUFFERS,
+    buffer_lengths, carry_list, complete_list, fail_list, link_list, mdl_bytes, next_list, BufferPlace,
+    Refusal, MAX_BUFFERS,
 };
 
 const LIST: u64 = 0x1000;
@@ -68,9 +68,18 @@ fn data_in_pieces_becomes_one_buffer() {
     assert_eq!(other.bytes(PLACES[0].data, 100), owner.bytes(DATA + 24, 100));
 
     // Two pages, so two page numbers follow the header.
+    assert_eq!(mdl_bytes(100), 64);
     assert_eq!((other.u64(mdl), other.u16(mdl + 8), other.u16(mdl + 10)), (0, 64, 5));
     assert_eq!(other.u64(mdl + 24), PLACES[0].data);
     assert_eq!((other.u64(mdl + 32), other.u32(mdl + 40), other.u32(mdl + 44)), (0xB_0000, 100, 0xFF0));
+}
+
+/// Wherever the data starts in its page.
+#[test]
+fn an_mdl_has_room_for_every_page_its_data_may_touch() {
+    for (length, pages) in [(0, 1), (1, 1), (2, 2), (0x1000, 2), (0x1001, 2), (0x1002, 3)] {
+        assert_eq!(mdl_bytes(length), 48 + 8 * pages, "{length}");
+    }
 }
 
 #[test]
@@ -90,6 +99,8 @@ fn values_travel_and_private_fields_stay() {
     other.put_u32(COPY + 140, 0xC000_009A);
     complete_list(&other, COPY, &owner, LIST).unwrap();
     assert_eq!((owner.u32(LIST + 140), owner.u64(LIST + 56)), (0xC000_009A, 0x5EC));
+    fail_list(&owner, LIST, 0xC000_00BBu32 as i32).unwrap();
+    assert_eq!((owner.u32(LIST + 140), owner.u64(LIST + 144)), (0xC000_00BB, 0x100));
 }
 
 #[test]

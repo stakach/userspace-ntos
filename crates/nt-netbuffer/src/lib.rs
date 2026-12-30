@@ -116,6 +116,17 @@ pub unsafe fn allocate_list_pool<M: DriverMemory>(
     pool.cast()
 }
 
+/// `NdisFreeNetBufferListPool`. Lists of the pool that are still out free themselves without it.
+///
+/// # Safety
+/// `handle` is null or a pool of this crate that is not used again.
+pub unsafe fn free_list_pool<M: DriverMemory>(memory: &M, handle: *mut u8) {
+    if list_pool(handle).is_some() {
+        (*handle.cast::<ListPool>()).magic = 0;
+        memory.free(handle);
+    }
+}
+
 unsafe fn list_pool<'a>(handle: *mut u8) -> Option<&'a ListPool> {
     handle
         .cast::<ListPool>()

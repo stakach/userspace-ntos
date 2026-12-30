@@ -9,6 +9,7 @@ const NATIVE: &str =
 fn the_family_netio_imports_is_resident_as_one() {
     for name in [
         "NdisAllocateNetBufferListPool",
+        "NdisFreeNetBufferListPool",
         "NdisAllocateNetBufferAndNetBufferList",
         "NdisFreeNetBufferList",
         "NdisAllocateCloneNetBufferList",

@@ -23,6 +23,13 @@ pub enum Ndis6Argument {
     StatusIndication,
     /// The copy the miniport got of a request that `ndis.sys` owns.
     LentOidRequest,
+    /// Frames the card received. They stay the miniport's.
+    ReceivedLists,
+    /// Where the indicating thread learns which routine takes the frames back. `ndis.sys` has no
+    /// such argument.
+    ReturnRoutine,
+    /// The copies the miniport got of frames to send.
+    LentLists,
 }
 
 /// What this system has to remember or forget about a call.
@@ -34,6 +41,8 @@ pub enum Ndis6Effect {
     InterruptRegistration,
     InterruptDeregistration,
     OidRequestCompletion,
+    ReceiveIndication,
+    SendCompletion,
 }
 
 use Ndis6Argument::*;
@@ -89,6 +98,17 @@ pub(super) fn policy(export_name: &str) -> Option<HostedProviderExportMarshalPol
         "NdisMOidRequestComplete" => export_policy_with_effect_and_result(
             &[ProviderHandle, Ndis6(LentOidRequest), Scalar],
             Effect::Ndis6(OidRequestCompletion),
+            Void,
+        ),
+        // The gate of this call asks `ndis.sys` to be done with the frames when it returns.
+        "NdisMIndicateReceiveNetBufferLists" => export_policy_with_effect_and_result(
+            &[ProviderHandle, Ndis6(ReceivedLists), Scalar, Scalar, Scalar, Ndis6(ReturnRoutine)],
+            Effect::Ndis6(ReceiveIndication),
+            Void,
+        ),
+        "NdisMSendNetBufferListsComplete" => export_policy_with_effect_and_result(
+            &[ProviderHandle, Ndis6(LentLists), Scalar],
+            Effect::Ndis6(SendCompletion),
             Void,
         ),
         "NdisMPauseComplete" => void_export_policy(&[ProviderHandle]),

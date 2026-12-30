@@ -68,6 +68,12 @@ mod hosted_dxg_registration;
 mod hosted_ndis_send_shadow;
 #[path = "hosted_ndis6.rs"]
 mod hosted_ndis6;
+#[path = "hosted_ndis6_lists.rs"]
+mod hosted_ndis6_lists;
+#[path = "hosted_packet_dma.rs"]
+mod hosted_packet_dma;
+#[path = "hosted_driver_receive.rs"]
+mod hosted_driver_receive;
 #[path = "hosted_provider_call_frame.rs"]
 mod hosted_provider_call_frame;
 use hosted_provider_call_frame::ProviderCallFrame;
@@ -22626,6 +22632,8 @@ struct ProviderMarshalState {
     ndis_packet_free_on_success: bool,
     ndis_packet_free_dependent_component_va: u64,
     ndis6_context: Option<hosted_ndis6::NamedContext>,
+    /// The frames `ndis.sys` has until the call returns.
+    ndis6_indicated: Option<hosted_ndis6_lists::Indicated>,
 }
 
 impl ProviderMarshalState {
@@ -22704,6 +22712,7 @@ impl ProviderMarshalState {
             ndis_packet_free_on_success: false,
             ndis_packet_free_dependent_component_va: 0,
             ndis6_context: None,
+            ndis6_indicated: None,
         }
     }
 }
@@ -25596,6 +25605,9 @@ unsafe fn complete_hosted_provider_driver_registration(
 unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalState) {
     if let Some(context) = state.ndis6_context {
         context.withdraw();
+    }
+    if let Some(indicated) = state.ndis6_indicated {
+        indicated.end();
     }
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(
@@ -33842,7 +33854,14 @@ unsafe fn complete_provider_export_side_effects(
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::InterruptDeregistration) =>
             hosted_ndis6::interrupt_deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
-        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion) => Ok(()),
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::ReceiveIndication) => {
+            if let Some(indicated) = state.ndis6_indicated {
+                indicated.end();
+            }
+            Ok(())
+        }
+        HostedProviderExportSideEffect::Ndis6(
+            Ndis6Effect::OidRequestCompletion | Ndis6Effect::SendCompletion) => Ok(()),
     }
 }
 
@@ -35393,6 +35412,19 @@ impl PreparedProviderExport {
             hosted_ndis6::oid_request_completes(
                 self.tail.singleton.instance,
                 self.tail.dependent_index,
+                self.tail.original_args[1],
+            );
+        }
+        if self.tail.policy.side_effect
+            == HostedProviderExportSideEffect::Ndis6(Ndis6Effect::SendCompletion)
+        {
+            hosted_ndis6_lists::send_completes(
+                nt_ndis_miniport::Miniport {
+                    ndis: self.tail.singleton.instance,
+                    driver: self.tail.dependent_index,
+                },
+                self.tail.dependent_inst,
+                self.tail.original_args[0],
                 self.tail.original_args[1],
             );
         }
@@ -37719,6 +37751,8 @@ unsafe fn service_hosted_provider_callback_service(
     };
     if keeps && !component_target_free(record.dependent_instance) {
         trace_provider_callback_busy(record);
+        hosted_ndis6::undelivered(record, marshal_window_source, provider_inst, arg0, arg1,
+            nt_status::NtStatus::DEVICE_BUSY.raw());
         return hosted_provider_callback_failure(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     record_provider_protocol_receive_request(record);
@@ -40232,9 +40266,12 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
                 }
             }
             unsafe {
-                if let Some(plan) =
+                if let Some(mut plan) =
                     lookup_hosted_provider_singleton_export_plan(request.dll, request.name)
                 {
+                    if let Some(gate) = hosted_driver_receive::gate(request.dll, request.name) {
+                        plan.export_call_gate = gate;
+                    }
                     let Some(writer) = self.thunks.as_mut() else {
                         log_provider_domain_export_thunk_missing(request.dll, request.name, plan);
                         return None;
@@ -41052,10 +41089,12 @@ unsafe fn component_call_ipc_buffer() -> u64 {
         .unwrap_or(crate::IPCBUF_VADDR)
 }
 
-core::arch::global_asm!(
+/// The entry a generated provider-import thunk jumps to, for the given body.
+macro_rules! provider_export_gate {
+    ($gate:literal, $body:literal) => { core::arch::global_asm!(
     ".text",
-    ".globl hosted_provider_export_gate",
-    "hosted_provider_export_gate:",
+    concat!(".globl ", $gate),
+    concat!($gate, ":"),
     // Entry from a generated provider-import thunk:
     //   rax = provider export RVA, r10 = publication cookie
     //   r11 -> { provider domain id, provider domain cookie, gate VA }
@@ -41071,10 +41110,14 @@ core::arch::global_asm!(
     "mov rdx, r10",
     "mov r8, [r11]",
     "mov r9, [r11 + 8]",
-    "call s_hosted_provider_export_gate_body",
+    concat!("call ", $body),
     "add rsp, 0x58",
     "ret",
-);
+    ); };
+}
+pub(crate) use provider_export_gate;
+
+provider_export_gate!("hosted_provider_export_gate", "s_hosted_provider_export_gate_body");
 
 extern "win64" {
     fn hosted_provider_export_gate();
@@ -41149,46 +41192,61 @@ extern "win64" fn s_hosted_provider_export_gate_body(
 ) -> u64 {
     unsafe {
         let arguments = capture_hosted_provider_arguments(arg0, arg1, arg2, arg3, caller_rsp);
-        if let Some((_, _, _, _, grant)) = hosted_irq_lane_context() {
-            if provider_domain_id == 0
-                || provider_domain_cookie == 0
-                || provider_publication_cookie == 0
-            {
-                hosted_irq_lane_protocol_fault(provider_export_rva);
-            }
-            let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
-                kind: nt_hosted_runtime::HostedIrqServiceKind::ProviderImport,
-                service_id: provider_export_rva,
-                target_domain_id: provider_domain_id,
-                target_domain_cookie: provider_domain_cookie,
-                authority_cookie: provider_publication_cookie,
-                grant,
-                argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
-                arguments,
-            });
-            if result.faulted
-                || result.status != STATUS_SUCCESS
-                || result.value_count != 1
-            {
-                hosted_irq_lane_protocol_fault(provider_export_rva);
-            }
-            return result.values[0];
-        }
-        let frame = ProviderCallFrame { arguments, caller_rsp };
-        let (_label, mut result, _, _, _) = call_on4(
-            (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
-            provider_export_rva,
-            provider_publication_cookie,
-            core::ptr::addr_of!(frame) as u64,
-            0,
-        );
-        while result == FSD_DISPATCH_LABEL {
-            component_dispatch_provider_callback_wait_request();
-            let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
-            result = next;
-        }
-        result
+        call_hosted_provider_export(
+            provider_export_rva, provider_publication_cookie, provider_domain_id,
+            provider_domain_cookie, arguments, caller_rsp,
+        )
     }
+}
+
+/// Have the provider's domain run an export for the driver code at `caller_rsp`.
+unsafe fn call_hosted_provider_export(
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    provider_domain_id: u64,
+    provider_domain_cookie: u64,
+    arguments: [u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    caller_rsp: u64,
+) -> u64 {
+    if let Some((_, _, _, _, grant)) = hosted_irq_lane_context() {
+        if provider_domain_id == 0
+            || provider_domain_cookie == 0
+            || provider_publication_cookie == 0
+        {
+            hosted_irq_lane_protocol_fault(provider_export_rva);
+        }
+        let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+            kind: nt_hosted_runtime::HostedIrqServiceKind::ProviderImport,
+            service_id: provider_export_rva,
+            target_domain_id: provider_domain_id,
+            target_domain_cookie: provider_domain_cookie,
+            authority_cookie: provider_publication_cookie,
+            grant,
+            argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
+            arguments,
+        });
+        if result.faulted
+            || result.status != STATUS_SUCCESS
+            || result.value_count != 1
+        {
+            hosted_irq_lane_protocol_fault(provider_export_rva);
+        }
+        return result.values[0];
+    }
+    let frame = ProviderCallFrame { arguments, caller_rsp };
+    let (_label, mut result, _, _, _) = call_on4(
+        (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
+        provider_export_rva,
+        provider_publication_cookie,
+        core::ptr::addr_of!(frame) as u64,
+        0,
+    );
+    while result == FSD_DISPATCH_LABEL {
+        component_dispatch_provider_callback_wait_request();
+        let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
+        result = next;
+    }
+    result
 }
 
 #[no_mangle]

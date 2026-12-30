@@ -25,6 +25,8 @@ struct Context {
     kind: ContextKind,
     value: u64,
     device: u64,
+    /// The handle `ndis.sys` gave the adapter.
+    adapter: u64,
 }
 
 #[derive(Default)]
@@ -49,17 +51,30 @@ impl Contexts {
         kind: ContextKind,
         value: u64,
         device: u64,
+        adapter: u64,
     ) -> Result<bool, Refusal> {
         if let Some(index) = self.position(miniport, kind, value) {
             return if self.0[index].device == device { Ok(false) } else { Err(Refusal::BadObject) };
         }
         self.0.try_reserve(1).map_err(|_| Refusal::NoRoom)?;
-        self.0.push(Context { miniport, kind, value, device });
+        self.0.push(Context { miniport, kind, value, device, adapter });
         Ok(true)
     }
 
     pub fn device(&self, miniport: Miniport, kind: ContextKind, value: u64) -> Option<u64> {
         self.position(miniport, kind, value).map(|index| self.0[index].device)
+    }
+
+    /// The device behind a handle of `ndis.sys`, and the miniport's own context for it.
+    pub fn adapter(&self, miniport: Miniport, adapter: u64) -> Option<(u64, u64)> {
+        self.0
+            .iter()
+            .find(|row| {
+                row.miniport == miniport
+                    && row.kind == ContextKind::Adapter
+                    && row.adapter == adapter
+            })
+            .map(|row| (row.device, row.value))
     }
 
     pub fn forget(&mut self, miniport: Miniport, kind: ContextKind, value: u64) {

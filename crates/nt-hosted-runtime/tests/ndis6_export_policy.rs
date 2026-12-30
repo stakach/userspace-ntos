@@ -71,24 +71,28 @@ const POLICIES: &[Policy] = &[
         HostedProviderExportSideEffect::Ndis6(OidRequestCompletion),
         Void,
     ),
+    (
+        "NdisMIndicateReceiveNetBufferLists",
+        &[ProviderHandle, Ndis6(ReceivedLists), Scalar, Scalar, Scalar, Ndis6(ReturnRoutine)],
+        HostedProviderExportSideEffect::Ndis6(ReceiveIndication),
+        Void,
+    ),
+    (
+        "NdisMSendNetBufferListsComplete",
+        &[ProviderHandle, Ndis6(LentLists), Scalar],
+        HostedProviderExportSideEffect::Ndis6(SendCompletion),
+        Void,
+    ),
     ("NdisMPauseComplete", &[ProviderHandle], NoEffect, Void),
     ("NdisMRestartComplete", &[ProviderHandle, Scalar], NoEffect, Void),
 ];
 
 #[test]
-fn each_control_call_says_what_crosses() {
+fn each_call_says_what_crosses() {
     for &(name, arguments, effect, result) in POLICIES {
         let policy = hosted_provider_export_marshal_policy("NDIS.SYS", name).expect(name);
         assert_eq!(&policy.args[..policy.argument_count.into()], arguments, "{name}");
         assert_eq!(policy.side_effect, effect, "{name}");
         assert_eq!(policy.result_semantics, result, "{name}");
-    }
-}
-
-/// A driver that needs one of these must fail to load rather than lose its packets.
-#[test]
-fn calls_that_carry_packets_are_not_offered_yet() {
-    for name in ["NdisMIndicateReceiveNetBufferLists", "NdisMSendNetBufferListsComplete"] {
-        assert!(hosted_provider_export_marshal_policy("ndis.sys", name).is_none(), "{name}");
     }
 }

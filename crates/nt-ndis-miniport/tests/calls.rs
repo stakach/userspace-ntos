@@ -58,15 +58,18 @@ const SECOND: Miniport = Miniport { ndis: 1, driver: 3 };
 #[test]
 fn a_context_stands_for_one_device_of_one_driver() {
     let mut contexts = Contexts::new();
-    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 7), Ok(true));
-    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 7), Ok(false));
-    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 8), Err(Refusal::BadObject));
-    contexts.name(FIRST, Interrupt, 0x10, 8).unwrap();
-    contexts.name(SECOND, Adapter, 0x10, 9).unwrap();
+    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 7, 0x57), Ok(true));
+    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 7, 0x57), Ok(false));
+    assert_eq!(contexts.name(FIRST, Adapter, 0x10, 8, 0x58), Err(Refusal::BadObject));
+    contexts.name(FIRST, Interrupt, 0x10, 8, 0x58).unwrap();
+    contexts.name(SECOND, Adapter, 0x10, 9, 0x59).unwrap();
     assert_eq!(contexts.device(FIRST, Adapter, 0x10), Some(7));
     assert_eq!(contexts.device(FIRST, Interrupt, 0x10), Some(8));
     assert_eq!(contexts.device(SECOND, Adapter, 0x10), Some(9));
     assert_eq!(contexts.device(SECOND, Interrupt, 0x10), None);
+    assert_eq!(contexts.adapter(FIRST, 0x57), Some((7, 0x10)));
+    assert_eq!(contexts.adapter(FIRST, 0x58), None, "an interrupt's context is no adapter's");
+    assert_eq!(contexts.adapter(SECOND, 0x59), Some((9, 0x10)));
     contexts.forget(FIRST, Interrupt, 0x10);
     assert_eq!(contexts.device(FIRST, Interrupt, 0x10), None);
     assert_eq!(contexts.device(FIRST, Adapter, 0x10), Some(7));
@@ -75,10 +78,10 @@ fn a_context_stands_for_one_device_of_one_driver() {
 #[test]
 fn a_context_ends_with_its_device_and_with_its_driver() {
     let mut contexts = Contexts::new();
-    contexts.name(FIRST, Adapter, 0x10, 7).unwrap();
-    contexts.name(FIRST, Adapter, 0x20, 8).unwrap();
-    contexts.name(FIRST, Interrupt, 0x10, 7).unwrap();
-    contexts.name(SECOND, Adapter, 0x10, 7).unwrap();
+    contexts.name(FIRST, Adapter, 0x10, 7, 0x57).unwrap();
+    contexts.name(FIRST, Adapter, 0x20, 8, 0x58).unwrap();
+    contexts.name(FIRST, Interrupt, 0x10, 7, 0x57).unwrap();
+    contexts.name(SECOND, Adapter, 0x10, 7, 0x57).unwrap();
     contexts.forget_device(FIRST, Adapter, 7);
     assert_eq!(contexts.device(FIRST, Adapter, 0x10), None);
     assert_eq!(contexts.device(FIRST, Adapter, 0x20), Some(8));

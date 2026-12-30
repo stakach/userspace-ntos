@@ -19,8 +19,10 @@ fn block<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 /// overwrite what the other left there for its Call (#1305).
 #[test]
 fn gates_leave_arguments_on_the_calling_threads_stack() {
-    for gate in ["s_hosted_provider_export_gate_body", "s_hosted_provider_callback_gate_body"] {
-        let body = block(DRIVER, &format!("extern \"win64\" fn {gate}("), "\n}\n");
+    for gate in ["unsafe fn call_hosted_provider_export(",
+        "extern \"win64\" fn s_hosted_provider_callback_gate_body("]
+    {
+        let body = block(DRIVER, gate, "\n}\n");
         assert!(body.contains("let frame = ProviderCallFrame { arguments, caller_rsp };"), "{gate}");
         assert!(body.contains("core::ptr::addr_of!(frame) as u64"), "{gate}");
         assert!(!body.contains("shared_va()") && !body.contains("FSD_SHARED_VADDR"), "{gate}");

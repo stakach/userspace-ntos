@@ -107,6 +107,20 @@ fn pieces() -> [Vec<u8>; 3] {
 }
 
 #[test]
+fn a_freed_pool_leaves_nothing_and_is_no_pool() {
+    let host = Host::default();
+    unsafe {
+        let pool = host.pool(0, true, 0);
+        assert_eq!(host.live(), 1);
+        free_list_pool(&host, pool);
+        assert_eq!(host.live(), 0);
+        free_list_pool(&host, ptr::null_mut());
+        let mut other = [0u64; 8];
+        free_list_pool(&host, other.as_mut_ptr().cast());
+    }
+}
+
+#[test]
 fn a_pool_accepts_only_what_the_wdk_allows() {
     let host = Host::default();
     let good = parameters(32, true, 0);
