@@ -34,7 +34,7 @@ fn executor_drives_queued_worker_after_root_restore_before_new_ingress() {
     let outer = between(MAINTENANCE,
         "crate::ipc_message::preserving_received(|| {", "crate::driver_launch::trace_pending_start_child_root_gate();");
     let restore = outer.find("drain_root_restores();").expect("restore prior root owners");
-    let drive = outer.find("hosted_provider_export_lane::drain_queued_startups(")
+    let drive = outer.find("start_queued_provider_worker();")
         .expect("outer-turn provider startup drain");
     assert!(restore < drive,
         "queued worker startup must run after previous root restores settle");
