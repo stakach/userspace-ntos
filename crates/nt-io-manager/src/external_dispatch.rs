@@ -1028,7 +1028,7 @@ impl<P> IoManager<P> {
         let file = self.file(file_id).ok_or(NtStatus::INVALID_HANDLE)?;
         if file.client_id != client
             || file.device_id != device_id
-            || file.driver_context != Some(file_context)
+            || file.request_context() != file_context
             || !file.state.is_open()
         {
             return Err(NtStatus::INVALID_HANDLE);
@@ -1387,7 +1387,7 @@ impl<P> IoManager<P> {
                 create.related_file = file.related_file;
                 0
             } else {
-                file.driver_context.unwrap_or(0)
+                file.request_context()
             }
         } else {
             user_data

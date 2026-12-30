@@ -566,6 +566,8 @@ pub(crate) mod win32k_device_pointers;
 pub(crate) mod hosted_add_device_rollback;
 #[path = "hosted_file_dispatch.rs"]
 mod hosted_file_dispatch;
+#[path = "hosted_request_caller.rs"]
+mod hosted_request_caller;
 
 pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
     hosted_file_dispatch::trace_primary_wait_before_root_idle();
@@ -826,6 +828,13 @@ mod hosted_driver_cache;
 mod hosted_driver_cache_map;
 #[path = "hosted_driver_cache_mdl.rs"]
 mod hosted_driver_cache_mdl;
+#[path = "hosted_driver_section_use.rs"]
+mod hosted_driver_section_use;
+pub(crate) use hosted_driver_section_use::{
+    record_section_file, service as service_hosted_section_use,
+};
+#[path = "hosted_driver_section_paging.rs"]
+mod hosted_driver_section_paging;
 #[path = "hosted_driver_fast_io.rs"]
 mod hosted_driver_fast_io;
 #[path = "hosted_driver_file_request.rs"]
@@ -2029,6 +2038,7 @@ pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
 pub const FSD_SERVICE_CALLBACK_OBJECT_LABEL: u64 = hosted_driver_callback_object::LABEL;
 pub const FSD_SERVICE_VOLUME_MOUNT_LABEL: u64 = 0x7FA;
+pub const FSD_SERVICE_SECTION_USE_LABEL: u64 = 0x7FD;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2108,6 +2118,7 @@ const _: () = {
         FSD_SERVICE_FS_CHANGE_LABEL,
         FSD_SERVICE_CALLBACK_OBJECT_LABEL,
         FSD_SERVICE_VOLUME_MOUNT_LABEL,
+        FSD_SERVICE_SECTION_USE_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -39087,6 +39098,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_associated_irp::bind(reg);
     hosted_driver_removable_media::bind(reg);
     hosted_driver_fs_support::bind(reg);
+    hosted_driver_section_use::bind(reg);
     hosted_driver_cache::bind(reg);
     hosted_driver_cache_mdl::bind(reg);
     hosted_driver_cache_map::bind(reg);
@@ -43225,7 +43237,18 @@ unsafe fn run_irp_with_bank(
         trace_port_connect_handler(1, canonical_irp_id, devobj, fsctl, handler, 0);
     }
     *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::Uncertain;
-    let ret = fsd_guarded_call(handler, devobj, irp, jb, boundary);
+    let paging = hosted_driver_section_paging::Paging {
+        major, irp_flags: request.irp_flags, file: fo, offset: read_write_byte_offset, data,
+        length: if major == IRP_MJ_READ { outlen } else { inlen },
+    };
+    let ret = match paging.serve() {
+        Some((status, information)) => {
+            write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
+            write_unaligned((irp + 0x38) as *mut u64, information);
+            status
+        }
+        None => fsd_guarded_call(handler, devobj, irp, jb, boundary),
+    };
     if is_create && fo != 0 {
         // A driver that took FILE_OBJECT.Event with FO_SKIP_SET_EVENT publishes its state now.
         hosted_file_event::mirror(fo + nt_io_manager::WDM_X64_FILE_OBJECT_EVENT_OFFSET as u64);
@@ -54024,6 +54047,7 @@ fn hosted_irp_dispatch_request(
 
 fn hosted_irp_explicit_transfer_dispatch(
     instance: usize,
+    caller: nt_process::native_handle::NativeHandleCaller,
     mut ctx: DispatchContext<'_>,
     irp: &IrpProjection,
 ) -> Result<hosted_backend_irp_operations::TraitDispatch, nt_status::NtStatus> {
@@ -54043,7 +54067,7 @@ fn hosted_irp_explicit_transfer_dispatch(
         return Ok(hosted_backend_irp_operations::dispatch(instance, irp, || Some(
             hosted_file_dispatch::execute_kept(
                 instance,
-                unsafe { crate::initial_system_driver_caller() },
+                caller,
                 irp,
                 &packet,
                 &mut ctx.system_buffer[..output_len],
@@ -54089,7 +54113,7 @@ fn hosted_irp_explicit_transfer_dispatch(
     Ok(hosted_backend_irp_operations::dispatch(instance, irp, || Some(
         hosted_file_dispatch::execute_kept(
             instance,
-            unsafe { crate::initial_system_driver_caller() },
+            caller,
             irp,
             &input,
             output,
@@ -54102,13 +54126,16 @@ impl DriverDispatchBackend for HostedDriverBackend {
         ctx: DispatchContext<'_>,
         irp: &IrpProjection,
     ) -> Result<DispatchOutcome, nt_status::NtStatus> {
-        if irp.requestor_tid != 0 {
-            return Err(nt_status::NtStatus::INVALID_HANDLE);
+        let caller = unsafe {
+            crate::service_sec_image::with_provider_process_manager(|pm| {
+                hosted_request_caller::of(pm, irp.requestor_tid)
+            })
         }
+        .map_err(|status| nt_status::NtStatus(status as i32))?;
         use hosted_backend_irp_operations::TraitDispatch;
         let result = if matches!(irp.parameters, IoParameters::Scsi(_))
             || ctx.has_nonbuffered_transfer() {
-            hosted_irp_explicit_transfer_dispatch(self.instance, ctx, irp)?
+            hosted_irp_explicit_transfer_dispatch(self.instance, caller, ctx, irp)?
         } else {
             // Legacy File transport supplies one combined bank, with separate output
             // following input for direct/Neither controls and EA/quota requests.
@@ -54124,7 +54151,7 @@ impl DriverDispatchBackend for HostedDriverBackend {
             hosted_backend_irp_operations::dispatch(instance, irp, || Some(
                 hosted_file_dispatch::execute_kept(
                     instance,
-                    unsafe { crate::initial_system_driver_caller() },
+                    caller,
                     irp,
                     &input,
                     &mut ctx.system_buffer[output_offset..output_end],
@@ -64550,7 +64577,8 @@ fn hosted_dma_status(error: DmaError) -> nt_status::NtStatus {
             nt_status::NtStatus::INVALID_DEVICE_REQUEST
         }
         DmaError::AdapterConflict => nt_status::NtStatus::CONFLICTING_ADDRESSES,
-        DmaError::AdapterBusy => nt_status::NtStatus::DEVICE_BUSY,
+        DmaError::AdapterBusy | DmaError::WindowBusy => nt_status::NtStatus::DEVICE_BUSY,
+        DmaError::WindowExhausted => nt_status::NtStatus::INSUFFICIENT_RESOURCES,
         DmaError::Quarantined => nt_status::NtStatus::DEVICE_NOT_READY,
     }
 }
@@ -82392,7 +82420,7 @@ impl FileIrpPumpContinuation {
     drop(active_dispatch);
     if major == FSD_DISPATCH_ACK_COMPLETION
         && pr.completed && !guarded_abort && pr.status == STATUS_SUCCESS
-        && hosted_scsi_dma_reservation::release_after_ack(canonical_irp_id).is_err()
+        && hosted_scsi_dma_reservation::release(canonical_irp_id).is_err()
     {
         hosted_scsi_dma_reservation::quarantine(canonical_irp_id);
     }
@@ -82613,7 +82641,7 @@ pub(crate) fn hosted_file_route(file_id: u64) -> Option<(u64, u64)> {
     if file.client_id != ClientId(IO_MANAGER_COMPONENT_ID) || !file.state.is_open() {
         return None;
     }
-    Some((file.device_id.raw(), file.driver_context.unwrap_or(0)))
+    Some((file.device_id.raw(), file.request_context()))
 }
 
 /// Diagnostic spelling of a canonical File's name; nothing is printed for an absent File.

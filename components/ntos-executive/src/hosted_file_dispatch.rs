@@ -200,7 +200,7 @@ impl ExecuteTail {
         if self.scsi_data {
             match result {
                 Some(HostedIrpTransportResult::NotDispatched { .. }) => {
-                    if unsafe { hosted_scsi_dma_reservation::release_after_ack(self.irp_id) }
+                    if unsafe { hosted_scsi_dma_reservation::release(self.irp_id) }
                         .is_err()
                     {
                         unsafe { hosted_scsi_dma_reservation::quarantine(self.irp_id) };

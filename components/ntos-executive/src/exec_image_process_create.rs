@@ -107,7 +107,7 @@ impl ExecNtHandler {
         captured_leaf[..leaf.len()].copy_from_slice(leaf);
         let leaf = &captured_leaf[..leaf.len()];
         let mut image_path = [0; nt_exe_image::MAX_NT_IMAGE_PATH];
-        let (path_len, root) = dynamic_hosted_nt_image_path(path, leaf, &mut image_path)
+        let (path_len, root) = self.native_process_image_name(view, &mut image_path)?
             .ok_or_else(|| {
                 trace_image_admission_not_supported(b"path-unaccepted", Some(path));
                 STATUS_NOT_SUPPORTED

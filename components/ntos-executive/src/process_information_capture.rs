@@ -3,7 +3,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use nt_exe_image::{HostedImageRoot, HostedProcessImageRef};
+use nt_exe_image::HostedProcessImageRef;
 use nt_process::{ProcessId, ProcessManager, PROCESS_QUERY_INFORMATION};
 
 const STATUS_SUCCESS: u32 = 0;
@@ -11,15 +11,17 @@ const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 const IMAGE_INFORMATION_SIZE: usize = 0x40;
 const UNICODE_STRING_SIZE: usize = 0x10;
 
 /// The caller must select this from the exact live process/image mapping, including its
 /// generation, after resolving the query handle. The captured PE bytes are never fabricated.
-#[derive(Clone, Copy)]
 pub struct ProcessImageEvidence<'a> {
     pub process_id: ProcessId,
     pub image: HostedProcessImageRef<'a>,
+    /// Below a drive letter; `None` for a volume that has none.
+    pub dos_path: Option<Vec<u16>>,
     pub image_information: [u8; IMAGE_INFORMATION_SIZE],
 }
 
@@ -59,7 +61,6 @@ pub fn capture_process_information<'a>(
     class: u32,
     output_address: u64,
     output_length: u32,
-    dos_root: &[u8],
     image_for_process: impl FnOnce(ProcessId) -> Option<ProcessImageEvidence<'a>>,
 ) -> CapturedProcessInformation {
     if class != 37 && class != 43 {
@@ -90,24 +91,9 @@ pub fn capture_process_information<'a>(
     let required = if class == 37 {
         IMAGE_INFORMATION_SIZE
     } else {
-        let mut path = Vec::new();
-        let extra = usize::from(evidence.image.image_root == HostedImageRoot::System32) * 9;
-        let Some(capacity) = dos_root
-            .len()
-            .checked_add(extra + 1 + evidence.image.leaf.len())
-        else {
-            return CapturedProcessInformation::error(nt_process::STATUS_INVALID_PARAMETER);
+        let Some(path) = evidence.dos_path else {
+            return CapturedProcessInformation::error(STATUS_OBJECT_PATH_NOT_FOUND);
         };
-        if path.try_reserve_exact(capacity).is_err() {
-            return CapturedProcessInformation::error(STATUS_INSUFFICIENT_RESOURCES);
-        }
-        path.extend_from_slice(dos_root);
-        path.extend_from_slice(if evidence.image.image_root == HostedImageRoot::System32 {
-            b"\\System32\\"
-        } else {
-            b"\\"
-        });
-        path.extend_from_slice(evidence.image.leaf);
         let Some(byte_length) = path.len().checked_mul(2) else {
             return CapturedProcessInformation::error(nt_process::STATUS_INVALID_PARAMETER);
         };
@@ -135,9 +121,9 @@ pub fn capture_process_information<'a>(
                 return CapturedProcessInformation::error(STATUS_ACCESS_VIOLATION);
             };
             bytes[8..16].copy_from_slice(&buffer_address.to_le_bytes());
-            for (index, &byte) in path.iter().enumerate() {
+            for (index, unit) in path.iter().enumerate() {
                 let offset = UNICODE_STRING_SIZE + index * 2;
-                bytes[offset..offset + 2].copy_from_slice(&(byte as u16).to_le_bytes());
+                bytes[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
             }
         }
         required

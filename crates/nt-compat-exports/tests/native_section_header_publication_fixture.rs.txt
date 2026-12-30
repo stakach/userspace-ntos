@@ -65,7 +65,7 @@ mod hosted_file_owners {
     }
 }
 pub(crate) fn cancel_irp_if_pending(_: u64) -> Result<(), ()> { unreachable!() }
-fn trace_image_not_supported(_: &Work, _: &[u8], _: u32) { unreachable!() }
+fn trace_image_failure(_: &Work, _: &[u8], _: u32) { unreachable!() }
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut ATTEMPTED: Vec<u64> = Vec::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);

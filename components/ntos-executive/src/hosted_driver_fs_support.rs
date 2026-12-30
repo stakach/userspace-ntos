@@ -172,24 +172,6 @@ extern "win64" fn release_vpb_lock(old_irql: u8) {
     hosted_driver_spin_lock::release_restore_irql(VPB_SPIN_LOCK.as_ptr() as u64, old_irql);
 }
 
-const SECTION_DATA: u64 = 0x00;
-const SECTION_IMAGE: u64 = 0x10;
-
-unsafe fn has_section(pointers: u64, which: u64) -> bool {
-    read_unaligned((pointers + which) as *const u64) != 0
-}
-
-/// `BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS, MMFLUSH_TYPE)`. An image that is mapped
-/// stays mapped, so the caller may not write to the file or delete it.
-unsafe extern "win64" fn flush_image_section(pointers: u64, _flush_type: u32) -> u8 {
-    (!has_section(pointers, SECTION_IMAGE)).into()
-}
-
-/// `BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS, PLARGE_INTEGER NewFileSize)`.
-unsafe extern "win64" fn can_file_be_truncated(pointers: u64, _new_size: u64) -> u8 {
-    (!has_section(pointers, SECTION_IMAGE) && !has_section(pointers, SECTION_DATA)).into()
-}
-
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("ExLocalTimeToSystemTime", local_time_to_system_time as *const () as usize as u64);
     reg.bind("ExSystemTimeToLocalTime", system_time_to_local_time as *const () as usize as u64);
@@ -207,8 +189,6 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("RtlNumberOfClearBits", number_of_clear_bits as *const () as usize as u64);
     reg.bind("RtlGenerate8dot3Name", generate_short_name as *const () as usize as u64);
     reg.bind("RtlDecompressBuffer", decompress_buffer as *const () as usize as u64);
-    reg.bind("MmFlushImageSection", flush_image_section as *const () as usize as u64);
-    reg.bind("MmCanFileBeTruncated", can_file_be_truncated as *const () as usize as u64);
     reg.bind("IoCheckEaBufferValidity", check_ea_buffer as *const () as usize as u64);
     reg.bind("IoGetStackLimits", stack_limits as *const () as usize as u64);
     reg.bind("MmQuerySystemSize", system_size as *const () as usize as u64);

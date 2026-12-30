@@ -312,7 +312,9 @@ unsafe fn serve(
         let device = |address| io.hosted_device_by_identity(domain, address)
             .ok_or(NtStatus::INVALID_PARAMETER);
         let (volume, file_system) = (device(a1)?, device(a2)?);
-        return io.forget_file_system(volume, file_system);
+        io.forget_file_system(volume, file_system)?;
+        crate::mounted_volume::retire_section_mount(file_system);
+        return Ok(());
     }
     let running = (*core::ptr::addr_of_mut!(RUNNING)).as_mut()
         .filter(|running| running.question.file_system.domain() == domain
@@ -371,5 +373,8 @@ unsafe fn record_mount(
     if owner(mounted).is_none() || owner(mounted) != owner(question.file_system.device_id()) {
         return Err(NtStatus::INVALID_DEVICE_REQUEST);
     }
-    io.mount_file_system(question.volume, mounted)
+    io.mount_file_system(question.volume, mounted)?;
+    crate::mounted_volume::publish_section_mount(mounted)
+        .inspect_err(|_| io.forget_file_system(question.volume, mounted)
+            .expect("the volume was mounted just now"))
 }
