@@ -106,11 +106,12 @@ static PNP_START_LOOKUP_CONTEXT_TRACE_N: AtomicUsize = AtomicUsize::new(32);
 mod driver_launch {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum DriverClass { Device, Other }
-    #[derive(Clone, Copy)]
-    pub enum DeviceState { Enumerated }
+    pub use super::nt_pnp_manager::DeviceState;
     pub fn hosted_pnp_start_diagnostic_identity(
         _: &str,
-    ) -> Option<(u64, u64, u64, DeviceState, Option<bool>)> { None }
+    ) -> Option<(u64, u64, u64, DeviceState, Option<bool>)> {
+        super::RAW_DEVICE_OK.with(|raw| Some((1, 1, 1, DeviceState::Enumerated, raw.get())))
+    }
 }
 
 #[derive(Clone)]
@@ -123,6 +124,13 @@ enum Outcome { NamedService, DirectPending, NoStartIrp(u32) }
 mod nt_pnp_manager {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ExistingDeviceStartServiceError { MissingService, Failure(i32) }
+    #[derive(Clone, Copy)]
+    pub enum DeviceState { Enumerated }
+    pub fn may_acknowledge_unstarted_start_action(
+        state: Option<DeviceState>, raw_device_ok: Option<bool>, has_problem: bool,
+    ) -> bool {
+        state.is_some() && raw_device_ok == Some(false) && !has_problem
+    }
 }
 use nt_pnp_manager::ExistingDeviceStartServiceError;
 #[derive(Clone, Copy)]
@@ -141,6 +149,7 @@ struct Handler {
 }
 impl Handler {
     fn new(raw_device_ok: bool) -> Self {
+        RAW_DEVICE_OK.with(|raw| raw.set(Some(raw_device_ok)));
         Self { raw_device_ok, no_irp_calls: 0, direct_calls: 0,
             pnp_status: PnpStatus { records: [StatusRecord { status: 0, problem: 0 }] } }
     }
@@ -149,6 +158,9 @@ impl Handler {
         Outcome::NoStartIrp(status)
     }
     fn pnp_status_slot(&self, _: &str) -> Option<usize> { None }
+    fn pnp_runtime_status(&self, _: &str) -> (u32, u32) {
+        (self.pnp_status.records[0].status, self.pnp_status.records[0].problem)
+    }
     // The native direct path may call this seam once its retained owner exists.
     fn start_hosted_raw_pdo(&mut self, _: &str, request: Request) -> Outcome {
         if !self.raw_device_ok {
@@ -162,6 +174,7 @@ fn print_str(_: &[u8]) {}
 fn print_u64(_: u64) {}
 fn print_hex_u64(_: u64) {}
 thread_local! {
+    static RAW_DEVICE_OK: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
     static LOOKUP: RefCell<Result<DriverServiceLaunchSpec, ExistingDeviceStartServiceError>> =
         RefCell::new(Err(ExistingDeviceStartServiceError::MissingService));
 }
@@ -225,13 +238,21 @@ fn configured_service_keeps_the_named_function_stack() {
 }
 
 #[test]
-fn nonraw_or_other_lookup_failure_cannot_take_direct_start() {
+fn a_device_without_a_service_or_raw_access_is_left_as_it_is() {
     set_lookup(Err(ExistingDeviceStartServiceError::MissingService));
     let mut nonraw = Handler::new(false);
-    assert_eq!(unsafe { nonraw.decide() },
-        Outcome::NoStartIrp(STATUS_OBJECT_NAME_NOT_FOUND));
+    assert_eq!(unsafe { nonraw.decide() }, Outcome::NoStartIrp(0));
     assert_eq!(nonraw.direct_calls, 0);
 
+    let mut problem = Handler::new(false);
+    problem.pnp_status.records[0].status = 0x400;
+    assert_eq!(unsafe { problem.decide() },
+        Outcome::NoStartIrp(STATUS_OBJECT_NAME_NOT_FOUND));
+    assert_eq!(problem.direct_calls, 0);
+}
+
+#[test]
+fn other_lookup_failure_cannot_take_direct_start() {
     set_lookup(Err(ExistingDeviceStartServiceError::Failure(STATUS_ACCESS_DENIED as i32)));
     let mut refused = Handler::new(true);
     assert_eq!(unsafe { refused.decide() }, Outcome::NoStartIrp(STATUS_ACCESS_DENIED));

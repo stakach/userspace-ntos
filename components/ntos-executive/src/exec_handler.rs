@@ -18107,17 +18107,42 @@ impl ExecNtHandler {
             .map_err(|status| status as u32)
     }
 
+    /// Whether `instance` is a device now. The registry also keeps the keys of absent devices.
     fn pnp_device_exists(instance: &str) -> Result<bool, u32> {
-        match Self::pnp_query(
+        let registered = match Self::pnp_query(
             nt_config_abi::pnp_query_kind::DEVICE_EXISTS,
             0,
             instance,
             &[],
         ) {
-            Ok(_) => Ok(true),
-            Err(STATUS_NO_SUCH_DEVICE) => Ok(false),
-            Err(status) => Err(status),
+            Ok(_) => true,
+            Err(STATUS_NO_SUCH_DEVICE) => false,
+            Err(status) => return Err(status),
+        };
+        let state = unsafe { driver_launch::hosted_pnp_device_state_for_instance(instance) };
+        Ok(nt_pnp_manager::device_is_present(instance, registered, state))
+    }
+
+    fn pnp_related_device(relation: u32, instance: &str) -> Result<alloc::string::String, u32> {
+        let snapshot = Self::pnp_query(
+            nt_config_abi::pnp_query_kind::RELATED_DEVICE,
+            relation,
+            instance,
+            &[],
+        )?;
+        if snapshot.strings.len() != 1 || !snapshot.payload.is_empty() {
+            return Err(STATUS_INVALID_PARAMETER);
         }
+        Ok(snapshot.strings.into_iter().next().unwrap())
+    }
+
+    /// Read the instance that a control names. It has to be a device now.
+    unsafe fn pnp_read_present_instance(&mut self, buffer: u64) -> Result<alloc::string::String, u32> {
+        let instance = self.pnp_read_device_instance(buffer)?;
+        if !Self::pnp_device_exists(&instance)? {
+            return Err(STATUS_NO_SUCH_DEVICE);
+        }
+        Ok(instance)
     }
 
     fn pnp_append_utf16_z(out: &mut alloc::vec::Vec<u8>, s: &str) {
@@ -18678,13 +18703,8 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < required_len {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
-            Ok(instance) => instance,
-            Err(status) => return status,
-        };
-        match Self::pnp_device_exists(&instance) {
-            Ok(true) => 0,
-            Ok(false) => STATUS_NO_SUCH_DEVICE,
+        match self.pnp_read_present_instance(buffer) {
+            Ok(_) => 0,
             Err(status) => status,
         }
     }
@@ -18929,6 +18949,18 @@ impl ExecNtHandler {
         let spec = match live_config_existing_device_start_service(&instance, SERVICE_DEMAND_START, true) {
             Ok(spec) => spec,
             Err(nt_pnp_manager::ExistingDeviceStartServiceError::MissingService) => {
+                const DN_HAS_PROBLEM: u32 = 0x0000_0400;
+                let has_problem = self.pnp_runtime_status(&instance).0 & DN_HAS_PROBLEM != 0;
+                let (state, raw_device_ok) =
+                    match driver_launch::hosted_pnp_start_diagnostic_identity(&instance) {
+                        Some((_, _, _, state, raw_device_ok)) => (Some(state), raw_device_ok),
+                        None => (None, None),
+                    };
+                if nt_pnp_manager::may_acknowledge_unstarted_start_action(
+                    state, raw_device_ok, has_problem,
+                ) {
+                    no_start_irp!(0);
+                }
                 return self.start_hosted_raw_pdo(&instance, request);
             }
             Err(nt_pnp_manager::ExistingDeviceStartServiceError::Failure(status)) => {
@@ -19233,15 +19265,10 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_DEVICE_CONTROL_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
-        match Self::pnp_device_exists(&instance) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_NO_SUCH_DEVICE,
-            Err(status) => return status,
-        }
         let spec = match live_config_existing_device_launch_spec(&instance, SERVICE_DEMAND_START, false) {
             Ok(spec) if spec.class == driver_launch::DriverClass::Device => spec,
             Ok(_) => return STATUS_INVALID_PARAMETER,
@@ -19317,15 +19344,10 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_QUERY_REMOVE_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
-        match Self::pnp_device_exists(&instance) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_NO_SUCH_DEVICE,
-            Err(status) => return status,
-        }
         let veto_name = match self.pnp_read_u64(buffer + 24) {
             Ok(pointer) => pointer,
             Err(status) => return status,
@@ -19457,7 +19479,7 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_PROPERTY_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
@@ -19494,7 +19516,7 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_RELATED_DEVICE_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
@@ -19518,16 +19540,14 @@ impl ExecNtHandler {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
-        let related = match Self::pnp_query(
-            nt_config_abi::pnp_query_kind::RELATED_DEVICE,
-            relation,
+        let related = match nt_pnp_manager::present_relative(
             &instance,
-            &[],
+            relation,
+            nt_config_manager::pnp_relation::SIBLING,
+            Self::pnp_related_device,
+            Self::pnp_device_exists,
         ) {
-            Ok(snapshot) if snapshot.strings.len() == 1 && snapshot.payload.is_empty() => {
-                snapshot.strings.into_iter().next().unwrap()
-            }
-            Ok(_) => return STATUS_INVALID_PARAMETER,
+            Ok(related) => related,
             Err(status) => return status,
         };
         let mut data = alloc::vec::Vec::new();
@@ -19620,7 +19640,7 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_STATUS_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
@@ -19628,11 +19648,6 @@ impl ExecNtHandler {
             Ok(operation) => operation,
             Err(status) => return status,
         };
-        match Self::pnp_device_exists(&instance) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_NO_SUCH_DEVICE,
-            Err(status) => return status,
-        }
         match operation {
             PNP_GET_DEVICE_STATUS => {
                 let (explicit_status, explicit_problem) = self.pnp_runtime_status(&instance);
@@ -19678,7 +19693,7 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_DEPTH_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
@@ -19704,7 +19719,7 @@ impl ExecNtHandler {
         if buffer == 0 || buffer_len < PNP_CONTROL_RELATIONS_LEN {
             return STATUS_INVALID_PARAMETER;
         }
-        let instance = match self.pnp_read_device_instance(buffer) {
+        let instance = match self.pnp_read_present_instance(buffer) {
             Ok(instance) => instance,
             Err(status) => return status,
         };
@@ -19730,18 +19745,15 @@ impl ExecNtHandler {
                 &instance,
                 &[],
             ) {
-                Ok(snapshot) if snapshot.payload.is_empty() => {
+                Ok(mut snapshot) if snapshot.payload.is_empty() => {
+                    snapshot.strings.retain(|child| Self::pnp_device_exists(child) == Ok(true));
                     Self::pnp_encode_multi_sz_from_strings(&snapshot.strings)
                 }
                 Ok(_) => return STATUS_INVALID_PARAMETER,
                 Err(status) => return status,
             }
         } else {
-            match Self::pnp_device_exists(&instance) {
-                Ok(true) => alloc::vec::Vec::new(),
-                Ok(false) => return STATUS_NO_SUCH_DEVICE,
-                Err(status) => return status,
-            }
+            alloc::vec::Vec::new()
         };
         self.pnp_write_sized_output(buffer + 20, output, output_size, &data)
     }
