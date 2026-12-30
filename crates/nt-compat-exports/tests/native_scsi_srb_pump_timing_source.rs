@@ -28,7 +28,7 @@ fn scsi_srb_timing_brackets_the_exact_component_pump() {
     let exited = dispatch.find("scsi_srb_pump_timing.exit_pump(")
         .expect("RED: record an atomic exit immediately after the component pump");
     let release = dispatch.find("drop(transfer_guard)").unwrap();
-    let ack = dispatch.find("hosted_scsi_dma_reservation::release_after_ack(canonical_irp_id)")
+    let ack = dispatch.find("hosted_scsi_dma_reservation::release(canonical_irp_id)")
         .unwrap();
     assert!(admitted < timing && timing < entered && entered < pump
         && pump < exited && exited < release && release < ack,

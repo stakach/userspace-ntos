@@ -41,6 +41,8 @@ struct Work {
     canonical_irp: Option<IrpId>,
     /// A certain refusal of this source's own File IRP at this physical provider route.
     no_entry_wait: Option<(PeerRoute, NoEntryAdmissionWait)>,
+    /// The request found no room in the DMA window when its room epoch was this.
+    room_wait: Option<u64>,
     entered_provider: bool,
     provider_terminal: bool,
     provider_acknowledged: bool,
@@ -231,6 +233,7 @@ fn capture_status(error: hosted_scsi_srb_capture::CaptureError) -> i32 {
         CaptureError::InvalidCaller | CaptureError::InvalidSource => INVALID_HANDLE,
         CaptureError::InvalidTarget => INVALID_DEVICE_REQUEST,
         CaptureError::InvalidSrb => INVALID_PARAMETER,
+        CaptureError::PoolBusy => DEVICE_BUSY,
     }
 }
 
@@ -389,6 +392,7 @@ pub(super) unsafe fn submit(
         provider_irp: None,
         canonical_irp: None,
         no_entry_wait: None,
+        room_wait: None,
         entered_provider: false,
         provider_terminal: false,
         provider_acknowledged: false,
@@ -458,12 +462,14 @@ impl Work {
     /// This is a local scheduling hint. A missing/replaced route gives no authority to
     /// suppress the row; the next dispatch still validates its exact provider.
     unsafe fn ready_after_no_entry_wait(&self) -> bool {
-        let Some((route, wait)) = self.no_entry_wait else { return true; };
+        if self.no_entry_wait.is_none() && self.room_wait.is_none() { return true; }
         if runtime::retained_service_cancelled(
             self.route, self.dispatch, self.reply, self.token,
         ) || self.source.validate_retained().is_err() {
             return true;
         }
+        if self.room_wait == Some(hosted_scsi_dma_reservation::room_epoch()) { return false; }
+        let Some((route, wait)) = self.no_entry_wait else { return true; };
         let Some(epoch) = hosted_file_owners::current_admission_epoch_for_provider(
             self.provider_instance, route,
         ) else {
@@ -574,9 +580,20 @@ impl Work {
                     initial_information: 0,
                 };
                 self.no_entry_wait = None;
-                let result = match hosted_file_owners::dispatch_scsi_no_entry(
+                self.room_wait = None;
+                let (refusals, _) = hosted_scsi_dma_reservation::room_refusals();
+                let result = hosted_file_owners::dispatch_scsi_no_entry(
                     self.caller, request, &input, &output,
-                ) {
+                );
+                // Room comes back with the end of another transfer, not with a free lane: the
+                // attempt itself freed one.
+                let (refused, epoch) = hosted_scsi_dma_reservation::room_refusals();
+                if result.is_err() && refused != refusals {
+                    self.room_wait = Some(epoch);
+                }
+                let result = match result {
+                    Err(hosted_file_owners::ScsiDispatchRefusal::NoEntry(_))
+                        if self.room_wait.is_some() => return,
                     Err(hosted_file_owners::ScsiDispatchRefusal::NoEntry(receipt)) => {
                         self.observe_no_entry_refusal(receipt);
                         return;
@@ -699,6 +716,27 @@ impl Work {
         self.trace_terminal();
     }
 
+    /// No provider got the request. Its class driver still completes it as one the port driver
+    /// failed, and looks for the reason in the SRB. `false` asks for another turn.
+    unsafe fn fail_unentered_source(&mut self, status: i32) -> bool {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        if matches!(
+            self.source.write_error_completion(status),
+            Err(hosted_scsi_srb_capture::CaptureError::PoolBusy)
+        ) {
+            return false;
+        }
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            print_str(b"[scsi-failure] refused before the port driver n/status=");
+            print_u64(n);
+            print_str(b"/");
+            print_hex(status as u32);
+            print_str(b"\n");
+        }
+        true
+    }
+
     unsafe fn poll_provider(&mut self) {
         let Some(irp) = self.canonical_irp else {
             return;
@@ -764,10 +802,7 @@ impl Work {
         hosted_source_irp_ledger::publish_scsi_source(self.source.children(), provider_irp)
     }
 
-    unsafe fn retire_provider_and_source(&mut self) -> bool {
-        if self.provider_irp.is_some() && !self.source_completed {
-            return false;
-        }
+    unsafe fn acknowledge_provider(&mut self) -> bool {
         if let Some(irp) = self.canonical_irp {
             if !self.provider_acknowledged {
                 if crate::completion_retry::retried(acknowledge_completed_irp_strict(irp.raw())).is_err() {
@@ -780,6 +815,16 @@ impl Work {
                 trace_scsi_progress(8, &self.source, Some(irp), STATUS_SUCCESS, 0, 0);
             }
             self.canonical_irp = None;
+        }
+        true
+    }
+
+    unsafe fn retire_provider_and_source(&mut self) -> bool {
+        if self.provider_irp.is_some() && !self.source_completed {
+            return false;
+        }
+        if !self.acknowledge_provider() {
+            return false;
         }
         if !self.source_released {
             if self.entered_provider {
@@ -800,7 +845,7 @@ impl Work {
             return !ack.reply_entered;
         }
         if self.reply_entered {
-            return self.inline_held && self.source_completed;
+            return self.inline_held && (self.source_completed || !self.provider_acknowledged);
         }
         if self.terminal_status.is_some() {
             return true;
@@ -871,6 +916,9 @@ impl Work {
                 return false;
             }
             if self.source_published {
+                // The result is with the source. A driver that keeps its request for the next
+                // transfer must not keep the provider's part of the DMA window with it.
+                if !self.acknowledge_provider() { return false; }
                 if !self.inline_held || !self.source_completed {
                     return false;
                 }
@@ -950,6 +998,8 @@ impl Work {
             self.source_published = true;
             trace_scsi_progress(5, &self.source, self.provider_irp, status,
                 self.terminal_information, 0);
+        } else if !self.fail_unentered_source(status) {
+            return false;
         }
         self.reply_entered = true;
         let disposition = if self.source_published {

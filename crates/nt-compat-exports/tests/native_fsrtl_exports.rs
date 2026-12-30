@@ -33,6 +33,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../components/ntos-executive/src/hosted_driver_fs_support.rs"),
     ),
     (
+        "hosted_driver_section_use",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_section_use.rs"),
+    ),
+    (
         "hosted_driver_cache",
         include_str!("../../../components/ntos-executive/src/hosted_driver_cache.rs"),
     ),

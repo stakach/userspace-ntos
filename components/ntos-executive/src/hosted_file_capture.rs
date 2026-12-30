@@ -32,7 +32,7 @@ impl Capture {
         let io = io_manager_mut();
         let file = io.file(FileId(self.file_id())).ok_or(STATUS_INVALID_HANDLE as u32)?;
         if file.device_id.raw() != self.device_id()
-            || file.driver_context.unwrap_or(0) != self.fs_context()
+            || file.request_context() != self.fs_context()
         {
             return Err(STATUS_INVALID_HANDLE as u32);
         }

@@ -57,6 +57,10 @@ pub enum DmaError {
     AdapterBusy,
     /// An uncertain DMA effect retains its original mapping and cannot be reused.
     Quarantined,
+    /// The window has no room now. A transfer that holds a part of it will give that part back.
+    WindowBusy,
+    /// The window has no room, and nothing that holds a part of it is bound to end.
+    WindowExhausted,
 }
 
 /// Bus-facing properties supplied by `IoGetDmaAdapter` after validating the caller's

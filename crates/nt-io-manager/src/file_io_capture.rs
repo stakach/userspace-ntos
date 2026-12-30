@@ -132,7 +132,7 @@ impl FileIoCaptureTable {
         let snapshot = FileIoCaptureSnapshot {
             file_id: file,
             device_id: record.device_id,
-            fs_context: record.driver_context.unwrap_or(0),
+            fs_context: record.request_context(),
             granted_access,
         };
         self.retain_snapshot(io, snapshot)
@@ -157,7 +157,7 @@ impl FileIoCaptureTable {
         let snapshot = FileIoCaptureSnapshot {
             file_id: file,
             device_id: metadata.device_id,
-            fs_context: record.driver_context.unwrap_or(0),
+            fs_context: record.request_context(),
             granted_access,
         };
         self.retain_snapshot(io, snapshot)

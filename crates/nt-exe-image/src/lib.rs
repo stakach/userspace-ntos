@@ -10,6 +10,7 @@ mod process_image_layout;
 pub use process_image_layout::ProcessImageLayout;
 pub mod service_group_launch;
 pub mod execution_role;
+pub mod image_name;
 mod process_image_source;
 pub use process_image_source::{ProcessImageSourceError, ProcessImageSourceEvidence};
 
@@ -87,6 +88,8 @@ impl SpawnRequest {
 pub enum HostedImageRoot {
     System32,
     SystemRoot,
+    /// Not a system image: its NT path names its volume.
+    Volume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

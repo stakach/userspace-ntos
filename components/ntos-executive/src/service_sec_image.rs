@@ -19325,10 +19325,15 @@ unsafe fn pending_file_io_redrive_pass(
                     continue;
                 }
                 let file_id = hosted_file_id.expect("attribute CREATE lost its File");
-                if (create.status as i32) < 0 {
+                let remount = nt_io_manager::create_remount::asks_for_remount(
+                    create.status, create.information);
+                if remount || (create.status as i32) < 0 {
+                    let status = if remount {
+                        nt_io_manager::create_remount::OPEN_AGAIN
+                    } else { create.status };
                     (&mut *core::ptr::addr_of_mut!(PENDING_FILE_IO))
                         .complete_attribute_query_inline_owner_exact(identity, pending.irp_id,
-                            create.status, 0)
+                            status, 0)
                         .expect("attribute CREATE terminal lost owner");
                 } else {
                     let mut output = [0u8; 56];

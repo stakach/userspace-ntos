@@ -81,11 +81,11 @@ fn captured(
         class,
         output_address,
         output_length,
-        b"C:\\Windows",
         |resolved| {
             (resolved == target).then_some(ProcessImageEvidence {
                 process_id: target,
                 image: image?,
+                dos_path: Some(r"C:\Windows\System32\caller.exe".encode_utf16().collect()),
                 image_information,
             })
         },
@@ -223,4 +223,20 @@ fn invalid_access_handle_or_unadmitted_image_never_publishes_query_bytes() {
         assert!(result.bytes.is_empty());
         assert_eq!(result.return_length, 0);
     }
+}
+
+#[test]
+fn an_image_on_a_volume_without_a_drive_letter_has_no_dos_name() {
+    let (pm, caller, target, handle, catalog) = fixture();
+    let result = capture_process_information(
+        &pm, caller, handle, 43, 0x9000, 0x200,
+        |_| Some(ProcessImageEvidence {
+            process_id: target,
+            image: catalog.get_by_pi(7)?,
+            dos_path: None,
+            image_information: [0; 0x40],
+        }),
+    );
+    assert_eq!((result.status, result.return_length), (0xC000_003A, 0));
+    assert!(result.bytes.is_empty());
 }

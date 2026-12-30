@@ -736,3 +736,51 @@ fn a_mapping_ends_with_the_last_page_of_the_file() {
     assert!(bytes(&piece)[5..].iter().all(|byte| *byte == 0));
     cache.release(STREAM, [piece], false, false).unwrap();
 }
+
+#[test]
+fn a_mapped_file_is_paged_from_its_cache() {
+    let file = contents(PAGE + 100);
+    let cache = cache(file.clone(), 8);
+    let page_in = |offset: usize| {
+        let mut page = vec![0xAA; PAGE];
+        let read = unsafe { cache.page_in(STREAM, offset as u64, page.as_mut_ptr(), PAGE) };
+        read.unwrap().map(|count| page[..count].to_vec())
+    };
+    // What was written and has not reached the volume is what a mapping shows.
+    write(&cache, 10, b"new").unwrap();
+    assert_eq!(cache.host.disk().files[&FILE], file);
+    assert_eq!(
+        page_in(0).unwrap()[..14],
+        [&file[..10], b"new", &file[13..14]].concat()
+    );
+    assert_eq!(page_in(PAGE).unwrap(), file[PAGE..]);
+    assert_eq!(page_in(2 * PAGE), Err(STATUS_END_OF_FILE));
+}
+
+#[test]
+fn a_page_of_a_mapped_file_replaces_the_cached_one_and_reaches_the_volume() {
+    let cache = cache(contents(PAGE + 100), 8);
+    write(&cache, PAGE + 1, b"old").unwrap();
+    let page = vec![0x55; PAGE];
+    let page_out =
+        |offset: usize| unsafe { cache.page_out(STREAM, offset as u64, page.as_ptr(), PAGE) };
+    assert_eq!(page_out(PAGE), Some(Ok(100)));
+    assert_eq!(read(&cache, PAGE, PAGE), page[..100]);
+    assert_eq!(
+        cache.host.disk().files[&FILE][PAGE..PAGE + 100],
+        page[..100]
+    );
+    assert_eq!(page_out(2 * PAGE), Some(Ok(0)));
+    cache.host.disk().fail_writes = true;
+    assert_eq!(page_out(0), Some(Err(FAILED)));
+}
+
+#[test]
+fn pages_of_a_file_that_is_not_cached_are_the_file_systems() {
+    let cache = cache(contents(PAGE), 8);
+    let mut page = vec![0u8; PAGE];
+    unsafe {
+        assert_eq!(cache.page_in(STREAM + 8, 0, page.as_mut_ptr(), PAGE), None);
+        assert_eq!(cache.page_out(STREAM + 8, 0, page.as_ptr(), PAGE), None);
+    }
+}
