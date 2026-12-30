@@ -1709,6 +1709,7 @@ static void processor_time_case(void)
 {
     static unsigned char before[0x400], after[0x400];
     uint64_t cycles[64]; uint32_t used = 0, sizes = 0; int64_t half_second = -5000000;
+    uint64_t slowest = ~0ull;
     unsigned grown = 0, ordered = 0, idle = 0, count;
     status("processor-times-short", NtQuerySystemInformation(8, before, 0x2f, 0), (NTSTATUS)0xc0000004u);
     status("processor-times-one", NtQuerySystemInformation(8, before, 0x30, &used), SUCCESS);
@@ -1721,10 +1722,12 @@ static void processor_time_case(void)
     for (unsigned i = 0; i < count; ++i) {
         const unsigned char *was = before + i * 0x30, *is = after + i * 0x30;
         uint64_t old_all = field(was, 8, 8) + field(was, 16, 8), all = field(is, 8, 8) + field(is, 16, 8);
+        if (all - old_all < slowest) slowest = all - old_all;
         grown += all >= old_all + 4000000 && all <= old_all + 100000000;
         ordered += field(is, 0, 8) <= field(is, 8, 8) && field(is, 0, 8) >= field(was, 0, 8);
         idle += field(is, 0, 8) > field(was, 0, 8);
     }
+    emit("processor-times-later", "slowest", slowest, slowest);
     eq("processor-times-later", "grown", grown == count, 1);
     eq("processor-times-later", "ordered", ordered == count, 1);
     eq("processor-times-later", "some-idle", idle != 0, 1);
