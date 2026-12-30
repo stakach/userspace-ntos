@@ -100,7 +100,7 @@ class ExfatVolumeTests(unittest.TestCase):
     def test_the_long_file_takes_several_reads_and_never_repeats(self):
         # The guest's `type` reads 512 bytes at a time.
         self.assertGreater(len(LONG_TEXT), 3 * 512)
-        self.assertNotEqual((len(LONG_TEXT) + 2) % 512, 0)
+        self.assertEqual((len(LONG_TEXT) + 2) % 512, 0)
         lines = LONG_TEXT.split("\r\n")
         self.assertEqual(len(set(lines)), len(lines))
 

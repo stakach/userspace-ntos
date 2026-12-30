@@ -32,12 +32,15 @@ SECOND_DISC_FILE_SIZE = len(SECOND_DISC_TEXT) + len("\r\n")
 WRITTEN_FILE = "written.txt"
 WRITTEN_TEXT = "This line was written by the guest"
 # The guest copies this one with reads and writes that name no position, a few hundred bytes at a
-# time, so each has to go on where the last one ended.
+# time, so each has to go on where the last one ended. With its last line end it is a whole number
+# of sectors: the image's exfat.sys writes a last part of a sector from a 4 KiB block it read
+# before the sectors in front were written, and so puts the old contents back over them.
 LONG_FILE = "long.txt"
-LONG_TEXT = "\r\n".join(f"This is line {line:03} of the long file" for line in range(1, 61))
+LONG_TEXT = "\r\n".join(
+    f"This is line {line:03} of the long file".ljust(62, ".") for line in range(1, 33))
 COPIED_FILE = "copied.txt"
 # A program the guest runs from the boot disk and then from its own copy on this disk. Its size is
-# a whole number of sectors.
+# a whole number of sectors too.
 PROGRAM_FILE = "hostname.exe"
 PROGRAM_OUTPUT = "here.txt"
 COPIED_PROGRAM_OUTPUT = "there.txt"
