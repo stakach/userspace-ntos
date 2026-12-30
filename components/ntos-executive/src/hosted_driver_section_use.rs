@@ -64,10 +64,16 @@ pub(crate) unsafe fn record_section_file(
         }) else {
             continue;
         };
-        let object = component_to_exec_va_for_instance(
+        let Some(object) = component_to_exec_va_for_instance(
             index, inst, identity.address(), WDM_X64_FILE_OBJECT_SIZE as u64,
-        )
-        .ok_or(STATUS_INVALID_HANDLE as u32)?;
+        ) else {
+            crate::print_str(b"[section-file-object] instance/address=");
+            crate::print_u64(index as u64);
+            crate::print_str(b"/0x");
+            crate::print_hex_u64(identity.address());
+            crate::print_str(b" is not in the driver's memory\n");
+            return Err(STATUS_INVALID_HANDLE as u32);
+        };
         let pointers = read_volatile((object + FILE_SECTION_OBJECT_POINTER) as *const u64);
         let has_sections = |file| crate::mapped_file_checks::file_use().has_sections(file);
         if pointers != 0 && !files.record(identity.domain(), pointers, file, has_sections) {

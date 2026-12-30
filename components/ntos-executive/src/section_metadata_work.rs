@@ -171,7 +171,7 @@ static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 // owner at the ordinary root boundary. Notification does not claim or retire a row.
 static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
 static ROUTED_OBSERVATION_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static IMAGE_NOT_SUPPORTED_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static IMAGE_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static IMAGE_TIMING_TRACE_N: AtomicU64 = AtomicU64::new(0);
 
 fn trace_image_timing(work: &mut Work) {
@@ -197,16 +197,25 @@ fn trace_image_timing(work: &mut Work) {
     print_str(b"\n");
 }
 
-fn trace_image_not_supported(work: &Work, phase: &[u8], status: u32) {
-    if work.allocation_attrs & 0x0100_0000 == 0 || status != 0xc000_00bb
-        || IMAGE_NOT_SUPPORTED_TRACE_N.fetch_add(1, Ordering::Relaxed) >= 8
-    { return; }
-    print_str(b"[section-image-not-supported] phase=");
+/// An image Section that a routed file did not become: where that was decided, and why.
+fn trace_image_failure(work: &Work, phase: &[u8], status: u32) {
+    if work.allocation_attrs & 0x0100_0000 != 0 {
+        trace_image_file_failure(work.tid, work.file_handle, phase, status);
+    }
+}
+
+fn trace_image_file_failure(tid: u64, file_handle: u64, phase: &[u8], status: u32) {
+    if (status as i32) >= 0 || IMAGE_FAILURE_TRACE_N.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[section-image-failed] phase=");
     print_str(phase);
+    print_str(b" status=0x");
+    print_hex(status);
     print_str(b" tid=");
-    print_u64(work.tid);
+    print_u64(tid);
     print_str(b" file=0x");
-    print_hex(work.file_handle as u32);
+    print_hex(file_handle as u32);
     print_str(b"\n");
 }
 
@@ -274,6 +283,9 @@ pub(crate) unsafe fn submit_hosted(
         image_name,
         None,
     )
+    .inspect_err(|&status| {
+        trace_image_file_failure(handler.current_tid, file_handle, b"submit", status);
+    })
 }
 
 pub(crate) unsafe fn submit_hosted_data(
@@ -1086,6 +1098,7 @@ unsafe fn advance(
                         };
                     }
                     Err(status) => {
+                        trace_image_failure(work, b"metadata", status);
                         work.capture.take();
                         work.status = status;
                         work.phase = Phase::ReadyReply;
@@ -1351,6 +1364,7 @@ unsafe fn advance(
                     Ok(None) => {}
                     Err(status) => {
                         work.status = status.raw() as u32;
+                        trace_image_failure(work, b"immutable-extent", work.status);
                         work.phase = Phase::ReadyReply;
                         return Step::Progress;
                     }
@@ -1441,7 +1455,7 @@ unsafe fn advance(
                     } else {
                         status.raw() as u32
                     };
-                    trace_image_not_supported(work, b"header-inline", work.status);
+                    trace_image_failure(work, b"header-inline", work.status);
                     work.phase = Phase::ReadyReply;
                 }
                 Ok(ExternalDispatchResult::Pending { irp_id }) => {
@@ -1452,7 +1466,7 @@ unsafe fn advance(
                 }
                 Err(status) => {
                     work.status = status.raw() as u32;
-                    trace_image_not_supported(work, b"header-dispatch", work.status);
+                    trace_image_failure(work, b"header-dispatch", work.status);
                     work.phase = Phase::ReadyReply;
                 }
             }
@@ -1486,7 +1500,7 @@ unsafe fn advance(
                 } else {
                     completion.status
                 };
-                trace_image_not_supported(work, b"header-terminal", work.status);
+                trace_image_failure(work, b"header-terminal", work.status);
                 work.phase = Phase::HeaderAckPending { irp };
             }
             Step::Progress
@@ -1614,7 +1628,7 @@ unsafe fn advance(
                     return Step::Progress;
                 }
                 Err(status) => {
-                    trace_image_not_supported(work, b"publish", status);
+                    trace_image_failure(work, b"publish", status);
                     work.status = status;
                 }
             }
@@ -1683,7 +1697,7 @@ unsafe fn advance(
         }
         Phase::ReadyReply => {
             trace_image_timing(work);
-            trace_image_not_supported(work, b"reply", work.status);
+            trace_image_failure(work, b"reply", work.status);
             if work.cancelled {
                 if let Some(handle) = work
                     .published_handle
