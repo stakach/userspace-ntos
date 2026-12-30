@@ -621,6 +621,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-ndis-miniport"
+version = "0.1.0"
+
+[[package]]
 name = "nt-netbuffer"
 version = "0.1.0"
 

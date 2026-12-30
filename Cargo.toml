@@ -49,6 +49,7 @@ members = [
     "crates/nt-mdl",
     "crates/nt-ctype",
     "crates/nt-netbuffer",
+    "crates/nt-ndis-miniport",
     "crates/nt-dma-abi",
     "crates/nt-dma-manager",
     "crates/nt-wdf-object",
