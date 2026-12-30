@@ -30,6 +30,11 @@ class ProgramsTests(unittest.TestCase):
             closed("calc.exe") + 'Error: Could not find process "sol.exe".\n', names))
         self.assertFalse(contains_closed_programs(closed("calc.exe"), names))
 
+    def test_words_read_column_by_column_still_name_the_program(self):
+        text = 'Close\n\nsent to\n\nof\n\nmessage\n\nprocess\n\n\u201cnotepad.exe" with PID 956.\n'
+        self.assertTrue(contains_closed_programs(text, ["notepad.exe"]))
+        self.assertFalse(contains_closed_programs("taskkill /im notepad.exe\n", ["notepad.exe"]))
+
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
         self.assertTrue(contains_process_list(table, ["explorer.exe"]))
