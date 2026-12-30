@@ -117,6 +117,7 @@ mod tests {
         let after: [usize; 8] = core::array::from_fn(|n| place(&mut cache, (n as u32 * 3) % 8));
         for n in 0..8 {
             assert_eq!(after[n], before[(n * 3) % 8]);
+            assert!(!before[..n].contains(&before[n]), "sectors take turns in one slot");
         }
     }
 
