@@ -11,7 +11,9 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "addresses", "actions": [{"type": "ipconfig\n"}], "wait_seconds": 30},
+    {"name": "release", "actions": [{"type": "ipconfig /release \"Network Connection 2\"\n"}], "wait_seconds": 15},
+    {"name": "renew", "actions": [{"type": "ipconfig /renew \"Network Connection 2\"\n"}], "wait_seconds": 30},
+    {"name": "addresses", "actions": [{"type": "ipconfig\n"}], "wait_seconds": 15},
     {"name": "second-card", "actions": [{"type": "ping 10.0.3.2\n"}], "wait_seconds": 60, "readiness_poll_seconds": 4}
   ]
 }

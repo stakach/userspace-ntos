@@ -58,7 +58,7 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # A changing desktop can invalidate the neutral frame while a pointing arrow
 # remains off target. Re-pin once and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
-# At Start, each further repaint that settles to a new scene may re-pin again.
+# At Start and at the first desktop click, each further repaint that settles to a new scene may re-pin again.
 MAX_START_REPAINT_REBASELINES = 4
 CURSOR_REBASELINE_MISSES = 3
 # Explorer may show its animated busy ring at the desktop or Start target before
@@ -1714,7 +1714,8 @@ class InteractionRunner:
             # and two byte-identical, independently identified frames before
             # another neutral recapture, and never spend two on one settled scene.
             # Nothing in the old frames can authorize a correction or button.
-            if (step.name == "start-menu" and _rebaseline < MAX_START_REPAINT_REBASELINES
+            if (step.name in ("desktop-pointer", "start-menu")
+                    and _rebaseline < MAX_START_REPAINT_REBASELINES
                     and corrections == 0
                     and proof.position is None and proof.footprint is None):
                 try:
