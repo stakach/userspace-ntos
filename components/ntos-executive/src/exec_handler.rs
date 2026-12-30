@@ -156,6 +156,8 @@ mod file_flush;
 
 #[path = "exec_process_list.rs"]
 mod process_list;
+#[path = "exec_processor_information.rs"]
+mod processor_information;
 
 #[path = "exec_device_open.rs"]
 mod exec_device_open;
@@ -34510,6 +34512,7 @@ impl ExecNtHandler {
                     SystemTimeAdjustmentInformation, SystemTimeOfDayInformation,
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
                     SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
+                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, SYSTEM_NUMA_PROCESSOR_MAP_CLASS,
                     SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
                     SYSTEM_PROCESS_INFORMATION_CLASS, SYSTEM_RANGE_START,
                 };
@@ -34573,6 +34576,12 @@ impl ExecNtHandler {
                     | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
                 {
                     return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_NUMA_PROCESSOR_MAP_CLASS {
+                    return self.query_numa_processor_map(buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS {
+                    return self.query_logical_processors(buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_PROCESS_ID_INFORMATION_CLASS {
                     return self.query_process_id_name(buf, len, retlen_ptr);
@@ -40967,44 +40976,7 @@ impl ExecNtHandler {
             // The one class with an input this personality serves is SystemSupportedProcessorArchitectures
             // (input: a process handle, 0 for the system); its entries come from nt-syscall.
             NativeService::NtQuerySystemInformationEx => unsafe {
-                use nt_syscall::supported_architectures as architectures;
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
-                const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
-                if nt_ulong_arg(args[0]) != architectures::SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES {
-                    return STATUS_INVALID_INFO_CLASS;
-                }
-                let input_length = nt_ulong_arg(args[2]) as usize;
-                let handle = if input_length == 8 {
-                    match self.capture_user_u64(args[1]) {
-                        Ok(handle) => handle,
-                        Err(status) => return status,
-                    }
-                } else {
-                    0
-                };
-                let process_machine = if handle == 0 {
-                    None
-                } else if self.resolve_process_handle(handle).is_some() {
-                    // Every process this kernel runs is an AMD64 image.
-                    Some(architectures::IMAGE_FILE_MACHINE_AMD64)
-                } else {
-                    return STATUS_INVALID_HANDLE;
-                };
-                let (status, bytes, length) =
-                    match architectures::encode(input_length, nt_ulong_arg(args[4]) as usize, process_machine) {
-                        Ok((bytes, length)) => (0, Some(bytes), length),
-                        Err((status, length)) => (status, None, length),
-                    };
-                if let Some(bytes) = bytes {
-                    if !self.xas_try_write_buf(args[3], &bytes) {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                }
-                if args[5] != 0 && length != 0 && !self.xas_write_u32(args[5], length) {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                status
+                self.nt_query_system_information_ex(args)
             },
             // NtQueryDefaultLocale(UserProfile, *DefaultLocaleId[RDX]=args[1]). The caller may pass a
             // stack local (winsrv's hard-error cache) or an image/DLL global (ntdll loader state), so

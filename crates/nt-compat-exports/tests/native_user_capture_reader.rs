@@ -174,12 +174,18 @@ fn handle_service_inline_captures_are_prepared() {
         "NtDebugContinue", "NtSetInformationDebugObject", "NtFsControlFile",
         "NtSetSystemInformation", "NtQueryEaFile", "NtQueryQuotaInformationFile",
         "NtCreateIoCompletion", "NtOpenIoCompletion", "NtQueryIoCompletion",
-        "NtSetInformationFile", "NtQuerySystemInformationEx",
+        "NtSetInformationFile",
     ] {
         let arm = service_arm(handler, service);
         assert!(!arm.contains("xas_read("), "{service} copies through an unprepared alias");
         assert!(arm.contains("self.capture_user"), "{service} captures through the prepared reader");
     }
+    // The input of a query is read before anything is written.
+    let processors =
+        include_str!("../../../components/ntos-executive/src/exec_processor_information.rs");
+    let query = function(processors, "    pub(super) unsafe fn nt_query_system_information_ex(");
+    assert!(!processors.contains("xas_read(") && query.contains("self.capture_user_u32(input)"));
+    assert!(!query.contains("xas_write") && !query.contains("xas_try_write"));
     let views = include_str!("../../../components/ntos-executive/src/exec_section_views.rs");
     assert!(!views.contains("xas_read(") && views.contains("self.capture_user_u64("));
     let remove = include_str!("../../../components/ntos-executive/src/exec_remove_io_completion.rs");
