@@ -314,10 +314,12 @@ unsafe fn prepare_receive(
             scope = ReceiveScope::OrdinaryExecutor;
         }
     }
-    // With nothing held, a due component pass runs in the no-message turn after an empty poll.
+    // With nothing held, a due component pass or row pass runs in the no-message turn after an
+    // empty poll.
     let blocks = parked_receive_blocks(ingress, nt_handler)
         && !(scope == ReceiveScope::OrdinaryExecutor
-            && crate::component_resume::pass_due_now(core::ptr::from_mut(nt_handler)));
+            && (crate::component_resume::pass_due_now(core::ptr::from_mut(nt_handler))
+                || crate::completion_retry::take_receive_poll()));
     ControlFlow::Continue((blocks, scope))
 }
 

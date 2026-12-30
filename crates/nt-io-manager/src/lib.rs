@@ -442,6 +442,8 @@ pub struct IoManager<P> {
     paging_read_watches: paging_read_timing::PagingReadWatches,
     /// IRPs published as completed, ever. Waiters compare it to an earlier snapshot.
     completion_sequence: u64,
+    /// Those of them that no thread asked for.
+    unattended_completion_sequence: u64,
     manager_owned_irps: Vec<IrpId>,
     cancel_dispatch_retries: Vec<IrpId>,
     rejected_completion_acks: Vec<(usize, IrpId)>,
@@ -479,6 +481,7 @@ impl<P> IoManager<P> {
             completed_irps: VecDeque::new(),
             paging_read_watches: paging_read_timing::PagingReadWatches::default(),
             completion_sequence: 0,
+            unattended_completion_sequence: 0,
             manager_owned_irps: Vec::new(),
             cancel_dispatch_retries: Vec::new(),
             rejected_completion_acks: Vec::new(),

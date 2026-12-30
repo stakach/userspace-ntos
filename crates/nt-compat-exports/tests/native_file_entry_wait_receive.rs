@@ -105,6 +105,7 @@ mod component_resume {
     pub fn run_outer(_: *mut super::ExecNtHandler) { super::effect("outer"); }
     pub fn pass_due_now(_: *mut super::ExecNtHandler) -> bool { false }
 }
+mod completion_retry { pub fn take_receive_poll() -> bool { false } }
 mod executive_ingress {
     use super::*;
     pub(crate) use super::ReceiveScope;

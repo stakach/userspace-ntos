@@ -351,6 +351,22 @@ unsafe fn select_ready_service_wait(
     }
 }
 
+/// Whether a parked request's service wait can be selected: its answer was taken and its
+/// caller's next Call is held (#620).
+unsafe fn service_wait_ready() -> bool {
+    (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).frames().any(|(lane, frame)| {
+        let ComponentNativeContinuation::Hosted(hosted) = frame.continuation else {
+            return false;
+        };
+        let PendingComponentDispatch::ServiceWait(pending) = hosted.pending else { return false };
+        let wait = pending.yielded;
+        wait.route.identity().lane == lane && matches!(
+            crate::spawn_hosts::shared_ingress::owner::runtime::service_wait_resume_ready_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token),
+            Ok(true))
+    })
+}
+
 /// Select all ordinary ready waits at a root boundary. A held Receive child instead drives
 /// only its authenticated page holder through the exact-holder progress path.
 unsafe fn select_ready_service_waits() {
@@ -500,6 +516,7 @@ unsafe fn observe_demand(pm: &nt_process::ProcessManager) -> ResumeDemand {
         kernel_provider_activation::has_stopped_wait_work(pm),
         || {
             next_ready(pm).is_some()
+                || service_wait_ready()
                 || win32k_glue::ordinary_gui_copyout_owner::next_retry().is_some()
                 || root_maintenance_owner::next_returned_ticket().is_some()
                 || (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).frames().any(|(_, frame)| {

@@ -178,8 +178,9 @@ impl<'ast> Visit<'ast> for DueCaptureGuard {
     }
 
     fn visit_expr_binary(&mut self, expression: &'ast syn::ExprBinary) {
-        let deadline = |value: &Expr| matches!(value, Expr::Field(field)
-            if matches!(&field.member, syn::Member::Named(name) if name == "retry_100ns"));
+        // The row's own deadline: its retry time, or now once its answer was taken (#620).
+        let deadline = |value: &Expr| matches!(value, Expr::MethodCall(call)
+            if call.method == "deadline");
         let now = |value: &Expr| matches!(value, Expr::Path(path)
             if path.path.segments.last().is_some_and(|part| part.ident == "now"));
         self.checks_retry_deadline |=

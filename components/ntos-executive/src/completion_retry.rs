@@ -4,7 +4,8 @@
 //! classifies its copy and ACK results here (`nt_hosted_runtime::CompletionStep`): a retry
 //! keeps the row's phase and resources, and parks it until a kept pump returns. The return
 //! makes parked rows due ahead of their own retry deadlines, and the root runs its next row
-//! pass without waiting for an event.
+//! pass without waiting for an event. So do a completed request of the executive's own and the
+//! next call of a caller that a row answered (#620).
 
 use nt_hosted_runtime::{CompletionRetryWake, CompletionStep};
 
@@ -56,12 +57,30 @@ pub(crate) fn returned() {
     wake().returned();
 }
 
-/// Whether a kept return has made parked rows due ahead of their own retry deadlines.
+/// A component's next call was filed, and a parked request still had to finish the wait before
+/// it: the row that answered that wait can go on.
+pub(crate) fn caller_went_on() {
+    wake().progressed();
+}
+
+/// Take in the executive's own requests that have completed since the last look.
+fn observe_completions() {
+    wake().observe_completions(
+        crate::driver_launch::io_manager_mut().unattended_completion_sequence());
+}
+
+/// Whether the root's next receive must not block, so that a row pass can run.
+pub(crate) fn take_receive_poll() -> bool {
+    observe_completions();
+    wake().take_poll()
+}
+
+/// Whether progress has made rows due ahead of their own retry deadlines.
 pub(crate) fn due() -> bool {
     wake().due()
 }
 
-/// A row's next deadline: now while a kept return has made parked rows due.
+/// A row's next deadline: now while progress has made rows due.
 pub(crate) fn row_deadline(deadline: u64) -> u64 {
     if due() { 0 } else { deadline }
 }
@@ -73,6 +92,7 @@ pub(crate) fn next_deadline() -> Option<u64> {
 
 /// Bracket the root's row pass: rows driven inside it see a taken wake as due.
 pub(crate) fn begin_pass() {
+    observe_completions();
     wake().begin_pass();
 }
 

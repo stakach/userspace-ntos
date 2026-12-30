@@ -1102,6 +1102,9 @@ pub(crate) unsafe fn receive(
             Error::Retain
         })?;
     owner.pending_receive = None;
+    if service_wait_unfinished(route) {
+        crate::completion_retry::caller_went_on();
+    }
     Ok(Arrival::Call { route, reply })
 }
 

@@ -73,6 +73,26 @@ fn a_provider_completion_advances_the_completion_sequence_once() {
     assert_eq!(f.io.completion_sequence(), before + 1);
 }
 
+/// A completion no thread waits for concerns only the root's own work rows.
+#[test]
+fn a_completion_without_a_requesting_thread_is_counted_apart() {
+    for (tid, counted) in [(0, 1), (44, 0)] {
+        let mut f = Fixture::new();
+        f.lower_state.borrow_mut().pending = true;
+        let mut output = [0xa5; CAPACITY];
+        let ExternalDispatchResult::Pending { irp_id } = f
+            .dispatch(false, true, f.lower, ioctl::METHOD_BUFFERED, &mut output)
+            .unwrap()
+        else {
+            panic!("expected retained control request");
+        };
+        f.io.irp_mut(irp_id).unwrap().requestor_tid = tid;
+        let before = f.io.unattended_completion_sequence();
+        assert_eq!(f.io.pump(), 1);
+        assert_eq!(f.io.unattended_completion_sequence(), before + counted, "thread {tid}");
+    }
+}
+
 #[test]
 fn deferred_ack_readiness_retains_the_exact_irp_through_refusal() {
     let mut f = Fixture::new();

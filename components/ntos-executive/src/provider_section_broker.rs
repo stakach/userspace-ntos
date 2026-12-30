@@ -1007,6 +1007,19 @@ impl MetadataWork {
 enum CaptureStep { Progress, Wait, Finished, Transferred }
 
 impl CaptureWork {
+    /// When this row can go on. An answer the caller has taken needs no retry clock; nested
+    /// pumps run these rows too, so the test is exact and never the shared row wake.
+    unsafe fn deadline(&self) -> u64 {
+        if matches!(self.phase, CapturePhase::ReplyEntered)
+            && matches!(runtime::retained_service_reply_acknowledged(
+                self.route, self.dispatch, self.reply, self.token), Ok(true))
+        {
+            0
+        } else {
+            self.retry_100ns
+        }
+    }
+
     fn eligible_with_handler(&self, handler_available: bool) -> bool {
         !self.uncertain && (handler_available || self.bootstrap)
     }
@@ -1043,7 +1056,7 @@ impl CaptureWork {
     }
 
     unsafe fn advance(&mut self, handler: *mut ExecNtHandler, now: u64) -> CaptureStep {
-        if self.uncertain || now < self.retry_100ns { return CaptureStep::Wait; }
+        if self.uncertain || now < self.deadline() { return CaptureStep::Wait; }
         if matches!(self.phase, CapturePhase::ReplyEntered) {
             let acknowledged = match runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
@@ -1135,7 +1148,7 @@ impl CaptureWork {
 unsafe fn capture_next_deadline(handler_available: bool) -> Option<u64> {
     (&*core::ptr::addr_of!(CAPTURES)).iter().flatten()
         .filter(|work| work.eligible_with_handler(handler_available))
-        .map(|work| work.retry_100ns).min()
+        .map(|work| work.deadline()).min()
 }
 
 /// The capture retry deadline that gates `nested_work_ready` (#656).
@@ -1146,7 +1159,7 @@ pub(crate) unsafe fn nested_next_deadline() -> Option<u64> {
 pub(crate) unsafe fn bootstrap_capture_ready() -> bool {
     let now = crate::monotonic_time_100ns();
     (&*core::ptr::addr_of!(CAPTURES)).iter().flatten().any(|work|
-        work.bootstrap && work.eligible_with_handler(false) && work.retry_100ns <= now)
+        work.bootstrap && work.eligible_with_handler(false) && work.deadline() <= now)
 }
 
 unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
@@ -1161,7 +1174,7 @@ unsafe fn redrive_capture(handler: *mut ExecNtHandler) -> bool {
         if (&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index) { return None }
         if !(&*core::ptr::addr_of!(CAPTURES))[index].as_ref()
             .is_some_and(|work| work.eligible_with_handler(handler_available)
-                && work.retry_100ns <= now) { return None }
+                && work.deadline() <= now) { return None }
         (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take().map(|work| (index, work))
     }) else { return false };
     if (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).try_reserve(1).is_err() {
