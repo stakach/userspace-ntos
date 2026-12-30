@@ -530,8 +530,8 @@ impl BridgeTail {
                 }),
             }
         }
-        complete_provider_export_marshal(self.policy, &self.state, self.singleton.instance,
-            self.provider_inst, self.provider_rva, &mut result, false);
+        complete_provider_export_marshal(self.policy, &self.state, self.provider_rva,
+            &mut result, false);
         trace(b"done", self.slot, self.provider_rva,
             &self.caller_args[..self.argument_count], result);
         WddmBridgeProgress::Reply((STATUS_SUCCESS, result))

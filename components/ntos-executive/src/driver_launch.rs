@@ -33484,8 +33484,6 @@ unsafe fn prepare_provider_export_marshal(
 unsafe fn complete_provider_export_marshal(
     policy: HostedProviderExportMarshalPolicy,
     state: &ProviderMarshalState,
-    provider_instance: usize,
-    provider_inst: DriverInstance,
     provider_export_rva: u64,
     result: &mut u64,
     dma_indeterminate: bool,
@@ -35554,8 +35552,6 @@ impl ProviderExportTail {
         complete_provider_export_marshal(
             policy,
             &marshal_state,
-            singleton.instance,
-            provider_inst,
             provider_export_rva,
             &mut result,
             dma_indeterminate,
