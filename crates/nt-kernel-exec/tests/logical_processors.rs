@@ -181,3 +181,46 @@ fn every_processor_is_in_the_first_numa_node() {
     assert_eq!((word(&map, 0), long(&map, 8)), (0, 0b1111));
     assert!(map[16..].iter().all(|&byte| byte == 0));
 }
+
+/// A virtual AMD processor (KVM run 52663403588): its caches are only in the oldest leaves.
+fn amd_without_topology_extensions(function: u32, index: u32) -> Cpuid {
+    match (function, index) {
+        (0, _) => leaf(0x10, 0, 0, 0),
+        (0xb, 0) => leaf(1, 2, 1 << 8, 0),
+        (0xb, 1) => leaf(2, 4, 2 << 8 | 1, 0),
+        (0x8000_0000, _) => leaf(0x8000_0021, 0, 0, 0),
+        (0x8000_0005, _) => leaf(0, 0, 32 << 24 | 8 << 16 | 1 << 8 | 64, 64 << 24 | 0xff << 16 | 64),
+        (0x8000_0006, _) => leaf(0, 0, 512 << 16 | 6 << 12 | 64, 64 << 18 | 9 << 12 | 64),
+        _ => Cpuid::default(),
+    }
+}
+
+#[test]
+fn the_oldest_leaves_give_each_core_its_caches_and_the_package_the_last_one() {
+    let identities = ProcessorIdentityMap::new(&[0, 1, 2, 3]).unwrap();
+    let processors = LogicalProcessors::new(identities, amd_without_topology_extensions);
+    let caches = relationships(&processors, RELATION_CACHE, None);
+    let found: Vec<_> = caches.iter().map(|cache| {
+        assert_eq!(cache[0x0a], 64);
+        (cache[8], cache[9], word(cache, 0x0c), word(cache, 0x10), long(cache, 0x28))
+    }).collect();
+    assert_eq!(found, [
+        (1, 8, 0x8000, 2, 0b0011), (1, 8, 0x8000, 2, 0b1100),
+        (1, 0xff, 0x1_0000, 1, 0b0011), (1, 0xff, 0x1_0000, 1, 0b1100),
+        (2, 8, 0x8_0000, 0, 0b0011), (2, 8, 0x8_0000, 0, 0b1100),
+        // Associativity 9 says "see the leaf you do not have".
+        (3, 0, 0x200_0000, 0, 0b1111),
+    ]);
+}
+
+#[test]
+fn a_processor_without_a_last_cache_has_none() {
+    let small = |function, index| match function {
+        0x8000_0006 => leaf(0, 0, 512 << 16 | 6 << 12 | 64, 0),
+        _ => amd_without_topology_extensions(function, index),
+    };
+    let processors = LogicalProcessors::new(ProcessorIdentityMap::new(&[0]).unwrap(), small);
+    let levels: Vec<_> = relationships(&processors, RELATION_CACHE, None).iter()
+        .map(|cache| cache[8]).collect();
+    assert_eq!(levels, [1, 1, 2]);
+}
