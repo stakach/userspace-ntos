@@ -86,6 +86,50 @@ impl ExecNtHandler {
         Some(name.device)
     }
 
+    /// The NT name a process gets from the File of its image Section. `None` is a File that has
+    /// no such name.
+    pub(super) unsafe fn native_process_image_name(
+        &self,
+        view: ImageViewRef,
+        out: &mut [u8; nt_exe_image::MAX_NT_IMAGE_PATH],
+    ) -> Result<Option<(usize, nt_exe_image::HostedImageRoot)>, u32> {
+        let name = self.file_owner_name(&FileOwner::Image(view))?;
+        let installed = (name.device == installed_volume_name())
+            .then_some(crate::installed_layout::ROOT);
+        let utf8 = |units: &[u16]| alloc::string::String::from_utf16(units)
+            .map_err(|_| nt_process::STATUS_INVALID_PARAMETER);
+        Ok(nt_exe_image::image_name::process_image_name(
+            installed, utf8(&name.device)?.as_bytes(), utf8(&name.path)?.as_bytes(), out,
+        ))
+    }
+
+    /// The path of a live process's image below a drive letter.
+    pub(crate) unsafe fn process_dos_image_path(
+        &self,
+        pid: nt_process::ProcessId,
+    ) -> Option<Vec<u16>> {
+        let process = self.pm.process(pid)?;
+        let pi = self.pi_for_pid(pid);
+        let root = pi.and_then(|pi| self.hosted_process_image(pi)).map(|image| image.image_root);
+        let prefix = match root {
+            Some(nt_exe_image::HostedImageRoot::Volume) => {
+                let name = self.file_owner_name(&self.process_image_file_owner(pi?)).ok()?;
+                let directory = self.obj_resolve(b"\\??", 0)?;
+                let links = self.obj_ns.iter()
+                    .filter(|entry| entry.is_live() && entry.parent == directory
+                        && entry.kind == OBJ_KIND_SYMBOLIC_LINK)
+                    .map(|entry| (entry.name(), entry.target()));
+                return nt_exe_image::image_name::dos_drive_path(links, &name.device, &name.path);
+            }
+            Some(nt_exe_image::HostedImageRoot::SystemRoot) => crate::installed_layout::DOS_ROOT_PREFIX,
+            Some(nt_exe_image::HostedImageRoot::System32) | None => {
+                crate::installed_layout::DOS_SYSTEM32_PREFIX
+            }
+        };
+        Some(prefix.iter().chain(process.image_file_name.as_bytes())
+            .map(|&byte| u16::from(byte)).collect())
+    }
+
     unsafe fn mapping_at(&self, pi: usize, address: u64) -> Result<Option<Mapping>, u32> {
         if address >= USER_ADDRESS_LIMIT {
             return Ok(None);
@@ -193,11 +237,14 @@ impl ExecNtHandler {
 
 /// The name of a file on the installed volume, under the Device that volume is mounted on.
 fn installed_name(path: &[u8]) -> Result<MappedFileName, u32> {
-    let device = crate::mounted_volume::exec_volume_device()
+    Ok(MappedFileName { device: installed_volume_name(), path: wide_path(path) })
+}
+
+fn installed_volume_name() -> Vec<u16> {
+    crate::mounted_volume::exec_volume_device()
         .and_then(|id| {
             let io = driver_launch::io_manager_mut();
             Some(io.file_device_name(nt_io_manager::DeviceId(id))?.to_unicode_string().as_units().to_vec())
         })
-        .unwrap_or_else(|| wide_path(crate::installed_layout::DEVICE_VOLUME));
-    Ok(MappedFileName { device, path: wide_path(path) })
+        .unwrap_or_else(|| wide_path(crate::installed_layout::DEVICE_VOLUME))
 }

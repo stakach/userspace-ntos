@@ -172,9 +172,6 @@ impl Work {
                 };
                 let status = (|| {
                     let request = decode_request(&bytes).map_err(|_| INVALID_PARAMETER)?;
-                    let dos_root = crate::installed_layout::DOS_ROOT_PREFIX
-                        .strip_suffix(b"\\")
-                        .ok_or(INVALID_PARAMETER)?;
                     let captured = capture_process_information(
                         &handler.pm,
                         effective.process.pid,
@@ -182,7 +179,6 @@ impl Work {
                         request.class,
                         request.output_address,
                         request.output_length,
-                        dos_root,
                         |target_pid| image_evidence_for_process(handler, target_pid),
                     );
                     encode_response(
@@ -350,6 +346,7 @@ unsafe fn image_evidence_for_process<'a>(
     Some(ProcessImageEvidence {
         process_id: target_pid,
         image,
+        dos_path: unsafe { handler.process_dos_image_path(target_pid) },
         image_information: information,
     })
 }

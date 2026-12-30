@@ -15428,32 +15428,19 @@ impl ExecNtHandler {
         Some(info)
     }
 
-    unsafe fn process_image_name_units(
-        &self,
-        pid: nt_process::ProcessId,
-        win32_path: bool,
-    ) -> Vec<u16> {
-        if !win32_path {
-            if let Some(path) = self.process_image_path(pid) {
-                return path;
-            }
+    /// The NT path of a process's image.
+    unsafe fn process_nt_image_path(&self, pid: nt_process::ProcessId) -> Vec<u16> {
+        if let Some(path) = self.process_image_path(pid) {
+            return path;
         }
         let Some(process) = self.pm.process(pid) else {
             return Vec::new();
         };
-        let hosted = self
+        let system32 = self
             .pi_for_pid(pid)
-            .and_then(|pi| self.hosted_process_image(pi));
-        let system32 = hosted
-            .map(|image| image.image_root == nt_exe_image::HostedImageRoot::System32)
-            .unwrap_or(true);
-        let prefix = if win32_path {
-            if system32 {
-                crate::installed_layout::DOS_SYSTEM32_PREFIX
-            } else {
-                crate::installed_layout::DOS_ROOT_PREFIX
-            }
-        } else if system32 {
+            .and_then(|pi| self.hosted_process_image(pi))
+            .is_none_or(|image| image.image_root == nt_exe_image::HostedImageRoot::System32);
+        let prefix = if system32 {
             crate::installed_layout::DEVICE_SYSTEM32_PREFIX
         } else {
             crate::installed_layout::DEVICE_ROOT_PREFIX
@@ -15484,7 +15471,14 @@ impl ExecNtHandler {
             Ok(pid) => pid,
             Err(status) => return status,
         };
-        let units = self.process_image_name_units(pid, information_class == 43);
+        let units = if information_class == 43 {
+            match self.process_dos_image_path(pid) {
+                Some(path) => path,
+                None => return nt_fs::STATUS_OBJECT_PATH_NOT_FOUND,
+            }
+        } else {
+            self.process_nt_image_path(pid)
+        };
         let byte_len = (units.len() * 2) as u16;
         let max_len = byte_len.saturating_add(2);
         let required = UNICODE_STRING_SIZE + max_len as usize;
@@ -31737,6 +31731,8 @@ impl ExecNtHandler {
         match image.image_root {
             nt_exe_image::HostedImageRoot::System32 => unsafe { sys32_exists(image.leaf) },
             nt_exe_image::HostedImageRoot::SystemRoot => Self::fs_reactos_root_has_file(image.leaf),
+            // Only its own Section selects such an image.
+            nt_exe_image::HostedImageRoot::Volume => false,
         }
     }
 
