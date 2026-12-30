@@ -74,6 +74,8 @@ mod hosted_ndis6_lists;
 mod hosted_packet_dma;
 #[path = "hosted_driver_provider_callback.rs"]
 mod hosted_driver_provider_callback;
+#[path = "hosted_port_string_io.rs"]
+pub(crate) mod hosted_port_string_io;
 #[path = "hosted_driver_receive.rs"]
 mod hosted_driver_receive;
 #[path = "hosted_provider_call_frame.rs"]

@@ -7682,8 +7682,19 @@ unsafe fn pump_service_io_port_fault(
     for (index, byte) in instruction_bytes[..available].iter_mut().enumerate() {
         *byte = core::ptr::read_volatile((exec_ip + index as u64) as *const u8);
     }
-    let Some(instruction) =
-        nt_kernel_exec::x86_io::decode_port_io_instruction(&instruction_bytes[..available])
+    let string = nt_kernel_exec::x86_io::decode_string_port_io_instruction(
+        &instruction_bytes[..available],
+    );
+    let Some(instruction) = string
+        .map(|string| nt_kernel_exec::x86_io::PortIoInstruction {
+            direction: string.direction,
+            port: nt_kernel_exec::x86_io::PortIoPort::Dx,
+            width_bits: string.width_bits,
+            len: string.len,
+        })
+        .or_else(|| {
+            nt_kernel_exec::x86_io::decode_port_io_instruction(&instruction_bytes[..available])
+        })
     else {
         let count = HOSTED_IO_PORT_UNHANDLED_GPS.fetch_add(1, Ordering::Relaxed);
         if count < 8 {
@@ -7741,6 +7752,17 @@ unsafe fn pump_service_io_port_fault(
             core::ptr::write_volatile((sh + offset) as *mut u64, local.saturating_add(1));
         }
         return None;
+    }
+
+    if let Some(string) = string {
+        let next_ip = crate::driver_launch::hosted_port_string_io::transfer(
+            shared_va, port_cap, port, string, fault_ip, &mut regs,
+        )?;
+        if crate::win32k_glue::tcb_write_regs20(ch.tcb, &regs, false) != 0 {
+            return None;
+        }
+        crate::driver_launch::refresh_hosted_resource_state_for_shared(sh);
+        return Some(next_ip);
     }
 
     if bits == 8 {
