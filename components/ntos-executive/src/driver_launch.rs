@@ -826,6 +826,13 @@ mod hosted_driver_cache;
 mod hosted_driver_cache_map;
 #[path = "hosted_driver_cache_mdl.rs"]
 mod hosted_driver_cache_mdl;
+#[path = "hosted_driver_section_use.rs"]
+mod hosted_driver_section_use;
+pub(crate) use hosted_driver_section_use::{
+    record_section_file, service as service_hosted_section_use,
+};
+#[path = "hosted_driver_section_paging.rs"]
+mod hosted_driver_section_paging;
 #[path = "hosted_driver_fast_io.rs"]
 mod hosted_driver_fast_io;
 #[path = "hosted_driver_file_request.rs"]
@@ -2024,6 +2031,7 @@ pub const FSD_SERVICE_TDI_FORWARD_LABEL: u64 = 0x7F8;
 pub const FSD_SERVICE_FS_CHANGE_LABEL: u64 = 0x7F9;
 pub const FSD_SERVICE_CALLBACK_OBJECT_LABEL: u64 = hosted_driver_callback_object::LABEL;
 pub const FSD_SERVICE_VOLUME_MOUNT_LABEL: u64 = 0x7FA;
+pub const FSD_SERVICE_SECTION_USE_LABEL: u64 = 0x7FD;
 pub const FSD_SERVICE_LOWER_CONTROL_FORWARD_LABEL: u64 = 0x7D9;
 pub const FSD_SERVICE_INTERNAL_CONTROL_FORWARD_LABEL: u64 = 0x7AA;
 pub const FSD_SERVICE_SCSI_FORWARD_LABEL: u64 = 0x7E4;
@@ -2103,6 +2111,7 @@ const _: () = {
         FSD_SERVICE_FS_CHANGE_LABEL,
         FSD_SERVICE_CALLBACK_OBJECT_LABEL,
         FSD_SERVICE_VOLUME_MOUNT_LABEL,
+        FSD_SERVICE_SECTION_USE_LABEL,
         FSD_SERVICE_PROPERTY_WRITE_LABEL,
         FSD_SERVICE_CREATE_DRIVER_LABEL,
         FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL,
@@ -39216,6 +39225,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_associated_irp::bind(reg);
     hosted_driver_removable_media::bind(reg);
     hosted_driver_fs_support::bind(reg);
+    hosted_driver_section_use::bind(reg);
     hosted_driver_cache::bind(reg);
     hosted_driver_cache_mdl::bind(reg);
     hosted_driver_cache_map::bind(reg);
@@ -43354,7 +43364,18 @@ unsafe fn run_irp_with_bank(
         trace_port_connect_handler(1, canonical_irp_id, devobj, fsctl, handler, 0);
     }
     *disposition = nt_hosted_runtime::HostedIrqIrpTargetDisposition::Uncertain;
-    let ret = fsd_guarded_call(handler, devobj, irp, jb, boundary);
+    let paging = hosted_driver_section_paging::Paging {
+        major, irp_flags: request.irp_flags, file: fo, offset: read_write_byte_offset, data,
+        length: if major == IRP_MJ_READ { outlen } else { inlen },
+    };
+    let ret = match paging.serve() {
+        Some((status, information)) => {
+            write_unaligned((irp + WDM_X64_IRP_IO_STATUS_STATUS_OFFSET) as *mut i32, status);
+            write_unaligned((irp + 0x38) as *mut u64, information);
+            status
+        }
+        None => fsd_guarded_call(handler, devobj, irp, jb, boundary),
+    };
     if is_create && fo != 0 {
         // A driver that took FILE_OBJECT.Event with FO_SKIP_SET_EVENT publishes its state now.
         hosted_file_event::mirror(fo + nt_io_manager::WDM_X64_FILE_OBJECT_EVENT_OFFSET as u64);

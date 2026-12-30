@@ -194,6 +194,9 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_IMAGE_FORMAT);
         }
         self.drop_outdated_image(admission.metadata.file);
+        crate::driver_launch::record_section_file(
+            admission.capture.file_id(), admission.metadata.file,
+        )?;
         let mut image = self
             .image_sections
             .reserve(admission.metadata.file)

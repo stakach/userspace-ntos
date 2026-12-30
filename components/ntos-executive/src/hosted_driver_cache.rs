@@ -20,6 +20,7 @@ const FILE_SECTION_OBJECT_POINTER: u64 = 0x28;
 const FILE_PRIVATE_CACHE_MAP: u64 = 0x30;
 pub(super) const FILE_FLAGS: u64 = 0x50;
 const FO_WRITE_THROUGH: u32 = 0x0000_0010;
+const SECTION_DATA_SEGMENT: u64 = 0x00;
 const SECTION_SHARED_CACHE_MAP: u64 = 0x08;
 const UNINITIALIZE_EVENT: u64 = 0x08;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
@@ -132,12 +133,20 @@ impl CacheHost for Host {
         }
     }
 
+    /// The cache maps the file's data, so there is a data segment too: file systems look at it to
+    /// learn whether an uncached transfer has cached data to flush first.
     fn attach(&self, stream: u64) {
-        unsafe { write_unaligned((stream + SECTION_SHARED_CACHE_MAP) as *mut u64, stream) }
+        unsafe {
+            write_unaligned((stream + SECTION_DATA_SEGMENT) as *mut u64, stream);
+            write_unaligned((stream + SECTION_SHARED_CACHE_MAP) as *mut u64, stream);
+        }
     }
 
     fn detach(&self, stream: u64) {
-        unsafe { write_unaligned((stream + SECTION_SHARED_CACHE_MAP) as *mut u64, 0) }
+        unsafe {
+            write_unaligned((stream + SECTION_DATA_SEGMENT) as *mut u64, 0);
+            write_unaligned((stream + SECTION_SHARED_CACHE_MAP) as *mut u64, 0);
+        }
     }
 
     fn read(&self, file: u64, offset: u64, buffer: *mut u8, length: u32) -> Result<u32, i32> {

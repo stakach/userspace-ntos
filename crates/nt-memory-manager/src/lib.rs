@@ -57,6 +57,7 @@ pub mod pending_section_pagein;
 pub mod routed_image_read;
 pub mod local_pagein_drive;
 pub mod file_section_use;
+pub mod section_pointer_files;
 pub mod image_section;
 pub mod mapped_files;
 pub mod owned_paging_structure;
