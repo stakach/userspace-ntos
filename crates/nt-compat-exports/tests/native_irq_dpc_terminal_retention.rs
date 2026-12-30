@@ -73,7 +73,7 @@ impl Lane {
 struct State { lane: Lane, transaction: u64, parked_services: Vec<u64> }
 struct HostedIrqRootSession {
     lanes: Vec<State>, service_locks: Vec<u64>, call_frames: Vec<u64>, pending_imports: Vec<()>,
-    wall: Option<()>, deferred_class_step: Option<u64>, dma_gate_wait: Option<u64>,
+    wall: Option<()>, deferred_class_step: Option<u64>,
 }
 impl HostedIrqRootSession {
     fn quarantine_unacknowledged_class_callbacks(&mut self) -> bool { false }
@@ -119,7 +119,7 @@ unsafe fn invoke_with_running_service(parked: bool) -> Result<HostedDpcRootDispa
             shared_va: std::ptr::addr_of_mut!(DELIVERIES) as u64 }, transaction: 11,
             parked_services: if parked { vec![23] } else { vec![] } }],
         service_locks: vec![], call_frames: vec![], pending_imports: vec![], wall: None,
-        deferred_class_step: None, dma_gate_wait: None,
+        deferred_class_step: None,
     };
     let activation = HostedDpcActivation {
         identity: Identity { owner: Owner(5), dpc_token: 17, generation: 19 }, sequence: 29,

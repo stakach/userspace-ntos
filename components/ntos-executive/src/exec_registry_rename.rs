@@ -168,6 +168,15 @@ impl ExecNtHandler {
         self.registry_key_renamed(old, &new);
     }
 
+    /// The key at `root` and everything below it were deleted.
+    pub(crate) unsafe fn registry_subtree_deleted(&mut self, root: &str) {
+        {
+            let _durable = allocator::enter_durable();
+            let _ = self.overlay.detach_subtree(&nt_hive_core::canon_path(root));
+        }
+        self.registry_hive_unloaded(root);
+    }
+
     /// The key at canonical `old` is now at canonical `new`: move what is stored by name.
     pub(crate) unsafe fn registry_key_renamed(&mut self, old: &str, new: &str) {
         let _durable = allocator::enter_durable();

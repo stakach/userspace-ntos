@@ -39,6 +39,8 @@ enum HostedCompletion {
     },
     /// A value of a native service; a default locale takes effect with it.
     SystemValue { lease: SystemHiveKeyLease, physical_path: String, locale: Option<u32> },
+    /// An accepted boot's Last Known Good; the lease is the `Select` key's.
+    ControlSet { lease: SystemHiveKeyLease, physical_path: String, saved: String, retired: Option<String> },
 }
 
 /// What a committed SYSTEM mutation changed, named by the affected key's physical path.
@@ -49,6 +51,8 @@ pub(crate) enum CommittedChange {
     /// Carries the new canonical path; the change itself is named by the old one.
     KeyRenamed(String),
     KeyCreated,
+    /// `Select` names a new control set: the keys that came and went with it.
+    ControlSetSaved { saved: String, retired: Option<String> },
 }
 
 fn joined_key(parent: &str, leaf: &str) -> Option<String> {
@@ -94,6 +98,13 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
             )),
             HostedCompletion::SystemValue { physical_path, .. } =>
                 Some((owned_key(physical_path)?, CommittedChange::Values)),
+            HostedCompletion::ControlSet { physical_path, saved, retired, .. } => Some((
+                owned_key(physical_path)?,
+                CommittedChange::ControlSetSaved {
+                    saved: owned_key(saved)?,
+                    retired: retired.as_deref().and_then(owned_key),
+                },
+            )),
         },
         Caller::Provider(caller) => caller.committed_change(),
     }
@@ -106,6 +117,13 @@ unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: &Com
         CommittedChange::KeyDeleted => handler.registry_key_deleted(path),
         CommittedChange::KeyRenamed(new) => handler.registry_key_renamed(path, new),
         CommittedChange::KeyCreated => handler.registry_subkey_created(path),
+        CommittedChange::ControlSetSaved { saved, retired } => {
+            handler.registry_subkey_created(saved);
+            handler.registry_key_values_changed(path);
+            if let Some(retired) = retired {
+                handler.registry_subtree_deleted(retired);
+            }
+        }
     }
 }
 
@@ -1679,14 +1697,67 @@ pub(crate) unsafe fn submit_hosted(
                 return Err(status as u32);
             }
         };
-        Ok((park, attempt, logical, reference, index, parent_target))
+        Ok(((park, index, logical, reference, attempt), parent_target))
     })();
-    let (park, attempt, logical, reference, index, parent_target) = match admission {
+    let (admission, parent_target) = match admission {
         Ok(admission) => admission,
         Err(status) => return Err((status, publication, parent_owner)),
     };
+    install_hosted(handler, admission, HostedCompletion::Create { publication, parent_owner, parent, parent_target, leaf, grant });
+    Ok(())
+}
+
+type HostedMutationAdmission = (
+    root_reply_park::RootReplyPark,
+    Option<usize>,
+    ProviderLogicalCaller,
+    NativeThreadProcessReference,
+    CmMutationBeginAttempt<()>,
+);
+
+unsafe fn admit_hosted_mutation(
+    handler: &mut ExecNtHandler,
+    expected_generation: u64,
+    mutations: &[SystemHiveMutation<'_>],
+) -> Result<HostedMutationAdmission, u32> {
+    let tcb = handler.hosted_thread_tcb(handler.current_tid).ok_or(0xC000_0008u32)?;
+    let logical = handler.capture_provider_logical_caller(
+        handler.pi, handler.current_tid, handler.current_badge, tcb,
+    ).ok_or(0xC000_0008u32)?;
+    if u64::from(logical.thread().thread_id()) != handler.current_tid {
+        return Err(0xC000_0008);
+    }
+    let mount = LIVE_CONFIG_MANAGER_SYSTEM_MOUNT.ok_or(0xC000_00A3u32)?;
+    let park = root_reply_park::RootReplyPark::prepare().ok_or(0xC000_009Au32)?;
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let index = rows.iter().enumerate().find_map(|(index, row)|
+        (row.is_none() && EXECUTING_INDEX.load(Ordering::Relaxed) != index as u64)
+            .then_some(index));
+    if index.is_none() { rows.try_reserve(1).map_err(|_| 0xC000_009Au32)?; }
+    let requestor = handler.pm.capture_native_handle_caller(
+        logical.thread(), nt_types::AccessMode::KernelMode,
+    )?;
+    let mut reference = handler.pm.reference_native_requestor(requestor)?;
+    let attempt = match (&mut *core::ptr::addr_of_mut!(ATTEMPTS))
+        .reserve(mount, expected_generation, mutations, ()) {
+        Ok(attempt) => attempt,
+        Err((status, ())) => {
+            reference.release(&mut handler.pm).expect("unsubmitted registry caller");
+            return Err(status as u32);
+        }
+    };
+    Ok((park, index, logical, reference, attempt))
+}
+
+/// Own an admitted mutation and the caller's Reply until its CM acknowledgement.
+unsafe fn install_hosted(
+    handler: &mut ExecNtHandler,
+    admission: HostedMutationAdmission,
+    completion: HostedCompletion,
+) {
+    let (park, index, logical, reference, attempt) = admission;
     let caller = HostedCaller {
-        completion: HostedCompletion::Create { publication, parent_owner, parent, parent_target, leaf, grant },
+        completion,
         pi: handler.pi,
         tid: handler.current_tid,
         badge: handler.current_badge,
@@ -1721,49 +1792,6 @@ pub(crate) unsafe fn submit_hosted(
     PENDING.fetch_add(1, Ordering::Release);
     NEXT.store(monotonic_time_100ns(), Ordering::Release);
     assert!(!TRANSFERRED.swap(true, Ordering::AcqRel));
-    Ok(())
-}
-
-type HostedMutationAdmission = (
-    root_reply_park::RootReplyPark,
-    Option<usize>,
-    ProviderLogicalCaller,
-    NativeThreadProcessReference,
-    CmMutationBeginAttempt<()>,
-);
-
-unsafe fn admit_hosted_mutation(
-    handler: &mut ExecNtHandler,
-    expected_generation: u64,
-    mutation: SystemHiveMutation<'_>,
-) -> Result<HostedMutationAdmission, u32> {
-    let tcb = handler.hosted_thread_tcb(handler.current_tid).ok_or(0xC000_0008u32)?;
-    let logical = handler.capture_provider_logical_caller(
-        handler.pi, handler.current_tid, handler.current_badge, tcb,
-    ).ok_or(0xC000_0008u32)?;
-    if u64::from(logical.thread().thread_id()) != handler.current_tid {
-        return Err(0xC000_0008);
-    }
-    let mount = LIVE_CONFIG_MANAGER_SYSTEM_MOUNT.ok_or(0xC000_00A3u32)?;
-    let park = root_reply_park::RootReplyPark::prepare().ok_or(0xC000_009Au32)?;
-    let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    let index = rows.iter().enumerate().find_map(|(index, row)|
-        (row.is_none() && EXECUTING_INDEX.load(Ordering::Relaxed) != index as u64)
-            .then_some(index));
-    if index.is_none() { rows.try_reserve(1).map_err(|_| 0xC000_009Au32)?; }
-    let requestor = handler.pm.capture_native_handle_caller(
-        logical.thread(), nt_types::AccessMode::KernelMode,
-    )?;
-    let mut reference = handler.pm.reference_native_requestor(requestor)?;
-    let attempt = match (&mut *core::ptr::addr_of_mut!(ATTEMPTS))
-        .reserve(mount, expected_generation, &[mutation], ()) {
-        Ok(attempt) => attempt,
-        Err((status, ())) => {
-            reference.release(&mut handler.pm).expect("unsubmitted registry caller");
-            return Err(status as u32);
-        }
-    };
-    Ok((park, index, logical, reference, attempt))
 }
 
 /// The existing Key remains referenced by an invisible handle until exact ACK and caller reply.
@@ -1799,9 +1827,7 @@ pub(crate) unsafe fn submit_hosted_existing(
             return Err(0xC000_0008u32);
         }
     }
-    let (park, index, logical, reference, attempt) = match admit_hosted_mutation(
-        handler, expected_generation, mutation,
-    ) {
+    let admission = match admit_hosted_mutation(handler, expected_generation, &[mutation]) {
         Ok(admitted) => admitted,
         Err(status) => {
             retained.abort(handler);
@@ -1811,45 +1837,11 @@ pub(crate) unsafe fn submit_hosted_existing(
     let setup_write = match mutation {
         SystemHiveMutation::SetValue { path, name, value_type, data } =>
             crate::setup_registry_write_diagnostic::capture(
-                handler, logical, path, name, value_type, data),
+                handler, admission.2, path, name, value_type, data),
         _ => None,
     };
     let key_owner = retained.owner.take().expect("retained existing Key owner");
-    let hosted = HostedCaller {
-        completion: HostedCompletion::Existing { key_owner, key: retained.key, target: retained.target, kind, setup_write },
-        pi: handler.pi,
-        tid: handler.current_tid,
-        badge: handler.current_badge,
-        reply: REPLY_MAIN_SLOT.load(Ordering::Relaxed),
-        logical,
-        reference,
-        _continuation: if handler.current_native_call_transport {
-            UserApcContinuation::NativeCall
-        } else {
-            UserApcContinuation::Fault {
-                resume_ip: handler.current_resume_ip,
-                resume_sp: handler.current_sp,
-                resume_flags: handler.current_flags,
-            }
-        },
-    };
-    assert_ne!(hosted.reply, 0);
-    let work = Some(Work {
-        id: next_work_id(),
-        caller: Caller::Hosted(hosted), phase: Phase::Begin(attempt), prepared: None, persistence: MutationPersistence::new(),
-        receipt: None, opening: None, opened: None, status: 0,
-        cancelled: false, commit_entered: false, published: false,
-        last_refusal: None, refusal_count: 0, retry_at: 0,
-    });
-    let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    match index {
-        Some(index) => rows[index] = work,
-        None => rows.push(work),
-    }
-    park.commit();
-    PENDING.fetch_add(1, Ordering::Release);
-    NEXT.store(monotonic_time_100ns(), Ordering::Release);
-    assert!(!TRANSFERRED.swap(true, Ordering::AcqRel));
+    install_hosted(handler, admission, HostedCompletion::Existing { key_owner, key: retained.key, target: retained.target, kind, setup_write });
     Ok(())
 }
 
@@ -1872,54 +1864,51 @@ pub(crate) unsafe fn submit_hosted_system_value(
     }
     physical_path.push_str(path);
     let mutation = SystemHiveMutation::SetValue { path, name, value_type, data };
-    let (park, index, logical, reference, attempt) = match admit_hosted_mutation(
-        handler, expected_generation, mutation,
-    ) {
+    let admission = match admit_hosted_mutation(handler, expected_generation, &[mutation]) {
         Ok(admitted) => admitted,
         Err(status) => {
             let _ = config_manager_retire_system_hive_key(lease);
             return Err(status);
         }
     };
-    let caller = HostedCaller {
-        completion: HostedCompletion::SystemValue { lease, physical_path, locale },
-        pi: handler.pi,
-        tid: handler.current_tid,
-        badge: handler.current_badge,
-        reply: REPLY_MAIN_SLOT.load(Ordering::Relaxed),
-        logical,
-        reference,
-        _continuation: if handler.current_native_call_transport {
-            UserApcContinuation::NativeCall
-        } else {
-            UserApcContinuation::Fault {
-                resume_ip: handler.current_resume_ip,
-                resume_sp: handler.current_sp,
-                resume_flags: handler.current_flags,
-            }
-        },
-    };
-    assert_ne!(caller.reply, 0);
-    let work = Some(Work {
-        id: next_work_id(),
-        caller: Caller::Hosted(caller), phase: Phase::Begin(attempt), prepared: None, persistence: MutationPersistence::new(),
-        receipt: None, opening: None, opened: None, status: 0,
-        cancelled: false, commit_entered: false, published: false,
-        last_refusal: None, refusal_count: 0, retry_at: 0,
-    });
-    let rows = &mut *core::ptr::addr_of_mut!(WORK);
-    match index {
-        Some(index) => rows[index] = work,
-        None => rows.push(work),
-    }
-    park.commit();
     if locale.is_some() {
         SYSTEM_LOCALE_PENDING.fetch_add(1, Ordering::Release);
     }
-    PENDING.fetch_add(1, Ordering::Release);
-    NEXT.store(monotonic_time_100ns(), Ordering::Release);
-    assert!(!TRANSFERRED.swap(true, Ordering::AcqRel));
+    install_hosted(handler, admission, HostedCompletion::SystemValue { lease, physical_path, locale });
     Ok(())
+}
+
+/// Save the current control set as Last Known Good. `mutations` address the `Select` key that
+/// `lease` holds open and its siblings, whose physical paths are `saved` and `retired`.
+pub(crate) unsafe fn submit_hosted_control_set(
+    handler: &mut ExecNtHandler,
+    lease: SystemHiveKeyLease,
+    expected_generation: u64,
+    select: &str,
+    saved: &str,
+    retired: Option<&str>,
+    mutations: &[SystemHiveMutation<'_>],
+) -> Result<(), u32> {
+    let _durable = allocator::enter_durable();
+    let owned = (|| Some((owned_key(select)?, owned_key(saved)?, match retired {
+        Some(retired) => Some(owned_key(retired)?),
+        None => None,
+    })))();
+    let admission = match &owned {
+        Some(_) => admit_hosted_mutation(handler, expected_generation, mutations),
+        None => Err(0xC000_009Au32),
+    };
+    match (owned, admission) {
+        (Some((physical_path, saved, retired)), Ok(admission)) => {
+            install_hosted(handler, admission,
+                HostedCompletion::ControlSet { lease, physical_path, saved, retired });
+            Ok(())
+        }
+        (_, admission) => {
+            let _ = config_manager_retire_system_hive_key(lease);
+            Err(admission.err().unwrap_or(0xC000_009A))
+        }
+    }
 }
 
 pub(crate) fn take_transferred() -> bool {
@@ -2343,7 +2332,9 @@ unsafe fn advance(
                         }
                     }
                 }
-                Caller::Hosted(HostedCaller { completion: HostedCompletion::SystemValue { .. }, .. }) => {
+                Caller::Hosted(HostedCaller {
+                    completion: HostedCompletion::SystemValue { .. } | HostedCompletion::ControlSet { .. }, ..
+                }) => {
                     CM_RUNTIME_SYSTEM_SET_VALUES.fetch_add(1, Ordering::Relaxed);
                 }
                 Caller::Provider(provider::ProviderCaller {
@@ -2371,7 +2362,8 @@ unsafe fn advance(
         }
         Phase::Open => {
             if matches!(&work.caller, Caller::Hosted(HostedCaller {
-                completion: HostedCompletion::Existing { .. } | HostedCompletion::SystemValue { .. }, ..
+                completion: HostedCompletion::Existing { .. } | HostedCompletion::SystemValue { .. }
+                    | HostedCompletion::ControlSet { .. }, ..
             }) | Caller::Provider(provider::ProviderCaller {
                 admission: provider::ProviderAdmission::Existing(_)
                     | provider::ProviderAdmission::InterfaceRegister(_), ..
@@ -2547,6 +2539,15 @@ unsafe fn advance(
                                 }
                                 handler.release_registry_key_target(target);
                             }
+                        }
+                        HostedCompletion::ControlSet { lease, saved, .. } => {
+                            print_str(b"[last-known-good] saved=");
+                            print_str(saved.as_bytes());
+                            print_str(b" status=0x");
+                            print_hex(work.status);
+                            print_str(b"\n");
+                            // As below: a failed close stays with the CM lease journal.
+                            let _ = config_manager_retire_system_hive_key(*lease);
                         }
                         HostedCompletion::SystemValue { lease, locale, .. } => {
                             // Failed close effects remain owned by the CM lease journal.

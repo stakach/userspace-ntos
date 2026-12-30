@@ -34,10 +34,6 @@ fn native_irq_retry_publication_and_notification_are_not_reused() {
     let latch = block(DRIVER, "pub(crate) fn latch_hosted_irq_badge(");
     let latch_events = block(DRIVER, "fn latch_pending_hosted_irq_events(");
     let bitmap_pending = block(DRIVER, "fn hosted_irq_bitmap_pending(");
-    let active_pending = block(DRIVER, "fn hosted_irq_active_dma_gate_pending(");
-    let irq_due = block(DRIVER, "unsafe fn active_dma_gate_irq_due(");
-    let irq_deadline = block(DRIVER, "unsafe fn active_dma_gate_irq_next_deadline(");
-    let irq_wake = block(DRIVER, "unsafe fn active_dma_gate_irq_wake_due(");
     let pending = block(DRIVER, "pub(crate) fn hosted_irq_work_due(");
     let deadline = block(DRIVER, "pub(crate) fn hosted_irq_retry_next_deadline(");
     let drain = block(DRIVER, "unsafe fn drain_pending_hosted_irqs_snapshot(");
@@ -51,7 +47,7 @@ fn native_irq_retry_publication_and_notification_are_not_reused() {
         .join("../nt-component-suspension/src/badge.rs");
     let fixture = format!("{SUPPORT}\n#[path={badge_path:?}] mod badge;\n\
         mod nt_time {{ {retry} }}\n{badge}\n{timer_badge}\n\
-        mod driver_launch {{ use super::*; {DRIVER_SUPPORT}\n{interval}\n{latch}\n{latch_events}\n{bitmap_pending}\n{active_pending}\n{irq_due}\n{irq_deadline}\n{irq_wake}\n{pending}\n{deadline}\n{wake}\n{drain}\n{drain_entry}\n}}\n\
+        mod driver_launch {{ use super::*; {DRIVER_SUPPORT}\n{interval}\n{latch}\n{latch_events}\n{bitmap_pending}\n{pending}\n{deadline}\n{wake}\n{drain}\n{drain_entry}\n}}\n\
         {timer_fanout}\n{CASES}");
     let dir = std::env::temp_dir().join(format!("nt-irq-retry-publication-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -103,19 +99,7 @@ struct Trace;
 impl Trace { fn record(&self, _: u64) -> bool { false } }
 struct Status;
 impl Status { fn raw(&self) -> i32 { -1 } }
-enum HostedIrqServiceOutcome { Serviced(u64), DeferredBusy, Parked }
-// #819 adds independent retained DMA gate rows. This fixture exercises the physical
-// bitmap publication with those other owner tables empty, on either side of that merge.
-struct ActiveDmaGateIrq { due_100ns: u64, retry_notified: bool }
-static mut ACTIVE_DMA_GATE_IRQS: Vec<ActiveDmaGateIrq> = Vec::new();
-unsafe fn poll_active_dma_gate_irqs() -> u64 { 0 }
-mod hosted_irq_broker {
-    pub(super) unsafe fn active_dma_gate_dpc_pending() -> bool { false }
-    pub(super) unsafe fn active_dma_gate_dpc_due(_: u64) -> bool { false }
-    pub(super) unsafe fn active_dma_gate_dpc_next_deadline() -> Option<u64> { None }
-    pub(super) unsafe fn active_dma_gate_dpc_wake_due(_: u64) -> u64 { 0 }
-    pub(super) unsafe fn poll_active_dma_gate_dpcs() -> u64 { 0 }
-}
+enum HostedIrqServiceOutcome { Serviced(u64), DeferredBusy }
 static BUSY_BITS: AtomicU64 = AtomicU64::new(0);
 static SERVICE_CALLS: AtomicU64 = AtomicU64::new(0);
 static NESTED_BADGE: AtomicU64 = AtomicU64::new(0);

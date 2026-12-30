@@ -308,6 +308,10 @@ pub mod hive_mutation_kind {
     pub const WRITE_TIME: u16 = 11;
     /// Give the key at `path` the explicit last-write time in data, a u64.
     pub const SET_LAST_WRITE_TIME: u16 = 12;
+    /// Copy the key at `path` and everything durable below it to its new sibling `name`; no data.
+    pub const COPY_KEY: u16 = 13;
+    /// Delete the key at `path` and everything below it; no name, no data.
+    pub const DELETE_SUBTREE: u16 = 14;
 }
 
 pub mod hive_create_child_metadata;

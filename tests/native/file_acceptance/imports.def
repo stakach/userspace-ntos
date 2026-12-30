@@ -39,6 +39,7 @@ EXPORTS
     RtlCreateUserThread
     NtOpenKey
     NtQueryKey
+    NtQueryValueKey
     NtQueryInformationProcess
     NtSetInformationProcess
     NtQueryInformationThread
@@ -86,3 +87,4 @@ EXPORTS
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess
+    NtInitializeRegistry

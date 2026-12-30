@@ -211,11 +211,6 @@ pub enum HostedIrqServiceKind {
     /// After local copyback, root atomically checks and frees the exact source
     /// SystemBuffer. Arguments are `(IRP, SystemBuffer, pool generation)`.
     FreeCompletedSystemBuffer = 34,
-    /// The worker has registered a local DMA gate waiter before reserving or clearing a PutSG
-    /// record. This service is a no-effect scheduling yield; its Reply only permits a new local
-    /// gate admission attempt. Arguments are `(phase, adapter, SG list, observed release epoch)`;
-    /// the last word is a scheduling hint, never a DMA authorization.
-    DmaGateWait = 35,
     /// One operation on a live DMA adapter lease that is legal at `DISPATCH_LEVEL`. Arguments
     /// are `(adapter, operation, map token, three operands)`; the root owns the operation's
     /// meaning and answers with a status and three values.
@@ -262,7 +257,6 @@ impl HostedIrqServiceKind {
             32 => Some(Self::ProjectedIrpGraphControl),
             33 => Some(Self::FinishLocalIrpCompletion),
             34 => Some(Self::FreeCompletedSystemBuffer),
-            35 => Some(Self::DmaGateWait),
             36 => Some(Self::DmaMapping),
             37 => Some(Self::Reference),
             _ => None,
@@ -690,14 +684,6 @@ impl HostedIrqServiceCommand {
                         && self.argument_count == 6
                         && self.arguments[1] != 0
                         && self.arguments[6..].iter().all(|argument| *argument == 0)
-                }
-                HostedIrqServiceKind::DmaGateWait => {
-                    self.authority_cookie == 0
-                        && self.argument_count == 4
-                        && matches!(self.arguments[0], 1 | 2)
-                        && self.arguments[1] != 0
-                        && self.arguments[2] != 0
-                        && self.arguments[4..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::SetEvent
                 | HostedIrqServiceKind::PulseEvent
@@ -3131,8 +3117,6 @@ mod tests {
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
         assert_eq!(HostedIrqServiceKind::from_raw(34),
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
-        assert_eq!(HostedIrqServiceKind::from_raw(35),
-            Some(HostedIrqServiceKind::DmaGateWait));
         assert_eq!(HostedIrqServiceKind::from_raw(38), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
@@ -3281,33 +3265,6 @@ mod tests {
             command.argument_count = 3;
             assert!(!command.valid(), "truncated proof for {kind:?}");
         }
-    }
-
-    #[test]
-    fn dma_gate_wait_is_a_distinct_no_effect_service_with_an_advisory_epoch() {
-        let mut command = service();
-        command.kind = HostedIrqServiceKind::DmaGateWait;
-        command.authority_cookie = 0;
-        command.argument_count = 4;
-        command.arguments = [1, 17, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(command.valid(), "the first release epoch may be zero");
-        command.arguments[3] = 42;
-        assert!(command.valid());
-        command.arguments[0] = 2;
-        assert!(command.valid(), "verified clear uses the same gate service");
-        for phase in [0, 3] {
-            command.arguments[0] = phase;
-            assert!(!command.valid());
-        }
-        command.arguments[0] = 1;
-        command.arguments[1] = 0;
-        assert!(!command.valid());
-        command.arguments[1] = 17;
-        command.arguments[4] = 1;
-        assert!(!command.valid());
-        command.arguments[4] = 0;
-        command.authority_cookie = 1;
-        assert!(!command.valid());
     }
 
     #[test]
@@ -3722,8 +3679,6 @@ mod tests {
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
         assert_eq!(HostedIrqServiceKind::from_raw(34),
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
-        assert_eq!(HostedIrqServiceKind::from_raw(35),
-            Some(HostedIrqServiceKind::DmaGateWait));
         assert_eq!(HostedIrqServiceKind::from_raw(38), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();

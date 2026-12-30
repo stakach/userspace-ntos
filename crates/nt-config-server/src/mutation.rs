@@ -48,6 +48,13 @@ pub(crate) enum HiveMutation {
         path: String,
         name: String,
     },
+    CopyKey {
+        path: String,
+        name: String,
+    },
+    DeleteSubtree {
+        path: String,
+    },
     SetKeyClass {
         path: String,
         class_name: Option<String>,
@@ -330,6 +337,19 @@ pub(crate) fn decode_mutation_journal(bytes: &[u8]) -> Option<Vec<HiveMutation>>
                 if header.flags == 0 && header.value_type == 0 && data.is_empty() =>
             {
                 HiveMutation::RenameKey { path, name }
+            }
+            hive_mutation_kind::COPY_KEY
+                if header.flags == 0 && header.value_type == 0 && data.is_empty() =>
+            {
+                HiveMutation::CopyKey { path, name }
+            }
+            hive_mutation_kind::DELETE_SUBTREE
+                if header.flags == 0
+                    && header.value_type == 0
+                    && name.is_empty()
+                    && data.is_empty() =>
+            {
+                HiveMutation::DeleteSubtree { path }
             }
             hive_mutation_kind::SET_KEY_CLASS
                 if header.flags & !hive_mutation_flags::CLASS_PRESENT == 0

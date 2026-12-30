@@ -140,6 +140,7 @@ impl ExecNtHandler {
     fn registry_key_renamed(&mut self, _: &str, _: &str) { panic!("no rename here") }
     fn registry_key_deleted(&mut self, path: &str) { self.changes.push((path.to_owned(), 3)); }
     fn registry_subkey_created(&mut self, path: &str) { self.changes.push((path.to_owned(), 4)); }
+    fn registry_subtree_deleted(&mut self, path: &str) { self.changes.push((path.to_owned(), 5)); }
 }
 type HostedContext<'a> = Option<&'a mut ExecNtHandler>;
 // No autonomous retirement is pending in this independent wake fixture.
@@ -216,6 +217,22 @@ fn queue_reports() {
     unsafe {
         queue_path_committed_change("cpu", CommittedChange::Values);
         note_committed(&mut None, Some(("later".to_owned(), CommittedChange::KeyCreated)));
+    }
+}
+#[test]
+fn a_saved_control_set_reports_the_new_set_then_select_then_the_removed_set() {
+    reset();
+    let mut handler = ExecNtHandler::default();
+    for retired in [None, Some("old".to_owned())] {
+        let last = retired.is_some();
+        unsafe {
+            note_committed(&mut None, Some(("select".to_owned(),
+                CommittedChange::ControlSetSaved { saved: "new".to_owned(), retired })));
+            report_queued_committed(&mut handler);
+        }
+        let reported: Vec<_> = handler.changes.drain(..).map(|(path, _)| path).collect();
+        let expected: &[&str] = if last { &["new", "select", "old"] } else { &["new", "select"] };
+        assert_eq!(reported, expected);
     }
 }
 #[test]

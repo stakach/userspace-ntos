@@ -471,7 +471,13 @@ REQUIRED = {
     ("directory-ex-restart", "same"): 1,
     ("directory-ex-position", "status"): 0xC000000D,
     ("directory-ex-notify-class", "status"): 0xC0000003,
-    ("PASS", "cases"): 43,
+    ("last-known-good-value", "status"): 0,
+    ("last-known-good-service", "status"): 0,
+    ("boot-accept-child", "status"): 0,
+    ("boot-accept-child-get", "status"): 0,
+    ("boot-accept-child-set", "status"): 0,
+    ("boot-accept-child-start", "status"): 0,
+    ("PASS", "cases"): 44,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -741,6 +747,17 @@ TOKEN_REQUIRED = {
     ("token-create-privilege-restore", "prior-state"): 1,
 }
 REQUIRED.update(TOKEN_REQUIRED)
+# From the child that accepts the boot, long after the fixture has ended.
+AFTER_EXIT = {
+    ("boot-accept-before", "status"): 0,
+    ("boot-accept-current", "status"): 0,
+    ("boot-accept", "status"): 0,
+    ("boot-accept-again", "status"): 0xC0000022,
+    ("boot-accept-saved", "status"): 0,
+    ("boot-accept-saved", "is-new"): 1,
+    ("boot-accept-service", "status"): 0,
+    ("boot-accept-replaced", "gone"): 1,
+}
 TOKEN_SEQUENCE = tuple(key for key in TOKEN_REQUIRED if key[1] == "status")
 
 
@@ -773,7 +790,7 @@ def verify(text):
             if int(key, 16) == KEYED_FIXTURE_KEY:
                 keyed_native.append((number, operation, int(object_id, 16),
                                      int(pid), int(generation), int(hosted), action))
-    for key, expected in REQUIRED.items():
+    for key, expected in (REQUIRED | AFTER_EXIT).items():
         values = observations.get(key, [])
         if len(values) != 1 or values[0][1] != expected:
             raise ValueError(f"missing, duplicate or incorrect observation {key}")
@@ -825,6 +842,8 @@ def verify(text):
     exit_request = observations[("EXIT-REQUEST", "status")][0][0]
     if not begin < pids[0][0] < passed < exit_request:
         raise ValueError("fixture milestones out of order")
+    if any(observations[key][0][0] < exit_request for key in AFTER_EXIT):
+        raise ValueError("the boot was accepted before the fixture ended")
     for key in REQUIRED:
         if key not in {("BEGIN", "version"), ("EXIT-REQUEST", "status")}:
             if not begin < observations[key][0][0] <= passed:
