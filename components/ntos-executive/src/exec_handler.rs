@@ -158,6 +158,8 @@ mod file_flush;
 mod process_list;
 #[path = "exec_handle_list.rs"]
 mod handle_list;
+#[path = "exec_machine_information.rs"]
+mod machine_information;
 #[path = "exec_processor_information.rs"]
 mod processor_information;
 
@@ -3044,20 +3046,7 @@ fn native_processor_registry_identifier() -> alloc::string::String {
 }
 
 fn native_processor_name_identifier() -> Option<alloc::string::String> {
-    use core::arch::x86_64::__cpuid;
-
-    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-        return None;
-    }
-    let mut bytes = [0u8; 48];
-    for (index, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
-        let registers = __cpuid(leaf);
-        let offset = index * 16;
-        bytes[offset..offset + 4].copy_from_slice(&registers.eax.to_le_bytes());
-        bytes[offset + 4..offset + 8].copy_from_slice(&registers.ebx.to_le_bytes());
-        bytes[offset + 8..offset + 12].copy_from_slice(&registers.ecx.to_le_bytes());
-        bytes[offset + 12..offset + 16].copy_from_slice(&registers.edx.to_le_bytes());
-    }
+    let bytes = machine_information::processor_brand()?;
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -34324,7 +34313,8 @@ impl ExecNtHandler {
             // layer supplies the live machine/time facts and performs user-buffer probing/copyout.
             NativeService::NtQuerySystemInformation => unsafe {
                 use nt_syscall::system_information::{
-                    encode_page_files, encode_system_module_information, query_output_alignment,
+                    encode_modules_ex, encode_page_files, encode_system_module_information,
+                    query_output_alignment, SYSTEM_MODULE_INFORMATION_EX_CLASS,
                     query_plan, SystemPageFile, SYSTEM_PAGE_FILE_INFORMATION_CLASS,
                     supports_query_output, system_module_information_required_length,
                     SystemFlagsInformation, SystemInformationKind,
@@ -34393,6 +34383,21 @@ impl ExecNtHandler {
                         return STATUS_ACCESS_VIOLATION;
                     }
                     return status;
+                }
+
+                if class == SYSTEM_MODULE_INFORMATION_EX_CLASS {
+                    let _transient = crate::allocator::enter_transient();
+                    let output = encode_modules_ex(system_module_snapshot_scratch().0);
+                    if retlen_ptr != 0 {
+                        self.xas_write_u32(retlen_ptr, output.len() as u32);
+                    }
+                    return if output.len() > len {
+                        nt_syscall::STATUS_INFO_LENGTH_MISMATCH
+                    } else if self.xas_try_write_buf(buf, &output) {
+                        0
+                    } else {
+                        STATUS_ACCESS_VIOLATION
+                    };
                 }
 
                 if matches!(class, SYSTEM_PROCESS_INFORMATION_CLASS
@@ -34532,6 +34537,19 @@ impl ExecNtHandler {
                     }
                     SystemInformationKind::RangeStart => {
                         self.xas_try_write_buf(buf, &SYSTEM_RANGE_START.to_le_bytes())
+                    }
+                    SystemInformationKind::SharedDataAlignment
+                    | SystemInformationKind::EmulationProcessor
+                    | SystemInformationKind::DynamicTimeZone
+                    | SystemInformationKind::CodeIntegrity
+                    | SystemInformationKind::ProcessorBrand
+                    | SystemInformationKind::KernelDebuggerEx
+                    | SystemInformationKind::ProcessorFeatures => {
+                        let _transient = crate::allocator::enter_transient();
+                        match self.machine_record(plan.kind) {
+                            Ok(output) => self.xas_try_write_buf(buf, &output),
+                            Err(status) => return status,
+                        }
                     }
                 };
                 if wrote {

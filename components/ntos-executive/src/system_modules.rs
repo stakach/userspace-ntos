@@ -135,6 +135,10 @@ fn write_system_module_entry(
     let written = canonical_module_path(path, &mut entry.full_path_name).unwrap_or(0);
     entry.full_path_name_len = written as u16;
     entry.offset_to_file_name = module_file_name_offset(entry.path());
+    // The loader registers an image while it is mapped here, headers first.
+    entry.read_headers(unsafe {
+        core::slice::from_raw_parts(mapped_base as *const u8, image_size.min(0x1000) as usize)
+    });
 }
 
 fn canonical_module_path_len(path: &[u8]) -> Option<usize> {

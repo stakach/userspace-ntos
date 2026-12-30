@@ -213,6 +213,7 @@ mod tests {
             assert_eq!(
                 supports_query_output(class),
                 planned || matches!(class, SYSTEM_MODULE_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_MODULE_INFORMATION_EX_CLASS
                     | SYSTEM_PAGE_FILE_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_PROCESS_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS

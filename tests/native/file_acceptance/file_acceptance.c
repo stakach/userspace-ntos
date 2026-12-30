@@ -1780,6 +1780,55 @@ static void handle_list_case(void)
     ++completed;
 }
 
+/* Records about the machine that repeat, or add to, those of older classes. */
+static void machine_record_case(void)
+{
+    static unsigned char modules[0x20000];
+    unsigned char older[0x100], record[0x200]; uint32_t used = 0, count, same = 0, based = 0;
+    status("machine-alignment", NtQuerySystemInformation(58, record, 4, 0), SUCCESS);
+    eq("machine-alignment", "bytes", field(record, 0, 4), 64);
+
+    status("machine-basic-older", NtQuerySystemInformation(0, older, 0x40, 0), SUCCESS);
+    status("machine-basic-emulated", NtQuerySystemInformation(62, record, 0x40, 0), SUCCESS);
+    status("machine-basic-native", NtQuerySystemInformation(114, record + 0x40, 0x40, 0), SUCCESS);
+    for (uint32_t i = 0; i < 0x40; ++i)
+        same += older[i] == record[i] && older[i] == record[0x40 + i];
+    eq("machine-basic", "same", same, 0x40);
+
+    status("machine-processor-older", NtQuerySystemInformation(1, older, 12, 0), SUCCESS);
+    status("machine-processor-emulated", NtQuerySystemInformation(63, record, 12, 0), SUCCESS);
+    eq("machine-processor-emulated", "record", field(record, 0, 2) == 0 && field(record, 2, 8) == field(older, 2, 8), 1);
+    status("machine-features", NtQuerySystemInformation(154, record, sizeof(record), &used), SUCCESS);
+    eq("machine-features", "record", used == 32 && field(record, 0, 4) == field(older, 8, 4) && !field(record, 8, 8), 1);
+    status("machine-brand-short", NtQuerySystemInformation(105, record, 48, &used), (NTSTATUS)0xc0000004u);
+    eq("machine-brand-short", "length", used, 49);
+    status("machine-brand-unaligned", NtQuerySystemInformation(105, record + 1, 49, 0), (NTSTATUS)0x80000002u);
+    record[48] = 1;
+    status("machine-brand", NtQuerySystemInformation(105, record, 49, 0), SUCCESS);
+    eq("machine-brand", "text", record[0] && !record[48], 1);
+
+    status("machine-debugger", NtQuerySystemInformation(149, record, 3, 0), SUCCESS);
+    eq("machine-debugger", "flags", field(record, 0, 3), 0);
+    status("machine-integrity", NtQuerySystemInformation(103, record, 8, 0), SUCCESS);
+    eq("machine-integrity", "record", field(record, 0, 8), 8);
+
+    status("machine-zone-older", NtQuerySystemInformation(44, older, 0xac, 0), SUCCESS);
+    status("machine-zone", NtQuerySystemInformation(102, record, sizeof(record), &used), SUCCESS);
+    same = 0;
+    for (uint32_t i = 0; i < 0xac; ++i)
+        same += older[i] == record[i];
+    eq("machine-zone", "record", used == 0x1b0 && same == 0xac && field(record, 0xac, 2) != 0, 1);
+
+    status("machine-modules-older", NtQuerySystemInformation(11, modules, sizeof(modules), 0), SUCCESS);
+    count = (uint32_t)field(modules, 0, 4);
+    status("machine-modules", NtQuerySystemInformation(77, modules, sizeof(modules), &used), SUCCESS);
+    eq("machine-modules", "length", used, count * 0x140 + 2);
+    for (uint32_t at = 0; at + 2 < used && field(modules, at, 2) == 0x140; at += 0x140)
+        based += field(modules, at + 0x20, 4) != 0 && field(modules, at + 0x138, 8) != 0;
+    eq("machine-modules", "headers", count && based == count, 1);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2335,8 +2384,9 @@ void NtProcessStartup(void *peb)
     processor_topology_case();
     processor_time_case();
     handle_list_case();
+    machine_record_case();
     io_object_case();
-    eq("PASS", "cases", completed, 48);
+    eq("PASS", "cases", completed, 49);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
