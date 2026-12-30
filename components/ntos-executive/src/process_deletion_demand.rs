@@ -6,7 +6,8 @@
 //! deletion-demand epoch when a process becomes signaled or an abandonment is requested,
 //! candidates are counted by their own table, and a retained failed spawn marks this demand.
 //! A pass that leaves any of its work unfinished keeps the demand, so retained work is still
-//! retried at every boundary exactly as before; only a pass with nothing new to find is skipped.
+//! retried at every boundary; only a pass with nothing new to find is skipped. A queued candidate
+//! alone, an exited process that still has an owner, asks for no new search.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcessDeletionDemand {
@@ -17,7 +18,16 @@ pub(crate) struct ProcessDeletionDemand {
 
 /// One admitted drain pass; [`ProcessDeletionDemand::finish`] consumes it.
 #[must_use = "finish the admitted pass with whether it left work behind"]
-pub(crate) struct DeletionPass(());
+pub(crate) struct DeletionPass {
+    searches: bool,
+}
+
+impl DeletionPass {
+    /// Look at every process and thread for work, not only at the queued candidates.
+    pub(crate) fn searches(&self) -> bool {
+        self.searches
+    }
+}
 
 impl ProcessDeletionDemand {
     /// No pass has run yet, so the first boundary looks.
@@ -33,12 +43,13 @@ impl ProcessDeletionDemand {
     /// Admit a pass when anything may need it. `epoch` is sampled now, so a change made while
     /// the pass runs is seen by the next boundary.
     pub(crate) fn begin(&mut self, epoch: u64, candidates_live: bool) -> Option<DeletionPass> {
-        if !(self.marked || self.retained || candidates_live || self.seen_epoch != Some(epoch)) {
+        let searches = self.marked || self.retained || self.seen_epoch != Some(epoch);
+        if !(searches || candidates_live) {
             return None;
         }
         self.marked = false;
         self.seen_epoch = Some(epoch);
-        Some(DeletionPass(()))
+        Some(DeletionPass { searches })
     }
 
     /// `retained`: the pass found work it could not finish.
