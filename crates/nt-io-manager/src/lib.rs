@@ -1493,7 +1493,7 @@ impl<P> IoManager<P> {
                     .ok_or(NtStatus::INSUFFICIENT_RESOURCES)?;
             }
             if !is_create_major(record.origin_major) {
-                record.user_data = file.driver_context.unwrap_or(0);
+                record.user_data = file.request_context();
             }
             file.outstanding_irp_refs
                 .checked_add(1)
@@ -5487,6 +5487,15 @@ mod tests {
             om.immutable_file_extent(client, file, DeviceId::NULL, 0xfeed),
             Err(NtStatus::INVALID_HANDLE)
         );
+        // A driver that keeps FsContext in its own FILE_OBJECT returns none from CREATE.
+        // Captures report that File's context as zero; it is a valid File without attestation.
+        om.file_mut(file).unwrap().driver_context = None;
+        assert_eq!(om.immutable_file_extent(client, file, device, 0), Ok(None));
+        assert_eq!(
+            om.immutable_file_extent(client, file, device, 0xfeed),
+            Err(NtStatus::INVALID_HANDLE)
+        );
+        om.file_mut(file).unwrap().driver_context = Some(0xfeed);
 
         let mut metadata = [0; 4];
         assert!(matches!(

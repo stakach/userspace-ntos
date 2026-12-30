@@ -181,6 +181,7 @@ impl ExecNtHandler {
                         (capture, metadata)
                     };
                     let extent = metadata.prepare(maxsize, page_protection, access)?;
+                    crate::driver_launch::record_section_file(capture.file_id(), metadata.file)?;
                     let lease = crate::hosted_routed_section_capture::reserve(capture)
                         .map_err(|_capture| nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
                     routed_lease = Some(lease);

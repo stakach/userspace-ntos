@@ -258,6 +258,55 @@ impl DmaManager {
         })
     }
 
+    /// Reserve the first free slice of the window. A transfer that finds none waits for another
+    /// one to end, as NT's `AllocateAdapterChannel` waits for map registers; it fails only when no
+    /// transfer is under way whose end could make room.
+    pub fn reserve_coherent_slice(
+        &mut self,
+        owner: DmaOwner,
+        window: CoherentWindowIdentity,
+        length: u64,
+        alignment: u64,
+    ) -> Result<CoherentReservationGrant, DmaError> {
+        let registered = self
+            .coherent_windows
+            .iter()
+            .find(|registered| {
+                registered.identity == window
+                    && registered.state != CoherentReservationState::Released
+            })
+            .ok_or(DmaError::StaleId)?;
+        let (logical, backing, size) =
+            (registered.logical_base, registered.backing_va, registered.length);
+        if length == 0 || !alignment.is_power_of_two() {
+            return Err(DmaError::OutOfRange);
+        }
+        let mut offset = 0u64;
+        while length <= size && offset <= size - length {
+            let candidate = logical + offset;
+            match self.conflicting_logical_end_for_owner(owner, candidate, length)? {
+                None => {
+                    return self.register_coherent_reservation_at(
+                        owner, window, candidate, length, backing + offset,
+                    )
+                }
+                Some(end) => {
+                    offset = (end - logical)
+                        .checked_next_multiple_of(alignment)
+                        .ok_or(DmaError::OutOfRange)?;
+                }
+            }
+        }
+        let transfer_under_way = self.coherent_reservations.iter().any(|reservation| {
+            reservation.window == window && reservation.state == CoherentReservationState::Active
+        });
+        Err(if length <= size && transfer_under_way {
+            DmaError::WindowBusy
+        } else {
+            DmaError::WindowExhausted
+        })
+    }
+
     /// Bind a live SG adapter of the same owner to a fully covered coherent slice.
     pub fn begin_coherent_reservation_alias(
         &mut self,
@@ -423,6 +472,50 @@ mod tests {
 
     fn owner() -> DmaOwner {
         DmaOwner::new(1, 100, 10)
+    }
+
+    /// Room for three pages; the first belongs to a common buffer.
+    fn small_window() -> (DmaManager, CoherentWindowIdentity) {
+        let mut dma = DmaManager::new();
+        let adapter = dma.register_adapter(owner(), true, 0x3000, true);
+        let window = CoherentWindowIdentity::new(7, 3);
+        dma.register_coherent_window(owner(), window, 0x10_000, 0x3000, 0x60_000).unwrap();
+        dma.register_common_buffer_at(owner(), adapter, 0x10_000, 0x800, 0x60_000).unwrap();
+        (dma, window)
+    }
+
+    #[test]
+    fn slices_are_the_first_free_ones_on_their_alignment() {
+        let (mut dma, window) = small_window();
+        let mut reserve = |length| dma.reserve_coherent_slice(owner(), window, length, 0x1000);
+        assert_eq!(reserve(0x200).unwrap().logical_base, 0x11_000);
+        assert_eq!(reserve(0x1000).unwrap().logical_base, 0x12_000);
+    }
+
+    #[test]
+    fn a_transfer_waits_for_the_slice_of_another_one() {
+        let (mut dma, window) = small_window();
+        let first = dma.reserve_coherent_slice(owner(), window, 0x1200, 0x1000).unwrap();
+        assert_eq!(dma.reserve_coherent_slice(owner(), window, 0x1200, 0x1000),
+            Err(DmaError::WindowBusy));
+        dma.release_coherent_reservation(owner(), window, first.reservation_id).unwrap();
+        let second = dma.reserve_coherent_slice(owner(), window, 0x1200, 0x1000).unwrap();
+        assert_eq!(second.logical_base, 0x11_000);
+    }
+
+    #[test]
+    fn a_transfer_that_can_never_fit_fails() {
+        let (mut dma, window) = small_window();
+        // Only the common buffer is in the way, and it stays.
+        assert_eq!(dma.reserve_coherent_slice(owner(), window, 0x2800, 0x1000),
+            Err(DmaError::WindowExhausted));
+        let held = dma.reserve_coherent_slice(owner(), window, 0x1000, 0x1000).unwrap();
+        assert_eq!(dma.reserve_coherent_slice(owner(), window, 0x4000, 0x1000),
+            Err(DmaError::WindowExhausted), "larger than the window");
+        // An uncertain transfer never gives its slice back.
+        dma.quarantine_coherent_reservation(owner(), window, held.reservation_id).unwrap();
+        assert_eq!(dma.reserve_coherent_slice(owner(), window, 0x2000, 0x1000),
+            Err(DmaError::WindowExhausted));
     }
 
     #[test]

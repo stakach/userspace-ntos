@@ -6,7 +6,7 @@ use std::process::Command;
 fn exact_temporary_file_release_retries_without_reusing_identity() {
     let source = include_str!("../../../components/ntos-executive/src/exec_attribute_query.rs");
     let start = source.find("struct ReleaseOwner {").expect("production release owner");
-    let end = source[start..].find("\nimpl ExecNtHandler {").expect("end of release owner");
+    let end = source[start..].find("\nfn installed_volume_route(").expect("end of release owner");
     let owner = &source[start..start + end];
     let fixture = [r#"
 #![allow(static_mut_refs)]

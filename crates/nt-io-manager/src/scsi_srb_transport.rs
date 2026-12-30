@@ -18,6 +18,7 @@ const SRB_NEXT: usize = 0x28;
 #[cfg(test)]
 const SRB_ORIGINAL_REQUEST: usize = 0x30;
 const SRB_EXTENSION: usize = 0x38;
+const SRB_INTERNAL_STATUS: usize = 0x40;
 const MDL_BYTE_COUNT: usize = 0x28;
 
 /// Copy only scalar SRB state onto the provider wire. The five x64 pointer slots are
@@ -59,18 +60,22 @@ pub fn sanitized_legacy_srb(
 }
 
 /// Project a failed terminal result from the captured source SRB when the
-/// provider's completion cannot be accepted. The returned provider-shaped
-/// image contains no source pointers or claimed transfer/sense bytes.
+/// provider's completion cannot be accepted, or when no provider got the request.
+/// `status` is the system status of the failure: a class driver reads it from
+/// `InternalStatus`, and only `SRB_STATUS_INTERNAL_ERROR` tells it to. The returned
+/// provider-shaped image contains no source pointers or claimed transfer/sense bytes.
 pub fn failed_legacy_srb(
     source: &[u8],
     data_length: usize,
     sense_length: usize,
+    status: i32,
 ) -> Result<[u8; WDM_X64_LEGACY_SRB_SIZE], ScsiSrbError> {
     let mut failed = sanitized_legacy_srb(source, data_length, sense_length)?;
     failed[3] = 0x30; // SRB_STATUS_INTERNAL_ERROR, with no autosense flag.
     failed[4] = 0; // ScsiStatus
     failed[0x0b] = 0; // SenseInfoBufferLength
     failed[SRB_DATA_TRANSFER_LENGTH..SRB_DATA_TRANSFER_LENGTH + 4].fill(0);
+    failed[SRB_INTERNAL_STATUS..SRB_INTERNAL_STATUS + 4].copy_from_slice(&status.to_le_bytes());
     Ok(failed)
 }
 
@@ -870,7 +875,7 @@ mod tests {
         ] {
             source[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
         }
-        let failed = failed_legacy_srb(&source, 8, 0x20).unwrap();
+        let failed = failed_legacy_srb(&source, 8, 0x20, 0xC000_009Au32 as i32).unwrap();
         assert_eq!(failed[2], source[2]);
         assert_eq!(failed[3], 0x30); // SRB_STATUS_INTERNAL_ERROR
         assert_eq!(failed[4], 0); // ScsiStatus
@@ -883,13 +888,14 @@ mod tests {
         assert_eq!(merged[3], 0x30);
         assert_eq!(merged[4], 0);
         assert_eq!(merged[0x0b], 0);
+        assert_eq!(merged[SRB_INTERNAL_STATUS..][..4], 0xC000_009Au32.to_le_bytes());
         assert_eq!(&merged[SRB_DATA_TRANSFER_LENGTH..SRB_DATA_TRANSFER_LENGTH + 4], &[0; 4]);
         assert_eq!(
             &merged[SRB_DATA_BUFFER..SRB_EXTENSION + 8],
             &source[SRB_DATA_BUFFER..SRB_EXTENSION + 8],
         );
         assert_eq!(
-            failed_legacy_srb(&source, 7, 0x20),
+            failed_legacy_srb(&source, 7, 0x20, 0),
             Err(ScsiSrbError::InvalidSrb),
         );
     }

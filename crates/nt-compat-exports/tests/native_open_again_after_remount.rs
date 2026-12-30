@@ -53,6 +53,14 @@ fn a_pended_open_has_its_caller_issue_the_call_again() {
 }
 
 #[test]
+fn a_pended_attribute_query_does_not_take_a_remount_for_an_opened_file() {
+    let create = between(COMPLETION, "expect(\"attribute CREATE lost its File\");", "} else {\n                    let mut output");
+    assert!(create.contains("create_remount::asks_for_remount(")
+        && create.contains("if remount || (create.status as i32) < 0")
+        && create.contains("create_remount::OPEN_AGAIN"));
+}
+
+#[test]
 fn a_drivers_open_follows_its_own_name_to_the_new_volume() {
     let start = "unsafe fn advance_reparse(";
     let body = between(DRIVER, start, "    unsafe fn rollback_published(");

@@ -129,6 +129,8 @@ pub enum Mapping {
 #[derive(Clone, Copy)]
 enum Source {
     Bytes(*const u8),
+    /// Pages of a mapped file, of which the last may end beyond the end of the file.
+    Pages(*const u8),
     Zeros,
 }
 
@@ -385,6 +387,19 @@ impl<H: CacheHost> DriverCache<H> {
         length: usize,
         wait: bool,
     ) -> Result<Option<usize>, i32> {
+        self.copy_out(stream, offset, destination, length, wait)
+            .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+    }
+
+    /// `None` when the file is not cached.
+    unsafe fn copy_out(
+        &self,
+        stream: u64,
+        offset: u64,
+        destination: *mut u8,
+        length: usize,
+        wait: bool,
+    ) -> Option<Result<Option<usize>, i32>> {
         self.with_stream(stream, || {
             let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
             let end = offset.saturating_add(length as u64).min(size);
@@ -405,7 +420,6 @@ impl<H: CacheHost> DriverCache<H> {
             }
             Ok(Some(end.saturating_sub(offset) as usize))
         })
-        .unwrap_or(Err(STATUS_INVALID_PARAMETER))
     }
 
     /// `CcCopyWrite`: whether the data is in the cache; false when that needs a wait and `wait`
@@ -426,6 +440,8 @@ impl<H: CacheHost> DriverCache<H> {
             .checked_add(length as u64)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         self.store(stream, offset, end, Source::Bytes(source), wait, through)
+            .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+            .map(|stored| stored.is_some())
     }
 
     /// `CcZeroData` of a cached file: like a write of zeros. What lies beyond the end of the file
@@ -440,8 +456,12 @@ impl<H: CacheHost> DriverCache<H> {
     ) -> Result<bool, i32> {
         // SAFETY: zeros are read from nowhere.
         unsafe { self.store(stream, start, end, Source::Zeros, wait, through) }
+            .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+            .map(|stored| stored.is_some())
     }
 
+    /// The bytes stored, or `Ok(None)` when that needs a wait and `wait` is false. `None` when the
+    /// file is not cached.
     unsafe fn store(
         &self,
         stream: u64,
@@ -450,25 +470,25 @@ impl<H: CacheHost> DriverCache<H> {
         source: Source,
         wait: bool,
         through: bool,
-    ) -> Result<bool, i32> {
+    ) -> Option<Result<Option<usize>, i32>> {
         self.with_stream(stream, || {
             let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
             let end = match source {
-                Source::Zeros => end.min(size),
+                Source::Zeros | Source::Pages(_) => end.min(size),
                 Source::Bytes(_) if end > size => return Err(STATUS_INVALID_PARAMETER),
                 Source::Bytes(_) => end,
             };
             let mut at = offset;
             while at < end {
                 if !wait && self.state().dirty_views >= self.maximum_views / 2 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let index = at / VIEW_BYTES;
                 let stop = end.min((index + 1) * VIEW_BYTES);
                 let fresh = match self.ready_for_write(stream, at, stop, wait)? {
                     WriteReady::Fresh(fresh) => fresh,
                     WriteReady::Again => continue,
-                    WriteReady::WouldBlock => return Ok(false),
+                    WriteReady::WouldBlock => return Ok(None),
                 };
                 let pages = pages_in_view(index, at, stop);
                 let view_data = self.enter(stream, index, fresh);
@@ -483,7 +503,7 @@ impl<H: CacheHost> DriverCache<H> {
                     let to = view_data.add((at % VIEW_BYTES) as usize);
                     let count = (stop - at) as usize;
                     match source {
-                        Source::Bytes(source) => source
+                        Source::Bytes(source) | Source::Pages(source) => source
                             .add((at - offset) as usize)
                             .copy_to_nonoverlapping(to, count),
                         Source::Zeros => to.write_bytes(0, count),
@@ -504,9 +524,46 @@ impl<H: CacheHost> DriverCache<H> {
             } else if offset < end {
                 self.host.schedule(false);
             }
-            Ok(true)
+            Ok(Some(end.saturating_sub(offset) as usize))
         })
-        .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+    }
+
+    /// The Memory Manager reads pages of a mapped file. A cached file has its newest data here and
+    /// not on the volume. `None` when the file is not cached: the file system answers.
+    ///
+    /// # Safety
+    /// `destination` is writable for `length` bytes.
+    pub unsafe fn page_in(
+        &self,
+        stream: u64,
+        offset: u64,
+        destination: *mut u8,
+        length: usize,
+    ) -> Option<Result<usize, i32>> {
+        let read = self.copy_out(stream, offset, destination, length, true)?;
+        Some(
+            match read.map(|read| read.expect("a read that may wait ends")) {
+                Ok(0) if length != 0 => Err(STATUS_END_OF_FILE),
+                read => read,
+            },
+        )
+    }
+
+    /// The Memory Manager writes pages of a mapped file: they replace what is cached and reach the
+    /// volume. A page may end beyond the end of the file; those bytes are not written.
+    ///
+    /// # Safety
+    /// `source` is readable for `length` bytes.
+    pub unsafe fn page_out(
+        &self,
+        stream: u64,
+        offset: u64,
+        source: *const u8,
+        length: usize,
+    ) -> Option<Result<usize, i32>> {
+        let end = offset.saturating_add(length as u64);
+        let stored = self.store(stream, offset, end, Source::Pages(source), true, true)?;
+        Some(stored.map(|stored| stored.expect("a write that may wait ends")))
     }
 
     /// `CcMdlRead`: the data of a range in place, up to the end of the file. It stays where it is

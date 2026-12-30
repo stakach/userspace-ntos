@@ -1,4 +1,5 @@
-//! Retained native File opens across Object Manager channel contention.
+//! Retained native File opens and attribute queries by name, across Object Manager channel
+//! contention and the mount of a volume.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,6 +9,7 @@ use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference
 
 use crate::exec_handler::{CapturedFileObjectAttributes, FileParseRoot};
 use crate::answer_retry_gate::RetryGate;
+use crate::driver_launch::DeviceNameUse;
 use crate::*;
 
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
@@ -19,6 +21,7 @@ pub(crate) enum Kind {
     Open,
     Create,
     Mailslot(nt_io_manager::MailslotParameters),
+    Attributes { information_class: u32 },
 }
 
 enum Phase {
@@ -61,8 +64,14 @@ pub(crate) struct PendingNativeFileTargetOpen {
 }
 
 impl PendingNativeFileTargetOpen {
-    /// The second argument of each service that waits here.
-    fn desired_access(&self) -> u32 { self.args[1] as u32 }
+    /// What the name is looked up for. The access is the second argument of each open service.
+    fn name_use(&self) -> DeviceNameUse {
+        match self.kind {
+            Kind::Attributes { .. } => DeviceNameUse::QueryAttributes,
+            Kind::Open | Kind::Create | Kind::Mailslot(_) =>
+                DeviceNameUse::Open { desired_access: self.args[1] as u32 },
+        }
+    }
 }
 
 static mut PENDING: Vec<PendingNativeFileTargetOpen> = Vec::new();
@@ -187,13 +196,13 @@ unsafe fn settle_abandoned_reply(
 
 unsafe fn terminal(
     terminal: FileTargetOwnedTerminal,
-    desired_access: u32,
+    name_use: DeviceNameUse,
 ) -> Phase {
     match terminal {
         FileTargetOwnedTerminal::Success(target) => {
             use crate::driver_launch::NamedFile;
             match crate::driver_launch::registered_device_for_file_target(
-                target, crate::driver_launch::DeviceNameUse::Open { desired_access })
+                target, name_use)
             {
                 Ok(NamedFile::Device(device, remaining)) => Phase::Resolved(Ok((device, remaining))),
                 Ok(NamedFile::Mounting(wait)) => Phase::Mounting(wait),
@@ -249,7 +258,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                 FileTargetOwnedOutcome::NoEffect(status)
                     if status == nt_status::NtStatus::DEVICE_BUSY => Phase::Lookup,
                 FileTargetOwnedOutcome::NoEffect(status) => Phase::ReplyReady(status.raw() as u32),
-                FileTargetOwnedOutcome::Completed(terminal_result) => terminal(terminal_result, work.desired_access()),
+                FileTargetOwnedOutcome::Completed(terminal_result) => terminal(terminal_result, work.name_use()),
                 FileTargetOwnedOutcome::Indeterminate(pending) => Phase::Submitted(pending),
             };
             !matches!(work.phase, Phase::Lookup)
@@ -257,7 +266,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
         Phase::Submitted(pending) => {
             match poll_file_target_owned(&pending) {
                 Some(result) => {
-                    work.phase = terminal(result, work.desired_access());
+                    work.phase = terminal(result, work.name_use());
                     true
                 }
                 None => {
@@ -303,6 +312,10 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                         Kind::Mailslot(parameters) => handler.nt_create_mailslot_file_captured(
                             &work.args, parameters, &work.captured, &work.name, &resolved,
                             work.previous_mode),
+                        Kind::Attributes { information_class } => handler
+                            .query_attributes_on_resolved(&resolved, &work.name,
+                                work.captured.attributes, information_class, work.args[1])
+                            .unwrap_or(nt_fs::STATUS_OBJECT_NAME_NOT_FOUND),
                     });
                     let transferred = crate::service_sec_image::finish_preparked_file_target_dispatch(
                         handler, status, work.reply, work.native_call_transport,

@@ -96,6 +96,11 @@ impl FileSectionUse {
         });
     }
 
+    /// Whether a table holds a section or kept pages of `file`.
+    pub fn has_sections(&self, file: SectionFileIdentity) -> bool {
+        self.rows.borrow().iter().any(|row| row.file == file)
+    }
+
     /// `MmFlushImageSection`: false while somebody uses the image or, for a delete, maps the
     /// file's data. An image that is only kept will not be used again.
     pub fn flush_image(&self, file: SectionFileIdentity, purpose: FlushFor) -> bool {

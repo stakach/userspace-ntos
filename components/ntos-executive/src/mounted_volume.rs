@@ -365,6 +365,25 @@ pub(crate) unsafe fn allocate_mount_id() -> Result<SectionMountId, u32> {
         .ok_or(nt_address_space::STATUS_INSUFFICIENT_RESOURCES)
 }
 
+/// A file system driver mounted a volume: files on `file_system` can back sections from now on.
+/// A device that already has a mount identity keeps it. One that mounts again after its volume
+/// was forgotten gets a new one, so no page of the old volume is found under it.
+pub(crate) fn publish_section_mount(file_system: nt_io_manager::DeviceId) -> Result<(), NtStatus> {
+    let bindings = unsafe { &mut *core::ptr::addr_of_mut!(MOUNT_BINDINGS) };
+    if bindings.lookup(file_system).is_some() {
+        return Ok(());
+    }
+    let mount = unsafe { allocate_mount_id() }.map_err(|status| NtStatus(status as i32))?;
+    bindings.reserve(mount).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+    bindings.publish(mount, file_system).expect("an unbound device takes a reserved mount");
+    Ok(())
+}
+
+/// The volume of `file_system` is gone. Sections of its files keep their identity until they end.
+pub(crate) fn retire_section_mount(file_system: nt_io_manager::DeviceId) {
+    unsafe { (&mut *core::ptr::addr_of_mut!(MOUNT_BINDINGS)).retire(file_system) };
+}
+
 pub(crate) fn mount_id_for_live_device(device_id: u64) -> Option<SectionMountId> {
     let device = nt_io_manager::DeviceId(device_id);
     if crate::driver_launch::io_manager_mut()
