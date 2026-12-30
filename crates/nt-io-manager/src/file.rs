@@ -186,6 +186,12 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    /// The context word that requests and captures of this File carry: zero for a File whose
+    /// driver keeps `FsContext` in its own FILE_OBJECT.
+    pub fn request_context(&self) -> u64 {
+        self.driver_context.unwrap_or(0)
+    }
+
     /// This File is the device itself, with no name of its own below it.
     pub(crate) fn names_device_itself(&self) -> bool {
         self.file_name.as_units().is_empty() && self.parent_path.as_units().is_empty()

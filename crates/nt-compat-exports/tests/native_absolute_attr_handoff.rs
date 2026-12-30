@@ -2,18 +2,20 @@
 
 use std::process::Command;
 
-fn production_attribute_methods() -> String {
-    let source = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
-    let start = source.find("    unsafe fn nt_query_attributes_file_service(")
-        .expect("production NtQueryAttributesFile service");
-    let end = source[start..].find("\n    unsafe fn publish_file_create_result(")
-        .expect("end of production attribute services");
-    source[start..start + end].to_owned()
+const SOURCE: &str = include_str!("../../../components/ntos-executive/src/exec_attribute_query.rs");
+
+fn slice(start: &str, end: &str) -> &'static str {
+    let begin = SOURCE.find(start).unwrap_or_else(|| panic!("missing {start}"));
+    let finish = SOURCE[begin..].find(end).unwrap_or_else(|| panic!("missing {end}"));
+    &SOURCE[begin..begin + finish]
 }
 
 #[test]
 fn absolute_attribute_queries_wait_for_native_mounted_route() {
-    let methods = production_attribute_methods();
+    let length = slice("fn attribute_output_length(", "\nimpl ExecNtHandler {");
+    let methods = slice("    pub(super) unsafe fn nt_query_attributes_file_service(",
+        "    /// The first owner of every absolute attribute query.")
+        .replace("pub(super) ", "");
     let harness = [r#"
 #![allow(dead_code, unused_unsafe, static_mut_refs)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,7 +29,8 @@ static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 512] = [0; 512];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; 512] = [0; 512];
 const NAMED_OBJECT_PATH_CAP: usize = 512;
 const FILE_OBJECT_NAME_CAP: usize = 512;
-const STATUS_DEVICE_NOT_READY: u32 = 0xc000_00a3;
+const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+fn given_up(status: u32) -> u32 { status }
 
 mod nt_fs {
     pub const STATUS_SUCCESS: u32 = 0;
@@ -35,6 +38,13 @@ mod nt_fs {
     pub const FILE_BASIC_INFORMATION: u32 = 4;
     pub const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
     #[derive(Clone, Copy)] pub struct FileMetadata;
+    impl FileMetadata { pub fn query_metadata(self) -> Self { self } }
+    pub fn encode_query_information(class: u32, _: FileMetadata, output: &mut [u8])
+        -> Result<usize, u32> {
+        assert_eq!(output.len(), if class == FILE_BASIC_INFORMATION { 40 } else { 56 });
+        output.fill(class as u8);
+        Ok(output.len())
+    }
 }
 
 mod smss_attribute_probe_trace {
@@ -99,17 +109,20 @@ unsafe fn loader_trace_record(_: usize, _: LoaderOp, _: u32, _: Option<usize>, _
 fn print_str(_: &[u8]) {}
 fn debug_put_char(_: u8) {}
 
+"#, length, r#"
 struct ExecNtHandler {
+    written: Vec<(u64, Vec<u8>)>,
     loop_ctx: Option<LoopCtx>,
     pi: usize,
     current_tid: u64,
 }
 impl ExecNtHandler {
-    unsafe fn query_mounted_attributes_on_target(&mut self, _: u64, _: &[u16], _: u32,
-        _: u32, _: u64) -> Option<u32> {
+    unsafe fn query_mounted_attributes_on_target(&mut self, _: u64, _: Option<u64>, _: &[u16],
+        _: u32, _: u32, _: u64) -> u32 {
         panic!("absolute attribute query reached relative target")
     }
-    fn query_native_mounted_attributes(&mut self, name: &[u16], _: u32, class: u32, _: u64)
+    fn query_native_mounted_attributes(&mut self, _: &CapturedFileObjectAttributes,
+        name: &[u16], class: u32, _: u64)
         -> Option<u32> {
         if !NATIVE.load(Ordering::SeqCst) { return None; }
         assert_eq!(name, r"\??\C:\Windows\bin\autochk.exe".encode_utf16().collect::<Vec<_>>());
@@ -132,15 +145,16 @@ impl ExecNtHandler {
         -> Result<(FileParseRoot, &'a [u16]), u32> { Ok((root, name)) }
     unsafe fn query_local_file_relative(&self, _: FileParseRoot, _: &[u16])
         -> Result<nt_fs::FileMetadata, u32> { panic!("absolute test reached relative lookup") }
-    unsafe fn write_file_basic_information(&mut self, _: u64, _: nt_fs::FileMetadata)
-        -> bool { true }
-    unsafe fn write_file_network_open_information(&mut self, _: u64, _: nt_fs::FileMetadata)
-        -> bool { true }
+    fn xas_try_write_buf(&mut self, address: u64, bytes: &[u8]) -> bool {
+        self.written.push((address, bytes.to_vec()));
+        true
+    }
 "#, &methods, r#"
 }
 
 fn handler() -> ExecNtHandler {
     ExecNtHandler {
+        written: Vec::new(),
         loop_ctx: Some(LoopCtx { reg: &REGISTRY }),
         pi: 3,
         current_tid: 17,
@@ -171,6 +185,16 @@ fn full_attributes_do_not_read_boot_fat_after_native_handoff() {
     assert_eq!(FAT_READS.load(Ordering::SeqCst), 0,
         "NtQueryFullAttributesFile used synchronous boot FAT after Native handoff");
     assert_eq!(NATIVE_ROUTES.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_boot_reader_writes_the_record_of_each_service() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    NATIVE.store(false, Ordering::SeqCst);
+    let mut handler = handler();
+    assert_eq!(unsafe { handler.nt_query_attributes_file_service(&[0, 0x100]) }, 0);
+    assert_eq!(unsafe { handler.nt_query_full_attributes_file_service(&[0, 0x200]) }, 0);
+    assert_eq!(handler.written, [(0x100, vec![4; 40]), (0x200, vec![34; 56])]);
 }
 
 #[test]

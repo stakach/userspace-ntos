@@ -68,8 +68,9 @@ fn an_ended_process_leaves_the_list_with_its_last_thread() {
 fn the_idle_process_runs_one_thread_on_each_processor() {
     let mut pm = ProcessManager::new();
     let idle = pm.create_idle_process().unwrap();
-    let listed: Vec<_> = idle.listed_threads().collect();
+    let listed: Vec<_> = idle.listed_threads(|processor| 5 + processor as i64).collect();
     assert_eq!(listed.len() as u32, pm.active_processor_count());
     assert!(listed.iter().all(|thread| thread.thread_id == 0 && thread.state == 2));
+    assert_eq!(listed[0].kernel_time_100ns, 5);
     assert_eq!(pm.listed_processes().count(), 0);
 }
