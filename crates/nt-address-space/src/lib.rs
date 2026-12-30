@@ -2014,6 +2014,14 @@ impl<const N: usize> VmRegionMap<N> {
             .fold(0u64, |total, extent| total.saturating_add(extent.size))
     }
 
+    /// Everything allocated or mapped, committed or not: `EPROCESS.VirtualSize`.
+    pub fn virtual_bytes(&self) -> u64 {
+        self.extents
+            .iter()
+            .flatten()
+            .fold(0u64, |total, extent| total.saturating_add(extent.size))
+    }
+
     pub fn private_committed_bytes(&self) -> u64 {
         self.extents
             .iter()

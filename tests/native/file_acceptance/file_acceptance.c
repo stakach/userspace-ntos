@@ -124,6 +124,7 @@ IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, s
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtQuerySystemInformation(uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
@@ -1591,6 +1592,73 @@ static void last_known_good_case(void)
     ++completed;
 }
 
+/* SystemProcessInformation: the Idle process, System and this process, with its thread. */
+static uint64_t field(const unsigned char *record, uint32_t offset, uint32_t bytes)
+{
+    uint64_t value = 0;
+    while (bytes != 0) value = value << 8 | record[offset + --bytes];
+    return value;
+}
+static int ends_with(const uint16_t *units, uint32_t count, const char *tail)
+{
+    uint32_t length = 0;
+    while (tail[length] != 0) ++length;
+    if (count < length) return 0;
+    for (uint32_t i = 0; i < length; ++i)
+        if (units[count - length + i] != (uint16_t)tail[i]) return 0;
+    return 1;
+}
+static int process_named(const unsigned char *record, const char *name)
+{
+    uint32_t length = 0;
+    while (name[length] != 0) ++length;
+    return field(record, 0x38, 2) == length * 2
+        && ends_with((const uint16_t *)(uintptr_t)field(record, 0x40, 8), length, name);
+}
+static void process_list_case(void)
+{
+    static unsigned char list[0x40000];
+    static uint16_t name[256];
+    uint64_t basic[6]; uint32_t need = 0, used = 0, at = 0, threads = 0;
+    const unsigned char *system = 0, *self = 0;
+    status("process-list-basic", NtQueryInformationProcess(CURRENT_PROCESS, 0, basic, sizeof(basic), 0), SUCCESS);
+    status("process-list-length", NtQuerySystemInformation(5, 0, 0, &need), (NTSTATUS)0xc0000004u);
+    eq("process-list-length", "sufficient", need > 0x100 && need <= sizeof(list), 1);
+    status("process-list", NtQuerySystemInformation(5, list, sizeof(list), &used), SUCCESS);
+    eq("process-list-idle", "first", field(list, 0x50, 8) == 0 && field(list, 0x38, 2) == 0
+       && field(list, 4, 4) != 0, 1);
+    for (;;) {
+        const unsigned char *record = list + at;
+        if (field(record, 0x50, 8) == 4) system = record;
+        if (field(record, 0x50, 8) == basic[4]) self = record;
+        if (field(record, 0, 4) == 0) break;
+        at += (uint32_t)field(record, 0, 4);
+        if (at + 0x100 > used) { fail(); }
+    }
+    eq("process-list-system", "named", system != 0 && process_named(system, "System"), 1);
+    eq("process-list-self", "named", self != 0 && process_named(self, "file_acceptance.exe"), 1);
+    eq("process-list-self", "parent", field(self, 0x58, 8), basic[5]);
+    eq("process-list-self", "memory", field(self, 0x78, 8) != 0 && field(self, 0x90, 8) != 0, 1);
+    eq("process-list-self", "created", field(self, 0x20, 8) != 0, 1);
+    for (uint32_t i = 0; i < field(self, 4, 4); ++i)
+        threads += field(self + 0x100 + i * 0x50, 0x28, 8) == basic[4]
+            && field(self + 0x100 + i * 0x50, 0x30, 8) != 0;
+    eq("process-list-self", "threads", threads != 0 && threads == field(self, 4, 4), 1);
+    status("process-list-extended", NtQuerySystemInformation(57, list, sizeof(list), &need), SUCCESS);
+    eq("process-list-extended", "longer", need > used, 1);
+
+    struct { uint64_t process; UNICODE_STRING name; } id = { basic[4], { 0, 0, 0 } };
+    status("process-id-name-length", NtQuerySystemInformation(88, &id, sizeof(id), 0), (NTSTATUS)0xc0000004u);
+    eq("process-id-name-length", "sufficient", id.name.MaximumLength > 2
+       && id.name.MaximumLength <= sizeof(name), 1);
+    id.name.Buffer = name;
+    status("process-id-name", NtQuerySystemInformation(88, &id, sizeof(id), 0), SUCCESS);
+    eq("process-id-name", "same", ends_with(name, id.name.Length / 2u, "file_acceptance.exe"), 1);
+    id.process = 2; id.name.Length = 0;
+    status("process-id-unknown", NtQuerySystemInformation(88, &id, sizeof(id), 0), (NTSTATUS)0xc000000bu);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2142,8 +2210,9 @@ void NtProcessStartup(void *peb)
     thread_context_case();
     directory_ex_case();
     last_known_good_case();
+    process_list_case();
     io_object_case();
-    eq("PASS", "cases", completed, 44);
+    eq("PASS", "cases", completed, 45);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
