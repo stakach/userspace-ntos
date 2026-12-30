@@ -1,4 +1,6 @@
-//! Independent ordinary worker for a provider export called while its primary dispatch is parked.
+//! Independent ordinary worker for a provider export called while its primary dispatch is parked,
+//! and for the calls of a library back into a driver whose own lane is parked (#1269). A row's
+//! `provider` is the driver whose code its worker runs.
 //! The worker has its own TCB, Reply, admitted route, request bank, and guarded-call jump buffer.
 
 use super::*;
@@ -52,14 +54,25 @@ struct PendingStartupRestore {
 }
 
 /// The domain whose call the worker serves. The owner pair names both domains; the kind keeps
-/// a hosted dependent and a win32k dependent with equal numeric identities apart.
+/// a hosted dependent and a win32k dependent with equal numeric identities apart, and the two
+/// directions between a library and a driver.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Dependent {
+pub(super) enum Caller {
     Hosted(usize),
     Win32k(nt_provider_wait::ProviderDomainIdentity),
+    /// The library that calls the worker's driver back.
+    Library(usize),
 }
 
-impl Dependent {
+impl Caller {
+    /// The library of the pair that the publication belongs to.
+    fn library(self, provider: usize) -> usize {
+        match self {
+            Self::Library(library) => library,
+            Self::Hosted(_) | Self::Win32k(_) => provider,
+        }
+    }
+
     unsafe fn owns(self, owner: HostedProviderObjectOwner, provider: usize) -> bool {
         match self {
             Self::Hosted(dependent) => hosted_provider_object_owner_is_live(owner, provider, dependent),
@@ -69,6 +82,7 @@ impl Dependent {
                     && owner.dependent_matches(identity.domain, identity.generation)
                     && crate::current_win32k_provider_domain() == Some(identity)
             }
+            Self::Library(library) => hosted_provider_object_owner_is_live(owner, library, provider),
         }
     }
 }
@@ -77,7 +91,7 @@ struct Lane {
     provider: usize,
     domain: HostedDomainIdentity,
     pml4: u64,
-    dependent: Dependent,
+    caller: Caller,
     owner: HostedProviderObjectOwner,
     publication: u64,
     ordinal: u64,
@@ -111,13 +125,13 @@ pub(super) struct Selection {
     pub publication: u64,
 }
 
-unsafe fn index_for(provider: usize, dependent: Dependent, owner: HostedProviderObjectOwner,
+unsafe fn index_for(provider: usize, caller: Caller, owner: HostedProviderObjectOwner,
     publication: u64) -> Option<usize> {
     let inst = instance(provider)?;
     let domain = instance_domain_identity(inst)?;
     (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
         row.provider == provider && row.domain == domain && row.pml4 == inst.pml4
-            && row.dependent == dependent && row.owner == owner
+            && row.caller == caller && row.owner == owner
             && row.publication == publication && row.phase != Phase::Retired
     })
 }
@@ -164,7 +178,7 @@ pub(crate) unsafe fn is_channel(ch: &crate::spawn_hosts::PumpChannel) -> bool {
 }
 
 pub(super) unsafe fn prepare(
-    provider: usize, dependent: Dependent, owner: HostedProviderObjectOwner, publication: u64,
+    provider: usize, caller: Caller, owner: HostedProviderObjectOwner, publication: u64,
 ) -> Result<PrepareState, nt_status::NtStatus> {
     if publication == 0 {
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
@@ -172,15 +186,15 @@ pub(super) unsafe fn prepare(
     // Check the retained row before live-owner validation. A replaced provider cannot turn an
     // already entered startup into a terminal error for one of its still parked dependents.
     let prior = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
-        row.provider == provider && row.dependent == dependent && row.owner == owner
+        row.provider == provider && row.caller == caller && row.owner == owner
             && row.publication == publication && row.phase != Phase::Retired
     });
     if let Some(index) = prior {
         if let Phase::RefusedNoEffect(status) = (&*core::ptr::addr_of!(LANES))[index].phase {
             return Err(nt_status::NtStatus(status as i32));
         }
-        if index_for(provider, dependent, owner, publication) != Some(index)
-            || !dependent.owns(owner, provider)
+        if index_for(provider, caller, owner, publication) != Some(index)
+            || !caller.owns(owner, provider)
         {
             if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
                 (&mut *core::ptr::addr_of_mut!(LANES))[index].phase =
@@ -205,7 +219,7 @@ pub(super) unsafe fn prepare(
             Phase::RefusedNoEffect(_) => PrepareState::Fenced,
         });
     }
-    if !dependent.owns(owner, provider) {
+    if !caller.owns(owner, provider) {
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let inst = instance(provider).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
@@ -214,7 +228,7 @@ pub(super) unsafe fn prepare(
     if !nt_hosted_runtime::hosted_provider_worker_admissible(
         inst.faulted,
         find_hosted_provider_singleton_by_cookie(publication)
-            .is_some_and(|(_, singleton)| singleton.instance == provider),
+            .is_some_and(|(_, singleton)| singleton.instance == caller.library(provider)),
         hosted_ingress_sources::primary_route(provider).is_some(),
     ) {
         print_str(b"[dxg-worker] prepare reject=provider faulted=");
@@ -231,7 +245,7 @@ pub(super) unsafe fn prepare(
         rows.try_reserve(1).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
         let ordinal = ORDINAL_BIT | (rows.len() as u64).checked_add(1)
             .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-        rows.push(Lane { provider, domain, pml4: inst.pml4, dependent, owner, publication, ordinal,
+        rows.push(Lane { provider, domain, pml4: inst.pml4, caller, owner, publication, ordinal,
             handle: 0, route: None, component_shared: 0, executive_shared: 0,
             phase: Phase::Queued, startup_dispatch: None, startup_restore: None,
             startup_yield: None });
@@ -265,9 +279,9 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
     };
     let Some(index) = index else { return 0; };
     LAST_QUEUED_STARTUP.store(index, Ordering::Relaxed);
-    let (provider, dependent, owner, publication, domain, pml4) = {
+    let (provider, caller, owner, publication, domain, pml4) = {
         let row = &(&*core::ptr::addr_of!(LANES))[index];
-        (row.provider, row.dependent, row.owner, row.publication, row.domain, row.pml4)
+        (row.provider, row.caller, row.owner, row.publication, row.domain, row.pml4)
     };
     let Some(inst) = instance(provider) else {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
@@ -280,13 +294,13 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
     };
     // An unentered queued row may lose its physical owner before this turn. Never create a
     // worker for a replaced provider or dependent, or replay a started row with stale identity.
-    if index_for(provider, dependent, owner, publication) != Some(index)
+    if index_for(provider, caller, owner, publication) != Some(index)
         || instance_domain_identity(inst) != Some(domain) || inst.pml4 != pml4
-        || !dependent.owns(owner, provider)
+        || !caller.owns(owner, provider)
         || !nt_hosted_runtime::hosted_provider_worker_admissible(
             inst.faulted,
             find_hosted_provider_singleton_by_cookie(publication)
-                .is_some_and(|(_, singleton)| singleton.instance == provider),
+                .is_some_and(|(_, singleton)| singleton.instance == caller.library(provider)),
             hosted_ingress_sources::primary_route(provider).is_some(),
         )
     {
@@ -637,7 +651,7 @@ pub(crate) unsafe fn drain() -> usize {
         let after = (last != usize::MAX).then_some(last);
         next_ready_pending_lane(rows.len(), after, |index| {
             let row = &rows[index];
-            if row.phase != Phase::StartupRestore || index_for(row.provider, row.dependent,
+            if row.phase != Phase::StartupRestore || index_for(row.provider, row.caller,
                 row.owner, row.publication) != Some(index) {
                 return PendingLaneReadiness::Absent;
             }
@@ -716,9 +730,9 @@ pub(crate) unsafe fn validate_startup_ready(ch: &crate::spawn_hosts::PumpChannel
             Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget))
 }
 
-pub(super) unsafe fn select(provider: usize, dependent: Dependent,
+pub(super) unsafe fn select(provider: usize, caller: Caller,
     owner: HostedProviderObjectOwner, publication: u64) -> Option<Selection> {
-    let Some(index) = index_for(provider, dependent, owner, publication) else {
+    let Some(index) = index_for(provider, caller, owner, publication) else {
         print_str(b"[dxg-worker] select reject=index\n");
         return None;
     };
@@ -837,6 +851,41 @@ impl WorkerExportFinish {
     }
 }
 
+/// Enter the ready worker behind `shared` for a call that its driver's library makes. The
+/// request itself is still to be written there.
+pub(super) unsafe fn enter_callback(
+    driver: usize, shared: u64,
+) -> Option<crate::spawn_hosts::PumpChannel> {
+    let index = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
+        row.provider == driver && row.executive_shared == shared && row.phase == Phase::Ready
+            && matches!(row.caller, Caller::Library(_))
+    })?;
+    let worker = worker(driver, (&*core::ptr::addr_of!(LANES))[index].ordinal)?;
+    let mut ch = channel(index, worker, crate::spawn_hosts::InitialAction::ReplyRequest).ok()?;
+    // A miniport's handler works with the ports of the device in the worker's bank.
+    ch.caps.io_port_faults = shared_has_port_resources(shared);
+    (&mut *core::ptr::addr_of_mut!(LANES))[index].phase = Phase::Entered;
+    Some(ch)
+}
+
+/// The call returned, or never started. An unfinished one fences the worker.
+pub(super) unsafe fn finish_callback(shared: u64, pump: &crate::spawn_hosts::PumpResult) {
+    use nt_hosted_runtime::{HostedProviderExportPumpEnd as End,
+        HostedProviderExportWorkerPhase as WorkerPhase};
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(LANES)).iter_mut().find(|row| {
+        row.executive_shared == shared && row.phase == Phase::Entered
+            && matches!(row.caller, Caller::Library(_))
+    }) else { return; };
+    let end = End::Returned { completed: pump.completed, status: pump.status };
+    row.phase = if pump.refused_before_entry
+        || nt_hosted_runtime::hosted_provider_export_worker_phase(end) == WorkerPhase::Ready
+    {
+        Phase::Ready
+    } else {
+        Phase::Uncertain
+    };
+}
+
 pub(super) unsafe fn begin_worker_retirement(provider: usize, handle: u64) -> bool {
     let Some(row) = (&mut *core::ptr::addr_of_mut!(LANES)).iter_mut()
         .find(|row| row.provider == provider && row.handle == handle) else { return true; };
@@ -905,9 +954,11 @@ unsafe extern "win64" fn entry(shared: u64) {
 
 unsafe fn execute(request: &crate::spawn_hosts::DispatchReq) -> (i32, u64) {
     let shared = request.drv;
-    if current_component_bank() != Some(shared) || request.sel != FSD_DISPATCH_PROVIDER_EXPORT {
-        return (STATUS_INVALID_PARAMETER, 0);
-    }
+    if current_component_bank() != Some(shared) { return (STATUS_INVALID_PARAMETER, 0); }
     let Some(jb) = current_jump_buffer() else { return (STATUS_INVALID_HANDLE, 0); };
-    component_dispatch_provider_export_with_bank(shared, jb)
+    match request.sel {
+        FSD_DISPATCH_PROVIDER_EXPORT => component_dispatch_provider_export_with_bank(shared, jb),
+        FSD_DISPATCH_PROVIDER_CALLBACK => component_dispatch_provider_callback_with_bank(shared, jb),
+        _ => (STATUS_INVALID_PARAMETER, 0),
+    }
 }

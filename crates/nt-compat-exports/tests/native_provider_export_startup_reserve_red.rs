@@ -140,10 +140,13 @@ enum Startup { Ready, Pending }
 #[derive(Clone, Copy)]
 struct DriverInstance { pml4: u64, faulted: bool }
 #[derive(Clone, Copy)]
-struct Dependent;
-impl Dependent { fn owns(self, _: usize, _: usize) -> bool { true } }
+struct Caller;
+impl Caller {
+    fn owns(self, _: usize, _: usize) -> bool { true }
+    fn library(self, provider: usize) -> usize { provider }
+}
 struct Lane {
-    provider: usize, dependent: Dependent, owner: usize, publication: u64,
+    provider: usize, caller: Caller, owner: usize, publication: u64,
     domain: u64, pml4: u64, ordinal: u64, phase: Phase,
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
 }
@@ -183,7 +186,7 @@ fn instance(_: usize) -> Option<DriverInstance> {
     Some(DriverInstance { pml4: 2, faulted: false })
 }
 fn instance_domain_identity(_: DriverInstance) -> Option<u64> { Some(3) }
-fn index_for(_: usize, _: Dependent, _: usize, _: u64) -> Option<usize> { Some(0) }
+fn index_for(_: usize, _: Caller, _: usize, _: u64) -> Option<usize> { Some(0) }
 struct Singleton { instance: usize }
 fn find_hosted_provider_singleton_by_cookie(_: u64) -> Option<((), Singleton)> {
     Some(((), Singleton { instance: 1 }))
@@ -214,7 +217,7 @@ const CASES: &str = r#"
 fn reset() {
     unsafe {
         *core::ptr::addr_of_mut!(LANES) = vec![Lane {
-            provider: 1, dependent: Dependent, owner: 1, publication: 1,
+            provider: 1, caller: Caller, owner: 1, publication: 1,
             domain: 3, pml4: 2, ordinal: ORDINAL, phase: Phase::Queued,
             startup_yield: None,
         }];
