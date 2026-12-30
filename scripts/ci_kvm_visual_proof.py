@@ -114,6 +114,11 @@ LOOPBACK_ADDRESS = "127.0.0.1"
 # QEMU's user network answers echo requests to its gateway itself.
 GATEWAY_ADDRESS = "10.0.2.2"
 # A name that the public name servers keep for such uses.
+# The programs that the `programs` profile starts, one after the other, from two command lines.
+PROGRAM_GROUPS = (
+    ("notepad", "calc", "regedit", "taskmgr", "winmine", "charmap"),
+    ("mspaint", "wordpad", "winver", "sol", "devmgmt", "msinfo32"),
+)
 LOOKUP_NAME = "example.com"
 # OCR can read the zero of `Lost 0 (0% loss)` as a letter or a symbol, but not as another digit.
 DAYTIME = re.compile(
@@ -191,6 +196,28 @@ def contains_listed_file(text, drive, name, size):
     # The gap between the columns can be read as an underscore.
     entry = rf"(?i)\b{size}[\s_]+{_file_name(name)}"
     return command is not None and re.search(entry, text[command.end():]) is not None
+
+
+def contains_closed_programs(text, names):
+    """Require that taskkill found each program and asked its windows to close.
+
+    Only that message names a program together with its id. Text recognition can read the words
+    before the name, which stand below each other in the console, in any order, and it can lose
+    the last letter of the name.
+    """
+    return all(re.search(rf"(?i)\b{re.escape(name[:-4])}\s?\.\s?exe?\W+with\s+PID\s+\d+", text)
+               for name in names)
+
+
+def contains_process_list(text, names):
+    """Require each process in tasklist's table, with its id and memory.
+
+    Text recognition can put each cell on a line of its own, and the pointer can cover the end
+    of a name.
+    """
+    return all(re.search(rf"(?i)^\W*{re.escape(name[:-4])}\s?\.\s?(?:exe?)?\s+\d+\s"
+                         r"(?:[^\n,]*\s)?\d+,\d{3}\b", text, re.MULTILINE)
+               for name in names)
 
 
 def contains_ver_input(text):
@@ -1739,6 +1766,18 @@ def prove_file_text(image, name, content):
     """Require the text of a file that `type` printed."""
     return _prove_console_text(image, lambda text: contains_file_text(text, name, content),
                                "file text", f"text of {name} not visible")
+
+
+def prove_closed_programs(image, names):
+    """Require that every program showed a window that taskkill could ask to close."""
+    return _prove_console_text(image, lambda text: contains_closed_programs(text, names),
+                               "closed programs", f"not every window closed of {', '.join(names)}")
+
+
+def prove_process_list(image, names):
+    """Require the running processes `names` in tasklist's table."""
+    return _prove_console_text(image, lambda text: contains_process_list(text, names),
+                               "process list", f"not every process listed of {', '.join(names)}")
 
 
 def prove_readonly_attribute(image, name, *, readonly):
