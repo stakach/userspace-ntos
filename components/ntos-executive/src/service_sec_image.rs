@@ -5036,7 +5036,7 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
         }
         return true;
     }
-    if pending_device_control_outstanding() {
+    if driver_ended_request_outstanding() {
         return true;
     }
     if unsafe { crate::exec_handler::initial_thread_creation::retained_initial_reply_pending() } {
@@ -5068,8 +5068,8 @@ fn pending_owned_file_work_outstanding() -> bool {
     unsafe { (&*core::ptr::addr_of!(PENDING_FILE_IO)).has_root_owned_delivery_work() }
 }
 
-fn pending_device_control_outstanding() -> bool {
-    unsafe { (&*core::ptr::addr_of!(PENDING_FILE_IO)).has_pending_device_control() }
+fn driver_ended_request_outstanding() -> bool {
+    unsafe { (&*core::ptr::addr_of!(PENDING_FILE_IO)).has_request_a_driver_ends() }
 }
 
 unsafe fn pending_hosted_fault_endpoint_sender(
