@@ -122,11 +122,13 @@ IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtInitializeRegistry(uint16_t);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
 IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
@@ -1131,10 +1133,19 @@ static void drive_letter_case(void)
     if (device_units > 127) fail();
     target.bytes = (uint16_t)(device_units * 2);
     for (size_t i = 0; i != device_units; ++i) target.name[i] = object.name.Buffer[i];
-    fill(&paths, sizeof(paths), 0);
-    /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end. */
-    status("drive-letter-query", NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
-           &target, 2 + target.bytes, &paths, sizeof(paths)), SUCCESS);
+    /* IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH; the answer is one string "X:" and the list's end.
+       NT assigns letters before it starts the first process. Here that can still be under way
+       (#1405), and the answer is the volume's own name until then. */
+    NTSTATUS queried;
+    for (unsigned attempt = 0;; ++attempt) {
+        fill(&paths, sizeof(paths), 0);
+        queried = NtDeviceIoControlFile(manager, 0, 0, 0, &iosb, 0x006d0030u,
+                                        &target, 2 + target.bytes, &paths, sizeof(paths));
+        if (queried != SUCCESS || paths.text[0] != '\\' || attempt == 60) break;
+        int64_t half_second = -5000000;
+        (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
+    }
+    status("drive-letter-query", queried, SUCCESS);
     eq("drive-letter-query", "list-bytes", paths.bytes, 8);
     eq("drive-letter-query", "information", iosb.Information, 12);
     eq("drive-letter-query", "letter", paths.text[0] >= 'A' && paths.text[0] <= 'Z', 1);
@@ -1385,6 +1396,8 @@ static void child_context(void)
     (void)NtClose(child.Thread); (void)NtClose(child.Process);
 }
 
+void NtProcessStartup(void *);
+
 static HANDLE context_gate;
 static unsigned context_waits, context_argument;
 __attribute__((noinline)) static NTSTATUS context_waiter(void *opaque)
@@ -1488,6 +1501,93 @@ static void directory_ex_case(void)
     status("directory-ex-notify-class", NtNotifyChangeDirectoryFileEx(directory, 0, 0, 0, &iosb,
            second, 600, 1, 0, 9), (NTSTATUS)0xc0000003u);
     (void)NtClose(directory);
+    ++completed;
+}
+
+/* A control set `Select` names. */
+static NTSTATUS selected_set(const char *name, uint32_t *number)
+{
+    uint16_t units[96], value_units[16]; HANDLE key = 0; uint32_t length = 0;
+    _Alignas(8) unsigned char value[16];
+    UNICODE_STRING path = string("\\Registry\\Machine\\System\\Select", units);
+    UNICODE_STRING value_name = string(name, value_units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    NTSTATUS result = NtOpenKey(&key, 1, &oa);
+    if (result != SUCCESS) return result;
+    result = NtQueryValueKey(key, &value_name, 2, value, 16, &length);
+    (void)NtClose(key);
+    if (result == SUCCESS && u32(value + 4) != 4) return BAD_PARAMETER;
+    *number = u32(value + 12);
+    return result;
+}
+/* A service key inside control set `number`. */
+static NTSTATUS service_in_set(uint32_t number)
+{
+    uint16_t units[96]; HANDLE key = 0;
+    UNICODE_STRING path = string("\\Registry\\Machine\\System\\ControlSet000\\Services\\Eventlog", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    if (number == 0 || number > 999) return BAD_PARAMETER;
+    for (size_t digit = 37; number; number /= 10) units[digit--] += (uint16_t)(number % 10);
+    NTSTATUS result = NtOpenKey(&key, 1, &oa);
+    if (result == SUCCESS) (void)NtClose(key);
+    return result;
+}
+
+/* A child runs this once the first session has its window station directory. smss starts sessions
+ * after it has initialized the registry, which is when the kernel reads the policy. The child then
+ * accepts the boot, and the kernel saves the current control set. */
+static void accept_boot(void *peb)
+{
+    (void)peb;
+    uint16_t units[40]; HANDLE stations = 0;
+    UNICODE_STRING path = string("\\Sessions\\1\\Windows\\WindowStations", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    int64_t half_second = -5000000;
+    for (unsigned attempt = 0; NtOpenDirectoryObject(&stations, 1, &oa) != SUCCESS; ++attempt) {
+        if (attempt == 1200) fail();
+        (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
+    }
+    uint32_t before = 0, current = 0, saved = 0;
+    status("boot-accept-before", selected_set("LastKnownGood", &before), SUCCESS);
+    status("boot-accept-current", selected_set("Current", &current), SUCCESS);
+    /* STATUS_RETRY: another registry change came in between. */
+    NTSTATUS accepted = (NTSTATUS)0xc000022du;
+    for (unsigned attempt = 0; accepted == (NTSTATUS)0xc000022du && attempt != 100; ++attempt)
+        accepted = NtInitializeRegistry(2);
+    status("boot-accept", accepted, SUCCESS);
+    status("boot-accept-again", NtInitializeRegistry(2), (NTSTATUS)0xc0000022u);
+    status("boot-accept-saved", selected_set("LastKnownGood", &saved), SUCCESS);
+    eq("boot-accept-saved", "is-new", saved != before && saved != current, 1);
+    emit("boot-accept-saved", "number", saved, saved);
+    status("boot-accept-service", service_in_set(saved), SUCCESS);
+    eq("boot-accept-replaced", "gone", before == current || service_in_set(before) != SUCCESS, 1);
+    (void)NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
+    fail();
+}
+
+/* From this image's second boot on, the set `Select` names is the copy that `accept_boot` had the
+ * kernel make in the boot before. */
+static void last_known_good_case(void)
+{
+    uint32_t number = 0; uint16_t units[64]; void *parameters = 0; CONTEXT context;
+    status("last-known-good-value", selected_set("LastKnownGood", &number), SUCCESS);
+    emit("last-known-good-value", "number", number, number);
+    status("last-known-good-service", service_in_set(number), SUCCESS);
+
+    RTL_USER_PROCESS_INFORMATION child = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\System32\\file_acceptance.exe", units);
+    child.Size = sizeof(child);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        created = RtlCreateUserProcess(&image, 0x40, parameters, 0, 0, 0, 0, 0, 0, &child);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("boot-accept-child", created, SUCCESS);
+    status("boot-accept-child-get", get_context(child.Thread, &context), SUCCESS);
+    *reg(&context, CONTEXT_RCX) += (uintptr_t)accept_boot - (uintptr_t)NtProcessStartup;
+    status("boot-accept-child-set", NtSetContextThread(child.Thread, &context), SUCCESS);
+    status("boot-accept-child-start", NtResumeThread(child.Thread, 0), SUCCESS);
+    (void)NtClose(child.Thread); (void)NtClose(child.Process);
     ++completed;
 }
 
@@ -2041,8 +2141,9 @@ void NtProcessStartup(void *peb)
     library_case();
     thread_context_case();
     directory_ex_case();
+    last_known_good_case();
     io_object_case();
-    eq("PASS", "cases", completed, 43);
+    eq("PASS", "cases", completed, 44);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

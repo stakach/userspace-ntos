@@ -205,6 +205,15 @@ pub enum SystemHiveMutation<'a> {
         path: &'a str,
         name: &'a str,
     },
+    /// Copy the key at `path` and everything durable below it to its new sibling `name`.
+    CopyKey {
+        path: &'a str,
+        name: &'a str,
+    },
+    /// Delete the key at `path` and everything below it.
+    DeleteSubtree {
+        path: &'a str,
+    },
     SetKeyClass {
         path: &'a str,
         class_name: Option<&'a str>,
@@ -1282,6 +1291,24 @@ fn encode_hive_mutation_journal(
                 0,
                 path,
                 name,
+                &[],
+            )?,
+            SystemHiveMutation::CopyKey { path, name } => append_hive_mutation_record(
+                &mut journal,
+                hive_mutation_kind::COPY_KEY,
+                0,
+                0,
+                path,
+                name,
+                &[],
+            )?,
+            SystemHiveMutation::DeleteSubtree { path } => append_hive_mutation_record(
+                &mut journal,
+                hive_mutation_kind::DELETE_SUBTREE,
+                0,
+                0,
+                path,
+                "",
                 &[],
             )?,
             SystemHiveMutation::SetKeyClass { path, class_name } => {

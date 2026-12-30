@@ -84,7 +84,7 @@ pub use hive::{
     HiveValueJournalPhase, WriteClock, WriteStamp, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
     LastWriteTimeError, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, PreparedSetValue, RegistryValueType, RenameKeyError, ResolvedHiveKey,
     renamed_path, valid_key_name, MAX_KEY_NAME_UNITS,
-    ResolvedHiveValue, RetainedHiveValueJournal, SetValueError,
+    ResolvedHiveValue, RetainedHiveValueJournal, SetValueError, SubtreeEditError,
     SYSTEM_HIVE_PATH,
 };
 mod hardware_profile;
@@ -97,6 +97,8 @@ pub use symbolic_link::{
 mod hive_retained_mutation_tests;
 #[cfg(test)]
 mod hive_rename_tests;
+#[cfg(test)]
+mod hive_subtree_tests;
 pub use hardware_profile::{HardwareProfileAlias, HardwareProfileError};
 pub use io::{
     FaultInjectionHiveIoProvider, FlushMode, HiveBootError, HiveFlushError, HiveIoError,

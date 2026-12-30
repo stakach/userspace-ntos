@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod control_set_save;
 mod filter_policy;
 #[cfg(test)]
 mod kernel_device_interface_tests;
@@ -29,6 +30,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+pub use control_set_save::ControlSetSave;
 pub use filter_policy::{DeviceFilterPolicy, DeviceFilterPolicyError};
 pub use key_open_options::{validate_key_open_options, KeyOpenOptions};
 pub use property::{
