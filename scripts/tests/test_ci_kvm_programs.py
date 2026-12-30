@@ -1,0 +1,41 @@
+import json
+import unittest
+
+from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
+from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
+                                         contains_process_list)
+
+SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
+
+
+def closed(name, pid=1234):
+    return f'Close message sent to top-level windows of process "{name}" with PID {pid}.\n'
+
+
+class ProgramsTests(unittest.TestCase):
+    def test_each_group_is_started_by_one_line_and_then_checked(self):
+        steps = {step["name"]: step for step in json.loads(SCRIPT.read_text())["steps"]}
+        for index, programs in enumerate(PROGRAM_GROUPS, 1):
+            line = steps[f"programs-{index}"]["actions"][-1]["type"]
+            self.assertIn(f"in ({' '.join(programs)}) do", line)
+            self.assertIn("taskkill /im %i.exe", line)
+            self.assertIn("readiness_poll_seconds", steps[f"programs-{index}-closed"])
+        self.assertIn("readiness_poll_seconds", steps["process-list"])
+        load_script(SCRIPT)
+
+    def test_a_program_without_a_window_is_missed(self):
+        names = ["calc.exe", "sol.exe"]
+        self.assertTrue(contains_closed_programs(closed("calc.exe") + closed("sol. exe"), names))
+        self.assertFalse(contains_closed_programs(
+            closed("calc.exe") + 'Error: Could not find process "sol.exe".\n', names))
+        self.assertFalse(contains_closed_programs(closed("calc.exe"), names))
+
+    def test_a_process_has_an_id_and_memory(self):
+        table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
+        self.assertTrue(contains_process_list(table, ["explorer.exe"]))
+        self.assertFalse(contains_process_list(table, ["cmd.exe"]))
+        self.assertFalse(contains_process_list("explorer.exe\n", ["explorer.exe"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

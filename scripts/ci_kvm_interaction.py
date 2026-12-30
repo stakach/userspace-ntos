@@ -101,7 +101,8 @@ CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
                ";": "semicolon", "'": "apostrophe"}
 SHIFTED_CHAR_QCODES = {":": "semicolon", "_": "minus", "+": "equal", "?": "slash",
                        ">": "dot", "<": "comma",
-                       '"': "apostrophe", "|": "backslash"}
+                       '"': "apostrophe", "|": "backslash",
+                       "%": "5", "&": "7", "(": "9", ")": "0", "@": "2"}
 
 
 @dataclass(frozen=True)
