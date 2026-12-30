@@ -93,6 +93,20 @@ def make_disc(path, label="PROOF", name=PROOF_FILE, text=PROOF_TEXT):
                         "-o", str(path), directory], check=True)
 
 
+def describe_difference(found, expected):
+    """What is wrong with a file's contents; empty when nothing is."""
+    if found is None:
+        return "is missing"
+    if len(found) != len(expected):
+        return f"holds {len(found)} bytes and not {len(expected)}: {found[:2000]!r}"
+    wrong = [at for at, pair in enumerate(zip(found, expected)) if pair[0] != pair[1]]
+    if not wrong:
+        return ""
+    first, last = wrong[0], wrong[-1]
+    return (f"is wrong in {len(wrong)} of {len(found)} bytes, from {first} to {last}: "
+            f"{found[first:last + 1][:2000]!r}")
+
+
 def check_written(path):
     """Read what the guest wrote to an exFAT disk, with the guest gone."""
     with path.open("rb") as disk:
@@ -101,9 +115,9 @@ def check_written(path):
                     COPIED_FILE: LONG_TEXT}
         for name, text in expected.items():
             found = volume.read_file(name)
-            if found != f"{text}\r\n".encode("ascii"):
-                size = "nothing" if found is None else f"{len(found)} bytes"
-                raise SystemExit(f"{name} on the data disk holds {size}: {(found or b'')[:2000]!r}")
+            difference = describe_difference(found, f"{text}\r\n".encode("ascii"))
+            if difference:
+                raise SystemExit(f"{name} on the data disk {difference}")
             print(f"{name} on the data disk is complete")
 
 
