@@ -7169,7 +7169,7 @@ pub(crate) unsafe fn hosted_ingress_binding(
 ) -> Option<nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>> {
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
     if handler.is_null() { return None; }
-    (&*handler).admit_hosted_thread_ingress(badge).ok().map(|runtime| runtime.binding())
+    (&*handler).admitted_hosted_thread(badge).ok().map(|runtime| runtime.binding())
 }
 
 /// Revalidate only the already retained processor job. Ordinary new ingress remains fenced
@@ -10388,7 +10388,7 @@ fn live_hosted_pi_for_execution_role(
 }
 
 fn hosted_pi_for_top_badge(nt_handler: &ExecNtHandler, badge: u64) -> Option<usize> {
-    let runtime = nt_handler.admit_hosted_thread_ingress(badge).ok()?;
+    let runtime = nt_handler.admitted_hosted_thread(badge).ok()?;
     (nt_handler.hosted_process_top_badge(runtime.pi) == Some(badge))
         .then_some(runtime.pi)
 }
@@ -10421,13 +10421,13 @@ fn hosted_owner_has_role(
     badge: u64,
     role: nt_exe_image::HostedProcessRole,
 ) -> bool {
-    nt_handler.admit_hosted_thread_ingress(badge)
+    nt_handler.admitted_hosted_thread(badge)
         .ok()
         .is_some_and(|runtime| nt_handler.live_execution_role(runtime.pi) == Some(role))
 }
 
 fn hosted_leaf_for_fault_badge(nt_handler: &ExecNtHandler, badge: u64) -> Option<&[u8]> {
-    let runtime = nt_handler.admit_hosted_thread_ingress(badge).ok()?;
+    let runtime = nt_handler.admitted_hosted_thread(badge).ok()?;
     nt_handler.hosted_process_leaf(runtime.pi)
 }
 
@@ -20575,7 +20575,7 @@ unsafe fn prefill_client_large_string_pages_for(
 /// Resolve an executable thread's current process owner without decoding a replacement identity.
 #[inline]
 fn owner_top_badge_for(nt_handler: &ExecNtHandler, badge: u64) -> Option<u64> {
-    let runtime = nt_handler.admit_hosted_thread_ingress(badge).ok()?;
+    let runtime = nt_handler.admitted_hosted_thread(badge).ok()?;
     nt_handler.hosted_process_top_badge(runtime.pi)
 }
 

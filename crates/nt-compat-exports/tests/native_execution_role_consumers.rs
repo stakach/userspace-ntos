@@ -311,7 +311,7 @@ fn terminal_and_ingress_roles_use_admitted_process_owners() {
             .split(end).next().unwrap().chars().filter(|c| !c.is_whitespace()).collect()
     };
     let top = body("fn hosted_pi_for_top_badge(", "fn hosted_non_native_top_level_badge(");
-    assert!(top.contains("admit_hosted_thread_ingress(badge)")
+    assert!(top.contains("admitted_hosted_thread(badge)")
         && top.contains("hosted_process_top_badge(runtime.pi)==Some(badge)"),
         "a top-level badge must identify its exact admitted main runtime");
     assert!(!top.contains("0..MAX_PI"), "first-match badge lookup is not authority");
@@ -320,7 +320,7 @@ fn terminal_and_ingress_roles_use_admitted_process_owners() {
     assert!(direct.contains("live_execution_role(pi)==Some(role)"),
         "terminal decisions need a committed running process role");
     let owner = body("fn hosted_owner_has_role(", "fn hosted_leaf_for_fault_badge(");
-    assert!(owner.contains("admit_hosted_thread_ingress(badge)")
+    assert!(owner.contains("admitted_hosted_thread(badge)")
         && owner.contains("live_execution_role(runtime.pi)==Some(role)"),
         "worker containment must use the exact admitted owner rather than re-resolving its badge");
     let ingress = body("fn hosted_non_native_top_level_badge(", "fn hosted_pi_has_role(");

@@ -8,7 +8,8 @@
 
 use core::cell::Cell;
 
-const HINTS: usize = 64;
+/// More than the threads of a busy desktop, so that keys handed out in order rarely share a hint.
+const HINTS: usize = 256;
 
 pub struct SlotHints {
     slots: [Cell<u32>; HINTS],
@@ -77,6 +78,18 @@ mod tests {
         let table = Table::new(1000..1100);
         assert_eq!(table.find(1090).0, Some(90));
         assert_eq!(table.find(1090), (Some(90), 1));
+    }
+
+    #[test]
+    fn a_desktop_of_threads_is_looked_up_without_searches() {
+        // Badges and thread ids are handed out in order; a logged-on desktop has over a hundred.
+        let table = Table::new(1000..1200);
+        for key in 1000..1200 {
+            table.find(key);
+        }
+        for key in 1000..1200 {
+            assert_eq!(table.find(key), (Some(key as usize - 1000), 1));
+        }
     }
 
     #[test]

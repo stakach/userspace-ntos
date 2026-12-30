@@ -239,7 +239,7 @@ impl ExecNtHandler {
     ) -> Result<ResidentReadFaultService, u32> {
         if capture.child != binding
             || self
-                .admit_hosted_thread_ingress(binding.badge)
+                .admitted_hosted_thread(binding.badge)
                 .map(|runtime| runtime.binding())
                 .ok()
                 != Some(binding)
