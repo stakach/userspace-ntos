@@ -72,6 +72,11 @@ impl<R: PageRow> PageRows<R> {
         Ok(())
     }
 
+    /// The row at `at`, to change anything but its page.
+    pub fn row_mut(&mut self, at: usize) -> Option<&mut R> {
+        (at < self.rows.len()).then(|| &mut self.rows[at])
+    }
+
     /// Take the row at `at`. The last row moves there, so a walk looks at `at` again.
     pub fn swap_remove(&mut self, at: usize) -> Option<R> {
         (at < self.rows.len()).then(|| self.index.swap_remove(&mut self.rows, at))
@@ -138,6 +143,15 @@ mod tests {
         }
         assert_eq!(table.iter().count(), model.len());
         assert_eq!(table.swap_remove(table.len()), None);
+    }
+
+    #[test]
+    fn a_row_can_change_in_place() {
+        let mut table = PageRows::new();
+        table.insert(Row { pi: 1, page: 0x1000, value: 0 }).unwrap();
+        table.row_mut(0).unwrap().value = 7;
+        assert_eq!(table[table.find(1, 0x1000).unwrap()].value, 7);
+        assert!(table.row_mut(1).is_none());
     }
 
     #[test]

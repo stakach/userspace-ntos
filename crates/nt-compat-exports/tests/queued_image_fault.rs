@@ -237,10 +237,20 @@ fn resident_retry_uses_exact_ready_source_and_revalidates_current_owner() {
     let file = source();
     let ready = function(&file, "ready_source_frame");
     let sequence = calls(&file, "ready_source_frame");
+    // The table gives the one row of an exact page: its key comes from the row's own identity.
+    let lookup = calls(&file, "source_row");
+    assert_eq!(lookup.iter().filter(|call| matches!(call.as_str(), "page_key" | "find")).count(), 2);
+    let key = file.items.iter().find_map(|item| match item {
+        syn::Item::Impl(item) if item.trait_.as_ref().is_some_and(|(_, path, _)|
+            path.segments.last().unwrap().ident == "PageRow") => item.items.iter().find_map(|item|
+                match item { syn::ImplItem::Fn(method) => Some(method), _ => None }),
+        _ => None,
+    }).expect("source rows have a page key");
+    let mut key_calls = Calls::default();
+    key_calls.visit_block(&key.block);
+    assert_eq!(key_calls.0, ["descriptor", "page_key"]);
     for required in [
-        "find",
-        "descriptor",
-        "area",
+        "source_row",
         "filter",
         "ready_frame",
         "ok_or",
@@ -259,23 +269,10 @@ fn resident_retry_uses_exact_ready_source_and_revalidates_current_owner() {
     );
     #[derive(Default)]
     struct SourceIdentity {
-        area: bool,
-        rva: bool,
         retiring: bool,
         revoked: bool,
     }
     impl<'a> Visit<'a> for SourceIdentity {
-        fn visit_expr_struct(&mut self, expression: &'a syn::ExprStruct) {
-            if expression.path.is_ident("SourceKey") {
-                for field in &expression.fields {
-                    if let syn::Member::Named(name) = &field.member {
-                        self.area |= name == "area";
-                        self.rva |= name == "rva";
-                    }
-                }
-            }
-            syn::visit::visit_expr_struct(self, expression);
-        }
         fn visit_expr_unary(&mut self, expression: &'a syn::ExprUnary) {
             if matches!(expression.op, syn::UnOp::Not(_)) {
                 if let syn::Expr::Field(field) = &*expression.expr {
@@ -291,8 +288,8 @@ fn resident_retry_uses_exact_ready_source_and_revalidates_current_owner() {
     let mut identity = SourceIdentity::default();
     identity.visit_block(&ready.block);
     assert!(
-        identity.area && identity.rva && identity.retiring && identity.revoked,
-        "source reuse must match area/RVA and exclude retiring or revoked cache entries"
+        identity.retiring && identity.revoked,
+        "source reuse must exclude retiring or revoked cache entries"
     );
 
     let validation = resident_backend_method(&file, "validate_current");

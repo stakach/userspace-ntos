@@ -36,7 +36,13 @@ struct SourceRow {
     retiring: bool,
     revoke_acked: bool,
 }
-static mut SOURCES: Vec<SourceRow> = Vec::new();
+impl nt_memory_manager::PageRow for SourceRow {
+    fn page_key(&self) -> (u64, u64) {
+        let key = self.owner.descriptor();
+        key.area.page_key(key.rva)
+    }
+}
+static mut SOURCES: nt_memory_manager::PageRows<SourceRow> = nt_memory_manager::PageRows::new();
 static mut INSTALL: Option<BorrowedPageInstallation<ViewPage>> = None;
 static mut COW_SOURCE: Option<(ViewPage, u64)> = None;
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -199,23 +205,24 @@ fn release_source(
     }
 }
 
+unsafe fn source_row(area: ImageAreaId, rva: u32) -> Option<&'static SourceRow> {
+    let rows = &*core::ptr::addr_of!(SOURCES);
+    let (area, page) = area.page_key(rva);
+    rows.find(area, page).map(|at| &rows[at])
+}
+
 pub(crate) unsafe fn has_source_row(area: ImageAreaId, rva: u32) -> bool {
-    (&*core::ptr::addr_of!(SOURCES)).iter().any(|row|
-        row.owner.descriptor() == SourceKey { area, rva })
+    source_row(area, rva).is_some()
 }
 
 pub(crate) unsafe fn source_page_ready(area: ImageAreaId, rva: u32) -> bool {
-    (&*core::ptr::addr_of!(SOURCES)).iter().any(|row|
-        row.owner.descriptor() == SourceKey { area, rva }
-            && !row.retiring && !row.revoke_acked && row.owner.ready_frame().is_some())
+    ready_source_frame(area, rva).is_ok()
 }
 
 pub(crate) unsafe fn source_page_state(
     area: ImageAreaId, rva: u32,
 ) -> Option<nt_memory_manager::image_source_page::ImageSourcePageState> {
-    (&*core::ptr::addr_of!(SOURCES)).iter()
-        .find(|row| row.owner.descriptor() == SourceKey { area, rva })
-        .map(|row| row.owner.state())
+    source_row(area, rva).map(|row| row.owner.state())
 }
 
 pub(crate) unsafe fn has_private_page(view: NativeImageViewDescriptor, page: u64) -> bool {
@@ -252,20 +259,20 @@ unsafe fn ensure_source_page_inner(
         rva,
     };
     let rows = &mut *core::ptr::addr_of_mut!(SOURCES);
-    let index = match rows.iter().position(|row| row.owner.descriptor() == key) {
+    let (area, page) = key.area.page_key(rva);
+    let index = match rows.find(area, page) {
         Some(index) => index,
         None => {
             let _durable = allocator::enter_durable();
-            rows.try_reserve(1).map_err(|_| RESOURCES)?;
-            rows.push(SourceRow {
+            rows.insert(SourceRow {
                 owner: ImageSourcePage::new(key),
                 retiring: false,
                 revoke_acked: false,
-            });
+            }).map_err(|_| RESOURCES)?;
             rows.len() - 1
         }
     };
-    let row = &mut rows[index];
+    let row = rows.row_mut(index).ok_or(INVALID)?;
     if row.retiring {
         return Err(RESOURCES);
     }
@@ -277,7 +284,7 @@ unsafe fn ensure_source_page_inner(
     }) {
         ImageSourcePageOutcome::Ready(frame) => Ok(frame.cap),
         ImageSourcePageOutcome::Failed(status) => {
-            rows.remove(index);
+            rows.swap_remove(index);
             Err(status)
         }
         ImageSourcePageOutcome::Retained(status) | ImageSourcePageOutcome::Quarantined(status) => {
@@ -427,6 +434,9 @@ pub(crate) unsafe fn service_native_image_page_residency(
     let mut stage = "borrow";
     let admission = service_page_residency(handler, view, page, access, observation,
         ImageCopyMode::Direct, &mut stage);
+    if admission.is_ok() && observation == ImageFaultObservation::NotPresent {
+        crate::user_fault_census::neighbours_mapped(map_ready_neighbours(handler, view, page));
+    }
     let result = admission.map(|_| ());
     if let Err(status) = result {
         if observation != ImageFaultObservation::CopyAccess {
@@ -434,6 +444,50 @@ pub(crate) unsafe fn service_native_image_page_residency(
         }
     }
     result
+}
+
+/// Map the pages around an answered fault that need no read, so that they do not fault too.
+/// Nobody asked for them: the first one that cannot be mapped ends it.
+unsafe fn map_ready_neighbours(
+    handler: &mut ExecNtHandler,
+    view: NativeImageViewDescriptor,
+    fault: u64,
+) -> u64 {
+    use nt_address_space::image_fault_cluster::{
+        image_fault_cluster, untouched_image_page_protection,
+    };
+    let Ok(_borrow) = Borrow::acquire() else { return 0; };
+    // With a hard limit every page takes the place of one that was used.
+    if (&*core::ptr::addr_of!(PROCESS_WORKING_SETS)).limits(view.pi as u64)
+        .is_some_and(|limits| limits.hard_limit)
+    {
+        return 0;
+    }
+    let mut mapped = 0;
+    for page in image_fault_cluster(fault, view.base, view.size)
+        .step_by(nt_address_space::PAGE_SIZE as usize)
+    {
+        let resident = (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY))
+            .get(view.pi as u64, page).is_some();
+        // A page in a paging file is this process's own copy.
+        if resident || (&*core::ptr::addr_of!(PROCESS_PAGEFILE))
+            .lifetime(view.pi as u64, page).is_some()
+        {
+            continue;
+        }
+        let source = view.section_offset.checked_add(page - view.base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .and_then(|rva| ready_source_frame(view.view.area(), rva).ok());
+        let protection = process_committed_mapping_basic_information(view.pi as u64, page)
+            .and_then(|info| untouched_image_page_protection(view.base, &info));
+        let (Some(source), Some(protection)) = (source, protection) else { continue; };
+        let target = ViewPage { view, page, protection };
+        if install_view_page(handler, target, source, &mut "neighbour").is_err() {
+            break;
+        }
+        mapped += 1;
+    }
+    mapped
 }
 
 /// Copy admission may map a ready image page, but must hand an unready routed source to an
@@ -464,16 +518,8 @@ enum ImageCopyMode {
     DeferRouted,
 }
 
-unsafe fn ready_source_frame(view: NativeImageViewDescriptor, rva: u32) -> Result<u64, u32> {
-    (&*core::ptr::addr_of!(SOURCES))
-        .iter()
-        .find(|row| {
-            row.owner.descriptor()
-                == SourceKey {
-                    area: view.view.area(),
-                    rva,
-                }
-        })
+unsafe fn ready_source_frame(area: ImageAreaId, rva: u32) -> Result<u64, u32> {
+    source_row(area, rva)
         .filter(|row| !row.retiring && !row.revoke_acked)
         .and_then(|row| row.owner.ready_frame())
         .map(|frame| frame.cap)
@@ -526,7 +572,7 @@ impl ResidentMappingRevalidationIo<ResidentPage> for ResidentIo<'_> {
             }
             record.owned_backing_cap
         } else {
-            unsafe { ready_source_frame(target.view, self.rva)? }
+            unsafe { ready_source_frame(target.view.view.area(), self.rva)? }
         };
         if exact_backing == 0 || backing.cap != exact_backing {
             return Err(INVALID);
@@ -576,7 +622,7 @@ unsafe fn revalidate_resident_image_page(
     let backing = if record.owns_frame {
         record.owned_backing_cap
     } else {
-        ready_source_frame(view, rva)?
+        ready_source_frame(view.view.area(), rva)?
     };
     let pending = &mut *core::ptr::addr_of_mut!(REVALIDATION);
     if let Some(owner) = pending {
@@ -858,7 +904,7 @@ pub(crate) unsafe fn purge_area(area: ImageAreaId) -> Result<(), u32> {
             index += 1;
             continue;
         }
-        let row = &mut rows[index];
+        let row = rows.row_mut(index).ok_or(INVALID)?;
         // A refused initializer may already own retirement cleanup without ever becoming Ready.
         row.retiring |= row.owner.is_retiring();
         if !row.retiring {
@@ -866,7 +912,7 @@ pub(crate) unsafe fn purge_area(area: ImageAreaId) -> Result<(), u32> {
                 && temporary_frame_alias::backing_release_available()
                 && row.owner.abort_unentered(key)
             {
-                rows.remove(index);
+                rows.swap_remove(index);
                 continue;
             }
             let frame = row.owner.ready_frame().ok_or(RESOURCES)?;
@@ -882,7 +928,7 @@ pub(crate) unsafe fn purge_area(area: ImageAreaId) -> Result<(), u32> {
             revoke_acked: &mut row.revoke_acked,
         }) {
             ImageSourcePageOutcome::Retired | ImageSourcePageOutcome::Failed(_) => {
-                rows.remove(index);
+                rows.swap_remove(index);
             }
             ImageSourcePageOutcome::Retained(status)
             | ImageSourcePageOutcome::Quarantined(status) => return Err(status),

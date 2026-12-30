@@ -28,6 +28,7 @@ pub mod section_extended_parameters;
 pub mod protection;
 pub mod query;
 pub mod range_information;
+pub mod image_fault_cluster;
 pub mod image_view_placement;
 pub mod page_table_span;
 pub mod placeholder;

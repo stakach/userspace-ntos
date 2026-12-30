@@ -553,3 +553,20 @@ fn repeated_lifetimes_reuse_storage_without_reusing_ids() {
     assert_eq!(table.references.len(), 3);
     assert!(io.calls.windows(2).all(|calls| calls[0].0 != calls[1].0));
 }
+
+#[test]
+fn every_page_of_every_area_has_its_own_key() {
+    let mut keys = alloc::collections::BTreeSet::new();
+    for mut table in [ImageSectionTable::new(), ImageSectionTable::new()] {
+        for file_id in 1..3 {
+            let mut file = file();
+            file.file_id = file_id;
+            let section = section(&mut table, file);
+            let area = table.reference_view(section).unwrap().area();
+            for rva in [0, 0x1000, u32::MAX & !0xfff] {
+                assert!(keys.insert(area.page_key(rva)));
+            }
+        }
+    }
+    assert_eq!(keys.len(), 12);
+}

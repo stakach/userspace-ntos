@@ -20,6 +20,14 @@ pub struct ImageAreaId {
     generation: u64,
 }
 
+impl ImageAreaId {
+    /// This area's page at `rva` as a key of [`PageRows`](crate::PageRows). Owners are counted
+    /// from one, so none needs more than the upper half.
+    pub fn page_key(self, rva: u32) -> (u64, u64) {
+        (self.generation, self.owner << 32 | u64::from(rva))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "creation must be published or aborted; dropping the token retains ownership"]
 pub struct ImageCreation(ImageAreaId);
