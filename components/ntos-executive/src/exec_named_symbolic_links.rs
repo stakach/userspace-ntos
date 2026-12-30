@@ -115,7 +115,7 @@ impl ExecNtHandler {
                     Ok(access) => access,
                     Err(status) => return status,
                 };
-                return match self.publish_symbolic_link_handle(index, access, out) {
+                return match self.publish_symbolic_link_handle(index, access, captured.attributes, out) {
                     Ok(()) => 0x4000_0000, // STATUS_OBJECT_NAME_EXISTS
                     Err(status) => status,
                 };
@@ -149,7 +149,7 @@ impl ExecNtHandler {
         self.obj_ns[index].bind_symbolic_link(&tbuf[..tl], canonical_id);
         // ObInsertObject grants the creator its request without a check.
         let access = NamedObjectType::SymbolicLink.creator_access(desired_access);
-        if let Err(status) = self.publish_symbolic_link_handle(index, access, out) {
+        if let Err(status) = self.publish_symbolic_link_handle(index, access, captured.attributes, out) {
             // Closing the last handle to a temporary link has already deleted it.
             if crate::object_manager_delete_symbolic_link_exact(absolute_link, canonical_id).is_ok() {
                 self.rollback_new_namespace_object(index);
@@ -177,12 +177,11 @@ impl ExecNtHandler {
             let path = captured.path().ok_or(0xC000_0033u32)?;
             let caller = self.native_handle_caller(previous_mode)?;
             let (root, path) = self.native_directory_root_and_path(caller, captured.root, path)?;
-            self.open_named_object(OBJ_KIND_SYMBOLIC_LINK, nt_ulong_arg(args[1]),
-                captured.attributes, root, path, previous_mode)
+            let (index, access) = self.open_named_object(OBJ_KIND_SYMBOLIC_LINK,
+                nt_ulong_arg(args[1]), captured.attributes, root, path, previous_mode)?;
+            self.publish_symbolic_link_handle(index, access, captured.attributes, out)
         });
-        match opened.and_then(|(index, access)| {
-            self.publish_symbolic_link_handle(index, access, out)
-        }) {
+        match opened {
             Ok(()) => 0,
             Err(status) => status,
         }
@@ -190,9 +189,9 @@ impl ExecNtHandler {
 
     /// Mint a handle holding `access` and store it at `out`, or leave no handle behind.
     unsafe fn publish_symbolic_link_handle(
-        &mut self, index: usize, access: u32, out: u64,
+        &mut self, index: usize, access: u32, attributes: u32, out: u64,
     ) -> Result<(), u32> {
-        let handle = self.mint_object_namespace_handle(index, access).ok_or(0xC000_009Au32)?;
+        let handle = self.mint_object_namespace_handle(index, access, attributes).ok_or(0xC000_009Au32)?;
         if self.xas_write_u64(out, handle) {
             return Ok(());
         }

@@ -103,7 +103,8 @@ impl ExecNtHandler {
                 else { EventKind::Notification },
                 capture.initial_state);
         }
-        let handle = match self.mint_event_handle_for_pi(target_pi, named.index, named.access) {
+        let handle = match self.mint_event_handle_for_pi(target_pi, named.index, named.access,
+            capture.attributes) {
             Some(handle) => handle,
             None => {
                 if !named.existed { self.rollback_new_event(named.index); }

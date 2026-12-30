@@ -65,7 +65,7 @@ fn every_named_open_checks_the_descriptor_and_mints_the_granted_access() {
         let check = position(&open, &format!("self.open_named_object({kind},"));
         let after = &open[check..];
         let mint = after.find("self.mint_").unwrap_or_else(|| panic!("{arm} mints first"));
-        assert!(after[mint..].split_once(';').unwrap().0.contains(",granted)"), "{arm}");
+        assert!(after[mint..].split_once(';').unwrap().0.contains(",granted,captured.attributes)"), "{arm}");
     }
 }
 
