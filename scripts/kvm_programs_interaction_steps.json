@@ -11,7 +11,7 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "tool-whoami", "actions": [{"type": "cls\n"}, {"type": "whoami /all\n"}], "wait_seconds": 20},
+    {"name": "tool-whoami", "actions": [{"move": [925, 100]}, {"type": "cls\n"}, {"type": "whoami /all\n"}], "wait_seconds": 20},
     {"name": "tool-ipconfig", "actions": [{"type": "cls\n"}, {"type": "ipconfig /all\n"}], "wait_seconds": 20},
     {"name": "tool-reg", "actions": [{"type": "cls\n"}, {"type": "reg query hklm\\software\n"}], "wait_seconds": 20},
     {"name": "tool-tree", "actions": [{"type": "cls\n"}, {"type": "tree c:\\users\n"}], "wait_seconds": 20},
