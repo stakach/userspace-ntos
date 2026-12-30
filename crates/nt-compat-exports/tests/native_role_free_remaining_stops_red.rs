@@ -116,7 +116,7 @@ fn parked_turn_snapshot() -> Turns {
     let mask = ROOT_OWNERS.load(Ordering::Relaxed);
     Turns { add_device_exclusive: mask & ROOT_ADD_DEVICE != 0 }
 }
-fn pending_device_control_outstanding() -> bool { false }
+fn driver_ended_request_outstanding() -> bool { false }
 fn pending_owned_file_work_outstanding() -> bool {
     ROOT_OWNERS.load(Ordering::Relaxed) & ROOT_OWNED_FILE != 0
 }

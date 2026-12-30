@@ -1227,12 +1227,22 @@ impl PendingFileIoTable {
             .any(|slot| slot.is_some_and(|pending| pending.tid == tid))
     }
 
-    /// A driver still owes a device-control caller its completion, from its own timer, DPC, work
-    /// item or interrupt. Such a wait ends without any process running, so an idle check must not
-    /// take it for a wait that nothing can end.
-    pub fn has_pending_device_control(&self) -> bool {
+    /// A driver still owes a caller the end of a request it can end alone, from its own timer, DPC,
+    /// work item or interrupt. Such a wait ends without any process running, so an idle check must
+    /// not take it for a wait that nothing can end. The other requests may wait for what another
+    /// process does: a pipe's reader for its writer, a listener for a client, a watch for a change.
+    pub fn has_request_a_driver_ends(&self) -> bool {
+        use nt_io_abi::major;
         self.drain_all().any(|(_, pending)| {
-            pending.major == nt_io_abi::major::IRP_MJ_DEVICE_CONTROL && !pending.consumer_abandoned
+            !pending.consumer_abandoned
+                && !matches!(
+                    pending.major,
+                    major::IRP_MJ_READ
+                        | major::IRP_MJ_WRITE
+                        | major::IRP_MJ_FILE_SYSTEM_CONTROL
+                        | major::IRP_MJ_DIRECTORY_CONTROL
+                        | major::IRP_MJ_LOCK_CONTROL
+                )
         })
     }
 
@@ -2530,15 +2540,36 @@ mod tests {
         request.major = nt_io_abi::major::IRP_MJ_READ;
         request.control_code = 0;
         table.park(request).unwrap();
-        assert!(!table.has_pending_device_control());
+        assert!(!table.has_request_a_driver_ends());
 
         request.irp_id = 3;
         request.major = nt_io_abi::major::IRP_MJ_DEVICE_CONTROL;
         request.control_code = 0x0012_0000;
         let slot = table.park(request).unwrap();
-        assert!(table.has_pending_device_control());
+        assert!(table.has_request_a_driver_ends());
         table.abandon_transfer_exact(slot, 3).unwrap();
-        assert!(!table.has_pending_device_control());
+        assert!(!table.has_request_a_driver_ends());
+    }
+
+    #[test]
+    fn an_open_that_a_driver_has_not_answered_is_not_a_wait_for_another_process() {
+        use nt_io_abi::major;
+        for (request_major, ends) in [
+            (major::IRP_MJ_CREATE, true),
+            (major::IRP_MJ_QUERY_VOLUME_INFORMATION, true),
+            (major::IRP_MJ_FLUSH_BUFFERS, true),
+            (major::IRP_MJ_WRITE, false),
+            (major::IRP_MJ_FILE_SYSTEM_CONTROL, false),
+            (major::IRP_MJ_DIRECTORY_CONTROL, false),
+            (major::IRP_MJ_LOCK_CONTROL, false),
+        ] {
+            let mut table = PendingFileIoTable::new();
+            let mut request = pending(1, 2, 7);
+            request.major = request_major;
+            request.control_code = 0;
+            table.slots.push(Some(request));
+            assert_eq!(table.has_request_a_driver_ends(), ends, "major {request_major:#x}");
+        }
     }
 
     #[test]
