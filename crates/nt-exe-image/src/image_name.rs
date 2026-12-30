@@ -2,8 +2,18 @@
 
 extern crate alloc;
 
-use crate::{canonical_exe_leaf, canonical_hosted_nt_image_path, HostedImageRoot, MAX_NT_IMAGE_PATH};
+use crate::{canonical_hosted_nt_image_path, HostedImageRoot, MAX_EXE_LEAF, MAX_NT_IMAGE_PATH};
 use alloc::vec::Vec;
+
+/// The file name of a process image. NT looks at the image and not at its name, so every name a
+/// file can have is good. The catalog keeps bytes: only ASCII for now.
+pub fn process_image_leaf(path: &[u8]) -> Option<&[u8]> {
+    let leaf = path.rsplit(|&byte| byte == b'\\').next()?;
+    let good = |&byte: &u8| {
+        matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'*' | b'/' | b':' | b'<' | b'>' | b'?' | b'|')
+    };
+    (!leaf.is_empty() && leaf.len() <= MAX_EXE_LEAF && leaf.iter().all(good)).then_some(leaf)
+}
 
 /// Name an image by the File it was opened as. `path` starts at the root of the volume `device`;
 /// `installed_root` is given only when that is the volume the system is installed on. An image
@@ -19,7 +29,7 @@ pub fn process_image_name(
     {
         return Some(system);
     }
-    canonical_exe_leaf(path)?;
+    process_image_leaf(path)?;
     let len = device.len().checked_add(path.len())?;
     if device.is_empty() || !path.starts_with(b"\\") || len > out.len() {
         return None;

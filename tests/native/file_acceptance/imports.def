@@ -22,6 +22,11 @@ EXPORTS
     NtProtectVirtualMemory
     NtFreeVirtualMemory
     NtCreateEvent
+    NtCreateSemaphore
+    NtCreateMutant
+    NtCreateTimer
+    NtCreateIoCompletion
+    NtCreateJobObject
     NtSetEvent
     NtCreateKeyedEvent
     NtWaitForKeyedEvent

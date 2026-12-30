@@ -50,6 +50,11 @@ IMPORT NTSTATUS NtAllocateVirtualMemory(HANDLE, void **, uintptr_t, size_t *, ui
 IMPORT NTSTATUS NtProtectVirtualMemory(HANDLE, void **, size_t *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtFreeVirtualMemory(HANDLE, void **, size_t *, uint32_t);
 IMPORT NTSTATUS NtCreateEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, uint8_t);
+IMPORT NTSTATUS NtCreateSemaphore(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int32_t, int32_t);
+IMPORT NTSTATUS NtCreateMutant(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint8_t);
+IMPORT NTSTATUS NtCreateTimer(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtCreateIoCompletion(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtCreateJobObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtSetEvent(HANDLE, int32_t *);
 IMPORT NTSTATUS NtCreateKeyedEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
 IMPORT NTSTATUS NtWaitForKeyedEvent(HANDLE, void *, uint8_t, int64_t *);
@@ -1216,8 +1221,39 @@ static uint32_t listed_objects(const char *directory_path, const char *name, uin
 }
 /* Drivers and devices are objects of the namespace: this is where the service manager looks for
    a running driver. The named pipe cases above used this driver and its device. */
+static void inheritable(const char *name, NTSTATUS created, HANDLE handle, uint32_t expected)
+{
+    uint8_t flags[2] = {0xff, 0xff}; /* Inherit, ProtectFromClose */
+    status(name, created, SUCCESS);
+    status(name, NtQueryObject(handle, 4, flags, sizeof(flags), 0), SUCCESS);
+    eq(name, "inherit", flags[0], expected);
+    eq(name, "protect", flags[1], 0);
+    (void)NtClose(handle);
+}
+
+/* A handle has the OBJ_INHERIT of the request that made it, whatever the object. */
+static void inherit_attribute(void)
+{
+    HANDLE handle = 0; uint16_t units[64]; IO_STATUS_BLOCK iosb; NTSTATUS made;
+    OBJECT_ATTRIBUTES plain = attributes(0, 0), inherit = plain;
+    inherit.Attributes = 2;
+    made = NtCreateEvent(&handle, 0x001f0003, &plain, 0, 0); inheritable("inherit-none", made, handle, 0);
+    made = NtCreateEvent(&handle, 0x001f0003, &inherit, 0, 0); inheritable("inherit-event", made, handle, 1);
+    made = NtCreateSemaphore(&handle, 0x001f0003, &inherit, 0, 1); inheritable("inherit-semaphore", made, handle, 1);
+    made = NtCreateMutant(&handle, 0x001f0001, &inherit, 0); inheritable("inherit-mutant", made, handle, 1);
+    made = NtCreateTimer(&handle, 0x001f0003, &inherit, 0); inheritable("inherit-timer", made, handle, 1);
+    made = NtCreateIoCompletion(&handle, 0x001f0003, &inherit, 0); inheritable("inherit-port", made, handle, 1);
+    made = NtCreateJobObject(&handle, 0x001f001f, &inherit); inheritable("inherit-job", made, handle, 1);
+    UNICODE_STRING path = string("\\SystemRoot\\System32\\ntdll.dll", units);
+    OBJECT_ATTRIBUTES file = attributes(0, &path);
+    made = NtOpenFile(&handle, 0x00100080, &file, &iosb, 7, SYNC_NONALERT); inheritable("inherit-file-none", made, handle, 0);
+    file.Attributes |= 2;
+    made = NtOpenFile(&handle, 0x00100080, &file, &iosb, 7, SYNC_NONALERT); inheritable("inherit-file", made, handle, 1);
+}
+
 static void io_object_case(void)
 {
+    inherit_attribute();
     eq("driver-object", "listed", listed_objects("\\FileSystem", "Npfs", 4, "Driver"), 1);
     eq("device-object", "listed", listed_objects("\\Device", "NamedPipe", 9, "Device"), 1);
     eq("absent-driver", "listed", listed_objects("\\Driver", "Npfs", 4, "Driver"), 0);

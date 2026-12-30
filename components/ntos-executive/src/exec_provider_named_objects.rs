@@ -59,7 +59,7 @@ impl ExecNtHandler {
         let owner = nt_kernel_exec::EventObjectOwner::new(
             u64::from(system.process_id()), system.thread().generation());
         self.mint_event_handle_for_owner(
-            index, granted, owner, table, attributes & OBJ_KERNEL_HANDLE != 0)
+            index, granted, owner, table, attributes & OBJ_KERNEL_HANDLE != 0, attributes)
             .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)
     }
 
@@ -76,7 +76,8 @@ impl ExecNtHandler {
             caller, OBJ_KIND_SYMBOLIC_LINK, access, attributes, root, name)?;
         let tag = Self::object_namespace_handle_tag(OBJ_KIND_SYMBOLIC_LINK, index)
             .ok_or(STATUS_INVALID_HANDLE)?;
-        let handle = self.insert_process_handle(table, HandleObject::Opaque(tag), granted)?;
+        let handle = self.insert_requested_handle(
+            table, HandleObject::Opaque(tag), granted, attributes)?;
         let kernel = if attributes & OBJ_KERNEL_HANDLE != 0 { KERNEL_HANDLE_TAG } else { 0 };
         Ok(u64::from(handle) | kernel)
     }
