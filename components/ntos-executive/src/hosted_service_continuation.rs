@@ -437,7 +437,7 @@ pub(crate) unsafe fn reserve_slot() -> Result<ServiceSlot, i32> {
 pub(crate) unsafe fn register_parked_tail(
     mut slot: ServiceSlot, parent: nested::ParkedParentHandle, step: ServiceStep,
 ) -> Result<(), (nested::ParkedParentHandle, ServiceStep)> {
-    if nested::await_service(&parent).is_err() { return Err((parent, step)); }
+    if nested::await_kept_service(&parent).is_err() { return Err((parent, step)); }
     let Some(reservation) = slot.take() else { return Err((parent, step)); };
     let ticket = parent.ticket();
     match services().register_tail_reserved(reservation, ticket, parent, step) {
@@ -988,7 +988,7 @@ impl KeptPump {
                 return ServiceRegistration::Registered;
             }
         };
-        let awaited = nested::await_service(&parent).is_ok();
+        let awaited = nested::await_kept_service(&parent).is_ok();
         if !awaited && !wall {
             return ServiceRegistration::Refused(fence_with_parent(pump, parent, b"parent"), step);
         }

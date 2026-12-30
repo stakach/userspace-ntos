@@ -45,7 +45,7 @@ fn construction_before_first_worker_effect() -> String {
 
 fn retained_refusal_readmission() -> &'static str {
     let prepare = braced_item(LANE, "unsafe fn prepare(");
-    let marker = "if let Some(index) = prior {";
+    let marker = "if let Some(index) = chosen(provider, caller, owner, publication) {";
     let retained = prepare.find(marker).expect("retained exact startup row") + marker.len();
     let first_branch = &prepare[retained..];
     braced_item(first_branch, "if ")
@@ -186,7 +186,7 @@ fn instance(_: usize) -> Option<DriverInstance> {
     Some(DriverInstance { pml4: 2, faulted: false })
 }
 fn instance_domain_identity(_: DriverInstance) -> Option<u64> { Some(3) }
-fn index_for(_: usize, _: Caller, _: usize, _: u64) -> Option<usize> { Some(0) }
+fn is_current(index: usize) -> bool { index == 0 }
 struct Singleton { instance: usize }
 fn find_hosted_provider_singleton_by_cookie(_: u64) -> Option<((), Singleton)> {
     Some(((), Singleton { instance: 1 }))

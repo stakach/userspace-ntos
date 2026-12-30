@@ -1,6 +1,7 @@
 //! Independent ordinary worker for a provider export called while its primary dispatch is parked,
 //! and for the calls of a library back into a driver whose own lane is parked (#1269). A row's
-//! `provider` is the driver whose code its worker runs.
+//! `provider` is the driver whose code its worker runs. A pair has several workers when its calls
+//! nest or overlap.
 //! The worker has its own TCB, Reply, admitted route, request bank, and guarded-call jump buffer.
 
 use super::*;
@@ -10,6 +11,7 @@ use nt_component_suspension::{
     next_ready_pending_lane, NestedRestoreChain, NestedRestoreResultKey,
     PendingLaneReadiness,
 };
+use nt_hosted_runtime::{ProviderWorkerChoice, ProviderWorkerUse};
 use nt_time::CoalescedRetryWake;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -125,15 +127,52 @@ pub(super) struct Selection {
     pub publication: u64,
 }
 
-unsafe fn index_for(provider: usize, caller: Caller, owner: HostedProviderObjectOwner,
+/// How many calls of one pair can nest or overlap beside the provider's own lane.
+const WORKERS_OF_A_PAIR: usize = 4;
+
+impl Caller {
+    /// `dxgkrnl` enters a display driver one call at a time.
+    fn workers(self) -> usize {
+        match self { Self::Win32k(_) => 1, Self::Hosted(_) | Self::Library(_) => WORKERS_OF_A_PAIR }
+    }
+}
+
+unsafe fn worker_use(row: &Lane) -> ProviderWorkerUse {
+    match row.phase {
+        Phase::Ready => match row.route.map(|route| runtime::ready_for_admission(route)) {
+            Some(Ok(true)) => ProviderWorkerUse::Free,
+            Some(Ok(false)) => ProviderWorkerUse::Settling,
+            _ => ProviderWorkerUse::Unusable,
+        },
+        Phase::Queued | Phase::Preparing | Phase::StartupRestoreAttempt => ProviderWorkerUse::Starting,
+        Phase::StartupRestore if row.startup_restore.as_ref()
+            .is_some_and(|pending| pending.retryable) => ProviderWorkerUse::Starting,
+        Phase::Entered => ProviderWorkerUse::InUse,
+        Phase::StartupRestore | Phase::RefusedNoEffect(_) | Phase::Uncertain | Phase::Retiring
+            | Phase::Retired => ProviderWorkerUse::Unusable,
+    }
+}
+
+/// The row that takes a call of this pair now, or `None` when it needs a new one.
+unsafe fn chosen(provider: usize, caller: Caller, owner: HostedProviderObjectOwner,
     publication: u64) -> Option<usize> {
-    let inst = instance(provider)?;
-    let domain = instance_domain_identity(inst)?;
-    (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
-        row.provider == provider && row.domain == domain && row.pml4 == inst.pml4
-            && row.caller == caller && row.owner == owner
+    let rows = (&*core::ptr::addr_of!(LANES)).iter().enumerate().filter(|(_, row)| {
+        row.provider == provider && row.caller == caller && row.owner == owner
             && row.publication == publication && row.phase != Phase::Retired
-    })
+    });
+    match nt_hosted_runtime::choose_provider_worker(
+        rows.map(|(index, row)| (index, worker_use(row))), caller.workers())
+    {
+        ProviderWorkerChoice::Worker(index) => Some(index),
+        ProviderWorkerChoice::New => None,
+    }
+}
+
+/// Whether the row belongs to the provider as it is loaded now.
+unsafe fn is_current(index: usize) -> bool {
+    let row = &(&*core::ptr::addr_of!(LANES))[index];
+    row.phase != Phase::Retired && instance(row.provider).is_some_and(|inst|
+        instance_domain_identity(inst) == Some(row.domain) && inst.pml4 == row.pml4)
 }
 
 pub(super) unsafe fn worker(provider: usize, ordinal: u64) -> Option<HostedDriverThreadRuntime> {
@@ -185,17 +224,11 @@ pub(super) unsafe fn prepare(
     }
     // Check the retained row before live-owner validation. A replaced provider cannot turn an
     // already entered startup into a terminal error for one of its still parked dependents.
-    let prior = (&*core::ptr::addr_of!(LANES)).iter().position(|row| {
-        row.provider == provider && row.caller == caller && row.owner == owner
-            && row.publication == publication && row.phase != Phase::Retired
-    });
-    if let Some(index) = prior {
+    if let Some(index) = chosen(provider, caller, owner, publication) {
         if let Phase::RefusedNoEffect(status) = (&*core::ptr::addr_of!(LANES))[index].phase {
             return Err(nt_status::NtStatus(status as i32));
         }
-        if index_for(provider, caller, owner, publication) != Some(index)
-            || !caller.owns(owner, provider)
-        {
+        if !is_current(index) || !caller.owns(owner, provider) {
             if (&*core::ptr::addr_of!(LANES))[index].phase == Phase::Queued {
                 (&mut *core::ptr::addr_of_mut!(LANES))[index].phase =
                     Phase::RefusedNoEffect(nt_status::NtStatus::DEVICE_NOT_CONNECTED.0 as u32);
@@ -203,20 +236,11 @@ pub(super) unsafe fn prepare(
             }
             return Ok(PrepareState::Fenced);
         }
-        let row = &(&*core::ptr::addr_of!(LANES))[index];
-        return Ok(match row.phase {
-            Phase::Ready => match row.route.map(|route| runtime::ready_for_admission(route)) {
-                Some(Ok(true)) => PrepareState::Ready,
-                Some(Ok(false)) => PrepareState::Pending,
-                _ => PrepareState::Fenced,
-            },
-            Phase::Queued | Phase::Preparing | Phase::StartupRestoreAttempt | Phase::Entered =>
+        return Ok(match worker_use(&(&*core::ptr::addr_of!(LANES))[index]) {
+            ProviderWorkerUse::Free => PrepareState::Ready,
+            ProviderWorkerUse::Settling | ProviderWorkerUse::Starting | ProviderWorkerUse::InUse =>
                 PrepareState::Pending,
-            Phase::StartupRestore if row.startup_restore.as_ref()
-                .is_some_and(|pending| pending.retryable) => PrepareState::Pending,
-            Phase::StartupRestore | Phase::Uncertain | Phase::Retiring | Phase::Retired =>
-                PrepareState::Fenced,
-            Phase::RefusedNoEffect(_) => PrepareState::Fenced,
+            ProviderWorkerUse::Unusable => PrepareState::Fenced,
         });
     }
     if !caller.owns(owner, provider) {
@@ -279,9 +303,9 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
     };
     let Some(index) = index else { return 0; };
     LAST_QUEUED_STARTUP.store(index, Ordering::Relaxed);
-    let (provider, caller, owner, publication, domain, pml4) = {
+    let (provider, caller, owner, publication) = {
         let row = &(&*core::ptr::addr_of!(LANES))[index];
-        (row.provider, row.caller, row.owner, row.publication, row.domain, row.pml4)
+        (row.provider, row.caller, row.owner, row.publication)
     };
     let Some(inst) = instance(provider) else {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
@@ -294,8 +318,7 @@ pub(crate) unsafe fn drain_queued_startups() -> usize {
     };
     // An unentered queued row may lose its physical owner before this turn. Never create a
     // worker for a replaced provider or dependent, or replay a started row with stale identity.
-    if index_for(provider, caller, owner, publication) != Some(index)
-        || instance_domain_identity(inst) != Some(domain) || inst.pml4 != pml4
+    if !is_current(index)
         || !caller.owns(owner, provider)
         || !nt_hosted_runtime::hosted_provider_worker_admissible(
             inst.faulted,
@@ -651,8 +674,7 @@ pub(crate) unsafe fn drain() -> usize {
         let after = (last != usize::MAX).then_some(last);
         next_ready_pending_lane(rows.len(), after, |index| {
             let row = &rows[index];
-            if row.phase != Phase::StartupRestore || index_for(row.provider, row.caller,
-                row.owner, row.publication) != Some(index) {
+            if row.phase != Phase::StartupRestore || !is_current(index) {
                 return PendingLaneReadiness::Absent;
             }
             let Some(pending) = row.startup_restore.as_ref().filter(|pending| pending.retryable)
@@ -732,7 +754,8 @@ pub(crate) unsafe fn validate_startup_ready(ch: &crate::spawn_hosts::PumpChannel
 
 pub(super) unsafe fn select(provider: usize, caller: Caller,
     owner: HostedProviderObjectOwner, publication: u64) -> Option<Selection> {
-    let Some(index) = index_for(provider, caller, owner, publication) else {
+    let Some(index) = chosen(provider, caller, owner, publication).filter(|index| is_current(*index))
+    else {
         print_str(b"[dxg-worker] select reject=index\n");
         return None;
     };

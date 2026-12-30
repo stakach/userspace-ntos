@@ -4061,6 +4061,7 @@ mod file_pump_return;
 mod backend_pump_rows;
 mod backend_irp_operations;
 mod completion_step;
+mod provider_worker_choice;
 pub mod paging_transfer;
 mod redrive_pass;
 mod work_rows;
@@ -4071,6 +4072,9 @@ pub use redrive_pass::{drive_until_settled, RedrivePass};
 pub use work_rows::{fill_row, free_row};
 mod file_dispatch_tail;
 pub use file_dispatch_tail::{FileTailBuffer, FileTailNext, FileTailStage};
+pub use provider_worker_choice::{
+    choose_provider_worker, ProviderWorkerChoice, ProviderWorkerUse,
+};
 pub use backend_pump_rows::{BackendCollect, BackendTicket, KeptBackendPumps};
 pub use backend_irp_operations::{IrpOperationAdmission, IrpOperationKey, IrpOperations};
 pub use file_pump_return::{scoped_resume, FilePumpCollect, FilePumpReturned, KeptFilePump, ScopedResume};
