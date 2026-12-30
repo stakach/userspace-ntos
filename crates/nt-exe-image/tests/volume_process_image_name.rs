@@ -2,7 +2,7 @@
 //! another volume. Only the first kind has a `\SystemRoot` name.
 
 use nt_exe_image::image_name::{dos_drive_path, process_image_name};
-use nt_exe_image::{HostedImageRoot, MAX_NT_IMAGE_PATH};
+use nt_exe_image::{HostedImageRoot, HostedProcessRole, OwnedHostedImageCatalog, MAX_NT_IMAGE_PATH};
 
 const DISK: &[u8] = br"\Device\HarddiskVolume1";
 const DATA: &[u8] = br"\Device\HarddiskVolume2";
@@ -47,7 +47,9 @@ fn another_volume_never_supplies_a_system_root_image() {
 
 #[test]
 fn a_name_needs_a_program_and_room() {
-    assert_eq!(name(None, DATA, br"\readme.txt"), None);
+    for bad in [br"\" as &[u8], br"\a\", br"\a:b.exe", br"\a*.exe", b"\\a\x01.exe", "\\\u{e9}.exe".as_bytes()] {
+        assert_eq!(name(None, DATA, bad), None, "{bad:?}");
+    }
     assert_eq!(name(None, b"", br"\hostname.exe"), None);
     assert_eq!(name(None, DATA, b"hostname.exe"), None);
     let long = [br"\".as_slice(), &[b'd'; MAX_NT_IMAGE_PATH], br"\a.exe"].concat();
@@ -64,4 +66,30 @@ fn a_drive_letter_is_the_link_to_the_volume() {
     assert_eq!(path(r"\Device\HarddiskVolume2"), Some(units(r"D:\a b\x.exe")));
     assert_eq!(path(r"\Device\HarddiskVolume1"), Some(units(r"C:\a b\x.exe")));
     assert_eq!(path(r"\Device\HarddiskVolume12"), None);
+}
+
+#[test]
+fn any_file_name_is_good_for_a_program() {
+    for leaf in ["more.com", "logon.scr", "My Tool.exe", "notepad++.exe", "setup", "a.local.exe"] {
+        let path = format!(r"\Windows\System32\{leaf}");
+        assert_eq!(
+            name(Some(b"windows"), DISK, path.as_bytes()),
+            Some((format!(r"\SystemRoot\System32\{leaf}").into_bytes(), HostedImageRoot::System32)),
+        );
+        let path = format!(r"\Tools\{leaf}");
+        assert_eq!(
+            name(Some(b"windows"), DISK, path.as_bytes()),
+            Some(([DISK, path.as_bytes()].concat(), HostedImageRoot::Volume)),
+        );
+    }
+}
+
+#[test]
+fn the_image_catalog_takes_any_program_name() {
+    let mut catalog = OwnedHostedImageCatalog::<64>::new();
+    let pi = catalog
+        .admit_dynamic_executable(b"My Tool.scr", HostedProcessRole::Application,
+            br"\SystemRoot\My Tool.scr", b"My Tool.scr", HostedImageRoot::SystemRoot, 64)
+        .unwrap();
+    assert_eq!(catalog.get_by_pi(pi).unwrap().leaf, b"My Tool.scr");
 }

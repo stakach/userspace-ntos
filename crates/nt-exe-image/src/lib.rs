@@ -237,10 +237,10 @@ pub enum HostedImageRetirementError {
 fn validate_hosted_image_ref(
     image: HostedProcessImageRef<'_>,
 ) -> Result<(), HostedImageRegistrationError> {
-    let Some(leaf) = canonical_exe_leaf(image.leaf) else {
+    let Some(leaf) = image_name::process_image_leaf(image.leaf) else {
         return Err(HostedImageRegistrationError::InvalidPath);
     };
-    let Some(path_leaf) = canonical_exe_leaf(image.nt_image_path) else {
+    let Some(path_leaf) = image_name::process_image_leaf(image.nt_image_path) else {
         return Err(HostedImageRegistrationError::InvalidPath);
     };
     if image.top_badge >= 64
@@ -1307,7 +1307,7 @@ pub fn canonical_hosted_nt_image_path(
     } else {
         (b"\\SystemRoot\\" as &[u8], HostedImageRoot::SystemRoot, tail)
     };
-    if canonical_exe_leaf(leaf)? != leaf {
+    if image_name::process_image_leaf(leaf)? != leaf {
         return None;
     }
     let len = prefix.len().checked_add(leaf.len())?;
@@ -1612,8 +1612,8 @@ mod tests {
             catalog.register(catalog_image(
                 5,
                 USERINIT_TOP_BADGE,
-                b"userinit.exe.local",
-                b"\\SystemRoot\\System32\\userinit.exe.local",
+                b"userinit:1.exe",
+                b"\\SystemRoot\\System32\\userinit:1.exe",
                 HostedProcessRole::InteractiveShellBootstrap,
                 HostedImageRoot::System32,
                 b"userinit",

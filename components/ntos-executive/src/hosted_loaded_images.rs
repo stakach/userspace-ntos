@@ -133,7 +133,7 @@ impl HostedLoadedImageTable {
         if image.pi >= MAX_PI || image.pi >= self.attachments.len() {
             return Err(HostedLoadedImageRegistrationError::InvalidPi);
         }
-        let Some(leaf) = nt_exe_image::canonical_exe_leaf(image.leaf) else {
+        let Some(leaf) = nt_exe_image::image_name::process_image_leaf(image.leaf) else {
             return Err(HostedLoadedImageRegistrationError::InvalidLeaf);
         };
         if leaf.len() != image.leaf.len()

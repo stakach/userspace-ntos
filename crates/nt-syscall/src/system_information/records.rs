@@ -31,6 +31,8 @@ pub const fn query_output_alignment(class: u32) -> u64 {
 /// producer in this executive and is reported as zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemPerformanceInformation {
+    /// Of all processors together.
+    pub idle_time_100ns: u64,
     pub available_pages: u32,
     pub committed_pages: u32,
     pub commit_limit_pages: u32,
@@ -44,9 +46,11 @@ impl SystemPerformanceInformation {
         committed_bytes: u64,
         peak_committed_bytes: u64,
         commit_limit_pages: u64,
+        idle_time_100ns: u64,
     ) -> Self {
         let pages = |bytes: u64| (bytes >> 12).min(u32::MAX as u64) as u32;
         Self {
+            idle_time_100ns,
             available_pages: pages(available_bytes),
             committed_pages: pages(committed_bytes),
             commit_limit_pages: commit_limit_pages.min(u32::MAX as u64) as u32,
@@ -56,6 +60,7 @@ impl SystemPerformanceInformation {
 
     pub fn encode(self) -> [u8; SYSTEM_PERFORMANCE_INFORMATION_SIZE] {
         let mut output = [0u8; SYSTEM_PERFORMANCE_INFORMATION_SIZE];
+        output[0..8].copy_from_slice(&self.idle_time_100ns.to_le_bytes());
         output[0x2c..0x30].copy_from_slice(&self.available_pages.to_le_bytes());
         output[0x30..0x34].copy_from_slice(&self.committed_pages.to_le_bytes());
         output[0x34..0x38].copy_from_slice(&self.commit_limit_pages.to_le_bytes());
@@ -192,7 +197,7 @@ mod tests {
 
     #[test]
     fn classes_without_a_backing_fact_stay_invalid() {
-        for class in [8, 16, 21, 23, 37, 0x47, 0x1000] {
+        for class in [16, 21, 23, 37, 0x47, 0x1000] {
             assert_eq!(
                 query_plan(class, 0x1000).map(|plan| plan.kind),
                 Err(QueryError { status: STATUS_INVALID_INFO_CLASS, return_length: 0 })
@@ -213,6 +218,8 @@ mod tests {
                     | crate::system_information::SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_PROCESS_ID_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_NUMA_PROCESSOR_MAP_CLASS
+                    | crate::system_information::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS),
                 "class {class}"
             );
@@ -228,15 +235,16 @@ mod tests {
     #[test]
     fn performance_record_places_the_memory_counters_and_zeroes_the_rest() {
         let record = SystemPerformanceInformation::from_memory(
-            0x1234_5000, 0x0abc_d000, 0x0fff_f000, 0x8_0000);
+            0x1234_5000, 0x0abc_d000, 0x0fff_f000, 0x8_0000, 0x1_2345_6789);
         let output = record.encode();
         let word = |offset: usize| u32::from_le_bytes(output[offset..offset + 4].try_into().unwrap());
         assert_eq!(word(0x2c), 0x1_2345);
         assert_eq!(word(0x30), 0xabcd);
         assert_eq!(word(0x34), 0x8_0000);
         assert_eq!(word(0x38), 0xffff);
-        assert!(output[..0x2c].iter().chain(&output[0x3c..]).all(|byte| *byte == 0));
-        let saturated = SystemPerformanceInformation::from_memory(u64::MAX, 0, 0, u64::MAX);
+        assert_eq!(output[..8], 0x1_2345_6789u64.to_le_bytes());
+        assert!(output[8..0x2c].iter().chain(&output[0x3c..]).all(|byte| *byte == 0));
+        let saturated = SystemPerformanceInformation::from_memory(u64::MAX, 0, 0, u64::MAX, 0);
         assert_eq!((saturated.available_pages, saturated.commit_limit_pages), (u32::MAX, u32::MAX));
     }
 

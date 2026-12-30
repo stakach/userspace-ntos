@@ -72,13 +72,17 @@ impl NtThread {
 }
 
 impl IdleProcess {
-    /// The idle threads always run, at priority 0. The time they get is not accounted.
-    pub fn listed_threads(self) -> impl Iterator<Item = ListedThread> {
-        (0..self.thread_count()).map(|_| ListedThread {
+    /// The idle threads always run, at priority 0. `idle_time` is what each processor spent in its
+    /// thread.
+    pub fn listed_threads(
+        self,
+        idle_time: impl Fn(usize) -> i64,
+    ) -> impl Iterator<Item = ListedThread> {
+        (0..self.thread_count()).map(move |processor| ListedThread {
             process_id: crate::IDLE_PROCESS_ID,
             thread_id: crate::IDLE_THREAD_ID,
             create_time_100ns: 0,
-            kernel_time_100ns: 0,
+            kernel_time_100ns: idle_time(processor as usize),
             user_time_100ns: 0,
             start_address: 0,
             win32_start_address: 0,

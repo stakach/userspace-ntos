@@ -3,8 +3,10 @@
 use super::*;
 use nt_kernel_exec::logical_processors::LogicalProcessors;
 use nt_syscall::supported_architectures as architectures;
+use nt_syscall::system_information::processor_times::{performance_records, ProcessorTime};
 use nt_syscall::system_information::{
     SYSTEM_CPU_SET_INFORMATION_CLASS, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_CLASS,
+    SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS,
 };
 use nt_syscall::{STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS};
 
@@ -12,6 +14,33 @@ const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 const STATUS_NOT_FOUND: u32 = 0xC000_0225;
+
+/// User time of the threads that ran on each processor, as far as it was sampled. A sample goes
+/// to the processor the thread is on when it is taken.
+static USER_TIME_100NS: [AtomicU64; SYSTEM_PROCESSOR_CAPACITY] =
+    [const { AtomicU64::new(0) }; SYSTEM_PROCESSOR_CAPACITY];
+
+pub(crate) fn processor_time(processor: u8) -> Option<ProcessorTime> {
+    if u64::from(processor) >= SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire) {
+        return None;
+    }
+    let time = sel4_rt::sched_control_read_processor_time(
+        SLOT_SCHED_CONTROL + u64::from(processor),
+    ).ok()?;
+    Some(ProcessorTime {
+        idle_us: time.idle_us,
+        total_us: time.total_us,
+        user_100ns: USER_TIME_100NS.get(usize::from(processor))?.load(Ordering::Relaxed),
+    })
+}
+
+fn processor_times() -> impl Iterator<Item = ProcessorTime> {
+    (0..).map_while(processor_time)
+}
+
+pub(super) fn total_idle_time_100ns() -> u64 {
+    processor_times().map(ProcessorTime::idle_100ns).sum()
+}
 
 /// Where a query writes its records and their length.
 #[derive(Clone, Copy)]
@@ -22,6 +51,78 @@ struct Output {
 }
 
 impl ExecNtHandler {
+    /// Kernel and user time of a thread from its scheduler context. What is new of the user time
+    /// is its processor's too.
+    pub(super) fn sampled_thread_times(
+        &self,
+        runtime: HostedThreadRuntime,
+        tid: nt_process::ThreadId,
+    ) -> Option<(i64, i64)> {
+        let (kernel, user) = match Self::scheduler_runtime_100ns(runtime) {
+            Ok(times) => times,
+            Err(error) => {
+                Self::log_scheduler_runtime_read_failure(runtime, error);
+                return None;
+            }
+        };
+        let new = user - self.pm.thread(tid)?.user_time_100ns;
+        if let Ok(processor) = self.known_hosted_thread_physical_core(runtime) {
+            if let Some(total) = USER_TIME_100NS.get(usize::from(processor)) {
+                total.fetch_add(new.max(0) as u64, Ordering::Relaxed);
+            }
+        }
+        Some((kernel, user))
+    }
+
+    /// `SystemProcessorPerformanceInformation`.
+    pub(super) unsafe fn query_processor_performance(
+        &mut self,
+        buffer: u64,
+        length: usize,
+        return_length: u64,
+    ) -> u32 {
+        self.sample_scheduler_times_where(|_| true);
+        let count = performance_records(length, processor_times().count());
+        let _transient = crate::allocator::enter_transient();
+        let mut records = Vec::new();
+        for time in processor_times().take(count.unwrap_or(0)) {
+            records.extend_from_slice(&time.encode());
+        }
+        if return_length != 0 && !self.xas_write_u32(return_length, records.len() as u32) {
+            STATUS_ACCESS_VIOLATION
+        } else if count.is_none() {
+            STATUS_INFO_LENGTH_MISMATCH
+        } else if self.xas_try_write_buf(buffer, &records) {
+            0
+        } else {
+            STATUS_ACCESS_VIOLATION
+        }
+    }
+
+    /// `SystemProcessorIdleCycleTimeInformation` of the only group.
+    pub(super) unsafe fn query_idle_cycles(
+        &mut self,
+        buffer: u64,
+        length: usize,
+        return_length: u64,
+    ) -> u32 {
+        let frequency = platform_tsc_frequency_hz();
+        let _transient = crate::allocator::enter_transient();
+        let mut cycles = Vec::new();
+        for time in processor_times() {
+            cycles.extend_from_slice(&time.idle_cycles(frequency).to_le_bytes());
+        }
+        if return_length != 0 && !self.xas_write_u32(return_length, cycles.len() as u32) {
+            STATUS_ACCESS_VIOLATION
+        } else if length < cycles.len() {
+            STATUS_BUFFER_TOO_SMALL
+        } else if self.xas_try_write_buf(buffer, &cycles) {
+            0
+        } else {
+            STATUS_ACCESS_VIOLATION
+        }
+    }
+
     /// Copy all the records that `write` produces, or say how much they need.
     unsafe fn write_processor_records(
         &mut self,
@@ -114,6 +215,17 @@ impl ExecNtHandler {
                     STATUS_INFO_LENGTH_MISMATCH,
                     |processors, records| processors.write_relationships(relationship, None, records),
                 )
+            }
+            SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS => {
+                if input == 0 || input_length < 2 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                match self.capture_user::<2>(input) {
+                    Ok([0, 0]) => {}
+                    Ok(_) => return STATUS_INVALID_PARAMETER,
+                    Err(status) => return status,
+                }
+                self.query_idle_cycles(output.buffer, output.length, output.return_length)
             }
             SYSTEM_CPU_SET_INFORMATION_CLASS => {
                 if input == 0 || input_length < 8 {

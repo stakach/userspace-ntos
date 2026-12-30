@@ -25774,12 +25774,8 @@ impl ExecNtHandler {
             ) {
                 continue;
             }
-            let (kernel_time, user_time) = match Self::scheduler_runtime_100ns(runtime) {
-                Ok(times) => times,
-                Err(error) => {
-                    Self::log_scheduler_runtime_read_failure(runtime, error);
-                    continue;
-                }
+            let Some((kernel_time, user_time)) = self.sampled_thread_times(runtime, tid) else {
+                continue;
             };
             let actions = match self
                 .pm
@@ -25866,12 +25862,8 @@ impl ExecNtHandler {
             if !self.pm.thread(tid).is_some_and(|thread| wanted(thread.process_id)) {
                 continue;
             }
-            let (kernel_time, user_time) = match Self::scheduler_runtime_100ns(runtime) {
-                Ok(times) => times,
-                Err(error) => {
-                    Self::log_scheduler_runtime_read_failure(runtime, error);
-                    continue;
-                }
+            let Some((kernel_time, user_time)) = self.sampled_thread_times(runtime, tid) else {
+                continue;
             };
             if let Err(status) = self.pm.update_thread_cpu_times(tid, kernel_time, user_time) {
                 Self::log_scheduler_runtime_read_failure(runtime, status as u64);
@@ -34264,6 +34256,8 @@ impl ExecNtHandler {
                     SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
                     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, SYSTEM_NUMA_PROCESSOR_MAP_CLASS,
                     SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+                    SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS,
+                    SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS,
                     SYSTEM_PROCESS_INFORMATION_CLASS, SYSTEM_RANGE_START,
                 };
 
@@ -34326,6 +34320,12 @@ impl ExecNtHandler {
                     | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
                 {
                     return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS {
+                    return self.query_processor_performance(buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS {
+                    return self.query_idle_cycles(buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_NUMA_PROCESSOR_MAP_CLASS {
                     return self.query_numa_processor_map(buf, len, retlen_ptr);
@@ -34422,6 +34422,7 @@ impl ExecNtHandler {
                             self.process_commit.peak_total_bytes(),
                             SYSTEM_PHYSICAL_PAGES.load(Ordering::Relaxed)
                                 .saturating_add(service_sec_image::pagefile_work::total_pages()),
+                            processor_information::total_idle_time_100ns(),
                         )
                         .encode();
                         self.xas_try_write_buf(buf, &output)
