@@ -1,0 +1,8 @@
+[package]
+name = "nt-ndis-miniport"
+description = "Carries the NDIS 6 miniport structures between the memory of ndis.sys and of a miniport driver. no_std."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
