@@ -23,6 +23,12 @@ class ProgramsTests(unittest.TestCase):
         self.assertIn("readiness_poll_seconds", steps["process-list"])
         load_script(SCRIPT)
 
+    def test_the_pointer_leaves_the_console_before_its_text_is_read(self):
+        # The click that opened the console leaves the pointer in it, where it can cover a letter.
+        steps = json.loads(SCRIPT.read_text())["steps"]
+        first = next(step for step in steps if step["name"] == "tool-whoami")
+        self.assertGreater(first["actions"][0].get("move", [0])[0], 700)  # the console ends at 668
+
     def test_a_program_without_a_window_is_missed(self):
         names = ["calc.exe", "sol.exe"]
         self.assertTrue(contains_closed_programs(closed("calc.exe") + closed("sol. exe"), names))
