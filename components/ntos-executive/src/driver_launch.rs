@@ -566,6 +566,8 @@ pub(crate) mod win32k_device_pointers;
 pub(crate) mod hosted_add_device_rollback;
 #[path = "hosted_file_dispatch.rs"]
 mod hosted_file_dispatch;
+#[path = "hosted_request_caller.rs"]
+mod hosted_request_caller;
 
 pub(crate) unsafe fn trace_primary_wait_before_root_idle() {
     hosted_file_dispatch::trace_primary_wait_before_root_idle();
@@ -54045,6 +54047,7 @@ fn hosted_irp_dispatch_request(
 
 fn hosted_irp_explicit_transfer_dispatch(
     instance: usize,
+    caller: nt_process::native_handle::NativeHandleCaller,
     mut ctx: DispatchContext<'_>,
     irp: &IrpProjection,
 ) -> Result<hosted_backend_irp_operations::TraitDispatch, nt_status::NtStatus> {
@@ -54064,7 +54067,7 @@ fn hosted_irp_explicit_transfer_dispatch(
         return Ok(hosted_backend_irp_operations::dispatch(instance, irp, || Some(
             hosted_file_dispatch::execute_kept(
                 instance,
-                unsafe { crate::initial_system_driver_caller() },
+                caller,
                 irp,
                 &packet,
                 &mut ctx.system_buffer[..output_len],
@@ -54110,7 +54113,7 @@ fn hosted_irp_explicit_transfer_dispatch(
     Ok(hosted_backend_irp_operations::dispatch(instance, irp, || Some(
         hosted_file_dispatch::execute_kept(
             instance,
-            unsafe { crate::initial_system_driver_caller() },
+            caller,
             irp,
             &input,
             output,
@@ -54123,13 +54126,16 @@ impl DriverDispatchBackend for HostedDriverBackend {
         ctx: DispatchContext<'_>,
         irp: &IrpProjection,
     ) -> Result<DispatchOutcome, nt_status::NtStatus> {
-        if irp.requestor_tid != 0 {
-            return Err(nt_status::NtStatus::INVALID_HANDLE);
+        let caller = unsafe {
+            crate::service_sec_image::with_provider_process_manager(|pm| {
+                hosted_request_caller::of(pm, irp.requestor_tid)
+            })
         }
+        .map_err(|status| nt_status::NtStatus(status as i32))?;
         use hosted_backend_irp_operations::TraitDispatch;
         let result = if matches!(irp.parameters, IoParameters::Scsi(_))
             || ctx.has_nonbuffered_transfer() {
-            hosted_irp_explicit_transfer_dispatch(self.instance, ctx, irp)?
+            hosted_irp_explicit_transfer_dispatch(self.instance, caller, ctx, irp)?
         } else {
             // Legacy File transport supplies one combined bank, with separate output
             // following input for direct/Neither controls and EA/quota requests.
@@ -54145,7 +54151,7 @@ impl DriverDispatchBackend for HostedDriverBackend {
             hosted_backend_irp_operations::dispatch(instance, irp, || Some(
                 hosted_file_dispatch::execute_kept(
                     instance,
-                    unsafe { crate::initial_system_driver_caller() },
+                    caller,
                     irp,
                     &input,
                     &mut ctx.system_buffer[output_offset..output_end],
