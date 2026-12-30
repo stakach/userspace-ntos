@@ -4,11 +4,13 @@ use crate::{STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID
 
 pub const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 
+mod firmware_table;
 mod handle_list;
 mod machine_records;
 mod process_list;
 pub mod processor_times;
 mod records;
+pub use firmware_table::*;
 pub use handle_list::*;
 pub use machine_records::*;
 pub use process_list::*;
@@ -61,7 +63,8 @@ pub const fn supports_query_output(class: u32) -> bool {
         | SYSTEM_MODULE_INFORMATION_EX_CLASS | SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION_CLASS
         | SYSTEM_CODE_INTEGRITY_INFORMATION_CLASS | SYSTEM_PROCESSOR_BRAND_STRING_CLASS
         | SYSTEM_NATIVE_BASIC_INFORMATION_CLASS | SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX_CLASS
-        | SYSTEM_PROCESSOR_FEATURES_INFORMATION_CLASS)
+        | SYSTEM_PROCESSOR_FEATURES_INFORMATION_CLASS
+        | SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS)
 }
 
 #[cfg(test)]

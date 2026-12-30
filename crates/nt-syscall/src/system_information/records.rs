@@ -219,6 +219,7 @@ mod tests {
                     | crate::system_information::SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_PROCESS_ID_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_HANDLE_INFORMATION_CLASS
+                    | crate::system_information::SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS
                     | crate::system_information::SYSTEM_NUMA_PROCESSOR_MAP_CLASS
                     | crate::system_information::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS

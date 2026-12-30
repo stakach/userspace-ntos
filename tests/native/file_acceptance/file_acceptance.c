@@ -1792,6 +1792,20 @@ static void machine_record_case(void)
     status("machine-file-cache", NtQuerySystemInformation(21, record, 0x40, &used), SUCCESS);
     eq("machine-file-cache", "length", used, 0x40);
     eq("machine-file-cache", "pages", field(record, 0, 8) == field(record, 0x28, 8) * 0x1000, 1);
+    static unsigned char firmware[0x40000];
+    uint32_t *request = (uint32_t *)firmware, listed = 0, sum = 0;
+    request[0] = 0x41435049; request[1] = 0; /* 'ACPI', every signature */
+    status("machine-firmware-list", NtQuerySystemInformation(76, firmware, sizeof(firmware), &used), SUCCESS);
+    for (uint32_t i = 16; i < used; i += 4) listed += field(firmware, i, 4) == 0x50434146; /* FACP */
+    eq("machine-firmware-list", "fadt", listed, 1);
+    request[1] = 1; request[2] = 0x50434146; request[3] = 0;
+    status("machine-firmware-short", NtQuerySystemInformation(76, firmware, 16, &used), (NTSTATUS)0xc0000023u);
+    status("machine-firmware", NtQuerySystemInformation(76, firmware, sizeof(firmware), &used), SUCCESS);
+    for (uint32_t i = 16; i < used; ++i) sum += firmware[i];
+    eq("machine-firmware", "length", used - 16 == field(firmware, 20, 4) && request[3] == used - 16, 1);
+    eq("machine-firmware", "checksum", sum & 0xff, 0);
+    request[2] = 0x454e4f4e; /* NONE */
+    status("machine-firmware-absent", NtQuerySystemInformation(76, firmware, sizeof(firmware), 0), (NTSTATUS)0xc0000225u);
     status("machine-alignment", NtQuerySystemInformation(58, record, 4, 0), SUCCESS);
     eq("machine-alignment", "bytes", field(record, 0, 4), 64);
 

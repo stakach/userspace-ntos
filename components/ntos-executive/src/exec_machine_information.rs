@@ -6,6 +6,7 @@ use nt_syscall::system_information as records;
 use records::SystemInformationKind as Kind;
 
 const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 
 /// The bytes of the three brand leaves, as the processor gives them.
 pub(super) fn processor_brand() -> Option<[u8; 48]> {
@@ -49,6 +50,33 @@ fn dynamic_time_zone(
 }
 
 impl ExecNtHandler {
+    /// `SystemFirmwareTableInformation`: the request is at the start of the output buffer.
+    pub(super) unsafe fn query_firmware_table(
+        &mut self,
+        buffer: u64,
+        length: usize,
+        return_length: u64,
+    ) -> u32 {
+        const HEADER: usize = records::FIRMWARE_TABLE_HEADER_SIZE;
+        let request = if length < HEADER {
+            [0; HEADER]
+        } else {
+            match self.capture_user::<HEADER>(buffer) {
+                Ok(request) => request,
+                Err(status) => return status,
+            }
+        };
+        let _transient = crate::allocator::enter_transient();
+        let tables = crate::firmware_tables().iter().map(alloc::vec::Vec::as_slice);
+        let answer = records::query_firmware_table(&request, length, tables);
+        if (!answer.output.is_empty() && !self.xas_try_write_buf(buffer, &answer.output))
+            || (return_length != 0 && !self.xas_write_u32(return_length, answer.return_length))
+        {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        answer.status
+    }
+
     pub(super) fn machine_record(&self, kind: Kind) -> Result<alloc::vec::Vec<u8>, u32> {
         Ok(match kind {
             Kind::SharedDataAlignment => records::SHARED_DATA_ALIGNMENT.to_le_bytes().to_vec(),

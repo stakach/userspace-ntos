@@ -34323,6 +34323,7 @@ impl ExecNtHandler {
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
                     SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
                     SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS, SYSTEM_HANDLE_INFORMATION_CLASS,
+                    SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS,
                     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, SYSTEM_NUMA_PROCESSOR_MAP_CLASS,
                     SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
                     SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS,
@@ -34418,6 +34419,9 @@ impl ExecNtHandler {
                 }
                 if class == SYSTEM_NUMA_PROCESSOR_MAP_CLASS {
                     return self.query_numa_processor_map(buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS {
+                    return self.query_firmware_table(buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS {
                     return self.query_logical_processors(buf, len, retlen_ptr);

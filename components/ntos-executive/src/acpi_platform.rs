@@ -98,6 +98,13 @@ pub(crate) fn loader_firmware_memory_map(
 /// The FADT's reset register and the value that restarts the machine.
 static mut PLATFORM_RESET: Option<(nt_acpi::RegisterBlock, u8)> = None;
 
+/// The checksum-validated ACPI tables: the root table, those it names, then the DSDT.
+static mut FIRMWARE_TABLES: Vec<Vec<u8>> = Vec::new();
+
+pub(crate) fn firmware_tables() -> &'static [Vec<u8>] {
+    unsafe { &*core::ptr::addr_of!(FIRMWARE_TABLES) }
+}
+
 /// Restart the machine. Returns only when that did not work.
 pub(crate) unsafe fn reset_machine() -> nt_status::NtStatus {
     let Some((register, value)) = PLATFORM_RESET else {
@@ -925,6 +932,14 @@ unsafe fn discover_acpi_platform_authority_inner(
     {
         return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     }
+    let mut tables = Vec::new();
+    for table in core::iter::once(&discovery.root).chain(&discovery.tables) {
+        tables.push(
+            nt_acpi::PhysicalMemoryReader::read(&mut reader, table.address, table.length as usize)
+                .map_err(|_| reader.failure.unwrap_or(nt_status::NtStatus::UNSUCCESSFUL))?,
+        );
+    }
+    FIRMWARE_TABLES = tables;
     let regions = core::mem::take(&mut reader.regions);
     drop(reader);
 
