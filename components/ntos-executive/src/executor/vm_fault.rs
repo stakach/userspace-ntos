@@ -18,6 +18,8 @@ pub(super) unsafe fn vm_fault(
     lp: &mut LoopState<'_>,
     ev: &Event,
 ) -> ControlFlow<Turn, core::convert::Infallible> {
+    use crate::user_fault_census::{answered, FaultedPage};
+    let started = core::arch::x86_64::_rdtsc();
     let mut nt_handler = &mut *lp.handler;
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
@@ -490,6 +492,7 @@ pub(super) unsafe fn vm_fault(
     ) {
         Ok(Some(())) => {
             note_boot_progress(BootProgress::PageMappingPublished);
+            answered(FaultedPage::Private, started);
             lp.exit.faults += 1;
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
@@ -551,6 +554,7 @@ pub(super) unsafe fn vm_fault(
     ) {
         Ok(Some(())) => {
             note_boot_progress(BootProgress::PageMappingPublished);
+            answered(FaultedPage::Image, started);
             lp.exit.faults += 1;
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
@@ -594,6 +598,7 @@ pub(super) unsafe fn vm_fault(
     ) {
         Ok(GenericSectionFaultResult::Mapped) => {
             note_boot_progress(BootProgress::PageMappingPublished);
+            answered(FaultedPage::Section, started);
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;

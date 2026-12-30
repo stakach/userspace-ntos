@@ -434,6 +434,9 @@ pub(crate) unsafe fn service_native_image_page_residency(
     let mut stage = "borrow";
     let admission = service_page_residency(handler, view, page, access, observation,
         ImageCopyMode::Direct, &mut stage);
+    if admission.is_ok() && observation == ImageFaultObservation::NotPresent {
+        crate::user_fault_census::neighbours_mapped(map_ready_neighbours(handler, view, page));
+    }
     let result = admission.map(|_| ());
     if let Err(status) = result {
         if observation != ImageFaultObservation::CopyAccess {
@@ -441,6 +444,48 @@ pub(crate) unsafe fn service_native_image_page_residency(
         }
     }
     result
+}
+
+/// Map the pages around an answered fault that need no read, so that they do not fault too.
+/// Nobody asked for them: the first one that cannot be mapped ends it.
+unsafe fn map_ready_neighbours(
+    handler: &mut ExecNtHandler,
+    view: NativeImageViewDescriptor,
+    fault: u64,
+) -> u64 {
+    let Ok(_borrow) = Borrow::acquire() else { return 0; };
+    // With a hard limit every page takes the place of one that was used.
+    if (&*core::ptr::addr_of!(PROCESS_WORKING_SETS)).limits(view.pi as u64)
+        .is_some_and(|limits| limits.hard_limit)
+    {
+        return 0;
+    }
+    let Some(region) = process_committed_mapping_basic_information(view.pi as u64, fault)
+        .filter(|region| region.allocation_base == view.base)
+    else { return 0; };
+    let mut mapped = 0;
+    for page in nt_address_space::image_fault_cluster::image_fault_cluster(fault, &region)
+        .step_by(nt_address_space::PAGE_SIZE as usize)
+    {
+        let resident = (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY))
+            .get(view.pi as u64, page).is_some();
+        // A page in a paging file is this process's own copy.
+        if resident || (&*core::ptr::addr_of!(PROCESS_PAGEFILE))
+            .lifetime(view.pi as u64, page).is_some()
+        {
+            continue;
+        }
+        let source = view.section_offset.checked_add(page - view.base)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .and_then(|rva| ready_source_frame(view.view.area(), rva).ok());
+        let Some(source) = source else { continue; };
+        let target = ViewPage { view, page, protection: region.protect };
+        if install_view_page(handler, target, source, &mut "neighbour").is_err() {
+            break;
+        }
+        mapped += 1;
+    }
+    mapped
 }
 
 /// Copy admission may map a ready image page, but must hand an unready routed source to an

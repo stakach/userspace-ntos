@@ -6937,6 +6937,7 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
     }
 
     unsafe { driver_launch::print_i8042_input_census() };
+    user_fault_census::print();
     print_str(b"[census] periodic #");
     print_u64(n);
     print_str(b" t_ms=");
@@ -14188,6 +14189,7 @@ mod hosted_private_page_installation;
 mod hosted_private_allocation_prefix;
 mod native_image_residency;
 mod transition_page_restoration;
+mod user_fault_census;
 mod user_image_paging;
 mod frame_recycle;
 mod client_frame_cleanup;
