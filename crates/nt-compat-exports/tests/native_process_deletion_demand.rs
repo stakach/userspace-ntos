@@ -45,6 +45,35 @@ fn each_retirement_input_drives_the_drain() {
 }
 
 #[test]
+fn a_waiting_candidate_does_not_search_for_new_work() {
+    let mut demand = ProcessDeletionDemand::new();
+    let mut searches = |epoch, candidates, retained| {
+        let pass = demand.begin(epoch, candidates).unwrap();
+        let searches = pass.searches();
+        demand.finish(pass, retained);
+        searches
+    };
+    assert!(searches(1, true, false), "nothing has been looked at yet");
+    // The exited process still has an owner. Only its own row is tried again.
+    assert!(!searches(1, true, false));
+    assert!(searches(2, true, true), "another process became signaled");
+    assert!(searches(2, true, false), "its work was not finished");
+    assert!(!searches(2, true, false));
+    demand.mark();
+    assert!(demand.begin(2, true).unwrap().searches(), "a failed spawn was retained");
+}
+
+#[test]
+fn a_pass_for_candidates_keeps_what_a_search_left() {
+    let mut demand = ProcessDeletionDemand::new();
+    assert!(boundary(&mut demand, 1, true, false));
+    let pass = demand.begin(1, true).unwrap();
+    demand.mark();
+    demand.finish(pass, false);
+    assert!(demand.begin(1, false).unwrap().searches());
+}
+
+#[test]
 fn unfinished_work_keeps_being_retried() {
     let mut demand = ProcessDeletionDemand::new();
     assert!(boundary(&mut demand, 1, false, true), "a deletion that could not complete yet");

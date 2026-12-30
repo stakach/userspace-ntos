@@ -21311,9 +21311,45 @@ impl ExecNtHandler {
             self.ps_object_retirements.print_census_changes();
             return 0;
         };
+        let _durable = allocator::enter_durable();
+        let (mut deleted, retained) = if pass.searches() {
+            self.search_process_deletion_work()
+        } else {
+            (0, false)
+        };
+        let mut candidates = Vec::new();
+        if candidates.try_reserve(self.process_deletion_candidates.live_len()).is_err() {
+            self.process_deletion_demand.finish(pass, true);
+            return deleted;
+        }
+        candidates.extend(self.process_deletion_candidates.iter());
+        for candidate in candidates {
+            let queued = |handler: &Self| handler.process_deletion_candidates.get_exact(
+                candidate.pi, candidate.pid, candidate.generation,
+            ).is_some();
+            if !queued(self) {
+                continue;
+            }
+            if self.try_delete_hosted_process_object(candidate.pid)
+                == HostedProcessDeletionOutcome::Complete
+            {
+                deleted += 1;
+            } else if !queued(self) {
+                // It lost its row and is not deleted: the next boundary has to find it.
+                self.process_deletion_demand.mark();
+            }
+        }
+        // Live candidates drive the next boundary through their own count.
+        self.process_deletion_demand.finish(pass, retained);
+        self.ps_object_retirements.print_census_changes();
+        deleted
+    }
+
+    /// Look at every process and thread for retirement work nobody queued. Returns how many
+    /// processes were deleted, and whether work is left that the next boundary has to find again.
+    fn search_process_deletion_work(&mut self) -> (usize, bool) {
         let mut retained = self.drain_failed_thread_constructions();
         let mut deleted = 0usize;
-        let _durable = allocator::enter_durable();
         // A final process-handle close may have recorded abandonment before an exit-notify or
         // file-rundown preflight could finish. Retry only that recorded exact PID, never an
         // unstarted process that has not yet published its first handle.
@@ -21352,26 +21388,7 @@ impl ExecNtHandler {
                 }
             }
         }
-        let mut candidates = Vec::new();
-        if candidates.try_reserve(self.process_deletion_candidates.live_len()).is_err() {
-            self.process_deletion_demand.finish(pass, true);
-            return deleted;
-        }
-        candidates.extend(self.process_deletion_candidates.iter());
-        for candidate in candidates {
-            if self.process_deletion_candidates.get_exact(
-                candidate.pi, candidate.pid, candidate.generation,
-            ).is_some()
-                && self.try_delete_hosted_process_object(candidate.pid)
-                    == HostedProcessDeletionOutcome::Complete
-            {
-                deleted += 1;
-            }
-        }
-        // Live candidates drive the next boundary through their own count.
-        self.process_deletion_demand.finish(pass, retained);
-        self.ps_object_retirements.print_census_changes();
-        deleted
+        (deleted, retained)
     }
 
     /// Returns whether a failed construction is still waiting to be retired.
