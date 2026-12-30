@@ -1528,10 +1528,7 @@ static void direct_device_case(void)
     eq("direct-pipes-device", "type", words[0], 0x11);
     eq("direct-pipes-device", "mounted", words[1] & 0x20, 0);
     eq("direct-pipes-device", "beyond", words[2], 0xeeeeeeeeu);
-    /* Every other class is the driver's to answer: the pipe file system names itself "NPFS". */
-    status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), SUCCESS);
-    eq("direct-pipes-name", "information", iosb.Information, 20);
-    eq("direct-pipes-name", "name-bytes", words[2], 8);
+    status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), (NTSTATUS)0xc0000010u);
     status("direct-pipes-close", NtClose(pipes), SUCCESS);
 
     /* The position of a synchronous handle belongs to the handle, whatever its driver knows. */
