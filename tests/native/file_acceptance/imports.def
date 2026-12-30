@@ -86,3 +86,4 @@ EXPORTS
     RtlCreateProcessParameters
     RtlDestroyProcessParameters
     RtlCreateUserProcess
+    NtInitializeRegistry
