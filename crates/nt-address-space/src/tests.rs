@@ -688,6 +688,7 @@ fn fixed_vm_map_keeps_mapped_views_out_of_private_commitment() {
         .unwrap();
 
     assert_eq!(map.committed_bytes(), 0x5000);
+    assert!(map.virtual_bytes() >= map.committed_bytes());
     assert_eq!(map.private_committed_bytes(), 0x2000);
     assert_eq!(
         map.query_basic(mapped.base, 0x20_0000).unwrap().type_,

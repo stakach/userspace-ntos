@@ -154,6 +154,9 @@ pub(crate) mod initial_thread_creation;
 #[path = "exec_file_flush.rs"]
 mod file_flush;
 
+#[path = "exec_process_list.rs"]
+mod process_list;
+
 #[path = "exec_device_open.rs"]
 mod exec_device_open;
 #[path = "exec_file_security.rs"]
@@ -15409,23 +15412,6 @@ impl ExecNtHandler {
         }
     }
 
-    fn process_virtual_footprint(&self, pid: nt_process::ProcessId) -> u64 {
-        if self.pm_pid_for_pi(self.pi) == Some(pid) {
-            if let Some(ctx) = self.loop_ctx {
-                return ctx.img_end.saturating_sub(ctx.img_base).max(0x1000);
-            }
-        }
-        let section = self
-            .pm
-            .process(pid)
-            .and_then(|process| process.image_section)
-            .and_then(|section| self.pm.image_section(section));
-        section
-            .map(|section| section.size_of_image() as u64)
-            .unwrap_or(0x1000)
-            .max(0x1000)
-    }
-
     unsafe fn current_process_image_information(&self) -> Option<[u8; 0x40]> {
         let ctx = self.loop_ctx?;
         let pe = ctx.main_image()?;
@@ -15618,18 +15604,7 @@ impl ExecNtHandler {
                     handle,
                     nt_process::PROCESS_QUERY_INFORMATION,
                 )?;
-                let virtual_size = self.process_virtual_footprint(pid);
-                let working_set = virtual_size.max(0x4000);
-                put_u64(&mut output, 0x00, virtual_size);
-                put_u64(&mut output, 0x08, virtual_size);
-                put_u32(&mut output, 0x10, 0);
-                put_u64(&mut output, 0x18, working_set);
-                put_u64(&mut output, 0x20, working_set);
-                put_u64(&mut output, 0x48, virtual_size);
-                put_u64(&mut output, 0x50, virtual_size);
-                if information_length == 0x60 {
-                    put_u64(&mut output, 0x58, virtual_size);
-                }
+                output.copy_from_slice(&self.process_vm_counters(pid).encode());
                 information_length
             }
             4 => {
@@ -25855,6 +25830,13 @@ impl ExecNtHandler {
     /// Preserve the final scheduler snapshot during teardown without firing a
     /// second policy action for an object that is already terminating.
     fn sample_hosted_process_scheduler_times(&mut self, pid: nt_process::ProcessId) {
+        self.sample_scheduler_times_where(|owner| owner == pid);
+    }
+
+    fn sample_scheduler_times_where(
+        &mut self,
+        wanted: impl Fn(nt_process::ProcessId) -> bool,
+    ) {
         let records = self.thread_runtime.record_count();
         for index in 0..records {
             let Some(runtime) = self.thread_runtime.executable_by_index(index) else {
@@ -25863,7 +25845,7 @@ impl ExecNtHandler {
             let Ok(tid) = nt_process::ThreadId::try_from(runtime.tid) else {
                 continue;
             };
-            if self.pm.thread(tid).map(|thread| thread.process_id) != Some(pid) {
+            if !self.pm.thread(tid).is_some_and(|thread| wanted(thread.process_id)) {
                 continue;
             }
             let (kernel_time, user_time) = match Self::scheduler_runtime_100ns(runtime) {
@@ -34240,7 +34222,9 @@ impl ExecNtHandler {
                     SystemKernelDebuggerInformation, SystemPerformanceInformation,
                     SystemTimeAdjustmentInformation, SystemTimeOfDayInformation,
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
-                    SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_RANGE_START,
+                    SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
+                    SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
+                    SYSTEM_PROCESS_INFORMATION_CLASS, SYSTEM_RANGE_START,
                 };
 
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -34296,6 +34280,15 @@ impl ExecNtHandler {
                         return STATUS_ACCESS_VIOLATION;
                     }
                     return status;
+                }
+
+                if matches!(class, SYSTEM_PROCESS_INFORMATION_CLASS
+                    | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
+                {
+                    return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_PROCESS_ID_INFORMATION_CLASS {
+                    return self.query_process_id_name(buf, len, retlen_ptr);
                 }
 
                 if class == SYSTEM_PAGE_FILE_INFORMATION_CLASS {

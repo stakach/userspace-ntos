@@ -88,3 +88,4 @@ EXPORTS
     RtlDestroyProcessParameters
     RtlCreateUserProcess
     NtInitializeRegistry
+    NtQuerySystemInformation
