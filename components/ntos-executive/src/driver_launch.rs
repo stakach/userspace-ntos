@@ -662,6 +662,10 @@ mod hosted_reverse_class_alias;
 mod hosted_reverse_class_projection;
 #[path = "hosted_upper_filter_add_device.rs"]
 mod hosted_upper_filter_add_device;
+#[path = "hosted_stack_device_copy.rs"]
+mod hosted_stack_device_copy;
+#[path = "hosted_driver_ndis_device.rs"]
+mod hosted_driver_ndis_device;
 #[path = "hosted_pnp_provider.rs"]
 mod hosted_pnp_provider;
 pub(crate) use hosted_pnp_provider::pnp_library_busy;
@@ -7096,6 +7100,10 @@ const HOSTED_DEVICE_OP_START_NEXT_PACKET: u64 = 25;
 const HOSTED_DEVICE_OP_START_NEXT_PACKET_CALLBACK_RETURNED: u64 = 26;
 const HOSTED_DEVICE_OP_REGISTER_DRIVER_REINIT: u64 = 27;
 const HOSTED_DEVICE_OP_CLAIM_DRIVER_OBJECT: u64 = 42;
+/// Name a device of a stack the driver has a device in on the argument page.
+const HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE: u64 = 47;
+/// Accept the driver's own copy of such a device.
+const HOSTED_DEVICE_OP_BIND_STACK_DEVICE: u64 = 48;
 /// CREATE with the new device's security staged on the argument page.
 const HOSTED_DEVICE_OP_CREATE_SECURE: u64 = 43;
 const HOSTED_DEVICE_OP_REGISTER_BOOT_DRIVER_REINIT: u64 = 39;
@@ -10923,6 +10931,15 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         Ok(status) => status,
                         Err(status) => entry.refuse(status),
                     };
+                }
+                if major == IRP_MJ_PNP
+                    && forwarded_minor == nt_pnp_abi::IRP_MN_QUERY_INTERFACE as u64
+                {
+                    if let Some(status) = hosted_bus_interface::try_query_interface(
+                        device, irp, next, previous_location,
+                    ) {
+                        return status;
+                    }
                 }
                 if is_lower_pnp_control(major, next) {
                     if let Ok(status) =
@@ -28358,13 +28375,12 @@ unsafe fn complete_provider_ndis_device_properties(
     while index < state.ndis_device_property_output_count {
         let output = state.ndis_device_property_outputs[index];
         let provider_value = read_unaligned(output.provider_exec_va as *const u64);
+        // The driver turns the device's identity into its own pointer: `hosted_driver_ndis_device`.
         let value = match output.kind {
-            NDIS_DEVICE_PROPERTY_PDO => binding.map(|slot| slot.pdo_object).unwrap_or(0),
-            NDIS_DEVICE_PROPERTY_FDO => binding
-                .map(|slot| slot.device_object)
-                .filter(|value| *value != 0)
-                .unwrap_or(0),
-            NDIS_DEVICE_PROPERTY_NEXT => binding.map(|slot| slot.pdo_object).unwrap_or(0),
+            NDIS_DEVICE_PROPERTY_PDO | NDIS_DEVICE_PROPERTY_NEXT => {
+                binding.map_or(0, |slot| slot.pdo_device_id)
+            }
+            NDIS_DEVICE_PROPERTY_FDO => binding.map_or(0, |slot| slot.device_id),
             NDIS_DEVICE_PROPERTY_ALLOCATED_RESOURCES
             | NDIS_DEVICE_PROPERTY_TRANSLATED_RESOURCES => 0,
             _ => 0,
@@ -40272,7 +40288,9 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
                 if let Some(mut plan) =
                     lookup_hosted_provider_singleton_export_plan(request.dll, request.name)
                 {
-                    if let Some(gate) = hosted_driver_receive::gate(request.dll, request.name) {
+                    if let Some(gate) = hosted_driver_receive::gate(request.dll, request.name)
+                        .or_else(|| hosted_driver_ndis_device::gate(request.dll, request.name))
+                    {
                         plan.export_call_gate = gate;
                     }
                     let Some(writer) = self.thunks.as_mut() else {
@@ -64708,6 +64726,8 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_REFERENCE_BY_POINTER
             | HOSTED_DEVICE_OP_DEREFERENCE_POINTER
             | HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE
+            | HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE
+            | HOSTED_DEVICE_OP_BIND_STACK_DEVICE
             | HOSTED_DEVICE_OP_ATTACH_SAFE
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
@@ -64845,6 +64865,12 @@ pub(crate) fn service_hosted_device(
             return (status.raw(), 0, 0, 0);
         }
     }
+    if op == HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE || op == HOSTED_DEVICE_OP_BIND_STACK_DEVICE {
+        let status = unsafe {
+            hosted_stack_device_copy::service(ch, op, pdo_object, arg2, arg3, active_reply_cap)
+        };
+        return (status, 0, 0, 0);
+    }
     if op == HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE {
         let position = nt_io_manager::HostedStackPosition::from_raw(arg2);
         let Some(position) = position.filter(|_| arg3 == 0) else {
@@ -64852,7 +64878,7 @@ pub(crate) fn service_hosted_device(
                 STATUS_INVALID_PARAMETER as u32, b"reserved-arguments");
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
         };
-        let (_, inst, _) = match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
+        let (_, inst, device) = match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
             Ok(identity) => identity,
             Err(status) => {
                 trace_hosted_pointer_service(op, pdo_object, None, None,
@@ -64865,6 +64891,12 @@ pub(crate) fn service_hosted_device(
             cookie: inst.hosted_domain_cookie,
         };
         let input = io_manager_mut().hosted_device_pointer_registration(domain, pdo_object);
+        // Another driver's device that this one has no copy of yet: name it, so that it makes one.
+        if let Ok(Some(found)) = io_manager_mut().stack_device(device, position) {
+            if io_manager_mut().hosted_device_address_by_identity(domain, found).is_none() {
+                return (STATUS_OBJECT_NAME_NOT_FOUND, 0, found.raw(), 0);
+            }
+        }
         return match io_manager_mut().reference_hosted_stack_device(domain, pdo_object, position) {
             Ok(None) => (STATUS_SUCCESS, 0, 0, 0),
             Ok(Some(top)) => {
