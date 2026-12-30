@@ -2236,6 +2236,28 @@ impl HostedIrqRootSession {
         }
     }
 
+    /// The device of the callback that runs in this lane, for a DPC that it queues or a timer
+    /// that it sets.
+    unsafe fn device_for_new_dpc(
+        &self,
+        lane_index: usize,
+        lane: HostedIrqLaneView,
+        command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> Result<Option<HostedDpcResourceIdentity>, nt_status::NtStatus> {
+        if self.has_dpc_dispatch_grant(lane, command.grant) {
+            return Ok(self.dpc_resource);
+        }
+        if lane_has_connection_grant(lane, command.grant) {
+            let connection = connection_for_service(lane, command)?;
+            return hosted_dpc_resource_for_binding(connection.binding, lane.projection_instance)
+                .map(Some)
+                .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+        }
+        // A library called this driver about one of its devices.
+        Ok(self.lanes[lane_index].bank
+            .and_then(|binding| hosted_dpc_resource_for_binding(binding, lane.projection_instance)))
+    }
+
     unsafe fn queue_dpc_service(
         &mut self,
         lane_index: usize,
@@ -2257,20 +2279,9 @@ impl HostedIrqRootSession {
         if !root_dpc_grant && !lane_has_service_grant(lane, command.grant) {
             return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
         }
-        let resource = if root_dpc_grant {
-            self.dpc_resource
-        } else if lane_has_connection_grant(lane, command.grant) {
-            let connection = match connection_for_service(lane, command) {
-                Ok(connection) => connection,
-                Err(status) => return fatal_service_result(status.raw()),
-            };
-            match hosted_dpc_resource_for_binding(connection.binding) {
-                Some(resource) => Some(resource),
-                None => return fatal_service_result(nt_status::NtStatus::DEVICE_NOT_CONNECTED.raw()),
-            }
-        } else {
-            // A provider dependency grant carries no local device registration.
-            None
+        let resource = match self.device_for_new_dpc(lane_index, lane, command) {
+            Ok(resource) => resource,
+            Err(status) => return fatal_service_result(status.raw()),
         };
         let instance_index = lane.projection_instance;
         let queue = match queue_hosted_driver_dpc(
@@ -3514,6 +3525,7 @@ impl HostedIrqRootSession {
         if !root_dpc_grant && !lane_has_service_grant(lane, command.grant) {
             return fatal_service_result(STATUS_INVALID_DEVICE_REQUEST);
         }
+        let device = self.device_for_new_dpc(lane_index, lane, command).ok().flatten();
         let previous = service_hosted_irq_lane_timer(
             lane.projection_instance,
             lane.identity.domain_id,
@@ -3523,6 +3535,7 @@ impl HostedIrqRootSession {
             command.arguments[1] as i64,
             command.arguments[2] as u32,
             command.arguments[3],
+            device,
         );
         match previous {
             Ok(previous) => service_result(STATUS_SUCCESS, Some(previous as u64)),

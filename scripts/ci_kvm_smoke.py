@@ -1024,7 +1024,7 @@ def network_capture_arguments(path):
 
 
 # Cards that the guest has a driver for: NDIS 6, NDIS 5 with DMA, NDIS 5 with port transfers.
-SECOND_CARDS = ("e1000e", "pcnet", "ne2k_pci")
+SECOND_CARDS = ("e1000e", "pcnet", "ne2k_pci", "virtio-net-pci")
 
 
 def second_card_arguments(card, path):

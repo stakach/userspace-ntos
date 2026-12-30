@@ -114,7 +114,10 @@ unsafe fn apply_hosted_driver_ke_cancel_timer(_: usize, _: u64) -> u8 {
     MUTATIONS.fetch_add(1, Ordering::Relaxed);
     0 // A valid inactive timer is a successful false result.
 }
-unsafe fn apply_hosted_driver_ke_set_timer(_: usize, _: u64, _: u64, _: i64, _: u32, _: u64) -> u8 {
+#[derive(Clone, Copy, Debug, PartialEq)] struct HostedDpcResourceIdentity(u64);
+unsafe fn apply_hosted_driver_ke_set_timer(_: usize, _: u64, _: u64, _: i64, _: u32, _: u64,
+    device: Option<HostedDpcResourceIdentity>) -> u8 {
+    assert_eq!(device, Some(HostedDpcResourceIdentity(9)));
     MUTATIONS.fetch_add(1, Ordering::Relaxed);
     1
 }
@@ -126,14 +129,15 @@ fn rejects_invalid_lane_or_object_but_preserves_valid_inactive_cancel() {
     unsafe { TIMER[0] = TIMER_NOTIFICATION_OBJECT; }
     let cancel = nt_hosted_runtime::HostedIrqServiceKind::TimerCancel;
     let set = nt_hosted_runtime::HostedIrqServiceKind::TimerSet;
-    let call = |kind, dpc| unsafe { service_hosted_irq_lane_timer(3, 7, 11, kind, 0x1000, -10, 0, dpc) }.observed();
+    let call = |kind, dpc| unsafe { service_hosted_irq_lane_timer(3, 7, 11, kind, 0x1000, -10, 0, dpc,
+        Some(HostedDpcResourceIdentity(9))) }.observed();
     assert_eq!(call(cancel, 0), Ok(0));
     assert_eq!(MUTATIONS.load(Ordering::Relaxed), 1);
 
     INSTANCE_LIVE.store(false, Ordering::Relaxed);
     assert!(call(cancel, 0).is_err(), "retired instance must be an error, not inactive");
     INSTANCE_LIVE.store(true, Ordering::Relaxed);
-    assert!(unsafe { service_hosted_irq_lane_timer(3, 7, 12, cancel, 0x1000, -10, 0, 0) }.observed().is_err(),
+    assert!(unsafe { service_hosted_irq_lane_timer(3, 7, 12, cancel, 0x1000, -10, 0, 0, None) }.observed().is_err(),
         "wrong domain cookie must be an error");
     TIMER_MAPPED.store(false, Ordering::Relaxed);
     assert!(call(cancel, 0).is_err(), "unmapped 0x40 KTIMER must be an error");
