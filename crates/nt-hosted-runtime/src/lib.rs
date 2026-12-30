@@ -1127,9 +1127,6 @@ pub enum HostedProviderArgumentMarshal {
         element_size: u8,
         count_width: u8,
     },
-    CallerInOwnedAllocation {
-        length_arg: u8,
-    },
     CallerOutBuffer {
         length_arg: u8,
     },
@@ -1179,9 +1176,6 @@ pub enum HostedProviderArgumentMarshal {
     CallerOutHandle,
     CallerOutU8,
     CallerOutPointer,
-    CallerOutPointerFromLength {
-        length_arg: u8,
-    },
     CallerOutIoPortRange {
         initial_port_arg: u8,
         length_arg: u8,
@@ -1499,9 +1493,6 @@ pub fn hosted_provider_export_marshal_policy(
     }
 
     match export_name {
-        "NdisAllocateMemoryWithTag" => {
-            export_policy(&[CallerOutPointerFromLength { length_arg: 1 }, Scalar, Scalar])
-        }
         "NdisMInitializeScatterGatherDma" => export_policy_with_side_effect(
             &[ProviderHandle, Scalar, Scalar],
             HostedProviderExportSideEffect::NdisScatterGatherDmaInitialization,
@@ -1660,9 +1651,6 @@ pub fn hosted_provider_export_marshal_policy(
             CallerOutPhysicalAddress,
         ]),
         "NDIS_BUFFER_TO_SPAN_PAGES" => export_policy(&[CallerInNdisBuffer]),
-        "NdisFreeMemory" => {
-            void_export_policy(&[CallerInOwnedAllocation { length_arg: 1 }, Scalar, Scalar])
-        }
         "NdisTransferData" => void_export_policy(&[
             CallerOutStatus,
             ProviderHandle,
@@ -2344,7 +2332,6 @@ mod tests {
         assert!(!hosted_provider_has_export_marshal_policies("tcpip.sys"));
 
         for export in [
-            "NdisAllocateMemoryWithTag",
             "NdisMInitializeScatterGatherDma",
             "NdisInitializeWrapper",
             "NdisMRegisterMiniport",
@@ -2377,7 +2364,6 @@ mod tests {
             "NdisMRegisterIoPortRange",
             "NdisMUnmapIoSpace",
             "NdisMAllocateSharedMemory",
-            "NdisFreeMemory",
         ] {
             let policy = hosted_provider_export_marshal_policy("NDIS.SYS", export)
                 .unwrap_or_else(|| panic!("missing policy for {}", export));
@@ -2464,31 +2450,6 @@ mod tests {
         );
         assert!(hosted_provider_export_marshal_policy("ndis.sys", "NdisMissing").is_none());
         assert!(hosted_provider_export_marshal_policy("tcpip.sys", "NdisOpenAdapter").is_none());
-    }
-
-    #[test]
-    fn ndis_allocate_memory_policy_returns_caller_owned_pointer_from_length() {
-        let policy =
-            hosted_provider_export_marshal_policy("ndis.sys", "NdisAllocateMemoryWithTag").unwrap();
-        assert_eq!(policy.argument_count, 3);
-        assert_eq!(
-            policy.args[0],
-            HostedProviderArgumentMarshal::CallerOutPointerFromLength { length_arg: 1 }
-        );
-        assert_eq!(policy.args[1], HostedProviderArgumentMarshal::Scalar);
-        assert_eq!(policy.args[2], HostedProviderArgumentMarshal::Scalar);
-    }
-
-    #[test]
-    fn ndis_free_memory_policy_requires_owned_allocation() {
-        let policy = hosted_provider_export_marshal_policy("ndis.sys", "NdisFreeMemory").unwrap();
-        assert_eq!(policy.argument_count, 3);
-        assert_eq!(
-            policy.args[0],
-            HostedProviderArgumentMarshal::CallerInOwnedAllocation { length_arg: 1 }
-        );
-        assert_eq!(policy.args[1], HostedProviderArgumentMarshal::Scalar);
-        assert_eq!(policy.args[2], HostedProviderArgumentMarshal::Scalar);
     }
 
     #[test]
@@ -2992,7 +2953,6 @@ mod tests {
             "NdisMSetInformationComplete",
             "NdisMResetComplete",
             "NdisTerminateWrapper",
-            "NdisFreeMemory",
             "NdisTransferData",
             "NdisSend",
             "NdisMSendComplete",

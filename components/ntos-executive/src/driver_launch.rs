@@ -82,6 +82,8 @@ mod hosted_wmi;
 mod hosted_wmi_reginfo;
 #[path = "hosted_wmi_event.rs"]
 mod hosted_wmi_event;
+#[path = "hosted_driver_ndis_memory.rs"]
+mod hosted_driver_ndis_memory;
 #[path = "hosted_driver_net_buffers.rs"]
 mod hosted_driver_net_buffers;
 #[path = "hosted_driver_wmi.rs"]
@@ -22402,21 +22404,12 @@ struct ProviderMarshalCopyout {
 }
 
 #[derive(Clone, Copy)]
-struct ProviderMarshalDeferredFree {
-    dependent_instance: usize,
-    component_va: u64,
-    condition: u8,
-}
-
-#[derive(Clone, Copy)]
 struct ProviderMarshalNdisDevicePropertyOutput {
     dependent_exec_va: u64,
     provider_exec_va: u64,
     kind: u8,
 }
 
-const PROVIDER_MARSHAL_FREE_ALWAYS: u8 = 1;
-const PROVIDER_MARSHAL_FREE_ON_FAILURE: u8 = 2;
 const NDIS_DEVICE_PROPERTY_PDO: u8 = 1;
 const NDIS_DEVICE_PROPERTY_FDO: u8 = 2;
 const NDIS_DEVICE_PROPERTY_NEXT: u8 = 3;
@@ -22572,16 +22565,6 @@ struct ProviderMarshalState {
     cursor: u64,
     copyouts: [ProviderMarshalCopyout; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     copyout_count: usize,
-    deferred_frees: [ProviderMarshalDeferredFree; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    deferred_free_count: usize,
-    pointer_allocation_dependent_instance: usize,
-    pointer_allocation_dependent_component_va: u64,
-    pointer_allocation_provider_output_exec_va: u64,
-    pointer_allocation_bytes: u64,
-    pointer_free_dependent_instance: usize,
-    pointer_free_dependent_component_va: u64,
-    pointer_free_provider_instance: usize,
-    pointer_free_provider_component_va: u64,
     ndis_device_property_outputs:
         [ProviderMarshalNdisDevicePropertyOutput; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     ndis_device_property_output_count: usize,
@@ -22656,20 +22639,6 @@ impl ProviderMarshalState {
                 fixed_bytes: 0,
             }; HOSTED_PROVIDER_EXPORT_ARG_CAP],
             copyout_count: 0,
-            deferred_frees: [ProviderMarshalDeferredFree {
-                dependent_instance: 0,
-                component_va: 0,
-                condition: 0,
-            }; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-            deferred_free_count: 0,
-            pointer_allocation_dependent_instance: usize::MAX,
-            pointer_allocation_dependent_component_va: 0,
-            pointer_allocation_provider_output_exec_va: 0,
-            pointer_allocation_bytes: 0,
-            pointer_free_dependent_instance: usize::MAX,
-            pointer_free_dependent_component_va: 0,
-            pointer_free_provider_instance: usize::MAX,
-            pointer_free_provider_component_va: 0,
             ndis_device_property_outputs: [ProviderMarshalNdisDevicePropertyOutput {
                 dependent_exec_va: 0,
                 provider_exec_va: 0,
@@ -23082,33 +23051,6 @@ struct HostedProviderCallbackRecord {
     callback_version: u32,
 }
 
-#[derive(Clone, Copy)]
-struct HostedProviderPointerAllocation {
-    present: bool,
-    owner: HostedProviderObjectOwner,
-    release_progress: HostedProviderReleaseProgress,
-    dependent_instance: usize,
-    dependent_component_va: u64,
-    provider_instance: usize,
-    provider_component_va: u64,
-    bytes: u64,
-}
-
-impl HostedProviderPointerAllocation {
-    const fn empty() -> Self {
-        Self {
-            present: false,
-            owner: EMPTY_HOSTED_PROVIDER_OBJECT_OWNER,
-            release_progress: HostedProviderReleaseProgress::new(0),
-            dependent_instance: 0,
-            dependent_component_va: 0,
-            provider_instance: 0,
-            provider_component_va: 0,
-            bytes: 0,
-        }
-    }
-}
-
 fn hosted_provider_object_owner_for_pair(
     provider_instance: usize,
     dependent_instance: usize,
@@ -23241,8 +23183,6 @@ pub(crate) fn hosted_component_dispatch_active() -> bool {
     component_scheduler::is_active()
 }
 const HOSTED_PROVIDER_TRACE_CAP: u64 = 24;
-static mut HOSTED_PROVIDER_POINTER_ALLOCATIONS: Option<Vec<HostedProviderPointerAllocation>> = None;
-static HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static mut HOSTED_PROVIDER_NDIS_PACKET_SHADOWS: Option<Vec<HostedProviderNdisPacketShadow>> = None;
 static HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static mut HOSTED_PROVIDER_NDIS_BUFFER_SHADOWS: Option<Vec<HostedProviderNdisBufferShadow>> = None;
@@ -23341,20 +23281,6 @@ unsafe fn hosted_provider_domain_dependencies_mut(
 unsafe fn hosted_provider_domain_dependencies(
 ) -> Option<&'static Vec<HostedProviderDomainDependency>> {
     (&*core::ptr::addr_of!(HOSTED_PROVIDER_DOMAIN_DEPENDENCIES)).as_ref()
-}
-
-unsafe fn hosted_provider_pointer_allocations_mut(
-) -> &'static mut Vec<HostedProviderPointerAllocation> {
-    let slot = &mut *core::ptr::addr_of_mut!(HOSTED_PROVIDER_POINTER_ALLOCATIONS);
-    if slot.is_none() {
-        *slot = Some(Vec::new());
-    }
-    slot.as_mut().unwrap()
-}
-
-unsafe fn hosted_provider_pointer_allocations(
-) -> Option<&'static Vec<HostedProviderPointerAllocation>> {
-    (&*core::ptr::addr_of!(HOSTED_PROVIDER_POINTER_ALLOCATIONS)).as_ref()
 }
 
 unsafe fn hosted_provider_ndis_packet_shadows_mut(
@@ -25651,180 +25577,7 @@ unsafe fn complete_hosted_provider_driver_registration(
     Ok(())
 }
 
-unsafe fn register_hosted_provider_pointer_allocation(
-    owner: HostedProviderObjectOwner,
-    dependent_instance: usize,
-    dependent_component_va: u64,
-    provider_instance: usize,
-    bytes: u64,
-) {
-    assert!(dependent_component_va != 0 && bytes != 0);
-    assert!(hosted_provider_object_owner_is_live(
-        owner,
-        provider_instance,
-        dependent_instance,
-    ));
-    let records = hosted_provider_pointer_allocations_mut();
-    for record in records.iter_mut() {
-        if !record.present {
-            *record = HostedProviderPointerAllocation {
-                present: true,
-                owner,
-                release_progress: HostedProviderReleaseProgress::new(1),
-                dependent_instance,
-                dependent_component_va,
-                provider_instance,
-                provider_component_va: 0,
-                bytes,
-            };
-            return;
-        }
-    }
-    records.push(HostedProviderPointerAllocation {
-        present: true,
-        owner,
-        release_progress: HostedProviderReleaseProgress::new(1),
-        dependent_instance,
-        dependent_component_va,
-        provider_instance,
-        provider_component_va: 0,
-        bytes,
-    });
-}
-
-unsafe fn hosted_provider_pointer_allocation(
-    dependent_instance: usize,
-    dependent_component_va: u64,
-    bytes: u64,
-) -> Option<HostedProviderPointerAllocation> {
-    let Some(records) = hosted_provider_pointer_allocations() else {
-        return None;
-    };
-    for record in records.iter().copied() {
-        if record.present
-            && record.dependent_instance == dependent_instance
-            && record.dependent_component_va == dependent_component_va
-            && hosted_provider_object_owner_is_live(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-            )
-            && (bytes == 0 || bytes <= record.bytes)
-        {
-            return Some(record);
-        }
-    }
-    None
-}
-
-unsafe fn associate_hosted_provider_pointer_allocation(
-    dependent_instance: usize,
-    dependent_component_va: u64,
-    provider_instance: usize,
-    provider_component_va: u64,
-) -> bool {
-    if provider_component_va == 0 {
-        return false;
-    }
-    let records = hosted_provider_pointer_allocations_mut();
-    for record in records.iter_mut() {
-        if record.present
-            && record.dependent_instance == dependent_instance
-            && record.dependent_component_va == dependent_component_va
-            && record.provider_instance == provider_instance
-            && hosted_provider_object_owner_is_live(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-            )
-            && record.provider_component_va == 0
-        {
-            record.provider_component_va = provider_component_va;
-            record.release_progress.add_pending(1 << 1);
-            return true;
-        }
-    }
-    false
-}
-
-unsafe fn release_hosted_provider_pointer_allocation_record(
-    record: &mut HostedProviderPointerAllocation,
-    provider_component_override: u64,
-) -> bool {
-    if !record.present
-        || !hosted_provider_object_owner_is_current(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-        )
-    {
-        return false;
-    }
-    if provider_component_override != 0 {
-        if record.provider_component_va != 0
-            && record.provider_component_va != provider_component_override
-        {
-            return false;
-        }
-        if record.provider_component_va == 0 {
-            record.provider_component_va = provider_component_override;
-            record.release_progress.add_pending(1 << 1);
-        }
-    }
-    let dependent_instance = record.dependent_instance;
-    let dependent_component_va = record.dependent_component_va;
-    let provider_instance = record.provider_instance;
-    let provider_component_va = record.provider_component_va;
-    record.release_progress.release_with(|bit| match bit {
-        0 => instance(dependent_instance).is_some_and(|inst| {
-            release_hosted_instance_pool_allocation_if_live(inst, dependent_component_va)
-        }),
-        1 => instance(provider_instance).is_some_and(|inst| {
-            release_hosted_instance_pool_allocation_if_live(inst, provider_component_va)
-        }),
-        _ => false,
-    })
-}
-
-unsafe fn release_hosted_provider_pointer_allocation_by_dependent(
-    dependent_instance: usize,
-    component_va: u64,
-    provider_component_override: u64,
-) -> bool {
-    for record in hosted_provider_pointer_allocations_mut().iter_mut() {
-        if record.present
-            && record.dependent_instance == dependent_instance
-            && record.dependent_component_va == component_va
-            && hosted_provider_object_owner_is_live(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-            )
-        {
-            if !release_hosted_provider_pointer_allocation_record(
-                record,
-                provider_component_override,
-            ) {
-                return false;
-            }
-            *record = HostedProviderPointerAllocation::empty();
-            return true;
-        }
-    }
-    HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-    false
-}
-
 unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalState) {
-    if state.pointer_allocation_dependent_component_va != 0
-        && !release_hosted_provider_pointer_allocation_by_dependent(
-            state.pointer_allocation_dependent_instance,
-            state.pointer_allocation_dependent_component_va,
-            0,
-        )
-    {
-        HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-    }
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(
             state.miniport_interrupt_construction_index,
@@ -25851,37 +25604,6 @@ unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalS
 }
 
 unsafe fn abort_provider_export_marshal_after_possible_dispatch(state: &ProviderMarshalState) {
-    if state.pointer_allocation_dependent_component_va != 0 {
-        let provider_component_va =
-            read_unaligned(state.pointer_allocation_provider_output_exec_va as *const u64);
-        if !release_hosted_provider_pointer_allocation_by_dependent(
-            state.pointer_allocation_dependent_instance,
-            state.pointer_allocation_dependent_component_va,
-            provider_component_va,
-        ) {
-            HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    if state.pointer_free_dependent_component_va != 0 {
-        let record_matches = hosted_provider_pointer_allocation(
-            state.pointer_free_dependent_instance,
-            state.pointer_free_dependent_component_va,
-            0,
-        )
-        .is_some_and(|record| {
-            record.provider_instance == state.pointer_free_provider_instance
-                && record.provider_component_va == state.pointer_free_provider_component_va
-        });
-        if !record_matches
-            || !release_hosted_provider_pointer_allocation_by_dependent(
-                state.pointer_free_dependent_instance,
-                state.pointer_free_dependent_component_va,
-                0,
-            )
-        {
-            HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_indeterminate_hosted_provider_miniport_interrupt_construction(
             state.miniport_interrupt_construction_index,
@@ -25933,39 +25655,6 @@ impl Drop for ProviderMarshalPreparationGuard {
             }
         }
     }
-}
-
-unsafe fn clear_hosted_provider_pointer_allocations_for_instance(
-    instance_index: usize,
-    domain: HostedDomainIdentity,
-) -> u64 {
-    let records = hosted_provider_pointer_allocations_mut();
-    let mut failures = 0u64;
-    for record in records.iter_mut() {
-        if !record.present {
-            continue;
-        }
-        if record.dependent_instance != instance_index && record.provider_instance != instance_index
-        {
-            continue;
-        }
-        if !hosted_provider_object_owner_matches_instance(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-            instance_index,
-            domain,
-        ) {
-            failures += 1;
-            continue;
-        }
-        if release_hosted_provider_pointer_allocation_record(record, 0) {
-            *record = HostedProviderPointerAllocation::empty();
-        } else {
-            failures += 1;
-        }
-    }
-    failures
 }
 
 unsafe fn ndis_packet_shadow_len(packet_exec: u64) -> Option<u64> {
@@ -31627,10 +31316,6 @@ unsafe fn hosted_provider_lifetime_records_reference_instance(instance_index: us
         records.iter().any(|record| {
             record.used && references(record.provider_instance, record.dependent_instance)
         })
-    }) || hosted_provider_pointer_allocations().is_some_and(|records| {
-        records.iter().any(|record| {
-            record.present && references(record.provider_instance, record.dependent_instance)
-        })
     }) || hosted_provider_ndis_packet_shadows().is_some_and(|records| {
         records.iter().any(|record| {
             record.present && references(record.provider_instance, record.dependent_instance)
@@ -31860,24 +31545,6 @@ fn provider_marshal_add_copyout_with_fixed(
         fixed_bytes,
     };
     state.copyout_count += 1;
-    Some(())
-}
-
-fn provider_marshal_add_deferred_free(
-    state: &mut ProviderMarshalState,
-    dependent_instance: usize,
-    component_va: u64,
-    condition: u8,
-) -> Option<()> {
-    if state.deferred_free_count >= state.deferred_frees.len() || condition == 0 {
-        return None;
-    }
-    state.deferred_frees[state.deferred_free_count] = ProviderMarshalDeferredFree {
-        dependent_instance,
-        component_va,
-        condition,
-    };
-    state.deferred_free_count += 1;
     Some(())
 }
 
@@ -32736,124 +32403,6 @@ unsafe fn provider_marshal_input_dma_common_buffer(
     Ok(arg_value)
 }
 
-unsafe fn provider_marshal_output_pointer_from_length(
-    state: &mut ProviderMarshalState,
-    provider_instance: usize,
-    dependent_index: usize,
-    dependent_inst: DriverInstance,
-    marshal_window: HostedProviderMarshalWindow,
-    arg_value: u64,
-    length: u64,
-) -> Result<u64, i32> {
-    if length == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let Some(owner) = hosted_provider_object_owner_for_pair(provider_instance, dependent_index)
-    else {
-        return Err(STATUS_DEVICE_NOT_READY);
-    };
-    let Some(dependent_exec_va) =
-        provider_marshal_source_to_exec(state, dependent_index, dependent_inst, arg_value, 8)
-    else {
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    let Some(allocated_component_va) = hosted_instance_pool_alloc(dependent_inst, length) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    register_hosted_provider_pointer_allocation(
-        owner,
-        dependent_index,
-        allocated_component_va,
-        provider_instance,
-        length,
-    );
-    let Some((provider_component_va, provider_exec_va)) =
-        provider_marshal_alloc(state, marshal_window, 8)
-    else {
-        if !release_hosted_provider_pointer_allocation_by_dependent(
-            dependent_index,
-            allocated_component_va,
-            0,
-        ) {
-            HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    if provider_marshal_add_copyout_with_fixed(
-        state,
-        dependent_exec_va,
-        provider_exec_va,
-        8,
-        allocated_component_va,
-        0,
-        8,
-    )
-    .is_none()
-    {
-        if !release_hosted_provider_pointer_allocation_by_dependent(
-            dependent_index,
-            allocated_component_va,
-            0,
-        ) {
-            HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    if provider_marshal_add_deferred_free(
-        state,
-        dependent_index,
-        allocated_component_va,
-        PROVIDER_MARSHAL_FREE_ON_FAILURE,
-    )
-    .is_none()
-    {
-        if !release_hosted_provider_pointer_allocation_by_dependent(
-            dependent_index,
-            allocated_component_va,
-            0,
-        ) {
-            HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    state.pointer_allocation_dependent_instance = dependent_index;
-    state.pointer_allocation_dependent_component_va = allocated_component_va;
-    state.pointer_allocation_provider_output_exec_va = provider_exec_va;
-    state.pointer_allocation_bytes = length;
-    Ok(provider_component_va)
-}
-
-unsafe fn provider_marshal_owned_allocation(
-    state: &mut ProviderMarshalState,
-    provider_instance: usize,
-    dependent_index: usize,
-    arg_value: u64,
-    length: u64,
-) -> Result<u64, i32> {
-    if arg_value == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let Some(record) = hosted_provider_pointer_allocation(dependent_index, arg_value, length)
-    else {
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    if record.provider_instance != provider_instance || record.provider_component_va == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    state.pointer_free_dependent_instance = dependent_index;
-    state.pointer_free_dependent_component_va = arg_value;
-    state.pointer_free_provider_instance = provider_instance;
-    state.pointer_free_provider_component_va = record.provider_component_va;
-    provider_marshal_add_deferred_free(
-        state,
-        dependent_index,
-        arg_value,
-        PROVIDER_MARSHAL_FREE_ALWAYS,
-    )
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    Ok(record.provider_component_va)
-}
-
 unsafe fn provider_marshal_ndis_request(
     state: &mut ProviderMarshalState,
     dependent_index: usize,
@@ -33411,16 +32960,6 @@ unsafe fn prepare_provider_export_marshal(
                     arg
                 }
             }
-            HostedProviderArgumentMarshal::CallerInOwnedAllocation { length_arg } => {
-                let length_index = length_arg as usize;
-                provider_marshal_owned_allocation(
-                    &mut state,
-                    provider_instance,
-                    dependent_index,
-                    arg,
-                    provider_marshal_u32_arg(policy, args, length_index)?,
-                )?
-            }
             HostedProviderArgumentMarshal::CallerOutStatus => {
                 let provider_arg = provider_marshal_output_cell(
                     &mut state,
@@ -33893,18 +33432,6 @@ unsafe fn prepare_provider_export_marshal(
                     args[physical_address_index],
                 )?
             }
-            HostedProviderArgumentMarshal::CallerOutPointerFromLength { length_arg } => {
-                let length_index = length_arg as usize;
-                provider_marshal_output_pointer_from_length(
-                    &mut state,
-                    provider_instance,
-                    dependent_index,
-                    dependent_inst,
-                    marshal_window,
-                    arg,
-                    provider_marshal_u32_arg(policy, args, length_index)?,
-                )?
-            }
             HostedProviderArgumentMarshal::CallerInPointerArray { count_arg } => {
                 let count_index = count_arg as usize;
                 let Some(provider_inst) = instance(provider_instance) else {
@@ -33964,45 +33491,6 @@ unsafe fn complete_provider_export_marshal(
     dma_indeterminate: bool,
 ) {
     let mut success = provider_export_result_success(policy, *result);
-    if state.pointer_allocation_dependent_component_va != 0 {
-        let provider_component_va =
-            read_unaligned(state.pointer_allocation_provider_output_exec_va as *const u64);
-        let provider_pointer_valid = provider_component_va != 0
-            && hosted_pool_allocation_exec_va(
-                provider_inst.exec_pool_va,
-                provider_component_va,
-                state.pointer_allocation_bytes,
-            )
-            .is_some();
-        if success
-            && provider_pointer_valid
-            && associate_hosted_provider_pointer_allocation(
-                state.pointer_allocation_dependent_instance,
-                state.pointer_allocation_dependent_component_va,
-                provider_instance,
-                provider_component_va,
-            )
-        {
-            // The paired provider allocation is retained until the dependent calls
-            // NdisFreeMemory. The fixed copyout below publishes only the dependent address.
-        } else {
-            if !release_hosted_provider_pointer_allocation_by_dependent(
-                state.pointer_allocation_dependent_instance,
-                state.pointer_allocation_dependent_component_va,
-                if provider_pointer_valid {
-                    provider_component_va
-                } else {
-                    0
-                },
-            ) {
-                HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-            }
-            if success {
-                *result = STATUS_INVALID_PARAMETER as u32 as u64;
-                success = false;
-            }
-        }
-    }
     if state.miniport_interrupt_construction_index != usize::MAX {
         if success {
             if !finish_hosted_provider_miniport_interrupt_construction(
@@ -34165,29 +33653,6 @@ unsafe fn complete_provider_export_marshal(
             }
         }
         index += 1;
-    }
-    let mut free_index = 0usize;
-    while free_index < state.deferred_free_count {
-        let deferred = state.deferred_frees[free_index];
-        let should_free = match deferred.condition {
-            PROVIDER_MARSHAL_FREE_ALWAYS => true,
-            PROVIDER_MARSHAL_FREE_ON_FAILURE => !success,
-            _ => false,
-        };
-        let pointer_allocation_already_released = state.pointer_allocation_dependent_component_va
-            != 0
-            && deferred.dependent_instance == state.pointer_allocation_dependent_instance
-            && deferred.component_va == state.pointer_allocation_dependent_component_va;
-        if should_free && !pointer_allocation_already_released {
-            if !release_hosted_provider_pointer_allocation_by_dependent(
-                deferred.dependent_instance,
-                deferred.component_va,
-                0,
-            ) {
-                HOSTED_PROVIDER_POINTER_ALLOCATION_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        free_index += 1;
     }
     if success
         && state.miniport_interrupt_free_on_success
@@ -40669,7 +40134,9 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
         }
         if hosted_dependency_provider_dll(request.dll) {
             if unsafe { hosted_provider_is_shared(request.dll) } {
-                if let Some(address) = hosted_driver_net_buffers::export(request.dll, request.name) {
+                if let Some(address) = hosted_driver_net_buffers::export(request.dll, request.name)
+                    .or_else(|| hosted_driver_ndis_memory::export(request.dll, request.name))
+                {
                     return Some(DriverImportResolution::DirectVa(address));
                 }
             }
@@ -70222,7 +69689,6 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             shadow_failures += clear_hosted_provider_callback_parents_for_instance(i, domain);
             shadow_failures += hosted_dxg_registration::retire_pdo_aliases_for_instance(i, domain);
             shadow_failures += hosted_dxg_registration::retire_for_instance(i, domain);
-            shadow_failures += clear_hosted_provider_pointer_allocations_for_instance(i, domain);
             shadow_failures += clear_hosted_provider_ndis_shadows_for_instance(i, domain);
             shadow_failures +=
                 clear_hosted_provider_miniport_interrupt_shadows_for_instance(i, domain);

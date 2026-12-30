@@ -63,7 +63,7 @@ pub const fn hosted_provider_export_worker_phase(
 /// DXG interface callbacks always do. Any other export does when the provider's primary lane
 /// cannot admit it because that lane is already running: the provider called out into this
 /// dependent and the dependent re-entered the provider (NDIS calls a miniport's
-/// MiniportInitialize, which calls NdisAllocateMemoryWithTag). In NT that is a nested call on
+/// MiniportInitialize, which calls NdisMSetAttributesEx). In NT that is a nested call on
 /// the same thread; here it needs a second lane, since the primary's Reply is in use.
 pub const fn hosted_provider_export_needs_worker(dxg_callback: bool, primary_admits: bool) -> bool {
     dxg_callback || !primary_admits
