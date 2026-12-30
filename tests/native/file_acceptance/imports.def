@@ -69,6 +69,8 @@ EXPORTS
     NtDuplicateToken
     RtlDefaultNpAcl
     RtlRemovePrivileges
+    NtQueryDirectoryFileEx
+    NtNotifyChangeDirectoryFileEx
     NtGetContextThread
     NtSetContextThread
     NtResumeThread

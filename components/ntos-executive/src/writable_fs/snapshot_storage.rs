@@ -68,12 +68,8 @@ struct MountedWalContinuation {
 // WAL and validates both snapshot payloads before installing a fresh mounted pair.
 static mut WAL_CONTINUATION: Option<MountedWalContinuation> = None;
 pub(super) const BUSY: u32 = 0x8000_0011;
-const MIB_SECTORS: u64 = 1024 * 1024 / 512;
-pub(super) const WAL_START_SECTORS: u64 = 16 * MIB_SECTORS;
-pub(super) const WAL_SECTORS: u64 = 16 * MIB_SECTORS;
-const SNAPSHOT_START_SECTORS: u64 = 32 * MIB_SECTORS;
-const SNAPSHOT_SECTORS: u64 = 64 * MIB_SECTORS;
-const RESERVE_SECTORS: u64 = SNAPSHOT_START_SECTORS + SNAPSHOT_SECTORS;
+pub(super) use nt_boot_volume::{WAL_SECTORS, WAL_START_SECTORS};
+use nt_boot_volume::RESERVE_SECTORS;
 
 pub(super) fn wal_request_fits(lba: u64, sectors: u64) -> bool {
     sectors != 0 && lba.checked_add(sectors).is_some_and(|end| end <= WAL_SECTORS)
@@ -94,7 +90,7 @@ pub(crate) unsafe fn publish(fat: Fat32, mount: SectionMountId, physical_sectors
         return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
     }
     if let Some(device) = AhciSnapshotDevice::from_backing(fat, physical_sectors)? {
-        let store = nt_fs::SnapshotBlockStore::new(SNAPSHOT_START_SECTORS, SNAPSHOT_SECTORS);
+        let store = nt_boot_volume::snapshot_store();
         let geometry = PublishedReserveGeometry {
             mount,
             physical_start_lba: device.start_lba,

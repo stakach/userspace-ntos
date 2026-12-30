@@ -238,7 +238,7 @@ pub use device_property_transfer::{
     HostedDevicePropertyTransferTable,
 };
 pub use directory_control::{
-    bind_query_pattern, directory_notify_access_granted, valid_directory_notify_parameters,
+    bind_query_pattern, directory_notify_access_granted, directory_query_flags, valid_directory_notify_parameters,
     valid_directory_query_parameters, DirectoryNotifyParameters, DirectoryQueryParameters,
     DirectoryQueryRequest,
     IRP_MN_NOTIFY_CHANGE_DIRECTORY, IRP_MN_QUERY_DIRECTORY, SL_WATCH_TREE,

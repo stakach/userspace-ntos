@@ -564,102 +564,6 @@ unsafe fn restore_snapshot_volume_once(
     result
 }
 
-/// Repair a boot-visible transition under the original reserve lease. Any failed write keeps
-/// the owner unavailable until a later boot can prove the durable state again.
-fn repair_boot_snapshot_baseline(
-    store: nt_fs::SnapshotBlockStore,
-    dev: snapshot_storage::Lease,
-    state: nt_fs::BootSnapshotRecovery,
-) -> Result<snapshot_storage::Lease, u32> {
-    match state {
-        nt_fs::BootSnapshotRecovery::Ready => Ok(dev),
-        nt_fs::BootSnapshotRecovery::InterruptedEmptyBaseline { incarnation } => {
-            let range = snapshot_storage::owned_wal_region(dev)
-                .map_err(|(status, _lease)| status)?;
-            let mut wal = nt_fs::RegistryWal::recover(range, incarnation)
-                .map_err(|_| nt_fs::STATUS_INVALID_DEVICE_REQUEST)?;
-            if wal.state() == nt_fs::RegistryWalState::RecoveredUncommitted {
-                if wal.clear_recovered_tail().is_err() {
-                    core::mem::forget(wal);
-                    return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
-                }
-            }
-            let verified = match wal.into_verified_device() {
-                Ok(verified) => verified.into_full_device(),
-                Err(wal) => {
-                    core::mem::forget(wal);
-                    return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
-                }
-            };
-            let mut repair = nt_fs::WalSnapshotBaselineRepair::admit(store, verified)
-                .map_err(|(_error, _verified)| nt_fs::STATUS_INVALID_DEVICE_REQUEST)?;
-            if let Err(error) = repair.repair() {
-                core::mem::forget(repair);
-                return Err(snapshot_store_error_status(error));
-            }
-            Ok(repair.into_verified_device()
-                .expect("completed WAL baseline repair")
-                .into_device())
-        }
-        nt_fs::BootSnapshotRecovery::Resetting => {
-            let (wal_start, wal_sectors) = snapshot_storage::wal_bounds(&dev)?;
-            let mut rollover = nt_fs::WalSnapshotEpochRollover::resume(
-                store, dev, wal_start, wal_sectors,
-            ).map_err(|(error, _lease)| snapshot_store_error_status(error))?;
-            if let Err(error) = rollover.finish() {
-                core::mem::forget(rollover);
-                return Err(snapshot_store_error_status(error));
-            }
-            match rollover.into_device() {
-                Ok(dev) => Ok(dev),
-                Err(rollover) => {
-                    core::mem::forget(rollover);
-                    Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST)
-                }
-            }
-        }
-    }
-}
-
-/// Return the decoded boot volume with the exact reserve lease that selected its metadata.
-/// The caller owns that lease through WAL recovery and CM import.
-unsafe fn restore_boot_snapshot_volume_once(
-) -> Result<Option<(nt_fs::FileSystem, nt_fs::StoredSnapshotMetadata, snapshot_storage::Lease)>, u32> {
-    let mut dev = snapshot_storage::acquire()?;
-    match WRITABLE_FS_SNAPSHOT_RESTORE_STATE.load(Ordering::Acquire) {
-        SNAPSHOT_RESTORE_EMPTY => return Ok(None),
-        SNAPSHOT_RESTORE_UNREAD => {}
-        _ => return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST),
-    }
-    let store = dev.store();
-    let state = store.boot_recovery_state(&mut dev)
-        .map_err(snapshot_store_error_status)?;
-    dev = repair_boot_snapshot_baseline(store, dev, state)?;
-    let restored = nt_fs::FileSystem::restore_volume_snapshot_with_metadata_from_store(&store, &mut dev)
-        .map_err(|error| {
-            WRITABLE_FS_SNAPSHOT_FAILURES.fetch_add(1, Ordering::Relaxed);
-            print_str(b"[writable-fs-snapshot] boot restore failed err=");
-            print_snapshot_store_error(error);
-            print_str(b"\n");
-            snapshot_store_error_status(error)
-        })?;
-    WRITABLE_FS_SNAPSHOT_RESTORE_STATE.store(
-        if restored.is_some() { SNAPSHOT_RESTORE_CONSUMED } else { SNAPSHOT_RESTORE_EMPTY },
-        Ordering::Release,
-    );
-    if restored.is_none() {
-        WRITABLE_FS_SNAPSHOT_EMPTY_MOUNTS.fetch_add(1, Ordering::Relaxed);
-        print_str(b"[writable-fs-snapshot] no stored snapshot in reserve sectors=");
-        print_u64(dev.sector_count());
-        print_str(b"\n");
-    }
-    restored.map(|(mut fs, metadata)| {
-        let capacity = store.payload_capacity(&dev).map_err(snapshot_store_error_status)?;
-        fs.set_snapshot_payload_capacity(capacity)?;
-        Ok((fs, metadata, dev))
-    }).transpose()
-}
-
 unsafe fn snapshot_reserve_available() -> bool {
     let Some(fat) = crate::fs_loader::exec_fs() else {
         return false;
@@ -1703,146 +1607,67 @@ pub(crate) enum BootSystemRestoreError {
     LogRead,
 }
 
-fn owned_file_before_publish(
-    fs: &nt_fs::FileSystem,
-    path: &str,
-    read_error: BootSystemRestoreError,
-) -> Result<Option<alloc::vec::Vec<u8>>, BootSystemRestoreError> {
-    fs.try_file_bytes_owned(path).map_err(|_| read_error)
+impl From<nt_boot_volume::RecoveryError> for BootSystemRestoreError {
+    fn from(error: nt_boot_volume::RecoveryError) -> Self {
+        use nt_boot_volume::RecoveryError;
+        match error {
+            RecoveryError::Snapshot(error) => Self::Snapshot(snapshot_store_error_status(error)),
+            RecoveryError::Volume(status) => Self::Snapshot(status),
+            RecoveryError::Journal(error) => Self::Wal(error),
+            RecoveryError::Record(error) => Self::WalSemantic(error),
+            RecoveryError::SystemPrimaryRead => Self::PrimaryRead,
+            RecoveryError::SystemLogRead => Self::LogRead,
+            RecoveryError::SystemMissing => Self::SystemStateMissing,
+        }
+    }
 }
 
-fn verified_boot_log(
-    metadata: nt_fs::StoredSnapshotMetadata,
-    log: alloc::vec::Vec<u8>,
-    lease: snapshot_storage::Lease,
-    fs: &mut nt_fs::FileSystem,
-    system_log_path: &str,
-) -> Result<(alloc::vec::Vec<u8>, Option<nt_hive_regf::BootSystemWalSuffix>, BootSystemReserveOwner), BootSystemRestoreError> {
-    let nt_fs::SnapshotReadFormat::Wal { anchor, selected_base_serial } = metadata.format else {
-        return Ok((log, None, BootSystemReserveOwner::Legacy(lease)));
-    };
+/// Recover the volume under the one reserve lease that its journal owner then keeps.
+unsafe fn restore_boot_volume_once() -> Result<BootSystemPersistence, BootSystemRestoreError> {
+    let lease = snapshot_storage::acquire().map_err(BootSystemRestoreError::Snapshot)?;
+    match WRITABLE_FS_SNAPSHOT_RESTORE_STATE.load(Ordering::Acquire) {
+        SNAPSHOT_RESTORE_EMPTY => return Ok(BootSystemPersistence::Absent),
+        SNAPSHOT_RESTORE_UNREAD => {}
+        _ => return Err(BootSystemRestoreError::Snapshot(nt_fs::STATUS_INVALID_DEVICE_REQUEST)),
+    }
     let store = lease.store();
-    let range = snapshot_storage::owned_wal_region(lease)
-        .map_err(|(status, _lease)| BootSystemRestoreError::Snapshot(status))?;
-    // The streamed v2 snapshot was read under this lease and supplies the exact
-    // minimum durable WAL prefix. Verify it before clearing any later torn tail.
-    let mut wal = unsafe { nt_fs::RegistryWal::recover_with_floor(range, anchor) }
-        .map_err(BootSystemRestoreError::Wal)?;
-    if wal.state() == nt_fs::RegistryWalState::RecoveredUncommitted {
-        if let Err(error) = wal.clear_recovered_tail() {
-            // A failed clearing barrier owns an uncertain physical effect. Retain its exact
-            // lease so no later mount or writer can reuse this reserve in the same boot.
-            core::mem::forget(wal);
-            return Err(BootSystemRestoreError::Wal(error));
+    let sectors = lease.sector_count();
+    let recovered = nt_boot_volume::recover(lease, CONFIG_SYSTEM_HIVE_PATH).map_err(|error| {
+        WRITABLE_FS_SNAPSHOT_FAILURES.fetch_add(1, Ordering::Relaxed);
+        if let nt_boot_volume::RecoveryError::Snapshot(error) = error {
+            print_str(b"[writable-fs-snapshot] boot restore failed err=");
+            print_snapshot_store_error(error);
+            print_str(b"\n");
         }
-    }
-    // The serial belongs to the physical volume, not to SYSTEM. Other hive journals can
-    // interleave with legacy raw SYSTEM records, so the old SYSTEM-only concatenation would
-    // feed their typed framing into CM. Authenticate the exact recovered prefix before routing
-    // any record into the still-unpublished filesystem.
-    let Some((incarnation, recovered_serial, _)) = wal.verified_prefix() else {
-        return Err(BootSystemRestoreError::Snapshot(nt_fs::STATUS_DATA_ERROR));
-    };
-    if incarnation != anchor.incarnation
-        || recovered_serial < anchor.serial
-        || recovered_serial < selected_base_serial
-        || wal.verified_record_end_lba(anchor.serial) != Some(anchor.end_lba)
-    {
-        return Err(BootSystemRestoreError::Snapshot(nt_fs::STATUS_DATA_ERROR));
-    }
-    let base = usize::try_from(selected_base_serial)
-        .map_err(|_| BootSystemRestoreError::Snapshot(snapshot_store_error_status(nt_fs::SnapshotBlockStoreError::Corrupt)))?;
-    let suffix = wal.records().get(base..)
-        .ok_or(BootSystemRestoreError::Snapshot(snapshot_store_error_status(nt_fs::SnapshotBlockStoreError::Corrupt)))?;
-    let snapshot_log_len = log.len();
-    let mut verified_log = log;
-    let mut first_sequence = None;
-    let mut last_sequence = None;
-    let mut hive_sequences: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    let mut pre_read = nt_fs::BootSystemPreRead::new(
-        fs, CONFIG_SYSTEM_HIVE_PATH, system_log_path,
+        BootSystemRestoreError::from(error)
+    })?;
+    WRITABLE_FS_SNAPSHOT_RESTORE_STATE.store(
+        if recovered.is_some() { SNAPSHOT_RESTORE_CONSUMED } else { SNAPSHOT_RESTORE_EMPTY },
+        Ordering::Release,
     );
-    for record in suffix {
-        match nt_fs::decode_volume_wal_payload(&record.payload)
-            .map_err(|_| BootSystemRestoreError::Snapshot(nt_fs::STATUS_DATA_ERROR))?
-        {
-            nt_fs::VolumeWalPayload::System(bytes) => {
-                let span = if let Some(previous) = last_sequence {
-                    nt_hive_core::complete_log_sequence_span_from(bytes, previous)
-                } else {
-                    nt_hive_core::complete_log_sequence_span(bytes)
-                };
-                let (first, last) = span.map_err(BootSystemRestoreError::WalSemantic)?;
-                verified_log.try_reserve(bytes.len()).map_err(|_| {
-                    BootSystemRestoreError::Snapshot(nt_fs::STATUS_INSUFFICIENT_RESOURCES)
-                })?;
-                verified_log.extend_from_slice(bytes);
-                first_sequence.get_or_insert(first);
-                last_sequence = Some(last);
-            }
-            nt_fs::VolumeWalPayload::HiveLog(payload) => {
-                // The sector CRC covers the frame. Prove the contained hive record itself is
-                // complete before appending it at its exact persisted file identity/offset.
-                let previous = hive_sequences.iter_mut()
-                    .find(|(file_id, _)| *file_id == payload.file_id);
-                if let Some((_, previous_sequence)) = previous {
-                    let span = nt_hive_core::complete_log_sequence_span_from(
-                        payload.record, *previous_sequence,
-                    ).map_err(BootSystemRestoreError::WalSemantic)?;
-                    *previous_sequence = span.1;
-                } else {
-                    let last = hive_wal::validate_first_record(
-                        fs, payload.path, payload.expected_log_len, payload.record,
-                    )
-                        .map_err(BootSystemRestoreError::Snapshot)?;
-                    hive_sequences.try_reserve(1).map_err(|_| {
-                        BootSystemRestoreError::Snapshot(nt_fs::STATUS_INSUFFICIENT_RESOURCES)
-                    })?;
-                    hive_sequences.push((payload.file_id, last));
-                }
-                pre_read.replay_hive_log(fs, payload)
-                    .map_err(|error| BootSystemRestoreError::Snapshot(match error {
-                        nt_fs::HiveLogWalReplayError::OutOfMemory =>
-                            nt_fs::STATUS_INSUFFICIENT_RESOURCES,
-                        _ => nt_fs::STATUS_DATA_ERROR,
-                    }))?;
-                fs.protect_wal_log(payload.path, payload.file_id)
-                    .map_err(BootSystemRestoreError::Snapshot)?;
-            }
-            nt_fs::VolumeWalPayload::FileDelta(payload) => {
-                // Every record in this suffix shares one sequence cursor, even when hive
-                // appends or legacy SYSTEM records occur between file deltas. A failed replay
-                // discards the still-unpublished volume instead of exposing partial changes.
-                pre_read.replay_file_delta(fs, payload)
-                    .map_err(|error| BootSystemRestoreError::Snapshot(match error {
-                        nt_fs::FileDeltaWalReplayError::OutOfMemory =>
-                            nt_fs::STATUS_INSUFFICIENT_RESOURCES,
-                        _ => nt_fs::STATUS_DATA_ERROR,
-                    }))?;
-            }
-            // No native owner can produce or admit these typed volume records yet.
-            nt_fs::VolumeWalPayload::FileBasic(_)
-            | nt_fs::VolumeWalPayload::FileCreate(_)
-            | nt_fs::VolumeWalPayload::FileRename(_) => {
-                return Err(BootSystemRestoreError::Snapshot(nt_fs::STATUS_DATA_ERROR));
-            }
-        }
-    }
-    let wal_suffix = first_sequence.zip(last_sequence).map(|(first_sequence, last_sequence)| {
-        nt_hive_regf::BootSystemWalSuffix {
-            snapshot_log_len,
-            first_sequence,
-            last_sequence,
-        }
-    });
-    let verified = match wal.into_verified_device() {
-        Ok(verified) => verified.into_full_device(),
-        Err(wal) => {
-            core::mem::forget(wal);
-            return Err(BootSystemRestoreError::Wal(nt_fs::RegistryWalError::InvalidState));
-        }
+    let Some(recovered) = recovered else {
+        WRITABLE_FS_SNAPSHOT_EMPTY_MOUNTS.fetch_add(1, Ordering::Relaxed);
+        print_str(b"[writable-fs-snapshot] no stored snapshot in reserve sectors=");
+        print_u64(sectors);
+        print_str(b"\n");
+        return Ok(BootSystemPersistence::Absent);
     };
-    Ok((verified_log, wal_suffix, BootSystemReserveOwner::Wal { store, verified }))
+    SYSTEM_WAL_FOLD_REQUIRED.store(recovered.system_suffix.is_some(), Ordering::Release);
+    Ok(BootSystemPersistence::Restored(RestoredBootSystem {
+        snapshot_generation: recovered.metadata.generation,
+        snapshot_bytes: recovered.metadata.payload_len,
+        primary: recovered.system_primary,
+        log: recovered.system_log,
+        wal_suffix: recovered.system_suffix,
+        fs: Some(recovered.fs),
+        format: recovered.metadata.format,
+        checkpoint_reservation: None,
+        _lease: Some(match recovered.device {
+            nt_boot_volume::RecoveredDevice::Legacy(lease) => BootSystemReserveOwner::Legacy(lease),
+            nt_boot_volume::RecoveredDevice::Journaled(verified) =>
+                BootSystemReserveOwner::Wal { store, verified },
+        }),
+    }))
 }
 
 /// Restore and classify persisted SYSTEM state before publishing or provisioning the writable FS.
@@ -1869,47 +1694,7 @@ pub(crate) unsafe fn restore_boot_system_persistence(
     if !snapshot_reserve_available() {
         return Err(BootSystemRestoreError::GeometryUnavailable);
     }
-    let result = (|| match restore_boot_snapshot_volume_once() {
-        Ok(Some((mut fs, metadata, lease))) => {
-            let primary = owned_file_before_publish(
-                &fs,
-                CONFIG_SYSTEM_HIVE_PATH,
-                BootSystemRestoreError::PrimaryRead,
-            )?;
-            let log_path = alloc::format!("{}.LOG", CONFIG_SYSTEM_HIVE_PATH);
-            let snapshot_log = owned_file_before_publish(&fs, &log_path, BootSystemRestoreError::LogRead)?
-                .unwrap_or_default();
-            let (log, wal_suffix, lease) = verified_boot_log(
-                metadata, snapshot_log, lease, &mut fs, &log_path,
-            )?;
-            fs.reconcile_unpublished_replay_snapshot()
-                .map_err(BootSystemRestoreError::Snapshot)?;
-            SYSTEM_WAL_FOLD_REQUIRED.store(wal_suffix.is_some(), Ordering::Release);
-            if primary.is_none() && log.is_empty() {
-                return Err(BootSystemRestoreError::SystemStateMissing);
-            }
-            Ok(BootSystemPersistence::Restored(RestoredBootSystem {
-                snapshot_generation: metadata.generation,
-                snapshot_bytes: metadata.payload_len,
-                primary,
-                log,
-                wal_suffix,
-                fs: Some(fs),
-                format: metadata.format,
-                checkpoint_reservation: None,
-                _lease: Some(lease),
-            }))
-        }
-        Ok(None) => Ok(BootSystemPersistence::Absent),
-        Err(snapshot_storage::BUSY) => Err(BootSystemRestoreError::Snapshot(snapshot_storage::BUSY)),
-        Err(status) => {
-            WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);
-            print_str(b"[writable-fs-snapshot] refusing writable mount after restore status=0x");
-            print_hex(status);
-            print_str(b"\n");
-            Err(BootSystemRestoreError::Snapshot(status))
-        }
-    })();
+    let result = restore_boot_volume_once();
     // Once a present snapshot was consumed, failure to inspect or install it must never permit
     // a later fresh-volume mount. Only admission contention is retryable without poisoning mount.
     if result.is_err()
@@ -2987,25 +2772,37 @@ pub(crate) unsafe fn link(
 pub(crate) unsafe fn query_directory(
     file_id: u64,
     information_class: u32,
-    return_single_entry: bool,
+    flags: nt_io_manager::StackFlags,
     pattern: Option<&[u16]>,
-    restart_scan: bool,
     output: &mut [u8],
 ) -> nt_fs::DirectoryQueryResult {
+    use nt_io_manager::StackFlags;
+    let return_single_entry = flags.contains(StackFlags::RETURN_SINGLE_ENTRY);
+    let restart_scan = flags.contains(StackFlags::RESTART_SCAN);
     let fs = match writable_fs() {
         Ok(fs) => fs,
         Err(status) => {
             return nt_fs::DirectoryQueryResult { status, information: 0 };
         }
     };
-    let result = fs.zw_query_directory_file(
-        file_id,
-        information_class,
-        return_single_entry,
-        pattern,
-        restart_scan,
-        output,
-    );
+    let result = if flags.contains(StackFlags::NO_CURSOR_UPDATE) {
+        fs.zw_query_directory_file_without_cursor(
+            file_id,
+            information_class,
+            return_single_entry,
+            pattern,
+            output,
+        )
+    } else {
+        fs.zw_query_directory_file(
+            file_id,
+            information_class,
+            return_single_entry,
+            pattern,
+            restart_scan,
+            output,
+        )
+    };
     OVERLAY_DIR_QUERIES.fetch_add(1, Ordering::Relaxed);
     if result.status == nt_fs::STATUS_SUCCESS {
         OVERLAY_DIR_ENTRIES.fetch_add(1, Ordering::Relaxed);

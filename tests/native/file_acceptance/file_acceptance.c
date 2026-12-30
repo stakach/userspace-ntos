@@ -85,6 +85,10 @@ IMPORT NTSTATUS RtlDeleteSecurityObject(void **);
 IMPORT NTSTATUS NtDuplicateToken(HANDLE, uint32_t, OBJECT_ATTRIBUTES *, uint8_t, uint32_t, HANDLE *);
 IMPORT NTSTATUS RtlDefaultNpAcl(void **);
 IMPORT NTSTATUS RtlRemovePrivileges(HANDLE, const uint32_t *, uint32_t);
+IMPORT NTSTATUS NtQueryDirectoryFileEx(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *,
+                                      uint32_t, uint32_t, uint32_t, UNICODE_STRING *);
+IMPORT NTSTATUS NtNotifyChangeDirectoryFileEx(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *,
+                                             void *, uint32_t, uint32_t, uint8_t, uint32_t);
 IMPORT NTSTATUS NtGetContextThread(HANDLE, void *);
 IMPORT NTSTATUS NtSetContextThread(HANDLE, void *);
 IMPORT NTSTATUS NtResumeThread(HANDLE, uint32_t *);
@@ -1457,6 +1461,36 @@ static void thread_context_case(void)
     ++completed;
 }
 
+/* One name at a time: with the handle's position, or apart from it. */
+static NTSTATUS next_name(HANDLE directory, uint32_t flags, unsigned char *record)
+{
+    IO_STATUS_BLOCK iosb; fill(record, 600, 0);
+    return NtQueryDirectoryFileEx(directory, 0, 0, 0, &iosb, record, 600, 12, flags | 2, 0);
+}
+static void directory_ex_case(void)
+{
+    uint16_t units[64]; HANDLE directory = 0; IO_STATUS_BLOCK iosb = untouched();
+    _Alignas(8) unsigned char first[600], second[600];
+    UNICODE_STRING path = string("\\SystemRoot\\System32", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    status("directory-ex-open", NtOpenFile(&directory, 1 | SYNC, &oa, &iosb, 7,
+           1 | SYNC_NONALERT), SUCCESS);
+    status("directory-ex-apart", next_name(directory, 0x10, first), SUCCESS);
+    status("directory-ex-apart-again", next_name(directory, 0x10, second), SUCCESS);
+    eq("directory-ex-apart", "same", same(first, second, 600), 1);
+    status("directory-ex-first", next_name(directory, 0, second), SUCCESS);
+    eq("directory-ex-first", "same", same(first, second, 600), 1);
+    status("directory-ex-next", next_name(directory, 0, second), SUCCESS);
+    eq("directory-ex-next", "same", same(first, second, 600), 0);
+    status("directory-ex-restart", next_name(directory, 1, second), SUCCESS);
+    eq("directory-ex-restart", "same", same(first, second, 600), 1);
+    status("directory-ex-position", next_name(directory, 4, second), BAD_PARAMETER);
+    status("directory-ex-notify-class", NtNotifyChangeDirectoryFileEx(directory, 0, 0, 0, &iosb,
+           second, 600, 1, 0, 9), (NTSTATUS)0xc0000003u);
+    (void)NtClose(directory);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2006,8 +2040,9 @@ void NtProcessStartup(void *peb)
     private_security_case();
     library_case();
     thread_context_case();
+    directory_ex_case();
     io_object_case();
-    eq("PASS", "cases", completed, 42);
+    eq("PASS", "cases", completed, 43);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

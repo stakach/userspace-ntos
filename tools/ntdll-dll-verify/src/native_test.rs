@@ -42,6 +42,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtDuplicateToken",
     "RtlDefaultNpAcl",
     "RtlRemovePrivileges",
+    "NtQueryDirectoryFileEx",
+    "NtNotifyChangeDirectoryFileEx",
     "NtGetContextThread",
     "NtSetContextThread",
     "NtResumeThread",
