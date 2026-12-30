@@ -61,6 +61,7 @@ const FILE_IMPORTS: &[&str] = &[
     "RtlCreateUserProcess",
     "NtInitializeRegistry",
     "NtQuerySystemInformation",
+    "NtQuerySystemInformationEx",
     "NtApphelpCacheControl",
     "NtCreateFile",
     "NtOpenFile",

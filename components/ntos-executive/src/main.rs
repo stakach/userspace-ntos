@@ -215,6 +215,7 @@ mod provider_process_termination;
 mod completion_retry;
 mod paging_transfer;
 mod file_irp;
+mod logical_processor_topology;
 mod low_memory;
 mod parked_caller;
 mod section_pagein_work;

@@ -125,6 +125,7 @@ IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQuerySystemInformation(uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtQuerySystemInformationEx(uint32_t, const void *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationProcess(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
@@ -1659,6 +1660,50 @@ static void process_list_case(void)
     ++completed;
 }
 
+/* The processors that all records of one relationship name together. */
+static uint64_t related_processors(uint32_t relation, uint32_t mask_offset, NTSTATUS *result)
+{
+    static unsigned char records[0x4000];
+    uint64_t processors = 0; uint32_t used = 0;
+    *result = NtQuerySystemInformationEx(107, &relation, sizeof(relation), records, sizeof(records), &used);
+    if (*result != SUCCESS) return 0;
+    for (uint32_t at = 0; at < used; at += (uint32_t)field(records, at + 4, 4)) {
+        if (field(records, at, 4) != relation || field(records, at + 4, 4) == 0) return 0;
+        processors |= field(records, at + mask_offset, 8);
+    }
+    return processors;
+}
+static void processor_topology_case(void)
+{
+    static unsigned char records[0x4000];
+    uint32_t need = 0, used = 0, relation = 0; NTSTATUS result; HANDLE process = 0;
+    uint64_t group = related_processors(4, 0x48, &result), cores = 0, count = 0;
+    status("processor-group", result, SUCCESS);
+    for (uint64_t rest = group; rest != 0; rest &= rest - 1) ++count;
+    eq("processor-group", "some", count != 0, 1);
+    eq("processor-cores", "all", related_processors(0, 0x20, &result) == group, 1);
+    eq("processor-packages", "all", related_processors(3, 0x20, &result) == group, 1);
+    eq("processor-caches", "all", related_processors(2, 0x28, &result) == group, 1);
+    status("processor-no-relation", NtQuerySystemInformationEx(107, 0, 0, records, sizeof(records), 0), (NTSTATUS)0xc000000du);
+    status("processor-length", NtQuerySystemInformationEx(107, &relation, sizeof(relation), 0, 0, &need), (NTSTATUS)0xc0000004u);
+    eq("processor-length", "needed", need >= 0x30, 1);
+
+    status("processor-old-length", NtQuerySystemInformation(73, 0, 0, &need), (NTSTATUS)0xc0000004u);
+    status("processor-old", NtQuerySystemInformation(73, records, sizeof(records), &used), SUCCESS);
+    eq("processor-old", "length", used == need && used % 0x20 == 0, 1);
+    for (uint32_t at = 0; at < used; at += 0x20)
+        if (field(records, at + 8, 4) == 0) cores |= field(records, at, 8);
+    eq("processor-old", "cores", cores == group, 1);
+
+    status("processor-node", NtQuerySystemInformation(55, records, sizeof(records), 0), SUCCESS);
+    eq("processor-node", "all", field(records, 0, 4) == 0 && field(records, 8, 8) == group, 1);
+    status("processor-sets", NtQuerySystemInformationEx(175, &process, sizeof(process), records, sizeof(records), &used), SUCCESS);
+    eq("processor-sets", "one-each", used == count * 0x20 && field(records, 0, 4) == 0x20, 1);
+    process = (HANDLE)0x7ff0;
+    status("processor-sets-handle", NtQuerySystemInformationEx(175, &process, sizeof(process), records, sizeof(records), 0), (NTSTATUS)0xc0000008u);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2211,8 +2256,9 @@ void NtProcessStartup(void *peb)
     directory_ex_case();
     last_known_good_case();
     process_list_case();
+    processor_topology_case();
     io_object_case();
-    eq("PASS", "cases", completed, 45);
+    eq("PASS", "cases", completed, 46);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
