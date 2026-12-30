@@ -1007,6 +1007,14 @@ def profile_socket_arguments(environment):
     return ["-qmp", f"unix:{path},server=on,wait=off"]
 
 
+def disk_recording_arguments(path):
+    """Record every write and flush of the boot disk, whose drive `run_specs.sh` names."""
+    Path(path).write_bytes(b"")
+    return ["-set", "drive.bootdisk.format=blklogwrites",
+            "-set", "drive.bootdisk.log.driver=file",
+            "-set", f"drive.bootdisk.log.filename={path}"]
+
+
 def network_capture_arguments(path):
     """Record every frame of the guest's adapter, whose netdev `run_specs.sh` names."""
     return ["-object", f"filter-dump,id=netcapture,netdev=ntnet0,file={path}"]
@@ -1296,6 +1304,8 @@ def main():
                              "before Start-menu input")
     parser.add_argument("--data-disk", type=Path,
                         help="attach this raw image as the guest's second disk, or an .iso as a disc")
+    parser.add_argument("--record-disk", type=Path,
+                        help="record the boot disk's writes and flushes in this file")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
                             metavar="STEPS_JSON",
                         help="after the sealed Explorer desktop, drive guest input from a step "
@@ -1363,6 +1373,8 @@ def main():
     command += profile_socket_arguments(os.environ)
     if args.data_disk is not None:
         command += data_disk.qemu_arguments(args.data_disk.resolve())
+    if args.record_disk is not None:
+        command += disk_recording_arguments(args.record_disk.resolve())
     if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
         GUEST_MEMORY.unlink(missing_ok=True)
         command += guest_memory_arguments(GUEST_MEMORY, os.environ["QEMU_MEMORY"])

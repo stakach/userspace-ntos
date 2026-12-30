@@ -31,6 +31,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtResetWriteWatch",
     "NtReadFileScatter",
     "NtWriteFileGather",
+    "NtQueryVolumeInformationFile",
     "NtOpenProcessToken",
     "RtlCreateAndSetSD",
     "RtlCreateUserSecurityObject",

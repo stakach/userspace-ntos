@@ -94,6 +94,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-power-cut"
+version = "0.1.0"
+dependencies = [
+ "nt-boot-volume",
+ "nt-fs",
+ "nt-hive-core",
+ "nt-hive-regf",
+]
+
+[[package]]
 name = "driver-import-report"
 version = "0.1.0"
 dependencies = [
@@ -223,6 +233,15 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "nt-alpc-abi",
+]
+
+[[package]]
+name = "nt-boot-volume"
+version = "0.1.0"
+dependencies = [
+ "nt-fs",
+ "nt-hive-core",
+ "nt-hive-regf",
 ]
 
 [[package]]

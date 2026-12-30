@@ -65,7 +65,16 @@ def disk_validation_script():
     return textwrap.dedent(step.split("        run: |\n", 1)[1])
 
 
-def run_two_boots(*scenario, interaction_profile="desktop", filebasic_disk_state="fresh"):
+# Stands in for the tool: boot 2 must get the torn disk, and a lost volume must fail the run.
+FAKE_POWER_CUT = """#!/bin/sh
+cat "$1" > native-kvm-power-cut.txt
+[ -n "$POWER_CUT_UNTORN" ] || { echo torn > "$3"; rm "$1"; }
+exit "${POWER_CUT_RESULT:-0}"
+"""
+
+
+def run_two_boots(*scenario, interaction_profile="desktop", filebasic_disk_state="fresh",
+                  **power_cut):
     root = Path(tempfile.mkdtemp())
     try:
         (root / "scripts").mkdir()
@@ -77,7 +86,17 @@ def run_two_boots(*scenario, interaction_profile="desktop", filebasic_disk_state
         (root / "rust-micro/.tmp/disk.img").write_bytes(b"disk")
         env = {**os.environ, "SCENARIO": json.dumps(list(scenario)), "BOOT_SECONDS": "60",
                "INTERACT": "1", "INTERACTION_PROFILE": interaction_profile,
-               "FILEBASIC_DISK_STATE": filebasic_disk_state}
+               "FILEBASIC_DISK_STATE": filebasic_disk_state, **power_cut}
+        if power_cut:
+            helper = root / "scripts/ci_kvm_power_cut.sh"
+            helper.write_text(FAKE_POWER_CUT)
+            helper.chmod(0o755)
+            # GNU cp's option; the test also runs where cp has none.
+            (root / "bin").mkdir()
+            (root / "bin/cp").write_text('#!/bin/sh\n[ "$1" = --sparse=always ] && shift\n'
+                                         'exec /bin/cp "$@"\n')
+            (root / "bin/cp").chmod(0o755)
+            env["PATH"] = f"{root / 'bin'}:{env['PATH']}"
         for name in ("REQUIRE_PASSIVE_WORKER_PROBE", "REQUIRE_FAULT_SUPERVISOR_PROBE",
                      "REQUIRE_PROCESSOR_ROUTE", "REQUIRE_TIMER_WORKER", "REQUIRE_DELAY_ROUTE",
                      "REQUIRE_FOCUS_OBSERVER"):
@@ -109,6 +128,34 @@ class DesktopGateTests(unittest.TestCase):
         ):
             with self.subTest(serial=serial, failures=failures):
                 self.assertFalse(boot_verdict(serial, FAILED_STEP, failures).desktop_passed)
+
+
+class PowerCutWorkflowTests(unittest.TestCase):
+    PASSED = {"status": 0, "desktop": True}
+
+    def test_boot_1_is_recorded_and_boot_2_starts_from_a_torn_disk(self):
+        result, boots, evidence = run_two_boots(self.PASSED, self.PASSED, POWER_CUT="1")
+        self.assertEqual((result.returncode, boots), (0, 2), result.stderr)
+        self.assertEqual(evidence["native-kvm-power-cut.txt"], "disk", "the disk before boot 1")
+        self.assertIn("--record-disk", evidence["native-kvm-boot-args-1.json"])
+        self.assertNotIn("--record-disk", evidence["native-kvm-boot-args-2.json"])
+        self.assertNotEqual(evidence["native-kvm-image-after-boot1.sha256"].split()[0],
+                            evidence["native-kvm-image-after-boot2.sha256"].split()[0])
+
+    def test_a_lost_volume_fails_the_run_after_boot_2(self):
+        result, boots, _ = run_two_boots(self.PASSED, self.PASSED,
+                                         POWER_CUT="1", POWER_CUT_RESULT="1")
+        self.assertEqual((result.returncode, boots), (1, 2), result.stderr)
+
+    def test_boot_2_never_runs_on_the_disk_that_was_not_cut(self):
+        result, boots, _ = run_two_boots(self.PASSED, self.PASSED,
+                                         POWER_CUT="1", POWER_CUT_UNTORN="1")
+        self.assertEqual((result.returncode, boots), (1, 1), result.stderr)
+
+    def test_an_ordinary_run_records_nothing(self):
+        result, _, evidence = run_two_boots(self.PASSED, self.PASSED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--record-disk", evidence["native-kvm-boot-args-1.json"])
 
 
 class TwoBootWorkflowTests(unittest.TestCase):

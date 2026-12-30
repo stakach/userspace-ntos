@@ -208,6 +208,8 @@ mod event_terminal_receipt;
 #[path = "file_image_section.rs"]
 pub(crate) mod file_image_section;
 
+#[path = "exec_file_position.rs"]
+mod file_position;
 #[path = "exec_file_query.rs"]
 mod file_query;
 
@@ -27106,27 +27108,6 @@ impl ExecNtHandler {
         Some(out_len)
     }
 
-    pub(crate) fn is_named_pipe_root_path(name16: &[u16]) -> bool {
-        let mut end = name16.len();
-        while end > 1 && name16[end - 1] == b'\\' as u16 {
-            end -= 1;
-        }
-        let path = &name16[..end];
-        [
-            b"\\??\\pipe" as &[u8],
-            b"\\dosdevices\\pipe",
-            b"\\device\\namedpipe",
-        ]
-        .iter()
-        .any(|candidate| {
-            path.len() == candidate.len()
-                && path
-                    .iter()
-                    .zip(*candidate)
-                    .all(|(&unit, &byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
-        })
-    }
-
     unsafe fn create_registered_kernel_file(
         &mut self,
         root: FileParseRoot,
@@ -28672,6 +28653,36 @@ impl ExecNtHandler {
             }
             Ok(())
         })();
+        self.release_file_reference(route.file_id);
+        result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
+    }
+
+    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent.
+    unsafe fn service_hosted_query_device_information(
+        &mut self,
+        handle: u64,
+        iosb: u64,
+        output: u64,
+        capture: &file_capture::HostedFileCapture,
+        device: nt_io_manager::DeviceId,
+        mounted: bool,
+    ) -> u32 {
+        let route = capture.route;
+        match self.prepare_hosted_file_io(route, handle, capture.granted_access) {
+            Ok(true) => {}
+            Ok(false) => return STATUS_PENDING,
+            Err(status) => return status,
+        }
+        // Inline queries own Busy/reference retirement, but never change the File event.
+        let result = driver_launch::device_information(device, mounted).and_then(|bytes| {
+            if self.xas_try_write_buf(output, &bytes)
+                && self.write_current_iosb(iosb, nt_fs::STATUS_SUCCESS, bytes.len() as u64)
+            {
+                Ok(())
+            } else {
+                Err(STATUS_ACCESS_VIOLATION)
+            }
+        });
         self.release_file_reference(route.file_id);
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
@@ -32221,7 +32232,7 @@ impl ExecNtHandler {
             }
         };
         if matches!(parse_root, FileParseRoot::Absolute)
-            && !Self::is_named_pipe_root_path(name16)
+            && nt_fs::named_pipe_root_name(name16).is_none()
             && !nt_fs::is_named_pipe_path(name16)
         {
             let resolved = driver_launch::resolve_hosted_device_file_name(
@@ -32419,7 +32430,8 @@ impl ExecNtHandler {
             return status;
         }
         // One exact Object Manager resolution serves peer classification and the mounted route.
-        let named_pipe = Self::is_named_pipe_root_path(name16) || nt_fs::is_named_pipe_path(name16);
+        let named_pipe = nt_fs::named_pipe_root_name(name16).is_some()
+            || nt_fs::is_named_pipe_path(name16);
         let owned_resolution = (!named_pipe && resolved.is_none()).then(||
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0,
@@ -32452,25 +32464,21 @@ impl ExecNtHandler {
             }
         }
         // Named-pipe root and endpoint opens both cross the canonical NPFS CREATE boundary. The root
-        // path opens a real RootDcb FILE_OBJECT; a leaf path connects to its FCB endpoint.
+        // path opens a real RootDcb FILE_OBJECT, the bare device its VCB, and a leaf path connects
+        // to its FCB endpoint.
         {
-            let is_pipe_root = Self::is_named_pipe_root_path(name16);
-            if is_pipe_root || nt_fs::is_named_pipe_path(name16) {
+            let root_name = nt_fs::named_pipe_root_name(name16);
+            if root_name.is_some() || nt_fs::is_named_pipe_path(name16) {
                 let mut leaf_buf = [0u16; FILE_OBJECT_NAME_CAP + 1];
-                let leaf_len = if is_pipe_root {
-                    leaf_buf[0] = b'\\' as u16;
-                    1
-                } else {
-                    let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
-                        return STATUS_OBJECT_NAME_INVALID;
-                    };
-                    len
-                };
-                let leaf = &leaf_buf[..leaf_len];
-                let provider_context = if is_pipe_root {
-                    0
-                } else {
-                    nt_io_manager::pipe_name_hash(&leaf)
+                let (leaf, provider_context) = match root_name {
+                    Some(name) => (name, 0),
+                    None => {
+                        let Some(len) = Self::pipe_leaf16_into(name16, &mut leaf_buf) else {
+                            return STATUS_OBJECT_NAME_INVALID;
+                        };
+                        let leaf = &leaf_buf[..len];
+                        (leaf, nt_io_manager::pipe_name_hash(leaf))
+                    }
                 };
                 let dispatch = self.npfs_create_file(
                     nt_io_manager::CreateEndpoint::File,
@@ -38469,6 +38477,21 @@ impl ExecNtHandler {
                     access,
                 )) {
                     return STATUS_ACCESS_DENIED;
+                }
+
+                if let Some(capture) = hosted_capture.as_ref() {
+                    use nt_io_manager::direct_device_open::VolumeQueryRoute;
+                    match driver_launch::hosted_volume_query_route(
+                        capture.route.file_id, information_class,
+                    ) {
+                        Ok(VolumeQueryRoute::Driver) => {}
+                        Ok(VolumeQueryRoute::Device { device, mounted }) => {
+                            return self.service_hosted_query_device_information(
+                                args[0], iosb, output, capture, device, mounted,
+                            );
+                        }
+                        Err(status) => return status,
+                    }
                 }
 
                 if information_class == nt_fs::FILE_FS_DRIVER_PATH_INFORMATION {
