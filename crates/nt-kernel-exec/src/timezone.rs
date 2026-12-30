@@ -3,6 +3,7 @@
 use crate::rtl_time::{cutover_time_to_system_time, TimeFields};
 
 pub const RTL_TIME_ZONE_INFORMATION_SIZE: usize = 0xac;
+pub const RTL_DYNAMIC_TIME_ZONE_INFORMATION_SIZE: usize = 0x1b0;
 pub const TIME_ZONE_ID_UNKNOWN: u32 = 0;
 pub const TIME_ZONE_ID_STANDARD: u32 = 1;
 pub const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
@@ -197,6 +198,29 @@ fn registry_name(value_type: u32, data: &[u8]) -> Option<[u16; 32]> {
     Some(output)
 }
 
+/// `RTL_DYNAMIC_TIME_ZONE_INFORMATION`: the time zone with the name of its key below
+/// `Time Zones`, where its rules for each year are.
+pub fn encode_dynamic(
+    information: TimeZoneInformation,
+    key_name: Option<(u32, &[u8])>,
+    daylight_disabled: Option<(u32, &[u8])>,
+) -> [u8; RTL_DYNAMIC_TIME_ZONE_INFORMATION_SIZE] {
+    const KEY_NAME: core::ops::Range<usize> =
+        RTL_TIME_ZONE_INFORMATION_SIZE..RTL_TIME_ZONE_INFORMATION_SIZE + 128 * 2;
+    let mut output = [0u8; RTL_DYNAMIC_TIME_ZONE_INFORMATION_SIZE];
+    output[..RTL_TIME_ZONE_INFORMATION_SIZE].copy_from_slice(&information.encode());
+    if let Some((REG_SZ, name)) = key_name {
+        // Up to the terminator, which must fit too. Older systems left junk behind it.
+        let units = name.chunks_exact(2).take_while(|unit| *unit != [0, 0]).count();
+        if units < 128 {
+            output[KEY_NAME][..units * 2].copy_from_slice(&name[..units * 2]);
+        }
+    }
+    let disabled = daylight_disabled.and_then(|(value_type, data)| registry_i32(value_type, data));
+    output[KEY_NAME.end] = u8::from(disabled.is_some_and(|value| value != 0));
+    output
+}
+
 fn registry_time_fields(value_type: u32, data: &[u8]) -> Option<TimeFields> {
     (value_type == REG_BINARY && data.len() == 16).then(|| read_time_fields(data, 0))
 }
@@ -384,6 +408,24 @@ mod tests {
         let mut full = [1u16; 32];
         full[31] = 0;
         assert_eq!(terminated_name_byte_length(&full), Some(64));
+    }
+
+    #[test]
+    fn the_dynamic_record_names_the_key_of_the_zone() {
+        let information = TimeZoneInformation { bias: -600, ..Default::default() };
+        let name: Vec<u8> = "AUS\0junk".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let on = 1u32.to_le_bytes();
+        let output = encode_dynamic(information, Some((REG_SZ, &name)), Some((REG_DWORD, &on)));
+        assert_eq!(output[..0xac], information.encode());
+        assert_eq!(output[0xac..0xb4], [b'A', 0, b'U', 0, b'S', 0, 0, 0]);
+        assert!(output[0xb4..0x1ac].iter().all(|byte| *byte == 0));
+        assert_eq!(output[0x1ac..], [1, 0, 0, 0]);
+        // Values of another type and a name without room for its terminator say nothing.
+        let long = [1u8; 256];
+        for key in [None, Some((REG_DWORD, &name[..])), Some((REG_SZ, &long[..]))] {
+            let output = encode_dynamic(information, key, None);
+            assert!(output[0xac..].iter().all(|byte| *byte == 0));
+        }
     }
 
     #[test]

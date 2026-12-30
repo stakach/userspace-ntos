@@ -4,9 +4,15 @@ use crate::{STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID
 
 pub const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 
+mod firmware_table;
+mod handle_list;
+mod machine_records;
 mod process_list;
 pub mod processor_times;
 mod records;
+pub use firmware_table::*;
+pub use handle_list::*;
+pub use machine_records::*;
 pub use process_list::*;
 pub use records::*;
 
@@ -50,7 +56,15 @@ pub const fn supports_query_output(class: u32) -> bool {
         | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS | SYSTEM_PROCESS_ID_INFORMATION_CLASS
         | SYSTEM_NUMA_PROCESSOR_MAP_CLASS | SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS
         | SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS
-        | SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS)
+        | SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS
+        | SYSTEM_HANDLE_INFORMATION_CLASS | SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS
+        | SYSTEM_FILE_CACHE_INFORMATION_CLASS | SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS
+        | SYSTEM_EMULATION_BASIC_INFORMATION_CLASS | SYSTEM_EMULATION_PROCESSOR_INFORMATION_CLASS
+        | SYSTEM_MODULE_INFORMATION_EX_CLASS | SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION_CLASS
+        | SYSTEM_CODE_INTEGRITY_INFORMATION_CLASS | SYSTEM_PROCESSOR_BRAND_STRING_CLASS
+        | SYSTEM_NATIVE_BASIC_INFORMATION_CLASS | SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX_CLASS
+        | SYSTEM_PROCESSOR_FEATURES_INFORMATION_CLASS
+        | SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS)
 }
 
 #[cfg(test)]
@@ -358,6 +372,10 @@ pub struct SystemModuleEntry {
     pub offset_to_file_name: u16,
     pub full_path_name_len: u16,
     pub full_path_name: [u8; RTL_PROCESS_MODULE_FULL_PATH_NAME_SIZE],
+    /// From the image's own headers.
+    pub check_sum: u32,
+    pub time_date_stamp: u32,
+    pub default_base: u64,
 }
 
 impl SystemModuleEntry {
@@ -373,6 +391,9 @@ impl SystemModuleEntry {
         offset_to_file_name: 0,
         full_path_name_len: 0,
         full_path_name: [0; RTL_PROCESS_MODULE_FULL_PATH_NAME_SIZE],
+        check_sum: 0,
+        time_date_stamp: 0,
+        default_base: 0,
     };
 
     pub fn new(
@@ -405,6 +426,9 @@ impl SystemModuleEntry {
             offset_to_file_name: module_file_name_offset(full_path_name),
             full_path_name_len: full_path_name.len() as u16,
             full_path_name: [0; RTL_PROCESS_MODULE_FULL_PATH_NAME_SIZE],
+            check_sum: 0,
+            time_date_stamp: 0,
+            default_base: 0,
         };
         entry.full_path_name[..full_path_name.len()].copy_from_slice(full_path_name);
         Some(entry)
@@ -496,6 +520,14 @@ pub enum SystemInformationKind {
     TimeAdjustment,
     KernelDebugger,
     RangeStart,
+    SharedDataAlignment,
+    EmulationProcessor,
+    DynamicTimeZone,
+    CodeIntegrity,
+    ProcessorBrand,
+    FileCache,
+    KernelDebuggerEx,
+    ProcessorFeatures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,10 +640,11 @@ pub fn query_plan(class: u32, buffer_length: usize) -> Result<QueryPlan, QueryEr
         SYSTEM_RANGE_START_INFORMATION_CLASS => fixed_record_plan(
             SystemInformationKind::RangeStart, SYSTEM_RANGE_START_INFORMATION_SIZE,
             buffer_length == SYSTEM_RANGE_START_INFORMATION_SIZE, false),
-        _ => Err(QueryError {
-            status: STATUS_INVALID_INFO_CLASS,
-            return_length: 0,
-        }),
+        _ => match machine_records::record(class) {
+            Some((kind, size, exact)) => fixed_record_plan(
+                kind, size, buffer_length == size || !exact && buffer_length > size, true),
+            None => Err(QueryError { status: STATUS_INVALID_INFO_CLASS, return_length: 0 }),
+        },
     }
 }
 

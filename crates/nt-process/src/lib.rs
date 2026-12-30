@@ -61,7 +61,7 @@ mod next_object;
 pub use next_object::IterationOrder;
 mod process_timer_resolution;
 mod process_list;
-pub use process_list::{ListedProcess, ListedThread};
+pub use process_list::{ListedHandle, ListedProcess, ListedThread};
 pub use process_timer_resolution::STATUS_TIMER_RESOLUTION_NOT_SET;
 mod process_session;
 mod ps_object_security;

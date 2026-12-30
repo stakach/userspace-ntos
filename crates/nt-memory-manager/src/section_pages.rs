@@ -41,6 +41,20 @@ impl GenericSectionTable {
         Ok(SectionPagePublication::Inserted)
     }
 
+    /// The pages in memory that hold a file's data, each counted once however many sections and
+    /// processes share it.
+    pub fn resident_file_page_count(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|page| {
+                page.live
+                    && page.frame != 0
+                    && self.control_areas.iter()
+                        .any(|area| area.id == page.control_area && area.file.is_some())
+            })
+            .count()
+    }
+
     pub fn page_frame(&self, section_index: usize, page_index: u64) -> Option<u64> {
         let area = self.control_area(section_index)?.id;
         self.pages
