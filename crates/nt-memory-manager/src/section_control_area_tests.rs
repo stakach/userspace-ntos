@@ -130,6 +130,23 @@ fn routed_file_identity_uses_mount_and_file_internal_index() {
 }
 
 #[test]
+fn a_page_of_a_file_is_counted_once_and_a_pagefile_page_never() {
+    let mut table = GenericSectionTable::new();
+    let first = section(&mut table, 7, key(100), 0x2000, 0x2000);
+    let again = section(&mut table, 8, key(100), 0x2000, 0x2000);
+    let private = table
+        .create(2, 9, 0x1000, crate::PAGE_READWRITE, SECTION_ATTR_SEC_COMMIT,
+            GenericSectionBacking::anonymous())
+        .unwrap();
+    assert_eq!(table.resident_file_page_count(), 0);
+    assert!(table.set_page_frame(first, 0, 1000));
+    assert!(table.set_page_frame(again, 0, 1000));
+    assert!(table.set_page_frame(again, 1, 1001));
+    assert!(table.set_page_frame(private, 0, 1002));
+    assert_eq!(table.resident_file_page_count(), 2);
+}
+
+#[test]
 fn independently_created_sections_share_canonical_frames_and_dirty_state() {
     let mut table = GenericSectionTable::new();
     let a = section(&mut table, 7, key(100), 0x2000, 0x2000);

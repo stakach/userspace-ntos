@@ -44,7 +44,7 @@ fn position(haystack: &str, needle: &str) -> usize {
 fn an_open_checks_the_path_and_the_link_before_a_handle_exists() {
     let open = method(LINKS, "unsafe fn nt_open_symbolic_link_object(");
     let admit = position(&open, "self.open_named_object(OBJ_KIND_SYMBOLIC_LINK,");
-    assert!(admit < position(&open, "self.publish_symbolic_link_handle(index, access, out)"));
+    assert!(admit < position(&open, "self.publish_symbolic_link_handle(index, access, captured.attributes, out)"));
     assert!(!open.contains("self.mint_object_namespace_handle("));
     position(&squash(HANDLER), "self.nt_open_symbolic_link_object(args, ctx.previous_mode)");
 }

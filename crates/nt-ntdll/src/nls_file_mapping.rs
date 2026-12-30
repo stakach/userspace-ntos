@@ -6,6 +6,7 @@
 pub const LOCALE_NLS_PATH: &str = "\\SystemRoot\\System32\\locale.nls";
 pub const SORTDEFAULT_NLS_PATH: &str = "\\SystemRoot\\System32\\sortdefault.nls";
 const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const STATUS_INVALID_PARAMETER_1: u32 = 0xc000_00ef;
 const MAX_LOCALE_MAPPING_SIZE: u64 = 64 * 1024 * 1024;
 const NLS_LOCALE_MAGIC: u32 = 0x5344_534e;
@@ -15,6 +16,34 @@ pub struct NlsFileMapping {
     pub address: u64,
     pub lcid: u32,
     pub size: u64,
+}
+
+impl NlsFileMapping {
+    /// Give the mapping `read` finds to the caller of an exported routine. A caller that does
+    /// not want the size passes no pointer for it, as kernel32 does.
+    ///
+    /// # Safety
+    /// Each pointer that is not null is writable.
+    pub unsafe fn give_to_caller(
+        read: impl FnOnce() -> Result<Self, u32>,
+        address: *mut u64,
+        lcid: *mut u32,
+        size: *mut i64,
+    ) -> Result<(), u32> {
+        if address.is_null() || lcid.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mapping = read()?;
+        // SAFETY: caller contract.
+        unsafe {
+            address.write(mapping.address);
+            lcid.write(mapping.lcid);
+            if !size.is_null() {
+                size.write(mapping.size as i64);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,19 +300,15 @@ impl NlsFileMappingOps for NativeNlsOps {
 /// ordinary file/Section services own every effect and the returned view has process lifetime.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn initialize_native(address: u64, lcid: u64, size: u64) -> u64 {
-    if address == 0 || lcid == 0 || size == 0 {
-        return 0xc000_000d;
-    }
-    let mapping = match initialize_nls_files(&mut NativeNlsOps) {
-        Ok(mapping) => mapping,
-        Err(status) => return u64::from(status),
+    let given = unsafe {
+        NlsFileMapping::give_to_caller(
+            || initialize_nls_files(&mut NativeNlsOps),
+            address as *mut u64,
+            lcid as *mut u32,
+            size as *mut i64,
+        )
     };
-    unsafe {
-        (address as *mut u64).write(mapping.address);
-        (lcid as *mut u32).write(mapping.lcid);
-        (size as *mut i64).write(mapping.size as i64);
-    }
-    0
+    given.err().map_or(0, u64::from)
 }
 
 /// The exported `NtGetNlsSectionPtr` user-mode wrapper over the installed NLS data files.

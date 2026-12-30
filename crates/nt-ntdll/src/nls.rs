@@ -84,7 +84,9 @@ mod tests {
 
 #[cfg(test)]
 mod locale_file_mapping_tests {
-    use crate::nls_file_mapping::{get_nls_section_ptr, initialize_nls_files, NlsFileMappingOps};
+    use crate::nls_file_mapping::{
+        get_nls_section_ptr, initialize_nls_files, NlsFileMapping, NlsFileMappingOps,
+    };
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -170,6 +172,36 @@ mod locale_file_mapping_tests {
         assert_eq!(first.size, fake.bytes.len() as u64);
         assert_eq!(fake.closed, vec![11, 22, 11, 22]);
         assert!(fake.unmapped.is_empty());
+    }
+
+    #[test]
+    fn a_caller_needs_the_address_and_the_locale_but_not_the_size() {
+        // kernel32's locale start-up passes no size.
+        let found = NlsFileMapping { address: 0x1234_0000, lcid: 0x409, size: 0x1000 };
+        let (mut address, mut lcid, mut size) = (0u64, 0u32, 0i64);
+        // SAFETY: every pointer is null or a live local.
+        unsafe {
+            let given = NlsFileMapping::give_to_caller(
+                || Ok(found),
+                &mut address,
+                &mut lcid,
+                core::ptr::null_mut(),
+            );
+            assert_eq!((given, address, lcid), (Ok(()), 0x1234_0000, 0x409));
+            let given =
+                NlsFileMapping::give_to_caller(|| Ok(found), &mut address, &mut lcid, &mut size);
+            assert_eq!((given, size), (Ok(()), 0x1000));
+            let unread = || -> Result<NlsFileMapping, u32> { panic!("mapped for nobody") };
+            let refused = NlsFileMapping::give_to_caller(unread, core::ptr::null_mut(), &mut lcid, &mut size);
+            assert_eq!(refused, Err(0xc000_000d));
+            let refused =
+                NlsFileMapping::give_to_caller(unread, &mut address, core::ptr::null_mut(), &mut size);
+            assert_eq!(refused, Err(0xc000_000d));
+            let failed = || Err(0xc000_009a);
+            let failed = NlsFileMapping::give_to_caller(failed, &mut address, &mut lcid, core::ptr::null_mut());
+            assert_eq!(failed, Err(0xc000_009a));
+        }
+        assert_eq!((address, lcid, size), (0x1234_0000, 0x409, 0x1000));
     }
 
     #[test]

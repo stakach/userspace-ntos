@@ -52,7 +52,7 @@ fn a_new_job_is_assigned_its_descriptor_before_a_name_or_handle_publishes_it() {
     let name = position(&nt, "self.publish_object_name(name, OBJ_KIND_JOB");
     let handle = position(
         &nt,
-        "self.mint_job_handle(id, nt_process::job::map_job_access(desired_access))",
+        "self.mint_job_handle(id, nt_process::job::map_job_access(desired_access),",
     );
     assert!(assign < create && create < insert && insert < name && name < handle);
 }
@@ -64,14 +64,14 @@ fn an_existing_job_is_opened_only_through_its_descriptor_check() {
         &create,
         "self.authorize_job_open(id, desired_access, previous_mode, path)",
     );
-    assert!(check < position(&create, "self.mint_job_handle(id, granted)"));
+    assert!(check < position(&create, "self.mint_job_handle(id, granted, captured.attributes)"));
 
     let open = body(HANDLER, "unsafe fn nt_open_job_object(");
     let check = position(
         &open,
         "self.authorize_job_open(id, nt_ulong_arg(args[1]), previous_mode, path)",
     );
-    assert!(check < position(&open, "self.mint_job_handle(id, granted)"));
+    assert!(check < position(&open, "self.mint_job_handle(id, granted, captured.attributes)"));
 
     // The handle stores exactly the access its caller decided.
     let mint = body(HANDLER, "fn mint_job_handle(");

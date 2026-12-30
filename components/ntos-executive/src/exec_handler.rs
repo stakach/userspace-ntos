@@ -156,6 +156,10 @@ mod file_flush;
 
 #[path = "exec_process_list.rs"]
 mod process_list;
+#[path = "exec_handle_list.rs"]
+mod handle_list;
+#[path = "exec_machine_information.rs"]
+mod machine_information;
 #[path = "exec_processor_information.rs"]
 mod processor_information;
 
@@ -3042,20 +3046,7 @@ fn native_processor_registry_identifier() -> alloc::string::String {
 }
 
 fn native_processor_name_identifier() -> Option<alloc::string::String> {
-    use core::arch::x86_64::__cpuid;
-
-    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-        return None;
-    }
-    let mut bytes = [0u8; 48];
-    for (index, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
-        let registers = __cpuid(leaf);
-        let offset = index * 16;
-        bytes[offset..offset + 4].copy_from_slice(&registers.eax.to_le_bytes());
-        bytes[offset + 4..offset + 8].copy_from_slice(&registers.ebx.to_le_bytes());
-        bytes[offset + 8..offset + 12].copy_from_slice(&registers.ecx.to_le_bytes());
-        bytes[offset + 12..offset + 16].copy_from_slice(&registers.edx.to_le_bytes());
-    }
+    let bytes = machine_information::processor_brand()?;
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -9512,8 +9503,21 @@ impl ExecNtHandler {
         object: nt_process::HandleObject,
         granted_access: u32,
     ) -> Result<nt_process::Handle, u32> {
+        self.insert_requested_handle(pid, object, granted_access, 0)
+    }
+
+    /// Insert the handle that answers a request with `attributes`
+    /// (`OBJECT_ATTRIBUTES.Attributes`).
+    pub(crate) fn insert_requested_handle(
+        &mut self,
+        pid: nt_process::ProcessId,
+        object: nt_process::HandleObject,
+        granted_access: u32,
+        attributes: u32,
+    ) -> Result<nt_process::Handle, u32> {
         let cap_before = self.pm.handle_capacity(pid);
-        let handle = self.pm.insert_handle(pid, object, granted_access)?;
+        let handle =
+            self.pm.insert_handle_for_attributes(pid, object, granted_access, attributes)?;
         self.record_process_handle_insert(pid, cap_before);
         Ok(handle)
     }
@@ -9855,14 +9859,16 @@ impl ExecNtHandler {
     }
 
     /// A handle of the current process to the object at namespace `index`, holding `access`.
-    fn mint_object_namespace_handle(&mut self, index: usize, access: u32) -> Option<u64> {
+    fn mint_object_namespace_handle(
+        &mut self, index: usize, access: u32, attributes: u32,
+    ) -> Option<u64> {
         let entry = self.obj_ns.get(index)?;
         if !entry.is_live() {
             return None;
         }
         let tag = Self::object_namespace_handle_tag(entry.kind, index)?;
         let pid = self.pm_pid_for_pi(self.pi)?;
-        self.insert_process_handle(pid, nt_process::HandleObject::Opaque(tag), access)
+        self.insert_requested_handle(pid, nt_process::HandleObject::Opaque(tag), access, attributes)
             .ok()
             .map(|handle| handle as u64)
     }
@@ -10480,8 +10486,10 @@ impl ExecNtHandler {
     }
 
     /// Mint a process-local event handle that references a shared executive event identity.
-    pub(crate) fn mint_event_handle(&mut self, event_index: usize, access: u32) -> Option<u64> {
-        self.mint_event_handle_for_pi(self.pi, event_index, access)
+    pub(crate) fn mint_event_handle(
+        &mut self, event_index: usize, access: u32, attributes: u32,
+    ) -> Option<u64> {
+        self.mint_event_handle_for_pi(self.pi, event_index, access, attributes)
     }
 
     fn mint_event_handle_for_pi(
@@ -10489,24 +10497,13 @@ impl ExecNtHandler {
         pi: usize,
         event_index: usize,
         access: u32,
-    ) -> Option<u64> {
-        let owner = self.pm_pid_for_pi(pi)?;
-        self.mint_event_handle_for_pi_in_table(pi, event_index, access, owner, false)
-    }
-
-    fn mint_event_handle_for_pi_in_table(
-        &mut self,
-        pi: usize,
-        event_index: usize,
-        access: u32,
-        table_owner: nt_process::ProcessId,
-        kernel_handle: bool,
+        attributes: u32,
     ) -> Option<u64> {
         let pid = self.pm_pid_for_pi(pi)?;
         let generation = self.hosted_process_generation(pi)?;
         self.mint_event_handle_for_owner(event_index, access,
             nt_kernel_exec::EventObjectOwner::new(pid as u64, generation),
-            table_owner, kernel_handle)
+            pid, false, attributes)
     }
 
     fn mint_event_handle_for_owner(
@@ -10516,6 +10513,7 @@ impl ExecNtHandler {
         event_owner: nt_kernel_exec::EventObjectOwner,
         table_owner: nt_process::ProcessId,
         kernel_handle: bool,
+        attributes: u32,
     ) -> Option<u64> {
         let entry = self.obj_ns.get(event_index)?;
         if !entry.is_live()
@@ -10540,7 +10538,8 @@ impl ExecNtHandler {
             return None;
         }
         let object = nt_process::HandleObject::Event(id.0);
-        match self.insert_process_handle(table_owner, object, nt_kernel_exec::map_event_access(access)) {
+        match self.insert_requested_handle(table_owner, object,
+            nt_kernel_exec::map_event_access(access), attributes) {
             Ok(handle) => Some(u64::from(handle) | if kernel_handle {
                 nt_process::native_handle::KERNEL_HANDLE_TAG
             } else { 0 }),
@@ -10611,14 +10610,17 @@ impl ExecNtHandler {
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    pub(crate) fn mint_timer_handle(&mut self, timer_index: usize, access: u32) -> Option<u64> {
+    pub(crate) fn mint_timer_handle(
+        &mut self, timer_index: usize, access: u32, attributes: u32,
+    ) -> Option<u64> {
         let pid = self.pm_pid_for_pi(self.pi)?;
         let tag = TIMER_HANDLE_TAG | timer_index as u64;
         let handle = self
-            .insert_process_handle(
+            .insert_requested_handle(
                 pid,
                 nt_process::HandleObject::Opaque(tag),
                 nt_kernel_exec::map_timer_access(access),
+                attributes,
             )
             .ok()?;
         Some(handle as u64)
@@ -10681,14 +10683,17 @@ impl ExecNtHandler {
         0
     }
 
-    pub(crate) fn mint_semaphore_handle(&mut self, index: usize, access: u32) -> Option<u64> {
+    pub(crate) fn mint_semaphore_handle(
+        &mut self, index: usize, access: u32, attributes: u32,
+    ) -> Option<u64> {
         let pid = self.pm_pid_for_pi(self.pi)?;
         let tag = SEMAPHORE_HANDLE_TAG | index as u64;
         let handle = self
-            .insert_process_handle(
+            .insert_requested_handle(
                 pid,
                 nt_process::HandleObject::Opaque(tag),
                 nt_kernel_exec::map_semaphore_access(access),
+                attributes,
             )
             .ok()?;
         Some(handle as u64)
@@ -10734,14 +10739,17 @@ impl ExecNtHandler {
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    pub(crate) fn mint_mutant_handle(&mut self, index: usize, access: u32) -> Option<u64> {
+    pub(crate) fn mint_mutant_handle(
+        &mut self, index: usize, access: u32, attributes: u32,
+    ) -> Option<u64> {
         let pid = self.pm_pid_for_pi(self.pi)?;
         let tag = MUTANT_HANDLE_TAG | index as u64;
         let handle = self
-            .insert_process_handle(
+            .insert_requested_handle(
                 pid,
                 nt_process::HandleObject::Opaque(tag),
                 nt_kernel_exec::map_mutant_access(access),
+                attributes,
             )
             .ok()?;
         Some(handle as u64)
@@ -12116,13 +12124,16 @@ impl ExecNtHandler {
         abandoned
     }
 
-    pub(crate) fn mint_io_completion_handle(&mut self, object_id: u32, access: u32) -> Option<u64> {
+    pub(crate) fn mint_io_completion_handle(
+        &mut self, object_id: u32, access: u32, attributes: u32,
+    ) -> Option<u64> {
         let pid = self.pm_pid_for_pi(self.pi)?;
         let handle = self
-            .insert_process_handle(
+            .insert_requested_handle(
                 pid,
                 nt_process::HandleObject::IoCompletion(object_id),
                 nt_security::NamedObjectType::IoCompletion.creator_access(access),
+                attributes,
             )
             .ok()?;
         Some(handle as u64)
@@ -16599,67 +16610,6 @@ impl ExecNtHandler {
         0
     }
 
-    fn query_object_type_name(
-        &self,
-        object: nt_process::HandleObject,
-        namespace_kind: Option<u8>,
-    ) -> &'static [u8] {
-        match namespace_kind {
-            Some(0) => b"Directory",
-            Some(1) => b"SymbolicLink",
-            Some(2) => b"Event",
-            Some(3) => b"Semaphore",
-            Some(4) => b"Mutant",
-            Some(OBJ_KIND_TIMER) => b"Timer",
-            Some(OBJ_KIND_IO_COMPLETION) => b"IoCompletion",
-            _ => match object {
-                nt_process::HandleObject::Process(_) => b"Process",
-                nt_process::HandleObject::Thread(_) => b"Thread",
-                nt_process::HandleObject::Section(_) => b"Section",
-                nt_process::HandleObject::Event(_) => b"Event",
-                nt_process::HandleObject::File(_)
-                | nt_process::HandleObject::RoutedFile { .. }
-                | nt_process::HandleObject::DiskFile { .. }
-                | nt_process::HandleObject::OverlayFile(_) => b"File",
-                nt_process::HandleObject::IoCompletion(_) => b"IoCompletion",
-                nt_process::HandleObject::Reserve { kind, .. } => kind.type_name(),
-                nt_process::HandleObject::RegistryKey(_) => b"Key",
-                nt_process::HandleObject::ObjectDirectory(_) => b"Directory",
-                // The provider type's registered name is not yet projected for either.
-                nt_process::HandleObject::DynamicObject { .. }
-                | nt_process::HandleObject::UserObject(_) => b"Object",
-                nt_process::HandleObject::Token(_) | nt_process::HandleObject::TokenObject(_) => {
-                    b"Token"
-                }
-                nt_process::HandleObject::DebugObject(_) => b"DebugObject",
-                nt_process::HandleObject::Job(_) => b"Job",
-                nt_process::HandleObject::AlpcPort { .. } => b"ALPC Port",
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & SEMAPHORE_HANDLE_TAG_MASK == SEMAPHORE_HANDLE_TAG =>
-                {
-                    b"Semaphore"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & MUTANT_HANDLE_TAG_MASK == MUTANT_HANDLE_TAG =>
-                {
-                    b"Mutant"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & TIMER_HANDLE_TAG_MASK == TIMER_HANDLE_TAG =>
-                {
-                    b"Timer"
-                }
-                nt_process::HandleObject::Opaque(tag)
-                    if tag & OBJECT_NAMESPACE_HANDLE_TAG_MASK == SYMBOLIC_LINK_HANDLE_TAG =>
-                {
-                    b"SymbolicLink"
-                }
-                nt_process::HandleObject::KeyedEvent(_) => b"KeyedEvent",
-                nt_process::HandleObject::Opaque(_) => b"Object",
-            },
-        }
-    }
-
     fn query_object_namespace_index(
         &self,
         object: nt_process::HandleObject,
@@ -16926,47 +16876,6 @@ impl ExecNtHandler {
         n
     }
 
-    fn query_object_type_catalog() -> &'static [&'static [u8]] {
-        &[
-            b"Directory",
-            b"SymbolicLink",
-            b"Event",
-            b"Semaphore",
-            b"Mutant",
-            b"Timer",
-            b"Process",
-            b"Thread",
-            b"Section",
-            b"File",
-            b"IoCompletion",
-            b"Key",
-            b"Token",
-            b"DebugObject",
-            b"KeyedEvent",
-            b"UserApcReserve",
-            b"IoCompletionReserve",
-            b"Object",
-        ]
-    }
-
-    fn align_query_object_offset(value: usize) -> Option<usize> {
-        value.checked_add(7).map(|v| v & !7)
-    }
-
-    fn query_object_type_record_size(type_name: &[u8]) -> Option<usize> {
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
-        let bytes = type_name.len().checked_mul(2)?.checked_add(2)?;
-        Self::align_query_object_offset(OBJECT_TYPE_INFORMATION_SIZE.checked_add(bytes)?)
-    }
-
-    fn query_object_all_types_size() -> Option<usize> {
-        let mut size = Self::align_query_object_offset(4)?;
-        for type_name in Self::query_object_type_catalog() {
-            size = size.checked_add(Self::query_object_type_record_size(type_name)?)?;
-        }
-        Some(size)
-    }
-
     unsafe fn write_query_object_return_length(
         &mut self,
         memory: SyscallUserMemory,
@@ -16982,68 +16891,6 @@ impl ExecNtHandler {
         Ok(())
     }
 
-    unsafe fn write_query_object_type_record(
-        &mut self,
-        memory: SyscallUserMemory,
-        record_va: u64,
-        type_name: &[u8],
-        total_objects: u32,
-        total_handles: u32,
-    ) -> bool {
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
-        let type_bytes = type_name.len() * 2;
-        let Some(record_len) = Self::query_object_type_record_size(type_name) else {
-            return false;
-        };
-        let mut output = [0u8; 160];
-        if record_len > output.len() {
-            return false;
-        }
-        let string_va = record_va + OBJECT_TYPE_INFORMATION_SIZE as u64;
-        output[0..2].copy_from_slice(&(type_bytes as u16).to_le_bytes());
-        output[2..4].copy_from_slice(&((type_bytes + 2) as u16).to_le_bytes());
-        output[8..16].copy_from_slice(&string_va.to_le_bytes());
-        output[16..20].copy_from_slice(&total_objects.to_le_bytes());
-        output[20..24].copy_from_slice(&total_handles.to_le_bytes());
-        output[84..88].copy_from_slice(&0x001F_FFFFu32.to_le_bytes());
-        output[89] = 1; // MaintainHandleCount
-        Self::write_ascii_utf16le(type_name, &mut output[OBJECT_TYPE_INFORMATION_SIZE..]);
-        self.user_memory_write(memory, record_va, &output[..record_len])
-    }
-
-    unsafe fn write_query_object_all_types(
-        &mut self,
-        memory: SyscallUserMemory,
-        information: u64,
-    ) -> bool {
-        let type_names = Self::query_object_type_catalog();
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&(type_names.len() as u32).to_le_bytes());
-        if !self.user_memory_write(memory, information, &header) {
-            return false;
-        }
-        let mut offset = 8usize;
-        for type_name in type_names {
-            if !self.write_query_object_type_record(
-                memory,
-                information + offset as u64,
-                type_name,
-                0,
-                0,
-            ) {
-                return false;
-            }
-            let Some(record_len) = Self::query_object_type_record_size(type_name) else {
-                return false;
-            };
-            let Some(next) = offset.checked_add(record_len) else {
-                return false;
-            };
-            offset = next;
-        }
-        true
-    }
-
     pub(crate) unsafe fn nt_query_object_with_user_memory(
         &mut self,
         args: &[u64],
@@ -17053,7 +16900,6 @@ impl ExecNtHandler {
         const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
         const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
         const OBJECT_BASIC_INFORMATION_SIZE: usize = 56;
-        const OBJECT_TYPE_INFORMATION_SIZE: usize = 104;
         const OBJECT_HANDLE_FLAG_INFORMATION_SIZE: usize = 2;
         use nt_object_manager::name_query;
 
@@ -17074,9 +16920,9 @@ impl ExecNtHandler {
             );
         }
         if class == 3 {
-            let Some(needed) = Self::query_object_all_types_size() else {
-                return STATUS_INFO_LENGTH_MISMATCH;
-            };
+            let _transient = crate::allocator::enter_transient();
+            let types = nt_object_manager::type_catalog::all_types_information(information);
+            let needed = types.len();
             if self
                 .write_query_object_return_length(
                     memory,
@@ -17090,7 +16936,7 @@ impl ExecNtHandler {
             if length < needed || !self.user_memory_probe_output(memory, information, needed) {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if self.write_query_object_all_types(memory, information) {
+            if self.user_memory_write(memory, information, &types) {
                 return 0;
             }
             return STATUS_ACCESS_VIOLATION;
@@ -17102,7 +16948,7 @@ impl ExecNtHandler {
         };
         let namespace_kind =
             namespace_index.and_then(|index| self.obj_ns.get(index).map(|e| e.kind));
-        let type_name = self.query_object_type_name(object, namespace_kind);
+        let object_type = self.native_object_type(object, namespace_kind);
 
         match class {
             0 => {
@@ -17111,7 +16957,7 @@ impl ExecNtHandler {
                     .query_object_namespace_index(object, namespace_index)
                     .map(|index| self.query_object_namespace_path(index, &mut name_ascii))
                     .unwrap_or(0);
-                let type_info_len = (OBJECT_TYPE_INFORMATION_SIZE + type_name.len() * 2 + 2) as u32;
+                let type_info_len = object_type.information(0, 0, 0).len() as u32;
                 let name_info_len = name_query::basic_name_info_size(&name_ascii[..name_len]);
                 if self
                     .write_query_object_return_length(
@@ -17162,7 +17008,7 @@ impl ExecNtHandler {
                         target, information, length.min(u32::MAX as usize) as u32, return_length,
                     );
                 }
-                let name = match name_query::header_object_name(type_name, &name_ascii[..name_len])
+                let name = match name_query::header_object_name(object_type.name().as_bytes(), &name_ascii[..name_len])
                 {
                     Ok(name) => name,
                     Err(status) => return status.raw() as u32,
@@ -17194,8 +17040,9 @@ impl ExecNtHandler {
                 }
             }
             2 => {
-                let type_bytes = type_name.len() * 2;
-                let needed = OBJECT_TYPE_INFORMATION_SIZE + type_bytes + 2;
+                // One object and one handle: the totals are not counted by type.
+                let output = object_type.information(information, 1, 1);
+                let needed = output.len();
                 if self
                     .write_query_object_return_length(
                         memory,
@@ -17209,17 +17056,7 @@ impl ExecNtHandler {
                 if length < needed || !self.user_memory_probe_output(memory, information, needed) {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
-                let mut output = [0u8; OBJECT_TYPE_INFORMATION_SIZE + 64];
-                let string_va = information + OBJECT_TYPE_INFORMATION_SIZE as u64;
-                output[0..2].copy_from_slice(&(type_bytes as u16).to_le_bytes());
-                output[2..4].copy_from_slice(&((type_bytes + 2) as u16).to_le_bytes());
-                output[8..16].copy_from_slice(&string_va.to_le_bytes());
-                output[16..20].copy_from_slice(&1u32.to_le_bytes()); // TotalNumberOfObjects
-                output[20..24].copy_from_slice(&1u32.to_le_bytes()); // TotalNumberOfHandles
-                output[84..88].copy_from_slice(&0x001F_FFFFu32.to_le_bytes());
-                output[89] = 1; // MaintainHandleCount
-                Self::write_ascii_utf16le(type_name, &mut output[OBJECT_TYPE_INFORMATION_SIZE..]);
-                if self.user_memory_write(memory, information, &output[..needed]) {
+                if self.user_memory_write(memory, information, &output) {
                     0
                 } else {
                     STATUS_ACCESS_VIOLATION
@@ -24710,7 +24547,7 @@ impl ExecNtHandler {
         let index = self
             .obj_create_anon_event(event_type == 1, initial_state)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        match self.mint_event_handle_for_pi(pi, index, desired_access) {
+        match self.mint_event_handle_for_pi(pi, index, desired_access, 0) {
             Some(handle) => Ok(handle),
             None => {
                 self.rollback_new_event(index);
@@ -24757,7 +24594,7 @@ impl ExecNtHandler {
         let index = self.obj_create_anon_event(event_type == 1, initial_state)
             .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
         match self.mint_event_handle_for_owner(index, desired_access,
-            event_owner, table_owner, kernel) {
+            event_owner, table_owner, kernel, attributes) {
             Some(handle) => Ok(handle),
             None => {
                 self.rollback_new_event(index);
@@ -25415,11 +25252,13 @@ impl ExecNtHandler {
 
     /// Publish a handle to job `id` carrying exactly `access`: the creator's mapped request for
     /// a new job, or the access an existing job's descriptor check granted.
-    fn mint_job_handle(&mut self, id: nt_process::job::JobId, access: u32) -> Result<u64, u32> {
+    fn mint_job_handle(
+        &mut self, id: nt_process::job::JobId, access: u32, attributes: u32,
+    ) -> Result<u64, u32> {
         let owner = self
             .pm_pid_for_pi(self.pi)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.insert_process_handle(owner, nt_process::HandleObject::Job(id), access)
+        self.insert_requested_handle(owner, nt_process::HandleObject::Job(id), access, attributes)
             .map(u64::from)
     }
 
@@ -25978,7 +25817,7 @@ impl ExecNtHandler {
                             Ok(granted) => granted,
                             Err(status) => return status,
                         };
-                    let handle = match self.mint_job_handle(id, granted) {
+                    let handle = match self.mint_job_handle(id, granted, captured.attributes) {
                         Ok(handle) => handle,
                         Err(status) => return status,
                     };
@@ -26041,7 +25880,8 @@ impl ExecNtHandler {
             None
         };
         // ObInsertObject grants the creator its mapped request without an access check.
-        let handle = match self.mint_job_handle(id, nt_process::job::map_job_access(desired_access))
+        let handle = match self.mint_job_handle(id, nt_process::job::map_job_access(desired_access),
+            captured.as_ref().map_or(0, |captured| captured.attributes))
         {
             Ok(handle) => handle,
             Err(status) => {
@@ -26109,7 +25949,7 @@ impl ExecNtHandler {
                 Ok(granted) => granted,
                 Err(status) => return status,
             };
-        let handle = match self.mint_job_handle(id, granted) {
+        let handle = match self.mint_job_handle(id, granted, captured.attributes) {
             Ok(handle) => handle,
             Err(status) => return status,
         };
@@ -31860,6 +31700,24 @@ impl ExecNtHandler {
             .map_err(nt_address_space::copy::MemoryCopyFailure::status)
     }
 
+    /// The answer to a create or open that the boot volume served.
+    unsafe fn publish_local_file_result(
+        &mut self,
+        file_handle_out: u64,
+        iosb: u64,
+        attributes: u32,
+        handle: u64,
+        status: u32,
+        information: u64,
+    ) -> Result<(), u32> {
+        if handle != 0 {
+            let pid = self.pm_pid_for_pi(self.pi).ok_or(STATUS_INVALID_HANDLE)?;
+            self.pm.set_requested_handle_attributes(
+                pid, handle as nt_process::Handle, attributes)?;
+        }
+        self.publish_file_create_result(file_handle_out, iosb, handle, status, information)
+    }
+
     #[inline(never)]
     unsafe fn nt_open_file_service(
         &mut self,
@@ -32091,8 +31949,8 @@ impl ExecNtHandler {
             let registry_slot = (status == nt_fs::STATUS_SUCCESS && handle != 0)
                 .then(|| reg.resolve_name(&nb[..nlen]))
                 .flatten();
-            if let Err(status) = self.publish_file_create_result(
-                file_handle_out, args[3], handle, status, information,
+            if let Err(status) = self.publish_local_file_result(
+                file_handle_out, args[3], captured.attributes, handle, status, information,
             ) {
                 trace_winlogon_open_early_busy(b"relative-publish", self.pi, self.current_tid,
                     captured.root, status, name16);
@@ -32300,8 +32158,8 @@ impl ExecNtHandler {
                         nt_fs::FILE_OPEN,
                         open_options,
                     );
-                    if let Err(status) = self.publish_file_create_result(
-                        file_handle_out, args[3], opened_handle, open_status, open_information,
+                    if let Err(status) = self.publish_local_file_result(
+                        file_handle_out, args[3], captured.attributes, opened_handle, open_status, open_information,
                     ) {
                         return status;
                     }
@@ -32328,8 +32186,8 @@ impl ExecNtHandler {
                         None => status = 0xC000_009A,
                     }
                 }
-                if let Err(status) = self.publish_file_create_result(
-                    file_handle_out, args[3], opened_handle, status, information,
+                if let Err(status) = self.publish_local_file_result(
+                    file_handle_out, args[3], captured.attributes, opened_handle, status, information,
                 ) {
                     return status;
                 }
@@ -32380,8 +32238,8 @@ impl ExecNtHandler {
                         None => status = 0xC000_009A,
                     }
                 }
-                if let Err(status) = self.publish_file_create_result(
-                    file_handle_out, args[3], opened_handle, status, information,
+                if let Err(status) = self.publish_local_file_result(
+                    file_handle_out, args[3], captured.attributes, opened_handle, status, information,
                 ) {
                     return status;
                 }
@@ -32414,8 +32272,8 @@ impl ExecNtHandler {
                     nt_fs::FILE_OPEN,
                     open_options,
                 );
-                if let Err(status) = self.publish_file_create_result(
-                    file_handle_out, args[3], opened_handle, status, information,
+                if let Err(status) = self.publish_local_file_result(
+                    file_handle_out, args[3], captured.attributes, opened_handle, status, information,
                 ) {
                     return status;
                 }
@@ -32569,7 +32427,7 @@ impl ExecNtHandler {
                     return status;
                 }
             }
-            if let Err(status) = self.publish_file_create_result(file_handle_out, args[3], h, 0, 1) {
+            if let Err(status) = self.publish_local_file_result(file_handle_out, args[3], captured.attributes, h, 0, 1) {
                 return status;
             }
             if let Some(i) = dll_i {
@@ -32590,8 +32448,8 @@ impl ExecNtHandler {
                     0
                 }
             };
-            if let Err(status) = self.publish_file_create_result(
-                file_handle_out, args[3], opened_handle, status,
+            if let Err(status) = self.publish_local_file_result(
+                file_handle_out, args[3], captured.attributes, opened_handle, status,
                 u64::from(status == nt_fs::STATUS_SUCCESS),
             ) {
                 return status;
@@ -34205,7 +34063,8 @@ impl ExecNtHandler {
             // layer supplies the live machine/time facts and performs user-buffer probing/copyout.
             NativeService::NtQuerySystemInformation => unsafe {
                 use nt_syscall::system_information::{
-                    encode_page_files, encode_system_module_information, query_output_alignment,
+                    encode_modules_ex, encode_page_files, encode_system_module_information,
+                    query_output_alignment, SYSTEM_MODULE_INFORMATION_EX_CLASS,
                     query_plan, SystemPageFile, SYSTEM_PAGE_FILE_INFORMATION_CLASS,
                     supports_query_output, system_module_information_required_length,
                     SystemFlagsInformation, SystemInformationKind,
@@ -34213,6 +34072,8 @@ impl ExecNtHandler {
                     SystemTimeAdjustmentInformation, SystemTimeOfDayInformation,
                     RTL_PROCESS_MODULES_HEADER_SIZE, STATUS_DATATYPE_MISALIGNMENT,
                     SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS,
+                    SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS, SYSTEM_HANDLE_INFORMATION_CLASS,
+                    SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS,
                     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS, SYSTEM_NUMA_PROCESSOR_MAP_CLASS,
                     SYSTEM_MODULE_INFORMATION_CLASS, SYSTEM_PROCESS_ID_INFORMATION_CLASS,
                     SYSTEM_PROCESSOR_IDLE_CYCLE_TIME_INFORMATION_CLASS,
@@ -34275,10 +34136,30 @@ impl ExecNtHandler {
                     return status;
                 }
 
+                if class == SYSTEM_MODULE_INFORMATION_EX_CLASS {
+                    let _transient = crate::allocator::enter_transient();
+                    let output = encode_modules_ex(system_module_snapshot_scratch().0);
+                    if retlen_ptr != 0 {
+                        self.xas_write_u32(retlen_ptr, output.len() as u32);
+                    }
+                    return if output.len() > len {
+                        nt_syscall::STATUS_INFO_LENGTH_MISMATCH
+                    } else if self.xas_try_write_buf(buf, &output) {
+                        0
+                    } else {
+                        STATUS_ACCESS_VIOLATION
+                    };
+                }
+
                 if matches!(class, SYSTEM_PROCESS_INFORMATION_CLASS
                     | SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS)
                 {
                     return self.query_process_list(class, buf, len, retlen_ptr);
+                }
+                if matches!(class, SYSTEM_HANDLE_INFORMATION_CLASS
+                    | SYSTEM_EXTENDED_HANDLE_INFORMATION_CLASS)
+                {
+                    return self.query_handle_list(class, buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS {
                     return self.query_processor_performance(buf, len, retlen_ptr);
@@ -34288,6 +34169,9 @@ impl ExecNtHandler {
                 }
                 if class == SYSTEM_NUMA_PROCESSOR_MAP_CLASS {
                     return self.query_numa_processor_map(buf, len, retlen_ptr);
+                }
+                if class == SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS {
+                    return self.query_firmware_table(buf, len, retlen_ptr);
                 }
                 if class == SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS {
                     return self.query_logical_processors(buf, len, retlen_ptr);
@@ -34407,6 +34291,19 @@ impl ExecNtHandler {
                     }
                     SystemInformationKind::RangeStart => {
                         self.xas_try_write_buf(buf, &SYSTEM_RANGE_START.to_le_bytes())
+                    }
+                    SystemInformationKind::SharedDataAlignment
+                    | SystemInformationKind::EmulationProcessor
+                    | SystemInformationKind::DynamicTimeZone
+                    | SystemInformationKind::CodeIntegrity | SystemInformationKind::FileCache
+                    | SystemInformationKind::ProcessorBrand
+                    | SystemInformationKind::KernelDebuggerEx
+                    | SystemInformationKind::ProcessorFeatures => {
+                        let _transient = crate::allocator::enter_transient();
+                        match self.machine_record(plan.kind) {
+                            Ok(output) => self.xas_try_write_buf(buf, &output),
+                            Err(status) => return status,
+                        }
                     }
                 };
                 if wrote {
@@ -35364,7 +35261,7 @@ impl ExecNtHandler {
                             return 0xC000_009A;
                         };
                         let Some(event_handle) =
-                            self.mint_event_handle(index, nt_ulong_arg(args[1]))
+                            self.mint_event_handle(index, nt_ulong_arg(args[1]), 0)
                         else {
                             self.rollback_new_event(index);
                             return 0xC000_009A;
@@ -35420,7 +35317,7 @@ impl ExecNtHandler {
                             return 0xC000_009A;
                         };
                         let Some(event_handle) =
-                            self.mint_event_handle(index, nt_ulong_arg(args[1]))
+                            self.mint_event_handle(index, nt_ulong_arg(args[1]), captured.attributes)
                         else {
                             self.rollback_new_event(index);
                             return 0xC000_009A;
@@ -35451,7 +35348,7 @@ impl ExecNtHandler {
                                     init_state,
                                 );
                             }
-                            let Some(event_handle) = self.mint_event_handle(i, access)
+                            let Some(event_handle) = self.mint_event_handle(i, access, captured.attributes)
                             else {
                                 if !existed {
                                     self.rollback_new_event(i);
@@ -35759,7 +35656,7 @@ impl ExecNtHandler {
                         return status;
                     }
                 };
-                let Some(event_handle) = self.mint_event_handle(i, granted)
+                let Some(event_handle) = self.mint_event_handle(i, granted, captured.attributes)
                 else {
                     return 0xC000_009A;
                 };
@@ -35803,11 +35700,11 @@ impl ExecNtHandler {
                 }
                 let auto_reset = timer_type == 1;
 
-                let create_anonymous = |this: &mut Self| -> Result<u32, u32> {
+                let create_anonymous = |this: &mut Self, attributes: u32| -> Result<u32, u32> {
                     let Some(index) = this.obj_create_anon_timer(auto_reset) else {
                         return Err(0xC000_009A);
                     };
-                    let Some(handle) = this.mint_timer_handle(index, nt_ulong_arg(args[1])) else {
+                    let Some(handle) = this.mint_timer_handle(index, nt_ulong_arg(args[1]), attributes) else {
                         this.rollback_new_timer(index);
                         return Err(0xC000_009A);
                     };
@@ -35820,7 +35717,7 @@ impl ExecNtHandler {
                 };
 
                 if oa == 0 {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, 0).unwrap_or_else(|status| status);
                 }
                 let captured = match self.capture_named_object_attributes(oa) {
                     Ok(captured) => captured,
@@ -35830,7 +35727,7 @@ impl ExecNtHandler {
                     return status;
                 }
                 let Some(path) = captured.path() else {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, captured.attributes).unwrap_or_else(|status| status);
                 };
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
@@ -35857,7 +35754,7 @@ impl ExecNtHandler {
                         return 0xC000_009A;
                     }
                 }
-                let Some(handle) = self.mint_timer_handle(index, named.access) else {
+                let Some(handle) = self.mint_timer_handle(index, named.access, captured.attributes) else {
                     if !existed {
                         self.rollback_new_timer(index);
                     }
@@ -35907,7 +35804,7 @@ impl ExecNtHandler {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
-                let Some(handle) = self.mint_timer_handle(index, granted) else {
+                let Some(handle) = self.mint_timer_handle(index, granted, captured.attributes) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -36062,11 +35959,11 @@ impl ExecNtHandler {
                     return 0xC000_000D; // STATUS_INVALID_PARAMETER
                 }
 
-                let create_anonymous = |this: &mut Self| -> Result<u32, u32> {
+                let create_anonymous = |this: &mut Self, attributes: u32| -> Result<u32, u32> {
                     let Some(index) = this.obj_create_anon_semaphore(initial, maximum) else {
                         return Err(0xC000_009A); // STATUS_INSUFFICIENT_RESOURCES
                     };
-                    let Some(handle) = this.mint_semaphore_handle(index, nt_ulong_arg(args[1]))
+                    let Some(handle) = this.mint_semaphore_handle(index, nt_ulong_arg(args[1]), attributes)
                     else {
                         this.rollback_new_semaphore(index);
                         return Err(0xC000_009A);
@@ -36080,7 +35977,7 @@ impl ExecNtHandler {
                 };
 
                 if oa == 0 {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, 0).unwrap_or_else(|status| status);
                 }
                 let captured = match self.capture_named_object_attributes(oa) {
                     Ok(captured) => captured,
@@ -36090,7 +35987,7 @@ impl ExecNtHandler {
                     return status;
                 }
                 let Some(path) = captured.path() else {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, captured.attributes).unwrap_or_else(|status| status);
                 };
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
@@ -36111,7 +36008,7 @@ impl ExecNtHandler {
                     self.rollback_new_semaphore(index);
                     return 0xC000_000D;
                 }
-                let Some(handle) = self.mint_semaphore_handle(index, named.access) else {
+                let Some(handle) = self.mint_semaphore_handle(index, named.access, captured.attributes) else {
                     if !existed {
                         self.rollback_new_semaphore(index);
                     }
@@ -36161,7 +36058,7 @@ impl ExecNtHandler {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
-                let Some(handle) = self.mint_semaphore_handle(index, granted) else {
+                let Some(handle) = self.mint_semaphore_handle(index, granted, captured.attributes) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -36257,11 +36154,11 @@ impl ExecNtHandler {
                 }
                 let owner = initial_owner.then_some(self.current_tid);
 
-                let create_anonymous = |this: &mut Self| -> Result<u32, u32> {
+                let create_anonymous = |this: &mut Self, attributes: u32| -> Result<u32, u32> {
                     let Some(index) = this.obj_create_anon_mutant(owner) else {
                         return Err(0xC000_009A);
                     };
-                    let Some(handle) = this.mint_mutant_handle(index, nt_ulong_arg(args[1])) else {
+                    let Some(handle) = this.mint_mutant_handle(index, nt_ulong_arg(args[1]), attributes) else {
                         this.rollback_new_mutant(index);
                         return Err(0xC000_009A);
                     };
@@ -36274,7 +36171,7 @@ impl ExecNtHandler {
                 };
 
                 if oa == 0 {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, 0).unwrap_or_else(|status| status);
                 }
                 let captured = match self.capture_named_object_attributes(oa) {
                     Ok(captured) => captured,
@@ -36284,7 +36181,7 @@ impl ExecNtHandler {
                     return status;
                 }
                 let Some(path) = captured.path() else {
-                    return create_anonymous(self).unwrap_or_else(|status| status);
+                    return create_anonymous(self, captured.attributes).unwrap_or_else(|status| status);
                 };
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
@@ -36300,7 +36197,7 @@ impl ExecNtHandler {
                 if !initialized {
                     self.mutants.initialize(index as u64, owner);
                 }
-                let Some(handle) = self.mint_mutant_handle(index, named.access) else {
+                let Some(handle) = self.mint_mutant_handle(index, named.access, captured.attributes) else {
                     if !existed {
                         self.rollback_new_mutant(index);
                     }
@@ -36353,7 +36250,7 @@ impl ExecNtHandler {
                 if !self.mutants.contains(index as u64) {
                     return 0xC000_0008; // STATUS_INVALID_HANDLE
                 }
-                let Some(handle) = self.mint_mutant_handle(index, granted) else {
+                let Some(handle) = self.mint_mutant_handle(index, granted, captured.attributes) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -38993,7 +38890,7 @@ impl ExecNtHandler {
                         return nt_io_completion::STATUS_INSUFFICIENT_RESOURCES;
                     };
                     this.obj_ns[index].payload = object_id as u64;
-                    let handle = match this.mint_io_completion_handle(object_id, desired_access) {
+                    let handle = match this.mint_io_completion_handle(object_id, desired_access, attributes) {
                         Some(handle) => handle,
                         None => {
                             this.rollback_new_namespace_object(index);
@@ -39061,7 +38958,7 @@ impl ExecNtHandler {
                     if let Err(status) = self.io_completion_ports.retain(object_id) {
                         return status;
                     }
-                    let handle = match self.mint_io_completion_handle(object_id, named.access) {
+                    let handle = match self.mint_io_completion_handle(object_id, named.access, attributes) {
                         Some(handle) => handle,
                         None => {
                             self.release_io_completion_reference(object_id);
@@ -39103,7 +39000,7 @@ impl ExecNtHandler {
                     }
                 }
                 self.obj_ns[index].payload = object_id as u64;
-                let handle = match self.mint_io_completion_handle(object_id, named.access) {
+                let handle = match self.mint_io_completion_handle(object_id, named.access, attributes) {
                     Some(handle) => handle,
                     None => {
                         self.rollback_new_namespace_object(index);
@@ -39170,7 +39067,7 @@ impl ExecNtHandler {
                 if let Err(status) = self.io_completion_ports.retain(object_id) {
                     return status;
                 };
-                let handle = match self.mint_io_completion_handle(object_id, granted) {
+                let handle = match self.mint_io_completion_handle(object_id, granted, captured.attributes) {
                     Some(handle) => handle,
                     None => {
                         self.release_io_completion_reference(object_id);
