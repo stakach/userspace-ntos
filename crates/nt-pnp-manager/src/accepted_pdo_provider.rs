@@ -139,6 +139,8 @@ impl PreparedAcceptedPdoProviderBatch {
 pub struct AcceptedPdoProviderCatalog {
     generation: u64,
     rows: Vec<ProviderRow>,
+    /// The row that [`Self::retire_next_if_stale`] looks at next.
+    cleanup_cursor: usize,
 }
 
 impl AcceptedPdoProviderCatalog {
@@ -146,6 +148,7 @@ impl AcceptedPdoProviderCatalog {
         Self {
             generation: 0,
             rows: Vec::new(),
+            cleanup_cursor: 0,
         }
     }
 
@@ -672,25 +675,31 @@ impl AcceptedPdoProviderCatalog {
         Ok(())
     }
 
-    /// Retire one catalog lease that is no longer part of its exact accepted relation.
-    /// Repeating this operation to `Ok(false)` drains removals without allocating a side list.
-    pub fn retire_one_stale<P>(
+    /// Look at the next catalog lease in turn, and retire it if it is no longer part of its exact
+    /// accepted relation. This is cleanup only: [`Self::resolve`] never returns a stale lease, so
+    /// a caller that runs often need not check every lease each time.
+    pub fn retire_next_if_stale<P>(
         &mut self,
         pnp: &PnpManager,
         relations: &BusRelationTable,
         io: &mut IoManager<P>,
     ) -> Result<bool, AcceptedPdoProviderError> {
-        let Some(index) = self.rows.iter().position(|row| {
-            Self::current_authority(
-                pnp,
-                relations,
-                io,
-                row.authority.pdo_object_id,
-                row.authority.provider,
-            ) != Ok(row.authority)
-        }) else {
+        if self.rows.is_empty() {
             return Ok(false);
-        };
+        }
+        let index = self.cleanup_cursor % self.rows.len();
+        self.cleanup_cursor = index + 1;
+        let authority = self.rows[index].authority;
+        if Self::current_authority(
+            pnp,
+            relations,
+            io,
+            authority.pdo_object_id,
+            authority.provider,
+        ) == Ok(authority)
+        {
+            return Ok(false);
+        }
         let next_generation = self
             .generation
             .checked_add(1)
@@ -700,6 +709,8 @@ impl AcceptedPdoProviderCatalog {
             .release(io)
             .map_err(AcceptedPdoProviderError::Provider)?;
         self.rows.swap_remove(index);
+        // Another row has taken this place.
+        self.cleanup_cursor = index;
         self.generation = next_generation;
         Ok(true)
     }
@@ -919,7 +930,7 @@ mod tests {
         let (pnp, mut relations, mut io, pdo, provider) = fixture();
         let mut catalog = AcceptedPdoProviderCatalog::new();
         publish(&mut catalog, &pnp, &relations, &mut io, pdo, provider);
-        assert!(!catalog.retire_one_stale(&pnp, &relations, &mut io).unwrap());
+        assert!(!catalog.retire_next_if_stale(&pnp, &relations, &mut io).unwrap());
         let parent = pnp
             .parent_relation_for_pdo(pdo)
             .unwrap()
@@ -927,9 +938,36 @@ mod tests {
             .bus_object_id();
         let removed = relations.prepare_bus_relations(parent, &[]).unwrap();
         relations.commit_bus_relations(removed).unwrap();
-        assert!(catalog.retire_one_stale(&pnp, &relations, &mut io).unwrap());
-        assert!(!catalog.retire_one_stale(&pnp, &relations, &mut io).unwrap());
+        assert!(catalog.retire_next_if_stale(&pnp, &relations, &mut io).unwrap());
+        assert!(!catalog.retire_next_if_stale(&pnp, &relations, &mut io).unwrap());
         assert_eq!(io.hosted_device_pointer_count(provider), Ok(0));
+    }
+
+    #[test]
+    fn relation_cleanup_looks_at_one_row_a_call_and_reaches_every_row() {
+        let (pnp, relations, mut io, pdo, provider) = fixture();
+        let mut catalog = AcceptedPdoProviderCatalog::new();
+        let current = publish(&mut catalog, &pnp, &relations, &mut io, pdo, provider);
+        let target =
+            HostedForwardTarget::capture(&mut io, provider.domain(), provider.address()).unwrap();
+        catalog.rows.push(ProviderRow {
+            authority: AcceptedPdoProviderAuthority {
+                pdo_object_id: pdo + 1,
+                ..current
+            },
+            target,
+        });
+        assert!(!catalog
+            .retire_next_if_stale(&pnp, &relations, &mut io)
+            .unwrap());
+        assert!(catalog
+            .retire_next_if_stale(&pnp, &relations, &mut io)
+            .unwrap());
+        assert_eq!(catalog.active_count(), 1);
+        assert!(!catalog
+            .retire_next_if_stale(&pnp, &relations, &mut io)
+            .unwrap());
+        assert_eq!(catalog.resolve(&pnp, &relations, &io, pdo), Ok(current));
     }
 
     #[test]

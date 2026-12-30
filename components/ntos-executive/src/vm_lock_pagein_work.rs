@@ -102,7 +102,7 @@ pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
 pub(crate) fn next_deadline() -> Option<u64> {
     (ACTIVE.load(Ordering::Acquire)
         || unsafe { (&*core::ptr::addr_of!(WORK)).iter().any(Option::is_some) })
-        .then(|| NEXT.load(Ordering::Acquire))
+        .then(|| crate::completion_retry::row_deadline(NEXT.load(Ordering::Acquire)))
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
