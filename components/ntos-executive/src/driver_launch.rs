@@ -793,6 +793,8 @@ mod hosted_create_security_graph;
 mod hosted_file_objects;
 #[path = "hosted_reparse_name.rs"]
 mod hosted_reparse_name;
+#[path = "hosted_file_position.rs"]
+pub(crate) mod hosted_file_position;
 #[path = "hosted_file_mode.rs"]
 mod hosted_file_mode;
 pub(crate) use hosted_file_mode::prepare as prepare_hosted_file_mode;
@@ -83215,6 +83217,16 @@ pub(crate) fn hosted_file_opened_directly(file_id: u64) -> bool {
         .is_some_and(|file| file.direct_device_open())
 }
 
+/// The driver whose memory holds this device object, and its address there. A device no driver
+/// holds is the I/O manager's own; its record is the device.
+unsafe fn device_holder(device: nt_io_manager::DeviceId) -> Option<(usize, DriverInstance, u64)> {
+    driver_instances()?.iter().enumerate().filter(|(_, inst)| inst.used).find_map(|(index, inst)| {
+        let object = io_manager_mut()
+            .hosted_device_address_by_identity(instance_domain_identity(*inst)?, device)?;
+        Some((index, *inst, object))
+    })
+}
+
 /// `FileFsDeviceInformation` of one device. A driver may change its device object after it
 /// created it, as a class driver does for removable media, so the object itself is read where
 /// a driver holds it.
@@ -83226,15 +83238,7 @@ pub(crate) unsafe fn device_information(
         .device(device)
         .ok_or(STATUS_DEVICE_NOT_READY as u32)?;
     let (mut device_type, mut characteristics) = (record.device_type, record.characteristics);
-    // A device no driver domain holds is the I/O manager's own; its record is the device.
-    let holder = driver_instances().and_then(|instances| {
-        instances.iter().enumerate().filter(|(_, inst)| inst.used).find_map(|(index, inst)| {
-            let object = io_manager_mut()
-                .hosted_device_address_by_identity(instance_domain_identity(*inst)?, device)?;
-            Some((index, *inst, object))
-        })
-    });
-    if let Some((index, inst, object)) = holder {
+    if let Some((index, inst, object)) = device_holder(device) {
         let live = component_to_exec_va_for_instance(
             index, inst, object, WDM_X64_DEVICE_OBJECT_SIZE as u64,
         )

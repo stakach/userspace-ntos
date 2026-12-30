@@ -34,6 +34,7 @@ mod device;
 pub mod create_remount;
 pub mod user_transfer_buffer;
 pub mod direct_device_open;
+pub mod file_position;
 pub mod dos_drive;
 pub mod device_queue;
 pub mod start_io;

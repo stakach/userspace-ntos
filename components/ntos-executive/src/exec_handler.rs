@@ -208,6 +208,8 @@ mod event_terminal_receipt;
 #[path = "file_image_section.rs"]
 pub(crate) mod file_image_section;
 
+#[path = "exec_file_position.rs"]
+mod file_position;
 #[path = "exec_file_query.rs"]
 mod file_query;
 

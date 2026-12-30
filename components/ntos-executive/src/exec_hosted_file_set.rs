@@ -232,6 +232,9 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         // The syscall has validated the class, length, probes and handle access.
+        if self.file_position_is_local(route.file_id, synchronous_file, information_class) {
+            return self.set_file_position(handle, iosb, input, capture);
+        }
         // Reject synchronous notification SETs before taking Busy or clearing the File event.
         if information_class == 41 {
             if let Err(status) = nt_io_completion::validate_notification_mode_set(synchronous_file) {
@@ -250,8 +253,8 @@ impl ExecNtHandler {
             Ok(false) => return STATUS_PENDING,
             Err(status) => return status,
         }
-        // The synchronous position fast path still needs canonical offset/sector support.
-        // Until then its existing driver path preserves capture-before-event-clear ordering.
+        // Only the executive's own file system still gets a position SET as a request. The value
+        // is captured before the event is cleared.
         let position_capture =
             synchronous_file && information_class == nt_fs::FILE_POSITION_INFORMATION;
         let result = (|| -> Result<(u32, u64), u32> {

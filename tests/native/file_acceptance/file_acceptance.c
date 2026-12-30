@@ -1531,6 +1531,25 @@ static void direct_device_case(void)
     status("direct-pipes-name", query_volume(pipes, &iosb, words, 5), (NTSTATUS)0xc0000010u);
     status("direct-pipes-close", NtClose(pipes), SUCCESS);
 
+    /* The position of a synchronous handle belongs to the handle, whatever its driver knows. */
+    uint64_t position = UINT64_MAX;
+    path = string("\\Device\\NamedPipe\\", units);
+    status("position-pipes-open", open_bare(&path, &pipes, 0x81), SUCCESS);
+    status("position-first", NtQueryInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-first", "offset", position, 0);
+    position = 0x123;
+    status("position-set", NtSetInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-set", "information", iosb.Information, 0);
+    position = UINT64_MAX; iosb = untouched();
+    status("position-negative", NtSetInformationFile(pipes, &iosb, &position, 8, 14),
+           (NTSTATUS)0xc000000du);
+    eq("position-negative", "iosb-unchanged", iosb.Status == untouched().Status
+       && iosb.Information == untouched().Information, 1);
+    status("position-again", NtQueryInformationFile(pipes, &iosb, &position, 8, 14), SUCCESS);
+    eq("position-again", "information", iosb.Information, 8);
+    eq("position-again", "offset", position, 0x123);
+    status("position-pipes-close", NtClose(pipes), SUCCESS);
+
     path = string("\\SystemRoot\\Fonts", units);
     status("direct-folder-open", open_bare(&path, &folder, 0x80), SUCCESS);
     status("direct-folder-name", NtQueryObject(folder, 1, &object, sizeof(object), &used), SUCCESS);

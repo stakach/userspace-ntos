@@ -102,6 +102,9 @@ impl Handler {
         self.acquisitions+=1; Ok(true)
     }
     fn release_file_reference(&mut self,_:u64) { self.releases+=1; }
+    // Only the position class is answered without the driver, and no test here sets it.
+    fn file_position_is_local(&self,_:u64,_:bool,class:u32)->bool { assert_ne!(class,14); false }
+    fn set_file_position(&mut self,_:u64,_:u64,_:u64,_:&file_capture::HostedFileCapture)->u32 { panic!() }
     fn signal_file_completion(&mut self,_:u64,_:u32) { self.signals+=1; }
     fn capture_user_into(&self,_:u64,buf:&mut [u8])->Result<(),u32> {
         buf.copy_from_slice(&self.input.to_le_bytes()); Ok(())
