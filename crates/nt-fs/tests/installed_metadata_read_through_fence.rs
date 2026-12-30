@@ -428,3 +428,15 @@ fn malformed_unknown_or_unbounded_srb_fails_closed() {
             PossibleScsiEffect::PossiblyMutating, "unproven CDB {:x}", case[0x48]);
     }
 }
+
+#[test]
+fn failure_prediction_only_reports_the_state_of_the_disk() {
+    const IOCTL_STORAGE_PREDICT_FAILURE: u32 = 0x002d_1100;
+    let effect = |input, output| {
+        PossibleScsiEffect::from_disk_device_control(IOCTL_STORAGE_PREDICT_FAILURE, input, output)
+    };
+    // STORAGE_PREDICT_FAILURE is a ULONG and 512 bytes from the vendor; there is no input.
+    assert_eq!(effect(0, 516), PossibleScsiEffect::ProvenReadOnly);
+    assert_eq!(effect(1, 516), PossibleScsiEffect::PossiblyMutating);
+    assert_eq!(effect(0, 515), PossibleScsiEffect::PossiblyMutating);
+}

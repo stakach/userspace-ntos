@@ -71121,11 +71121,9 @@ pub(crate) fn service_hosted_driver_dma_adapter(
         Ok(window) => window,
         Err(status) => return (status.raw(), 0, 0, 0),
     };
-    if description.maximum_length as u64 > window.dma_len {
+    let Some(request) = description.adapter_request().within_window(window.dma_len) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-    }
-
-    let request = description.adapter_request();
+    };
     let adapter = match unsafe {
         hosted_dma_manager_mut().request_adapter(hosted_dma_owner(binding), request)
     } {
