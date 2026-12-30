@@ -48,6 +48,13 @@ class ProgramsTests(unittest.TestCase):
         self.assertFalse(contains_process_list(table, ["cmd.exe"]))
         self.assertFalse(contains_process_list("explorer.exe\n", ["explorer.exe"]))
 
+    def test_a_table_read_cell_by_cell_with_the_pointer_on_a_name_still_lists_it(self):
+        # Run 52690459267.
+        text = "explorer.\n\n496\n\n18,420\n\nspoolsv.exe\n\n560\n\n6,244\n\ncmd.exe\n\n872\n\n"
+        self.assertTrue(contains_process_list(text, ["explorer.exe", "spoolsv.exe"]))
+        self.assertFalse(contains_process_list(text, ["cmd.exe"]))
+        self.assertFalse(contains_process_list(text, ["sv.exe"]))
+
 
 if __name__ == "__main__":
     unittest.main()

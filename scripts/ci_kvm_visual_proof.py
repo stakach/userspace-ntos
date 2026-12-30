@@ -210,8 +210,13 @@ def contains_closed_programs(text, names):
 
 
 def contains_process_list(text, names):
-    """Require each process in tasklist's table, with its id and memory."""
-    return all(re.search(rf"(?i)^\W*{_file_name(name)}\s+\d+\s.*\d\s*K\W*$", text, re.MULTILINE)
+    """Require each process in tasklist's table, with its id and memory.
+
+    Text recognition can put each cell on a line of its own, and the pointer can cover the end
+    of a name.
+    """
+    return all(re.search(rf"(?i)^\W*{re.escape(name[:-4])}\s?\.\s?(?:exe?)?\s+\d+\s"
+                         r"(?:[^\n,]*\s)?\d+,\d{3}\b", text, re.MULTILINE)
                for name in names)
 
 
