@@ -1704,6 +1704,36 @@ static void processor_topology_case(void)
     ++completed;
 }
 
+/* Every processor's time goes on while this thread waits, and its idle time is part of it. */
+static void processor_time_case(void)
+{
+    static unsigned char before[0x400], after[0x400];
+    uint64_t cycles[64]; uint32_t used = 0, sizes = 0; int64_t half_second = -5000000;
+    unsigned grown = 0, ordered = 0, idle = 0, count;
+    status("processor-times-short", NtQuerySystemInformation(8, before, 0x2f, 0), (NTSTATUS)0xc0000004u);
+    status("processor-times-one", NtQuerySystemInformation(8, before, 0x30, &used), SUCCESS);
+    eq("processor-times-one", "length", used, 0x30);
+    status("processor-times", NtQuerySystemInformation(8, before, sizeof(before), &used), SUCCESS);
+    count = used / 0x30;
+    eq("processor-times", "length", count != 0 && used == count * 0x30, 1);
+    (void)NtWaitForSingleObject(CURRENT_PROCESS, 0, &half_second);
+    status("processor-times-later", NtQuerySystemInformation(8, after, sizeof(after), &used), SUCCESS);
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned char *was = before + i * 0x30, *is = after + i * 0x30;
+        uint64_t old_all = field(was, 8, 8) + field(was, 16, 8), all = field(is, 8, 8) + field(is, 16, 8);
+        grown += all >= old_all + 4000000 && all <= old_all + 100000000;
+        ordered += field(is, 0, 8) <= field(is, 8, 8) && field(is, 0, 8) >= field(was, 0, 8);
+        idle += field(is, 0, 8) > field(was, 0, 8);
+    }
+    eq("processor-times-later", "grown", grown == count, 1);
+    eq("processor-times-later", "ordered", ordered == count, 1);
+    eq("processor-times-later", "some-idle", idle != 0, 1);
+    status("processor-cycles", NtQuerySystemInformation(83, cycles, sizeof(cycles), &sizes), SUCCESS);
+    eq("processor-cycles", "length", sizes, count * 8);
+    status("processor-cycles-short", NtQuerySystemInformation(83, cycles, 4, 0), (NTSTATUS)0xc0000023u);
+    ++completed;
+}
+
 /* Events in the root directory; only a caller that asks for it compares them without case. */
 static NTSTATUS named_event(const char *name, uint32_t flags, HANDLE *event)
 {
@@ -2257,8 +2287,9 @@ void NtProcessStartup(void *peb)
     last_known_good_case();
     process_list_case();
     processor_topology_case();
+    processor_time_case();
     io_object_case();
-    eq("PASS", "cases", completed, 46);
+    eq("PASS", "cases", completed, 47);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -81,7 +81,11 @@ impl ExecNtHandler {
         let mut list = ProcessListEncoder::new(class, buffer);
         if let Some(idle) = self.pm.idle_process() {
             let record = SystemProcess { session_id: idle.session_id(), ..Default::default() };
-            list.push(record, &[], idle.listed_threads().map(system_thread));
+            let idle_time = |processor: usize| {
+                processor_information::processor_time(processor as u8)
+                    .map_or(0, |time| time.idle_100ns() as i64)
+            };
+            list.push(record, &[], idle.listed_threads(idle_time).map(system_thread));
         }
         for listed in self.pm.listed_processes() {
             let process = listed.process;
