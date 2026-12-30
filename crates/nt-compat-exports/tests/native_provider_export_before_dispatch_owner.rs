@@ -283,7 +283,7 @@ enum ProviderExportService {
     RootTurn { finish: ExportFinish, turn: component_scheduler::service_continuation::RootTurnPump, tail: ProviderExportTail },
 }
 struct DependentChannel { shared_va: u64 }
-fn prepare_hosted_dpc_resource_projection(_: Option<()>, _: usize, _: u64, _: u64) -> Result<(), nt_status::NtStatus> {
+fn project_device_into_irq_lane(_: Option<HostedDeviceBinding>, _: u64, _: u64) -> Result<(), nt_status::NtStatus> {
     panic!("resource-bearing fixture must not clear the authorized bank")
 }
 fn clear_provider_dma_request_state(_: u64) { panic!("resource-bearing fixture must not clear an empty bank") }
