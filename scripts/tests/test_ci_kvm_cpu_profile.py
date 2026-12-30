@@ -15,7 +15,7 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
 
 
 EXECUTIVE = Symbols("100005b1000 T _start\n100005b2000 T middle\n100005bf000 T leaf\n")
-CALLS = {0x100005b2005: 0x100005bf000, 0x100005b1016: 0x100005b2000}
+CALLS = {0x100005b2005: (0x100005bf000,), 0x100005b1016: (0x100005b2000,)}
 
 
 class FakeQemu:
@@ -49,10 +49,15 @@ class FakeGuest:
         return self.stacks.get(space, [])
 
 
+def functions(calls):
+    """`calls` as `read_calls` gives it, from one function for each call, a tuple, or 0."""
+    return {at: to if isinstance(to, tuple) else (to,) if to else () for at, to in calls.items()}
+
+
 def chain(stack, calls):
     """The names on a call chain. `stack` lies at 0x1000; `calls` maps return addresses."""
     symbols = Symbols("1000 T _start\n2000 T maintain\n3000 T copy\n4000 T serve\n5000 T scan\n")
-    return [symbols.name(at) for at in call_chain(0x1000, stack, calls, symbols.name)]
+    return [symbols.name(at) for at in call_chain(0x1000, stack, functions(calls), symbols.name)]
 
 
 class CpuProfileTests(unittest.TestCase):
@@ -94,11 +99,50 @@ class CpuProfileTests(unittest.TestCase):
 
 0000000000002000 <maintain>:
     2000:\tcall   r11
-    2003:\tret
+    2003:\tje     2000 <maintain>
+    2005:\tmovabs rax,0x3000
+    200f:\tpop    rbp
+    2010:\tjmp    rax
+
+0000000000003000 <copy>:
+    3000:\tjmp    3004 <copy+0x4>
+    3002:\tjmp    4000 <serve>
+    3004:\tret
+
+0000000000004000 <serve>:
+    4000:\tjmp    3000 <copy>
 """
+        # `maintain` ends in a jump to `copy`, and that in one to `serve`.
         self.assertEqual(read_calls(listing.splitlines()), {
-            0x1010: 0x2000, 0x1015: 0x3000, 0x1017: 0, 0x1023: 0x4000, 0x1028: 0x4000,
-            0x102c: 0, 0x102f: 0, 0x2003: 0})
+            0x1010: (0x2000, 0x3000, 0x4000), 0x1015: (0x3000, 0x4000), 0x1017: (),
+            0x1023: (0x4000, 0x3000), 0x1028: (0x4000, 0x3000), 0x102c: (), 0x102f: (), 0x2003: ()})
+
+    def test_a_call_shared_by_two_branches_can_enter_either_function(self):
+        listing = """
+0000000000001000 <loop>:
+    1000:\tje     1020 <loop+0x20>
+    1002:\tmovabs rax,0x2000
+    100c:\tjmp    1030 <loop+0x30>
+    1020:\tmovabs rax,0x3000
+    102a:\tjmp    1030 <loop+0x30>
+    102c:\tmovabs rax,0x4000
+    1036:\tret
+    1030:\tcall   rax
+    1032:\tret
+
+0000000000002000 <maintain>:
+    2000:\tret
+
+0000000000003000 <copy>:
+    3000:\tret
+"""
+        # The third load is on no way to the call, although it stands right before it.
+        self.assertEqual(read_calls(listing.splitlines()), {0x1032: (0, 0x2000, 0x3000)})
+        # Which one it was shows when that function makes a call.
+        stack = [7, 8, 0x1028, 0x2005, 9, 0x1040, 0x1016, 7, 0, 14]
+        calls = {0x1016: (0, 0x3000, 0x2000), 0x2005: 0x3000}
+        self.assertEqual(chain(stack, calls), ["copy", "maintain", "_start"])
+        self.assertEqual(chain([1, 2, 3, 4] + stack[4:], calls), ["_start"])
 
     def test_a_call_chain_follows_the_frame_pointers_from_the_outermost_frame(self):
         # Two locals, the inner frame (caller's frame, return address), one local, the outer
@@ -118,6 +162,12 @@ class CpuProfileTests(unittest.TestCase):
         self.assertEqual(chain(old + live, calls), ["scan", "serve", "_start"])
         # `serve` has not made a call yet: only the old frames are below it.
         self.assertEqual(chain(old + [3, 4] + live[2:], calls), ["serve", "_start"])
+
+    def test_a_function_that_jumped_to_another_has_left_it_its_frame(self):
+        # `_start` called `serve`, which ended in a jump to `maintain`; that called `copy`.
+        stack = [7, 8, 0x1028, 0x2005, 9, 0x1040, 0x1016, 7, 0, 14]
+        calls = {0x1016: (0x4000, 0x2000), 0x2005: 0x3000}
+        self.assertEqual(chain(stack, calls), ["copy", "maintain", "_start"])
 
     def test_the_stack_of_another_thread_has_no_chain(self):
         # A component's stack does not begin in `_start`, and its driver keeps no frame pointers.
