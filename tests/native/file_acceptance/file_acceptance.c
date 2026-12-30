@@ -50,6 +50,11 @@ IMPORT NTSTATUS NtAllocateVirtualMemory(HANDLE, void **, uintptr_t, size_t *, ui
 IMPORT NTSTATUS NtProtectVirtualMemory(HANDLE, void **, size_t *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtFreeVirtualMemory(HANDLE, void **, size_t *, uint32_t);
 IMPORT NTSTATUS NtCreateEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, uint8_t);
+IMPORT NTSTATUS NtCreateSemaphore(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int32_t, int32_t);
+IMPORT NTSTATUS NtCreateMutant(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint8_t);
+IMPORT NTSTATUS NtCreateTimer(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtCreateIoCompletion(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtCreateJobObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtSetEvent(HANDLE, int32_t *);
 IMPORT NTSTATUS NtCreateKeyedEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
 IMPORT NTSTATUS NtWaitForKeyedEvent(HANDLE, void *, uint8_t, int64_t *);
@@ -1208,8 +1213,39 @@ static uint32_t listed_objects(const char *directory_path, const char *name, uin
 }
 /* Drivers and devices are objects of the namespace: this is where the service manager looks for
    a running driver. The named pipe cases above used this driver and its device. */
+static void inheritable(const char *name, NTSTATUS created, HANDLE handle, uint32_t expected)
+{
+    uint8_t flags[2] = {0xff, 0xff}; /* Inherit, ProtectFromClose */
+    status(name, created, SUCCESS);
+    status(name, NtQueryObject(handle, 4, flags, sizeof(flags), 0), SUCCESS);
+    eq(name, "inherit", flags[0], expected);
+    eq(name, "protect", flags[1], 0);
+    (void)NtClose(handle);
+}
+
+/* A handle has the OBJ_INHERIT of the request that made it, whatever the object. */
+static void inherit_attribute(void)
+{
+    HANDLE handle = 0; uint16_t units[64]; IO_STATUS_BLOCK iosb; NTSTATUS made;
+    OBJECT_ATTRIBUTES plain = attributes(0, 0), inherit = plain;
+    inherit.Attributes = 2;
+    made = NtCreateEvent(&handle, 0x001f0003, &plain, 0, 0); inheritable("inherit-none", made, handle, 0);
+    made = NtCreateEvent(&handle, 0x001f0003, &inherit, 0, 0); inheritable("inherit-event", made, handle, 1);
+    made = NtCreateSemaphore(&handle, 0x001f0003, &inherit, 0, 1); inheritable("inherit-semaphore", made, handle, 1);
+    made = NtCreateMutant(&handle, 0x001f0001, &inherit, 0); inheritable("inherit-mutant", made, handle, 1);
+    made = NtCreateTimer(&handle, 0x001f0003, &inherit, 0); inheritable("inherit-timer", made, handle, 1);
+    made = NtCreateIoCompletion(&handle, 0x001f0003, &inherit, 0); inheritable("inherit-port", made, handle, 1);
+    made = NtCreateJobObject(&handle, 0x001f001f, &inherit); inheritable("inherit-job", made, handle, 1);
+    UNICODE_STRING path = string("\\SystemRoot\\System32\\ntdll.dll", units);
+    OBJECT_ATTRIBUTES file = attributes(0, &path);
+    made = NtOpenFile(&handle, 0x00100080, &file, &iosb, 7, SYNC_NONALERT); inheritable("inherit-file-none", made, handle, 0);
+    file.Attributes |= 2;
+    made = NtOpenFile(&handle, 0x00100080, &file, &iosb, 7, SYNC_NONALERT); inheritable("inherit-file", made, handle, 1);
+}
+
 static void io_object_case(void)
 {
+    inherit_attribute();
     eq("driver-object", "listed", listed_objects("\\FileSystem", "Npfs", 4, "Driver"), 1);
     eq("device-object", "listed", listed_objects("\\Device", "NamedPipe", 9, "Device"), 1);
     eq("absent-driver", "listed", listed_objects("\\Driver", "Npfs", 4, "Driver"), 0);
@@ -1726,6 +1762,119 @@ static void processor_time_case(void)
     status("processor-cycles", NtQuerySystemInformation(83, cycles, sizeof(cycles), &sizes), SUCCESS);
     eq("processor-cycles", "length", sizes, count * 8);
     status("processor-cycles-short", NtQuerySystemInformation(83, cycles, 4, 0), (NTSTATUS)0xc0000023u);
+    ++completed;
+}
+
+/* An inheritable event of this process is in both lists of handles, under the type number that
+ * NtQueryObject gives, here and in its list of all types. */
+static void handle_list_case(void)
+{
+    static unsigned char list[0x100000];
+    static unsigned char types[0x2000];
+    uint64_t basic[6]; unsigned char type[0x100]; uint32_t need = 0, used = 0, at = 8, found = 0;
+    HANDLE event = 0; OBJECT_ATTRIBUTES oa = attributes(0, 0);
+    oa.Attributes = 2;
+    status("handle-list-basic", NtQueryInformationProcess(CURRENT_PROCESS, 0, basic, sizeof(basic), 0), SUCCESS);
+    status("handle-list-event", NtCreateEvent(&event, 0x00100002, &oa, 0, 0), SUCCESS);
+    status("handle-list-type", NtQueryObject(event, 2, type, sizeof(type), &used), SUCCESS);
+    status("handle-list-types", NtQueryObject(0, 3, types, sizeof(types), &used), SUCCESS);
+    for (uint32_t i = 0; i < field(types, 0, 4) && at + 0x68 <= used; ++i) {
+        const unsigned char *record = types + at;
+        found += record[0x5a] == type[0x5a] && field(record, 0, 2) == 10
+              && ((const uint16_t *)(record + 0x68))[0] == 'E' && ((const uint16_t *)(record + 0x68))[1] == 'v';
+        at = (at + 0x68 + (uint32_t)field(record, 2, 2) + 7) & ~7u;
+    }
+    eq("handle-list-types", "event", found, 1);
+
+    status("handle-list-length", NtQuerySystemInformation(16, 0, 0, &need), (NTSTATUS)0xc0000004u);
+    status("handle-list", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
+    eq("handle-list", "length", need > 8 && used == 8 + field(list, 0, 4) * 24, 1);
+    found = 0;
+    for (at = 8; at < used; at += 24)
+        found += field(list + at, 0, 2) == basic[4] && field(list + at, 6, 2) == (uint64_t)event
+              && list[at + 4] == type[0x5a] && list[at + 5] == 2 && field(list + at, 16, 4) == 0x00100002;
+    eq("handle-list", "event", found, 1);
+    status("handle-list-extended", NtQuerySystemInformation(64, list, sizeof(list), &used), SUCCESS);
+    eq("handle-list-extended", "length", used == 16 + field(list, 0, 8) * 40, 1);
+    found = 0;
+    for (at = 16; at < used; at += 40)
+        found += field(list + at, 8, 8) == basic[4] && field(list + at, 16, 8) == (uint64_t)event
+              && field(list + at, 30, 2) == type[0x5a] && field(list + at, 32, 4) == 2
+              && field(list + at, 24, 4) == 0x00100002;
+    eq("handle-list-extended", "event", found, 1);
+    (void)NtClose(event);
+    status("handle-list-closed", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
+    found = 0;
+    for (at = 8; at < used; at += 24)
+        found += field(list + at, 0, 2) == basic[4] && field(list + at, 6, 2) == (uint64_t)event;
+    eq("handle-list-closed", "gone", found, 0);
+    ++completed;
+}
+
+/* Records about the machine that repeat, or add to, those of older classes. */
+static void machine_record_case(void)
+{
+    static unsigned char modules[0x20000];
+    unsigned char older[0x100], record[0x200]; uint32_t used = 0, count, same = 0, based = 0;
+    status("machine-file-cache-short", NtQuerySystemInformation(21, record, 0x3f, 0), (NTSTATUS)0xc0000004u);
+    status("machine-file-cache", NtQuerySystemInformation(21, record, 0x40, &used), SUCCESS);
+    eq("machine-file-cache", "length", used, 0x40);
+    eq("machine-file-cache", "pages", field(record, 0, 8) == field(record, 0x28, 8) * 0x1000, 1);
+    static unsigned char firmware[0x40000];
+    uint32_t *request = (uint32_t *)firmware, listed = 0, sum = 0;
+    request[0] = 0x41435049; request[1] = 0; /* 'ACPI', every signature */
+    status("machine-firmware-list", NtQuerySystemInformation(76, firmware, sizeof(firmware), &used), SUCCESS);
+    for (uint32_t i = 16; i < used; i += 4) listed += field(firmware, i, 4) == 0x50434146; /* FACP */
+    eq("machine-firmware-list", "fadt", listed, 1);
+    request[1] = 1; request[2] = 0x50434146; request[3] = 0;
+    status("machine-firmware-short", NtQuerySystemInformation(76, firmware, 16, &used), (NTSTATUS)0xc0000023u);
+    status("machine-firmware", NtQuerySystemInformation(76, firmware, sizeof(firmware), &used), SUCCESS);
+    for (uint32_t i = 16; i < used; ++i) sum += firmware[i];
+    eq("machine-firmware", "length", used - 16 == field(firmware, 20, 4) && request[3] == used - 16, 1);
+    eq("machine-firmware", "checksum", sum & 0xff, 0);
+    request[2] = 0x454e4f4e; /* NONE */
+    status("machine-firmware-absent", NtQuerySystemInformation(76, firmware, sizeof(firmware), 0), (NTSTATUS)0xc0000225u);
+    status("machine-alignment", NtQuerySystemInformation(58, record, 4, 0), SUCCESS);
+    eq("machine-alignment", "bytes", field(record, 0, 4), 64);
+
+    status("machine-basic-older", NtQuerySystemInformation(0, older, 0x40, 0), SUCCESS);
+    status("machine-basic-emulated", NtQuerySystemInformation(62, record, 0x40, 0), SUCCESS);
+    status("machine-basic-native", NtQuerySystemInformation(114, record + 0x40, 0x40, 0), SUCCESS);
+    for (uint32_t i = 0; i < 0x40; ++i)
+        same += older[i] == record[i] && older[i] == record[0x40 + i];
+    eq("machine-basic", "same", same, 0x40);
+
+    status("machine-processor-older", NtQuerySystemInformation(1, older, 12, 0), SUCCESS);
+    status("machine-processor-emulated", NtQuerySystemInformation(63, record, 12, 0), SUCCESS);
+    eq("machine-processor-emulated", "record", field(record, 0, 2) == 0 && field(record, 2, 8) == field(older, 2, 8), 1);
+    status("machine-features", NtQuerySystemInformation(154, record, sizeof(record), &used), SUCCESS);
+    eq("machine-features", "record", used == 32 && field(record, 0, 4) == field(older, 8, 4) && !field(record, 8, 8), 1);
+    status("machine-brand-short", NtQuerySystemInformation(105, record, 48, &used), (NTSTATUS)0xc0000004u);
+    eq("machine-brand-short", "length", used, 49);
+    status("machine-brand-unaligned", NtQuerySystemInformation(105, record + 1, 49, 0), (NTSTATUS)0x80000002u);
+    record[48] = 1;
+    status("machine-brand", NtQuerySystemInformation(105, record, 49, 0), SUCCESS);
+    eq("machine-brand", "text", record[0] && !record[48], 1);
+
+    status("machine-debugger", NtQuerySystemInformation(149, record, 3, 0), SUCCESS);
+    eq("machine-debugger", "flags", field(record, 0, 3), 0);
+    status("machine-integrity", NtQuerySystemInformation(103, record, 8, 0), SUCCESS);
+    eq("machine-integrity", "record", field(record, 0, 8), 8);
+
+    status("machine-zone-older", NtQuerySystemInformation(44, older, 0xac, 0), SUCCESS);
+    status("machine-zone", NtQuerySystemInformation(102, record, sizeof(record), &used), SUCCESS);
+    same = 0;
+    for (uint32_t i = 0; i < 0xac; ++i)
+        same += older[i] == record[i];
+    eq("machine-zone", "record", used == 0x1b0 && same == 0xac && field(record, 0xac, 2) != 0, 1);
+
+    status("machine-modules-older", NtQuerySystemInformation(11, modules, sizeof(modules), 0), SUCCESS);
+    count = (uint32_t)field(modules, 0, 4);
+    status("machine-modules", NtQuerySystemInformation(77, modules, sizeof(modules), &used), SUCCESS);
+    eq("machine-modules", "length", used, count * 0x140 + 2);
+    for (uint32_t at = 0; at + 2 < used && field(modules, at, 2) == 0x140; at += 0x140)
+        based += field(modules, at + 0x20, 4) != 0 && field(modules, at + 0x138, 8) != 0;
+    eq("machine-modules", "headers", count && based == count, 1);
     ++completed;
 }
 
@@ -2283,8 +2432,10 @@ void NtProcessStartup(void *peb)
     process_list_case();
     processor_topology_case();
     processor_time_case();
+    handle_list_case();
+    machine_record_case();
     io_object_case();
-    eq("PASS", "cases", completed, 47);
+    eq("PASS", "cases", completed, 49);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

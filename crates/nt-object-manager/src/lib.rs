@@ -27,6 +27,7 @@ pub mod object_attributes;
 pub mod object_security;
 pub mod object_type;
 pub mod slot_ledger;
+pub mod type_catalog;
 mod store;
 mod types;
 pub mod win32k_ob;

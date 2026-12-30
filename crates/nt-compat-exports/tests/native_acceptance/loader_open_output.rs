@@ -254,7 +254,7 @@ fn loader_open_result_uses_checked_publication_not_fire_and_forget_writes() {
     let arm = arm.0.expect("successful canonical loader File branch");
     let mut calls = Calls::default();
     calls.visit_block(&arm);
-    assert!(calls.0.iter().any(|name| name == "publish_file_create_result"),
+    assert!(calls.0.iter().any(|name| name == "publish_local_file_result"),
         "loader branch uses checked Handle then IOSB publication");
     assert!(!calls.0.iter().any(|name| matches!(name.as_str(),
         "smss_stack_write" | "smss_stack_write32" | "queue_write"
@@ -267,7 +267,7 @@ fn loader_open_result_uses_checked_publication_not_fire_and_forget_writes() {
                 if let (syn::Pat::TupleStruct(pattern), syn::Expr::MethodCall(call)) =
                     (&*condition.pat, &*condition.expr)
                 {
-                    if pattern.path.is_ident("Err") && call.method == "publish_file_create_result" {
+                    if pattern.path.is_ident("Err") && call.method == "publish_local_file_result" {
                         let Some(syn::Pat::Ident(status)) = pattern.elems.first() else { panic!("fault binding"); };
                         self.0 = expression.then_branch.stmts.iter().any(|statement|
                             matches!(statement, syn::Stmt::Expr(syn::Expr::Return(return_), _)
@@ -282,6 +282,15 @@ fn loader_open_result_uses_checked_publication_not_fire_and_forget_writes() {
     let mut fault = ExactFault(false);
     fault.visit_block(&arm);
     assert!(fault.0, "publication fault returns its original exception status");
+}
+
+#[test]
+fn a_boot_volume_handle_gets_the_request_attributes_before_it_is_published() {
+    let mut calls = Calls::default();
+    calls.visit_block(&handler_function("publish_local_file_result").block);
+    let position = |wanted: &str| calls.0.iter().position(|name| name == wanted)
+        .unwrap_or_else(|| panic!("{wanted}"));
+    assert!(position("set_requested_handle_attributes") < position("publish_file_create_result"));
 }
 
 #[test]
@@ -313,7 +322,8 @@ fn internal_loader_record_failure_retires_only_its_unpublished_minted_handle() {
                     let mut calls = Calls::default();
                     calls.visit_block(&expression.then_branch);
                     assert!(!calls.0.iter().any(|name| matches!(name.as_str(),
-                        "close_current_handle" | "close_process_handle" | "publish_file_create_result")),
+                        "close_current_handle" | "close_process_handle" | "publish_file_create_result"
+                        | "publish_local_file_result")),
                         "rollback is checked and cannot publish the failed open");
                     self.0 = true;
                 }

@@ -307,7 +307,8 @@ impl ExecNtHandler {
                 create_disposition,
                 create_options,
             );
-            return match self.publish_file_create_result(file_handle_out, iosb, handle, status, information) {
+            return match self.publish_local_file_result(
+                file_handle_out, iosb, captured.attributes, handle, status, information) {
                 Ok(()) => status,
                 Err(status) => status,
             };
@@ -656,7 +657,8 @@ impl ExecNtHandler {
             trace_pnp_install_pipe(b"provider-result", self.pi,
                 self.hosted_process_generation(self.pi), Some(status), name16);
         }
-        if let Err(status) = self.publish_file_create_result(file_handle_out, iosb, opened_handle, status, info) {
+        if let Err(status) = self.publish_local_file_result(
+            file_handle_out, iosb, captured.attributes, opened_handle, status, info) {
             return status;
         }
         if pnp_install_pipe && (status as i32) >= 0 && opened_handle != 0 {

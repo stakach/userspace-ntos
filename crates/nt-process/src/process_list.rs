@@ -5,7 +5,7 @@
 //! prepared thread that never started is not a thread of NT yet.
 
 use crate::{
-    IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
+    slot_to_handle, Handle, HandleObject, IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
     ThreadId, ThreadState,
 };
 
@@ -95,7 +95,39 @@ impl IdleProcess {
     }
 }
 
+/// `OBJ_PROTECT_CLOSE` and `OBJ_INHERIT`.
+const PROTECT_CLOSE: u32 = 0x1;
+const INHERIT: u32 = 0x2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListedHandle {
+    pub process_id: ProcessId,
+    pub handle: Handle,
+    pub object: HandleObject,
+    pub granted_access: u32,
+    pub attributes: u32,
+}
+
 impl ProcessManager {
+    /// Every handle of every process, table by table. A process keeps its table until its rundown,
+    /// also when it is no longer listed. Kernel handles are in the table of the System process.
+    pub fn listed_handles(&self) -> impl Iterator<Item = ListedHandle> + '_ {
+        self.processes.values().flat_map(|process| {
+            process.handles.iter().enumerate().filter_map(|(slot, entry)| {
+                let entry = entry.entry()?;
+                let protect = if entry.flags.protect_from_close { PROTECT_CLOSE } else { 0 };
+                let inherit = if entry.flags.inherit { INHERIT } else { 0 };
+                Some(ListedHandle {
+                    process_id: process.process_id,
+                    handle: slot_to_handle(slot),
+                    object: entry.object,
+                    granted_access: entry.granted_access,
+                    attributes: protect | inherit,
+                })
+            })
+        })
+    }
+
     /// Every listed process but the Idle process, which comes first and is no CID.
     pub fn listed_processes(&self) -> impl Iterator<Item = ListedProcess<'_>> {
         self.processes

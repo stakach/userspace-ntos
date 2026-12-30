@@ -74,3 +74,35 @@ fn the_idle_process_runs_one_thread_on_each_processor() {
     assert_eq!(listed[0].kernel_time_100ns, 5);
     assert_eq!(pm.listed_processes().count(), 0);
 }
+
+#[test]
+fn every_open_handle_is_listed_with_its_owner_and_access() {
+    let mut pm = ProcessManager::new();
+    let one = pm.create_process("a.exe", None, None);
+    let two = pm.create_process("b.exe", None, None);
+    let closed = pm.insert_handle(one, HandleObject::Section(7), 0x4).unwrap();
+    let section = pm.insert_handle(one, HandleObject::Section(7), 0x6).unwrap();
+    let process = pm.insert_handle(two, HandleObject::Process(one), 0x1f_ffff).unwrap();
+    pm.set_handle_flags(two, process, HandleFlags { inherit: true, protect_from_close: false })
+        .unwrap();
+    pm.close_handle(one, closed).unwrap();
+    pm.try_reserve_handle_slot(two).unwrap();
+
+    let listed: Vec<_> = pm.listed_handles().collect();
+    assert_eq!(listed, [
+        ListedHandle {
+            process_id: one,
+            handle: section,
+            object: HandleObject::Section(7),
+            granted_access: 0x6,
+            attributes: 0,
+        },
+        ListedHandle {
+            process_id: two,
+            handle: process,
+            object: HandleObject::Process(one),
+            granted_access: 0x1f_ffff,
+            attributes: 2,
+        },
+    ]);
+}
