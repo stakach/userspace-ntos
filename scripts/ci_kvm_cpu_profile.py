@@ -25,80 +25,103 @@ except ImportError:
 
 BOOT = "# boot"
 REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
-             for name in ("RIP", "RSP", "RBP", "CR3", "HLT")}
+             for name in ("RIP", "RSP", "CR3", "HLT")}
 KERNEL_START = 1 << 63
 # No stack holds more than this many bytes.
 STACK_BYTES = 1 << 20
+INSTRUCTION = re.compile(r"\s*([0-9a-f]+):\s+(\S+)\s*(.*)")
+DIRECT = re.compile(r"(?:0x)?([0-9a-f]+)(?:\s+<.*)?$")
+KEPT_REGISTERS = ("rbx", "rbp", "r12", "r13", "r14", "r15")
+# The names of a register and of its lower parts.
+REGISTER_PARTS = {f"r{name}": {f"r{name}", f"e{name}", name, f"{name[0]}l", f"{name}l"}
+                  for name in ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp")}
+REGISTER_PARTS |= {f"r{number}": {f"r{number}{part}" for part in ("", "d", "w", "b")}
+                   for number in range(8, 16)}
 
 
 def parse_registers(text):
-    """The (rip, rsp, rbp, address space, halted) of an `info registers` answer, or None."""
+    """The (rip, rsp, address space, halted) of an `info registers` answer, or None."""
     found = {name: pattern.search(text) for name, pattern in REGISTERS.items()}
     if not all(found.values()):
         return None
-    return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "RBP", "CR3")), found["HLT"][1] == "1")
+    return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "CR3")), found["HLT"][1] == "1")
 
 
-def follows_call(code):
-    """Whether the bytes in front of an address, at least seven, end in a call instruction."""
-    if len(code) < 7:
-        return False
-    # FF /2: the operand is a register, or memory at a register with or without displacement.
-    def indirect(length):
-        modrm = code[1 - length]
-        plain = {0xc0: 2, 0x00: 2, 0x40: 3, 0x80: 6}[modrm & 0xc0]
-        if modrm & 0xc7 == 5:  # relative to the next instruction
-            plain = 6
-        elif modrm & 0xc0 != 0xc0 and modrm & 7 == 4:  # with an index byte
-            plain += 1
-        return code[-length] == 0xff and modrm & 0x38 == 0x10 and plain == length
-    return code[-5] == 0xe8 or any(indirect(length) for length in (2, 3, 4, 6, 7))
+def read_calls(disassembly):
+    """What every call of a program enters, by return address, from `objdump -d -M intel`.
 
-
-def call_chain(pointer, frame, stack, is_return):
-    """The return addresses outwards from the frame at `frame`.
-
-    `stack` is a copy of the words from `pointer` up. The executive and its drivers keep frame
-    pointers: each frame holds the caller's, then the return address. The guest runs on between
-    the reading of its registers and of its stack, so the innermost functions can have returned.
-    The stack then holds older frames too, and some of those end in a zero like the outermost
-    one. The outermost frame lies above all others: the chain is the longest of those that lead
-    to the highest end.
+    0 stands for a call whose target is not in the code. The executive (code model `large`)
+    loads the address of a function into a register before it calls it, often well before.
     """
-    def walk(at, known=()):
-        """The frames up from the word `at`, and whether they reach an end not in `known`."""
-        frames = []
-        while 0 <= at < len(stack) - 1 and at not in known:
-            outer = stack[at]
-            if not is_return(stack[at + 1]):
-                # Nothing called the outermost function.
-                return frames, bool(frames) and outer == 0
-            frames.append(at)
-            if outer == 0:
-                return frames, True
-            if outer % 8 or outer < pointer + 8 * at + 16:
-                break
-            at = (outer - pointer) // 8
-        return frames, False
+    calls, loaded, pending = {}, {}, None
+    for line in disassembly:
+        found = INSTRUCTION.match(line)
+        if not found:
+            if line.rstrip().endswith(">:"):  # the next function
+                loaded, pending = {}, None
+            continue
+        address, operation, operands = int(found[1], 16), found[2], found[3].strip()
+        if pending is not None:
+            calls[address], pending = pending, None
+        first, _, second = operands.partition(",")
+        if operation == "call":
+            direct = DIRECT.match(operands)
+            pending = int(direct[1], 16) if direct else loaded.get(operands, 0)
+            # The function that is called keeps only these.
+            loaded = {name: at for name, at in loaded.items() if name in KEPT_REGISTERS}
+        elif operation == "movabs" and second.startswith("0x"):
+            loaded[first] = int(second, 16)
+        elif operation not in ("cmp", "test", "push"):
+            for register in [name for name in loaded if first in REGISTER_PARTS[name]]:
+                del loaded[register]
+    return calls
 
-    known, longest, end = set(), [], pointer + 8 * len(stack)
-    for at, outer in enumerate(stack):
-        if (outer == 0 or pointer + 8 * at < outer < end) and at not in known:
-            frames, complete = walk(at, known)
-            known.update(frames)
-            if complete and (not longest or frames[-1] > longest[-1]):
-                longest = frames
-    frames, complete = walk((frame - pointer) // 8) if frame % 8 == 0 else ([], False)
-    if longest and not (complete and frames[-1] == longest[-1]):
-        frames = longest
-    return [stack[at + 1] for at in frames]
+
+def call_chain(pointer, stack, calls, name):
+    """An address in each function that is running, innermost first.
+
+    `stack` is a copy of the words from `pointer` up, `calls` tells for each return address what
+    its call enters, see `read_calls`, and `name` names the function an address is in. The
+    executive keeps frame pointers: each frame holds the address of the caller's,
+    then the return address.
+
+    The guest runs on between the reading of its registers and of its stack, so frames of
+    functions that have returned lie below the live ones and lead to them as well. Each return
+    address was written by the latest call of its function, though. So the chain is followed
+    from the outermost frame inwards, each time to the frame of the function that was called.
+    It ends where that one has none yet, or where it is not known which one it was.
+
+    Only the stack of the executive itself has a chain. A driver's code keeps no frame
+    pointers, so the frames in a component's stack do not lead to where its thread began.
+    """
+    end = pointer + 8 * len(stack)
+    inner, outermost = {}, None
+    for at in range(len(stack) - 1):
+        outer = stack[at]
+        if outer % 8 or not (outer == 0 or pointer + 8 * at + 16 <= outer < end):
+            continue
+        if stack[at + 1] not in calls:
+            continue
+        if name(stack[at + 1] - 1) == "_start":
+            outermost = at
+        inner.setdefault(outer, []).append(at)
+    chain, at = [], outermost
+    while at is not None:
+        chain.append(stack[at + 1] - 1)  # it can be the first address after its function
+        entered = calls[stack[at + 1]]
+        callees = [callee for callee in inner.get(pointer + 8 * at, ())
+                   if entered and name(stack[callee + 1] - 1) == name(entered)]
+        at = max(callees, default=None)
+    if chain and entered:
+        chain.append(entered)
+    return chain[::-1]
 
 
 class Guest:
     """What a sample needs of the memory of the QEMU that is running."""
 
     def __init__(self, path):
-        self.path, self.memory, self.returns = path, None, {}
+        self.path, self.memory = path, None
 
     def stack(self, space, pointer):
         """The words from `pointer` up, as they are now."""
@@ -113,19 +136,12 @@ class Guest:
                 return b""
         return self.memory.read(space, address, count)
 
-    def is_return(self, space, address):
-        """Whether the instruction in front of `address` is a call."""
-        key = space, address
-        if key not in self.returns:
-            self.returns[key] = follows_call(self.read(space, address - 7, 7))
-        return self.returns[key]
 
-
-def sample_boot(stream, output, hz, guest, clock=time.monotonic, sleep=time.sleep):
+def sample_boot(stream, output, hz, guest, calls, name, clock=time.monotonic, sleep=time.sleep):
     """Record samples until QEMU closes the stream.
 
     `guest` reads memory in the address space of the sample, because another program can be
-    running by then.
+    running by then. Only code that `name` knows has its calls followed.
     """
     def command(name, **arguments):
         stream.write(json.dumps({"execute": name, "arguments": arguments}).encode() + b"\n")
@@ -143,17 +159,16 @@ def sample_boot(stream, output, hz, guest, clock=time.monotonic, sleep=time.slee
         due = clock() + 1 / hz
         text = command("human-monitor-command", **{"command-line": "info registers"})
         if registers := parse_registers(str(text.get("return", ""))):
-            rip, pointer, frame, space, halted = registers
+            rip, pointer, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
-            if not halted and rip < KERNEL_START:
-                chain = call_chain(pointer, frame, guest.stack(space, pointer),
-                                   lambda address: guest.is_return(space, address))
+            if not halted and rip < KERNEL_START and name(rip):
+                chain = call_chain(pointer, guest.stack(space, pointer), calls, name)
                 line += " " + ",".join(f"{at:x}" for at in chain)
             print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 
 
-def sample(path, output, hz):
+def sample(path, output, hz, calls, name):
     """Profile every boot that opens `path`, until this process is stopped."""
     with output.open("w") as lines:
         while True:
@@ -161,7 +176,7 @@ def sample(path, output, hz):
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(str(path))
                     with connection.makefile("rwb") as stream:
-                        sample_boot(stream, lines, hz, Guest(GUEST_MEMORY))
+                        sample_boot(stream, lines, hz, Guest(GUEST_MEMORY), calls, name)
             except (OSError, EOFError, ValueError):
                 time.sleep(0.5)
 
@@ -214,9 +229,7 @@ def report(lines, kernel, executive, start=0.0, end=float("inf"), top=60):
             elif space == root and (name := executive.name(rip)):
                 places["executive"] += 1
                 functions[f"executive  {name}"] += 1
-                if chain:
-                    # A return address can be the first one after its function.
-                    callers.update(({name} | {executive.name(at - 1) for at in chain}) - {None})
+                callers.update({executive.name(at) for at in chain} - {None})
             else:
                 places[f"address space {space:#x}"] += 1
         for counter, limit in ((places, 12), (functions, top)):
@@ -236,6 +249,8 @@ def main(arguments):
     sampling = commands.add_parser("sample")
     sampling.add_argument("socket", type=Path)
     sampling.add_argument("output", type=Path)
+    sampling.add_argument("executive", type=Path, help="the executive's `nm -n --demangle` listing")
+    sampling.add_argument("disassembly", type=Path, help="its `objdump -d --no-show-raw-insn -M intel`")
     sampling.add_argument("--hz", type=float, default=50)
     reporting = commands.add_parser("report")
     reporting.add_argument("samples", type=Path)
@@ -245,7 +260,10 @@ def main(arguments):
     reporting.add_argument("--end", type=float, default=float("inf"))
     options = parser.parse_args(arguments)
     if options.command == "sample":
-        sample(options.socket, options.output, options.hz)
+        with options.disassembly.open(errors="replace") as lines:
+            calls = read_calls(lines)
+        sample(options.socket, options.output, options.hz, calls,
+               Symbols(options.executive.read_text()).name)
         return
     with options.samples.open() as lines:
         for line in report(lines, Symbols(options.kernel.read_text()),
