@@ -95,7 +95,7 @@ fn released_network_processor_relationship_import_has_a_native_topology_owner() 
     let cpu = include_str!("../../../components/ntos-executive/src/hosted_driver_processor_mask.rs");
     assert!(launch.contains("reg.bind(\n        \"KeQueryLogicalProcessorRelationship\""));
     assert!(cpu.contains("fn query_logical_processor_relationship("));
-    assert!(cpu.contains("write_relation_group("));
+    assert!(cpu.contains(".write_relationships("));
 }
 
 #[test]
