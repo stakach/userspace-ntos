@@ -25,7 +25,8 @@ mod disciplined_tsc;
 pub use disciplined_tsc::{
     DisciplinedTsc, MonotonicTime, Published, ReferenceSample, TscObservation, TscPhase, TscRead,
     CHECK_INTERVAL_100NS, CHECK_READS, CLEAN_WINDOWS_TO_ADMIT, FORGIVENESS_WINDOWS,
-    MAX_BRACKET_100NS, MAX_EXCURSIONS, RATE_TOLERANCE_PPM, RATE_WINDOW_100NS,
+    MAX_BRACKET_100NS, MAX_EXCURSIONS, RATE_TOLERANCE_PPM, RATE_WINDOW_100NS, STEADY_STRETCH,
+    STEADY_WINDOWS,
 };
 
 #[cfg(test)]

@@ -68,22 +68,19 @@ impl<P: ObjectManagerPort> IoManager<P> {
     /// Detect backends that have faulted + fault their drivers (called by `pump`).
     pub(crate) fn detect_driver_faults(&mut self) -> usize {
         let mut published = 0;
-        for driver in self.drivers.ids() {
-            let (idx, already) = match self.driver(driver) {
-                Some(d) => (d.backend.0 as usize, d.flags.contains(DriverFlags::FAULTED)),
-                None => continue,
-            };
-            if already {
-                continue;
-            }
-            if self
-                .backends
-                .get(idx)
-                .map(|b| b.is_faulted())
-                .unwrap_or(false)
-            {
-                published += self.fault_driver(driver);
-            }
+        // Every pump comes here and hardly ever finds one, so the search itself keeps no list.
+        // `fault_driver` marks the driver, so the search does not find it again.
+        loop {
+            let faulted = self.drivers.iter().find_map(|(id, driver)| {
+                let newly_faulted = !driver.flags.contains(DriverFlags::FAULTED)
+                    && self
+                        .backends
+                        .get(driver.backend.0 as usize)
+                        .is_some_and(|backend| backend.is_faulted());
+                newly_faulted.then_some(id)
+            });
+            let Some(driver) = faulted else { break };
+            published += self.fault_driver(driver);
         }
         published
     }

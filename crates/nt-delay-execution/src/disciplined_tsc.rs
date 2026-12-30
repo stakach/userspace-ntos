@@ -14,11 +14,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::calibrated_tsc::{CalibratedTscEpoch, TscClockError};
 
-/// A fast reading is never projected further than this past the last accepted reference sample.
+/// A fast reading is never projected further than this past the last accepted reference sample,
+/// unless the counter is steady (see [`STEADY_WINDOWS`]).
 pub const CHECK_INTERVAL_100NS: u64 = 100_000;
 /// A counter that advances too slowly to reach the interval is still checked after this many
 /// reads, so a stalled counter cannot hold time still.
 pub const CHECK_READS: u64 = 1024;
+/// After this many consecutive clean rate windows the counter is steady. A reference read can be
+/// far slower than the counter (a hypervisor may have to emulate it), so a steady counter is
+/// checked less often: both limits above then grow by [`STEADY_STRETCH`]. A window that does not
+/// agree, or an excursion, ends the steady state.
+pub const STEADY_WINDOWS: u32 = 10;
+pub const STEADY_STRETCH: u64 = 10;
 /// A reference read bracketed by counter readings further apart than this was delayed. It says
 /// nothing about the counter and is neither an anchor nor a verdict.
 pub const MAX_BRACKET_100NS: u64 = 1_000;
@@ -199,11 +206,18 @@ impl DisciplinedTsc {
         let (TscPhase::Disciplined, Some(anchor)) = (self.phase, self.anchor) else {
             return TscRead::NeedsReference;
         };
-        if ordinal.wrapping_sub(anchor.ordinal) >= CHECK_READS {
+        let stretch = if self.clean_windows >= STEADY_WINDOWS {
+            STEADY_STRETCH
+        } else {
+            1
+        };
+        if ordinal.wrapping_sub(anchor.ordinal) >= CHECK_READS * stretch {
             return TscRead::NeedsReference;
         }
         match self.project(anchor, tsc) {
-            Ok(time) if time - anchor.time_100ns <= CHECK_INTERVAL_100NS => TscRead::Fast(time),
+            Ok(time) if time - anchor.time_100ns <= CHECK_INTERVAL_100NS * stretch => {
+                TscRead::Fast(time)
+            }
             _ => TscRead::NeedsReference,
         }
     }
