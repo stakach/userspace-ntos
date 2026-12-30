@@ -60336,7 +60336,7 @@ unsafe fn hosted_accepted_pdo_provider_catalog(
 }
 
 pub(crate) unsafe fn redrive_accepted_pdo_provider_retirement() {
-    let _ = hosted_accepted_pdo_provider_catalog().retire_one_stale(
+    let _ = hosted_accepted_pdo_provider_catalog().retire_next_if_stale(
         hosted_pnp_manager_mut(),
         hosted_bus_relations(),
         io_manager_mut(),

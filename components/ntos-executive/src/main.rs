@@ -14738,6 +14738,9 @@ static SURT_CLIENT_WAIT_WAKES: AtomicU64 = AtomicU64::new(0);
 const SURT_STATUS_INVALID_BUFFER_SIZE: i32 = 0xC000_0206u32 as i32;
 
 impl RingChannel<'_> {
+    /// Changes with every request that this ring carries.
+    fn requests_sent(&self) -> u64 { self.next_id }
+
     /// Preserve the exact request identity if a synchronous retained call loses its wait.
     fn raw_owned(
         &mut self,

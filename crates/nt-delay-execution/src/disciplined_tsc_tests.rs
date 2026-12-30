@@ -1,7 +1,7 @@
 use super::{
     DisciplinedTsc, MonotonicTime, ReferenceSample, TscClockError, TscObservation, TscPhase,
     TscRead, CHECK_INTERVAL_100NS, CHECK_READS, CLEAN_WINDOWS_TO_ADMIT, FORGIVENESS_WINDOWS,
-    MAX_BRACKET_100NS, MAX_EXCURSIONS, RATE_TOLERANCE_PPM, RATE_WINDOW_100NS,
+    MAX_BRACKET_100NS, MAX_EXCURSIONS, RATE_TOLERANCE_PPM, RATE_WINDOW_100NS, STEADY_STRETCH,
 };
 
 const TRUE_HZ: u64 = 2_800_000_000;
@@ -330,6 +330,38 @@ fn reference_reads_per_second_are_bounded_while_disciplined() {
         }
     }
     assert_eq!(clock.tsc.phase(), TscPhase::Disciplined);
+}
+
+#[test]
+fn a_steady_counter_needs_a_tenth_of_the_reference_reads() {
+    let mut clock = Clock::disciplined();
+    clock.run(20 * NS_PER_SECOND, 50_000, PLACEMENT_BOUND_100NS);
+    for (step_ns, reads_per_second) in [(50_000, 20_000), (13_000, 77_000)] {
+        let before = clock.reference_reads;
+        clock.run(NS_PER_SECOND, step_ns, PLACEMENT_BOUND_100NS);
+        let reference_reads = clock.reference_reads - before;
+        assert!(
+            reference_reads <= 12,
+            "{reference_reads} reference reads in a steady second of {reads_per_second} reads"
+        );
+    }
+    // A wrong rate is still withdrawn at the first check, and ends the steady state.
+    let wrong_ppm = RATE_TOLERANCE_PPM * 3;
+    clock.machine.tsc_hz = TRUE_HZ + TRUE_HZ / 1_000_000 * wrong_ppm;
+    let steady_interval = CHECK_INTERVAL_100NS * STEADY_STRETCH;
+    let wrong_bound = PLACEMENT_BOUND_100NS + steady_interval * wrong_ppm / 1_000_000 + 1;
+    let withdrawn_after = clock.run_while_disciplined(50_000, wrong_bound);
+    assert!(withdrawn_after <= 2 * steady_interval * 100);
+    assert_eq!(clock.tsc.excursions(), 1);
+    // The last reading is held until the reference has caught up with it.
+    clock.run(NS_PER_SECOND / 100, 50_000, wrong_bound);
+    clock.run_until_disciplined(50_000);
+    let before = clock.reference_reads;
+    clock.run(NS_PER_SECOND, 50_000, PLACEMENT_BOUND_100NS);
+    assert!(
+        clock.reference_reads - before >= 90,
+        "a counter that was just re-admitted is watched closely"
+    );
 }
 
 #[test]

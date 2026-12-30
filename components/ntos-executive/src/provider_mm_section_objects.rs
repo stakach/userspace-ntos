@@ -83,7 +83,25 @@ struct Object {
     uncertain: bool,
 }
 
+impl Object {
+    /// A retiring object that is still mapped or referenced waits for its last user, and that
+    /// user's release retires it.
+    fn can_retire(&self) -> bool {
+        self.retiring && !self.uncertain && self.references.is_empty()
+            && self.maps.is_empty() && self.clients.is_empty()
+    }
+
+    /// Whether [`redrive`] can do anything for this object.
+    fn has_cleanup(&self) -> bool {
+        self.can_retire() || self.maps.iter().any(|mapping| mapping.retiring && !mapping.uncertain)
+    }
+}
+
 static mut OBJECTS: Vec<Box<Object>> = Vec::new();
+/// Whether a section object or a view may have cleanup left for [`redrive`].
+static CLEANUP: AtomicBool = AtomicBool::new(false);
+
+fn note_cleanup() { CLEANUP.store(true, Ordering::Release); }
 
 fn map_failure(stage: &[u8], address: u64, status: u32) -> u32 {
     print_str(b"[kernel-section-map-failed] stage="); print_str(stage);
@@ -164,7 +182,7 @@ pub(crate) unsafe fn prepare(
     let (reference, _, _) = match reserved.into_object_reference(handler) {
         Ok(value) => value,
         Err(status) => {
-            (*row).retiring = true;
+            (*row).retiring = true; note_cleanup();
             let _ = retire_object(row);
             return Err(status.into());
         }
@@ -283,7 +301,7 @@ pub(crate) unsafe fn dereference(
     let _ = (*row).references.pop();
     let remaining = (*row).references.len() as u64;
     if remaining == 0 {
-        (*row).retiring = true;
+        (*row).retiring = true; note_cleanup();
         // The lease is consumed. Deferred physical cleanup stays owned, never asks for replay.
         let _ = retire_object(row);
     }
@@ -301,7 +319,7 @@ pub(crate) unsafe fn abort(
         if !(&mut *sections).release_section_reference(token) { return Err(INVALID); }
         let _ = (*row).references.pop();
     }
-    (*row).retiring = true;
+    (*row).retiring = true; note_cleanup();
     let _ = retire_object(row);
     Ok(())
 }
@@ -486,7 +504,7 @@ unsafe fn retire_prepared_map(
     };
     let mapping = &mut *(&mut (*row).maps)[index] as *mut Mapping;
     if (*mapping).published != published || (*mapping).uncertain { return Err(BUSY); }
-    (*mapping).retiring = true;
+    (*mapping).retiring = true; note_cleanup();
     let receipt = capture_retirement(row, mapping);
     retire_mapping(sections, mapping)?;
     if published { crate::provider_section_receipts::unmap_retired(receipt); }
@@ -913,7 +931,7 @@ pub(crate) unsafe fn unmap(
     if (*row).clients.iter().any(|client| client.alias.is_some_and(|alias| {
         alias.source == (*mapping).view
     })) { return Err(BUSY); }
-    (*mapping).retiring = true;
+    (*mapping).retiring = true; note_cleanup();
     let receipt = capture_retirement(row, mapping);
     retire_mapping(sections, mapping)?;
     crate::provider_section_receipts::unmap_retired(receipt);
@@ -923,17 +941,17 @@ pub(crate) unsafe fn unmap(
 }
 
 unsafe fn retire_object(row: *mut Object) -> Result<(), u32> {
-    if !(*row).retiring || (*row).uncertain || !(*row).references.is_empty()
-        || !(*row).maps.is_empty() || !(*row).clients.is_empty() {
-        return Err(BUSY);
-    }
+    if !(*row).can_retire() { return Err(BUSY); }
     (*row).uncertain = true;
     retire_cap(&mut (*row).vspace)?;
     (*row).uncertain = false;
     if let Some(allocation) = (*row).allocation {
         match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
             Ok(()) => {},
-            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => return Err(BUSY),
+            Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) => {
+                note_cleanup();
+                return Err(BUSY);
+            }
             Err(_) => { (*row).uncertain = true; return Err(FAILED); }
         }
         (*row).allocation = None;
@@ -946,6 +964,7 @@ unsafe fn retire_object(row: *mut Object) -> Result<(), u32> {
 
 /// Retry known incomplete cleanup only; uncertain effects keep every exact owner quarantined.
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
+    if !CLEANUP.load(Ordering::Acquire) { return; }
     let Ok(sections) = table(handler) else { return; };
     let mut cursor = 0;
     while cursor < (&*core::ptr::addr_of!(OBJECTS)).len() {
@@ -961,4 +980,6 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
         }
         if retire_object(row).is_err() { cursor += 1; }
     }
+    let left = (&*core::ptr::addr_of!(OBJECTS)).iter().any(|row| row.has_cleanup());
+    CLEANUP.store(left, Ordering::Release);
 }
