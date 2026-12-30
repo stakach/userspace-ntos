@@ -261,7 +261,7 @@ pub(crate) unsafe fn service(
     else {
         return Some(reject(b"owner", slot, STATUS_INVALID_HANDLE));
     };
-    let dependent = hosted_provider_export_lane::Dependent::Win32k(
+    let dependent = hosted_provider_export_lane::Caller::Win32k(
         nt_provider_wait::ProviderDomainIdentity { domain: win32k.domain, generation: win32k.generation });
 
     // Register the exact caller and Reply before worker startup or pool capture. The worker's
@@ -316,7 +316,7 @@ pub(crate) enum WddmBridgeProgress {
 struct WddmAdmission {
     route: PeerRoute,
     provider_binding: BridgeProviderIdentity,
-    dependent: hosted_provider_export_lane::Dependent,
+    dependent: hosted_provider_export_lane::Caller,
     owner: HostedProviderObjectOwner,
     provider_rva: u64,
     entry_rsp: u64,

@@ -207,11 +207,7 @@ pub(super) unsafe fn maintain(
             // A dependent service has already parked its Reply before publishing a queued worker.
             // Start at most one worker here, on the outer root turn, after old root restores and
             // before a new event is admitted. A selected child must settle before this startup pump.
-            if !parked_turn_snapshot().add_device_exclusive
-                && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            {
-                crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
-            }
+            start_queued_provider_worker();
             #[cfg(not(feature = "mup-provider-kernel-only"))]
             service_primary_activation(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
             hosted_spawn_uncertainty::redrive(&mut nt_handler);

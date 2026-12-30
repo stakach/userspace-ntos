@@ -15703,6 +15703,14 @@ pub(crate) unsafe fn drain_root_restores() -> bool {
     drain.restored != 0 || finished != 0 || resumed != 0
 }
 
+/// Start at most one queued provider worker. Only a root-level boundary calls this, after its
+/// restores: no lane runs there, so nothing is under the startup pump.
+pub(crate) unsafe fn start_queued_provider_worker() -> bool {
+    !parked_turn_snapshot().add_device_exclusive
+        && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        && crate::driver_launch::hosted_provider_export_lane::drain_queued_startups() != 0
+}
+
 /// Whether a root-level owner may block in the root progress loop here (#420): the live
 /// runtime timer owner is registered, and this frame is neither inside a timer delivery nor a
 /// component-resume pass, whose own turn must return before the root receives again.
@@ -15732,6 +15740,11 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
         drop(scope.service_irq_yield(0));
     }
     let restored_or_settled = drain_root_restores();
+    // The call this owner waits for may itself wait for a worker, and no outer turn comes before
+    // this wait ends (#1269).
+    if crate::root_stack_room::admits_nested_work() && start_queued_provider_worker() {
+        return Ok(());
+    }
     crate::registry_mutation_work::redrive_provider();
     crate::mutable_hive_mutation_work::redrive_nested();
     if ingress::resume_acknowledged_retained_services().map_err(|_| RootPassError::Transport)? {
