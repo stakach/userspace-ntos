@@ -96,18 +96,8 @@ pub(super) fn set_target_processor_dpc_or_stop(dpc: u64, number: i8) {
 
 /// `ULONG KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER)`.
 pub(super) extern "win64" fn current_processor_number_ex(number: u64) -> u32 {
-    if !crate::SYSTEM_PROCESSOR_TOPOLOGY_READY.load(Ordering::Acquire) {
-        unsafe { crate::provider_bugcheck::report(0xc4, [0, number, 0, 0]); }
-    }
     let count = crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire);
-    if count == 0 || count > crate::SYSTEM_PROCESSOR_APIC_IDS.len() as u64 {
-        unsafe { crate::provider_bugcheck::report(0xc4, [count, number, 0, 0]); }
-    }
-    let mut apic_ids = [0u32; 4];
-    for index in 0..count as usize {
-        apic_ids[index] = crate::SYSTEM_PROCESSOR_APIC_IDS[index].load(Ordering::Relaxed);
-    }
-    let Ok(identity_map) = nt_kernel_exec::processor_topology::ProcessorIdentityMap::new(&apic_ids[..count as usize]) else {
+    let Some(identity_map) = crate::logical_processor_topology::identities() else {
         unsafe { crate::provider_bugcheck::report(0xc4, [count, number, 0, 1]); }
     };
     let current_apic = unsafe { (core::arch::x86_64::__cpuid(1).ebx >> 24) as u64 };
@@ -141,9 +131,7 @@ pub(super) extern "win64" fn processor_number_from_index(index: u32, number: u64
 
 /// `NTSTATUS KeQueryLogicalProcessorRelationship(PPROCESSOR_NUMBER,
 /// LOGICAL_PROCESSOR_RELATIONSHIP, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PULONG)`.
-/// The current boot publishes one group record for group queries, including
-/// the group information sought by the released NDIS RelationAll probe. The
-/// size probe writes Length even when Information is null.
+/// The size probe writes Length even when Information is null.
 pub(super) extern "win64" fn query_logical_processor_relationship(
     processor_number: u64,
     relationship: u32,
@@ -151,13 +139,14 @@ pub(super) extern "win64" fn query_logical_processor_relationship(
     length: u64,
 ) -> i32 {
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-    if length == 0 || length.checked_add(4).is_none() || !matches!(relationship, 4 | 0xffff) {
+    if length == 0 || length.checked_add(4).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
+    let Some(processors) = crate::logical_processor_topology::current() else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let count = crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire);
-    if !(1..=64).contains(&count) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    let mut processor = None;
     if processor_number != 0 {
         if processor_number.checked_add(4).is_none() {
             return STATUS_INVALID_PARAMETER;
@@ -169,9 +158,10 @@ pub(super) extern "win64" fn query_logical_processor_relationship(
         if group != 0 || number as u64 >= count || reserved != 0 {
             return STATUS_INVALID_PARAMETER;
         }
+        processor = Some(u32::from(number));
     }
     let available = unsafe { read_unaligned(length as *const u32) as usize };
-    let required = nt_kernel_exec::processor_topology::RELATION_GROUP_RECORD_BYTES;
+    let required = processors.write_relationships(relationship, processor, &mut []);
     unsafe { write_unaligned(length as *mut u32, required as u32); }
     if information == 0 || available < required {
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -180,11 +170,6 @@ pub(super) extern "win64" fn query_logical_processor_relationship(
         return STATUS_INVALID_PARAMETER;
     }
     let output = unsafe { core::slice::from_raw_parts_mut(information as *mut u8, required) };
-    match nt_kernel_exec::processor_topology::write_relation_group(count, Some(output)) {
-        Ok(_) => 0,
-        Err(nt_kernel_exec::processor_topology::RelationGroupError::BufferTooSmall { .. }) =>
-            STATUS_INFO_LENGTH_MISMATCH,
-        Err(nt_kernel_exec::processor_topology::RelationGroupError::InvalidTopology) =>
-            STATUS_INVALID_PARAMETER,
-    }
+    processors.write_relationships(relationship, processor, output);
+    0
 }
