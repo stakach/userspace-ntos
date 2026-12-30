@@ -921,8 +921,9 @@ impl DmaManager {
         }).map(|cb| (cb.adapter_id, cb.id))
     }
 
-    /// Verify that the exact claim selected before a provider free call was retired.
-    pub fn common_buffer_claim_retired(
+    /// Whether the exact claim that a free call was about is still accounted for. A library may
+    /// free later, from a work item, so the claim is live until then and retired after.
+    pub fn common_buffer_claim_known(
         &self,
         owner: DmaOwner,
         adapter_id: u64,
@@ -930,8 +931,7 @@ impl DmaManager {
         logical_base: u64,
         length: u64,
     ) -> bool {
-        self.common_buffers.iter().any(|cb| !cb.active
-            && cb.id == common_buffer_id
+        self.common_buffers.iter().any(|cb| cb.id == common_buffer_id
             && cb.owner == owner
             && cb.adapter_id == adapter_id
             && cb.logical_base == logical_base
@@ -1522,10 +1522,14 @@ mod tests {
         assert_eq!(dma.common_buffer_claim_at(foreign, 0x4000, 512, 0x20_0000)
             .map(|claim| claim.0), Some(foreign_adapter));
 
+        let known = |dma: &DmaManager, id| dma.common_buffer_claim_known(owner(), adapter, id, 0x4000, 512);
+        assert!(known(&dma, first.common_buffer_id), "the library has not freed it yet");
+        assert!(!known(&dma, first.common_buffer_id + 100));
         dma.free_common_buffer_for_adapter_id(
             owner(), adapter, first.common_buffer_id, 0x4000, 512,
         ).unwrap();
         assert_eq!(dma.common_buffer_claim_at(owner(), 0x4000, 512, 0x20_0000), None);
+        assert!(known(&dma, first.common_buffer_id), "the free has happened");
         let second = dma.register_common_buffer_at(owner(), adapter, 0x4000, 512, 0x20_0000)
             .unwrap();
         assert_ne!(first.common_buffer_id, second.common_buffer_id);

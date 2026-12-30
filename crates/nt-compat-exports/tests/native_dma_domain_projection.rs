@@ -23,7 +23,7 @@ fn native_dma_records_remain_in_their_own_domain() {
     assert!(projection.contains("project_provider_dma_state(binding, dependent_shared, provider_shared)"));
     let dma = body("unsafe fn project_provider_dma_state(",
         "unsafe fn project_provider_resource_state(");
-    for transient in ["SH_DMA_ALLOCATED_VA", "SH_DMA_ALLOCATED_LOGICAL", "SH_DMA_FREED_LOGICAL"] {
+    for transient in ["SH_DMA_ALLOCATED_VA", "SH_DMA_ALLOCATED_LOGICAL"] {
         assert!(dma.contains(transient), "missing reset of transient provider diagnostic: {transient}");
     }
     assert!(!dma.contains("SH_DMA_COMMON_"));

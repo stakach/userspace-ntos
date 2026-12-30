@@ -1703,7 +1703,6 @@ pub const SH_DMA_OPS_BLOB: u64 = 0x428; // out: driver-visible DMA_OPERATIONS pr
 pub const SH_DMA_REQUESTED_LEN: u64 = 0x430; // out: AllocateCommonBuffer requested length
 pub const SH_DMA_ALLOCATED_VA: u64 = 0x438; // out: AllocateCommonBuffer CPU VA
 pub const SH_DMA_ALLOCATED_LOGICAL: u64 = 0x440; // out: AllocateCommonBuffer logical address
-pub const SH_DMA_FREED_LOGICAL: u64 = 0x448; // out: last FreeCommonBuffer logical address
 pub const SH_RESOURCE_INTERRUPT_ID: u64 = 0x450; // out: canonical nt-resource-manager interrupt id
 pub const SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR: u64 = 0x458; // out: last delivered vector
 pub const SH_RESOURCE_INTERRUPT_ISR_CLAIMED: u64 = 0x460; // out: last ISR BOOLEAN result
@@ -12962,6 +12961,8 @@ impl HostedDmaAllocationGuard {
     }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
+/// The most map registers that one transfer may ask for.
+const HOSTED_DMA_MAP_REGISTER_LIMIT: u32 = 64;
 const HOSTED_DMA_MAP_REGISTER_SIGNATURE: u64 = 0x4D41_5052_4547_3031; // "MAPREG01"
 const HOSTED_DMA_ADAPTER_SIGNATURE: u64 = 0x444D_4144_4150_3031; // "DMADAP01"
 const HOSTED_DMA_ADAPTER_SIZE: u64 = 0x40;
@@ -13377,7 +13378,11 @@ extern "win64" fn s_dma_allocate_common_buffer(
             return 0;
         };
         let requested = length as u64;
-        if requested == 0 || requested > metadata.grant_len {
+        // Transfers get their pages from the same window. NT keeps map registers apart, so no
+        // number of common buffers can stop a device's transfers.
+        let common_len = metadata.grant_len
+            .saturating_sub(HOSTED_DMA_MAP_REGISTER_LIMIT as u64 * HOSTED_DMA_COMMON_ALIGNMENT);
+        if requested == 0 || requested > common_len {
             return 0;
         }
 
@@ -13390,7 +13395,7 @@ extern "win64" fn s_dma_allocate_common_buffer(
             let Some(end) = aligned.checked_add(requested) else {
                 return 0;
             };
-            if end > metadata.grant_len {
+            if end > common_len {
                 return 0;
             }
             let Some(candidate_logical) = metadata.grant_logical.checked_add(aligned) else {
@@ -13608,10 +13613,6 @@ extern "win64" fn s_dma_free_common_buffer(
                 );
             }
             let _allocation_guard = HostedDmaAllocationGuard::acquire();
-            write_volatile(
-                (FSD_SHARED_VADDR + SH_DMA_FREED_LOGICAL) as *mut u64,
-                active_logical,
-            );
             clear_dma_allocation_record(record);
             if read_volatile((FSD_SHARED_VADDR + SH_DMA_ALLOCATED_LOGICAL) as *const u64)
                 == active_logical
@@ -14295,7 +14296,7 @@ extern "win64" fn s_dma_allocate_adapter_channel(
             return STATUS_INVALID_PARAMETER;
         };
         if number_of_map_registers == 0
-            || number_of_map_registers > 64
+            || number_of_map_registers > HOSTED_DMA_MAP_REGISTER_LIMIT
             || execution_routine == 0
         {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
@@ -14858,7 +14859,7 @@ const HOSTED_SG_LIST_SIZE_ONE: u64 = 0x28;
 const HOSTED_SG_ELEMENT_OFFSET: u64 = 0x10;
 
 unsafe fn dma_allocate_map_register_token(adapter: u64, number_of_map_registers: u32) -> u64 {
-    if number_of_map_registers == 0 || number_of_map_registers > 64 {
+    if number_of_map_registers == 0 || number_of_map_registers > HOSTED_DMA_MAP_REGISTER_LIMIT {
         return 0;
     }
     let Some(metadata) = dma_adapter_metadata(adapter) else { return 0; };
@@ -33525,7 +33526,6 @@ unsafe fn clear_provider_dma_request_state(provider_shared: u64) {
     write_volatile((provider_shared + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
 }
 
 unsafe fn project_provider_resource_state(
@@ -33617,15 +33617,11 @@ unsafe fn complete_provider_dma_state(
         }
     }
     if state.dma_free_logical != 0 {
-        let freed = read_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *const u64);
-        if freed == state.dma_free_logical {
-            if !hosted_dma_manager_mut().common_buffer_claim_retired(
-                owner, state.dma_free_adapter_id, state.dma_free_claim_id,
-                state.dma_free_logical, state.dma_free_len,
-            ) {
-                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-            }
-        } else {
+        // ndis.sys frees at once at PASSIVE_LEVEL and from a work item otherwise.
+        if !hosted_dma_manager_mut().common_buffer_claim_known(
+            owner, state.dma_free_adapter_id, state.dma_free_claim_id,
+            state.dma_free_logical, state.dma_free_len,
+        ) {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
     }
@@ -63851,7 +63847,6 @@ unsafe fn clear_hosted_resource_projection(
     write_volatile((sh + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((sh + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
     revoke_hosted_device_resource_state(binding)?;
     Ok(())
 }
@@ -77174,7 +77169,6 @@ pub(crate) unsafe fn grant_hosted_device_resources(
     write_volatile((sh + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((sh + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
     refresh_hosted_device_resource_state(binding, sh);
     if let Some(state) = hosted_device_resource_states_mut()
         .iter_mut()
