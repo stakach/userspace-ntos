@@ -31525,14 +31525,11 @@ unsafe fn provider_marshal_resource_list(
         return Err(STATUS_INVALID_PARAMETER);
     };
     let bytes = read_unaligned(length_exec as *const u32) as u64;
-    if arg_value == 0 {
-        return if bytes == 0 {
-            Ok(0)
-        } else {
-            Err(STATUS_INVALID_PARAMETER)
-        };
-    }
+    // Only the length is wanted, whatever the list's address says.
     if bytes == 0 {
+        return Ok(0);
+    }
+    if arg_value == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     provider_marshal_inout_cell(
