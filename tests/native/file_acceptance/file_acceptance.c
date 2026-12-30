@@ -1532,13 +1532,14 @@ static NTSTATUS service_in_set(uint32_t number)
     return result;
 }
 
-/* A child runs this once Winlogon has started, so after smss has initialized the registry: it
+/* A child runs this once the first session has its window station directory. smss starts sessions
+ * after it has initialized the registry, which is when the kernel reads the policy. The child then
  * accepts the boot, and the kernel saves the current control set. */
 static void accept_boot(void *peb)
 {
     (void)peb;
-    uint16_t units[32]; HANDLE stations = 0;
-    UNICODE_STRING path = string("\\Windows\\WindowStations", units);
+    uint16_t units[40]; HANDLE stations = 0;
+    UNICODE_STRING path = string("\\Sessions\\1\\Windows\\WindowStations", units);
     OBJECT_ATTRIBUTES oa = attributes(0, &path);
     int64_t half_second = -5000000;
     for (unsigned attempt = 0; NtOpenDirectoryObject(&stations, 1, &oa) != SUCCESS; ++attempt) {
