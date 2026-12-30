@@ -5,7 +5,8 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import WRITTEN_FILE, WRITTEN_TEXT
+from scripts.ci_kvm_data_disk import (COPIED_FILE, LONG_FILE, LONG_TEXT, WRITTEN_FILE,
+                                      WRITTEN_TEXT, describe_difference)
 from scripts.ci_kvm_exfat import (BITMAP, ENTRY, FILE, NO_FAT_CHAIN, Volume, file_entries,
                                   name_hash, set_checksum)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
@@ -89,9 +90,23 @@ class ExfatVolumeTests(unittest.TestCase):
         written = steps[-1]
         self.assertEqual(written["name"], "volume-write")
         self.assertEqual(written["actions"], [
+            {"type": f"type d:\\{LONG_FILE}>d:\\{COPIED_FILE}\n"},
             {"type": f"echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n"},
             {"type": f"type d:\\{WRITTEN_FILE}\n"}])
         self.assertGreater(written["wait_seconds"], written["readiness_poll_seconds"])
+
+    def test_the_long_file_takes_several_reads_and_never_repeats(self):
+        # The guest's `type` reads 512 bytes at a time.
+        self.assertGreater(len(LONG_TEXT), 3 * 512)
+        self.assertNotEqual((len(LONG_TEXT) + 2) % 512, 0)
+        lines = LONG_TEXT.split("\r\n")
+        self.assertEqual(len(set(lines)), len(lines))
+
+    def test_a_wrong_file_is_described_by_the_bytes_that_differ(self):
+        self.assertEqual(describe_difference(b"abcd", b"abcd"), "")
+        self.assertEqual(describe_difference(None, b"abcd"), "is missing")
+        self.assertIn("2 bytes and not 4", describe_difference(b"ab", b"abcd"))
+        self.assertIn("2 of 4 bytes, from 1 to 2", describe_difference(b"a\0\0d", b"abcd"))
 
     def test_the_text_in_the_echo_command_is_no_proof(self):
         typed = f"C:\\>echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n\nC:\\>type d:\\{WRITTEN_FILE}\n"

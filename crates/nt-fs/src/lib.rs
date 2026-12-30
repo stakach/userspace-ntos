@@ -140,7 +140,8 @@ pub use partition_layout::*;
 pub use partition_mutation::*;
 pub use disk_signature::*;
 pub use path::{
-    is_named_pipe_path, is_under_prefix, normalize_separators, nt_file_relative_path_into,
+    is_named_pipe_path, is_under_prefix, named_pipe_root_name, normalize_separators,
+    nt_file_relative_path_into,
     nt_path_to_volume_relative, nt_path_to_volume_relative_into, writable_mount_relative,
     writable_mount_relative_into, process_device_map_from_links, MountError, MountManager,
     DOS_DRIVE_FIXED, MEMFS_VOLUME,
