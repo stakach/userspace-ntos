@@ -4532,10 +4532,12 @@ unsafe fn dispatch_next_dpc(
     lanes
         .try_reserve_exact(1)
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    let processor = next_dpc_processor(owner, lane.projection_instance)
+        .unwrap_or(HOSTED_IRQ_LANE_PROCESSOR);
     if !super::hosted_dpc_fence::may_start(HostedDomainIdentity {
         domain_id: nt_io_manager::HostedDomainId(owner.domain_id),
         cookie: owner.domain_cookie,
-    }) {
+    }, processor) {
         return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
     }
     let arena = lane.arena();
@@ -4730,6 +4732,19 @@ unsafe fn dispatch_next_dpc(
         return Err(nt_status::NtStatus::UNSUCCESSFUL);
     }
     settle_dpc_dispatch(session, activation, dispatch, result, None)
+}
+
+/// The processor of the owner's next DPC, which its KDPC names.
+unsafe fn next_dpc_processor(owner: HostedDpcOwner, instance_index: usize) -> Option<u8> {
+    let next = hosted_dpcs_mut().next(owner)?;
+    let dpc = hosted_driver_component_object_exec_va(
+        instance_index, instance(instance_index)?, next.dpc_token, KDPC_SIZE,
+    )?;
+    nt_kernel_exec::processor_topology::dpc_processor(
+        crate::SYSTEM_PROCESSOR_COUNT.load(Ordering::Acquire),
+        read_unaligned((dpc + KDPC_NUMBER_OFFSET) as *const u16),
+        HOSTED_IRQ_LANE_PROCESSOR,
+    )
 }
 
 /// An exact activation remains the DPC owner while its root service moves between the two

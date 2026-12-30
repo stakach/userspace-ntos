@@ -442,17 +442,8 @@ impl HostedDpcTable {
         self.snapshot(identity).map(Some)
     }
 
-    pub fn begin_next(
-        &mut self,
-        owner: HostedDpcOwner,
-    ) -> Result<Option<HostedDpcActivation>, HostedDpcError> {
-        if HostedDpcOwner::new(owner.domain_id, owner.domain_cookie, owner.lane_generation)
-            != Some(owner)
-        {
-            return Err(HostedDpcError::InvalidIdentity);
-        }
-        let Some(index) = self
-            .records
+    fn next_index(&self, owner: HostedDpcOwner) -> Option<usize> {
+        self.records
             .iter()
             .enumerate()
             .filter_map(|(index, record)| {
@@ -472,7 +463,23 @@ impl HostedDpcTable {
             })
             .min_by_key(|(_, order)| *order)
             .map(|(index, _)| index)
-        else {
+    }
+
+    /// The DPC that `begin_next` would start.
+    pub fn next(&self, owner: HostedDpcOwner) -> Option<HostedDpcIdentity> {
+        self.next_index(owner).map(|index| self.records[index].identity)
+    }
+
+    pub fn begin_next(
+        &mut self,
+        owner: HostedDpcOwner,
+    ) -> Result<Option<HostedDpcActivation>, HostedDpcError> {
+        if HostedDpcOwner::new(owner.domain_id, owner.domain_cookie, owner.lane_generation)
+            != Some(owner)
+        {
+            return Err(HostedDpcError::InvalidIdentity);
+        }
+        let Some(index) = self.next_index(owner) else {
             return Ok(None);
         };
         let record = &mut self.records[index];

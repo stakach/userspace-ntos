@@ -23,7 +23,7 @@ mod lanes { /* NATIVE_LANES */ }
 use spawn_hosts::{PumpChannel, Route};
 #[derive(Clone, Copy)] pub struct DriverInstance { tcb: u64, exec_shared_va: u64 }
 #[derive(Clone, Copy)] pub struct HostedDriverThreadRuntime {
-    tcb: u64, exec_alias_slot: u64, shared_bank: Option<Bank>,
+    instance: usize, tcb: u64, exec_alias_slot: u64, shared_bank: Option<Bank>,
 }
 #[derive(Clone, Copy)] pub struct Bank { component: u64, executive: u64 }
 const FSD_SHARED_VADDR: u64 = 0x5000;
@@ -35,11 +35,13 @@ fn page(n: usize) -> u64 { unsafe { std::ptr::addr_of!(MEMORY[n]) as u64 } }
 fn hosted_worker_kpcr(runtime: HostedDriverThreadRuntime) -> Option<(u64, u64)> {
     (runtime.exec_alias_slot == 7).then(|| (0x7000, page(2) + FSD_WORKER_KPCR_OFFSET))
 }
+const DISPATCH_LEVEL: u8 = 2;
+static mut HOSTED_DRIVER_THREAD_RUNTIMES: Option<Vec<HostedDriverThreadRuntime>> = None;
 const THREAD: HostedDriverThreadRuntime =
-    HostedDriverThreadRuntime { tcb: 20, exec_alias_slot: 7, shared_bank: None };
+    HostedDriverThreadRuntime { instance: 0, tcb: 20, exec_alias_slot: 7, shared_bank: None };
 fn worker() -> HostedDriverThreadRuntime {
     let shared_bank = Some(Bank { component: 0x9000, executive: page(1) });
-    HostedDriverThreadRuntime { tcb: 30, exec_alias_slot: 8, shared_bank }
+    HostedDriverThreadRuntime { instance: 0, tcb: 30, exec_alias_slot: 8, shared_bank }
 }
 fn hosted_driver_caller(_: usize, _: DriverInstance, badge: u64) -> Option<HostedDriverCaller> {
     match badge {
@@ -94,6 +96,17 @@ fn main() {
         assert_eq!(hosted_lane_irql::provider_callback_irql(0, inst, &thread), 0);
         assert_eq!(hosted_lane_irql::provider_callback_irql(0, inst, &primary), 2);
         assert_eq!(hosted_lane_irql::provider_callback_irql(0, inst, &worker), 1);
+
+        // Any lane of the driver at DISPATCH_LEVEL holds the processor, and no other driver's.
+        HOSTED_DRIVER_THREAD_RUNTIMES = Some(vec![THREAD, crate::worker()]);
+        let bytes = [page(0) + 0x990, page(1) + 0x990, thread_irql];
+        for raised in bytes {
+            for byte in bytes { *(byte as *mut u8) = if byte == raised { 2 } else { 1 }; }
+            assert!(hosted_lane_irql::at_dispatch_level(0, inst));
+            assert_eq!(hosted_lane_irql::at_dispatch_level(1, inst), raised == bytes[0]);
+        }
+        *(thread_irql as *mut u8) = 1;
+        assert!(!hosted_lane_irql::at_dispatch_level(0, inst));
     }
 }
 "#;

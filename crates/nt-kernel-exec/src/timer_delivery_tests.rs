@@ -327,7 +327,9 @@ fn periodic_expirations_coalesce_before_dispatch_and_requeue_after_claim() {
         assert_eq!(dpcs.queue(identity, 0, 0), Ok(expected));
     }
     assert_eq!(dpcs.queued_count(owner), 1);
+    let next = dpcs.next(owner).unwrap();
     let first = dpcs.begin_next(owner).unwrap().unwrap();
+    assert_eq!(first.identity, next);
     clock.advance_100ns(10_000);
     assert_eq!(timers.run_due_expirations(&clock).len(), 1);
     assert_eq!(
