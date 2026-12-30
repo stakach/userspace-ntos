@@ -154,10 +154,7 @@ pub(super) unsafe fn capture(canonical_irp_id: u64, node: u64, node_generation: 
         PHASES.publish(index, BLOCKED);
         return false;
     }
-    for index in 0..slot.length {
-        let byte = read_volatile((slot.source + index) as *const u8);
-        write_volatile((slot.snapshot + index) as *mut u8, byte);
-    }
+    core::ptr::copy(slot.source as *const u8, slot.snapshot as *mut u8, slot.length as usize);
     PHASES.publish(index, CAPTURED);
     true
 }

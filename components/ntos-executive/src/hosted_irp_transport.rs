@@ -149,12 +149,7 @@ unsafe fn pull_request_bytes(service_label: u64, transfer_id: u64, dst: u64, len
         if status as u32 as i32 != STATUS_SUCCESS {
             return false;
         }
-        let mut index = 0u64;
-        while index < chunk {
-            let byte = read_volatile((arg + index) as *const u8);
-            write_volatile((dst + offset + index) as *mut u8, byte);
-            index += 1;
-        }
+        core::ptr::copy(arg as *const u8, (dst + offset) as *mut u8, chunk as usize);
         offset += chunk;
     }
     true

@@ -17,59 +17,29 @@
 //! it (`nt_compat_exports::rtl`): a trampoline that just calls real crate logic
 //! is the convergence target from `feedback_implement_kernel_api_for_real.md`.
 
-/// `void* memcpy(void* dst, const void* src, size_t n)` — byte copy.
-/// Volatile byte-at-a-time (never elided/reordered); overlap not handled (use memmove).
+/// `void* memcpy(void* dst, const void* src, size_t n)`. An overlap is harmless.
 pub extern "win64" fn s_memcpy(dst: u64, src: u64, n: u64) -> u64 {
-    unsafe {
-        let mut i = 0u64;
-        while i < n {
-            core::ptr::write_volatile(
-                (dst + i) as *mut u8,
-                core::ptr::read_volatile((src + i) as *const u8),
-            );
-            i += 1;
-        }
-    }
-    dst
+    s_memmove(dst, src, n)
 }
 
-/// `void* memmove(void* dst, const void* src, size_t n)` — overlap-safe byte copy.
+/// `void* memmove(void* dst, const void* src, size_t n)`
 pub extern "win64" fn s_memmove(dst: u64, src: u64, n: u64) -> u64 {
-    unsafe {
-        if dst < src || dst >= src + n {
-            let mut i = 0u64;
-            while i < n {
-                core::ptr::write_volatile(
-                    (dst + i) as *mut u8,
-                    core::ptr::read_volatile((src + i) as *const u8),
-                );
-                i += 1;
-            }
-        } else {
-            let mut i = n;
-            while i > 0 {
-                i -= 1;
-                core::ptr::write_volatile(
-                    (dst + i) as *mut u8,
-                    core::ptr::read_volatile((src + i) as *const u8),
-                );
-            }
-        }
-    }
+    unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, n as usize) };
     dst
 }
 
-/// `void* memset(void* dst, int c, size_t n)` — byte fill.
+/// `void* memset(void* dst, int c, size_t n)`
 pub extern "win64" fn s_memset(dst: u64, c: u64, n: u64) -> u64 {
-    unsafe {
-        let b = c as u8;
-        let mut i = 0u64;
-        while i < n {
-            core::ptr::write_volatile((dst + i) as *mut u8, b);
-            i += 1;
-        }
-    }
+    unsafe { core::ptr::write_bytes(dst as *mut u8, c as u8, n as usize) };
     dst
+}
+
+pub unsafe fn copy_component_bytes(dst: u64, src: u64, len: usize) {
+    core::ptr::copy(src as *const u8, dst as *mut u8, len);
+}
+
+pub unsafe fn zero_component_bytes(dst: u64, len: usize) {
+    core::ptr::write_bytes(dst as *mut u8, 0, len);
 }
 
 /// `SIZE_T RtlCompareMemory(const void*, const void*, SIZE_T)` — count of leading equal bytes.

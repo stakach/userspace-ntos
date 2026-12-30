@@ -131,6 +131,7 @@ use nt_io_manager::win32k_virtual_memory_wire::VirtualMemoryRequest;
 // Pure, driver-agnostic ntoskrnl byte/string primitives shared with the FSD class.
 use crate::ntoskrnl_shared::{
     s_ex_query_depth_slist, s_exp_interlocked_pop_entry_slist, s_exp_interlocked_push_entry_slist,
+    copy_component_bytes, zero_component_bytes,
     s_ke_query_performance_counter, s_memcpy, s_memmove, s_memset, s_rtl_compare_memory,
     s_rtl_integer_to_unicode_string, s_rtl_time_to_time_fields, s_rtl_unicode_string_to_integer,
     s_wcslen,
@@ -3457,23 +3458,6 @@ unsafe fn close_token_handle(handle: u64) -> Result<bool, i32> {
 
 fn round_up4(value: usize) -> Option<usize> {
     value.checked_add(3).map(|v| v & !3)
-}
-
-unsafe fn zero_component_bytes(dst: u64, len: usize) {
-    let mut i = 0usize;
-    while i < len {
-        write_volatile((dst + i as u64) as *mut u8, 0);
-        i += 1;
-    }
-}
-
-unsafe fn copy_component_bytes(dst: u64, src: u64, len: usize) {
-    let mut i = 0usize;
-    while i < len {
-        let byte = read_volatile((src + i as u64) as *const u8);
-        write_volatile((dst + i as u64) as *mut u8, byte);
-        i += 1;
-    }
 }
 
 unsafe fn sid_len_from_ptr(sid: u64) -> Option<usize> {
