@@ -36,6 +36,16 @@ WRITTEN_TEXT = "This line was written by the guest"
 LONG_FILE = "long.txt"
 LONG_TEXT = "\r\n".join(f"This is line {line:03} of the long file" for line in range(1, 61))
 COPIED_FILE = "copied.txt"
+# A program the guest runs from the boot disk and then from its own copy on this disk. Its size is
+# a whole number of sectors.
+PROGRAM_FILE = "hostname.exe"
+PROGRAM_OUTPUT = "here.txt"
+COPIED_PROGRAM_OUTPUT = "there.txt"
+PROGRAM_COMMANDS = (
+    f"copy c:\\windows\\system32\\{PROGRAM_FILE} d:\\",
+    f"c:\\windows\\system32\\{PROGRAM_FILE}>d:\\{PROGRAM_OUTPUT}",
+    f"d:\\{PROGRAM_FILE}>d:\\{COPIED_PROGRAM_OUTPUT}",
+)
 
 
 def partition_table(start, sectors):
@@ -107,6 +117,17 @@ def describe_difference(found, expected):
             f"{found[first:last + 1][:2000]!r}")
 
 
+def check_program(volume):
+    """The program printed the same from this disk as from the boot disk."""
+    expected = volume.read_file(PROGRAM_OUTPUT)
+    if not expected or not expected.strip():
+        raise SystemExit(f"{PROGRAM_FILE} on the boot disk printed {expected!r}")
+    difference = describe_difference(volume.read_file(COPIED_PROGRAM_OUTPUT), expected)
+    if difference:
+        raise SystemExit(f"what {PROGRAM_FILE} on the data disk printed {difference}")
+    print(f"{PROGRAM_FILE} on the data disk printed {expected.strip()!r}")
+
+
 def check_written(path):
     """Read what the guest wrote to an exFAT disk, with the guest gone."""
     with path.open("rb") as disk:
@@ -119,6 +140,7 @@ def check_written(path):
             if difference:
                 raise SystemExit(f"{name} on the data disk {difference}")
             print(f"{name} on the data disk is complete")
+        check_program(volume)
 
 
 def qemu_arguments(path):

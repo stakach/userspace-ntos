@@ -5,8 +5,9 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import (COPIED_FILE, LONG_FILE, LONG_TEXT, WRITTEN_FILE,
-                                      WRITTEN_TEXT, describe_difference)
+from scripts.ci_kvm_data_disk import (COPIED_FILE, COPIED_PROGRAM_OUTPUT, LONG_FILE, LONG_TEXT,
+                                      PROGRAM_COMMANDS, PROGRAM_OUTPUT, WRITTEN_FILE,
+                                      WRITTEN_TEXT, check_program, describe_difference)
 from scripts.ci_kvm_exfat import (BITMAP, ENTRY, FILE, NO_FAT_CHAIN, Volume, file_entries,
                                   name_hash, set_checksum)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
@@ -91,6 +92,7 @@ class ExfatVolumeTests(unittest.TestCase):
         self.assertEqual(written["name"], "volume-write")
         self.assertEqual(written["actions"], [
             {"type": f"type d:\\{LONG_FILE}>d:\\{COPIED_FILE}\n"},
+            *({"type": f"{command}\n"} for command in PROGRAM_COMMANDS),
             {"type": f"echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n"},
             {"type": f"type d:\\{WRITTEN_FILE}\n"}])
         self.assertGreater(written["wait_seconds"], written["readiness_poll_seconds"])
@@ -107,6 +109,20 @@ class ExfatVolumeTests(unittest.TestCase):
         self.assertEqual(describe_difference(None, b"abcd"), "is missing")
         self.assertIn("2 bytes and not 4", describe_difference(b"ab", b"abcd"))
         self.assertIn("2 of 4 bytes, from 1 to 2", describe_difference(b"a\0\0d", b"abcd"))
+
+    def test_the_program_has_to_print_the_same_from_both_disks(self):
+        def check(here, there):
+            volume = Volume(empty_volume(), START)
+            for name, text in ((PROGRAM_OUTPUT, here), (COPIED_PROGRAM_OUTPUT, there)):
+                if text is not None:
+                    volume.add_file(name, text)
+            check_program(volume)
+
+        check(b"NAME\r\n", b"NAME\r\n")
+        for here, there in ((b"NAME", b""), (b"NAME", None), (b"\r\n", b"\r\n"), (None, b"NAME"),
+                            (b"NAME", b"OTHER")):
+            with self.assertRaises(SystemExit):
+                check(here, there)
 
     def test_the_text_in_the_echo_command_is_no_proof(self):
         typed = f"C:\\>echo {WRITTEN_TEXT}>d:\\{WRITTEN_FILE}\n\nC:\\>type d:\\{WRITTEN_FILE}\n"
