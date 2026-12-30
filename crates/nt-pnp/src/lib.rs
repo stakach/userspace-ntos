@@ -209,6 +209,14 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
+    /// Whether the device reaches memory without an IOMMU even where the machine has one. The virtio
+    /// specification names its PCI devices by these IDs, and such a device uses "guest physical
+    /// addresses" unless its driver accepts `VIRTIO_F_ACCESS_PLATFORM`. A driver that does so
+    /// works with physical addresses as well.
+    pub fn addresses_memory_directly(&self) -> bool {
+        self.vendor == 0x1af4 && (0x1000..=0x107f).contains(&self.device)
+    }
+
     /// The high byte of the class code — the PCI *base class* (e.g. `PCI_CLASS_NETWORK`).
     pub fn base_class(&self) -> u8 {
         (self.class >> 16) as u8
@@ -2499,6 +2507,31 @@ mod tests {
             })
         );
         assert!(parse_pci_id_pattern(r"ROOT\USERSPLACE_NTOS_INTERFACE_TEST").is_none());
+    }
+
+    #[test]
+    fn only_a_virtio_device_reaches_memory_without_an_iommu() {
+        let device = |vendor, device| PciDevice {
+            bus: 0,
+            dev: 4,
+            func: 0,
+            vendor,
+            device,
+            class: 0x020000,
+            header_type: 0,
+            bridge: None,
+            irq_line: 0,
+            irq_pin: 0,
+            bars: vec![],
+        };
+        for id in [0x1000, 0x1041, 0x107f] {
+            assert!(device(0x1af4, id).addresses_memory_directly());
+        }
+        // The same vendor also has devices that are not virtio.
+        for id in [0x0fff, 0x1080, 0x1100] {
+            assert!(!device(0x1af4, id).addresses_memory_directly());
+        }
+        assert!(!device(0x8086, 0x1000).addresses_memory_directly());
     }
 
     #[test]
