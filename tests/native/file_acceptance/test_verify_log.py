@@ -73,7 +73,7 @@ class AcceptanceParserTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify(baseline.replace(line, ""))
                 moved = baseline.replace(line, "").replace(
-                    record("PASS", "cases", 44), line + "\n" + record("PASS", "cases", 43))
+                    record("PASS", "cases", 44), line + "\n" + record("PASS", "cases", 44))
                 with self.assertRaisesRegex(ValueError, "before the fixture ended"):
                     verify(moved)
 
