@@ -141,6 +141,46 @@ fn cache(leaf: Cpuid) -> Option<Cache> {
     })
 }
 
+/// AMD's older leaves give size, line and associativity, but not who shares a cache. On these
+/// processors a core has its own first and second level, and the package shares the third.
+fn older_caches(
+    cpuid: &impl Fn(u32, u32) -> Cpuid, core_shift: u32, package_shift: u32,
+) -> [Option<Cache>; CACHES] {
+    const FIRST_LEVEL: u32 = 0x8000_0005;
+    const LOWER_LEVELS: u32 = 0x8000_0006;
+    let mut caches = [None; CACHES];
+    if cpuid(0x8000_0000, 0).eax < LOWER_LEVELS {
+        return caches;
+    }
+    let (first, lower) = (cpuid(FIRST_LEVEL, 0), cpuid(LOWER_LEVELS, 0));
+    let ways = |register: u32| match register >> 12 & 0xf {
+        exact @ 1..=4 => exact as u8,
+        5 => 6,
+        6 => 8,
+        8 => 16,
+        10 => 32,
+        11 => 48,
+        12 => 64,
+        13 => 96,
+        14 => 128,
+        15 => FULLY_ASSOCIATIVE,
+        _ => 0, // not known
+    };
+    // (level, PROCESSOR_CACHE_TYPE, KiB, ways, line, shared by)
+    let found = [
+        (1, 2, first.ecx >> 24, (first.ecx >> 16) as u8, first.ecx, core_shift),
+        (1, 1, first.edx >> 24, (first.edx >> 16) as u8, first.edx, core_shift),
+        (2, 0, lower.ecx >> 16, ways(lower.ecx), lower.ecx, core_shift),
+        (3, 0, (lower.edx >> 18) * 512, ways(lower.edx), lower.edx, package_shift),
+    ];
+    let present = found.into_iter().filter(|&(_, _, kib, ..)| kib != 0);
+    for (slot, (level, kind, kib, associativity, line, shift)) in caches.iter_mut().zip(present) {
+        let (line_bytes, bytes) = ((line & 0xff) as u16, kib.saturating_mul(1024));
+        *slot = Some(Cache { level, associativity, line_bytes, bytes, kind, shift });
+    }
+    caches
+}
+
 /// Counts every record and writes those that fit.
 struct Output<'a> {
     bytes: &'a mut [u8],
@@ -168,6 +208,9 @@ impl LogicalProcessors {
                     break;
                 }
             }
+        }
+        if caches[0].is_none() {
+            caches = older_caches(&cpuid, core_shift, package_shift);
         }
         Self { identities, core_shift, package_shift, caches }
     }
