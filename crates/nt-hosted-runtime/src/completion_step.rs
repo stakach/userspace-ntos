@@ -8,7 +8,9 @@
 //! operation again; any other error is the operation's final result.
 //!
 //! [`CompletionRetryWake`] redrives such a row when a kept pump returns, so its retry never
-//! waits for an unrelated event.
+//! waits for an unrelated event. It does the same for the two other events a row waits for: the
+//! completion of a request the executive sent for itself, and the next call of the caller the
+//! row answered, which proves that the answer was taken (#620).
 
 use nt_status::NtStatus;
 
@@ -41,7 +43,7 @@ impl<T> CompletionStep<T> {
     }
 }
 
-/// Redrives rows waiting on a [`CompletionStep::Retry`] when a kept backend pump returns.
+/// Redrives waiting rows ahead of their own retry deadlines when what they wait for happened.
 ///
 /// A row parks after a retry. A kept pump's return makes the parked rows due. The root takes
 /// the wake at the start of its row pass ([`Self::begin_pass`]); every row it drives in that
@@ -52,10 +54,16 @@ pub struct CompletionRetryWake {
     waiting: bool,
     due: bool,
     in_pass: bool,
+    /// The root's receive already polled for the wake that is due.
+    polled: bool,
+    /// The completions of the executive's own requests seen so far.
+    completions: u64,
 }
 
 impl CompletionRetryWake {
-    pub const fn new() -> Self { Self { waiting: false, due: false, in_pass: false } }
+    pub const fn new() -> Self { 
+        Self { waiting: false, due: false, in_pass: false, polled: false, completions: 0 }
+    }
 
     /// A row's copy or ACK answered retry: it waits for a kept pump's return.
     pub fn park(&mut self) {
@@ -65,8 +73,27 @@ impl CompletionRetryWake {
     /// A kept backend pump returned.
     pub fn returned(&mut self) {
         if self.waiting {
-            self.due = true;
+            self.progressed();
         }
+    }
+
+    /// An event that a row may wait for happened, whether or not a row parked for it.
+    pub fn progressed(&mut self) {
+        self.due = true;
+        self.polled = false;
+    }
+
+    /// The completions of the executive's own requests: progress if the count moved.
+    pub fn observe_completions(&mut self, count: u64) {
+        if core::mem::replace(&mut self.completions, count) != count {
+            self.progressed();
+        }
+    }
+
+    /// Whether the root's next receive must not block, so that a row pass can run. True once
+    /// for each wake: a turn that could not run the pass leaves it to the wake's deadline.
+    pub fn take_poll(&mut self) -> bool {
+        self.due && !core::mem::replace(&mut self.polled, true)
     }
 
     /// Whether a parked row must be redriven now, ahead of its own retry deadline.
@@ -193,6 +220,43 @@ mod tests {
         assert!(!wake.due(), "a row still waiting parks for the next return");
         wake.returned();
         assert!(wake.pending(), "and the next return wakes it again");
+    }
+
+    /// #620: win32k's section rows waited 100 ms to see that their disk read had completed and
+    /// that the caller had taken its answer. Both are progress of a row that never parked.
+    #[test]
+    fn progress_makes_rows_due_without_a_parked_row() {
+        let mut wake = CompletionRetryWake::new();
+        wake.progressed();
+        assert!(wake.pending() && wake.due());
+        wake.begin_pass();
+        wake.end_pass();
+        assert!(!wake.pending(), "one pass covers it");
+    }
+
+    #[test]
+    fn a_moved_completion_count_is_progress_once() {
+        let mut wake = CompletionRetryWake::new();
+        wake.observe_completions(0);
+        assert!(!wake.pending());
+        wake.observe_completions(3);
+        assert!(wake.pending());
+        wake.begin_pass();
+        wake.end_pass();
+        wake.observe_completions(3);
+        assert!(!wake.pending(), "the pass saw every one of them");
+    }
+
+    #[test]
+    fn a_receive_polls_once_for_one_wake() {
+        let mut wake = CompletionRetryWake::new();
+        assert!(!wake.take_poll());
+        wake.progressed();
+        assert!(wake.take_poll(), "a row pass is due: do not block");
+        assert!(!wake.take_poll(), "a turn that could not run the pass must not spin");
+        assert!(wake.pending(), "the wake itself is kept for the pass");
+        wake.progressed();
+        assert!(wake.take_poll(), "new progress is a new reason");
     }
 
     #[test]

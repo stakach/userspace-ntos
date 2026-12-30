@@ -64,7 +64,7 @@ fn settle(
         // A parked turn's poll found nothing: its next turn is a selection pass alone.
         crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
         // The filed Call may be what the held owner waits for: its next turn selects again.
-        crate::executive_ingress::ReceiveOutcome::HeldRootCall => ControlFlow::Break(Turn::Rescan),
+        crate::executive_ingress::ReceiveOutcome::SelectionDue => ControlFlow::Break(Turn::Rescan),
     }
 }
 
@@ -314,10 +314,12 @@ unsafe fn prepare_receive(
             scope = ReceiveScope::OrdinaryExecutor;
         }
     }
-    // With nothing held, a due component pass runs in the no-message turn after an empty poll.
+    // With nothing held, a due component pass or row pass runs in the no-message turn after an
+    // empty poll.
     let blocks = parked_receive_blocks(ingress, nt_handler)
         && !(scope == ReceiveScope::OrdinaryExecutor
-            && crate::component_resume::pass_due_now(core::ptr::from_mut(nt_handler)));
+            && (crate::component_resume::pass_due_now(core::ptr::from_mut(nt_handler))
+                || crate::completion_retry::take_receive_poll()));
     ControlFlow::Continue((blocks, scope))
 }
 

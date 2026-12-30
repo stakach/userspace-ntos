@@ -378,7 +378,7 @@ pub(super) unsafe fn maintain(
             crate::executive_ingress::ReceiveOutcome::RetainedFailure(_)
             | crate::executive_ingress::ReceiveOutcome::AutonomousContained
             | crate::executive_ingress::ReceiveOutcome::RetainedZwWaitReady(_)
-            | crate::executive_ingress::ReceiveOutcome::HeldRootCall => {
+            | crate::executive_ingress::ReceiveOutcome::SelectionDue => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"restored-ingress-retained");

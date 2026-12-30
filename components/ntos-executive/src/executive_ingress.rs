@@ -64,9 +64,10 @@ pub(crate) enum ReceiveOutcome {
     /// The selected held owner's exact next Call (or late ACK) is now ready.
     /// No new root message was delivered and no provider was entered.
     RetainedZwWaitReady(ReceiveScope),
-    /// A component Call was filed while a turn or settlement owner holds the root. That owner
-    /// may have been waiting for it, and only a selection pass can run it (#1098).
-    HeldRootCall,
+    /// A component Call was filed that a retained owner may have waited for: a turn or a
+    /// settlement owner that holds the root (#1098), or the parked request the Call continues
+    /// (#620). Only a selection pass can run it.
+    SelectionDue,
 }
 
 /// What the retained page-busy boundary retry found. It never polls, so it has no message.
@@ -206,7 +207,7 @@ impl ReceiveOutcome {
             Self::RetainedZwWaitReady(_) =>
                 panic!("retained Zw wait requires the outer service boundary"),
             Self::Empty => panic!("only a parked turn's poll can find no message"),
-            Self::HeldRootCall => panic!("a held root's Call requires the outer service boundary"),
+            Self::SelectionDue => panic!("a retained owner's Call requires the outer service boundary"),
             Self::AutonomousContained =>
                 panic!("autonomous containment requires the outer executor"),
             Self::RetainedFailure(_) => {
@@ -541,7 +542,7 @@ pub(crate) unsafe fn receive_waiting(
                 match runtime::service_autonomous() {
                     // What the thread did may let the held owner go on.
                     Ok(AutonomousServiceProgress::Progressed) if scope.runs_selection_pass() =>
-                        return ReceiveOutcome::HeldRootCall,
+                        return ReceiveOutcome::SelectionDue,
                     Ok(AutonomousServiceProgress::Progressed) => continue,
                     Ok(AutonomousServiceProgress::Idle) => {}
                     Ok(AutonomousServiceProgress::RootRetained) if scope.runs_selection_pass() =>
@@ -620,10 +621,12 @@ pub(crate) unsafe fn receive_waiting(
             runtime::Arrival::Notification(message) => {
                 return ReceiveOutcome::Message(materialize(message))
             }
-            // The scoped waits test their own readiness above. Any other held owner learns of
-            // its Call from a selection pass: one pass for each arrival, so this cannot spin.
-            runtime::Arrival::Call { .. } if root_held && scope.runs_selection_pass() =>
-                return ReceiveOutcome::HeldRootCall,
+            // The scoped waits test their own readiness above. Any other retained owner learns
+            // of its Call from a selection pass: one pass for each arrival, so this cannot spin.
+            // No later event need follow, so blocking again would leave it to a stray timer.
+            runtime::Arrival::Call { route, .. } if scope.runs_selection_pass()
+                && (root_held || runtime::service_wait_unfinished(route)) =>
+                return ReceiveOutcome::SelectionDue,
             runtime::Arrival::Hosted | runtime::Arrival::Call { .. } => {}
         }
     }

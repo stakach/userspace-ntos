@@ -1404,6 +1404,13 @@ pub(crate) unsafe fn service_wait_resume_ready_exact(
     Ok(next_message(route)?.is_some())
 }
 
+/// Whether a parked request still has to finish a service wait of this route, so that the
+/// route's next Call continues that request. The autonomous service finishes its own waits.
+pub(crate) unsafe fn service_wait_unfinished(route: PeerRoute) -> bool {
+    (&*core::ptr::addr_of!(WAITS)).iter()
+        .any(|wait| wait.route == route && !wait.autonomous && wait.phase.blocks_new_call())
+}
+
 /// Post-resume proof for a receive-only nested File continuation. `resume_service` has retired
 /// this token, but the same dispatch and canonical Reply must still own the next held Call.
 pub(crate) unsafe fn service_wait_resumed_for_receive_exact(

@@ -458,6 +458,10 @@ impl<P: ObjectManagerPort> IoManager<P> {
     pub(crate) fn publish_completed_irp(&mut self, irp_id: IrpId) {
         self.completed_irps.push_back(irp_id);
         self.completion_sequence = self.completion_sequence.wrapping_add(1);
+        if self.irp(irp_id).is_some_and(|irp| irp.requestor_tid == 0) {
+            self.unattended_completion_sequence =
+                self.unattended_completion_sequence.wrapping_add(1);
+        }
         self.paging_read_watches.published(irp_id);
     }
 
@@ -465,6 +469,12 @@ impl<P: ObjectManagerPort> IoManager<P> {
     /// compares it with the value its selection pass saw.
     pub fn completion_sequence(&self) -> u64 {
         self.completion_sequence
+    }
+
+    /// How many of them no thread asked for: requests the executive sent for its own work,
+    /// whose completion wakes no caller (#620).
+    pub fn unattended_completion_sequence(&self) -> u64 {
+        self.unattended_completion_sequence
     }
 
     /// Peek at the oldest completion awaiting delivery acknowledgement.

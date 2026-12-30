@@ -34,7 +34,7 @@ pub(crate) use services::{
     parked_service_wait_identity, suspending_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
     acknowledged_service_wait_identity, autonomous_acknowledged_wait_identity,
     primary_dispatch_parked, service_wait_census,
-    service_wait_resume_ready_exact,
+    service_wait_resume_ready_exact, service_wait_unfinished,
     service_wait_resumed_for_receive_exact,
     service_wait_resume_completed_exact,
     resume_service_component_wait,
@@ -1102,6 +1102,9 @@ pub(crate) unsafe fn receive(
             Error::Retain
         })?;
     owner.pending_receive = None;
+    if service_wait_unfinished(route) {
+        crate::completion_retry::caller_went_on();
+    }
     Ok(Arrival::Call { route, reply })
 }
 

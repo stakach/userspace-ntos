@@ -227,6 +227,19 @@ unsafe fn rollback_unpublished_map(
 enum CaptureStep { Progress, Wait, Finished }
 
 impl CaptureWork {
+    /// When this row can go on. An answer the caller has taken needs no retry clock; nested
+    /// pumps run these rows too, so the test is exact and never the shared row wake.
+    unsafe fn deadline(&self) -> u64 {
+        if matches!(self.phase, CapturePhase::ReplyEntered)
+            && matches!(runtime::retained_service_reply_acknowledged(
+                self.route, self.dispatch, self.reply, self.token), Ok(true))
+        {
+            0
+        } else {
+            self.retry_100ns
+        }
+    }
+
     unsafe fn source_current(&self) -> bool {
         let provider_current = match self.source.domain {
             runtime::PhysicalDomain::Provider { catalog, domain } =>
@@ -242,7 +255,7 @@ impl CaptureWork {
     }
 
     unsafe fn advance(&mut self, handler: &mut ExecNtHandler, now: u64) -> CaptureStep {
-        if self.uncertain || now < self.retry_100ns { return CaptureStep::Wait; }
+        if self.uncertain || now < self.deadline() { return CaptureStep::Wait; }
         if matches!(self.phase, CapturePhase::ReplyEntered) {
             let acknowledged = match runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
@@ -337,7 +350,7 @@ impl CaptureWork {
 
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(CAPTURES)).iter().flatten()
-        .filter(|work| !work.uncertain).map(|work| work.retry_100ns).min()
+        .filter(|work| !work.uncertain).map(|work| work.deadline()).min()
 }
 
 pub(crate) unsafe fn wake_due(now: u64) -> u64 {
@@ -359,7 +372,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(CAPTURE_EXECUTING)).contains(&index) { return None }
         if !(&*core::ptr::addr_of!(CAPTURES))[index].as_ref()
-            .is_some_and(|work| !work.uncertain && work.retry_100ns <= now) { return None }
+            .is_some_and(|work| !work.uncertain && work.deadline() <= now) { return None }
         (&mut *core::ptr::addr_of_mut!(CAPTURES))[index].take().map(|work| (index, work))
     }) else { return false };
     if (&mut *core::ptr::addr_of_mut!(CAPTURE_EXECUTING)).try_reserve(1).is_err() {
