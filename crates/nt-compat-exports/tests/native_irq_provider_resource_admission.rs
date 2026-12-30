@@ -58,10 +58,12 @@ fn private_provider_import_admission_precedes_marshal_and_projection() {
 #[test]
 fn irq_broker_provides_exact_transaction_bank_ownership() {
     let import = between(IRQ, "unsafe fn provider_import_service(", "unsafe fn provider_callback_service(");
-    assert!(import.contains("HostedIrqTargetBank::Borrowed { projected: self.lanes[target.lane_index].bank }"),
-        "a suspended parent keeps its projection, and the nested call learns which device it holds");
-    assert!(import.contains("self.lanes[target.lane_index].bank ="),
-        "a lane that prepares its bank records the device");
+    assert!(import.contains("let target_bank = self.enter_target_bank(target, resource_binding);"));
+    for end in ["unsafe fn finish_unpublished_import(", "unsafe fn finish_provider_import("] {
+        let end = &IRQ[IRQ.find(end).unwrap()..];
+        assert!(end.find("self.return_target_bank(target, resources)?;").unwrap()
+            < end.find("self.finish_target_lane(target)?;").unwrap());
+    }
     // The root DPC's bank is prepared from its own resource, so that is what it lends.
     let dpc = between(IRQ, "dpc_grant: Some((lane.identity, grant))", "settle_dpc_dispatch(");
     assert!(dpc.contains("dpc_resource: activation.resource"));
@@ -181,10 +183,11 @@ unsafe fn reset(canonical: Option<HostedDeviceBinding>, row: bool, ambient: Opti
 unsafe fn counts() -> (usize, usize, usize, usize) { (PREPARES, GUARDS, PROJECTS, ABORTS) }
 fn irq(binding: Option<HostedDeviceBinding>, fresh: bool) -> Option<Resources> {
     Some(Resources { binding, target_bank: if fresh { HostedIrqTargetBank::Owned }
-        else { HostedIrqTargetBank::Borrowed { projected: None } } })
+        else { HostedIrqTargetBank::nested(None, binding) } })
 }
 fn nested(binding: Option<HostedDeviceBinding>, projected: HostedDeviceBinding) -> Option<Resources> {
-    Some(Resources { binding, target_bank: HostedIrqTargetBank::Borrowed { projected: Some(projected) } })
+    Some(Resources { binding, target_bank: HostedIrqTargetBank::nested(Some(projected),
+        binding.filter(|binding| binding.pdo_object != 0)) })
 }
 "#;
 
@@ -209,11 +212,11 @@ fn required_resource_effect_cannot_enter_without_resource_row() {
     }
 }
 #[test]
-fn reused_physical_bank_refuses_resource_projection_before_marshal() {
+fn nested_call_brings_its_device_into_a_bank_without_one() {
     unsafe {
         reset(Some(RESOURCE_BINDING), true, None);
-        assert_eq!(prepare(irq(Some(RESOURCE_BINDING), false), false), failure(STATUS_POSSIBLE_DEADLOCK));
-        assert_eq!(counts(), (0, 0, 0, 0));
+        assert_eq!(prepare(irq(Some(RESOURCE_BINDING), false), false), Ok(()));
+        assert_eq!(counts(), (1, 2, 1, 0));
     }
 }
 #[test]
@@ -239,14 +242,13 @@ fn nested_call_for_the_projected_device_uses_the_parents_bank() {
     }
 }
 #[test]
-fn nested_call_for_another_device_is_refused_before_marshal() {
+fn nested_call_for_another_device_replaces_the_parents() {
     unsafe {
         let other = HostedDeviceBinding { device_id: 8, ..RESOURCE_BINDING };
         reset(Some(RESOURCE_BINDING), true, None);
-        assert_eq!(prepare(nested(Some(RESOURCE_BINDING), other), false), failure(STATUS_POSSIBLE_DEADLOCK));
-        assert_eq!(counts(), (0, 0, 0, 0));
-        assert_eq!(clear_counts(), (0, 0, 0));
-        assert_eq!(REJECTED, 1, "the refusal is logged");
+        assert_eq!(prepare(nested(Some(RESOURCE_BINDING), other), false), Ok(()));
+        assert_eq!(counts(), (1, 2, 1, 0));
+        assert_eq!(REJECTED, 0);
     }
 }
 #[test]

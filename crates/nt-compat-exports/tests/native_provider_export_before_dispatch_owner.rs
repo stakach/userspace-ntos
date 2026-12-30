@@ -314,7 +314,7 @@ unsafe fn prepare(irq_source: bool) -> Result<PreparedProviderExport, ProviderEx
     let reentrant = Some(SELECTION);
     let dependent_binding = Some(BINDING);
     #[derive(Clone, Copy)] struct NoIrqBank;
-    impl NoIrqBank { fn is_owned(&self) -> bool { unreachable!("an ordinary export has no IRQ bank") } }
+    impl NoIrqBank { fn is_prepared_by_call(&self) -> bool { unreachable!("an ordinary export has no IRQ bank") } }
     #[derive(Clone, Copy)] struct NoIrqResources { target_bank: NoIrqBank }
     let irq_resources = None::<NoIrqResources>;
     let policy = POLICY;
