@@ -78,6 +78,7 @@ mod registry_query_audit;
 mod hot_service_cost_census;
 mod hot_service_latency_census;
 mod reply_tail_step_census;
+mod turn_phase_census;
 mod delay_route_census;
 mod component_pump_label_census;
 mod present_park_watch;
@@ -6938,6 +6939,7 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
 
     unsafe { driver_launch::print_i8042_input_census() };
     user_fault_census::print();
+    turn_phase_census::print();
     print_str(b"[census] periodic #");
     print_u64(n);
     print_str(b" t_ms=");

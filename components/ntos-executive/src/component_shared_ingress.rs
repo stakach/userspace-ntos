@@ -142,6 +142,7 @@ pub(crate) unsafe fn receive<C, R, T>(
         options(nostack),
     );
     let recv_finished = crate::disk_census_ticks();
+    crate::turn_phase_census::blocked(recv_started, recv_finished);
     // Capture the returned register bank before any diagnostic or ownership query.
     let message = crate::ipc_message::capture_received(badge, info, [m0, m1, m2, m3]);
     if trace_enclosed {

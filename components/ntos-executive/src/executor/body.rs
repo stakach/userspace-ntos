@@ -6,6 +6,7 @@
 //! next event into `lp.msg`.
 
 use super::*;
+use crate::turn_phase_census::{enter, TurnPhase};
 
 /// One turn. `Continue` asks for the next turn; `Break` ends the service loop, with the
 /// reason recorded in `lp.exit`.
@@ -65,6 +66,7 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
     }
     lp.ingress.served_call = None;
     let turn_started = monotonic_time_100ns();
+    enter(TurnPhase::Maintenance);
     // A rescan turn has no event: maintenance ends it with the turn's own receive.
     let rescan = lp.ingress.parked_turns.take_rescan();
     let (ingress, native_ingress_request) = loop_maintenance::maintain(lp, rescan)?;
@@ -74,9 +76,11 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
         lp.exit.record(b"rescan-admission");
         return ControlFlow::Break(Turn::Exit);
     }
+    enter(TurnPhase::Admission);
     let ev = loop_admission::admit(lp, ingress, native_ingress_request)?;
     lp.ingress.served_call =
         Some(super::service_quantum::ServedCall::new(&ev.event_runtime, turn_started));
+    enter(TurnPhase::Other);
     // A CPU exception (label 3). The DEBUG ntdll emits `int 0x2d` (DebugService/DPRINT),
     // which #GPs with no kernel debugger; emulate it as a no-op by skipping past the
     // `int 0x2d; int3` pair (echo the registers, advance the fault IP by 3, restart).
@@ -93,6 +97,7 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
         return loop_exceptions::debug_exception(lp, &ev);
     }
     if (lp.msg.mi >> 12) == 6 {
+        enter(TurnPhase::PageFault);
         return loop_vm_fault::vm_fault(lp, &ev);
     }
     // ntdll_plan Step 6.A — NATIVE seL4-Call transport. OUR ntdll (native-transport smss) does a

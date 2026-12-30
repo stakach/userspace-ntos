@@ -24,6 +24,7 @@ mod hosted_irq_call_stack;
 mod badge_census;
 pub mod badge_ssn_census;
 mod shared_receive_census;
+pub mod turn_phase_clock;
 mod timer_deadline_census;
 mod untyped_handle;
 pub use untyped_handle::reference_by_first_owner;
