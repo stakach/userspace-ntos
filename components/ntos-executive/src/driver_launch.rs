@@ -662,6 +662,9 @@ mod hosted_reverse_class_alias;
 mod hosted_reverse_class_projection;
 #[path = "hosted_upper_filter_add_device.rs"]
 mod hosted_upper_filter_add_device;
+#[path = "hosted_pnp_provider.rs"]
+mod hosted_pnp_provider;
+pub(crate) use hosted_pnp_provider::pnp_library_busy;
 pub(crate) use hosted_upper_filter_add_device::{
     upper_filter_busy, UpperFilterAttachContinuation, UpperFilterAttachProgress,
 };
@@ -54624,12 +54627,11 @@ pub(crate) fn driver_id_by_name(path: &str) -> Option<u64> {
 
 pub(crate) fn loaded_driver_pnp_start_context(path: &str) -> Option<(u64, bool)> {
     let driver_id = driver_id_by_name(path)?;
-    let (_, inst) = instance_by_driver_id(driver_id)?;
+    let (index, inst) = instance_by_driver_id(driver_id)?;
     // A successfully loaded PnP driver is eligible for its first AddDevice before it has a
     // committed device stack. `inst.ready` remains false until that stack is published and only
     // gates ordinary device dispatch, not PnP capability discovery.
-    let supports_add_device =
-        inst.add_device != 0 || hosted_driver_video_port_initialized(driver_id);
+    let supports_add_device = unsafe { hosted_pnp_provider::accepts_devices(index, &inst) };
     Some((driver_id, supports_add_device))
 }
 
@@ -78713,7 +78715,7 @@ pub(crate) unsafe fn filter_hosted_device_resource_requirements(
     if extent != resource_requirements.len() {
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
-    if hosted_filter_resource_admission_pending() {
+    if hosted_filter_resource_admission_pending() || pnp_library_busy(device_id) {
         return Ok(HostedFilterRequirementsOutcome::AdmissionPending);
     }
     let binding = hosted_device_binding_by_device_id(device_id)

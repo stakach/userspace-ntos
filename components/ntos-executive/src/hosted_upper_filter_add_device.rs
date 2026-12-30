@@ -683,8 +683,7 @@ pub(crate) fn upper_filter_busy(ordered_drivers: &[u64]) -> bool {
         unsafe {
             let class_instance = hosted_provider_dispatch_route_for_instance(index)
                 .map_or(index, |route| route.provider_instance);
-            driver_primary_busy(class_instance) || instance(class_instance)
-                .is_some_and(|inst| retained_hosted_irp_bank_owner(inst.exec_shared_va).is_some())
+            hosted_pnp_provider::lane_held(class_instance)
         }
     })
 }

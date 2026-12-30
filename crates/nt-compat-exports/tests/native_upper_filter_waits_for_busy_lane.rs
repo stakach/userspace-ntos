@@ -7,6 +7,8 @@ use std::process::Command;
 const START: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
 const FILTER: &str =
     include_str!("../../../components/ntos-executive/src/hosted_upper_filter_add_device.rs");
+const PROVIDER: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_pnp_provider.rs");
 
 fn item<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -30,11 +32,12 @@ fn item<'a>(source: &'a str, marker: &str) -> &'a str {
 #[test]
 fn a_busy_filter_keeps_the_batch_waiting_and_a_free_one_attaches() {
     let fixture = format!(
-        "{SUPPORT}\n{}\n{}\n{}\nmod driver_launch {{ use super::*;\n{}\n{DRIVER}\n}}\n{CASES}",
+        "{SUPPORT}\n{}\n{}\n{}\nmod driver_launch {{ use super::*;\n{}\n{DRIVER}\nmod hosted_pnp_provider {{ use super::*;\n{}\n}}\n}}\n{CASES}",
         item(START, "enum UpperFilterLoad {"),
         item(START, "impl UpperFilterLoad {"),
         item(START, "unsafe fn finish_upper_filter_driver_resolution("),
         item(FILTER, "pub(crate) fn upper_filter_busy("),
+        item(PROVIDER, "pub(super) unsafe fn lane_held("),
     );
     let dir = std::env::temp_dir().join(format!("ntos-1314-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

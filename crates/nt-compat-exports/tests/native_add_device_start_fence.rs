@@ -67,7 +67,7 @@ fn an_unentered_start_is_admitted_by_the_turn_owner_before_any_effect() {
     assert!(decision.contains("== nt_driver_start::StartDeviceAdmission::AfterParkedTurn"));
 
     let fresh = body(START, "unsafe fn start_filtered_devnode(");
-    let fence = at(fresh, "if start_waits_for_parked_turn() {");
+    let fence = at(fresh, "if start_waits_for_parked_turn()");
     assert!(fence < at(fresh, "return HostedPnpDevnodeProgress::GrantAdmissionPending"),
         "a deferred START keeps its plan and requirements in the grant admission row");
     assert!(fence < at(fresh, "validate_hosted_accepted_unidentified_bus_no_resources"));
