@@ -91,6 +91,7 @@ nt-dma-manager = { path = "../../crates/nt-dma-manager" }
 # Canonical MDL records backing driver-visible MDL projections.
 nt-mdl = { path = "../../crates/nt-mdl" }
 nt-netbuffer = { path = "../../crates/nt-netbuffer" }
+nt-ndis-miniport = { path = "../../crates/nt-ndis-miniport" }
 # Root-bus PDO identity/state for registry-selected devnodes.
 nt-root-bus = { path = "../../crates/nt-root-bus" }
 # PnP resource-assignment policy — PCI enum + BAR-size probe + CM_RESOURCE_LIST build. The

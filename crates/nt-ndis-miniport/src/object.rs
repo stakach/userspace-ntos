@@ -14,7 +14,7 @@ enum Length {
     Header,
     /// The target is a `CM_PARTIAL_RESOURCE_LIST`.
     Resources,
-    /// Nothing in this system fills it, so there is no way to carry it.
+    /// What it asks for is not done in this system, so there is no way to carry it.
     Unsupported,
 }
 
@@ -39,7 +39,7 @@ impl Shape {
         kind: 0x8A,
         revisions: &[136, 152, 160],
         bytes: 160,
-        pointers: &[],
+        pointers: &[Pointer { offset: 16, length: Length::Unsupported }], // SetOptionsHandler
     };
     /// `NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS`. Its handlers are [`crate::InterruptHandler`]s.
     pub const INTERRUPT: Self = Self {
@@ -53,7 +53,10 @@ impl Shape {
         kind: 0x83,
         revisions: &[36, 48],
         bytes: 48,
-        pointers: &[],
+        pointers: &[
+            Pointer { offset: 16, length: Length::Unsupported }, // ProcessSGListHandler
+            Pointer { offset: 24, length: Length::Unsupported }, // SharedMemAllocateCompleteHandler
+        ],
     };
     /// `NDIS_STATUS_INDICATION`.
     pub const STATUS: Self = Self {
@@ -87,6 +90,13 @@ impl Shape {
         bytes: 24,
         pointers: &[Pointer { offset: 8, length: Length::Unsupported }],
     };
+    /// `NET_DEVICE_PNP_EVENT`.
+    pub const PNP_EVENT: Self = Self {
+        kind: 0x80,
+        revisions: &[44],
+        bytes: 48,
+        pointers: &[Pointer { offset: 16, length: Length::Field(24) }],
+    };
     /// `NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES`.
     const REGISTRATION: Self = Self {
         kind: 0x9E,
@@ -118,6 +128,13 @@ impl Shape {
             Pointer { offset: 32, length: Length::Header },
         ],
     };
+}
+
+/// The adapter context in `NdisMSetMiniportAttributes`' attributes, when they are the ones that
+/// have it.
+pub fn adapter_context(source: &impl Domain, address: u64) -> Result<Option<u64>, Refusal> {
+    let [kind, ..] = get::<4>(source, address)?;
+    (kind == Shape::REGISTRATION.kind).then(|| get_u64(source, at(address, 8)?)).transpose()
 }
 
 /// The shape of what a driver passes to `NdisMSetMiniportAttributes`.

@@ -7,18 +7,24 @@
 //! Offsets and sizes are those of the Windows 10.0.28000 `ndis.h` for AMD64.
 #![no_std]
 
+extern crate alloc;
+
+mod calls;
+mod contexts;
 mod handlers;
 mod lists;
 mod object;
 mod oid;
 
+pub use calls::Argument;
+pub use contexts::{ContextKind, Contexts, Miniport};
 pub use handlers::{DriverHandler, InterruptHandler};
 pub use lists::{
     buffer_lengths, carry_list, complete_list, link_list, next_list, BufferPlace, LIST_BYTES,
     MAX_BUFFERS, NET_BUFFER_BYTES,
 };
-pub use object::{adapter_attributes, carry, Shape};
-pub use oid::{carry_oid_request, finish_oid_request};
+pub use object::{adapter_attributes, adapter_context, carry, Shape};
+pub use oid::{carry_oid_request, finish_oid_request, oid_request_bytes};
 
 /// The memory of one address space.
 pub trait Domain {
