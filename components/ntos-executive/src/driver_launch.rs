@@ -947,6 +947,9 @@ mod hosted_driver_hal_idt_irql;
 mod hosted_driver_current_identity;
 #[path = "hosted_driver_process_attach.rs"]
 pub(crate) mod hosted_driver_process_attach;
+#[path = "hosted_dma_record_lock.rs"]
+mod hosted_dma_record_lock;
+use hosted_dma_record_lock::HostedDmaAllocationGuard;
 #[path = "hosted_driver_spin_lock.rs"]
 mod hosted_driver_spin_lock;
 #[path = "hosted_driver_spin_wait.rs"]
@@ -1790,7 +1793,9 @@ pub const SH_SMALL_PAYLOADS: u64 = align_up_u64(
     SH_WORK_QUEUE_ADMISSION + core::mem::size_of::<SharedWorkQueueAdmission>() as u64,
     16,
 );
-pub const SH_DMA_ALLOC_RECORDS: u64 = SH_SMALL_PAYLOADS + hosted_small_payloads::BYTES; // out: [logical,len,va] allocation records
+/// in/out: see [`hosted_dma_record_lock`].
+const SH_DMA_RECORD_LOCK: u64 = SH_SMALL_PAYLOADS + hosted_small_payloads::BYTES;
+pub const SH_DMA_ALLOC_RECORDS: u64 = SH_DMA_RECORD_LOCK + 16; // out: [logical,len,va] allocation records
 pub const SH_DMA_ALLOC_RECORD_LIMIT: u64 = SH_HANDOFF_ARENA_LIMIT;
 const _: () = assert!(SH_DMA_ALLOC_RECORDS > SH_HOSTED_CURRENT_IRQL);
 const _: () = assert!(SH_VIDEO_HW_START_IO_CALLS + 8 <= SH_HANDOFF_ARENA_BASE);
@@ -12898,142 +12903,14 @@ const HOSTED_DMA_COMMON_ALIGNMENT: u64 = 0x1000;
 const HOSTED_DMA_RECORD_KIND_COMMON: u64 = 1;
 const HOSTED_DMA_RECORD_KIND_MAP_TRANSFER: u64 = 2;
 const HOSTED_DMA_RECORD_KIND_COHERENT_MAP: u64 = 3;
+/// Nothing takes this any more; the interrupt broker's wait for it goes with it (#1406).
 static HOSTED_DMA_ALLOCATION_GATE: nt_dma_manager::allocation_gate::AllocationGate =
     nt_dma_manager::allocation_gate::AllocationGate::new();
 
-struct HostedDmaAllocationGuard {
-    _lease: nt_dma_manager::allocation_gate::AllocationGuard<'static>,
-}
-
 impl HostedDmaAllocationGuard {
-    #[track_caller]
-    fn stamp() -> nt_dma_manager::allocation_gate::AllocationOwnerStamp {
-        let stack: u64;
-        unsafe {
-            core::arch::asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags));
-        }
-        nt_dma_manager::allocation_gate::AllocationOwnerStamp {
-            // This is a diagnostic virtual stack page, not physical authority: component
-            // VSpaces can reuse worker VAs. The source site still identifies the held scope.
-            stack_page: stack & !0xfff,
-            source_line: core::panic::Location::caller().line(),
-        }
-    }
-
-    #[track_caller]
-    fn try_acquire() -> Option<Self> {
-        HOSTED_DMA_ALLOCATION_GATE.try_acquire(Self::stamp())
-            .ok().map(|lease| Self { _lease: lease })
-    }
-
-    #[track_caller]
+    /// For the calling lane's own driver.
     fn acquire() -> Self {
-        use nt_dma_manager::allocation_gate::AllocationGateError;
-
-        let stamp = Self::stamp();
-        let mut reported = false;
-        loop {
-            match HOSTED_DMA_ALLOCATION_GATE.try_acquire(stamp) {
-                Ok(lease) => return Self { _lease: lease },
-                Err(AllocationGateError::Busy { holder }) => {
-                    if !reported {
-                        print_str(b"[dma-allocation-gate] waiter-stack/site/holder-stack/site=");
-                        for value in [stamp.stack_page, u64::from(stamp.source_line),
-                            holder.stack_page, u64::from(holder.source_line)] {
-                            print_str(b"/0x"); print_hex_u64(value);
-                        }
-                        print_str(b"\n");
-                        reported = true;
-                    }
-                    core::hint::spin_loop();
-                }
-                Err(AllocationGateError::InvalidOwner) => {
-                    // Every native stack is a lower-canonical mapped VA and every call site
-                    // is a nonzero source line. Refuse an invalid internal stamp explicitly.
-                    panic!("DMA allocation gate invalid native owner stamp");
-                }
-            }
-        }
-    }
-
-    /// A PutSG callback on an IRQ lane must yield its entered callback to the root when another
-    /// worker holds the allocation gate. The waiter stays on this stack across the service Call;
-    /// a Reply only retries local admission and never authorizes a provider effect.
-    #[track_caller]
-    unsafe fn acquire_for_put_sg(adapter: u64, list: u64, phase: u64) -> Self {
-        use nt_dma_manager::allocation_gate::AllocationWaitAdmission;
-
-        if hosted_irq_lane_context().is_none() {
-            return Self::acquire();
-        }
-        let stamp = Self::stamp();
-        let mut waited = false;
-        loop {
-            match HOSTED_DMA_ALLOCATION_GATE.try_acquire_or_register(stamp) {
-                AllocationWaitAdmission::Acquired(lease) => {
-                    if waited {
-                        HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Self { _lease: lease };
-                }
-                AllocationWaitAdmission::Busy { waiter, .. } => {
-                    waited = true;
-                    let (arena, identity, transaction, depth, grant) = hosted_irq_lane_context()
-                        .unwrap_or_else(|| hosted_irq_lane_protocol_fault(list));
-                    let dispatch = nt_hosted_runtime::HostedIrqArenaToken {
-                        lane_generation: identity.lane_generation,
-                        transaction: transaction.transaction,
-                        sequence: hosted_irq_lane_gs_read(HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET),
-                        depth,
-                        direction: nt_hosted_runtime::HostedIrqLaneDirection::Dispatch,
-                    };
-                    let kind = match arena.dispatch[depth as usize]
-                        .running_kind(&arena.control, identity, dispatch)
-                    {
-                        Ok(kind) => kind,
-                        Err(_) => {
-                            drop(waiter);
-                            hosted_irq_lane_protocol_fault(list);
-                        }
-                    };
-                    use nt_hosted_runtime::{HostedIrqDispatchKind as Kind,
-                        HostedIrqTransactionClass as Class};
-                    let gate_wait_owned = matches!(kind, Kind::InterruptService | Kind::DeferredProcedure)
-                        || (kind == Kind::ProviderImport
-                            && matches!(transaction.class, Class::Interrupt | Class::Dpc));
-                    if depth != 0 || !gate_wait_owned {
-                        // Only the typed import has a root-owned post-dispatch continuation.
-                        // Generic provider callbacks, class/IRP dispatches and same-lane
-                        // nesting still cannot yield this entered worker to the root retry.
-                        HOSTED_DMA_GATE_WAIT_NESTED_WALLED.fetch_add(1, Ordering::Relaxed);
-                        drop(waiter);
-                        hosted_irq_lane_protocol_fault(list);
-                    }
-                    HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-                    let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
-                    arguments[..4].copy_from_slice(&[
-                        phase, adapter, list, waiter.observed_epoch(),
-                    ]);
-                    let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
-                        kind: nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait,
-                        service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
-                        target_domain_id: identity.domain_id,
-                        target_domain_cookie: identity.domain_cookie,
-                        authority_cookie: 0,
-                        grant,
-                        argument_count: 4,
-                        arguments,
-                    });
-                    if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 0 {
-                        hosted_irq_lane_protocol_fault(list);
-                    }
-                    drop(waiter);
-                }
-                AllocationWaitAdmission::InvalidOwner => {
-                    hosted_irq_lane_protocol_fault(list);
-                }
-            }
-        }
+        Self::acquire_in(FSD_SHARED_VADDR)
     }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
@@ -13154,6 +13031,7 @@ unsafe fn dma_allocation_record_capacity(sh: u64) -> u64 {
 }
 
 unsafe fn clear_dma_allocation_records(sh: u64) {
+    write_volatile((sh + SH_DMA_RECORD_LOCK) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOC_CURSOR) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOC_RECORD_COUNT) as *mut u64, 0);
     write_volatile(
@@ -13202,12 +13080,13 @@ unsafe fn dma_record_store(record: u64, offset: u64, value: u64) {
 }
 
 unsafe fn dma_allocation_record_snapshot_for_relevant_adapter(
+    sh: u64,
     record: u64,
     relevant: impl FnOnce(u64) -> bool,
 ) -> Result<Option<nt_dma_manager::shared_record::Snapshot>, nt_status::NtStatus> {
     // Root cannot spin on a component-held guard. Once acquired, the adapter ID and commit
     // marker cannot change together under us; an unrelated RESERVED map is safe to skip.
-    let _guard = HostedDmaAllocationGuard::try_acquire()
+    let _guard = HostedDmaAllocationGuard::try_acquire_in(sh)
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     dma_shared_record(record).snapshot_for_relevant_adapter_locked(relevant)
         .map_err(|_| nt_status::NtStatus::DEVICE_BUSY)
@@ -13216,7 +13095,7 @@ unsafe fn dma_allocation_record_snapshot_for_relevant_adapter(
 unsafe fn dma_allocation_record_count_for_replay(sh: u64)
     -> Result<u64, nt_status::NtStatus>
 {
-    let _guard = HostedDmaAllocationGuard::try_acquire()
+    let _guard = HostedDmaAllocationGuard::try_acquire_in(sh)
         .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     Ok(read_volatile((sh + SH_DMA_ALLOC_RECORD_COUNT) as *const u64))
 }
@@ -15297,9 +15176,7 @@ extern "win64" fn s_dma_put_scatter_gather_list(
         // Mark every local mapping for this token before an external effect. A duplicate PutSG
         // sees the reservation and cannot replay an uncertain provider retirement.
         let plan = {
-            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
-                adapter, scatter_gather, 1,
-            );
+            let _allocation_guard = HostedDmaAllocationGuard::acquire();
             dma_reserve_sg_records_under_gate(
                 &_allocation_guard,
                 adapter,
@@ -15317,9 +15194,7 @@ extern "win64" fn s_dma_put_scatter_gather_list(
             hosted_dma_bounce::collect(source_va, bounce_va, copy_len);
         }
         if dma_retire_sg_list(adapter, scatter_gather) {
-            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
-                adapter, scatter_gather, 2,
-            );
+            let _allocation_guard = HostedDmaAllocationGuard::acquire();
             dma_clear_retired_sg_records_under_gate(&_allocation_guard, plan.claim);
         }
     }
@@ -34518,7 +34393,7 @@ unsafe fn provider_dma_allocation_records_valid(
             .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
         let mut lease = None;
         let Some(snapshot) = dma_allocation_record_snapshot_for_relevant_adapter(
-            record, |adapter_id| {
+            sh, record, |adapter_id| {
                 lease = dma_adapter_lease_for_binding(binding, adapter_id);
                 lease.is_some()
             },
@@ -58352,7 +58227,7 @@ unsafe fn hosted_dma_adapter_has_live_records(
             let record = dma_allocation_record(sh, record_index)
                 .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
             let Some(snapshot) = dma_allocation_record_snapshot_for_relevant_adapter(
-                record, |record_adapter| record_adapter == adapter_id,
+                sh, record, |record_adapter| record_adapter == adapter_id,
             )? else {
                 continue;
             };
@@ -78540,7 +78415,7 @@ unsafe fn replay_hosted_dma_allocation_records(
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         };
         let mut lease = None;
-        let snapshot = dma_allocation_record_snapshot_for_relevant_adapter(record, |adapter_id| {
+        let snapshot = dma_allocation_record_snapshot_for_relevant_adapter(sh, record, |adapter_id| {
             lease = dma_adapter_lease_for_binding(binding, adapter_id);
             lease.is_some()
         }).map_err(|status| {
