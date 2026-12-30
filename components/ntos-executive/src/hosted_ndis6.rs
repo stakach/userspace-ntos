@@ -88,7 +88,7 @@ pub(super) struct NamedContext {
 }
 
 impl NamedContext {
-    unsafe fn of_current_device(
+    pub(super) unsafe fn of_current_device(
         miniport: Miniport, kind: ContextKind, value: u64, adapter: u64,
     ) -> Result<Self, i32> {
         let device = current_hosted_device_dispatch_binding(miniport.driver)
@@ -97,7 +97,7 @@ impl NamedContext {
         Ok(Self { miniport, kind, value, device, adapter, new: false })
     }
 
-    unsafe fn name(mut self) -> Result<Self, i32> {
+    pub(super) unsafe fn name(mut self) -> Result<Self, i32> {
         let _durable = crate::allocator::enter_durable();
         self.new = contexts()
             .name(self.miniport, self.kind, self.value, self.device, self.adapter)
@@ -132,7 +132,7 @@ unsafe fn show_ndis(
 }
 
 /// Give `ndis.sys` a routine of its own for the driver's `target`.
-unsafe fn routine_for_ndis(
+pub(super) unsafe fn routine_for_ndis(
     state: &ProviderMarshalState,
     miniport: Miniport,
     target: u64,
