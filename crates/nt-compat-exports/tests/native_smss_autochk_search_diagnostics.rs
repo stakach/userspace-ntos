@@ -1,7 +1,6 @@
 //! The SMSS autochk search must expose its real attribute-query candidate and terminal result.
 //! This is an observation contract; it must not choose a path or change File ownership.
 
-const EXEC: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
 const ATTR: &str = include_str!("../../../components/ntos-executive/src/exec_attribute_query.rs");
 const DELIVERY: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const TRACE: &str = include_str!("../../../components/ntos-executive/src/exec_smss_attribute_probe_trace.rs");
@@ -36,17 +35,18 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 #[test]
 fn both_smss_attribute_services_observe_the_normalized_absolute_candidate() {
     for method in ["nt_query_attributes_file_service", "nt_query_full_attributes_file_service"] {
-        let service = between(EXEC, &format!("unsafe fn {method}("),
-            "if !matches!(parse_root, FileParseRoot::Absolute)");
-        let normalized = service.find("self.normalize_object_directory_file_name(")
-            .expect("candidate must follow name normalization");
-        let observed = service.find("trace_smss_attribute_candidate(")
-            .unwrap_or_else(|| panic!("RED: {method} must observe SMSS's captured candidate"));
-        assert!(normalized < observed, "{method} must log the normalized, captured name");
-        let call = &service[observed..service[observed..].find(");").unwrap() + observed];
-        for field in ["self.pi", "self.current_tid", "name16"] {
-            assert!(call.contains(field), "{method} candidate observation is missing {field}");
-        }
+        let service = between(ATTR, &format!("unsafe fn {method}("), "\n    }\n");
+        assert!(service.contains("self.query_attributes_by_name(args, "), "{method}");
+    }
+    let service = between(ATTR, "unsafe fn query_attributes_by_name(", "let found = match parse_root");
+    let normalized = service.find("self.normalize_object_directory_file_name(")
+        .expect("candidate must follow name normalization");
+    let observed = service.find("trace_smss_attribute_candidate(")
+        .expect("the services must observe SMSS's captured candidate");
+    assert!(normalized < observed, "the services must log the normalized, captured name");
+    let call = &service[observed..service[observed..].find(");").unwrap() + observed];
+    for field in ["self.pi", "self.current_tid", "name16"] {
+        assert!(call.contains(field), "candidate observation is missing {field}");
     }
 }
 
@@ -74,7 +74,7 @@ fn mounted_target_observation_follows_exact_object_manager_resolution() {
     assert!(target.contains("pending_irp.as_ref().map(|irp| irp.raw())"),
         "target observation must identify the dispatched IRP for terminal correlation");
     for stage in ["class", "output", "owner-capacity", "release-capacity", "caller",
-        "name-capacity", "create-pending-owner", "query-pending-owner", "inline-terminal"] {
+        "closer", "name-capacity", "create-pending-owner", "query-pending-owner", "inline-terminal"] {
         assert!(target.contains(&format!("report_failure(b\"{stage}\"")),
             "negative synchronous {stage} result needs an uncapped target observation");
     }
