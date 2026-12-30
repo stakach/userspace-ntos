@@ -298,15 +298,28 @@ unsafe fn attempt_primary_alias_activation(
     }
 }
 
+/// Whether the first process still waits for its start and may have it. NT creates it once the
+/// I/O system is up, which includes the drive letters (#1405).
 #[cfg(not(feature = "mup-provider-kernel-only"))]
-unsafe fn service_primary_alias_retry(
+unsafe fn primary_process_may_start(
+    handler: &ExecNtHandler,
+    activation: &nt_hosted_runtime::PrimaryAliasActivation,
+) -> bool {
+    activation.ready(activation.owner())
+        && driver_launch::drive_letters_assigned(boot_drivers_settled(handler))
+}
+
+#[cfg(not(feature = "mup-provider-kernel-only"))]
+unsafe fn service_primary_activation(
     handler: &mut ExecNtHandler,
     activation: &mut nt_hosted_runtime::PrimaryAliasActivation,
 ) {
-    if !PRIMARY_ALIAS_RETRY_WAKE_PENDING.swap(false, Ordering::AcqRel) { return; }
-    let owner = activation.owner();
-    if !activation.wake_due(owner, monotonic_time_100ns()) { return; }
-    attempt_primary_alias_activation(handler, activation);
+    if PRIMARY_ALIAS_RETRY_WAKE_PENDING.swap(false, Ordering::AcqRel) {
+        activation.wake_due(activation.owner(), monotonic_time_100ns());
+    }
+    if primary_process_may_start(handler, activation) {
+        attempt_primary_alias_activation(handler, activation);
+    }
 }
 static FILE_IO_COMPLETION_TRACE: AtomicU64 = AtomicU64::new(0);
 static PIPE_TRANSCEIVE_COMPLETION_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -9361,6 +9374,7 @@ pub(crate) unsafe fn root_work_ready_now(
         ps_exit_retry: kernel_provider_activation::process_exit_retry_ready_identity(),
         plain_file_restore: crate::driver_launch::plain_file_restore_ready_identity(),
         kept_receive: crate::driver_launch::kept_receive_ready_identity(),
+        ..nt_driver_start::ReadyNow::NONE
     }
 }
 
@@ -12825,13 +12839,11 @@ pub(crate) unsafe fn service_sec_image(
                 .expect("primary process retains its generation"),
             tcb: main_tcb,
         };
-        let mut activation = nt_hosted_runtime::PrimaryAliasActivation::new(
-            primary_alias_owner,
-        ).expect("primary process retains its TCB and generation");
         PRIMARY_ALIAS_RETRY_DEADLINE.store(u64::MAX, Ordering::Release);
         PRIMARY_ALIAS_RETRY_WAKE_PENDING.store(false, Ordering::Release);
-        attempt_primary_alias_activation(&mut nt_handler, &mut activation);
-        activation
+        // The service loop starts it, once the drive letters are assigned.
+        nt_hosted_runtime::PrimaryAliasActivation::new(primary_alias_owner)
+            .expect("primary process retains its TCB and generation")
     };
     #[cfg(feature = "mup-provider-kernel-only")]
     print_str(b"[mup-provider-gate] SMSS remains suspended during native driver proof\n");
@@ -18262,6 +18274,20 @@ unsafe fn service_held_owner_storage(nt_handler: &mut ExecNtHandler) -> u64 {
     dpcs.saturating_add(moved)
 }
 
+/// Every boot driver is loaded and started, and no relation or START of one is in flight.
+unsafe fn boot_drivers_settled(handler: &ExecNtHandler) -> bool {
+    !hosted_pnp_start::hosted_start_batch_drive_active()
+        && !driver_launch::hosted_bus_relation_pending()
+        && !driver_launch::hosted_critical_child_start_pending()
+        && handler.boot_launch_controller.finished()
+        && !handler.pending_critical_child_loads.iter().any(|slot|
+            !matches!(slot, CriticalChildDriverLoadSlot::Vacant))
+        && handler.pending_driver_starts.occupied_slots().next().is_none()
+        && handler.pending_start_driver_loads.iter()
+            .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
+        && handler.pending_pnp_operations.occupied_slots().next().is_none()
+}
+
 // Callers execute DPCs before borrowing the handler and pass only the completed work count.
 unsafe fn pump_hosted_io_and_redrive_driver_starts(
     activated: u64,
@@ -18313,17 +18339,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
     // keep the boot phase open so a later exact registration is still owned and dispatched.
     let t = begin();
     let before_callbacks = progress;
-    if !hosted_pnp_start::hosted_start_batch_drive_active()
-        && !driver_launch::hosted_bus_relation_pending()
-        && !driver_launch::hosted_critical_child_start_pending()
-        && nt_handler.boot_launch_controller.finished()
-        && !nt_handler.pending_critical_child_loads.iter().any(|slot|
-            !matches!(slot, CriticalChildDriverLoadSlot::Vacant))
-        && nt_handler.pending_driver_starts.occupied_slots().next().is_none()
-        && nt_handler.pending_start_driver_loads.iter()
-            .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
-        && nt_handler.pending_pnp_operations.occupied_slots().next().is_none()
-    {
+    if boot_drivers_settled(nt_handler) {
         progress = progress.saturating_add(
             driver_launch::run_pending_boot_callbacks()
                 .expect("boot driver reinitialization lost its exact callback terminal") as u64,

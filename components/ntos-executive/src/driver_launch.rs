@@ -258,6 +258,11 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_driver_reinitialization::redrive())
 }
 
+/// Whether NT's drive letter assignment is over. See [`hosted_volume_mount::letters_assigned`].
+pub(crate) unsafe fn drive_letters_assigned(boot_drivers_settled: bool) -> bool {
+    hosted_volume_mount::letters_assigned(boot_drivers_settled)
+}
+
 /// The kept backend dispatches whose provider's next Call is already held, the next
 /// notification step, and an unfinished reinitialization callback.
 pub(crate) unsafe fn kept_receive_ready_identity() -> Option<u64> {

@@ -213,7 +213,7 @@ pub(super) unsafe fn maintain(
                 crate::driver_launch::hosted_provider_export_lane::drain_queued_startups();
             }
             #[cfg(not(feature = "mup-provider-kernel-only"))]
-            service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
+            service_primary_activation(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
             hosted_spawn_uncertainty::redrive(&mut nt_handler);
             // An exit callback still running in its provider continues here, at a root
             // boundary, as does a ticket no earlier turn could enter (#420).
@@ -1415,7 +1415,7 @@ pub(super) unsafe fn maintain(
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pump_ticks, Ordering::Relaxed);
         delay_timer_interrupt(&mut nt_handler);
         #[cfg(not(feature = "mup-provider-kernel-only"))]
-        service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
+        service_primary_activation(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
         let _ = pump_hosted_io_and_redrive_driver_starts(
             driver_launch::drain_hosted_driver_dpcs(),
             &mut nt_handler,
@@ -1432,7 +1432,7 @@ pub(super) unsafe fn maintain(
         }
         delay_timer_interrupt(&mut nt_handler);
         #[cfg(not(feature = "mup-provider-kernel-only"))]
-        service_primary_alias_retry(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
+        service_primary_activation(&mut nt_handler, &mut lp.ingress.primary_alias_activation);
         let _ = pump_hosted_io_and_redrive_driver_starts(
             driver_launch::drain_hosted_driver_dpcs(),
             &mut nt_handler,

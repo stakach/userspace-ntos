@@ -44,6 +44,7 @@ impl Assignment {
                     Some(Assignment { step: Step::OtherVolumes, control: None, ..self });
             }
             Step::OtherVolumes => {
+                *core::ptr::addr_of_mut!(ASSIGNED) = true;
                 print_str(b"[drive-letter] automatic status=0x");
                 print_hex(status.raw() as u32);
                 print_str(b"\n");
@@ -55,6 +56,12 @@ impl Assignment {
 /// Root only. The assignment that the mount manager has not finished yet.
 static mut PENDING: Option<Assignment> = None;
 
+/// Root only. The assignment came to its end, with or without a letter.
+static mut ASSIGNED: bool = false;
+
+pub(super) unsafe fn assigned() -> bool { *core::ptr::addr_of!(ASSIGNED) }
+pub(super) unsafe fn pending() -> bool { (*core::ptr::addr_of!(PENDING)).is_some() }
+
 /// `volume` holds the mounted boot file system, and the boot links lead to it.
 pub(super) unsafe fn assign(volume: DeviceId) {
     let letter = crate::img_spawn::boot_paths().drive()[0];
@@ -63,7 +70,10 @@ pub(super) unsafe fn assign(volume: DeviceId) {
     match input {
         Some(input) => *core::ptr::addr_of_mut!(PENDING) =
             Some(Assignment { volume, step: Step::BootVolume(input), control: None }),
-        None => report(volume, nt_status::NtStatus::OBJECT_NAME_INVALID),
+        None => {
+            *core::ptr::addr_of_mut!(ASSIGNED) = true;
+            report(volume, nt_status::NtStatus::OBJECT_NAME_INVALID);
+        }
     }
 }
 
@@ -83,6 +93,7 @@ pub(super) unsafe fn redrive() -> usize {
             let manager = parse_nt_path(MOUNT_MANAGER_DEVICE)
                 .and_then(|name| io_manager_mut().device_id_by_name(&name));
             let Some(manager) = manager else {
+                *core::ptr::addr_of_mut!(ASSIGNED) = true;
                 report(assignment.volume, nt_status::NtStatus::OBJECT_NAME_NOT_FOUND);
                 return 1;
             };
@@ -104,6 +115,7 @@ pub(super) unsafe fn redrive() -> usize {
 #[cfg(test)]
 pub(super) unsafe fn forget() {
     *core::ptr::addr_of_mut!(PENDING) = None;
+    *core::ptr::addr_of_mut!(ASSIGNED) = false;
 }
 
 unsafe fn report(volume: DeviceId, status: nt_status::NtStatus) {

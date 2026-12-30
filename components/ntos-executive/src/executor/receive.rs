@@ -324,7 +324,13 @@ unsafe fn prepare_receive(
 /// The root's one decision whether its receive may block. A parked turn's receive never
 /// blocks while work is ready now (#656); an empty poll runs another selection pass.
 pub(super) unsafe fn parked_receive_blocks(ingress: &mut Ingress, handler: &ExecNtHandler) -> bool {
-    let ready = root_work_ready_now(handler, &ingress.parked_turns);
+    #[cfg_attr(feature = "mup-provider-kernel-only", allow(unused_mut))]
+    let mut ready = root_work_ready_now(handler, &ingress.parked_turns);
+    #[cfg(not(feature = "mup-provider-kernel-only"))]
+    {
+        ready.first_process = primary_process_may_start(
+            handler, &ingress.primary_alias_activation).then_some(0);
+    }
     let blocks = ingress.parked_turns.receive_blocks(ready);
     crate::component_resume::trace_kept_start_root_receive(blocks, ready.kept_receive);
     crate::component_resume::trace_hook_root_receive(blocks, ready);
