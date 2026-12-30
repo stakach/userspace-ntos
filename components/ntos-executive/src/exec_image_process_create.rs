@@ -102,7 +102,7 @@ impl ExecNtHandler {
             trace_image_admission_not_supported(b"path-missing", None);
             STATUS_NOT_SUPPORTED
         })?;
-        let leaf = nt_exe_image::canonical_exe_leaf(path).ok_or(INVALID_IMAGE)?;
+        let leaf = nt_exe_image::image_name::process_image_leaf(path).ok_or(INVALID_IMAGE)?;
         let mut captured_leaf = [0; nt_exe_image::MAX_EXE_LEAF];
         captured_leaf[..leaf.len()].copy_from_slice(leaf);
         let leaf = &captured_leaf[..leaf.len()];
