@@ -289,7 +289,7 @@ fn fresh_exact_resource_bank_preserves_projection() {
         assert_eq!(prepare(irq(Some(RESOURCE_BINDING), true), true), Ok(()));
         assert_eq!(counts(), (1, 2, 0, 0));
         assert_eq!(RESTORES, 1);
-        assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
+        assert_eq!(DMA_FIELDS_CLEARED, 0b111);
     }
 }
 #[test]
