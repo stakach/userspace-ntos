@@ -45,6 +45,11 @@ impl<P> IoManager<P> {
                     0x0002_0000
                 } else {
                     0
+                }
+                | if f.direct_device_open() {
+                    crate::direct_device_open::FO_DIRECT_DEVICE_OPEN
+                } else {
+                    0
                 },
             _reserved: 0,
         })

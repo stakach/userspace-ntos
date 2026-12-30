@@ -14,7 +14,7 @@
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "volume-directory", "actions": [{"type": "dir d:\\\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
     {"name": "volume-file", "actions": [{"type": "type d:\\proof.txt\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
-    {"name": "volume-write", "actions": [{"type": "echo This line was written by the guest>d:\\written.txt\n"}, {"type": "type d:\\written.txt\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
+    {"name": "volume-write", "actions": [{"type": "type d:\\long.txt>d:\\copied.txt\n"}, {"type": "echo This line was written by the guest>d:\\written.txt\n"}, {"type": "type d:\\written.txt\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
     {"name": "power-off", "actions": [{"type": "shutdown -s -t 0\n"}], "wait_seconds": 0}
   ]
 }

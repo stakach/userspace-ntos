@@ -5,6 +5,7 @@ fn initialization(create_options: u32, opened_case_sensitive: bool) -> WdmFileOb
         file_object_address: 0x1234_0000,
         create_options,
         opened_case_sensitive,
+        direct_device_open: false,
         device_object: 0x1000_2000_3000_4000,
         fs_context: 0x5000_6000_7000_8000,
         related_file_object: 0x9000_a000_b000_c000,
@@ -313,4 +314,13 @@ fn a_synchronous_file_object_resolves_the_file_pointer_from_its_current_byte_off
         wdm_file_object_transfer_offset(&bytes[..0x60], pointer),
         Err(WdmLayoutError::BufferTooSmall)
     );
+}
+
+#[test]
+fn a_direct_device_open_shows_in_the_file_flags() {
+    let mut init = initialization(0, false);
+    init.direct_device_open = true;
+    let mut file = [0; WDM_X64_FILE_OBJECT_SIZE];
+    write_wdm_file_object(&mut file, init).unwrap();
+    assert_eq!(&file[0x50..0x54], &0x800u32.to_le_bytes());
 }

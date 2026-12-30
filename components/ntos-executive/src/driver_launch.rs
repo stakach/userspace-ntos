@@ -793,6 +793,8 @@ mod hosted_create_security_graph;
 mod hosted_file_objects;
 #[path = "hosted_reparse_name.rs"]
 mod hosted_reparse_name;
+#[path = "hosted_file_position.rs"]
+pub(crate) mod hosted_file_position;
 #[path = "hosted_file_mode.rs"]
 mod hosted_file_mode;
 pub(crate) use hosted_file_mode::prepare as prepare_hosted_file_mode;
@@ -42081,6 +42083,11 @@ unsafe fn run_irp_with_bank(
             WdmFileObjectInit {
                 file_object_address: fo,
                 opened_case_sensitive: request.create_case_sensitive != 0,
+                direct_device_open: nt_io_manager::direct_device_open::is_direct_device_open(
+                    create_file_name_len != 0,
+                    request.related_file_id != 0,
+                    request.create_desired_access,
+                ),
                 create_options: request.file_create_options,
                 device_object: devobj,
                 fs_context: file_id,
@@ -83066,6 +83073,59 @@ pub(crate) fn owned_hosted_files_share_related_device(
     }
     Ok(manager.related_device_for_file(FileId(source))?
         == manager.related_device_for_file(FileId(target))?)
+}
+
+/// Who answers a volume query on this File. The caller holds a reference to it.
+pub(crate) fn hosted_volume_query_route(
+    file_id: u64,
+    information_class: u32,
+) -> Result<nt_io_manager::direct_device_open::VolumeQueryRoute, u32> {
+    io_manager_mut()
+        .volume_query_route(FileId(file_id), information_class)
+        .map_err(|status| status.raw() as u32)
+}
+
+/// Whether the File was opened directly on its device.
+pub(crate) fn hosted_file_opened_directly(file_id: u64) -> bool {
+    io_manager_mut()
+        .file(FileId(file_id))
+        .is_some_and(|file| file.direct_device_open())
+}
+
+/// The driver whose memory holds this device object, and its address there. A device no driver
+/// holds is the I/O manager's own; its record is the device.
+unsafe fn device_holder(device: nt_io_manager::DeviceId) -> Option<(usize, DriverInstance, u64)> {
+    driver_instances()?.iter().enumerate().filter(|(_, inst)| inst.used).find_map(|(index, inst)| {
+        let object = io_manager_mut()
+            .hosted_device_address_by_identity(instance_domain_identity(*inst)?, device)?;
+        Some((index, *inst, object))
+    })
+}
+
+/// `FileFsDeviceInformation` of one device. A driver may change its device object after it
+/// created it, as a class driver does for removable media, so the object itself is read where
+/// a driver holds it.
+pub(crate) unsafe fn device_information(
+    device: nt_io_manager::DeviceId,
+    mounted: bool,
+) -> Result<[u8; nt_io_manager::direct_device_open::FILE_FS_DEVICE_INFORMATION_LEN], u32> {
+    let record = io_manager_mut()
+        .device(device)
+        .ok_or(STATUS_DEVICE_NOT_READY as u32)?;
+    let (mut device_type, mut characteristics) = (record.device_type, record.characteristics);
+    if let Some((index, inst, object)) = device_holder(device) {
+        let live = component_to_exec_va_for_instance(
+            index, inst, object, WDM_X64_DEVICE_OBJECT_SIZE as u64,
+        )
+        .ok_or(STATUS_DEVICE_NOT_READY as u32)?;
+        characteristics = nt_io_manager::DeviceCharacteristics::from_bits_retain(
+            read_volatile((live + 0x34) as *const u32),
+        );
+        device_type = nt_io_manager::DeviceType(read_volatile((live + 0x48) as *const u32));
+    }
+    Ok(nt_io_manager::direct_device_open::encode_device_information(
+        device_type, characteristics, mounted,
+    ))
 }
 
 pub(crate) fn hosted_driver_in_file_path(file_id: u64, driver_name: &[u16]) -> Result<bool, u32> {

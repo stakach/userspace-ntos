@@ -116,7 +116,7 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         if matches!(parse_root, FileParseRoot::Absolute)
-            && !Self::is_named_pipe_root_path(name16)
+            && nt_fs::named_pipe_root_name(name16).is_none()
             && !nt_fs::is_named_pipe_path(name16)
         {
             let resolved = driver_launch::resolve_hosted_device_file_name(
@@ -313,7 +313,8 @@ impl ExecNtHandler {
             };
         }
         // One exact Object Manager resolution serves peer classification and the mounted route.
-        let named_pipe = Self::is_named_pipe_root_path(name16) || nt_fs::is_named_pipe_path(name16);
+        let named_pipe = nt_fs::named_pipe_root_name(name16).is_some()
+            || nt_fs::is_named_pipe_path(name16);
         let owned_resolution = (!named_pipe && resolved.is_none()).then(||
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0,
@@ -399,14 +400,13 @@ impl ExecNtHandler {
             },
             None => false,
         };
-        if Self::is_named_pipe_root_path(name16) {
+        if let Some(root_name) = nt_fs::named_pipe_root_name(name16) {
             if create_disposition != nt_fs::FILE_OPEN {
                 status = nt_fs::STATUS_INVALID_PARAMETER;
             } else {
-                let root_name = [b'\\' as u16];
                 let dispatch = self.npfs_create_file(
                     nt_io_manager::CreateEndpoint::File,
-                    &root_name,
+                    root_name,
                     None,
                     captured.attributes,
                     &captured.creator_security,
