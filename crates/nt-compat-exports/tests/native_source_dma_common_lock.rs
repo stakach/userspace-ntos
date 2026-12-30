@@ -111,6 +111,7 @@ mod provider_bugcheck {
 }
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static ROOT_QUERIES: AtomicU64 = AtomicU64::new(0);
 static REGISTER_EFFECTS: AtomicUsize = AtomicUsize::new(0);
 static FREE_EFFECTS: AtomicUsize = AtomicUsize::new(0);
 static REGISTER_SUCCEEDS: AtomicBool = AtomicBool::new(false);
@@ -213,6 +214,7 @@ unsafe fn dma_root_conflict_next(
     _adapter: u64, _logical: u64, _length: u64,
 ) -> Result<Option<u64>, ()> {
     assert!(!LOCKED.load(Ordering::Acquire), "read-only root query under spin guard");
+    ROOT_QUERIES.fetch_add(1, Ordering::Relaxed);
     Ok(None)
 }
 unsafe fn call_on5_raw(
@@ -298,8 +300,11 @@ fn reserved_map_blocks_its_range_without_starving_other_common_allocations() {
         FSD_SHARED_VADDR = overlapping.as_mut_ptr() as u64;
         seed_reserved_map(0x1000, 2056);
     }
+    ROOT_QUERIES.store(0, Ordering::Relaxed);
     assert_eq!(s_dma_allocate_common_buffer(adapter_address(), 4096, &mut logical, 0),
         0x4000_1000, "an overlapping range must advance past the pending map");
+    assert_eq!(ROOT_QUERIES.load(Ordering::Relaxed), 1,
+        "the root is asked only about a range that this driver knows to be free");
     assert_eq!(logical, 0x2000);
     assert_eq!(REGISTER_EFFECTS.load(Ordering::Relaxed), 2);
 

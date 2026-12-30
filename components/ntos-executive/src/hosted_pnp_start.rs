@@ -1408,6 +1408,7 @@ impl OwnedHostedPnpStartBatch {
                 let mut pending = pending;
                 // Decided before the boot controller's irreversible handoff below.
                 if start_waits_for_parked_turn()
+                    || driver_launch::pnp_library_busy(pending.device_id)
                     || defer_unrelated_start_during_native_drain(
                         pending.resource_plan.is_boot_storage_controller(),
                     )
@@ -3608,7 +3609,7 @@ unsafe fn start_filtered_devnode(
     options: HostedPnpStartOptions,
     report: &mut HostedPnpStartReport,
 ) -> HostedPnpDevnodeProgress {
-    if start_waits_for_parked_turn() {
+    if start_waits_for_parked_turn() || driver_launch::pnp_library_busy(device_id) {
         return HostedPnpDevnodeProgress::GrantAdmissionPending {
             device_id,
             resource_plan,

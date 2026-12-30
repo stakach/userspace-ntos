@@ -42,7 +42,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -75,7 +75,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, LOOKUP_NAME,
+                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -96,6 +96,7 @@ VOLUME_DISPATCH_STATE = ROOT / "native-kvm-volume-dispatch-state.json"
 CPU_SAMPLES = ROOT / "native-kvm-cpu-samples.jsonl"
 BLOCKSTATS = ROOT / "native-kvm-blockstats.jsonl"
 NETWORK_CAPTURE = ROOT / "native-kvm-network.pcap"
+SECOND_NETWORK_CAPTURE = ROOT / "native-kvm-network-second.pcap"
 STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
@@ -1022,6 +1023,13 @@ def network_capture_arguments(path):
     return ["-object", f"filter-dump,id=netcapture,netdev=ntnet0,file={path}"]
 
 
+def second_card_arguments(path):
+    """A card with an NDIS 6 driver, on a network of its own."""
+    return ["-netdev", "user,id=ntnet1,net=10.0.3.0/24",
+            "-device", "e1000e,netdev=ntnet1",
+            "-object", f"filter-dump,id=netcapture1,netdev=ntnet1,file={path}"]
+
+
 def read_bootdisk_blockstats():
     """Read completed I/O counters without changing guest execution."""
     with socket.socket(socket.AF_UNIX) as connection:
@@ -1306,6 +1314,8 @@ def main():
                              "before Start-menu input")
     parser.add_argument("--data-disk", type=Path,
                         help="attach this raw image as the guest's second disk, or an .iso as a disc")
+    parser.add_argument("--second-card", action="store_true",
+                        help="attach a second network card, on 10.0.3.0/24")
     parser.add_argument("--record-disk", type=Path,
                         help="record the boot disk's writes and flushes in this file")
     parser.add_argument("--interact", nargs="?", const=DEFAULT_SCRIPT, type=Path,
@@ -1355,6 +1365,7 @@ def main():
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
     QEMU_STDERR_LOG.unlink(missing_ok=True)
     NETWORK_CAPTURE.unlink(missing_ok=True)
+    SECOND_NETWORK_CAPTURE.unlink(missing_ok=True)
     for stale in ROOT.glob("native-kvm-interact-*.ppm"):
         stale.unlink()
     command = [
@@ -1375,6 +1386,8 @@ def main():
     command += profile_socket_arguments(os.environ)
     if args.data_disk is not None:
         command += data_disk.qemu_arguments(args.data_disk.resolve())
+    if args.second_card:
+        command += second_card_arguments(SECOND_NETWORK_CAPTURE)
     if args.record_disk is not None:
         command += disk_recording_arguments(args.record_disk.resolve())
     if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
@@ -1440,6 +1453,7 @@ def main():
                 checks["ver"] = lambda name: prove_ver_result(ROOT / name)
             checks["loopback-ping"] = lambda name: prove_ping(ROOT / name, LOOPBACK_ADDRESS)
             checks["gateway-ping"] = lambda name: prove_ping(ROOT / name, GATEWAY_ADDRESS)
+            checks["second-card"] = lambda name: prove_ping(ROOT / name, SECOND_GATEWAY_ADDRESS)
             checks["driver-start"] = lambda name: prove_running_driver(ROOT / name, DEMAND_DRIVER)
             checks["udp-lookup"] = lambda name: prove_lookup(ROOT / name, LOOKUP_NAME)
             checks["tcp-daytime"] = lambda name: prove_daytime(ROOT / name, LOOPBACK_ADDRESS)

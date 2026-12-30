@@ -1,0 +1,19 @@
+{
+  "screen": [1024, 768],
+  "arm": "seal",
+  "settle_seconds": 10,
+  "steps": [
+    {"name": "baseline", "actions": [], "wait_seconds": 0},
+    {"name": "desktop-pointer", "actions": [{"verified_click": [925, 100]}], "wait_seconds": 0},
+    {"name": "start-menu", "actions": [{"verified_click": [28, 743]}], "wait_seconds": 60, "readiness_poll_seconds": 2},
+    {"name": "search-focus", "actions": [{"verified_text_click": [100, 690]}], "wait_seconds": 60, "readiness_poll_seconds": 1.5},
+    {"name": "command-prompt-search", "actions": [{"key": ["ctrl", "a"]}, {"type": "command"}], "wait_seconds": 60, "readiness_poll_seconds": 2},
+    {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
+    {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
+    {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
+    {"name": "release", "actions": [{"type": "ipconfig /release \"Network Connection 2\"\n"}], "wait_seconds": 15},
+    {"name": "renew", "actions": [{"type": "ipconfig /renew \"Network Connection 2\"\n"}], "wait_seconds": 30},
+    {"name": "addresses", "actions": [{"type": "ipconfig\n"}], "wait_seconds": 15},
+    {"name": "second-card", "actions": [{"type": "ping 10.0.3.2\n"}], "wait_seconds": 60, "readiness_poll_seconds": 4}
+  ]
+}

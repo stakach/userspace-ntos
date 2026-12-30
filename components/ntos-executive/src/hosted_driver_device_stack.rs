@@ -31,30 +31,44 @@ fn reference(device: u64, position: HostedStackPosition) -> u64 {
     if device == 0 {
         return 0;
     }
+    match find(device, position) {
+        (0, 0) => 0,
+        // Another driver's device: this driver needs its own copy of it first.
+        (0, foreign) => match unsafe { hosted_stack_device_copy::own_pointer(foreign) } {
+            0 => 0,
+            _ => find(device, position).0,
+        },
+        (found, _) => found,
+    }
+}
+
+/// The device at `position` with a reference, or the identity of one this driver has no pointer to.
+fn find(device: u64, position: HostedStackPosition) -> (u64, u64) {
     let refuse = |detail| unsafe {
         crate::provider_bugcheck::report(0xc4, [
             FSD_SERVICE_DEVICE_LABEL, HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE, device, detail,
         ])
     };
-    let (words, status, found, reserved0, reserved1) = unsafe { call_on4_raw(
+    let (words, status, found, foreign, reserved) = unsafe { call_on4_raw(
         (FSD_SERVICE_DEVICE_LABEL << 12) | 4,
         HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE,
         device,
         position as u64,
         0,
     ) };
-    if words != 4 || reserved0 != 0 || reserved1 != 0 {
+    let refused = status as u32 as i32 != STATUS_SUCCESS;
+    if words != 4 || reserved != 0 || (foreign != 0 && !refused) {
         refuse(status);
     }
-    if status as u32 as i32 != STATUS_SUCCESS {
-        return 0;
+    if refused {
+        return (0, foreign);
     }
     // Only a device at the bottom of its stack has no answer.
     let none = found == 0 && position == HostedStackPosition::Lower;
     if !none && !unsafe { consumer_device_object_in_local_pool(found) } {
         refuse(found);
     }
-    found
+    (found, 0)
 }
 
 /// `PDEVICE_OBJECT IoGetAttachedDeviceReference(PDEVICE_OBJECT)`.

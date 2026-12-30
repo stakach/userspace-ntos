@@ -113,6 +113,8 @@ DEMAND_DRIVER = "kbdhid"
 LOOPBACK_ADDRESS = "127.0.0.1"
 # QEMU's user network answers echo requests to its gateway itself.
 GATEWAY_ADDRESS = "10.0.2.2"
+# The same on the network of the second card.
+SECOND_GATEWAY_ADDRESS = "10.0.3.2"
 # A name that the public name servers keep for such uses.
 # The programs that the `programs` profile starts, one after the other, from two command lines.
 PROGRAM_GROUPS = (

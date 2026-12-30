@@ -52,6 +52,7 @@ pub(super) fn export(dll: &str, name: &str) -> Option<u64> {
     }
     Some(match name {
         "NdisAllocateNetBufferListPool" => allocate_list_pool as *const () as u64,
+        "NdisFreeNetBufferListPool" => free_list_pool as *const () as u64,
         "NdisAllocateNetBufferAndNetBufferList" => allocate_buffer_and_list as *const () as u64,
         "NdisFreeNetBufferList" => free_list as *const () as u64,
         "NdisAllocateCloneNetBufferList" => allocate_clone as *const () as u64,
@@ -68,6 +69,10 @@ extern "win64" fn allocate_list_pool(
     parameters: *const ListPoolParameters,
 ) -> *mut u8 {
     unsafe { nt_netbuffer::allocate_list_pool(&Caller, parameters) }
+}
+
+extern "win64" fn free_list_pool(pool: *mut u8) {
+    unsafe { nt_netbuffer::free_list_pool(&Caller, pool) }
 }
 
 extern "win64" fn allocate_buffer_and_list(

@@ -20,8 +20,8 @@ pub use calls::Argument;
 pub use contexts::{ContextKind, Contexts, Miniport};
 pub use handlers::{DriverHandler, InterruptHandler};
 pub use lists::{
-    buffer_lengths, carry_list, complete_list, link_list, next_list, BufferPlace, LIST_BYTES,
-    MAX_BUFFERS, NET_BUFFER_BYTES,
+    buffer_lengths, carry_list, complete_list, fail_list, link_list, mdl_bytes, next_list, BufferPlace,
+    LIST_BYTES, MAX_BUFFERS, NET_BUFFER_BYTES,
 };
 pub use object::{adapter_attributes, adapter_context, carry, Shape};
 pub use oid::{carry_oid_request, finish_oid_request, oid_request_bytes};

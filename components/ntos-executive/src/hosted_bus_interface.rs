@@ -4,6 +4,11 @@
 //! compiled into its own host. Every hardware operation revalidates the accepted provider,
 //! consumer projection, PnP context generation, and assigned PCI BDF in root. No provider-domain
 //! pointer or callback is serialized into the consumer.
+//!
+//! A driver may also send the query to the top of the device's stack. When that is the device it
+//! drives itself, the query is the same: the libraries that hold such devices, `ndis.sys` for
+//! one, pass it down as it is. Any other device could answer it differently, and gets no answer
+//! from here.
 
 use super::*;
 use nt_io_manager::bus_interface::BusInterfaceCatalog;
@@ -28,6 +33,10 @@ const INTERFACE_POINTER_OFFSET: u64 = 0x18;
 struct Row {
     lease_id: u64,
     consumer_instance: usize,
+    /// The device the consumer asked, and its pointers to that device and to the PDO.
+    device_id: u64,
+    device_object: u64,
+    pdo_object: u64,
     binding: HostedDeviceBinding,
     provider: AcceptedPdoProviderAuthority,
     bus_number: u32,
@@ -78,15 +87,21 @@ fn slot_number(address: u32) -> Option<u32> {
     Some(device | (function << 5))
 }
 
+/// The binding of the device `instance` asked about, by the PDO or by the device it drives.
+/// A library's domain holds the devices of the drivers registered with it: both may ask.
 unsafe fn consumer_binding(
-    instance: usize, domain: HostedDomainIdentity, pdo_object: u64, pdo_id: u64,
+    instance: usize, domain: HostedDomainIdentity, device_object: u64, device_id: u64,
 ) -> Option<HostedDeviceBinding> {
     hosted_device_bindings()?.iter().copied().find(|binding| {
         binding.used
-            && binding.projection_instance == instance
-            && binding.projection_domain == domain
-            && binding.pdo_object == pdo_object
-            && binding.pdo_device_id == pdo_id
+            && if binding.projection_instance == instance {
+                binding.projection_domain == domain
+                    && binding.pdo_object == device_object
+                    && binding.pdo_device_id == device_id
+            } else {
+                binding.instance == instance
+                    && (binding.pdo_device_id == device_id || binding.device_id == device_id)
+            }
     })
 }
 
@@ -99,17 +114,18 @@ unsafe fn current_row(
     let row = (*core::ptr::addr_of!(ROWS)).iter().copied()
         .find(|row| row.lease_id == lease_id)
         .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-    let (instance_index, inst, pdo) = authenticated_hosted_pdo(
-        ch, row.binding.pdo_object, reply_cap,
+    let (instance_index, inst, device) = authenticated_hosted_device(
+        ch, row.device_object, reply_cap,
     )?;
     if instance_index != row.consumer_instance
         || instance_domain_identity(inst) != Some(consumer)
-        || pdo.raw() != row.binding.pdo_device_id
-        || consumer_binding(instance_index, consumer, row.binding.pdo_object, pdo.raw())
+        || device.raw() != row.device_id
+        || consumer_binding(instance_index, consumer, row.device_object, row.device_id)
             != Some(row.binding)
         || catalog().provider(io_manager_mut(), consumer, lease_id)? != row.provider.provider()
         || hosted_accepted_pdo_provider_catalog().resolve(
-            hosted_pnp_manager_mut(), hosted_bus_relations(), io_manager_mut(), pdo.raw(),
+            hosted_pnp_manager_mut(), hosted_bus_relations(), io_manager_mut(),
+            row.binding.pdo_device_id,
         ).map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)? != row.provider
     {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
@@ -117,7 +133,7 @@ unsafe fn current_row(
     let state = hosted_device_resource_state_by_device_id(row.binding.device_id)
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     if state.instance != row.binding.instance
-        || state.projection_domain != consumer
+        || state.projection_domain != row.binding.projection_domain
         || state.pdo_object != row.binding.pdo_object
         || state.interface_type != HOSTED_INTERFACE_TYPE_PCIBUS
         || state.bus_number != row.bus_number
@@ -133,20 +149,24 @@ unsafe fn current_row(
 unsafe fn issue(
     ch: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
-    pdo_object: u64,
+    device_object: u64,
     request: BusInterfaceQueryRequest,
 ) -> Result<u64, nt_status::NtStatus> {
-    let (consumer_instance, inst, pdo) = authenticated_hosted_pdo(ch, pdo_object, reply_cap)?;
+    let (consumer_instance, inst, device) =
+        authenticated_hosted_device(ch, device_object, reply_cap)?;
     let consumer = instance_domain_identity(inst).ok_or(nt_status::NtStatus::ACCESS_DENIED)?;
-    let binding = consumer_binding(consumer_instance, consumer, pdo_object, pdo.raw())
+    let binding = consumer_binding(consumer_instance, consumer, device_object, device.raw())
         .ok_or(nt_status::NtStatus::ACCESS_DENIED)?;
+    let pdo_object = io_manager_mut().hosted_device_address_by_identity(
+        consumer, nt_io_manager::DeviceId(binding.pdo_device_id),
+    ).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let provider = hosted_accepted_pdo_provider_catalog().resolve(
-        hosted_pnp_manager_mut(), hosted_bus_relations(), io_manager_mut(), pdo.raw(),
+        hosted_pnp_manager_mut(), hosted_bus_relations(), io_manager_mut(), binding.pdo_device_id,
     ).map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let state = hosted_device_resource_state_by_device_id(binding.device_id)
         .filter(|state| state.instance == binding.instance
-            && state.projection_domain == consumer
-            && state.pdo_object == pdo_object
+            && state.projection_domain == binding.projection_domain
+            && state.pdo_object == binding.pdo_object
             && state.interface_type == HOSTED_INTERFACE_TYPE_PCIBUS)
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let slot_number = slot_number(state.address)
@@ -161,6 +181,9 @@ unsafe fn issue(
     (*core::ptr::addr_of_mut!(ROWS)).push(Row {
         lease_id: reply.lease_id,
         consumer_instance,
+        device_id: device.raw(),
+        device_object,
+        pdo_object,
         binding,
         provider,
         bus_number: state.bus_number,
@@ -368,7 +391,7 @@ pub(crate) fn service(
                     },
                 };
                 if op == VALIDATE {
-                    return (STATUS_SUCCESS, row.binding.pdo_object, row.bus_number as u64);
+                    return (STATUS_SUCCESS, row.pdo_object, row.bus_number as u64);
                 }
                 let data_type = value3 as u16 as u32;
                 let offset = (value3 >> 16) as u16 as u32;

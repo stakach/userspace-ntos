@@ -72,6 +72,17 @@ pub struct DmaAdapterRequest {
     pub dma64: bool,
 }
 
+impl DmaAdapterRequest {
+    /// `MaximumLength` says what the device can move in one transfer, not what the system must
+    /// provide: a driver may give the largest value there is. The adapter then supports what fits
+    /// in its window with one page more for an unaligned start, and the number of map registers
+    /// tells the driver how much that is. `None` when not even one page fits.
+    pub fn within_window(self, window_length: u64) -> Option<Self> {
+        let largest = (window_length / DMA_PAGE_SIZE).checked_sub(1)? * DMA_PAGE_SIZE;
+        (largest != 0).then(|| Self { maximum_length: self.maximum_length.min(largest), ..self })
+    }
+}
+
 pub const NT5_DEVICE_DESCRIPTION_SIZE: usize = 40;
 pub const NT5_DEVICE_DESCRIPTION_MAX_VERSION: u32 = 2;
 const DMA_PAGE_SIZE: u64 = 0x1000;
@@ -1452,6 +1463,22 @@ mod tests {
 
     fn owner() -> DmaOwner {
         DmaOwner::new(1, 100, 10)
+    }
+
+    #[test]
+    fn a_device_without_a_transfer_limit_gets_what_its_window_holds() {
+        let request = |maximum_length| DmaAdapterRequest {
+            scatter_gather: true,
+            maximum_length,
+            dma64: true,
+        };
+        let window = 0x20_0000;
+        let limited = request(u32::MAX as u64).within_window(window).unwrap();
+        assert_eq!(limited, request(window - 0x1000));
+        assert_eq!(maximum_transfer_map_registers(limited.maximum_length) as u64, window / 0x1000);
+        assert_eq!(request(1522).within_window(window), Some(request(1522)));
+        assert_eq!(request(1522).within_window(0x1fff), None);
+        assert_eq!(request(1522).within_window(0), None);
     }
 
     #[test]

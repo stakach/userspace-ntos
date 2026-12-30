@@ -168,7 +168,7 @@ fn hosted_driver_device_route_by_device_id(id: u64) -> Option<(usize, DriverInst
 #[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, provider: &'static str, image_frames: u64 }
 const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2, provider: "fixture", image_frames: 1 };
 #[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisSendComplete, Ndis6(Ndis6Effect) }
-#[derive(Clone, Copy, PartialEq)] enum Ndis6Effect { OidRequestCompletion }
+#[derive(Clone, Copy, PartialEq)] enum Ndis6Effect { OidRequestCompletion, SendCompletion }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
 struct ProviderMarshalState {
@@ -179,6 +179,7 @@ struct ProviderMarshalState {
     ndis_work_item_parent_constructing: bool,
     callback_parent_construction_index: usize,
     ndis6_context: Option<hosted_ndis6::NamedContext>,
+    ndis6_indicated: Option<hosted_ndis6_lists::Indicated>,
     resource_projection_required: bool,
     ndis_packet_copyback_dependent_component_va: u64,
 }
@@ -191,6 +192,7 @@ fn marshal_state() -> ProviderMarshalState {
         ndis_work_item_parent_constructing: false,
         callback_parent_construction_index: usize::MAX,
         ndis6_context: None,
+        ndis6_indicated: None,
         resource_projection_required: true,
         ndis_packet_copyback_dependent_component_va: 0,
     }
@@ -234,6 +236,14 @@ mod hosted_ndis6 {
     impl NamedContext { pub fn withdraw(self) { panic!("unexpected NDIS 6 context"); } }
     pub fn oid_request_completes(_: usize, _: usize, _: u64) { panic!("unexpected OID completion"); }
 }
+mod hosted_ndis6_lists {
+    #[derive(Clone, Copy)] pub struct Indicated;
+    impl Indicated { pub fn end(self) { panic!("unexpected indication"); } }
+    pub fn send_completes(_: super::nt_ndis_miniport::Miniport, _: super::DriverInstance, _: u64, _: u64) {
+        panic!("unexpected send completion");
+    }
+}
+mod nt_ndis_miniport { pub struct Miniport { pub ndis: usize, pub driver: usize } }
 mod hosted_dxg_registration { pub mod vidpn {
     pub fn retain_uncertain_method(_: &super::super::ProviderMarshalState) { panic!("unexpected VidPn state"); }
 }}

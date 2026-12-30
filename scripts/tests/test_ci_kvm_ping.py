@@ -4,9 +4,11 @@ import unittest
 from pathlib import Path
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
-from scripts.ci_kvm_visual_proof import GATEWAY_ADDRESS, LOOPBACK_ADDRESS, contains_ping
+from scripts.ci_kvm_visual_proof import (
+    GATEWAY_ADDRESS, LOOPBACK_ADDRESS, SECOND_GATEWAY_ADDRESS, contains_ping)
 
-PROFILES = {"loopback-ping": LOOPBACK_ADDRESS, "gateway-ping": GATEWAY_ADDRESS}
+PROFILES = {"loopback-ping": LOOPBACK_ADDRESS, "gateway-ping": GATEWAY_ADDRESS,
+            "second-card": SECOND_GATEWAY_ADDRESS}
 
 
 def reply(address):
@@ -61,6 +63,17 @@ class PingTests(unittest.TestCase):
             self.assertEqual(steps[-1]["name"], profile)
             self.assertEqual(steps[-1]["actions"], [{"type": f"ping {address}\n"}])
             self.assertGreater(steps[-1]["wait_seconds"], steps[-1]["readiness_poll_seconds"])
+
+    def test_the_second_card_asks_for_its_own_address(self):
+        """KVM 52801500326: while neither card has an address, the guest sends the DHCP requests
+        of both through the first, so the second got an address of the wrong network."""
+        path = Path(__file__).resolve().parents[1] / script("second-card")
+        typed = [action["type"] for step in json.loads(path.read_text())["steps"]
+                 for action in step["actions"] if "type" in action]
+        asked = ['ipconfig /release "Network Connection 2"\n',
+                 'ipconfig /renew "Network Connection 2"\n']
+        self.assertEqual([text for text in typed if text in asked], asked)
+        self.assertLess(typed.index(asked[1]), typed.index("ping 10.0.3.2\n"))
 
     def test_the_workflow_offers_the_profiles(self):
         workflow = (Path(__file__).resolve().parents[2]

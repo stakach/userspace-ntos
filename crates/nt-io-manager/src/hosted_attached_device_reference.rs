@@ -47,18 +47,7 @@ impl<P> IoManager<P> {
             .hosted_device_pointer_registration(domain, device_object)
             .ok_or(NtStatus::INVALID_PARAMETER)?
             .device_id();
-        let found = match position {
-            HostedStackPosition::Top => Some(self.top_of_device_stack(input)?),
-            HostedStackPosition::Lower => self.lower_device(input),
-            HostedStackPosition::Base => {
-                let mut base = input;
-                while let Some(lower) = self.lower_device(base) {
-                    base = lower;
-                }
-                Some(base)
-            }
-        };
-        let Some(found) = found else { return Ok(None) };
+        let Some(found) = self.stack_device(input, position)? else { return Ok(None) };
         let address = self
             .hosted_device_address_by_identity(domain, found)
             .ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
@@ -68,6 +57,41 @@ impl<P> IoManager<P> {
             .ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
         self.reference_hosted_device_pointer(registration)?;
         Ok(Some(address))
+    }
+
+    /// The device at `position` in the stack `device` is in; none below the lowest.
+    pub fn stack_device(
+        &self,
+        device: DeviceId,
+        position: HostedStackPosition,
+    ) -> Result<Option<DeviceId>, NtStatus> {
+        Ok(match position {
+            HostedStackPosition::Top => Some(self.top_of_device_stack(device)?),
+            HostedStackPosition::Lower => self.lower_device(device),
+            HostedStackPosition::Base => {
+                let mut base = device;
+                while let Some(lower) = self.lower_device(base) {
+                    base = lower;
+                }
+                Some(base)
+            }
+        })
+    }
+
+    /// Whether `accepts` holds for a device of the stack `device` is in.
+    pub fn any_device_in_stack(
+        &self,
+        device: DeviceId,
+        accepts: impl Fn(DeviceId) -> bool,
+    ) -> bool {
+        let mut next = self.top_of_device_stack(device).ok();
+        while let Some(current) = next {
+            if accepts(current) {
+                return true;
+            }
+            next = self.lower_device(current);
+        }
+        false
     }
 
     fn lower_device(&self, device: DeviceId) -> Option<DeviceId> {
@@ -132,7 +156,13 @@ mod tests {
         });
         assert_eq!(find(&mut io, domain, 0x1000, Lower), Ok(None), "nothing is below");
         assert_eq!(find(&mut io, domain, 0x1000, Base), Ok(Some(0x1000)));
+        assert!(!io.any_device_in_stack(devices[0], |device| device == devices[1]));
         io.attach_device_to_stack(devices[1], devices[0]).unwrap();
+        for member in [devices[0], devices[1]] {
+            assert!(io.any_device_in_stack(member, |device| device == devices[0]));
+            assert!(io.any_device_in_stack(member, |device| device == devices[1]));
+            assert!(!io.any_device_in_stack(member, |device| device == devices[2]));
+        }
         io.attach_device_to_stack(devices[2], devices[1]).unwrap();
         assert_eq!(find(&mut io, domain, 0x3000, Lower), Ok(Some(0x2000)));
         assert_eq!(find(&mut io, domain, 0x3000, Base), Ok(Some(0x1000)));

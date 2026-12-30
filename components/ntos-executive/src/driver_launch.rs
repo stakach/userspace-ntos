@@ -68,6 +68,14 @@ mod hosted_dxg_registration;
 mod hosted_ndis_send_shadow;
 #[path = "hosted_ndis6.rs"]
 mod hosted_ndis6;
+#[path = "hosted_ndis6_lists.rs"]
+mod hosted_ndis6_lists;
+#[path = "hosted_packet_dma.rs"]
+mod hosted_packet_dma;
+#[path = "hosted_driver_provider_callback.rs"]
+mod hosted_driver_provider_callback;
+#[path = "hosted_driver_receive.rs"]
+mod hosted_driver_receive;
 #[path = "hosted_provider_call_frame.rs"]
 mod hosted_provider_call_frame;
 use hosted_provider_call_frame::ProviderCallFrame;
@@ -656,6 +664,13 @@ mod hosted_reverse_class_alias;
 mod hosted_reverse_class_projection;
 #[path = "hosted_upper_filter_add_device.rs"]
 mod hosted_upper_filter_add_device;
+#[path = "hosted_stack_device_copy.rs"]
+mod hosted_stack_device_copy;
+#[path = "hosted_driver_ndis_device.rs"]
+mod hosted_driver_ndis_device;
+#[path = "hosted_pnp_provider.rs"]
+mod hosted_pnp_provider;
+pub(crate) use hosted_pnp_provider::pnp_library_busy;
 pub(crate) use hosted_upper_filter_add_device::{
     upper_filter_busy, UpperFilterAttachContinuation, UpperFilterAttachProgress,
 };
@@ -7087,6 +7102,10 @@ const HOSTED_DEVICE_OP_START_NEXT_PACKET: u64 = 25;
 const HOSTED_DEVICE_OP_START_NEXT_PACKET_CALLBACK_RETURNED: u64 = 26;
 const HOSTED_DEVICE_OP_REGISTER_DRIVER_REINIT: u64 = 27;
 const HOSTED_DEVICE_OP_CLAIM_DRIVER_OBJECT: u64 = 42;
+/// Name a device of a stack the driver has a device in on the argument page.
+const HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE: u64 = 47;
+/// Accept the driver's own copy of such a device.
+const HOSTED_DEVICE_OP_BIND_STACK_DEVICE: u64 = 48;
 /// CREATE with the new device's security staged on the argument page.
 const HOSTED_DEVICE_OP_CREATE_SECURE: u64 = 43;
 const HOSTED_DEVICE_OP_REGISTER_BOOT_DRIVER_REINIT: u64 = 39;
@@ -10915,6 +10934,15 @@ unsafe fn s_iof_call_driver_with_entry(device: u64, irp: u64, entry: &mut Forwar
                         Err(status) => entry.refuse(status),
                     };
                 }
+                if major == IRP_MJ_PNP
+                    && forwarded_minor == nt_pnp_abi::IRP_MN_QUERY_INTERFACE as u64
+                {
+                    if let Some(status) = hosted_bus_interface::try_query_interface(
+                        device, irp, next, previous_location,
+                    ) {
+                        return status;
+                    }
+                }
                 if is_lower_pnp_control(major, next) {
                     if let Ok(status) =
                         forward_hosted_lower_control(device, irp, next, previous_location)
@@ -12256,8 +12284,8 @@ unsafe fn publish_hosted_dma_window(
     instance_index: usize,
     window: nt_compat_exports::memory::PhysicalMapping,
 ) -> bool {
-    let storage = hosted_completion_storage_instance(instance_index);
-    let Some(win) = ExecVaWindow::try_for_instance(storage) else { return false; };
+    // The table is in the driver's own pages, also when a library completes its requests.
+    let Some(win) = ExecVaWindow::try_for_instance(instance_index) else { return false; };
     let header = win.data_va + FSD_DATA_PHYSICAL_MAP_OFF;
     if read_volatile(header as *const u64) != FSD_DATA_PHYSICAL_MAP_MAGIC { return false; }
     let count_cell = &*((header + 8) as *const AtomicU32);
@@ -13354,6 +13382,22 @@ extern "win64" fn s_dma_allocate_common_buffer(
             let Some(candidate_logical) = metadata.grant_logical.checked_add(aligned) else {
                 return 0;
             };
+            // The driver's own records come first: a miniport that takes a buffer for each of its
+            // receive descriptors would otherwise ask the root about every one it already has.
+            let known = {
+                let _allocation_guard = HostedDmaAllocationGuard::acquire();
+                dma_allocation_range_overlaps(
+                    FSD_SHARED_VADDR,
+                    metadata.adapter_id,
+                    metadata.grant_logical,
+                    aligned,
+                    requested,
+                )
+            };
+            if let Some(next_offset) = known {
+                offset = next_offset;
+                continue;
+            }
             match dma_root_conflict_next(adapter, candidate_logical, requested) {
                 Ok(Some(next_logical)) => {
                     let Some(next_offset) = next_logical.checked_sub(metadata.grant_logical) else {
@@ -16500,6 +16544,7 @@ unsafe fn hosted_irq_lane_context() -> Option<(
 
 unsafe fn hosted_irq_lane_publish_context(
     arena_va: u64,
+    processor: u32,
     identity: nt_hosted_runtime::HostedIrqLaneIdentity,
     transaction: nt_hosted_runtime::HostedIrqTransaction,
     depth: u8,
@@ -16510,12 +16555,13 @@ unsafe fn hosted_irq_lane_publish_context(
     // A DPC or ISR runs in its processor's idle thread, and drivers read that from the block
     // themselves. Zero would pass for the owner of every free lock.
     let current_thread = crate::ps_bootstrap::idle_projection()
-        .and_then(|idle| idle.thread_body(u32::from(HOSTED_IRQ_LANE_PROCESSOR)))
+        .and_then(|idle| idle.thread_body(processor))
         .unwrap_or_else(|| hosted_irq_lane_protocol_fault(sequence));
     write_volatile(
         (kpcr + nt_hosted_runtime::KPCR_CURRENT_THREAD) as *mut u64,
         current_thread,
     );
+    write_volatile((kpcr + nt_hosted_runtime::KPCR_PROCESSOR_NUMBER) as *mut u32, processor);
     write_volatile(
         (kpcr + HOSTED_IRQ_LANE_KPCR_ARENA_OFFSET) as *mut u64,
         arena_va,
@@ -16732,6 +16778,7 @@ unsafe fn hosted_irq_lane_execute_dispatch(
         .unwrap_or_else(|_| hosted_irq_lane_protocol_fault(sequence));
     hosted_irq_lane_publish_context(
         arena_va,
+        arena.control.worker_processor(),
         identity,
         transaction_state,
         token.depth,
@@ -16770,6 +16817,7 @@ unsafe fn hosted_irq_lane_execute_dispatch(
     {
         hosted_irq_lane_publish_context(
             arena_va,
+            arena.control.worker_processor(),
             parent_identity,
             parent_transaction,
             parent_depth,
@@ -18463,6 +18511,7 @@ extern "win64" fn s_ke_query_system_time(out: u64) {
 
 const KDPC_TYPE_OFFSET: u64 = 0;
 const KDPC_IMPORTANCE_OFFSET: u64 = 1;
+const KDPC_NUMBER_OFFSET: u64 = 2;
 const KDPC_OBJECT_TYPE: u8 = 19;
 const KDPC_THREADED_OBJECT_TYPE: u8 = 24;
 const KDPC_DEFERRED_ROUTINE_OFFSET: u64 = 0x18;
@@ -22626,6 +22675,8 @@ struct ProviderMarshalState {
     ndis_packet_free_on_success: bool,
     ndis_packet_free_dependent_component_va: u64,
     ndis6_context: Option<hosted_ndis6::NamedContext>,
+    /// The frames `ndis.sys` has until the call returns.
+    ndis6_indicated: Option<hosted_ndis6_lists::Indicated>,
 }
 
 impl ProviderMarshalState {
@@ -22704,6 +22755,7 @@ impl ProviderMarshalState {
             ndis_packet_free_on_success: false,
             ndis_packet_free_dependent_component_va: 0,
             ndis6_context: None,
+            ndis6_indicated: None,
         }
     }
 }
@@ -25597,6 +25649,9 @@ unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalS
     if let Some(context) = state.ndis6_context {
         context.withdraw();
     }
+    if let Some(indicated) = state.ndis6_indicated {
+        indicated.end();
+    }
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(
             state.miniport_interrupt_construction_index,
@@ -28343,13 +28398,12 @@ unsafe fn complete_provider_ndis_device_properties(
     while index < state.ndis_device_property_output_count {
         let output = state.ndis_device_property_outputs[index];
         let provider_value = read_unaligned(output.provider_exec_va as *const u64);
+        // The driver turns the device's identity into its own pointer: `hosted_driver_ndis_device`.
         let value = match output.kind {
-            NDIS_DEVICE_PROPERTY_PDO => binding.map(|slot| slot.pdo_object).unwrap_or(0),
-            NDIS_DEVICE_PROPERTY_FDO => binding
-                .map(|slot| slot.device_object)
-                .filter(|value| *value != 0)
-                .unwrap_or(0),
-            NDIS_DEVICE_PROPERTY_NEXT => binding.map(|slot| slot.pdo_object).unwrap_or(0),
+            NDIS_DEVICE_PROPERTY_PDO | NDIS_DEVICE_PROPERTY_NEXT => {
+                binding.map_or(0, |slot| slot.pdo_device_id)
+            }
+            NDIS_DEVICE_PROPERTY_FDO => binding.map_or(0, |slot| slot.device_id),
             NDIS_DEVICE_PROPERTY_ALLOCATED_RESOURCES
             | NDIS_DEVICE_PROPERTY_TRANSLATED_RESOURCES => 0,
             _ => 0,
@@ -33842,7 +33896,14 @@ unsafe fn complete_provider_export_side_effects(
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::InterruptDeregistration) =>
             hosted_ndis6::interrupt_deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
-        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion) => Ok(()),
+        HostedProviderExportSideEffect::Ndis6(Ndis6Effect::ReceiveIndication) => {
+            if let Some(indicated) = state.ndis6_indicated {
+                indicated.end();
+            }
+            Ok(())
+        }
+        HostedProviderExportSideEffect::Ndis6(
+            Ndis6Effect::OidRequestCompletion | Ndis6Effect::SendCompletion) => Ok(()),
     }
 }
 
@@ -35393,6 +35454,19 @@ impl PreparedProviderExport {
             hosted_ndis6::oid_request_completes(
                 self.tail.singleton.instance,
                 self.tail.dependent_index,
+                self.tail.original_args[1],
+            );
+        }
+        if self.tail.policy.side_effect
+            == HostedProviderExportSideEffect::Ndis6(Ndis6Effect::SendCompletion)
+        {
+            hosted_ndis6_lists::send_completes(
+                nt_ndis_miniport::Miniport {
+                    ndis: self.tail.singleton.instance,
+                    driver: self.tail.dependent_index,
+                },
+                self.tail.dependent_inst,
+                self.tail.original_args[0],
                 self.tail.original_args[1],
             );
         }
@@ -37512,6 +37586,7 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     reply_cap: u64,
     callback_cookie: u64,
     frame: u64,
+    last_attempt: bool,
 ) -> Option<u64> {
     let Some((provider_instance, inst)) = hosted_provider_call_instance(provider_channel.shared_va)
     else {
@@ -37523,7 +37598,7 @@ pub(crate) unsafe fn service_hosted_provider_callback(
     };
     let source = hosted_provider_call_source(provider_channel, provider_instance);
     service_hosted_provider_callback_explicit(
-        provider_channel, reply_cap, callback_cookie, frame.arguments, source)
+        provider_channel, reply_cap, callback_cookie, frame.arguments, source, last_attempt)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
@@ -37532,6 +37607,7 @@ unsafe fn service_hosted_provider_callback_explicit(
     callback_cookie: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
     marshal_window_source: HostedProviderMarshalWindowSource,
+    last_attempt: bool,
 ) -> Option<u64> {
     use component_scheduler::service_continuation::CallbackQuarantineSlot;
     let caller = match crate::provider_registry_caller::resolve(provider_channel) {
@@ -37555,6 +37631,7 @@ unsafe fn service_hosted_provider_callback_explicit(
         marshal_window_source,
         &mut dispatch,
         true,
+        last_attempt,
     );
     let pending = match service {
         provider_callback_continuation::CallbackService::Replied(value) => return Some(value),
@@ -37619,7 +37696,7 @@ unsafe fn service_hosted_provider_callback_with_dispatch(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
 ) -> u64 {
     match service_hosted_provider_callback_service(
-        provider_channel, callback_cookie, args, marshal_window_source, dispatch, false,
+        provider_channel, callback_cookie, args, marshal_window_source, dispatch, false, true,
     ) {
         provider_callback_continuation::CallbackService::Replied(value) => value,
         // Keep mode is off, so no dispatch can be kept.
@@ -37655,6 +37732,7 @@ unsafe fn service_hosted_provider_callback_service(
     marshal_window_source: HostedProviderMarshalWindowSource,
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     keeps: bool,
+    last_attempt: bool,
 ) -> provider_callback_continuation::CallbackService {
     use provider_callback_continuation::CallbackService;
     let hosted_provider_callback_failure =
@@ -37718,7 +37796,12 @@ unsafe fn service_hosted_provider_callback_service(
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
     if keeps && !component_target_free(record.dependent_instance) {
+        if !last_attempt {
+            return CallbackService::Replied(hosted_driver_provider_callback::BUSY);
+        }
         trace_provider_callback_busy(record);
+        hosted_ndis6::undelivered(record, marshal_window_source, provider_inst, arg0, arg1,
+            nt_status::NtStatus::DEVICE_BUSY.raw());
         return hosted_provider_callback_failure(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     record_provider_protocol_receive_request(record);
@@ -40232,9 +40315,14 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
                 }
             }
             unsafe {
-                if let Some(plan) =
+                if let Some(mut plan) =
                     lookup_hosted_provider_singleton_export_plan(request.dll, request.name)
                 {
+                    if let Some(gate) = hosted_driver_receive::gate(request.dll, request.name)
+                        .or_else(|| hosted_driver_ndis_device::gate(request.dll, request.name))
+                    {
+                        plan.export_call_gate = gate;
+                    }
                     let Some(writer) = self.thunks.as_mut() else {
                         log_provider_domain_export_thunk_missing(request.dll, request.name, plan);
                         return None;
@@ -41052,10 +41140,12 @@ unsafe fn component_call_ipc_buffer() -> u64 {
         .unwrap_or(crate::IPCBUF_VADDR)
 }
 
-core::arch::global_asm!(
+/// The entry a generated provider-import thunk jumps to, for the given body.
+macro_rules! provider_export_gate {
+    ($gate:literal, $body:literal) => { core::arch::global_asm!(
     ".text",
-    ".globl hosted_provider_export_gate",
-    "hosted_provider_export_gate:",
+    concat!(".globl ", $gate),
+    concat!($gate, ":"),
     // Entry from a generated provider-import thunk:
     //   rax = provider export RVA, r10 = publication cookie
     //   r11 -> { provider domain id, provider domain cookie, gate VA }
@@ -41071,10 +41161,14 @@ core::arch::global_asm!(
     "mov rdx, r10",
     "mov r8, [r11]",
     "mov r9, [r11 + 8]",
-    "call s_hosted_provider_export_gate_body",
+    concat!("call ", $body),
     "add rsp, 0x58",
     "ret",
-);
+    ); };
+}
+pub(crate) use provider_export_gate;
+
+provider_export_gate!("hosted_provider_export_gate", "s_hosted_provider_export_gate_body");
 
 extern "win64" {
     fn hosted_provider_export_gate();
@@ -41149,46 +41243,61 @@ extern "win64" fn s_hosted_provider_export_gate_body(
 ) -> u64 {
     unsafe {
         let arguments = capture_hosted_provider_arguments(arg0, arg1, arg2, arg3, caller_rsp);
-        if let Some((_, _, _, _, grant)) = hosted_irq_lane_context() {
-            if provider_domain_id == 0
-                || provider_domain_cookie == 0
-                || provider_publication_cookie == 0
-            {
-                hosted_irq_lane_protocol_fault(provider_export_rva);
-            }
-            let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
-                kind: nt_hosted_runtime::HostedIrqServiceKind::ProviderImport,
-                service_id: provider_export_rva,
-                target_domain_id: provider_domain_id,
-                target_domain_cookie: provider_domain_cookie,
-                authority_cookie: provider_publication_cookie,
-                grant,
-                argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
-                arguments,
-            });
-            if result.faulted
-                || result.status != STATUS_SUCCESS
-                || result.value_count != 1
-            {
-                hosted_irq_lane_protocol_fault(provider_export_rva);
-            }
-            return result.values[0];
-        }
-        let frame = ProviderCallFrame { arguments, caller_rsp };
-        let (_label, mut result, _, _, _) = call_on4(
-            (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
-            provider_export_rva,
-            provider_publication_cookie,
-            core::ptr::addr_of!(frame) as u64,
-            0,
-        );
-        while result == FSD_DISPATCH_LABEL {
-            component_dispatch_provider_callback_wait_request();
-            let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
-            result = next;
-        }
-        result
+        call_hosted_provider_export(
+            provider_export_rva, provider_publication_cookie, provider_domain_id,
+            provider_domain_cookie, arguments, caller_rsp,
+        )
     }
+}
+
+/// Have the provider's domain run an export for the driver code at `caller_rsp`.
+unsafe fn call_hosted_provider_export(
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    provider_domain_id: u64,
+    provider_domain_cookie: u64,
+    arguments: [u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    caller_rsp: u64,
+) -> u64 {
+    if let Some((_, _, _, _, grant)) = hosted_irq_lane_context() {
+        if provider_domain_id == 0
+            || provider_domain_cookie == 0
+            || provider_publication_cookie == 0
+        {
+            hosted_irq_lane_protocol_fault(provider_export_rva);
+        }
+        let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+            kind: nt_hosted_runtime::HostedIrqServiceKind::ProviderImport,
+            service_id: provider_export_rva,
+            target_domain_id: provider_domain_id,
+            target_domain_cookie: provider_domain_cookie,
+            authority_cookie: provider_publication_cookie,
+            grant,
+            argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
+            arguments,
+        });
+        if result.faulted
+            || result.status != STATUS_SUCCESS
+            || result.value_count != 1
+        {
+            hosted_irq_lane_protocol_fault(provider_export_rva);
+        }
+        return result.values[0];
+    }
+    let frame = ProviderCallFrame { arguments, caller_rsp };
+    let (_label, mut result, _, _, _) = call_on4(
+        (FSD_SERVICE_PROVIDER_EXPORT_LABEL << 12) | 4,
+        provider_export_rva,
+        provider_publication_cookie,
+        core::ptr::addr_of!(frame) as u64,
+        0,
+    );
+    while result == FSD_DISPATCH_LABEL {
+        component_dispatch_provider_callback_wait_request();
+        let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
+        result = next;
+    }
+    result
 }
 
 #[no_mangle]
@@ -41231,19 +41340,7 @@ extern "win64" fn s_hosted_provider_callback_gate_body(
             return result.values[0];
         }
         let frame = ProviderCallFrame { arguments, caller_rsp };
-        let (_label, mut result, _, _, _) = call_on4(
-            (FSD_SERVICE_PROVIDER_CALLBACK_LABEL << 12) | 4,
-            callback_cookie,
-            core::ptr::addr_of!(frame) as u64,
-            0,
-            0,
-        );
-        while result == FSD_DISPATCH_LABEL {
-            component_dispatch_provider_callback_wait_request();
-            let (_label, next, _, _, _) = call_on(FSD_DISPATCH_LABEL << 12);
-            result = next;
-        }
-        result
+        hosted_driver_provider_callback::call(callback_cookie, &frame)
     }
 }
 
@@ -54566,12 +54663,11 @@ pub(crate) fn driver_id_by_name(path: &str) -> Option<u64> {
 
 pub(crate) fn loaded_driver_pnp_start_context(path: &str) -> Option<(u64, bool)> {
     let driver_id = driver_id_by_name(path)?;
-    let (_, inst) = instance_by_driver_id(driver_id)?;
+    let (index, inst) = instance_by_driver_id(driver_id)?;
     // A successfully loaded PnP driver is eligible for its first AddDevice before it has a
     // committed device stack. `inst.ready` remains false until that stack is published and only
     // gates ordinary device dispatch, not PnP capability discovery.
-    let supports_add_device =
-        inst.add_device != 0 || hosted_driver_video_port_initialized(driver_id);
+    let supports_add_device = unsafe { hosted_pnp_provider::accepts_devices(index, &inst) };
     Some((driver_id, supports_add_device))
 }
 
@@ -55571,6 +55667,8 @@ struct HostedIrqLaneRuntime {
     tcb: u64,
     tcb_resumed: bool,
     sched_context: u64,
+    /// The processor that `sched_context` is configured for.
+    processor: u8,
     raw_cnode: u64,
     cnode: u64,
     cspace_pml4: bool,
@@ -55617,6 +55715,7 @@ impl HostedIrqLaneRuntime {
             tcb: 0,
             tcb_resumed: false,
             sched_context: 0,
+            processor: HOSTED_IRQ_LANE_PROCESSOR,
             raw_cnode: 0,
             cnode: 0,
             cspace_pml4: false,
@@ -61744,9 +61843,32 @@ unsafe fn release_hosted_irq_lane_mechanism(lane: &mut HostedIrqLaneRuntime) -> 
     failures
 }
 
-/// The processor whose SchedControl configures every IRQ lane's scheduling context, so the
-/// processor each DPC and ISR runs on.
+/// The processor that every ISR, and each DPC without a target processor of its own, runs on. Its
+/// SchedControl configures the scheduling context of a new IRQ lane.
 pub(crate) const HOSTED_IRQ_LANE_PROCESSOR: u8 = 0;
+
+/// Let a lane run the dispatches of the caller's new transaction on `processor`.
+unsafe fn place_hosted_irq_lane(
+    arena: &nt_hosted_runtime::HostedIrqArena,
+    identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    transaction: nt_hosted_runtime::HostedIrqTransaction,
+    processor: u8,
+) -> Result<(), nt_status::NtStatus> {
+    let lane = hosted_irq_lanes_mut()
+        .iter_mut()
+        .find(|lane| lane.identity == identity && lane.state == HostedIrqLaneState::Ready)
+        .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
+    arena
+        .control
+        .root_place_transaction(identity, transaction, processor)
+        .map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+    if lane.processor != processor {
+        crate::thread_sched_context::move_sched_context(lane.sched_context, processor)
+            .map_err(|_| nt_status::NtStatus::UNSUCCESSFUL)?;
+        lane.processor = processor;
+    }
+    Ok(())
+}
 
 unsafe fn attach_hosted_irq_lane_sched_context(lane: &mut HostedIrqLaneRuntime) -> Result<(), u64> {
     let Some(sc) = try_alloc_slot() else {
@@ -64648,6 +64770,8 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_REFERENCE_BY_POINTER
             | HOSTED_DEVICE_OP_DEREFERENCE_POINTER
             | HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE
+            | HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE
+            | HOSTED_DEVICE_OP_BIND_STACK_DEVICE
             | HOSTED_DEVICE_OP_ATTACH_SAFE
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
@@ -64785,6 +64909,12 @@ pub(crate) fn service_hosted_device(
             return (status.raw(), 0, 0, 0);
         }
     }
+    if op == HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE || op == HOSTED_DEVICE_OP_BIND_STACK_DEVICE {
+        let status = unsafe {
+            hosted_stack_device_copy::service(ch, op, pdo_object, arg2, arg3, active_reply_cap)
+        };
+        return (status, 0, 0, 0);
+    }
     if op == HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE {
         let position = nt_io_manager::HostedStackPosition::from_raw(arg2);
         let Some(position) = position.filter(|_| arg3 == 0) else {
@@ -64792,7 +64922,7 @@ pub(crate) fn service_hosted_device(
                 STATUS_INVALID_PARAMETER as u32, b"reserved-arguments");
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
         };
-        let (_, inst, _) = match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
+        let (_, inst, device) = match authenticated_hosted_device(ch, pdo_object, active_reply_cap) {
             Ok(identity) => identity,
             Err(status) => {
                 trace_hosted_pointer_service(op, pdo_object, None, None,
@@ -64805,6 +64935,12 @@ pub(crate) fn service_hosted_device(
             cookie: inst.hosted_domain_cookie,
         };
         let input = io_manager_mut().hosted_device_pointer_registration(domain, pdo_object);
+        // Another driver's device that this one has no copy of yet: name it, so that it makes one.
+        if let Ok(Some(found)) = io_manager_mut().stack_device(device, position) {
+            if io_manager_mut().hosted_device_address_by_identity(domain, found).is_none() {
+                return (STATUS_OBJECT_NAME_NOT_FOUND, 0, found.raw(), 0);
+            }
+        }
         return match io_manager_mut().reference_hosted_stack_device(domain, pdo_object, position) {
             Ok(None) => (STATUS_SUCCESS, 0, 0, 0),
             Ok(Some(top)) => {
@@ -71029,11 +71165,9 @@ pub(crate) fn service_hosted_driver_dma_adapter(
         Ok(window) => window,
         Err(status) => return (status.raw(), 0, 0, 0),
     };
-    if description.maximum_length as u64 > window.dma_len {
+    let Some(request) = description.adapter_request().within_window(window.dma_len) else {
         return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-    }
-
-    let request = description.adapter_request();
+    };
     let adapter = match unsafe {
         hosted_dma_manager_mut().request_adapter(hosted_dma_owner(binding), request)
     } {
@@ -78655,7 +78789,7 @@ pub(crate) unsafe fn filter_hosted_device_resource_requirements(
     if extent != resource_requirements.len() {
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
-    if hosted_filter_resource_admission_pending() {
+    if hosted_filter_resource_admission_pending() || pnp_library_busy(device_id) {
         return Ok(HostedFilterRequirementsOutcome::AdmissionPending);
     }
     let binding = hosted_device_binding_by_device_id(device_id)

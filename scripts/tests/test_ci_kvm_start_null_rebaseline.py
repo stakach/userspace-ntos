@@ -64,10 +64,10 @@ def second_repaint(root, frames, *, pointer):
 class StartNullRebaselineTests(unittest.TestCase):
     def replay(self, root, *, fresh=False, foreign=False, stale=False,
                unstable=False, expire=False, repaint_again=False,
-               clock_scale=1.0):
+               clock_scale=1.0, step_name="start-menu"):
         target = (28, 743)
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
-                               "steps": [{"name": "start-menu", "actions": [
+                               "steps": [{"name": step_name, "actions": [
                                    {"verified_click": list(target)}],
                                    "wait_seconds": 60}]})
         frames = recorded_frames(root)
@@ -153,6 +153,17 @@ class StartNullRebaselineTests(unittest.TestCase):
                     "-rebaseline-1-aim-" in entry["file"]]
             self.assertEqual(len(aims), 2)
             self.assertTrue(all(entry["position"] == [28, 743] for entry in aims))
+
+    def test_a_window_over_the_first_desktop_picture_reacquires_neutral(self):
+        """KVM 52801500326: a first-run console opened after the neutral picture of the first
+        step, and the arrow lay on its target for 30 seconds without being measured."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, _frames, inputs, captures, _clock = self.replay(
+                root, fresh=True, step_name="desktop-pointer")
+            self.assertTrue(runner._verified_click(step, target))
+            self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
+            self.assertIn("-rebaseline-1-neutral.ppm", " ".join(captures))
 
     def test_a_second_repaint_reacquires_neutral_again(self):
         """KVM 51582434192: the console was drawn just after the first fresh neutral."""

@@ -118,6 +118,17 @@ pub fn complete_list(
     copy(miniport, at(from, STATUS)?, ndis, at(list, STATUS)?, 4)
 }
 
+/// Give `list` a status its miniport never saw.
+pub fn fail_list(ndis: &impl Domain, list: u64, status: i32) -> Result<(), Refusal> {
+    put(ndis, at(list, STATUS)?, &status.to_le_bytes())
+}
+
+/// The most an MDL over `length` bytes needs, wherever they start in their page.
+pub const fn mdl_bytes(length: u32) -> u64 {
+    let pages = (length as u64 + 0xFFF).div_ceil(0x1000);
+    MDL_BYTES + 8 * if pages == 0 { 1 } else { pages }
+}
+
 /// Copy the used data of `buffer`, from its current MDL on, to `to`.
 fn gather(
     source: &impl Domain,

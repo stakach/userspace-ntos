@@ -25,16 +25,24 @@ const CALL_ARGUMENTS: usize = 5;
 
 /// One driver's memory, and the windows of the call that is being served.
 #[derive(Clone, Copy)]
-struct Memory {
-    instance: usize,
-    inst: DriverInstance,
-    windows: [Option<HostedProviderMarshalWindow>; 2],
+pub(super) struct Memory {
+    pub instance: usize,
+    pub inst: DriverInstance,
+    pub windows: [Option<HostedProviderMarshalWindow>; 2],
+    /// The DMA window of the driver's card, for frames.
+    pub card: Option<HostedProviderMarshalWindow>,
 }
 
 impl Memory {
+    /// Only what the driver has between calls.
+    pub(super) fn of(instance: usize, inst: DriverInstance) -> Self {
+        Self { instance, inst, windows: [None; 2], card: None }
+    }
+
     fn at(&self, address: u64, bytes: u64) -> Option<u64> {
         self.windows
             .iter()
+            .chain(core::iter::once(&self.card))
             .flatten()
             .find_map(|window| window.component_to_exec(address, bytes))
             .or_else(|| component_to_exec_va_for_instance(self.instance, self.inst, address, bytes))
@@ -57,13 +65,13 @@ impl Domain for Memory {
     }
 }
 
-fn status(refusal: Refusal) -> i32 {
+pub(super) fn status(refusal: Refusal) -> i32 {
     refusal.status()
 }
 
 static mut CONTEXTS: Contexts = Contexts::new();
 
-unsafe fn contexts() -> &'static mut Contexts {
+pub(super) unsafe fn contexts() -> &'static mut Contexts {
     &mut *core::ptr::addr_of_mut!(CONTEXTS)
 }
 
@@ -74,24 +82,25 @@ pub(super) struct NamedContext {
     kind: ContextKind,
     value: u64,
     device: u64,
+    adapter: u64,
     /// This call named it, so the call's failure takes it back.
     new: bool,
 }
 
 impl NamedContext {
     unsafe fn of_current_device(
-        miniport: Miniport, kind: ContextKind, value: u64,
+        miniport: Miniport, kind: ContextKind, value: u64, adapter: u64,
     ) -> Result<Self, i32> {
         let device = current_hosted_device_dispatch_binding(miniport.driver)
             .ok_or(STATUS_INVALID_DEVICE_REQUEST)?
             .device_id;
-        Ok(Self { miniport, kind, value, device, new: false })
+        Ok(Self { miniport, kind, value, device, adapter, new: false })
     }
 
     unsafe fn name(mut self) -> Result<Self, i32> {
         let _durable = crate::allocator::enter_durable();
         self.new = contexts()
-            .name(self.miniport, self.kind, self.value, self.device)
+            .name(self.miniport, self.kind, self.value, self.device, self.adapter)
             .map_err(status)?;
         Ok(self)
     }
@@ -171,12 +180,9 @@ pub(super) unsafe fn prepare_argument(
     let address = args[index];
     let miniport = Miniport { ndis: ndis_instance, driver: driver_instance };
     let driver =
-        Memory { instance: driver_instance, inst: driver_inst, windows: state.source_windows };
-    let ndis = Memory {
-        instance: ndis_instance,
-        inst: instance(ndis_instance).ok_or(STATUS_DEVICE_NOT_READY)?,
-        windows: [Some(window), None],
-    };
+        Memory { windows: state.source_windows, ..Memory::of(driver_instance, driver_inst) };
+    let ndis_inst = instance(ndis_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
+    let ndis = Memory { windows: [Some(window), None], ..Memory::of(ndis_instance, ndis_inst) };
     let shape = match argument {
         Ndis6Argument::DriverCharacteristics => &Shape::DRIVER,
         Ndis6Argument::AdapterAttributes => adapter_attributes(&driver, address).map_err(status)?,
@@ -189,6 +195,18 @@ pub(super) unsafe fn prepare_argument(
                 .find(|lent| lent.miniport == miniport && lent.block == address)
                 .map(|lent| lent.request)
                 .ok_or(STATUS_INVALID_PARAMETER);
+        }
+        Ndis6Argument::ReceivedLists => {
+            state.ndis6_indicated =
+                hosted_ndis6_lists::indicate(miniport, ndis_inst, driver, address);
+            return Ok(state.ndis6_indicated.map_or(0, |indicated| indicated.first()));
+        }
+        Ndis6Argument::ReturnRoutine => {
+            // `ndis.sys` has no such argument.
+            return tell_return_routine(miniport, &driver, args[0], address).map(|()| 0);
+        }
+        Ndis6Argument::LentLists => {
+            return hosted_ndis6_lists::completed_lists(miniport, &driver, args[0], address);
         }
     };
     let shown = show_ndis(state, window, shape, &driver, &ndis, address)?;
@@ -208,7 +226,8 @@ pub(super) unsafe fn prepare_argument(
         Ndis6Argument::AdapterAttributes => {
             if let Some(value) = adapter_context(&driver, address).map_err(status)? {
                 state.ndis6_context = Some(
-                    NamedContext::of_current_device(miniport, ContextKind::Adapter, value)?);
+                    NamedContext::of_current_device(
+                        miniport, ContextKind::Adapter, value, args[0])?);
             }
         }
         Ndis6Argument::ScatterGatherDescription => {
@@ -234,11 +253,42 @@ pub(super) unsafe fn prepare_argument(
             // The card may interrupt before the registration returns.
             state.ndis6_context = Some(
                 NamedContext::of_current_device(
-                    miniport, ContextKind::Interrupt, args[usize::from(context_arg)])?.name()?);
+                    miniport, ContextKind::Interrupt, args[usize::from(context_arg)], args[0],
+                )?.name()?);
         }
-        Ndis6Argument::StatusIndication | Ndis6Argument::LentOidRequest => {}
+        Ndis6Argument::StatusIndication
+        | Ndis6Argument::LentOidRequest
+        | Ndis6Argument::ReceivedLists
+        | Ndis6Argument::ReturnRoutine
+        | Ndis6Argument::LentLists => {}
     }
     Ok(shown)
+}
+
+/// Write the driver's `MiniportReturnNetBufferLists` and the context for `adapter` to `address`,
+/// which is zero when the driver has its lists back anyway.
+unsafe fn tell_return_routine(
+    miniport: Miniport, driver: &Memory, adapter: u64, address: u64,
+) -> Result<(), i32> {
+    if address == 0 {
+        return Ok(());
+    }
+    let target = hosted_provider_callback_records()
+        .into_iter()
+        .flatten()
+        .find(|record| record.present
+            && record.provider_instance == miniport.ndis
+            && record.dependent_instance == miniport.driver
+            && record.callback_kind == HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+            && record.callback_offset == DriverHandler::ReturnNetBufferLists.offset())
+        .map(|record| record.target);
+    let (Some(target), Some((_, context))) = (target, contexts().adapter(miniport, adapter)) else {
+        return Ok(());
+    };
+    let mut routine = [0; 16];
+    routine[..8].copy_from_slice(&target.to_le_bytes());
+    routine[8..].copy_from_slice(&context.to_le_bytes());
+    driver.write(address, &routine).then_some(()).ok_or(STATUS_INVALID_PARAMETER)
 }
 
 /// `NdisMSetMiniportAttributes` has succeeded.
@@ -268,6 +318,7 @@ pub(super) unsafe fn interrupt_deregistered(
 
 /// The driver or the `ndis.sys` in `instance` is gone, and its memory with it.
 pub(super) unsafe fn forget_instance(instance: usize) {
+    hosted_ndis6_lists::forget_instance(instance);
     contexts().forget_instance(instance);
     lent_requests()
         .retain(|lent| lent.miniport.ndis != instance && lent.miniport.driver != instance);
@@ -320,9 +371,7 @@ impl LentRequest {
     }
 
     unsafe fn finish(self) -> Result<(), i32> {
-        let driver = Memory {
-            instance: self.miniport.driver, inst: self.driver_inst, windows: [None; 2],
-        };
+        let driver = Memory::of(self.miniport.driver, self.driver_inst);
         let finished = finish_oid_request(&driver, self.block, &self.ndis, self.request);
         hosted_instance_pool_free(self.driver_inst, self.block);
         finished.map_err(status)
@@ -342,7 +391,7 @@ pub(super) unsafe fn oid_request_completes(
 
 /// Whether the driver has left the call it was in. One that stopped inside may still use what it
 /// was given, and its teardown takes all its memory.
-unsafe fn has_returned(driver_instance: usize) -> bool {
+pub(super) unsafe fn has_returned(driver_instance: usize) -> bool {
     instance(driver_instance).is_some_and(|inst| inst.ready)
 }
 
@@ -360,15 +409,18 @@ pub(super) unsafe fn service_callback(
     stack: [u64; PROVIDER_CALLBACK_STACK_QWORDS],
 ) -> Result<u64, i32> {
     let miniport = Miniport { ndis: ndis_instance, driver: record.dependent_instance };
-    let ndis = Memory {
-        instance: ndis_instance, inst: ndis_inst, windows: window_source.source_windows(),
-    };
+    let ndis =
+        Memory { windows: window_source.source_windows(), ..Memory::of(ndis_instance, ndis_inst) };
     let handler = (record.callback_kind == HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT)
         .then(|| DriverHandler::from_offset(record.callback_offset))
         .flatten();
     if handler == Some(DriverHandler::OidRequest) {
         return service_oid_request(
             dispatch, miniport, ndis, record, driver_inst, exec_code_va, args[0], args[1]);
+    }
+    if handler == Some(DriverHandler::SendNetBufferLists) {
+        return hosted_ndis6_lists::service_send(
+            dispatch, miniport, ndis, record, driver_inst, exec_code_va, args);
     }
     let arguments = match handler {
         Some(handler) => handler.arguments(),
@@ -377,9 +429,8 @@ pub(super) unsafe fn service_callback(
     }
     .ok_or(STATUS_NOT_SUPPORTED)?;
 
-    let driver = Memory {
-        instance: miniport.driver, inst: driver_inst, windows: [Some(window), None],
-    };
+    let driver =
+        Memory { windows: [Some(window), None], ..Memory::of(miniport.driver, driver_inst) };
     let [a0, a1, a2, a3] = args;
     let mut call = [a0, a1, a2, a3, stack[0]];
     // What `ndis.sys` passed, for each argument that is a cell of this many bytes.
@@ -446,10 +497,32 @@ pub(super) unsafe fn service_callback(
             _ => false,
         };
         if let Some(device) = device.filter(|_| ended) {
+            hosted_ndis6_lists::halted(miniport, device);
             contexts().forget_device(miniport, ContextKind::Adapter, device);
         }
         Ok(result)
     })
+}
+
+/// `ndis.sys` called a routine of the driver, and the driver could not take the call.
+pub(super) unsafe fn undelivered(
+    record: HostedProviderCallbackRecord,
+    window_source: HostedProviderMarshalWindowSource,
+    ndis_inst: DriverInstance,
+    context: u64,
+    argument: u64,
+    error: i32,
+) {
+    if record.callback_kind == HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
+        && record.callback_offset == DriverHandler::SendNetBufferLists.offset()
+    {
+        let miniport =
+            Miniport { ndis: record.provider_instance, driver: record.dependent_instance };
+        let ndis = Memory {
+            windows: window_source.source_windows(), ..Memory::of(miniport.ndis, ndis_inst)
+        };
+        hosted_ndis6_lists::send_undelivered(miniport, ndis, context, argument, error);
+    }
 }
 
 /// `MiniportOidRequest`. The driver may keep the request and complete it later, from anywhere.
@@ -463,7 +536,7 @@ unsafe fn service_oid_request(
     context: u64,
     request: u64,
 ) -> Result<u64, i32> {
-    let driver = Memory { instance: miniport.driver, inst: driver_inst, windows: [None; 2] };
+    let driver = Memory::of(miniport.driver, driver_inst);
     let bytes = oid_request_bytes(&ndis, request).map_err(status)?;
     {
         let _durable = crate::allocator::enter_durable();

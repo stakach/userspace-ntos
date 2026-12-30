@@ -98,6 +98,7 @@ pub(super) fn in_aperture(address: u64) -> bool {
 
 /// Ask the executive to translate only a live physical run owned by this exact hosted domain.
 pub(super) unsafe fn physical_address(address: u64) -> Option<u64> {
+    if !in_aperture(address) { return None; }
     let _guard = component_device_reply_lock();
     let (status, physical, _, _) = call(HOSTED_DEVICE_OP_CONTIGUOUS_PHYSICAL,
         address, 0, 0);

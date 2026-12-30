@@ -67,3 +67,27 @@ pub const fn processor_number_for_index(count: u64, index: u32) -> Option<u32> {
         Some(index << 16)
     }
 }
+
+/// `MAXIMUM_PROCESSORS`: a `KDPC.Number` of this or more names the processor of the DPC, a smaller
+/// one says that the DPC runs on the processor that queues it.
+const DPC_TARGET_BASE: u16 = 64;
+
+/// The `KDPC.Number` of a DPC for the processor in an encoded `PROCESSOR_NUMBER`.
+pub const fn dpc_number_for_target(count: u64, encoded: u32) -> Option<u16> {
+    let (group, index, reserved) = (encoded as u16, (encoded >> 16) as u8, encoded >> 24);
+    if group != 0 || reserved != 0 || index as u32 >= active_processor_count(count) {
+        None
+    } else {
+        Some(DPC_TARGET_BASE + index as u16)
+    }
+}
+
+/// The processor that a queued DPC with this `KDPC.Number` runs on; `None` for a processor that
+/// is not there.
+pub const fn dpc_processor(count: u64, number: u16, queued_on: u8) -> Option<u8> {
+    if number < DPC_TARGET_BASE {
+        return Some(queued_on);
+    }
+    let index = number - DPC_TARGET_BASE;
+    if index as u32 >= active_processor_count(count) { None } else { Some(index as u8) }
+}
