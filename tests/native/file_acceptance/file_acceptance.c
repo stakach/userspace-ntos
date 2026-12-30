@@ -1788,6 +1788,10 @@ static void machine_record_case(void)
 {
     static unsigned char modules[0x20000];
     unsigned char older[0x100], record[0x200]; uint32_t used = 0, count, same = 0, based = 0;
+    status("machine-file-cache-short", NtQuerySystemInformation(21, record, 0x3f, 0), (NTSTATUS)0xc0000004u);
+    status("machine-file-cache", NtQuerySystemInformation(21, record, 0x40, &used), SUCCESS);
+    eq("machine-file-cache", "length", used, 0x40);
+    eq("machine-file-cache", "pages", field(record, 0, 8) == field(record, 0x28, 8) * 0x1000, 1);
     status("machine-alignment", NtQuerySystemInformation(58, record, 4, 0), SUCCESS);
     eq("machine-alignment", "bytes", field(record, 0, 4), 64);
 

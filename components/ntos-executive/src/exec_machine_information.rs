@@ -55,6 +55,11 @@ impl ExecNtHandler {
             Kind::EmulationProcessor =>
                 records::emulation_processor(native_processor_information()).encode().to_vec(),
             Kind::DynamicTimeZone => dynamic_time_zone(self.time_zone_information)?,
+            Kind::FileCache => {
+                let ctx = self.loop_ctx.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+                let pages = unsafe { (&*ctx.generic_sections).resident_file_page_count() };
+                records::file_cache(pages as u64).to_vec()
+            }
             Kind::CodeIntegrity => records::code_integrity().to_vec(),
             Kind::ProcessorBrand => {
                 let mut output = processor_brand().ok_or(STATUS_NOT_SUPPORTED)?.to_vec();

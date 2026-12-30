@@ -34541,7 +34541,7 @@ impl ExecNtHandler {
                     SystemInformationKind::SharedDataAlignment
                     | SystemInformationKind::EmulationProcessor
                     | SystemInformationKind::DynamicTimeZone
-                    | SystemInformationKind::CodeIntegrity
+                    | SystemInformationKind::CodeIntegrity | SystemInformationKind::FileCache
                     | SystemInformationKind::ProcessorBrand
                     | SystemInformationKind::KernelDebuggerEx
                     | SystemInformationKind::ProcessorFeatures => {

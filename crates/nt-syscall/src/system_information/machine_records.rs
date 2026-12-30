@@ -8,6 +8,7 @@ use super::{
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub const SYSTEM_FILE_CACHE_INFORMATION_CLASS: u32 = 21;
 pub const SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS: u32 = 58;
 pub const SYSTEM_EMULATION_BASIC_INFORMATION_CLASS: u32 = 62;
 pub const SYSTEM_EMULATION_PROCESSOR_INFORMATION_CLASS: u32 = 63;
@@ -21,6 +22,8 @@ pub const SYSTEM_PROCESSOR_FEATURES_INFORMATION_CLASS: u32 = 154;
 
 /// `RTL_DYNAMIC_TIME_ZONE_INFORMATION`.
 pub const SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION_SIZE: usize = 0x1b0;
+/// `SYSTEM_FILECACHE_INFORMATION`.
+pub const SYSTEM_FILE_CACHE_INFORMATION_SIZE: usize = 0x40;
 /// The 48 bytes of the three CPUID leaves and a terminator.
 pub const SYSTEM_PROCESSOR_BRAND_STRING_SIZE: usize = 49;
 pub const SYSTEM_PROCESSOR_FEATURES_INFORMATION_SIZE: usize = 0x20;
@@ -34,6 +37,8 @@ const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
 pub(super) fn record(class: u32) -> Option<(SystemInformationKind, usize, bool)> {
     use SystemInformationKind as Kind;
     Some(match class {
+        SYSTEM_FILE_CACHE_INFORMATION_CLASS =>
+            (Kind::FileCache, SYSTEM_FILE_CACHE_INFORMATION_SIZE, false),
         SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS => (Kind::SharedDataAlignment, 4, false),
         SYSTEM_EMULATION_BASIC_INFORMATION_CLASS | SYSTEM_NATIVE_BASIC_INFORMATION_CLASS =>
             (Kind::Basic, SYSTEM_BASIC_INFORMATION_SIZE, true),
@@ -49,6 +54,20 @@ pub(super) fn record(class: u32) -> Option<(SystemInformationKind, usize, bool)>
             (Kind::ProcessorFeatures, SYSTEM_PROCESSOR_FEATURES_INFORMATION_SIZE, false),
         _ => return None,
     })
+}
+
+/// The pages of files that are in memory. No limit is set for them, nothing counts their faults,
+/// and nobody keeps their highest number: the peaks are the present size.
+pub fn file_cache(pages: u64) -> [u8; SYSTEM_FILE_CACHE_INFORMATION_SIZE] {
+    let (current_size, peak_size, current_pages, peak_pages) = (0, 8, 0x28, 0x30);
+    let mut output = [0; SYSTEM_FILE_CACHE_INFORMATION_SIZE];
+    for offset in [current_size, peak_size] {
+        put_u64(&mut output, offset, pages.saturating_mul(0x1000));
+    }
+    for offset in [current_pages, peak_pages] {
+        put_u64(&mut output, offset, pages);
+    }
+    output
 }
 
 /// The processor as a 32-bit program sees it.
@@ -150,6 +169,14 @@ mod tests {
         assert_eq!(emulation_processor(native).encode()[..6], [0, 0, 25, 0, 1, 1]);
         assert_eq!(processor_features(native, false, false)[..8], 0xa01b_3dfeu64.to_le_bytes());
         assert_eq!(processor_features(native, true, true)[..8], 0x5_a01b_3dfeu64.to_le_bytes());
+    }
+
+    #[test]
+    fn the_file_cache_is_told_in_bytes_and_in_pages() {
+        let record = file_cache(3);
+        let value = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+        assert_eq!([0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38].map(value),
+            [0x3000, 0x3000, 0, 0, 0, 3, 3, 0]);
     }
 
     #[test]

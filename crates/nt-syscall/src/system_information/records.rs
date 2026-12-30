@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn classes_without_a_backing_fact_stay_invalid() {
-        for class in [21, 23, 37, 0x47, 0x1000] {
+        for class in [23, 37, 0x47, 0x1000] {
             assert_eq!(
                 query_plan(class, 0x1000).map(|plan| plan.kind),
                 Err(QueryError { status: STATUS_INVALID_INFO_CLASS, return_length: 0 })
