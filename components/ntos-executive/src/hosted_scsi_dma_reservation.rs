@@ -87,18 +87,32 @@ pub(super) unsafe fn for_source(
     found
 }
 
-/// Give the slice of a transfer back. `true` says that there was one, so that a transfer which
-/// waits for room may try again.
-pub(super) unsafe fn release(irp_id: u64) -> Result<bool, nt_status::NtStatus> {
+/// Grows whenever a transfer gives its slice back, or is known never to. A request without room
+/// looks again when it has changed.
+static ROOM_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Grows with every request that found no room.
+static ROOM_REFUSALS: AtomicU64 = AtomicU64::new(0);
+/// The room epoch at the last refusal.
+static REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn room_epoch() -> u64 { ROOM_EPOCH.load(Ordering::Relaxed) }
+
+/// How many requests found no room, and the room epoch at the last of them.
+pub(super) fn room_refusals() -> (u64, u64) {
+    (ROOM_REFUSALS.load(Ordering::Relaxed), REFUSED_AT.load(Ordering::Relaxed))
+}
+
+pub(super) unsafe fn release(irp_id: u64) -> Result<(), nt_status::NtStatus> {
     let Some(index) = reservations().iter().position(|row| row.irp_id == irp_id) else {
-        return Ok(false);
+        return Ok(());
     };
     let row = reservations()[index];
     hosted_dma_manager_mut().release_coherent_reservation(
         row.owner, row.window, row.reservation_id,
     ).map_err(hosted_dma_status)?;
     reservations().swap_remove(index);
-    Ok(true)
+    ROOM_EPOCH.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 pub(super) unsafe fn quarantine(irp_id: u64) {
@@ -106,6 +120,7 @@ pub(super) unsafe fn quarantine(irp_id: u64) {
         let _ = hosted_dma_manager_mut().quarantine_coherent_reservation(
             row.owner, row.window, row.reservation_id,
         );
+        ROOM_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -229,7 +244,7 @@ unsafe fn controller_for_scsi_child(
 
 /// Reserve one non-overlapping grant slice under root ownership before a native SCSI entry.
 /// The returned identity must be retained through provider completion and canonical ACK.
-/// `DEVICE_BUSY` is a wait for the slice of another transfer; its acknowledgement ends the wait.
+/// A full window is `DEVICE_BUSY`, and `room_epoch` changes when it is worth another try.
 pub(super) unsafe fn reserve_scsi_dma_data(
     request: &IrpDispatchRequest,
     provider_pdo: u64,
@@ -254,6 +269,10 @@ pub(super) unsafe fn reserve_scsi_dma_data(
     ) {
         Ok(slice) => slice,
         Err(error) => {
+            if error == DmaError::WindowBusy {
+                ROOM_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                REFUSED_AT.store(room_epoch(), Ordering::Relaxed);
+            }
             trace_no_slice(error, length, controller.grant_length);
             return Err(hosted_dma_status(error));
         }
