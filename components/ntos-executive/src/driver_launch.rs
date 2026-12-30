@@ -12282,8 +12282,8 @@ unsafe fn publish_hosted_dma_window(
     instance_index: usize,
     window: nt_compat_exports::memory::PhysicalMapping,
 ) -> bool {
-    let storage = hosted_completion_storage_instance(instance_index);
-    let Some(win) = ExecVaWindow::try_for_instance(storage) else { return false; };
+    // The table is in the driver's own pages, also when a library completes its requests.
+    let Some(win) = ExecVaWindow::try_for_instance(instance_index) else { return false; };
     let header = win.data_va + FSD_DATA_PHYSICAL_MAP_OFF;
     if read_volatile(header as *const u64) != FSD_DATA_PHYSICAL_MAP_MAGIC { return false; }
     let count_cell = &*((header + 8) as *const AtomicU32);
