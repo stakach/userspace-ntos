@@ -5,6 +5,7 @@
 //! and linking boundary so ntoskrnl trampolines do not open-code object construction.
 
 use core::ptr::{read_unaligned, write_unaligned};
+use core::sync::atomic::{fence, Ordering};
 
 use nt_io_manager::{write_wdm_device_object, WdmDeviceObjectInit, WdmDeviceObjectAllocationLayout};
 
@@ -16,6 +17,7 @@ const WDM_X64_DEVICE_OBJECT_NEXT_DEVICE_OFFSET: u64 = 0x10;
 const WDM_X64_DEVICE_OBJECT_ATTACHED_DEVICE_OFFSET: u64 = 0x18;
 const WDM_X64_DEVICE_OBJECT_STACK_SIZE_OFFSET: u64 = 0x4c;
 const WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET: u64 = 0x40;
+const WDM_X64_DEVICE_OBJECT_SECURITY_DESCRIPTOR_OFFSET: u64 = 0x110;
 const WDM_X64_DRIVER_OBJECT_SIZE: u32 = 0x150;
 pub(crate) const WDM_X64_DRIVER_OBJECT_NAME_OFFSET: u64 = 0x38;
 pub(crate) const IO_TYPE_DRIVER: u16 = 4;
@@ -85,8 +87,43 @@ pub(crate) unsafe fn create_hosted_device_projection(
     Ok(HostedDeviceProjection { device_object })
 }
 
+/// The longest security descriptor that a copy of a foreign device holds.
+pub(crate) const FOREIGN_SECURITY_BYTES: usize = 512;
+/// The driver object of a copy with room for two descriptors: a new one never overwrites the one
+/// that is being read.
+const FOREIGN_DRIVER_BYTES: u32 = WDM_X64_DRIVER_OBJECT_SIZE + 2 * FOREIGN_SECURITY_BYTES as u32;
+/// A copy without the name of its driver.
+pub(crate) const FOREIGN_DEVICE_FIXED_BYTES: u64 =
+    match WdmDeviceObjectAllocationLayout::plan(FOREIGN_DRIVER_BYTES) {
+        Ok(layout) => layout.allocation_size() as u64,
+        Err(_) => panic!("a foreign device has a layout"),
+    };
+
+/// Give a copy the security that its device has now. The driver has the copy at `device`; the
+/// caller sees it at `view`. A descriptor that is too long leaves the copy without one, with
+/// which every access check is refused.
+pub(crate) unsafe fn write_foreign_security(view: u64, device: u64, security: &[u8]) {
+    let driver = read_unaligned((view + WDM_X64_DEVICE_OBJECT_DRIVER_OBJECT_OFFSET) as *const u64);
+    let first = driver + u64::from(WDM_X64_DRIVER_OBJECT_SIZE);
+    let pointer = (view + WDM_X64_DEVICE_OBJECT_SECURITY_DESCRIPTOR_OFFSET) as *mut u64;
+    let place = match security.len() {
+        1..=FOREIGN_SECURITY_BYTES if pointer.read_volatile() == first => {
+            first + FOREIGN_SECURITY_BYTES as u64
+        }
+        1..=FOREIGN_SECURITY_BYTES => first,
+        _ => 0,
+    };
+    if place != 0 {
+        let seen = (view + (place - device)) as *mut u8;
+        core::ptr::copy_nonoverlapping(security.as_ptr(), seen, security.len());
+        fence(Ordering::Release);
+    }
+    pointer.write_volatile(place);
+}
+
 /// A copy of another driver's device for a driver that lives in a different address space, with a
-/// copy of that driver's `DRIVER_OBJECT` behind it. One allocation holds both and the name.
+/// copy of that driver's `DRIVER_OBJECT` behind it. One allocation holds both, the device's
+/// security and the name.
 ///
 /// The copy is on no driver's device list: the driver object only says who owns the device.
 pub(crate) unsafe fn create_foreign_device_projection(
@@ -95,13 +132,14 @@ pub(crate) unsafe fn create_foreign_device_projection(
     characteristics: u32,
     stack_size: u8,
     driver_name: &[u16],
+    security: &[u8],
     allocate: unsafe fn(u64) -> u64,
     free: unsafe fn(u64),
 ) -> Result<u64, i32> {
     let name_bytes = u16::try_from(driver_name.len() * 2).map_err(|_| STATUS_INVALID_PARAMETER)?;
     let device = create_hosted_device_projection(
         0,
-        WDM_X64_DRIVER_OBJECT_SIZE + u32::from(name_bytes),
+        FOREIGN_DRIVER_BYTES + u32::from(name_bytes),
         device_type,
         flags,
         characteristics,
@@ -110,7 +148,7 @@ pub(crate) unsafe fn create_foreign_device_projection(
     )?
     .device_object;
     let driver = read_unaligned((device + WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *const u64);
-    let name = driver + u64::from(WDM_X64_DRIVER_OBJECT_SIZE);
+    let name = driver + u64::from(FOREIGN_DRIVER_BYTES);
     core::ptr::write_bytes(driver as *mut u8, 0, WDM_X64_DRIVER_OBJECT_SIZE as usize);
     core::ptr::copy_nonoverlapping(driver_name.as_ptr(), name as *mut u16, driver_name.len());
     write_unaligned(driver as *mut u16, IO_TYPE_DRIVER);
@@ -121,6 +159,7 @@ pub(crate) unsafe fn create_foreign_device_projection(
     write_unaligned((device + WDM_X64_DEVICE_OBJECT_DRIVER_OBJECT_OFFSET) as *mut u64, driver);
     write_unaligned((device + WDM_X64_DEVICE_OBJECT_EXTENSION_OFFSET) as *mut u64, 0);
     write_unaligned((device + WDM_X64_DEVICE_OBJECT_STACK_SIZE_OFFSET) as *mut u8, stack_size);
+    write_foreign_security(device, device, security);
     Ok(device)
 }
 

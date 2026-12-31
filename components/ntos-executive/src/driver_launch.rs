@@ -45847,14 +45847,17 @@ pub(crate) fn set_device_security(
 ) -> Result<(), u32> {
     let _durable = crate::allocator::enter_durable();
     let pnp = unsafe { hosted_pnp_manager_mut() };
-    io_manager_mut()
+    let changed = io_manager_mut()
         .set_device_security(
             nt_io_manager::DeviceId(device_id),
             |device| pnp.devnode_identity_for_pdo(device.raw()).is_some(),
             security_information,
             modification,
         )
-        .map_err(|status| status.raw() as u32)
+        .map_err(|status| status.raw() as u32);
+    // Others of the stack may have changed also when this device did not.
+    unsafe { hosted_foreign_device::refresh_security(nt_io_manager::DeviceId(device_id)) };
+    changed
 }
 
 /// The stored security of a device and what `IopParseDevice` looks at on it.
