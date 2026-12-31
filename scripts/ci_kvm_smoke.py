@@ -42,7 +42,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_program_text, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
+                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_program_text, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -75,7 +75,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_program_text, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
+                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_program_text, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -1478,6 +1478,8 @@ def main():
                     prove_closed_programs(ROOT / name, [f"{program}.exe" for program in programs])
             checks["process-list"] = lambda name: prove_process_list(
                 ROOT / name, ["explorer.exe", "cmd.exe", "tasklist.exe"])
+            checks["run-dialog"] = lambda name: prove_run_dialog(ROOT / name)
+            checks["run-dialog-program"] = lambda name: prove_new_notepad(ROOT / name)
             interaction = InteractionRunner(
                 interaction_script, send_input_batches,
                 lambda name: capture_framebuffer(ROOT / name), INTERACTION_LOG,
