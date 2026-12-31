@@ -13254,7 +13254,7 @@ unsafe fn grant_hosted_pci_devnode_resources(
         };
         if raw.level != route.gsi
             || raw.vector != route.gsi
-            || translated.level != route.vector
+            || translated.level != u32::from(nt_pnp::device_irql(route.vector))
             || translated.vector != route.vector
             || translated.affinity != 1
             || raw.flags != nt_pnp::CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
@@ -13507,7 +13507,7 @@ unsafe fn grant_hosted_platform_devnode_resources(
         || raw_interrupt.affinity != u64::MAX
         || raw_interrupt.flags != interrupt.flags
         || raw_interrupt.share != interrupt.share
-        || interrupt.level != window.interrupt_vector
+        || interrupt.level != u32::from(nt_pnp::device_irql(window.interrupt_vector))
         || interrupt.vector != window.interrupt_vector
         || interrupt.affinity != 1
         || interrupt.flags
@@ -13691,12 +13691,14 @@ unsafe fn grant_hosted_acpi_child_devnode_resources(
             platform_reset: false,
         });
     }
-    let interrupt_irql = u8::try_from(interrupt.level).map_err(|_| invalid)?;
     let route = resolve_hosted_acpi_child_interrupt(&resources.interrupt_resources, interrupt)?;
     ensure_acpi_child_interrupt_claim_inactive(identity)?;
     let assignment = claim_acpi_child_interrupt(
         identity, route.gsi, route.level_sensitive, route.active_low, route.shared,
     )?;
+    let interrupt_irql = nt_pnp::device_irql(assignment.route.vector);
+    translated[interrupt_offset + 4..interrupt_offset + 8]
+        .copy_from_slice(&u32::from(interrupt_irql).to_le_bytes());
     translated[interrupt_offset + 8..interrupt_offset + 12]
         .copy_from_slice(&assignment.route.vector.to_le_bytes());
     translated[interrupt_offset + 12..interrupt_offset + 20]
