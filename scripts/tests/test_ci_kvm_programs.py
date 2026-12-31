@@ -3,7 +3,8 @@ import unittest
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
-                                         contains_process_list)
+                                         contains_new_notepad, contains_process_list,
+                                         contains_run_dialog)
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
 
@@ -47,6 +48,18 @@ class ProgramsTests(unittest.TestCase):
         self.assertFalse(contains_closed_programs("start winver . ex\n\nPID 1128.", ["winver.exe"]))
         self.assertFalse(contains_closed_programs(text, ["ver.exe"]))
         self.assertFalse(contains_closed_programs("taskkill /im notepad.exe\n", ["notepad.exe"]))
+
+    def test_the_run_dialog_is_opened_by_its_hotkey_and_then_starts_a_program(self):
+        steps = json.loads(SCRIPT.read_text())["steps"][-2:]
+        self.assertEqual([step["name"] for step in steps], ["run-dialog", "run-dialog-program"])
+        self.assertEqual(steps[0]["actions"], [{"key": ["meta_l", "r"]}])
+        self.assertTrue(all("readiness_poll_seconds" in step for step in steps))
+
+    def test_a_typed_command_is_neither_the_dialog_nor_the_program(self):
+        self.assertTrue(contains_run_dialog("Run\n\nType the name of a program, folder"))
+        self.assertFalse(contains_run_dialog("Run\n\nProgram Files"))
+        self.assertTrue(contains_new_notepad("Untitled - Notepad"))
+        self.assertFalse(contains_new_notepad("Open: notepad"))
 
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"

@@ -229,6 +229,16 @@ def contains_process_list(text, names):
                for name in names)
 
 
+def contains_run_dialog(text):
+    """Require the prompt of Explorer's Run dialog."""
+    return re.search(r"(?i)name\s+of\s+a\s+program", text) is not None
+
+
+def contains_new_notepad(text):
+    """Require the title of a Notepad window without a file."""
+    return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
+
+
 def contains_ver_input(text):
     """Require the last console input line to be an exact, unreturned `ver`."""
     title = READY_TITLE.search(text)
@@ -1793,6 +1803,16 @@ def prove_process_list(image, names):
     """Require the running processes `names` in tasklist's table."""
     return _prove_console_text(image, lambda text: contains_process_list(text, names),
                                "process list", f"not every process listed of {', '.join(names)}")
+
+
+def prove_run_dialog(image):
+    """Require that the Run dialog is on the screen."""
+    return _prove_image(image, contains_run_dialog, "Run dialog not visible")
+
+
+def prove_new_notepad(image):
+    """Require that a new Notepad window is on the screen."""
+    return _prove_image(image, contains_new_notepad, "Notepad window not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

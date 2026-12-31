@@ -24,8 +24,12 @@ SCAN_CODES = {
     "comma": 0x33, "dot": 0x34, "equal": 0x0d, "minus": 0x0c, "slash": 0x35,
     "semicolon": 0x27, "apostrophe": 0x28, "backslash": 0x2b,
     "spc": 0x39, "ret": 0x1c, "shift": 0x2a,
-    "ctrl": 0x1d,
+    "ctrl": 0x1d, "meta_l": 0x5b,
 }
+# Keys whose make and break codes follow an 0xE0 byte: i8042prt sets KEY_E0 in their flags.
+EXTENDED_KEYS = frozenset({"meta_l"})
+KEY_BREAK = 1
+KEY_E0 = 2
 CLASS_RECORD = re.compile(
     rb"\[kbd-class-record\] sequence=(\d+) code=(?:0x)+([0-9a-fA-F]+) "
     rb"flags=(?:0x)+([0-9a-fA-F]+) index=(\d+) batch=(\d+) consumed=(\d+)"
@@ -50,7 +54,7 @@ class KeyboardClassReceipt:
         code = SCAN_CODES.get(qcode)
         if code is None:
             raise RuntimeError(f"keyboard qcode {qcode!r} has no class receipt mapping")
-        flags = 0 if data["down"] else 1
+        flags = (0 if data["down"] else KEY_BREAK) | (KEY_E0 if qcode in EXTENDED_KEYS else 0)
         label = f"{qcode} {'make' if data['down'] else 'break'} (0x{code:02x}/{flags})"
         return code, flags, label
 
