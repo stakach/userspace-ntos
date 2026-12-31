@@ -1,7 +1,7 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
 //! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token,
 //! `SeSinglePrivilegeCheck` of the calling thread,
-//! `SePrivilegeCheck` of a captured subject, and `SeFilterToken`.
+//! `SePrivilegeCheck` of a captured subject, `SeFilterToken`, and what a token holds.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
@@ -27,6 +27,7 @@ const FILTER: u64 = 7;
 const TOKEN_PRIVILEGE: u64 = 8;
 /// Of the CREATE whose subject context is named.
 const SUBJECT_PRIVILEGE: u64 = 9;
+pub(super) const TOKEN_INFORMATION: u64 = 10;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -203,6 +204,13 @@ pub(super) unsafe extern "win64" fn se_filter_token(
     status
 }
 
+/// `NTSTATUS SeQueryInformationToken(PACCESS_TOKEN, TOKEN_INFORMATION_CLASS, PVOID *)`.
+pub(super) unsafe extern "win64" fn se_query_information_token(
+    token: u64, class: u32, information: *mut u64,
+) -> i32 {
+    hosted_driver_token_query::query(token, class, information)
+}
+
 /// The `SID_AND_ATTRIBUTES` of a `TOKEN_GROUPS`. A SID that is none is sent as an empty one, which
 /// root refuses.
 unsafe fn write_groups(writer: &mut Writer, groups: u64, count: u32) {
@@ -260,6 +268,7 @@ pub(super) fn service(
                 subject_holds_privilege(provider, value, options).map(|held| (u64::from(held), 0))
             }
             FILTER => filter(index, provider, caller, value, options).map(|token| (token, 0)),
+            TOKEN_INFORMATION => token_information(index, provider, value, options),
             SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
             SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
             SUBJECT_CLIENT if options == 0 => {
@@ -358,6 +367,32 @@ fn filter(
             .map_err(|status| status as i32)?;
     }
     projected
+}
+
+/// Write what `token` holds into `block` in the driver's pool, which names the class and its own
+/// length first. The answer is the length that is needed and whether it was written.
+fn token_information(
+    index: usize,
+    provider: DriverInstance,
+    token: u64,
+    block: u64,
+) -> Result<(u64, u64), i32> {
+    let view = |bytes: usize| {
+        component_to_exec_va_for_instance(index, provider, block, bytes as u64)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    };
+    let [class, length] = unsafe { read_unaligned(view(8)? as *const [u32; 2]) };
+    let place = view(length as usize)?;
+    unsafe {
+        crate::with_provider_security_managers(|_, tokens| {
+            let id = driver_hosted_token_projection::token_id(provider, token, tokens)
+                .map_err(|status| status as u32)?;
+            let output = core::slice::from_raw_parts_mut(place as *mut u8, length as usize);
+            tokens.encode_information(id, class, block, output)
+        })
+    }
+    .map(|encoded| (encoded.required_length as u64, u64::from(encoded.written)))
+    .map_err(|status| status as i32)
 }
 
 fn token_of_process(

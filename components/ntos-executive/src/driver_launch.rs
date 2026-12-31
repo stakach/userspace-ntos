@@ -1131,6 +1131,8 @@ mod hosted_secure_device;
 mod hosted_driver_object_security;
 #[path = "hosted_driver_client_security.rs"]
 mod hosted_driver_client_security;
+#[path = "hosted_driver_token_query.rs"]
+mod hosted_driver_token_query;
 #[path = "hosted_driver_subject_context.rs"]
 mod hosted_driver_subject_context;
 #[path = "hosted_create_subject_tokens.rs"]
@@ -39008,6 +39010,10 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "SeSinglePrivilegeCheck",
         hosted_driver_client_security::se_single_privilege_check as *const () as usize as u64,
+    );
+    reg.bind(
+        "SeQueryInformationToken",
+        hosted_driver_client_security::se_query_information_token as *const () as usize as u64,
     );
     reg.bind("SeTokenType", hosted_driver_client_security::se_token_type as *const () as usize as u64);
     reg.bind(

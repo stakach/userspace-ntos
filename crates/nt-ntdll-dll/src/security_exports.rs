@@ -245,19 +245,6 @@ fn round_up4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn valid_sd_offset_and_size(offset: u32, length: u32, min_length: usize) -> Option<usize> {
-    let offset = offset as usize;
-    let length = length as usize;
-    if offset < SD_REL_HEADER || offset >= length || offset & 3 != 0 {
-        return None;
-    }
-    let available = length - offset;
-    if available < min_length {
-        return None;
-    }
-    Some(available)
-}
-
 /// Build an absolute, empty SECURITY_DESCRIPTOR in caller-provided storage.
 ///
 /// # Safety
@@ -429,24 +416,8 @@ pub unsafe extern "system" fn rtl_valid_sid(sid: *const c_void) -> u8 {
 /// `sid1`, `sid2` valid readable SIDs.
 #[export_name = "RtlEqualSid"]
 pub unsafe extern "system" fn rtl_equal_sid(sid1: *const c_void, sid2: *const c_void) -> u8 {
-    if sid1.is_null() || sid2.is_null() {
-        return 0;
-    }
-    // SAFETY: both are valid SIDs; the first u16 is Revision+SubAuthorityCount.
-    unsafe {
-        let a = sid1 as *const u8;
-        let b = sid2 as *const u8;
-        if *(a as *const u16) != *(b as *const u16) {
-            return 0;
-        }
-        let len = sid_len(a);
-        for i in 0..len {
-            if *a.add(i) != *b.add(i) {
-                return 0;
-            }
-        }
-    }
-    1
+    // SAFETY: the caller passes readable SIDs or null.
+    unsafe { u8::from(nt_security::descriptor_memory::equal_sid(sid1.cast(), sid2.cast())) }
 }
 
 /// `RtlEqualPrefixSid(PSID, PSID) -> BOOLEAN` — equal identifier authority + all but the LAST
@@ -876,41 +847,8 @@ fn fmt_u8_hex2(v: u8, tmp: &mut [u8; 2]) -> &str {
 /// `acl` a readable ACL or NULL.
 #[export_name = "RtlValidAcl"]
 pub unsafe extern "system" fn rtl_valid_acl(acl: *const c_void) -> u8 {
-    if acl.is_null() {
-        return 0;
-    }
-    // SAFETY: acl is a readable ACL header per the contract.
-    unsafe {
-        let p = acl as *const u8;
-        let rev = *p;
-        if rev < MIN_ACL_REVISION || rev > MAX_ACL_REVISION {
-            return 0;
-        }
-        let acl_size = *(p.add(2) as *const u16) as usize;
-        if acl_size & 1 != 0 {
-            return 0; // not USHORT-aligned
-        }
-        if acl_size < ACL_HEADER {
-            return 0;
-        }
-        let ace_count = *(p.add(4) as *const u16);
-        let acl_end = acl_size;
-        let mut off = ACL_HEADER;
-        for _ in 0..ace_count {
-            if off + ACE_HEADER > acl_end {
-                return 0;
-            }
-            let ace_size = *(p.add(off + 2) as *const u16) as usize;
-            if ace_size & 1 != 0 || ace_size < ACE_HEADER {
-                return 0;
-            }
-            if off + ace_size > acl_end {
-                return 0;
-            }
-            off += ace_size;
-        }
-    }
-    1
+    // SAFETY: the caller passes a readable ACL or null.
+    unsafe { u8::from(nt_security::descriptor_memory::valid_acl(acl.cast())) }
 }
 
 /// Walk to the first free byte in an ACL (after the last ACE). Returns FALSE if an ACE runs past
@@ -2042,67 +1980,14 @@ pub unsafe extern "system" fn rtl_valid_relative_security_descriptor(
     length: u32,
     required_information: u32,
 ) -> u8 {
-    if sd.is_null() || (length as usize) < SD_REL_HEADER {
-        return 0;
-    }
-    // SAFETY: the caller provided a readable SD buffer of `length` bytes.
+    // SAFETY: the caller passes a readable buffer of `length` bytes or null.
     unsafe {
-        let p = sd as *const u8;
-        if *p != SECURITY_DESCRIPTOR_REVISION || sd_control(p) & SE_SELF_RELATIVE == 0 {
-            return 0;
-        }
-
-        let owner_off = core::ptr::read_unaligned(p.add(0x04) as *const u32);
-        if owner_off != 0 {
-            let Some(available) = valid_sd_offset_and_size(owner_off, length, 8) else {
-                return 0;
-            };
-            let owner = p.add(owner_off as usize);
-            if rtl_valid_sid(owner as *const c_void) == 0 || available < sid_len(owner) {
-                return 0;
-            }
-        } else if required_information & OWNER_SECURITY_INFORMATION != 0 {
-            return 0;
-        }
-
-        let group_off = core::ptr::read_unaligned(p.add(0x08) as *const u32);
-        if group_off != 0 {
-            let Some(available) = valid_sd_offset_and_size(group_off, length, 8) else {
-                return 0;
-            };
-            let group = p.add(group_off as usize);
-            if rtl_valid_sid(group as *const c_void) == 0 || available < sid_len(group) {
-                return 0;
-            }
-        } else if required_information & GROUP_SECURITY_INFORMATION != 0 {
-            return 0;
-        }
-
-        if sd_control(p) & SE_DACL_PRESENT != 0 {
-            let dacl_off = core::ptr::read_unaligned(p.add(0x10) as *const u32);
-            let Some(available) = valid_sd_offset_and_size(dacl_off, length, ACL_HEADER) else {
-                return 0;
-            };
-            let dacl = p.add(dacl_off as usize);
-            let acl_len = core::ptr::read_unaligned(dacl.add(2) as *const u16) as usize;
-            if rtl_valid_acl(dacl as *const c_void) == 0 || available < acl_len {
-                return 0;
-            }
-        }
-
-        if sd_control(p) & SE_SACL_PRESENT != 0 {
-            let sacl_off = core::ptr::read_unaligned(p.add(0x0C) as *const u32);
-            let Some(available) = valid_sd_offset_and_size(sacl_off, length, ACL_HEADER) else {
-                return 0;
-            };
-            let sacl = p.add(sacl_off as usize);
-            let acl_len = core::ptr::read_unaligned(sacl.add(2) as *const u16) as usize;
-            if rtl_valid_acl(sacl as *const c_void) == 0 || available < acl_len {
-                return 0;
-            }
-        }
+        u8::from(nt_security::descriptor_memory::valid_relative(
+            sd.cast(),
+            length,
+            required_information,
+        ))
     }
-    1
 }
 
 /// `RtlDefaultNpAcl(PACL*) -> NTSTATUS`: the ACL of a pipe created without security
@@ -2276,90 +2161,20 @@ pub unsafe extern "system" fn rtl_self_relative_to_absolute_sd(
     primary_group: *mut c_void,
     primary_group_size: *mut u32,
 ) -> NtStatus {
-    if rel_sd.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: rel_sd a valid self-relative SD; all out params writable per the contract.
+    use nt_security::descriptor_memory::{make_absolute, PartBuffer};
+    // SAFETY: the pointers are the caller's, as the contract of the routine says.
     unsafe {
-        let r = rel_sd as *const u8;
-        if sd_control(r) & SE_SELF_RELATIVE == 0 {
-            return STATUS_BAD_DESCRIPTOR_FORMAT;
-        }
-        let p_owner = sd_owner(r);
-        let p_group = sd_group(r);
-        let p_sacl = sd_sacl(r);
-        let p_dacl = sd_dacl(r);
-        let owner_len = if p_owner.is_null() {
-            0
-        } else {
-            sid_len(p_owner)
-        };
-        let group_len = if p_group.is_null() {
-            0
-        } else {
-            sid_len(p_group)
-        };
-        let sacl_len = if p_sacl.is_null() {
-            0
-        } else {
-            *(p_sacl.add(2) as *const u16) as usize
-        };
-        let dacl_len = if p_dacl.is_null() {
-            0
-        } else {
-            *(p_dacl.add(2) as *const u16) as usize
-        };
-        // Bail (and report required sizes) if any buffer is too small.
-        let too_small = abs_sd.is_null()
-            || SD_ABS_HEADER > *abs_sd_size as usize
-            || (!owner_size.is_null() && owner_len > *owner_size as usize)
-            || (!primary_group_size.is_null() && group_len > *primary_group_size as usize)
-            || (!dacl_size.is_null() && dacl_len > *dacl_size as usize)
-            || (!sacl_size.is_null() && sacl_len > *sacl_size as usize);
-        if too_small {
-            if !abs_sd_size.is_null() {
-                *abs_sd_size = SD_ABS_HEADER as u32;
-            }
-            if !owner_size.is_null() {
-                *owner_size = owner_len as u32;
-            }
-            if !primary_group_size.is_null() {
-                *primary_group_size = group_len as u32;
-            }
-            if !dacl_size.is_null() {
-                *dacl_size = dacl_len as u32;
-            }
-            if !sacl_size.is_null() {
-                *sacl_size = sacl_len as u32;
-            }
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        // Build the absolute header: copy the prefix, clear ptrs, drop the relative flag.
-        let a = abs_sd as *mut u8;
-        core::ptr::write_bytes(a, 0, SD_ABS_HEADER);
-        *a = *r;
-        *a.add(1) = *r.add(1);
-        let ctrl = (sd_control(r)) & !SE_SELF_RELATIVE;
-        *(a.add(0x02) as *mut u16) = ctrl;
-        // Copy each present component into the caller's buffer and set the absolute pointer.
-        if !p_owner.is_null() && !owner.is_null() {
-            core::ptr::copy(p_owner, owner as *mut u8, owner_len);
-            *(a.add(0x08) as *mut *mut c_void) = owner;
-        }
-        if !p_group.is_null() && !primary_group.is_null() {
-            core::ptr::copy(p_group, primary_group as *mut u8, group_len);
-            *(a.add(0x10) as *mut *mut c_void) = primary_group;
-        }
-        if !p_dacl.is_null() && !dacl.is_null() {
-            core::ptr::copy(p_dacl, dacl as *mut u8, dacl_len);
-            *(a.add(0x20) as *mut *mut c_void) = dacl;
-        }
-        if !p_sacl.is_null() && !sacl.is_null() {
-            core::ptr::copy(p_sacl, sacl as *mut u8, sacl_len);
-            *(a.add(0x18) as *mut *mut c_void) = sacl;
-        }
+        make_absolute(
+            rel_sd.cast(),
+            PartBuffer { address: abs_sd.cast(), size: abs_sd_size },
+            [
+                PartBuffer { address: owner.cast(), size: owner_size },
+                PartBuffer { address: primary_group.cast(), size: primary_group_size },
+                PartBuffer { address: sacl.cast(), size: sacl_size },
+                PartBuffer { address: dacl.cast(), size: dacl_size },
+            ],
+        )
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlSelfRelativeToAbsoluteSD2(PSD SelfRelative, PULONG BufferSize) -> NTSTATUS`. In-place variant

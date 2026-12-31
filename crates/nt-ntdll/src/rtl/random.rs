@@ -6,26 +6,7 @@
 //!
 //! Category A. Host-tested against known vectors.
 
-/// `RtlUniform`: one step of ntdll's LCG (`x' = (x * 0x7fffffed + 0x7fffffc3) mod 0x7fffffff`).
-/// Advances `*seed` in place and returns the new value.
-pub fn uniform(seed: &mut u32) -> u32 {
-    // The ntdll constants (`RtlUniform` in sdk/lib/rtl/random.c).
-    *seed = ((*seed as u64 * 0x7fff_ffed + 0x7fff_ffc3) % 0x7fff_ffff) as u32;
-    *seed
-}
-
-/// `RtlRandom`: returns a pseudo-random value in `[0, 0x7fffffff)`, advancing `*seed`. ntdll layers
-/// a scramble table over `RtlUniform`; we use the underlying LCG directly (deterministic + adequate
-/// for the non-cryptographic callers, e.g. temp-name generation).
-pub fn random(seed: &mut u32) -> u32 {
-    uniform(seed)
-}
-
-/// `RtlRandomEx`: identical generator to [`random`] (the `Ex` variant differs only in the scramble
-/// table, irrelevant to the LCG core).
-pub fn random_ex(seed: &mut u32) -> u32 {
-    uniform(seed)
-}
+pub use nt_rtl::random::{random, random_ex, uniform};
 
 /// CRC-32 (IEEE, reflected). Table-free bitwise form for `no_std`.
 pub fn compute_crc32(initial: u32, data: &[u8]) -> u32 {

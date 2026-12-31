@@ -128,6 +128,12 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "RtlEqualSid",
+    "RtlFindFirstRunClear",
+    "RtlRandomEx",
+    "RtlSelfRelativeToAbsoluteSD",
+    "RtlValidRelativeSecurityDescriptor",
+    "SeQueryInformationToken",
     "ExInitializeZone",
     "IoAttachDeviceByPointer",
     "IoGetAttachedDevice",
