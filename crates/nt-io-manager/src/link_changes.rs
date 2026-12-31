@@ -54,7 +54,9 @@ impl<P: ObjectManagerPort> IoManager<P> {
     /// Create a symbolic link through the Object Manager (spec §11.4).
     pub fn create_symbolic_link(&mut self, link: &NtPath, target: &NtPath) -> Result<(), NtStatus> {
         self.reserve_link_change()?;
+        self.volume_names.reserve()?;
         let object = self.port.create_symbolic_link(link, target)?;
+        self.volume_names.created(link, target);
         self.link_changes.push(LinkChange::Created {
             link: link.clone(),
             target: target.clone(),
@@ -67,6 +69,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
     pub fn delete_symbolic_link(&mut self, link: &NtPath) -> Result<(), NtStatus> {
         self.reserve_link_change()?;
         self.port.delete_symbolic_link(link)?;
+        self.volume_names.deleted(link);
         self.link_changes
             .push(LinkChange::Deleted { link: link.clone() });
         Ok(())
