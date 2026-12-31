@@ -68,17 +68,20 @@ unsafe fn free(chain: u64) {
     }
 }
 
-unsafe fn give_back(file: u64, chain: u64, written: bool, through: bool) -> Result<(), i32> {
-    let pieces = mdls(chain).map(|mdl| {
+unsafe fn pieces_of(chain: u64) -> impl Iterator<Item = Piece> {
+    mdls(chain).map(|mdl| {
         let page = read_unaligned((mdl + nt_mdl::MDL_OFF_START_VA) as *const u64);
         let offset = read_unaligned((mdl + nt_mdl::MDL_OFF_BYTE_OFFSET) as *const u32);
         Piece {
             data: (page + u64::from(offset)) as *mut u8,
             length: read_unaligned((mdl + nt_mdl::MDL_OFF_BYTE_COUNT) as *const u32),
         }
-    });
+    })
+}
+
+unsafe fn give_back(file: u64, chain: u64, written: bool, through: bool) -> Result<(), i32> {
     let result = match existing() {
-        Some(cache) => cache.release(stream_of(file), pieces, written, through),
+        Some(cache) => cache.release(stream_of(file), pieces_of(chain), written, through),
         None => Err(STATUS_INVALID_PARAMETER),
     };
     free(chain);
@@ -96,6 +99,15 @@ pub(super) unsafe fn write_complete(file: u64, chain: u64) -> Result<(), i32> {
     give_back(file, chain, true, writes_through(file))
 }
 
+/// `VOID CcMdlWriteAbort(PFILE_OBJECT, PMDL MdlChain)`.
+unsafe extern "win64" fn write_abort(file: u64, chain: u64) {
+    if let Some(cache) = existing() {
+        cache.abort(stream_of(file), pieces_of(chain));
+    }
+    free(chain);
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("CcMdlReadComplete", read_complete as *const () as usize as u64);
+    reg.bind("CcMdlWriteAbort", write_abort as *const () as usize as u64);
 }

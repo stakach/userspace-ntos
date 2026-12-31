@@ -6,7 +6,7 @@ use super::hosted_driver_cache_mdl as mdl;
 use super::*;
 use alloc::vec::Vec;
 use nt_cache_manager::driver_cache::{
-    CacheHost, CcFileSizes, DriverCache, LazyWriteOwner, VIEW_BYTES,
+    CacheHost, CcFileSizes, DeferredWrite, DriverCache, LazyWriteOwner, VIEW_BYTES,
 };
 use nt_io_manager::irp_request_flags::{
     IRP_NOCACHE, IRP_PAGING_IO, IRP_SYNCHRONOUS_API, IRP_SYNCHRONOUS_PAGING_IO,
@@ -196,6 +196,10 @@ impl CacheHost for Host {
         print_str(b"\n");
     }
 
+    fn post(&self, write: DeferredWrite) {
+        hosted_driver_cache_control::post(write);
+    }
+
     fn closed(&self, file: u64, events: Vec<u64>) {
         if file != 0 {
             s_obf_dereference_object(file);
@@ -316,12 +320,13 @@ pub(super) unsafe extern "win64" fn raising_call_step(
 ) -> i32 {
     let argument = |index: usize| arguments.add(index).read();
     let outcome = match nt_unwind::seh_linkage_image::RAISING_CALLS.get(number as usize) {
-        Some(&"CcCopyRead") => copy_read_export(
+        // The last argument of the others is the thread whose transfer it is; nobody counts those.
+        Some(&"CcCopyRead" | &"CcCopyReadEx") => copy_read_export(
             argument(0), argument(1), argument(2) as u32, argument(3) as u8 != 0, argument(4),
             argument(5),
         )
         .map(u64::from),
-        Some(&"CcCopyWrite") => copy_write_export(
+        Some(&"CcCopyWrite" | &"CcCopyWriteEx") => copy_write_export(
             argument(0), argument(1), argument(2) as u32, argument(3) as u8 != 0, argument(4),
         )
         .map(u64::from),
@@ -469,8 +474,9 @@ pub(super) unsafe fn complete(iosb: u64, status: i32, information: u64) {
 }
 
 /// `BOOLEAN CcCanIWrite(PFILE_OBJECT, ULONG BytesToWrite, BOOLEAN Wait, UCHAR Retrying)`.
-pub(super) extern "win64" fn can_i_write(_file: u64, bytes: u32, wait: u8, _retrying: u8) -> u8 {
-    existing().is_none_or(|cache| cache.can_write(u64::from(bytes), wait != 0)).into()
+pub(super) extern "win64" fn can_i_write(_file: u64, bytes: u32, wait: u8, retrying: u8) -> u8 {
+    let can = |cache: &Cache| cache.can_write(u64::from(bytes), wait != 0, retrying != 0);
+    existing().is_none_or(can).into()
 }
 
 /// `VOID CcFlushCache(PSECTION_OBJECT_POINTERS, PLARGE_INTEGER, ULONG Length, PIO_STATUS_BLOCK)`.
@@ -498,11 +504,18 @@ unsafe extern "win64" fn purge_cache_section(
         let Ok(at) = offset_at(offset) else { return 0 };
         Some((at, u64::from(length)))
     };
-    let purged = cache.purge(stream, range, uninitialize & 1 != 0);
+    purge_range(cache, stream, range, uninitialize & 1 != 0).into()
+}
+
+/// Whether nothing of the range is cached any more.
+pub(super) unsafe fn purge_range(
+    cache: &Cache, stream: u64, range: Option<(u64, u64)>, uninitialize: bool,
+) -> bool {
+    let purged = cache.purge(stream, range, uninitialize);
     for file in purged.files {
         write_unaligned((file + FILE_PRIVATE_CACHE_MAP) as *mut u64, 0);
     }
-    purged.complete.into()
+    purged.complete
 }
 
 /// `VOID CcSetFileSizes(PFILE_OBJECT, PCC_FILE_SIZES)`.

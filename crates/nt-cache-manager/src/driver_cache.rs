@@ -14,7 +14,7 @@
 //! together with pinned data at most three eighths.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
@@ -44,6 +44,23 @@ pub struct CcFileSizes {
 pub struct LazyWriteOwner {
     pub callbacks: u64,
     pub context: u64,
+}
+
+/// What a file system asks for one stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheAttributes {
+    /// Read no more than what is asked for.
+    pub no_read_ahead: bool,
+    /// Unwritten data waits for a flush; the lazy writer leaves it alone.
+    pub no_write_behind: bool,
+}
+
+/// A write that waits until the cache has room for it. The cache only calls its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredWrite {
+    pub routine: u64,
+    pub contexts: [u64; 2],
+    pub bytes: u64,
 }
 
 /// What [`DriverCache::purge`] did.
@@ -85,6 +102,8 @@ pub trait CacheHost {
     fn release_from_lazy_write(&self, owner: LazyWriteOwner);
     /// Data that could not be written is dropped.
     fn lost_write(&self, file: u64, status: i32);
+    /// There is room for the write now.
+    fn post(&self, write: DeferredWrite);
     /// Give back the reference on `file` and signal the uninitialize events.
     fn closed(&self, file: u64, events: Vec<u64>);
 }
@@ -108,6 +127,7 @@ struct Stream {
     /// The file object transfers go through; the cache holds a reference on it.
     file: u64,
     owner: LazyWriteOwner,
+    attributes: CacheAttributes,
     sizes: CcFileSizes,
     /// How far cached writes have reached.
     written_to: i64,
@@ -145,8 +165,17 @@ enum Source {
     Zeros,
 }
 
+impl Stream {
+    /// Whether the lazy writer writes this stream's data. The last close asks for that too.
+    fn is_lazily_written(&self) -> bool {
+        (self.openers.is_empty() || !self.attributes.no_write_behind)
+            && self.views.iter().any(|view| view.dirty != 0)
+    }
+}
+
 struct State {
     streams: BTreeMap<u64, Box<Stream>>,
+    deferred: VecDeque<DeferredWrite>,
     views: usize,
     /// Views with pieces in their users' hands.
     held_views: usize,
@@ -179,6 +208,11 @@ fn first_run(pages: u16) -> (u32, u32) {
 
 fn pages_up(bytes: u64) -> u64 {
     bytes.next_multiple_of(PAGE_BYTES)
+}
+
+/// How many views `length` bytes may touch, about.
+fn views_of(length: u64) -> usize {
+    (length / VIEW_BYTES) as usize + 1
 }
 
 /// The part of a byte range inside view `index`: its pages, whole or in part.
@@ -247,6 +281,7 @@ impl<H: CacheHost> DriverCache<H> {
         assert!(maximum_views >= 4);
         let state = State {
             streams: BTreeMap::new(),
+            deferred: VecDeque::new(),
             views: 0,
             held_views: 0,
             dirty_views: 0,
@@ -325,6 +360,7 @@ impl<H: CacheHost> DriverCache<H> {
                 Box::new(Stream {
                     file,
                     owner,
+                    attributes: CacheAttributes::default(),
                     sizes,
                     written_to: 0,
                     openers,
@@ -852,21 +888,121 @@ impl<H: CacheHost> DriverCache<H> {
     }
 
     /// `CcCanIWrite`: whether `length` more bytes may wait in the cache. A caller that can wait
-    /// owns no file system resource, so it writes data out itself.
-    pub fn can_write(&self, length: u64, wait: bool) -> bool {
+    /// owns no file system resource, so it writes data out itself. A new write stands behind the
+    /// deferred ones; one of those is `retrying`.
+    pub fn can_write(&self, length: u64, wait: bool, retrying: bool) -> bool {
         let fits = || {
             self.host.lock();
             // SAFETY: the lock is held.
-            let dirty = unsafe { self.state() }.dirty_views;
+            let turn = retrying || unsafe { self.state() }.deferred.is_empty();
+            let fits = turn && self.has_room(length, 0);
             self.host.unlock();
-            let wanted = (length / VIEW_BYTES) as usize + 1;
-            dirty == 0 || dirty.saturating_add(wanted) <= self.maximum_views / 2
+            fits
         };
         fits()
             || (wait && {
                 self.lazy_write();
                 fits()
             })
+    }
+
+    /// Whether the views of `length` bytes may become dirty besides `others`. The lock is held.
+    fn has_room(&self, length: u64, others: usize) -> bool {
+        // SAFETY: the lock is held.
+        let dirty = unsafe { self.state() }.dirty_views.saturating_add(others);
+        dirty == 0 || dirty.saturating_add(views_of(length)) <= self.maximum_views / 2
+    }
+
+    /// `CcDeferWrite`: call the owner of a write once it fits, a `retrying` one first.
+    pub fn defer(&self, write: DeferredWrite, retrying: bool) {
+        self.host.lock();
+        // SAFETY: the lock is held.
+        let deferred = &mut unsafe { self.state() }.deferred;
+        let kept = deferred.try_reserve(1).is_ok();
+        if kept && retrying {
+            deferred.push_front(write);
+        } else if kept {
+            deferred.push_back(write);
+        }
+        self.host.schedule(true);
+        self.host.unlock();
+        if !kept {
+            // Then it has to try again until there is room.
+            self.host.post(write);
+        }
+    }
+
+    /// Call the owners of the deferred writes that fit, all together.
+    fn post_deferred(&self) {
+        let mut others = 0;
+        loop {
+            self.host.lock();
+            // SAFETY: the lock is held.
+            let next = unsafe { self.state() }.deferred.front().copied();
+            let next = next.filter(|write| self.has_room(write.bytes, others));
+            if next.is_some() {
+                // SAFETY: the lock is held.
+                unsafe { self.state() }.deferred.pop_front();
+            }
+            self.host.unlock();
+            let Some(write) = next else { return };
+            others += views_of(write.bytes);
+            self.host.post(write);
+        }
+    }
+
+    /// `CcSetAdditionalCacheAttributes`.
+    pub fn set_attributes(&self, stream: u64, attributes: CacheAttributes) {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held.
+            unsafe { self.state() }.stream(stream).attributes = attributes;
+        });
+    }
+
+    /// `MmPrefetchPages`: read a range that will be used soon, as long as that takes no view from
+    /// anybody. `None` when the stream is not cached.
+    pub fn prefetch(&self, stream: u64, offset: u64, length: u64) -> Option<Result<(), i32>> {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held at every use.
+            unsafe {
+                let size = self.state().stream(stream).sizes.file_size.max(0) as u64;
+                let end = offset.saturating_add(length).min(pages_up(size));
+                let mut at = offset;
+                while at < end {
+                    let index = at / VIEW_BYTES;
+                    if self.state().view(stream, index).is_none()
+                        && self.state().views >= self.maximum_views
+                    {
+                        break;
+                    }
+                    if let Ready::Yes =
+                        self.ready(stream, index, pages_in_view(index, at, end), true)?
+                    {
+                        at = (index + 1) * VIEW_BYTES;
+                    }
+                }
+                Ok(())
+            }
+        })
+    }
+
+    /// `CcMdlWriteAbort`: pieces that were to be filled are given back. What they hold is not
+    /// the file's data, so it is read again when somebody wants it.
+    pub fn abort(&self, stream: u64, pieces: impl IntoIterator<Item = Piece>) {
+        self.with_stream(stream, || {
+            for piece in pieces {
+                // SAFETY: the lock is held.
+                unsafe {
+                    let (start, end) = self.place(stream, piece);
+                    let index = start / VIEW_BYTES;
+                    self.give_back(stream, index);
+                    let view = self.state().view(stream, index).expect("just used");
+                    if view.users == 0 {
+                        view.valid &= !(pages_in_view(index, start, end) & !view.dirty);
+                    }
+                }
+            }
+        });
     }
 
     /// `CcFlushCache` of one stream, or of a range of it: the status and the bytes written.
@@ -922,9 +1058,8 @@ impl<H: CacheHost> DriverCache<H> {
         // SAFETY: the lock is held at every use.
         unsafe {
             loop {
-                let waiting = |known: &Stream| {
-                    known.openers.is_empty() || known.views.iter().any(|view| view.dirty != 0)
-                };
+                let waiting =
+                    |known: &Stream| known.openers.is_empty() || known.is_lazily_written();
                 let next = self
                     .state()
                     .streams
@@ -939,7 +1074,15 @@ impl<H: CacheHost> DriverCache<H> {
                 };
                 after = next;
             }
-            let left = self.state().dirty_views != 0;
+            self.host.unlock();
+            self.post_deferred();
+            self.host.lock();
+            let state = self.state();
+            let left = !state.deferred.is_empty()
+                || state
+                    .streams
+                    .values()
+                    .any(|known| known.is_lazily_written());
             self.host.unlock();
             left
         }
@@ -1000,7 +1143,10 @@ impl<H: CacheHost> DriverCache<H> {
             }
             // Read on to the end of the view or of the file: the next read is often there.
             let (first, _) = first_run(missing);
-            let absent = !(view.valid | view.filling) & pages_in_view(index, 0, size);
+            let mut absent = !(view.valid | view.filling) & pages_in_view(index, 0, size);
+            if state.stream(key).attributes.no_read_ahead {
+                absent = 0;
+            }
             let (_, end) = first_run((absent | missing) & mask(first, VIEW_PAGES));
             let run = mask(first, end);
             let data = self

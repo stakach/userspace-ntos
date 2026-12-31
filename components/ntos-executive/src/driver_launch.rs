@@ -864,6 +864,8 @@ mod hosted_driver_cache;
 mod hosted_driver_cache_map;
 #[path = "hosted_driver_cache_mdl.rs"]
 mod hosted_driver_cache_mdl;
+#[path = "hosted_driver_cache_control.rs"]
+mod hosted_driver_cache_control;
 #[path = "hosted_driver_section_use.rs"]
 mod hosted_driver_section_use;
 pub(crate) use hosted_driver_section_use::{
@@ -38156,6 +38158,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_cache::bind(reg);
     hosted_driver_cache_mdl::bind(reg);
     hosted_driver_cache_map::bind(reg);
+    hosted_driver_cache_control::bind(reg);
     hosted_driver_fast_io::bind(reg);
     reg.bind(
         "IoBuildAsynchronousFsdRequest",
