@@ -33,7 +33,7 @@ class Wow64ShellTests(unittest.TestCase):
     def test_the_registry_query_needs_a_value(self):
         command = "C:\\Users\\User>c:\\windows\\syswow64\\reg.exe query hkcu\\environment\n"
         key = "HKEY_CURRENT_USER\\environment\n"
-        for kind in ("REG_EXPAND_SZ", "REG_SZ", "REG EXPAND SZ"):
+        for kind in ("REG_EXPAND_SZ", "REG_SZ", "REG EXPAND SZ", "\u2014_REG_EXPAND SZ"):
             self.assertTrue(contains_wow64_registry(f"{command}{key}    TEMP    {kind}    x\n"))
         self.assertFalse(contains_wow64_registry(f"{command}{key}"))
         self.assertFalse(contains_wow64_registry("    TEMP    REG_SZ    x\n"))
