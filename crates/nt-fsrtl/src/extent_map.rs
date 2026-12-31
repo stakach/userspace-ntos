@@ -47,7 +47,11 @@ impl Run {
 
     /// The volume address of `at`, a file address in this run.
     pub fn volume_at(&self, at: i64) -> i64 {
-        if self.volume == HOLE { HOLE } else { self.volume + (at - self.start) }
+        if self.volume == HOLE {
+            HOLE
+        } else {
+            self.volume + (at - self.start)
+        }
     }
 }
 
@@ -74,10 +78,17 @@ struct Pieces {
 
 impl Pieces {
     fn push(&mut self, next: i64, volume: i64) {
-        let from = self.count.checked_sub(1).map_or(self.start, |last| self.pairs[last].next);
-        if next <= from { return; }
+        let from = self
+            .count
+            .checked_sub(1)
+            .map_or(self.start, |last| self.pairs[last].next);
+        if next <= from {
+            return;
+        }
         if let Some(last) = self.count.checked_sub(1) {
-            let start = last.checked_sub(1).map_or(self.start, |before| self.pairs[before].next);
+            let start = last
+                .checked_sub(1)
+                .map_or(self.start, |before| self.pairs[before].next);
             let last = &mut self.pairs[last];
             let continued = if last.volume == HOLE {
                 volume == HOLE
@@ -96,7 +107,13 @@ impl Pieces {
 
 impl ExtentMap {
     pub fn empty(pool_type: u16) -> Self {
-        Self { maximum_pairs: 0, pairs: 0, pool_type, flags: 0, mapping: ptr::null_mut() }
+        Self {
+            maximum_pairs: 0,
+            pairs: 0,
+            pool_type,
+            flags: 0,
+            mapping: ptr::null_mut(),
+        }
     }
 
     pub fn runs(&self) -> u32 {
@@ -110,10 +127,21 @@ impl ExtentMap {
     }
 
     pub fn run(&self, index: u32) -> Option<Run> {
-        if index >= self.pairs { return None; }
+        if index >= self.pairs {
+            return None;
+        }
         let Pair { next, volume } = self.pair(index);
-        let start = if index == 0 { 0 } else { self.pair(index - 1).next };
-        Some(Run { index, start, length: next - start, volume })
+        let start = if index == 0 {
+            0
+        } else {
+            self.pair(index - 1).next
+        };
+        Some(Run {
+            index,
+            start,
+            length: next - start,
+            volume,
+        })
     }
 
     pub fn last(&self) -> Option<Run> {
@@ -126,22 +154,31 @@ impl ExtentMap {
 
     /// The run that holds the file address `at`; none behind the last run.
     pub fn find(&self, at: i64) -> Option<Run> {
-        if at < 0 || at >= self.end() { return None; }
+        if at < 0 || at >= self.end() {
+            return None;
+        }
         let (mut low, mut high) = (0, self.pairs - 1);
         while low < high {
             let middle = low + (high - low) / 2;
-            if self.pair(middle).next <= at { low = middle + 1 } else { high = middle }
+            if self.pair(middle).next <= at {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         }
         self.run(low)
     }
 
-    /// Use `block` of `pairs` places from now on. Answers with the block to free, or null.
+    /// Use `block` of `pairs` places from now on, unless the map has as many already. Answers
+    /// with the block to free, or null.
     ///
     /// # Safety
     /// `block` is writable, aligned, has [`PAIR_SIZE`] bytes for each of `pairs`, and is not used
     /// by anybody else.
     pub unsafe fn grow(&mut self, block: *mut u8, pairs: u32) -> *mut u8 {
-        assert!(pairs >= self.pairs);
+        if pairs <= self.maximum_pairs {
+            return block;
+        }
         let block = block.cast::<Pair>();
         if self.pairs != 0 {
             ptr::copy_nonoverlapping(self.mapping, block, self.pairs as usize);
@@ -153,7 +190,10 @@ impl ExtentMap {
     /// Forget every run. Answers with the block to free, or null.
     pub fn take_block(&mut self) -> *mut u8 {
         let block = self.mapping;
-        *self = Self { flags: self.flags, ..Self::empty(self.pool_type) };
+        *self = Self {
+            flags: self.flags,
+            ..Self::empty(self.pool_type)
+        };
         block.cast()
     }
 
@@ -163,7 +203,9 @@ impl ExtentMap {
         if at < 0 || volume < 0 || length <= 0 || volume.checked_add(length).is_none() {
             return Ok(Added::Conflict);
         }
-        let Some(end) = at.checked_add(length) else { return Ok(Added::Conflict) };
+        let Some(end) = at.checked_add(length) else {
+            return Ok(Added::Conflict);
+        };
         let mut run = self.find(at);
         while let Some(seen) = run.filter(|run| run.start < end) {
             let shared = seen.start.max(at);
@@ -177,7 +219,9 @@ impl ExtentMap {
 
     /// Make the `length` addresses from `at` a hole; at the end of the map they are cut off.
     pub fn remove(&mut self, at: i64, length: i64) -> Result<(), NeedsRoom> {
-        if at < 0 || length <= 0 || at >= self.end() { return Ok(()); }
+        if at < 0 || length <= 0 || at >= self.end() {
+            return Ok(());
+        }
         self.set(at, at.saturating_add(length).min(self.end()), HOLE)
     }
 
@@ -196,7 +240,10 @@ impl ExtentMap {
         let behind = last.map_or(self.pairs, |run| run.index + 1);
         let to = (behind + 1).min(self.pairs);
         let mut pieces = Pieces {
-            pairs: [Pair { next: 0, volume: HOLE }; 6],
+            pairs: [Pair {
+                next: 0,
+                volume: HOLE,
+            }; 6],
             count: 0,
             start: self.run(from).map_or(0, |run| run.start),
         };

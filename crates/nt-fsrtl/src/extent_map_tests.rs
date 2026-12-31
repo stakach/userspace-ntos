@@ -8,7 +8,10 @@ struct Owned {
 
 impl Owned {
     fn new() -> Self {
-        Self { map: ExtentMap::empty(1), blocks: Vec::new() }
+        Self {
+            map: ExtentMap::empty(1),
+            blocks: Vec::new(),
+        }
     }
 
     fn with_room<T>(&mut self, change: impl Fn(&mut ExtentMap) -> Result<T, NeedsRoom>) -> T {
@@ -66,7 +69,13 @@ fn a_mapped_address_does_not_move() {
     assert_eq!(map.all(), [(0, 10, 100)]);
     assert!(map.add(5, 105, 10));
     assert_eq!(map.all(), [(0, 15, 100)]);
-    for (at, volume, length) in [(-1, 0, 1), (0, -1, 1), (0, 100, 0), (i64::MAX, 0, 1), (20, i64::MAX, 1)] {
+    for (at, volume, length) in [
+        (-1, 0, 1),
+        (0, -1, 1),
+        (0, 100, 0),
+        (i64::MAX, 0, 1),
+        (20, i64::MAX, 1),
+    ] {
         assert!(!map.add(at, volume, length));
     }
 }
@@ -76,7 +85,15 @@ fn a_lookup_finds_the_run_or_the_hole_but_nothing_behind_the_end() {
     let mut map = Owned::new();
     assert!(map.map.find(0).is_none() && map.map.last().is_none());
     map.add(10, 100, 5);
-    assert_eq!(map.map.find(12), Some(Run { index: 1, start: 10, length: 5, volume: 100 }));
+    assert_eq!(
+        map.map.find(12),
+        Some(Run {
+            index: 1,
+            start: 10,
+            length: 5,
+            volume: 100
+        })
+    );
     assert_eq!(map.map.find(12).unwrap().volume_at(12), 102);
     assert_eq!(map.map.find(3).unwrap().volume_at(3), HOLE);
     assert!(map.map.find(15).is_none() && map.map.find(-1).is_none());
@@ -124,21 +141,36 @@ fn random_changes_agree_with_a_plain_table() {
                 _ => {
                     // Few places on the volume, so that runs often continue each other.
                     let volume = at + 100 * (1 + random(2));
-                    let fits = range.clone().zip(volume..)
+                    let fits = range
+                        .clone()
+                        .zip(volume..)
                         .all(|(at, volume)| table[at] == HOLE || table[at] == volume);
                     assert_eq!(map.add(at, volume, length), fits);
-                    if fits { range.zip(volume..).for_each(|(at, volume)| table[at] = volume); }
+                    if fits {
+                        range
+                            .zip(volume..)
+                            .for_each(|(at, volume)| table[at] = volume);
+                    }
                 }
             }
-            let end = table.iter().rposition(|volume| *volume != HOLE).map_or(0, |last| last + 1);
+            let end = table
+                .iter()
+                .rposition(|volume| *volume != HOLE)
+                .map_or(0, |last| last + 1);
             for (at, volume) in table.iter().enumerate() {
                 let found = map.map.find(at as i64).map(|run| run.volume_at(at as i64));
                 assert_eq!(found, (at < end).then_some(*volume));
             }
             for pair in map.all().windows(2) {
-                let [(start, length, volume), (next, _, after)] = pair else { unreachable!() };
+                let [(start, length, volume), (next, _, after)] = pair else {
+                    unreachable!()
+                };
                 assert_eq!(start + length, *next);
-                let one = if *volume == HOLE { *after == HOLE } else { volume + length == *after };
+                let one = if *volume == HOLE {
+                    *after == HOLE
+                } else {
+                    volume + length == *after
+                };
                 assert!(!one, "two runs that are one");
             }
         }
