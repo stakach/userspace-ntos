@@ -98,6 +98,10 @@ mod hosted_wmi_reginfo;
 mod hosted_wmi_event;
 #[path = "hosted_driver_ndis_memory.rs"]
 mod hosted_driver_ndis_memory;
+#[path = "hosted_driver_ndis_timer.rs"]
+mod hosted_driver_ndis_timer;
+#[path = "hosted_driver_ndis_library.rs"]
+mod hosted_driver_ndis_library;
 #[path = "hosted_driver_ndis_interrupt.rs"]
 mod hosted_driver_ndis_interrupt;
 #[path = "hosted_ndis_shutdown.rs"]
@@ -1285,7 +1289,7 @@ use nt_hosted_runtime::{
     NDIS_MINIPORT_BLOCK_STATUS_COMPLETE_HANDLER_OFFSET_X64,
     NDIS_MINIPORT_BLOCK_STATUS_HANDLER_OFFSET_X64,
     NDIS_MINIPORT_BLOCK_TD_COMPLETE_HANDLER_OFFSET_X64, NDIS_MINIPORT_CHARACTERISTICS_CALLBACK_CAP,
-    NDIS_MINIPORT_INTERRUPT_LEN_X64, NDIS_MINIPORT_TIMER_LEN_X64,
+    NDIS_MINIPORT_INTERRUPT_LEN_X64,
     NDIS_PROTOCOL_CHARACTERISTICS_NAME_OFFSET_X64,
 };
 use nt_io_abi::{
@@ -1699,7 +1703,6 @@ pub const SH_DMA_OPS_BLOB: u64 = 0x428; // out: driver-visible DMA_OPERATIONS pr
 pub const SH_DMA_REQUESTED_LEN: u64 = 0x430; // out: AllocateCommonBuffer requested length
 pub const SH_DMA_ALLOCATED_VA: u64 = 0x438; // out: AllocateCommonBuffer CPU VA
 pub const SH_DMA_ALLOCATED_LOGICAL: u64 = 0x440; // out: AllocateCommonBuffer logical address
-pub const SH_DMA_FREED_LOGICAL: u64 = 0x448; // out: last FreeCommonBuffer logical address
 pub const SH_RESOURCE_INTERRUPT_ID: u64 = 0x450; // out: canonical nt-resource-manager interrupt id
 pub const SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR: u64 = 0x458; // out: last delivered vector
 pub const SH_RESOURCE_INTERRUPT_ISR_CLAIMED: u64 = 0x460; // out: last ISR BOOLEAN result
@@ -1906,14 +1909,11 @@ const NDIS_MINIPORT_SEND_PACKETS_CALLBACK_OFFSET_X64: u64 = 0x78;
 const NDIS_MINIPORT_ALLOCATE_COMPLETE_CALLBACK_OFFSET_X64: u64 = 0x80;
 const HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT: u8 = 1;
 const HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL: u8 = 2;
-const HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER: u8 = 3;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM: u8 = 4;
 const HOSTED_PROVIDER_CALLBACK_KIND_DXG: u8 = 5;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT: u8 = 6;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_INTERRUPT: u8 = 7;
 const HOSTED_PROVIDER_CALLBACK_KIND_NDIS_SHUTDOWN: u8 = 8;
-const NDIS_MINIPORT_TIMER_DPC_OFFSET_X64: u64 = 0x40;
-const NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64: u64 = 0x80;
 const NDIS_WORK_ITEM_CONTEXT_OFFSET_X64: u64 = 0x00;
 const NDIS_WORK_ITEM_ROUTINE_OFFSET_X64: u64 = 0x08;
 const NDIS_WORK_ITEM_ROUTINE_CALLBACK_OFFSET_X64: u64 = 0x08;
@@ -12961,6 +12961,8 @@ impl HostedDmaAllocationGuard {
     }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
+/// The most map registers that one transfer may ask for.
+const HOSTED_DMA_MAP_REGISTER_LIMIT: u32 = 64;
 const HOSTED_DMA_MAP_REGISTER_SIGNATURE: u64 = 0x4D41_5052_4547_3031; // "MAPREG01"
 const HOSTED_DMA_ADAPTER_SIGNATURE: u64 = 0x444D_4144_4150_3031; // "DMADAP01"
 const HOSTED_DMA_ADAPTER_SIZE: u64 = 0x40;
@@ -13376,7 +13378,11 @@ extern "win64" fn s_dma_allocate_common_buffer(
             return 0;
         };
         let requested = length as u64;
-        if requested == 0 || requested > metadata.grant_len {
+        // Transfers get their pages from the same window. NT keeps map registers apart, so no
+        // number of common buffers can stop a device's transfers.
+        let common_len = metadata.grant_len
+            .saturating_sub(HOSTED_DMA_MAP_REGISTER_LIMIT as u64 * HOSTED_DMA_COMMON_ALIGNMENT);
+        if requested == 0 || requested > common_len {
             return 0;
         }
 
@@ -13389,7 +13395,7 @@ extern "win64" fn s_dma_allocate_common_buffer(
             let Some(end) = aligned.checked_add(requested) else {
                 return 0;
             };
-            if end > metadata.grant_len {
+            if end > common_len {
                 return 0;
             }
             let Some(candidate_logical) = metadata.grant_logical.checked_add(aligned) else {
@@ -13607,10 +13613,6 @@ extern "win64" fn s_dma_free_common_buffer(
                 );
             }
             let _allocation_guard = HostedDmaAllocationGuard::acquire();
-            write_volatile(
-                (FSD_SHARED_VADDR + SH_DMA_FREED_LOGICAL) as *mut u64,
-                active_logical,
-            );
             clear_dma_allocation_record(record);
             if read_volatile((FSD_SHARED_VADDR + SH_DMA_ALLOCATED_LOGICAL) as *const u64)
                 == active_logical
@@ -14294,7 +14296,7 @@ extern "win64" fn s_dma_allocate_adapter_channel(
             return STATUS_INVALID_PARAMETER;
         };
         if number_of_map_registers == 0
-            || number_of_map_registers > 64
+            || number_of_map_registers > HOSTED_DMA_MAP_REGISTER_LIMIT
             || execution_routine == 0
         {
             return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
@@ -14857,7 +14859,7 @@ const HOSTED_SG_LIST_SIZE_ONE: u64 = 0x28;
 const HOSTED_SG_ELEMENT_OFFSET: u64 = 0x10;
 
 unsafe fn dma_allocate_map_register_token(adapter: u64, number_of_map_registers: u32) -> u64 {
-    if number_of_map_registers == 0 || number_of_map_registers > 64 {
+    if number_of_map_registers == 0 || number_of_map_registers > HOSTED_DMA_MAP_REGISTER_LIMIT {
         return 0;
     }
     let Some(metadata) = dma_adapter_metadata(adapter) else { return 0; };
@@ -18109,7 +18111,10 @@ pub(crate) unsafe fn hosted_driver_timer_wake_due(
 
             let mut dpc_queue = 0;
             if let Some(dpc) = expiry.dpc_ptr {
-                if queue_hosted_driver_dpc(instance_index, dpc, None, None, 0, 0, None).is_err() {
+                // The DPC of a device that has gone still runs, without one.
+                let device = expiry.dpc_resource.filter(|device|
+                    hosted_dpc_binding_for_resource(*device, instance_index).is_some());
+                if queue_hosted_driver_dpc(instance_index, dpc, None, None, 0, 0, device).is_err() {
                     dpc_queue = 2;
                     let drops = read_volatile((inst.exec_shared_va + SH_DPC_QUEUE_DROPS) as *const u64);
                     write_volatile(
@@ -22647,8 +22652,6 @@ struct ProviderMarshalState {
     miniport_interrupt_provider_component_va: u64,
     miniport_interrupt_free_on_success: bool,
     miniport_interrupt_construction_index: usize,
-    miniport_timer_construction_index: usize,
-    miniport_timer_shadow_index: usize,
     ndis_work_item_construction_index: usize,
     ndis_work_item_schedule_token: Option<HostedOneShotCallbackToken>,
     ndis_work_item_parent_constructing: bool,
@@ -22684,6 +22687,8 @@ struct ProviderMarshalState {
     ndis_packet_copyback_bytes: u64,
     ndis_packet_array_copyback_provider_exec_va: u64,
     ndis_packet_array_copyback_count: u64,
+    ndis_returned_packets_exec_va: u64,
+    ndis_returned_packets_count: u64,
     ndis_packet_free_on_success: bool,
     ndis_packet_free_dependent_component_va: u64,
     ndis6_context: Option<hosted_ndis6::NamedContext>,
@@ -22727,8 +22732,6 @@ impl ProviderMarshalState {
             miniport_interrupt_provider_component_va: 0,
             miniport_interrupt_free_on_success: false,
             miniport_interrupt_construction_index: usize::MAX,
-            miniport_timer_construction_index: usize::MAX,
-            miniport_timer_shadow_index: usize::MAX,
             ndis_work_item_construction_index: usize::MAX,
             ndis_work_item_schedule_token: None,
             ndis_work_item_parent_constructing: false,
@@ -22764,6 +22767,8 @@ impl ProviderMarshalState {
             ndis_packet_copyback_bytes: 0,
             ndis_packet_array_copyback_provider_exec_va: 0,
             ndis_packet_array_copyback_count: 0,
+            ndis_returned_packets_exec_va: 0,
+            ndis_returned_packets_count: 0,
             ndis_packet_free_on_success: false,
             ndis_packet_free_dependent_component_va: 0,
             ndis6_context: None,
@@ -22789,6 +22794,8 @@ struct HostedProviderNdisPacketShadow {
     dependent_sg_component_owned_by_bridge: bool,
     construction_buffer_component_vas: [u64; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
     construction_buffer_count: u8,
+    /// Set while a protocol holds a packet that ndis indicated to it.
+    received: Option<hosted_ndis_packet_loan::Received>,
 }
 
 impl HostedProviderNdisPacketShadow {
@@ -22809,6 +22816,7 @@ impl HostedProviderNdisPacketShadow {
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         }
     }
 }
@@ -22880,41 +22888,6 @@ impl HostedProviderMiniportInterruptShadow {
             provider_component_va: 0,
             provider_allocation: None,
             provider_component_owned_by_bridge: false,
-            bytes: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct HostedProviderMiniportTimerShadow {
-    present: bool,
-    construction_state: HostedProviderConstructionState,
-    owner: HostedProviderObjectOwner,
-    provider_instance: usize,
-    dependent_instance: usize,
-    device_id: u64,
-    dependent_component_va: u64,
-    provider_component_va: u64,
-    callback_target: u64,
-    callback_thunk: u64,
-    callback_binding: Option<HostedExecutableThunkBinding>,
-    bytes: u64,
-}
-
-impl HostedProviderMiniportTimerShadow {
-    const fn empty() -> Self {
-        Self {
-            present: false,
-            construction_state: HostedProviderConstructionState::Published,
-            owner: EMPTY_HOSTED_PROVIDER_OBJECT_OWNER,
-            provider_instance: 0,
-            dependent_instance: 0,
-            device_id: 0,
-            dependent_component_va: 0,
-            provider_component_va: 0,
-            callback_target: 0,
-            callback_thunk: 0,
-            callback_binding: None,
             bytes: 0,
         }
     }
@@ -23264,9 +23237,6 @@ static mut HOSTED_PROVIDER_MINIPORT_INTERRUPT_SHADOWS: Option<
     Vec<HostedProviderMiniportInterruptShadow>,
 > = None;
 static HOSTED_PROVIDER_MINIPORT_INTERRUPT_SHADOW_REJECTIONS: AtomicU64 = AtomicU64::new(0);
-static mut HOSTED_PROVIDER_MINIPORT_TIMER_SHADOWS: Option<Vec<HostedProviderMiniportTimerShadow>> =
-    None;
-static HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static mut HOSTED_PROVIDER_NDIS_WORK_ITEM_SHADOWS: Option<Vec<HostedProviderNdisWorkItemShadow>> =
     None;
 static HOSTED_PROVIDER_NDIS_WORK_ITEM_SHADOW_REJECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -23396,20 +23366,6 @@ unsafe fn hosted_provider_miniport_interrupt_shadows_mut(
 unsafe fn hosted_provider_miniport_interrupt_shadows(
 ) -> Option<&'static Vec<HostedProviderMiniportInterruptShadow>> {
     (&*core::ptr::addr_of!(HOSTED_PROVIDER_MINIPORT_INTERRUPT_SHADOWS)).as_ref()
-}
-
-unsafe fn hosted_provider_miniport_timer_shadows_mut(
-) -> &'static mut Vec<HostedProviderMiniportTimerShadow> {
-    let slot = &mut *core::ptr::addr_of_mut!(HOSTED_PROVIDER_MINIPORT_TIMER_SHADOWS);
-    if slot.is_none() {
-        *slot = Some(Vec::new());
-    }
-    slot.as_mut().unwrap()
-}
-
-unsafe fn hosted_provider_miniport_timer_shadows(
-) -> Option<&'static Vec<HostedProviderMiniportTimerShadow>> {
-    (&*core::ptr::addr_of!(HOSTED_PROVIDER_MINIPORT_TIMER_SHADOWS)).as_ref()
 }
 
 unsafe fn hosted_provider_ndis_work_item_shadows_mut(
@@ -23919,7 +23875,6 @@ fn print_hosted_provider_callback_kind_name(kind: u8) {
     match kind {
         HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT => print_str(b"miniport"),
         HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL => print_str(b"protocol"),
-        HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER => print_str(b"miniport-timer"),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM => print_str(b"ndis-work-item"),
         HOSTED_PROVIDER_CALLBACK_KIND_DXG => print_str(b"dxg"),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT => print_str(b"ndis6-miniport"),
@@ -23937,10 +23892,6 @@ fn print_hosted_provider_callback_name(record: HostedProviderCallbackRecord) {
         HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL => {
             print_ndis_protocol_callback_name(record.callback_offset)
         }
-        HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER => match record.callback_offset {
-            NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64 => print_str(b"TimerFunction"),
-            _ => print_str(b"unknown"),
-        },
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM => match record.callback_offset {
             NDIS_WORK_ITEM_ROUTINE_CALLBACK_OFFSET_X64 => print_str(b"WorkItemRoutine"),
             _ => print_str(b"unknown"),
@@ -25673,11 +25624,6 @@ unsafe fn abort_provider_export_marshal_before_dispatch(state: &ProviderMarshalS
             STATUS_DEVICE_NOT_READY,
         );
     }
-    if state.miniport_timer_construction_index != usize::MAX {
-        rollback_hosted_provider_miniport_timer_construction(
-            state.miniport_timer_construction_index,
-        );
-    }
     if state.ndis_work_item_construction_index != usize::MAX {
         if let Some(token) = state.ndis_work_item_schedule_token {
             abort_hosted_provider_ndis_work_item_schedule(
@@ -25696,11 +25642,6 @@ unsafe fn abort_provider_export_marshal_after_possible_dispatch(state: &Provider
     if state.miniport_interrupt_construction_index != usize::MAX {
         retain_indeterminate_hosted_provider_miniport_interrupt_construction(
             state.miniport_interrupt_construction_index,
-        );
-    }
-    if state.miniport_timer_construction_index != usize::MAX {
-        retain_indeterminate_hosted_provider_miniport_timer_construction(
-            state.miniport_timer_construction_index,
         );
     }
     if state.ndis_work_item_construction_index != usize::MAX {
@@ -26804,7 +26745,10 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_dependent_from_provider(
     } else {
         None
     };
-    let Some(provider_data_exec) = provider_data_exec.or(dma_data_exec) else {
+    let Some(provider_data_exec) = provider_data_exec.or(dma_data_exec).or_else(|| {
+        hosted_ndis_packet_loan::card_data_exec_va(
+            provider_instance, provider_component_va, provider_data_component_va, bytes)
+    }) else {
         HOSTED_PROVIDER_NDIS_BUFFER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -27176,6 +27120,7 @@ unsafe fn construct_hosted_provider_ndis_packet_shadow_from_provider(
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         })?;
 
     let provider_head =
@@ -27371,6 +27316,7 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_provider_from_dependent(
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         })?;
     let Some(provider_component_va) = hosted_instance_pool_alloc(provider_inst, packet_bytes)
     else {
@@ -27495,7 +27441,9 @@ unsafe fn sync_ndis_buffer_shadow_to_provider(
     ) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    copy_bytes(provider_data_exec, dependent_data_exec, bytes);
+    if dependent_data_exec != provider_data_exec {
+        copy_bytes(provider_data_exec, dependent_data_exec, bytes);
+    }
     write_ndis_mdl(provider_mdl_exec, provider_data_va, bytes, provider_next);
     Ok(())
 }
@@ -27537,7 +27485,9 @@ unsafe fn sync_ndis_buffer_shadow_to_dependent(
         dependent_inst,
         provider_data_va,
         bytes,
-    ) else {
+    ).or_else(|| hosted_ndis_packet_loan::card_data_exec_va(
+        provider_instance, shadow.provider_component_va, provider_data_va, bytes,
+    )) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let Some(dependent_data_exec) = component_or_dma_common_to_exec_va(
@@ -27557,7 +27507,10 @@ unsafe fn sync_ndis_buffer_shadow_to_dependent(
     ) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    copy_bytes(dependent_data_exec, provider_data_exec, bytes);
+    // Memory shared with a card is the same on both sides, and the card may be writing to it.
+    if dependent_data_exec != provider_data_exec {
+        copy_bytes(dependent_data_exec, provider_data_exec, bytes);
+    }
     write_ndis_mdl(dependent_mdl_exec, dependent_data_va, bytes, dependent_next);
     Ok(())
 }
@@ -28084,6 +28037,8 @@ unsafe fn provider_marshal_ndis_packet(
         HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
     };
+    // A protocol only reads a received packet, while ndis keeps its references in it.
+    let sync_to_provider = sync_to_provider && shadow.received.is_none();
     if shadow.provider_component_owned_by_bridge && !sync_to_provider {
         HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
@@ -28141,6 +28096,10 @@ unsafe fn provider_marshal_ndis_packet_array(
         let dependent_packet = read_unaligned((dependent_array_exec + index * 8) as *const u64);
         let provider_packet = if dependent_packet == 0 {
             0
+        } else if !copyback {
+            hosted_ndis_packet_loan::received_packet(
+                provider_instance, dependent_instance, dependent_packet,
+            ).ok_or(STATUS_INVALID_PARAMETER)?
         } else {
             provider_marshal_ndis_packet(
                 state,
@@ -28160,6 +28119,9 @@ unsafe fn provider_marshal_ndis_packet_array(
     if copyback {
         state.ndis_packet_array_copyback_provider_exec_va = provider_exec_va;
         state.ndis_packet_array_copyback_count = count;
+    } else {
+        state.ndis_returned_packets_exec_va = provider_exec_va;
+        state.ndis_returned_packets_count = count;
     }
     Ok(provider_component_va)
 }
@@ -28691,6 +28653,7 @@ unsafe fn complete_provider_ndis_packet_allocation(
         dependent_sg_component_owned_by_bridge: false,
         construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
         construction_buffer_count: 0,
+        received: None,
     }) {
         hosted_instance_pool_free(dependent_inst, dependent_packet);
         write_provider_ndis_status(state, STATUS_INSUFFICIENT_RESOURCES);
@@ -29409,336 +29372,6 @@ unsafe fn clear_hosted_provider_miniport_interrupt_shadows_for_instance(
             failures += 1;
         } else {
             *record = HostedProviderMiniportInterruptShadow::empty();
-        }
-    }
-    failures
-}
-
-unsafe fn find_hosted_provider_miniport_timer_shadow(
-    provider_instance: usize,
-    dependent_instance: usize,
-    dependent_component_va: u64,
-) -> Option<(usize, HostedProviderMiniportTimerShadow)> {
-    if dependent_component_va == 0 {
-        return None;
-    }
-    let Some(records) = hosted_provider_miniport_timer_shadows() else {
-        return None;
-    };
-    for (index, record) in records.iter().copied().enumerate() {
-        if record.present
-            && record.construction_state == HostedProviderConstructionState::Published
-            && record.provider_instance == provider_instance
-            && record.dependent_instance == dependent_instance
-            && hosted_provider_device_binding(
-                record.provider_instance,
-                record.dependent_instance,
-                record.device_id,
-            )
-            .is_some()
-            && hosted_provider_object_owner_is_live(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-            )
-            && record.dependent_component_va == dependent_component_va
-        {
-            return Some((index, record));
-        }
-    }
-    None
-}
-
-unsafe fn find_hosted_provider_miniport_timer_shadow_by_provider(
-    provider_instance: usize,
-    dependent_instance: usize,
-    provider_component_va: u64,
-) -> Option<HostedProviderMiniportTimerShadow> {
-    if provider_component_va == 0 {
-        return None;
-    }
-    let Some(records) = hosted_provider_miniport_timer_shadows() else {
-        return None;
-    };
-    for record in records.iter().copied() {
-        if record.present
-            && record.construction_state == HostedProviderConstructionState::Published
-            && record.provider_instance == provider_instance
-            && record.dependent_instance == dependent_instance
-            && hosted_provider_device_binding(
-                record.provider_instance,
-                record.dependent_instance,
-                record.device_id,
-            )
-            .is_some()
-            && hosted_provider_object_owner_is_live(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-            )
-            && record.provider_component_va == provider_component_va
-        {
-            return Some(record);
-        }
-    }
-    None
-}
-
-unsafe fn find_hosted_provider_miniport_timer_shadow_by_provider_dpc(
-    provider_instance: usize,
-    dependent_instance: usize,
-    provider_dpc_component_va: u64,
-) -> Option<HostedProviderMiniportTimerShadow> {
-    let provider_timer_component_va =
-        provider_dpc_component_va.checked_sub(NDIS_MINIPORT_TIMER_DPC_OFFSET_X64)?;
-    find_hosted_provider_miniport_timer_shadow_by_provider(
-        provider_instance,
-        dependent_instance,
-        provider_timer_component_va,
-    )
-}
-
-unsafe fn allocate_hosted_provider_miniport_timer_shadow(
-    provider_instance: usize,
-    provider_inst: DriverInstance,
-    dependent_instance: usize,
-    dependent_component_va: u64,
-) -> Result<(usize, HostedProviderMiniportTimerShadow), i32> {
-    let owner = hosted_provider_object_owner_for_pair(provider_instance, dependent_instance)
-        .ok_or(STATUS_DEVICE_NOT_READY)?;
-    let binding = current_hosted_device_dispatch_binding(dependent_instance)
-        .filter(|binding| binding.projection_instance == provider_instance)
-        .ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
-    let records = hosted_provider_miniport_timer_shadows_mut();
-    if records.iter().all(|record| record.present) && records.try_reserve(1).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    let Some(provider_component_va) =
-        hosted_instance_pool_alloc(provider_inst, NDIS_MINIPORT_TIMER_LEN_X64)
-    else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
-    if component_to_exec_va_for_instance(
-        provider_instance,
-        provider_inst,
-        provider_component_va,
-        NDIS_MINIPORT_TIMER_LEN_X64,
-    )
-    .is_none()
-    {
-        hosted_instance_pool_free(provider_inst, provider_component_va);
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-
-    let shadow = HostedProviderMiniportTimerShadow {
-        present: true,
-        construction_state: HostedProviderConstructionState::Constructing,
-        owner,
-        provider_instance,
-        dependent_instance,
-        device_id: binding.device_id,
-        dependent_component_va,
-        provider_component_va,
-        callback_target: 0,
-        callback_thunk: 0,
-        callback_binding: None,
-        bytes: NDIS_MINIPORT_TIMER_LEN_X64,
-    };
-    let records = hosted_provider_miniport_timer_shadows_mut();
-    for (index, record) in records.iter_mut().enumerate() {
-        if !record.present {
-            *record = shadow;
-            return Ok((index, shadow));
-        }
-    }
-    records.push(shadow);
-    Ok((records.len() - 1, shadow))
-}
-
-unsafe fn hosted_provider_miniport_timer_shadow(
-    provider_instance: usize,
-    provider_inst: DriverInstance,
-    dependent_instance: usize,
-    dependent_inst: DriverInstance,
-    dependent_component_va: u64,
-    allow_create: bool,
-) -> Result<(u64, u64, u64, usize, bool), i32> {
-    let Some(dependent_exec_va) = component_to_exec_va_for_instance(
-        dependent_instance,
-        dependent_inst,
-        dependent_component_va,
-        NDIS_MINIPORT_TIMER_LEN_X64,
-    ) else {
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    let (shadow_index, shadow, constructing) = match find_hosted_provider_miniport_timer_shadow(
-        provider_instance,
-        dependent_instance,
-        dependent_component_va,
-    ) {
-        Some((index, shadow)) => (index, shadow, false),
-        None if allow_create => {
-            let (index, shadow) = allocate_hosted_provider_miniport_timer_shadow(
-                provider_instance,
-                provider_inst,
-                dependent_instance,
-                dependent_component_va,
-            )?;
-            (index, shadow, true)
-        }
-        None => {
-            HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-    };
-    if shadow.bytes < NDIS_MINIPORT_TIMER_LEN_X64 {
-        HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let Some(provider_exec_va) = component_to_exec_va_for_instance(
-        provider_instance,
-        provider_inst,
-        shadow.provider_component_va,
-        NDIS_MINIPORT_TIMER_LEN_X64,
-    ) else {
-        HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    copy_bytes(
-        provider_exec_va,
-        dependent_exec_va,
-        NDIS_MINIPORT_TIMER_LEN_X64,
-    );
-    Ok((
-        shadow.provider_component_va,
-        dependent_exec_va,
-        provider_exec_va,
-        shadow_index,
-        constructing,
-    ))
-}
-
-unsafe fn rollback_hosted_provider_miniport_timer_construction(index: usize) {
-    let Some(record) = hosted_provider_miniport_timer_shadows_mut().get_mut(index) else {
-        return;
-    };
-    if !record.present
-        || !matches!(
-            record.construction_state,
-            HostedProviderConstructionState::Constructing
-                | HostedProviderConstructionState::RollingBack
-        )
-    {
-        return;
-    }
-    record.construction_state = HostedProviderConstructionState::RollingBack;
-    let binding_released = match record.callback_binding {
-        Some(binding) => {
-            if release_instance_executable_thunk_binding(binding, true) {
-                record.callback_binding = None;
-                true
-            } else {
-                false
-            }
-        }
-        None => true,
-    };
-    let allocation_released = record.provider_component_va == 0
-        || release_hosted_provider_owned_pool_allocation(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-            record.provider_instance,
-            record.provider_component_va,
-        );
-    if allocation_released {
-        record.provider_component_va = 0;
-    }
-    if binding_released && allocation_released {
-        *record = HostedProviderMiniportTimerShadow::empty();
-    } else {
-        record.construction_state = HostedProviderConstructionState::RollingBack;
-    }
-}
-
-unsafe fn retain_indeterminate_hosted_provider_miniport_timer_construction(index: usize) {
-    if let Some(record) = hosted_provider_miniport_timer_shadows_mut().get_mut(index) {
-        if record.present
-            && record.construction_state == HostedProviderConstructionState::Constructing
-        {
-            record.construction_state = HostedProviderConstructionState::CompensationRequired;
-        }
-    }
-}
-
-unsafe fn finish_hosted_provider_miniport_timer_construction(index: usize) -> bool {
-    let Some(record) = hosted_provider_miniport_timer_shadows_mut().get_mut(index) else {
-        return false;
-    };
-    if !record.present
-        || record.construction_state != HostedProviderConstructionState::Constructing
-        || record.callback_target == 0
-        || record.callback_thunk == 0
-        || record.callback_binding.is_none()
-        || !hosted_provider_object_owner_is_live(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-        )
-    {
-        return false;
-    }
-    record.construction_state = HostedProviderConstructionState::Published;
-    true
-}
-
-unsafe fn clear_hosted_provider_miniport_timer_shadows_for_instance(
-    instance_index: usize,
-    domain: HostedDomainIdentity,
-) -> u64 {
-    let record_count = hosted_provider_miniport_timer_shadows_mut().len();
-    for index in 0..record_count {
-        if hosted_provider_miniport_timer_shadows()
-            .and_then(|records| records.get(index))
-            .is_some_and(|record| {
-                record.present
-                    && matches!(
-                        record.construction_state,
-                        HostedProviderConstructionState::Constructing
-                            | HostedProviderConstructionState::RollingBack
-                    )
-            })
-        {
-            rollback_hosted_provider_miniport_timer_construction(index);
-        }
-    }
-    let mut failures = 0u64;
-    for record in hosted_provider_miniport_timer_shadows_mut().iter_mut() {
-        if !record.present
-            || record.provider_instance != instance_index
-                && record.dependent_instance != instance_index
-        {
-            continue;
-        }
-        if record.callback_binding.is_some()
-            || !hosted_provider_object_owner_matches_instance(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-                instance_index,
-                domain,
-            )
-            || !release_hosted_provider_owned_pool_allocation(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-                record.provider_instance,
-                record.provider_component_va,
-            )
-        {
-            failures += 1;
-        } else {
-            *record = HostedProviderMiniportTimerShadow::empty();
         }
     }
     failures
@@ -31299,40 +30932,6 @@ unsafe fn clear_hosted_provider_state_for_device(binding: HostedDeviceBinding) -
         }
     }
 
-    for record in hosted_provider_miniport_timer_shadows_mut().iter_mut() {
-        if !record.present || record.device_id != binding.device_id {
-            continue;
-        }
-        if !hosted_provider_object_owner_is_live(
-            record.owner,
-            record.provider_instance,
-            record.dependent_instance,
-        ) {
-            failures = failures.saturating_add(1);
-            continue;
-        }
-        if let Some(thunk) = record.callback_binding {
-            if !release_instance_executable_thunk_binding(thunk, true) {
-                failures = failures.saturating_add(1);
-                continue;
-            }
-            record.callback_binding = None;
-        }
-        if record.provider_component_va != 0
-            && !release_hosted_provider_owned_pool_allocation(
-                record.owner,
-                record.provider_instance,
-                record.dependent_instance,
-                record.provider_instance,
-                record.provider_component_va,
-            )
-        {
-            failures = failures.saturating_add(1);
-            continue;
-        }
-        *record = HostedProviderMiniportTimerShadow::empty();
-    }
-
     for record in hosted_provider_ndis_work_item_shadows_mut().iter() {
         if !record.present {
             continue;
@@ -31413,10 +31012,6 @@ unsafe fn hosted_provider_lifetime_records_reference_instance(instance_index: us
             record.present && references(record.provider_instance, record.dependent_instance)
         })
     }) || hosted_provider_miniport_interrupt_shadows().is_some_and(|records| {
-        records.iter().any(|record| {
-            record.present && references(record.provider_instance, record.dependent_instance)
-        })
-    }) || hosted_provider_miniport_timer_shadows().is_some_and(|records| {
         records.iter().any(|record| {
             record.present && references(record.provider_instance, record.dependent_instance)
         })
@@ -31960,14 +31555,11 @@ unsafe fn provider_marshal_resource_list(
         return Err(STATUS_INVALID_PARAMETER);
     };
     let bytes = read_unaligned(length_exec as *const u32) as u64;
-    if arg_value == 0 {
-        return if bytes == 0 {
-            Ok(0)
-        } else {
-            Err(STATUS_INVALID_PARAMETER)
-        };
-    }
+    // Only the length is wanted, whatever the list's address says.
     if bytes == 0 {
+        return Ok(0);
+    }
+    if arg_value == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     provider_marshal_inout_cell(
@@ -32012,83 +31604,6 @@ unsafe fn provider_marshal_miniport_interrupt(
     state.miniport_interrupt_provider_component_va = provider_arg;
     state.miniport_interrupt_free_on_success = free_on_success;
     Ok(provider_arg)
-}
-
-unsafe fn provider_marshal_miniport_timer(
-    state: &mut ProviderMarshalState,
-    provider_instance: usize,
-    provider_inst: DriverInstance,
-    dependent_index: usize,
-    dependent_inst: DriverInstance,
-    arg_value: u64,
-    allow_create: bool,
-) -> Result<u64, i32> {
-    let (provider_arg, dependent_exec_va, provider_exec_va, shadow_index, constructing) =
-        hosted_provider_miniport_timer_shadow(
-            provider_instance,
-            provider_inst,
-            dependent_index,
-            dependent_inst,
-            arg_value,
-            allow_create,
-        )?;
-    state.miniport_timer_shadow_index = shadow_index;
-    if constructing {
-        state.miniport_timer_construction_index = shadow_index;
-    }
-    provider_marshal_add_copyout(
-        state,
-        dependent_exec_va,
-        provider_exec_va,
-        NDIS_MINIPORT_TIMER_LEN_X64,
-    )
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    Ok(provider_arg)
-}
-
-unsafe fn provider_marshal_miniport_timer_function(
-    state: &mut ProviderMarshalState,
-    provider_instance: usize,
-    dependent_index: usize,
-    target: u64,
-) -> Result<u64, i32> {
-    if target == 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let Some(record) =
-        hosted_provider_miniport_timer_shadows_mut().get_mut(state.miniport_timer_shadow_index)
-    else {
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    if !record.present
-        || record.provider_instance != provider_instance
-        || record.dependent_instance != dependent_index
-        || !matches!(
-            record.construction_state,
-            HostedProviderConstructionState::Constructing
-                | HostedProviderConstructionState::Published
-        )
-    {
-        return Err(STATUS_DEVICE_NOT_READY);
-    }
-    if let Some(_binding) = record.callback_binding {
-        return if record.callback_target == target && record.callback_thunk != 0 {
-            Ok(record.callback_thunk)
-        } else {
-            Err(nt_status::NtStatus::DEVICE_BUSY.raw())
-        };
-    }
-    let thunk = provider_marshal_emit_callback_thunk(
-        provider_instance,
-        dependent_index,
-        target,
-        NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64,
-        HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER,
-    )?;
-    record.callback_target = target;
-    record.callback_thunk = thunk.run_va;
-    record.callback_binding = Some(thunk.binding);
-    Ok(thunk.run_va)
 }
 
 unsafe fn provider_marshal_ndis_work_item(
@@ -33422,28 +32937,6 @@ unsafe fn prepare_provider_export_marshal(
                         == HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration,
                 )?
             }
-            HostedProviderArgumentMarshal::CallerInOutMiniportTimer { allow_create } => {
-                let Some(provider_inst) = instance(provider_instance) else {
-                    return Err(STATUS_DEVICE_NOT_READY);
-                };
-                provider_marshal_miniport_timer(
-                    &mut state,
-                    provider_instance,
-                    provider_inst,
-                    dependent_index,
-                    dependent_inst,
-                    arg,
-                    allow_create,
-                )?
-            }
-            HostedProviderArgumentMarshal::CallerInMiniportTimerFunction => {
-                provider_marshal_miniport_timer_function(
-                    &mut state,
-                    provider_instance,
-                    dependent_index,
-                    arg,
-                )?
-            }
             HostedProviderArgumentMarshal::CallerInShutdownHandler { context_arg } => {
                 hosted_ndis_shutdown::prepare(
                     &mut state,
@@ -33628,25 +33121,6 @@ unsafe fn complete_provider_export_marshal(
             retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(
                 state.miniport_interrupt_construction_index,
                 *result as i32,
-            );
-        }
-    }
-    if state.miniport_timer_construction_index != usize::MAX {
-        if success {
-            if !finish_hosted_provider_miniport_timer_construction(
-                state.miniport_timer_construction_index,
-            ) {
-                retain_indeterminate_hosted_provider_miniport_timer_construction(
-                    state.miniport_timer_construction_index,
-                );
-                *result = STATUS_DEVICE_NOT_READY as u32 as u64;
-                success = false;
-            }
-        } else {
-            // A returned failure proves the provider call is no longer executing and cannot retain
-            // an unpublished timer callback from a failed initialization.
-            rollback_hosted_provider_miniport_timer_construction(
-                state.miniport_timer_construction_index,
             );
         }
     }
@@ -33920,7 +33394,8 @@ unsafe fn complete_provider_export_side_effects(
             hosted_ndis_shutdown::deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
         HostedProviderExportSideEffect::NdisPacketFree
-        | HostedProviderExportSideEffect::NdisPacketReturn => Ok(()),
+        | HostedProviderExportSideEffect::NdisPacketReturn
+        | HostedProviderExportSideEffect::NdisReceivedPacketReturn => Ok(()),
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
             if result == STATUS_SUCCESS as u64 {
                 hosted_ndis6::attributes_set(state)
@@ -34081,7 +33556,6 @@ unsafe fn clear_provider_dma_request_state(provider_shared: u64) {
     write_volatile((provider_shared + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
 }
 
 unsafe fn project_provider_resource_state(
@@ -34173,15 +33647,11 @@ unsafe fn complete_provider_dma_state(
         }
     }
     if state.dma_free_logical != 0 {
-        let freed = read_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *const u64);
-        if freed == state.dma_free_logical {
-            if !hosted_dma_manager_mut().common_buffer_claim_retired(
-                owner, state.dma_free_adapter_id, state.dma_free_claim_id,
-                state.dma_free_logical, state.dma_free_len,
-            ) {
-                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-            }
-        } else {
+        // ndis.sys frees at once at PASSIVE_LEVEL and from a work item otherwise.
+        if !hosted_dma_manager_mut().common_buffer_claim_known(
+            owner, state.dma_free_adapter_id, state.dma_free_claim_id,
+            state.dma_free_logical, state.dma_free_len,
+        ) {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
     }
@@ -35476,6 +34946,14 @@ impl PreparedProviderExport {
                 self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
             );
         }
+        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisReceivedPacketReturn {
+            hosted_ndis_packet_loan::given_back(
+                self.tail.singleton.instance,
+                self.tail.dependent_index,
+                self.tail.marshal_state.ndis_returned_packets_exec_va,
+                self.tail.marshal_state.ndis_returned_packets_count,
+            );
+        }
         if self.tail.policy.side_effect
             == HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion)
         {
@@ -36715,40 +36193,23 @@ unsafe fn service_ndis_return_packet_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     _marshal_window: HostedProviderMarshalWindow,
     provider_instance: usize,
-    provider_inst: DriverInstance,
+    _provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
     dependent_inst: DriverInstance,
     exec_code_va: u64,
     arg0: u64,
     arg1: u64,
 ) -> Result<u64, i32> {
+    // The miniport gets back its own packet, which nobody else has written to.
     let shadow = provider_callback_packet_shadow(provider_instance, record, arg1)?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
-    )?;
-    with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
+    dispatch_dependent_provider_callback(
         dispatch,
         record,
         dependent_inst,
         exec_code_va,
         [arg0, shadow.dependent_component_va, 0, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    sync_ndis_packet_shadow_to_provider(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
-        true,
-    )?;
-    Ok(result)
-    })
+    )
 }
 
 unsafe fn service_ndis_transfer_data_callback(
@@ -37319,19 +36780,12 @@ unsafe fn service_ndis_protocol_receive_packet_callback(
     arg0: u64,
     arg1: u64,
 ) -> Result<u64, i32> {
-    let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+    let shadow = hosted_ndis_packet_loan::indicate(
         provider_instance,
         provider_inst,
         record.dependent_instance,
         dependent_inst,
         arg1,
-    )?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
     )?;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch,
@@ -37340,66 +36794,11 @@ unsafe fn service_ndis_protocol_receive_packet_callback(
         exec_code_va,
         [arg0, shadow.dependent_component_va, 0, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    let Some((_index, refreshed)) = find_hosted_provider_ndis_packet_shadow_by_dependent(
-        provider_instance,
-        record.dependent_instance,
-        shadow.dependent_component_va,
-    ) else {
-        HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    sync_ndis_packet_shadow_to_provider(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        refreshed,
-        true,
-    )?;
-    Ok(result)
+    ), move |_dispatch, result| {
+        hosted_ndis_packet_loan::indicated(
+            provider_instance, record.dependent_instance, shadow, result);
+        result
     })
-}
-
-unsafe fn service_ndis_miniport_timer_callback(
-    dispatch: &mut HostedProviderCallbackDispatcher<'_>,
-    _marshal_window: HostedProviderMarshalWindow,
-    provider_instance: usize,
-    record: HostedProviderCallbackRecord,
-    dependent_inst: DriverInstance,
-    exec_code_va: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
-    arg3: u64,
-) -> Result<u64, i32> {
-    if record.callback_offset != NDIS_MINIPORT_TIMER_FUNCTION_CALLBACK_OFFSET_X64 {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
-    let Some(shadow) = find_hosted_provider_miniport_timer_shadow_by_provider_dpc(
-        provider_instance,
-        record.dependent_instance,
-        arg0,
-    ) else {
-        HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    let Some(dpc_arg) = shadow
-        .dependent_component_va
-        .checked_add(NDIS_MINIPORT_TIMER_DPC_OFFSET_X64)
-    else {
-        HOSTED_PROVIDER_MINIPORT_TIMER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    dispatch_dependent_provider_callback(
-        dispatch,
-        record,
-        dependent_inst,
-        exec_code_va,
-        [dpc_arg, arg1, arg2, arg3],
-        [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    )
 }
 
 unsafe fn service_ndis_work_item_callback(
@@ -37553,21 +36952,6 @@ unsafe fn hosted_provider_callback_device_binding(
                 None => Some(inherited.ok_or(STATUS_INVALID_DEVICE_REQUEST)?),
             }
         }
-        HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER => Some(
-            find_hosted_provider_miniport_timer_shadow_by_provider_dpc(
-                provider_instance,
-                record.dependent_instance,
-                args[0],
-            )
-            .and_then(|shadow| {
-                hosted_provider_device_binding(
-                    shadow.provider_instance,
-                    shadow.dependent_instance,
-                    shadow.device_id,
-                )
-            })
-            .ok_or(STATUS_INVALID_DEVICE_REQUEST)?,
-        ),
         HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM => {
             let (_, shadow) =
                 find_hosted_provider_ndis_work_item_shadow_by_provider(provider_instance, args[0])
@@ -37810,7 +37194,6 @@ unsafe fn service_hosted_provider_callback_service(
         || record.callback_offset == 0
         || (record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_PROTOCOL
-            && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_DXG
             && record.callback_kind != HOSTED_PROVIDER_CALLBACK_KIND_NDIS6_MINIPORT
@@ -38225,20 +37608,6 @@ unsafe fn service_hosted_provider_callback_service(
                     }
                     _ => Err(STATUS_NOT_SUPPORTED),
                 },
-                HOSTED_PROVIDER_CALLBACK_KIND_MINIPORT_TIMER => {
-                    service_ndis_miniport_timer_callback(
-                        dispatch,
-                            marshal_window,
-                        provider_instance,
-                        record,
-                        dependent_inst,
-                        exec_code_va,
-                        arg0,
-                        arg1,
-                        arg2,
-                        arg3,
-                    )
-                }
                 HOSTED_PROVIDER_CALLBACK_KIND_NDIS_WORK_ITEM => service_ndis_work_item_callback(
                     dispatch,
                             marshal_window,
@@ -40361,6 +39730,8 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
                 if let Some(address) = hosted_driver_net_buffers::export(request.dll, request.name)
                     .or_else(|| hosted_driver_ndis_memory::export(request.dll, request.name))
                     .or_else(|| hosted_driver_ndis_interrupt::export(request.dll, request.name))
+                    .or_else(|| hosted_driver_ndis_timer::export(request.dll, request.name))
+                    .or_else(|| hosted_driver_ndis_library::export(request.dll, request.name))
                 {
                     return Some(DriverImportResolution::DirectVa(address));
                 }
@@ -63572,6 +62943,7 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     restore_hosted_device_resource_state(binding, irq_shared, irq_cnode, false)?;
     let outcome = hosted_irq_broker::dispatch_interrupt(connection);
+    hosted_driver_spin_wait::wake_released();
     match outcome {
         Err(status) => {
             refresh_hosted_device_resource_state(binding, irq_shared);
@@ -64453,7 +63825,6 @@ unsafe fn clear_hosted_resource_projection(
     write_volatile((sh + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((sh + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
     revoke_hosted_device_resource_state(binding)?;
     Ok(())
 }
@@ -69971,7 +69342,6 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             shadow_failures += clear_hosted_provider_ndis_shadows_for_instance(i, domain);
             shadow_failures +=
                 clear_hosted_provider_miniport_interrupt_shadows_for_instance(i, domain);
-            shadow_failures += clear_hosted_provider_miniport_timer_shadows_for_instance(i, domain);
             shadow_failures += clear_hosted_provider_ndis_work_item_shadows_for_instance(i, domain);
             shadow_failures +=
                 clear_hosted_provider_ndis_miniport_block_mirrors_for_instance(i, domain);
@@ -75308,13 +74678,15 @@ unsafe fn apply_hosted_driver_ke_set_timer(
     due_time: i64,
     period_ms: u32,
     dpc: u64,
+    device: Option<HostedDpcResourceIdentity>,
 ) -> u8 {
     write_unaligned((exec_timer + 4) as *mut i32, 0);
-    let was_active = hosted_driver_timer_queue_mut(instance).set(
+    let was_active = hosted_driver_timer_queue_mut(instance).set_for_device(
         timer,
         due_time,
         period_ms,
         (dpc != 0).then_some(dpc),
+        device,
         &ExecutiveClock,
     );
     let _ = crate::service_sec_image::rearm_registered_delay_timer();
@@ -75339,6 +74711,7 @@ unsafe fn service_hosted_irq_lane_timer(
     due_time: i64,
     period_ms: u32,
     dpc: u64,
+    device: Option<HostedDpcResourceIdentity>,
 ) -> Result<u8, nt_status::NtStatus> {
     let Some(inst) = instance(instance_index) else {
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
@@ -75367,7 +74740,8 @@ unsafe fn service_hosted_irq_lane_timer(
             {
                 return Err(nt_status::NtStatus::INVALID_PARAMETER);
             }
-            Ok(apply_hosted_driver_ke_set_timer(instance_index, exec_timer, timer, due_time, period_ms, dpc))
+            Ok(apply_hosted_driver_ke_set_timer(instance_index, exec_timer, timer, due_time, period_ms,
+                dpc, device))
         }
         _ => Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST),
     }
@@ -75404,14 +74778,28 @@ pub(crate) fn service_hosted_driver_ke_set_timer(
         return 0;
     }
 
-    unsafe { apply_hosted_driver_ke_set_timer(instance, exec_timer, timer, due_time, period_ms, dpc) }
+    unsafe {
+        let device = hosted_dpc_resource_from_shared(instance, ch.shared_va);
+        apply_hosted_driver_ke_set_timer(instance, exec_timer, timer, due_time, period_ms, dpc, device)
+    }
 }
 
 /// Capture the canonical device registration, including its reuse generation, before a DPC is
 /// inserted. A pointer or private-bank PDO alone is never resource authority.
+///
+/// `instance_index` is the driver that the DPC belongs to. A miniport's device object is in its
+/// library's domain, and both of them may have a DPC for the device.
 unsafe fn hosted_dpc_resource_for_binding(
     binding: HostedDeviceBinding,
+    instance_index: usize,
 ) -> Option<HostedDpcResourceIdentity> {
+    let domain = if instance_index == binding.projection_instance {
+        binding.projection_domain
+    } else if instance_index == binding.instance {
+        instance_domain_identity(instance(instance_index)?)?
+    } else {
+        return None;
+    };
     if hosted_device_binding_by_device_id(binding.device_id) != Some(binding) {
         return None;
     }
@@ -75431,8 +74819,8 @@ unsafe fn hosted_dpc_resource_for_binding(
     }
     HostedDpcResourceIdentity::new(
         binding.device_id,
-        binding.projection_domain.domain_id.raw(),
-        binding.projection_domain.cookie,
+        domain.domain_id.raw(),
+        domain.cookie,
         registration.generation(),
     )
 }
@@ -75445,7 +74833,7 @@ unsafe fn hosted_dpc_resource_from_shared(
     let binding = hosted_device_bindings()?.iter().copied().find(|binding| {
         binding.used && binding.instance == instance_index && binding.pdo_object == pdo
     })?;
-    hosted_dpc_resource_for_binding(binding)
+    hosted_dpc_resource_for_binding(binding, instance_index)
 }
 
 unsafe fn hosted_dpc_binding_for_resource(
@@ -75453,11 +74841,7 @@ unsafe fn hosted_dpc_binding_for_resource(
     projection_instance: usize,
 ) -> Option<HostedDeviceBinding> {
     let binding = hosted_device_binding_by_device_id(resource.device_id)?;
-    if binding.projection_instance != projection_instance
-        || binding.projection_domain.domain_id.raw() != resource.domain_id
-        || binding.projection_domain.cookie != resource.domain_cookie
-        || hosted_dpc_resource_for_binding(binding)? != resource
-    {
+    if hosted_dpc_resource_for_binding(binding, projection_instance)? != resource {
         return None;
     }
     Some(binding)
@@ -77763,7 +77147,6 @@ pub(crate) unsafe fn grant_hosted_device_resources(
     write_volatile((sh + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((sh + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
-    write_volatile((sh + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
     refresh_hosted_device_resource_state(binding, sh);
     if let Some(state) = hosted_device_resource_states_mut()
         .iter_mut()

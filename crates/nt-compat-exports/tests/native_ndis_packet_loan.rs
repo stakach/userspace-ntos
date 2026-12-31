@@ -1,4 +1,5 @@
-//! #1268, #1269: the miniport's shadow of a packet it sends or fills ends with that loan. The
+//! #1268, #1269, #1444: the shadow of a packet that a miniport sends or fills, or that a protocol
+//! receives, ends with that loan. The
 //! packet's address is handed out again at once, so the executive's own functions are run here
 //! over two "driver" memories with packets that reuse the addresses of earlier ones.
 
@@ -70,7 +71,7 @@ const CONSTANTS: [&str; 10] = [
     "const HOSTED_SG_LIST_SIZE_ONE",
 ];
 
-const FUNCTIONS: [&str; 45] = [
+const FUNCTIONS: [&str; 47] = [
     "hosted_provider_ndis_packet_shadows_mut", "hosted_provider_ndis_packet_shadows",
     "hosted_provider_ndis_buffer_shadows_mut", "hosted_provider_ndis_buffer_shadows",
     "ndis_packet_shadow_len", "ndis_packet_sg_info_cell_exec",
@@ -106,7 +107,9 @@ const FUNCTIONS: [&str; 45] = [
     "sync_ndis_packet_shadow_to_provider_with_construction",
     "sync_ndis_packet_shadow_to_provider",
     "service_ndis_send_callback", "service_ndis_send_packets_callback",
-    "service_ndis_transfer_data_callback", "copy_bytes",
+    "service_ndis_transfer_data_callback",
+    "service_ndis_protocol_receive_packet_callback",
+    "provider_marshal_ndis_packet", "copy_bytes",
 ];
 
 #[test]
@@ -238,15 +241,23 @@ unsafe fn release_hosted_instance_pool_allocation_if_live(inst: DriverInstance, 
 unsafe fn hosted_instance_pool_free(inst: DriverInstance, va: u64) {
     world().live.remove(&(inst.index, va));
 }
+/// Memory that a card and its driver share: no other driver has it.
+static mut DMA: Option<(usize, u64, u64)> = None;
+fn in_dma(va: u64) -> Option<usize> {
+    unsafe { DMA }.filter(|(_, base, len)| (*base..base + len).contains(&va)).map(|(index, ..)| index)
+}
 fn component_to_exec_va_for_instance(_: usize, _: DriverInstance, va: u64, _: u64) -> Option<u64> {
-    (va != 0).then_some(va)
+    (va != 0 && in_dma(va).is_none()).then_some(va)
 }
 unsafe fn component_or_dma_common_to_exec_va(
-    index: usize, inst: DriverInstance, _: DriverInstance, va: u64, bytes: u64,
+    index: usize, inst: DriverInstance, owner: DriverInstance, va: u64, bytes: u64,
 ) -> Option<u64> {
     component_to_exec_va_for_instance(index, inst, va, bytes)
+        .or_else(|| dma_common_subrange_exec_va(owner, va, bytes))
 }
-unsafe fn dma_common_subrange_exec_va(_: DriverInstance, _: u64, _: u64) -> Option<u64> { None }
+unsafe fn dma_common_subrange_exec_va(inst: DriverInstance, va: u64, _: u64) -> Option<u64> {
+    (in_dma(va) == Some(inst.index)).then_some(va)
+}
 
 struct Registry;
 fn raw(key: MdlKey) -> (u64, u64, u64) { (key.domain_id, key.domain_cookie, key.component_va) }
@@ -279,6 +290,16 @@ unsafe fn provider_ndis_buffer_for_dependent(
     find_hosted_provider_ndis_buffer_shadow_by_dependent(p, d, mdl)
         .map(|(_, shadow)| (shadow, false)).ok_or(STATUS_INVALID_PARAMETER)
 }
+
+#[derive(Default)]
+struct ProviderMarshalState {
+    ndis_packet_copyback_dependent_component_va: u64,
+    ndis_packet_copyback_provider_component_va: u64,
+    ndis_packet_copyback_bytes: u64,
+}
+unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_provider_from_dependent(
+    _: usize, _: DriverInstance, _: usize, _: DriverInstance, _: u64, _: bool,
+) -> Result<HostedProviderNdisPacketShadow, i32> { unreachable!("ndis made every packet here") }
 
 struct HostedProviderCallbackDispatcher<'a>(&'a mut dyn FnMut([u64; 4]) -> Result<u64, i32>);
 #[derive(Clone, Copy)]
@@ -374,6 +395,7 @@ fn nothing_left() {
 fn reset() {
     unsafe {
         STOPPED = None;
+        DMA = None;
         HOSTED_PROVIDER_NDIS_PACKET_SHADOWS = None;
         HOSTED_PROVIDER_NDIS_BUFFER_SHADOWS = None;
         WORLD = None;
@@ -661,5 +683,133 @@ fn an_array_of_packets_ends_one_by_one() {
     nothing_left();
     assert_eq!(run(&mut |_| Err(BUSY)), Err(BUSY));
     nothing_left();
+}
+
+fn indicate(packet: u64, protocol: &mut dyn FnMut(u64) -> Result<u64, i32>) -> Result<u64, i32> {
+    let window = HostedProviderMarshalWindow { component_base: 0, exec_base: 0, capacity: 0 };
+    let mut call = |args: [u64; 4]| protocol(args[1]);
+    unsafe {
+        service_ndis_protocol_receive_packet_callback(&mut HostedProviderCallbackDispatcher(&mut call),
+            window, NDIS, instance(NDIS).unwrap(),
+            HostedProviderCallbackRecord { dependent_instance: TCPIP }, instance(TCPIP).unwrap(),
+            0, 0, packet)
+    }
+}
+
+#[test]
+fn a_protocol_that_keeps_nothing_leaves_nothing() {
+    reset();
+    let mut memory = Packet::new();
+    for frame in [&b"arp"[..], &b"a longer reply"[..], &b"3"[..]] {
+        let packet = memory.fill(&[frame]);
+        assert_eq!(indicate(packet, &mut |lent| { assert_eq!(unsafe { wire(lent) }, frame); Ok(0) }), Ok(0));
+        nothing_left();
+    }
+    let packet = memory.fill(&[b"refused"]);
+    assert_eq!(indicate(packet, &mut |_| Err(BUSY)), Err(BUSY));
+    nothing_left();
+}
+
+/// `NdisReturnPackets`, up to the entry of ndis.
+fn give_back(lent: u64) -> Option<u64> {
+    unsafe {
+        let packet = hosted_ndis_packet_loan::received_packet(NDIS, TCPIP, lent)?;
+        hosted_ndis_packet_loan::given_back(NDIS, TCPIP, [packet].as_ptr() as u64, 1);
+        Some(packet)
+    }
+}
+
+#[test]
+fn a_protocol_holds_a_packet_until_its_last_return() {
+    reset();
+    let mut memory = Packet::new();
+    for frame in [&b"offer"[..], &b"and the acknowledgement"[..]] {
+        let packet = memory.fill(&[frame]);
+        let mut held = 0;
+        assert_eq!(indicate(packet, &mut |lent| { held = lent; Ok(2) }), Ok(2));
+        assert_eq!(unsafe { wire(held) }, frame);
+        assert_eq!(give_back(held), Some(packet));
+        assert_eq!(unsafe { wire(held) }, frame);
+        assert_eq!(give_back(held), Some(packet));
+        assert_eq!(give_back(held), None, "it is not the protocol's any more");
+        nothing_left();
+    }
+}
+
+#[test]
+fn a_packet_may_come_back_before_the_handler_has_ended() {
+    reset();
+    let mut memory = Packet::new();
+    let packet = memory.fill(&[b"quick"]);
+    assert_eq!(indicate(packet, &mut |lent| {
+        assert_eq!(give_back(lent), Some(packet));
+        assert_eq!(unsafe { wire(lent) }, b"quick", "the handler still has it");
+        Ok(1)
+    }), Ok(1));
+    nothing_left();
+}
+
+/// ndis keeps the references of an indicated packet, and the mark that it is still indicating it,
+/// in the packet itself. `NdisReturnPackets` waits for that mark to go.
+#[test]
+fn a_protocol_never_changes_the_state_that_ndis_keeps_in_the_packet() {
+    reset();
+    let mut memory = Packet::new();
+    let packet = memory.fill(&[b"frame"]);
+    let state = 0x48;
+    let own = unsafe { std::slice::from_raw_parts_mut(packet as *mut u8, 0x68) };
+    own[state] = 1;
+    let mut held = 0;
+    indicate(packet, &mut |lent| { held = lent; Ok(1) }).unwrap();
+    own[state] = 0;
+    // `NdisGetFirstBufferFromPacket` of the protocol asks ndis about the same packet.
+    let asked = unsafe {
+        provider_marshal_ndis_packet(&mut ProviderMarshalState::default(), NDIS,
+            instance(NDIS).unwrap(), TCPIP, instance(TCPIP).unwrap(), held, false, true, true)
+    };
+    assert_eq!(asked, Ok(packet));
+    give_back(held).unwrap();
+    assert_eq!(own[state], 0);
+    nothing_left();
+}
+
+/// The miniport's half of a packet buffer that lies in its card's DMA memory.
+fn card_buffer(memory: &mut Packet, card: &[u8], bytes: u64) -> u64 {
+    let (mdl, data) = (memory.mdls[0].as_ptr() as u64, card.as_ptr() as u64);
+    unsafe {
+        DMA = Some((NIC, data, card.len() as u64));
+        write_ndis_mdl(mdl, data, bytes, 0);
+    }
+    mdl
+}
+
+#[test]
+fn a_frame_in_the_memory_of_the_card_reaches_the_protocol() {
+    reset();
+    let mut memory = Packet::new();
+    let packet = memory.fill(&[b"-"]);
+    let card = b"the frame that the card has written".to_vec();
+    let theirs = block(NIC);
+    let mdl = card_buffer(&mut memory, &card, card.len() as u64);
+    assert!(unsafe { register_hosted_provider_ndis_buffer_shadow(HostedProviderNdisBufferShadow {
+        present: true,
+        construction_state: HostedProviderConstructionState::Published,
+        owner: hosted_provider_object_owner_for_pair(NDIS, NIC).unwrap(),
+        provider_instance: NDIS, dependent_instance: NIC,
+        dependent_component_va: theirs, provider_component_va: mdl,
+        dependent_data_component_va: card.as_ptr() as u64,
+        provider_data_component_va: card.as_ptr() as u64, bytes: card.len() as u64,
+        ..HostedProviderNdisBufferShadow::empty()
+    }) });
+    // The driver lends the same buffer again, with a longer frame in it.
+    for bytes in [9, card.len()] {
+        card_buffer(&mut memory, &card, bytes as u64);
+        assert_eq!(indicate(packet, &mut |lent| {
+            assert_eq!(unsafe { wire(lent) }, &card[..bytes]);
+            let mdl = unsafe { read_unaligned((lent + NDIS_PACKET_PRIVATE_HEAD_OFFSET_X64) as *const u64) };
+            assert_eq!(in_dma(unsafe { ndis_mdl_virtual_address(mdl) }.unwrap().0), None);
+            Ok(0)
+        }), Ok(0));
+    }
 }
 "#;

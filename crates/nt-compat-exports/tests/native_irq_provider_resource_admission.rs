@@ -26,7 +26,7 @@ fn private_provider_import_admission_precedes_marshal_and_projection() {
     // write sink below records destinations and values instead of dereferencing guest memory.
     let offsets = [clear, dma].into_iter().flat_map(|source| source.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
         .filter(|word| word.starts_with("SH_"))
-        .chain(["SH_DMA_REQUESTED_LEN", "SH_DMA_ALLOCATED_VA", "SH_DMA_ALLOCATED_LOGICAL", "SH_DMA_FREED_LOGICAL"])
+        .chain(["SH_DMA_REQUESTED_LEN", "SH_DMA_ALLOCATED_VA", "SH_DMA_ALLOCATED_LOGICAL"])
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter().enumerate().map(|(index, name)| format!("const {name}: u64 = {};\n", index * 8))
         .collect::<String>();
@@ -128,7 +128,7 @@ unsafe fn write_volatile<T: Into<u64>>(ptr: *mut T, value: T) {
     assert!((0x4000..0x5000).contains(&(ptr as u64)));
     assert_eq!(value.into(), 0);
     WRITES += 1;
-    for (bit, offset) in [SH_DMA_REQUESTED_LEN, SH_DMA_ALLOCATED_VA, SH_DMA_ALLOCATED_LOGICAL, SH_DMA_FREED_LOGICAL].into_iter().enumerate() {
+    for (bit, offset) in [SH_DMA_REQUESTED_LEN, SH_DMA_ALLOCATED_VA, SH_DMA_ALLOCATED_LOGICAL].into_iter().enumerate() {
         if ptr as u64 == 0x4000 + offset { DMA_FIELDS_CLEARED |= 1 << bit; }
     }
 }
@@ -232,8 +232,8 @@ fn resource_free_nested_call_leaves_the_parents_bank_alone() {
             reset(Some(SCALAR_BINDING), false, None);
             assert_eq!(prepare(nested(binding, RESOURCE_BINDING), false), Ok(()));
             assert_eq!(counts(), (1, 0, 0, 0));
-            assert_eq!(clear_counts(), (0, 0, 4), "only the request fields of a finished service");
-            assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
+            assert_eq!(clear_counts(), (0, 0, 3), "only the request fields of a finished service");
+            assert_eq!(DMA_FIELDS_CLEARED, 0b111);
         }
     }
 }
@@ -243,7 +243,7 @@ fn nested_call_for_the_projected_device_uses_the_parents_bank() {
         reset(Some(RESOURCE_BINDING), true, None);
         assert_eq!(prepare(nested(Some(RESOURCE_BINDING), RESOURCE_BINDING), true), Ok(()));
         assert_eq!(counts(), (1, 2, 0, 0), "both contexts name the device; nothing is projected again");
-        assert_eq!(clear_counts(), (0, 0, 4));
+        assert_eq!(clear_counts(), (0, 0, 3));
     }
 }
 #[test]
@@ -289,7 +289,7 @@ fn fresh_exact_resource_bank_preserves_projection() {
         assert_eq!(prepare(irq(Some(RESOURCE_BINDING), true), true), Ok(()));
         assert_eq!(counts(), (1, 2, 0, 0));
         assert_eq!(RESTORES, 1);
-        assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
+        assert_eq!(DMA_FIELDS_CLEARED, 0b111);
     }
 }
 #[test]
@@ -309,8 +309,8 @@ fn fresh_resource_free_bank_clears_prior_device_before_entry() {
         assert_eq!(counts(), (1, 0, 0, 0));
         let (caps, addresses, writes) = clear_counts();
         assert_eq!((caps, addresses), (1, 1));
-        assert!(writes >= 30, "fresh bank must clear device and transient DMA request/result fields");
-        assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
+        assert!(writes >= 29, "fresh bank must clear device and transient DMA request/result fields");
+        assert_eq!(DMA_FIELDS_CLEARED, 0b111);
     }
 }
 #[test]

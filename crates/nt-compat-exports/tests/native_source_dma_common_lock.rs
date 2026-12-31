@@ -80,7 +80,7 @@ const DMA_RECORD_RESERVED: u64 = u64::MAX;
 const SH_DMA_REQUESTED_LEN: u64 = 0x430;
 const SH_DMA_ALLOCATED_VA: u64 = 0x438;
 const SH_DMA_ALLOCATED_LOGICAL: u64 = 0x440;
-const SH_DMA_FREED_LOGICAL: u64 = 0x448;
+const HOSTED_DMA_MAP_REGISTER_LIMIT: u32 = 64;
 const SH_DMA_ALLOC_RECORD_COUNT: u64 = 0x6A8;
 const SH_DMA_ALLOC_CURSOR: u64 = 0x6A0;
 // 0x1248 handoff base + 0x100 support records + 0x858 export scratch
@@ -236,7 +236,6 @@ unsafe fn call_on5_raw(
         assert!(pending, "exact local record must be reserved before root registration");
         assert!(read_volatile((FSD_SHARED_VADDR + SH_DMA_ALLOC_RECORD_COUNT) as *const u64) >= 1,
                 "root replay high-water mark must include pending claim");
-        assert_eq!(length, 4096);
         REGISTER_EFFECTS.fetch_add(1, Ordering::Relaxed);
         // This fixture models call_on5_raw: label zero and four reply words.
         let reply = if REGISTER_REPLY_VALID.load(Ordering::Acquire) { 4 } else { 0 };
@@ -335,6 +334,25 @@ fn authenticated_conflict_recycles_only_its_unclaimed_slot() {
     assert_eq!(REGISTER_EFFECTS.load(Ordering::Relaxed), 2);
     assert_eq!(unsafe { dma_record_load(record(0), SH_DMA_ALLOC_RECORD_LEN) }, 4096);
     assert_eq!(unsafe { dma_record_load(record(0), SH_DMA_ALLOC_RECORD_MAP_REGISTER) }, 0);
+}
+
+/// netkvm takes buffers until it gets no more. Its sends still need pages of the window (#1444).
+#[test]
+fn common_buffers_leave_the_map_registers_free() {
+    let mut shared = vec![0u64; 8192];
+    unsafe { FSD_SHARED_VADDR = shared.as_mut_ptr() as u64; }
+    REGISTER_REPLY_VALID.store(true, Ordering::Release);
+    REGISTER_SUCCEEDS.store(true, Ordering::Release);
+    REGISTER_FORGED_CONFLICT.store(false, Ordering::Release);
+    let adapter = fresh_adapter_address();
+    let mut logical = 0i64;
+    let window = 0x100000u32;
+    let registers = HOSTED_DMA_MAP_REGISTER_LIMIT * 0x1000;
+    assert_eq!(s_dma_allocate_common_buffer(adapter, window - registers + 1, &mut logical, 0), 0);
+    assert_eq!(s_dma_allocate_common_buffer(adapter, window - registers - 0x1000, &mut logical, 0), 0x5000_0000);
+    assert_eq!(s_dma_allocate_common_buffer(adapter, 0x1001, &mut logical, 0), 0);
+    assert_ne!(s_dma_allocate_common_buffer(adapter, 0x1000, &mut logical, 0), 0);
+    assert_eq!(s_dma_allocate_common_buffer(adapter, 1, &mut logical, 0), 0);
 }
 
 #[test]

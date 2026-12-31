@@ -85,8 +85,12 @@ pub(super) fn park(lock: u64, observed: u64, wide: bool, holder: u64) {
     }
 }
 
-/// A release that cleared WAITERS: wake every lane parked on this lock.
+/// A release that cleared WAITERS: wake every lane parked on this lock. An interrupt or DPC lane
+/// may not call root for this; root looks at the parked lanes itself when the lane is done.
 pub(super) fn wake(lock: u64) {
+    if unsafe { hosted_irq_lane_context() }.is_some() {
+        return;
+    }
     let (label, status, _, _, _) = unsafe { call_on4((LABEL << 12) | 3, WAKE, lock, 0, 0) };
     if label != 0 || status as u32 as i32 != STATUS_SUCCESS {
         unsafe { crate::provider_bugcheck::report(0xc4, [LABEL, WAKE, lock, status]); }
@@ -129,6 +133,25 @@ unsafe fn current(exec: u64, wide: bool) -> u64 {
     }
 }
 
+/// Wake the drivers with a lane parked in one of the selected waits. `false` without memory for it.
+fn wake_drivers(selected: impl Fn(&Pending) -> bool) -> bool {
+    let mut woken = Vec::new();
+    if woken.try_reserve(pending().len()).is_err() {
+        return false;
+    }
+    for row in pending().iter().filter(|row| selected(row)) {
+        if !woken.contains(&row.instance) { woken.push(row.instance); }
+    }
+    for waiter in woken { let _ = wake_hosted_driver_waiters_for_instance(waiter, b"spin-release"); }
+    true
+}
+
+/// Wake the lanes whose lock an interrupt or DPC lane released. Without memory they stay parked
+/// until the next interrupt or DPC.
+pub(super) fn wake_released() {
+    let _ = wake_drivers(|row| unsafe { current(row.exec, row.wide) } != row.observed);
+}
+
 /// The cancel spin lock is one executive-image word shared by every hosted domain at the same
 /// address as the root's own static; any other lock lives in the caller's mapped memory.
 fn lock_exec(instance: usize, inst: DriverInstance, lock: u64, bytes: u64) -> Option<u64> {
@@ -157,15 +180,11 @@ pub(crate) fn service(
             let Some(exec) = lock_exec(instance, inst, lock, 4) else {
                 return HostedDriverWaitServiceResult::Reply(STATUS_INVALID_PARAMETER);
             };
-            let mut woken = Vec::new();
-            if woken.try_reserve(pending().len()).is_err() {
-                return HostedDriverWaitServiceResult::Reply(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            for row in pending().iter().filter(|row| row.exec == exec) {
-                if !woken.contains(&row.instance) { woken.push(row.instance); }
-            }
-            for waiter in woken { let _ = wake_hosted_driver_waiters_for_instance(waiter, b"spin-release"); }
-            return HostedDriverWaitServiceResult::Reply(STATUS_SUCCESS);
+            return HostedDriverWaitServiceResult::Reply(if wake_drivers(|row| row.exec == exec) {
+                STATUS_SUCCESS
+            } else {
+                STATUS_INSUFFICIENT_RESOURCES
+            });
         }
         _ => return HostedDriverWaitServiceResult::Reply(STATUS_INVALID_PARAMETER),
     };

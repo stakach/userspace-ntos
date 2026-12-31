@@ -167,13 +167,12 @@ fn hosted_driver_device_route_by_device_id(id: u64) -> Option<(usize, DriverInst
 
 #[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, provider: &'static str, image_frames: u64 }
 const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2, provider: "fixture", image_frames: 1 };
-#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisPacketReturn, Ndis6(Ndis6Effect) }
+#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisPacketReturn, NdisReceivedPacketReturn, Ndis6(Ndis6Effect) }
 #[derive(Clone, Copy, PartialEq)] enum Ndis6Effect { OidRequestCompletion, SendCompletion }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
 struct ProviderMarshalState {
     miniport_interrupt_construction_index: usize,
-    miniport_timer_construction_index: usize,
     ndis_work_item_construction_index: usize,
     ndis_work_item_schedule_token: Option<u64>,
     ndis_work_item_parent_constructing: bool,
@@ -182,11 +181,12 @@ struct ProviderMarshalState {
     ndis6_indicated: Option<hosted_ndis6_lists::Indicated>,
     resource_projection_required: bool,
     ndis_packet_copyback_dependent_component_va: u64,
+    ndis_returned_packets_exec_va: u64,
+    ndis_returned_packets_count: u64,
 }
 fn marshal_state() -> ProviderMarshalState {
     ProviderMarshalState {
         miniport_interrupt_construction_index: usize::MAX,
-        miniport_timer_construction_index: usize::MAX,
         ndis_work_item_construction_index: usize::MAX,
         ndis_work_item_schedule_token: None,
         ndis_work_item_parent_constructing: false,
@@ -195,11 +195,13 @@ fn marshal_state() -> ProviderMarshalState {
         ndis6_indicated: None,
         resource_projection_required: true,
         ndis_packet_copyback_dependent_component_va: 0,
+        ndis_returned_packets_exec_va: 0,
+        ndis_returned_packets_count: 0,
     }
 }
 const COOKIE: u64 = 110;
-static TIMER_ROLLBACK: AtomicU64 = AtomicU64::new(0);
-static TIMER_UNCERTAIN: AtomicU64 = AtomicU64::new(0);
+static CONSTRUCTION_ROLLBACK: AtomicU64 = AtomicU64::new(0);
+static CONSTRUCTION_UNCERTAIN: AtomicU64 = AtomicU64::new(0);
 static mut DEPENDENCIES: [HostedProviderDomainDependency; 1] = [HostedProviderDomainDependency {
     present: true, retiring: false, in_flight: 0, dependent_instance: 3, provider_instance: 2,
     dependent_domain: 19, provider_domain: 18, provider_publication_cookie: COOKIE,
@@ -212,17 +214,15 @@ fn hosted_provider_domain_dependency_is_live(row: HostedProviderDomainDependency
     row.present && !row.retiring && row.provider_domain == 18 && row.dependent_domain == 19
 }
 
-fn retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(_: usize, _: i32) { panic!("unexpected interrupt state"); }
-fn retain_indeterminate_hosted_provider_miniport_interrupt_construction(_: usize) { panic!("unexpected interrupt state"); }
 fn abort_hosted_provider_ndis_work_item_schedule(_: usize, _: u64, _: bool) { panic!("unexpected work item"); }
 fn retain_indeterminate_hosted_provider_ndis_work_item_schedule(_: usize, _: u64) { panic!("unexpected work item"); }
 fn rollback_hosted_provider_callback_parent(_: usize) { panic!("unexpected callback"); }
 fn retain_indeterminate_hosted_provider_callback_parent(_: usize) { panic!("unexpected callback"); }
-fn rollback_hosted_provider_miniport_timer_construction(index: usize) {
-    assert_eq!(index, 7); unsafe { assert_live_owners(); } TIMER_ROLLBACK.fetch_add(1, Ordering::Relaxed);
+fn retain_or_clear_failed_hosted_provider_miniport_interrupt_construction(index: usize, _: i32) {
+    assert_eq!(index, 7); unsafe { assert_live_owners(); } CONSTRUCTION_ROLLBACK.fetch_add(1, Ordering::Relaxed);
 }
-fn retain_indeterminate_hosted_provider_miniport_timer_construction(index: usize) {
-    assert_eq!(index, 7); unsafe { assert_live_owners(); } TIMER_UNCERTAIN.fetch_add(1, Ordering::Relaxed);
+fn retain_indeterminate_hosted_provider_miniport_interrupt_construction(index: usize) {
+    assert_eq!(index, 7); unsafe { assert_live_owners(); } CONSTRUCTION_UNCERTAIN.fetch_add(1, Ordering::Relaxed);
 }
 fn trace_hosted_provider_export_rejection(_: &str, _: u64, _: u64, _: i32, _: &[u8]) {}
 fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
@@ -230,6 +230,7 @@ fn write_refused_provider_status(_: HostedProviderExportMarshalPolicy, _: &Provi
     _: usize, _: DriverInstance, _: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], _: i32) {}
 mod hosted_ndis_packet_loan {
     pub fn complete(_: usize, _: usize, _: u64) { panic!("unexpected send completion"); }
+    pub fn given_back(_: usize, _: usize, _: u64, _: u64) { panic!("unexpected return"); }
 }
 mod hosted_ndis6 {
     #[derive(Clone, Copy)] pub struct NamedContext;
@@ -335,9 +336,9 @@ unsafe fn prepare(irq_source: bool) -> Result<PreparedProviderExport, ProviderEx
         Some(guard)
     } else { None };
     let mut marshal_state = marshal_state();
-    // The prepared owner is a timer construction. The tests execute the actual abort
-    // selection; no timer creation or native dispatch is modeled.
-    marshal_state.miniport_timer_construction_index = 7;
+    // The prepared owner is an interrupt construction. The tests execute the actual abort
+    // selection; no connection or native dispatch is modeled.
+    marshal_state.miniport_interrupt_construction_index = 7;
 "#;
 
 const CASES: &str = r#"
@@ -351,8 +352,8 @@ where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROV
 unsafe fn reset() {
     HOSTED_DEVICE_DISPATCH_CONTEXTS = None;
     assert_eq!(DEPENDENCIES[0].in_flight, 0);
-    TIMER_ROLLBACK.store(0, Ordering::Relaxed);
-    TIMER_UNCERTAIN.store(0, Ordering::Relaxed);
+    CONSTRUCTION_ROLLBACK.store(0, Ordering::Relaxed);
+    CONSTRUCTION_UNCERTAIN.store(0, Ordering::Relaxed);
     MISSING_WORKER.store(false, Ordering::Relaxed);
     REFUSED_CHANNEL.store(false, Ordering::Relaxed);
 }
@@ -362,8 +363,8 @@ unsafe fn assert_replied(result: ProviderExportService) {
     assert_eq!(hosted_device_dispatch_contexts_mut().active_len(), 0);
 }
 unsafe fn assert_construction(rolled_back: u64, uncertain: u64) {
-    assert_eq!(TIMER_ROLLBACK.load(Ordering::Relaxed), rolled_back);
-    assert_eq!(TIMER_UNCERTAIN.load(Ordering::Relaxed), uncertain);
+    assert_eq!(CONSTRUCTION_ROLLBACK.load(Ordering::Relaxed), rolled_back);
+    assert_eq!(CONSTRUCTION_UNCERTAIN.load(Ordering::Relaxed), uncertain);
 }
 #[test]
 fn every_certified_worker_refusal_rolls_the_construction_back() {

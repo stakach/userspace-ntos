@@ -14,6 +14,7 @@ fn pci_dma_apertures_fit_libernt_storport_common_buffer() {
         constant(executive, "HOSTED_PCI_DMA_WINDOW_PAGES"),
         constant(executive, "HOSTED_PCI_DMA_WINDOW_LEN"),
         constant(handoff, "HOSTED_BOOT_AHCI_IOVA"),
+        constant(driver, "HOSTED_DMA_MAP_REGISTER_LIMIT"),
     ];
     let start = driver
         .find("extern \"win64\" fn s_dma_allocate_common_buffer(")

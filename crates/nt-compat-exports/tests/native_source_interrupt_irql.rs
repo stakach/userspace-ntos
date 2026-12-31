@@ -29,7 +29,7 @@ fn hosted_interrupt_policy_uses_translated_level_independently_of_vector() {
         .split_once("\n}\n")
         .unwrap()
         .0;
-    let (preflight, grant) = acpi.split_once("claim_acpi_child_interrupt(").unwrap();
-    assert!(preflight.contains("let interrupt_irql = u8::try_from(interrupt.level)"));
+    let (_, grant) = acpi.split_once("claim_acpi_child_interrupt(").unwrap();
+    assert!(grant.contains("let interrupt_irql = nt_pnp::device_irql(assignment.route.vector);"));
     assert!(grant.contains("assignment.route.vector,\n        interrupt_irql,"));
 }

@@ -3,6 +3,7 @@
 //! A due timer sets its signaled state and queues its associated DPC. All units
 //! at the API boundary are Windows 100ns intervals.
 
+use crate::hosted_dpc::HostedDpcResourceIdentity;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_time::{AdjustableClock, Deadline, TimeSnapshot};
@@ -338,6 +339,7 @@ struct Timer {
     deadline: Deadline,
     period_100ns: u64,
     dpc_ptr: Option<u64>,
+    dpc_resource: Option<HostedDpcResourceIdentity>,
     active: bool,
     signaled: bool,
     generation: u64,
@@ -353,6 +355,8 @@ pub struct TimerExpiry {
     /// The exact set generation that expired, retained across periodic rescheduling.
     pub generation: u64,
     pub dpc_ptr: Option<u64>,
+    /// The device that the driver served when it set the timer.
+    pub dpc_resource: Option<HostedDpcResourceIdentity>,
 }
 
 /// Copied owner of the earliest active timer at one clock snapshot.
@@ -391,6 +395,7 @@ impl TimerQueue {
             deadline: Deadline::Infinite,
             period_100ns: 0,
             dpc_ptr: None,
+            dpc_resource: None,
             active: false,
             signaled: false,
             generation: 0,
@@ -404,6 +409,7 @@ impl TimerQueue {
         t.active = false;
         t.signaled = false;
         t.dpc_ptr = None;
+        t.dpc_resource = None;
         t.period_100ns = 0;
     }
 
@@ -420,6 +426,19 @@ impl TimerQueue {
         dpc_ptr: Option<u64>,
         clock: &dyn Clock,
     ) -> bool {
+        self.set_for_device(ptr, due_time, period_ms, dpc_ptr, None, clock)
+    }
+
+    /// [`Self::set`] for a timer whose DPC works with a device of its driver.
+    pub fn set_for_device(
+        &mut self,
+        ptr: u64,
+        due_time: i64,
+        period_ms: u32,
+        dpc_ptr: Option<u64>,
+        dpc_resource: Option<HostedDpcResourceIdentity>,
+        clock: &dyn Clock,
+    ) -> bool {
         let now = clock.snapshot();
         let deadline = Deadline::from_nt_timeout(Some(due_time), now);
         let gen = self.next_gen;
@@ -429,6 +448,7 @@ impl TimerQueue {
         t.deadline = deadline;
         t.period_100ns = period_ms as u64 * 10_000;
         t.dpc_ptr = dpc_ptr;
+        t.dpc_resource = dpc_resource;
         t.active = true;
         t.signaled = false;
         t.generation = gen;
@@ -523,6 +543,7 @@ impl TimerQueue {
                     timer_ptr: t.ptr,
                     generation: t.generation,
                     dpc_ptr: t.dpc_ptr,
+                    dpc_resource: t.dpc_resource,
                 });
                 if t.period_100ns > 0 {
                     t.deadline = Deadline::Relative {
@@ -695,6 +716,23 @@ mod tests {
     }
 
     #[test]
+    fn every_expiry_names_the_device_of_the_last_set() {
+        let mut clk = FakeClock::new();
+        let mut tq = TimerQueue::new();
+        let device = HostedDpcResourceIdentity::new(4, 7, 11, 2);
+        assert!(device.is_some());
+        tq.set_for_device(0x700, -10_000, 1, Some(0xD1), device, &clk);
+        for _ in 0..2 {
+            clk.advance_100ns(10_000);
+            let fired = tq.run_due_expirations(&clk);
+            assert_eq!(fired.iter().map(|expiry| expiry.dpc_resource).collect::<Vec<_>>(), [device]);
+        }
+        tq.set(0x700, -10_000, 0, Some(0xD1), &clk);
+        clk.advance_100ns(10_000);
+        assert_eq!(tq.run_due_expirations(&clk)[0].dpc_resource, None);
+    }
+
+    #[test]
     fn cancel_stops_a_timer() {
         let mut clk = FakeClock::new();
         let mut tq = TimerQueue::new();
@@ -721,6 +759,7 @@ mod tests {
                 timer_ptr: 0x700,
                 generation,
                 dpc_ptr: None,
+                dpc_resource: None,
             }]
         );
         assert_eq!(tq.next_deadline(&clk), Some(2_000));
@@ -751,6 +790,7 @@ mod tests {
                 timer_ptr: 0x700,
                 generation,
                 dpc_ptr: Some(0xD1),
+                dpc_resource: None,
             }]
         );
         assert!(tq.run_due_expirations_at(now).is_empty());

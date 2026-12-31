@@ -297,7 +297,6 @@ pub const NDIS40_MINIPORT_CHARACTERISTICS_LEN_X64: u64 = 0x88;
 pub const NDIS50_MINIPORT_CHARACTERISTICS_LEN_X64: u64 = 0xb8;
 pub const NDIS51_MINIPORT_CHARACTERISTICS_LEN_X64: u64 = 0xf0;
 pub const NDIS_MINIPORT_INTERRUPT_LEN_X64: u64 = 0x98;
-pub const NDIS_MINIPORT_TIMER_LEN_X64: u64 = 0xa0;
 pub const NDIS_MINIPORT_BLOCK_MINIPORT_ADAPTER_CONTEXT_OFFSET_X64: u64 = 0x18;
 pub const NDIS_MINIPORT_BLOCK_MINIPORT_NAME_OFFSET_X64: u64 = 0x20;
 pub const NDIS_MINIPORT_BLOCK_ETH_DB_OFFSET_X64: u64 = 0x190;
@@ -1166,10 +1165,6 @@ pub enum HostedProviderArgumentMarshal {
         kind: u8,
     },
     CallerInOutMiniportInterrupt,
-    CallerInOutMiniportTimer {
-        allow_create: bool,
-    },
-    CallerInMiniportTimerFunction,
     /// The routine for the moment the system stops, called with the context in `context_arg`.
     CallerInShutdownHandler {
         context_arg: u8,
@@ -1235,6 +1230,8 @@ pub enum HostedProviderExportSideEffect {
     NdisPacketFree,
     /// The miniport gives back a packet that ndis lent it.
     NdisPacketReturn,
+    /// A protocol gives received packets back.
+    NdisReceivedPacketReturn,
     Ndis6(Ndis6Effect),
 }
 
@@ -1628,24 +1625,6 @@ pub fn hosted_provider_export_marshal_policy(
             HostedProviderExportSideEffect::NdisMiniportInterruptDeregistration,
             HostedProviderExportResultSemantics::Void,
         ),
-        "NdisMInitializeTimer" => void_export_policy(&[
-            CallerInOutMiniportTimer { allow_create: true },
-            ProviderHandle,
-            CallerInMiniportTimerFunction,
-            CallerContext,
-        ]),
-        "NdisMSetTimer" | "NdisMSetPeriodicTimer" => void_export_policy(&[
-            CallerInOutMiniportTimer {
-                allow_create: false,
-            },
-            Scalar,
-        ]),
-        "NdisMCancelTimer" => void_export_policy(&[
-            CallerInOutMiniportTimer {
-                allow_create: false,
-            },
-            CallerOutU8,
-        ]),
         "NdisMRegisterInterrupt" => export_policy(&[
             CallerInOutMiniportInterrupt,
             ProviderHandle,
@@ -1809,7 +1788,11 @@ pub fn hosted_provider_export_marshal_policy(
             Scalar,
             Scalar,
         ]),
-        "NdisReturnPackets" => void_export_policy(&[CallerInPointerArray { count_arg: 1 }, Scalar]),
+        "NdisReturnPackets" => export_policy_with_effect_and_result(
+            &[CallerInPointerArray { count_arg: 1 }, Scalar],
+            HostedProviderExportSideEffect::NdisReceivedPacketReturn,
+            HostedProviderExportResultSemantics::Void,
+        ),
         _ => ndis6_export_policy::policy(export_name),
     }
 }
@@ -2802,6 +2785,10 @@ mod tests {
             policy.args[0],
             HostedProviderArgumentMarshal::CallerInPointerArray { count_arg: 1 }
         );
+        assert_eq!(
+            policy.side_effect,
+            HostedProviderExportSideEffect::NdisReceivedPacketReturn
+        );
         assert_eq!(policy.args[1], HostedProviderArgumentMarshal::Scalar);
     }
 
@@ -2906,72 +2893,10 @@ mod tests {
     }
 
     #[test]
-    fn ndis_timer_policies_use_typed_miniport_timer_storage() {
-        assert_eq!(NDIS_MINIPORT_TIMER_LEN_X64, 0xa0);
-
-        let initialize =
-            hosted_provider_export_marshal_policy("ndis.sys", "NdisMInitializeTimer").unwrap();
-        assert_eq!(initialize.argument_count, 4);
-        assert_eq!(
-            initialize.args[0],
-            HostedProviderArgumentMarshal::CallerInOutMiniportTimer { allow_create: true }
-        );
-        assert_eq!(
-            initialize.args[1],
-            HostedProviderArgumentMarshal::ProviderHandle
-        );
-        assert_eq!(
-            initialize.args[2],
-            HostedProviderArgumentMarshal::CallerInMiniportTimerFunction
-        );
-        assert_eq!(
-            initialize.args[3],
-            HostedProviderArgumentMarshal::CallerContext
-        );
-        assert_eq!(
-            initialize.result_semantics,
-            HostedProviderExportResultSemantics::Void
-        );
-
-        let set = hosted_provider_export_marshal_policy("ndis.sys", "NdisMSetTimer").unwrap();
-        assert_eq!(set.argument_count, 2);
-        assert_eq!(
-            set.args[0],
-            HostedProviderArgumentMarshal::CallerInOutMiniportTimer {
-                allow_create: false
-            }
-        );
-        assert_eq!(set.args[1], HostedProviderArgumentMarshal::Scalar);
-        assert_eq!(
-            set.result_semantics,
-            HostedProviderExportResultSemantics::Void
-        );
-
-        let periodic =
-            hosted_provider_export_marshal_policy("ndis.sys", "NdisMSetPeriodicTimer").unwrap();
-        assert_eq!(periodic.argument_count, 2);
-        assert_eq!(periodic.args[0], set.args[0]);
-        assert_eq!(periodic.args[1], HostedProviderArgumentMarshal::Scalar);
-
-        let cancel = hosted_provider_export_marshal_policy("ndis.sys", "NdisMCancelTimer").unwrap();
-        assert_eq!(cancel.argument_count, 2);
-        assert_eq!(cancel.args[0], set.args[0]);
-        assert_eq!(cancel.args[1], HostedProviderArgumentMarshal::CallerOutU8);
-        assert_eq!(
-            cancel.result_semantics,
-            HostedProviderExportResultSemantics::Void
-        );
-    }
-
-    #[test]
     fn ndis_void_exports_do_not_treat_rax_as_status() {
         for export in [
             "NdisInitializeWrapper",
             "NdisMSetAttributesEx",
-            "NdisMInitializeTimer",
-            "NdisMSetTimer",
-            "NdisMSetPeriodicTimer",
-            "NdisMCancelTimer",
             "NdisMGetDeviceProperty",
             "NdisMSleep",
             "NdisOpenConfiguration",

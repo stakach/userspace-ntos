@@ -47,7 +47,7 @@ on:
         description: The network card that the second-card profile adds
         type: choice
         default: e1000e
-        options: [e1000e, pcnet, ne2k_pci]
+        options: [e1000e, pcnet, ne2k_pci, virtio-net-pci]
       filebasic_disk_state:
         description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
         type: choice

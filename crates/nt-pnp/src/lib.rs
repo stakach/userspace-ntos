@@ -30,6 +30,7 @@ pub mod acpi_hal_pci_root;
 pub mod acpi_hal_route_callback;
 mod acpi_pci_routing_discovery;
 mod acpi_pci_scope_catalog;
+mod device_irql;
 mod pci_bus_reported_resources;
 mod pci_interrupt_routes;
 mod pci_inventory;
@@ -39,6 +40,7 @@ pub use platform_bus_reported_resources::{
     BusReportedPlatformResources,
 };
 
+pub use device_irql::{device_irql, translated_interrupt_descriptor};
 pub use pci_bus_reported_resources::{validate_pci_bus_reported_resources, PciBusResourceError};
 
 pub use acpi_pci_routing_discovery::{
@@ -209,6 +211,14 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
+    /// Whether the device reaches memory without an IOMMU even where the machine has one. The virtio
+    /// specification names its PCI devices by these IDs, and such a device uses "guest physical
+    /// addresses" unless its driver accepts `VIRTIO_F_ACCESS_PLATFORM`. A driver that does so
+    /// works with physical addresses as well.
+    pub fn addresses_memory_directly(&self) -> bool {
+        self.vendor == 0x1af4 && (0x1000..=0x107f).contains(&self.device)
+    }
+
     /// The high byte of the class code — the PCI *base class* (e.g. `PCI_CLASS_NETWORK`).
     pub fn base_class(&self) -> u8 {
         (self.class >> 16) as u8
@@ -1358,13 +1368,14 @@ pub fn assign_platform_resources(
         flags: interrupt_flags,
         share,
     }));
-    translated.push(CmResourceDescriptor::Interrupt(InterruptDescriptor {
-        level: profile.interrupt.vector,
-        vector: profile.interrupt.vector,
-        affinity: profile.interrupt.affinity,
-        flags: interrupt_flags,
-        share,
-    }));
+    translated.push(CmResourceDescriptor::Interrupt(
+        translated_interrupt_descriptor(
+            profile.interrupt.vector,
+            profile.interrupt.affinity,
+            interrupt_flags,
+            share,
+        ),
+    ));
     ResourceAssignment::new(raw, translated, 0)
 }
 
@@ -1511,17 +1522,18 @@ pub fn pci_boot_resources(
             flags: CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE,
             share,
         }));
-        translated_descriptors.push(CmResourceDescriptor::Interrupt(InterruptDescriptor {
-            level: translated.vector,
-            vector: translated.vector,
-            affinity: translated.affinity,
-            flags: if translated.latched {
-                CM_RESOURCE_INTERRUPT_LATCHED
-            } else {
-                CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
-            },
-            share,
-        }));
+        translated_descriptors.push(CmResourceDescriptor::Interrupt(
+            translated_interrupt_descriptor(
+                translated.vector,
+                translated.affinity,
+                if translated.latched {
+                    CM_RESOURCE_INTERRUPT_LATCHED
+                } else {
+                    CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
+                },
+                share,
+            ),
+        ));
     }
     let size = nt_cm_resources::cm_resource_list_size(descriptor_count)
         .ok_or(ResourceRequirementsError::AddressOverflow)?;
@@ -1863,17 +1875,16 @@ where
         },
         share: CM_RESOURCE_SHARE_DEVICE_EXCLUSIVE,
     });
-    let translated_interrupt = CmResourceDescriptor::Interrupt(InterruptDescriptor {
-        level: int_vector,
-        vector: int_vector,
-        affinity: int_affinity,
-        flags: if int_latched {
+    let translated_interrupt = CmResourceDescriptor::Interrupt(translated_interrupt_descriptor(
+        int_vector,
+        int_affinity,
+        if int_latched {
             CM_RESOURCE_INTERRUPT_LATCHED
         } else {
             CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
         },
-        share: CM_RESOURCE_SHARE_DEVICE_EXCLUSIVE,
-    });
+        CM_RESOURCE_SHARE_DEVICE_EXCLUSIVE,
+    ));
     ResourceAssignment::new(
         alloc::vec![memory, raw_interrupt],
         alloc::vec![memory, translated_interrupt],
@@ -1950,17 +1961,18 @@ pub fn assign_resources(
             flags: CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE,
             share: CM_RESOURCE_SHARE_SHARED,
         }));
-        translated.push(CmResourceDescriptor::Interrupt(InterruptDescriptor {
-            level: interrupt.vector,
-            vector: interrupt.vector,
-            affinity: interrupt.affinity,
-            flags: if interrupt.latched {
-                CM_RESOURCE_INTERRUPT_LATCHED
-            } else {
-                CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
-            },
-            share: CM_RESOURCE_SHARE_SHARED,
-        }));
+        translated.push(CmResourceDescriptor::Interrupt(
+            translated_interrupt_descriptor(
+                interrupt.vector,
+                interrupt.affinity,
+                if interrupt.latched {
+                    CM_RESOURCE_INTERRUPT_LATCHED
+                } else {
+                    CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE
+                },
+                CM_RESOURCE_SHARE_SHARED,
+            ),
+        ));
     }
     ResourceAssignment::new(raw, translated, dma_len).map(Some)
 }
@@ -2499,6 +2511,31 @@ mod tests {
             })
         );
         assert!(parse_pci_id_pattern(r"ROOT\USERSPLACE_NTOS_INTERFACE_TEST").is_none());
+    }
+
+    #[test]
+    fn only_a_virtio_device_reaches_memory_without_an_iommu() {
+        let device = |vendor, device| PciDevice {
+            bus: 0,
+            dev: 4,
+            func: 0,
+            vendor,
+            device,
+            class: 0x020000,
+            header_type: 0,
+            bridge: None,
+            irq_line: 0,
+            irq_pin: 0,
+            bars: vec![],
+        };
+        for id in [0x1000, 0x1041, 0x107f] {
+            assert!(device(0x1af4, id).addresses_memory_directly());
+        }
+        // The same vendor also has devices that are not virtio.
+        for id in [0x0fff, 0x1080, 0x1100] {
+            assert!(!device(0x1af4, id).addresses_memory_directly());
+        }
+        assert!(!device(0x8086, 0x1000).addresses_memory_directly());
     }
 
     #[test]
@@ -3081,7 +3118,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 2);
         assert_eq!(buf[20], nt_cm_resources::CM_RESOURCE_TYPE_MEMORY);
         assert_eq!(buf[40], nt_cm_resources::CM_RESOURCE_TYPE_INTERRUPT);
-        assert_eq!(u32::from_le_bytes(buf[44..48].try_into().unwrap()), 17);
+        assert_eq!(u32::from_le_bytes(buf[44..48].try_into().unwrap()), 12);
+        assert_eq!(u32::from_le_bytes(buf[48..52].try_into().unwrap()), 17);
         let requirements = pci_resource_requirements(&dev).unwrap().unwrap();
         assert_eq!(
             u32::from_le_bytes(requirements[36..40].try_into().unwrap()),

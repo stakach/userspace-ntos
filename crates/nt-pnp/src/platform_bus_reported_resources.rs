@@ -169,13 +169,12 @@ pub fn admit_bus_reported_platform_resources<'a>(
     if selected.len() != candidates.len() {
         return Err(invalid);
     }
-    let translated_interrupt = InterruptDescriptor {
-        level: authorized_interrupt.vector,
-        vector: authorized_interrupt.vector,
-        affinity: authorized_interrupt.affinity,
-        flags: raw_interrupt.flags,
-        share: raw_interrupt.share,
-    };
+    let translated_interrupt = crate::translated_interrupt_descriptor(
+        authorized_interrupt.vector,
+        authorized_interrupt.affinity,
+        raw_interrupt.flags,
+        raw_interrupt.share,
+    );
     Ok(BusReportedPlatformResources {
         raw_resources,
         resource_requirements,
