@@ -1,0 +1,6 @@
+LIBRARY fwpuclnt.dll
+EXPORTS
+FwpmEngineOpen0
+FwpmEngineClose0
+FwpmFilterAdd0
+FwpmFilterDeleteById0

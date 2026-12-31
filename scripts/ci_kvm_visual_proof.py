@@ -192,6 +192,13 @@ def contains_file_text(text, name, content):
     return command is not None and re.search(words, text[command.end():]) is not None
 
 
+def contains_program_text(text, program, line):
+    """Require `line` below the command that runs `program`."""
+    command = re.search(rf"(?i)[a-z]:\s*\S?\s*{_file_name(program)}", text)
+    words = r"(?i)" + r"\s+".join(map(re.escape, line.split()))
+    return command is not None and re.search(words, text[command.end():]) is not None
+
+
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
     command = re.search(rf"(?i)Directory\s+of\s+{drive}:", text)
@@ -1768,6 +1775,12 @@ def prove_file_text(image, name, content):
     """Require the text of a file that `type` printed."""
     return _prove_console_text(image, lambda text: contains_file_text(text, name, content),
                                "file text", f"text of {name} not visible")
+
+
+def prove_program_text(image, program, line):
+    """Require a line that `program` printed."""
+    return _prove_console_text(image, lambda text: contains_program_text(text, program, line),
+                               "program text", f"line of {program} not visible: {line}")
 
 
 def prove_closed_programs(image, names):

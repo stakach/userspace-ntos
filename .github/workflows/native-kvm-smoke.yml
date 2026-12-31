@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, disc-change, driver-start, programs, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
       second_card:
         description: The network card that the second-card profile adds
         type: choice
@@ -468,6 +468,7 @@ jobs:
               tcp-exchange) interact_args=(--interact scripts/kvm_tcp_exchange_interaction_steps.json) ;;
               ntfs-volume|disc-volume) interact_args=(--interact scripts/kvm_ntfs_volume_interaction_steps.json) ;;
               disc-change) interact_args=(--interact scripts/kvm_disc_change_interaction_steps.json) ;;
+              firewall) interact_args=(--interact scripts/kvm_firewall_interaction_steps.json) ;;
               exfat-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
               driver-start) interact_args=(--interact scripts/kvm_driver_start_interaction_steps.json) ;;
               programs) interact_args=(--interact scripts/kvm_programs_interaction_steps.json) ;;
@@ -484,6 +485,11 @@ jobs:
               ;;
             second-card)
               data_disk_args=(--second-card "$SECOND_CARD")
+              ;;
+            firewall)
+              bash tests/native/filter_probe/build.sh "$RUNNER_TEMP/filter-probe"
+              python3 scripts/ci_kvm_data_disk.py --file-system disc --program "$RUNNER_TEMP/filter-probe/filter_probe.exe" native-kvm-data-disk.iso
+              data_disk_args=(--data-disk native-kvm-data-disk.iso)
               ;;
             disc-volume|disc-change)
               python3 scripts/ci_kvm_data_disk.py --file-system disc native-kvm-data-disk.iso
