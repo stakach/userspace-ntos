@@ -53,6 +53,11 @@ impl Destination {
         self.room(usize::from(oem_bytes) * 2, 0)
     }
 
+    /// Room for `oem_bytes` OEM characters as UTF-16 and a null.
+    pub fn unicode(self, oem_bytes: u16) -> Result<StringRoom, u32> {
+        self.room(usize::from(oem_bytes) * 2, 2)
+    }
+
     /// Room for `unicode_bytes` of UTF-16 as OEM characters, without a terminator.
     pub fn counted_oem(self, unicode_bytes: u16) -> Result<StringRoom, u32> {
         self.room(usize::from(unicode_bytes) / 2, 0)
@@ -117,10 +122,25 @@ impl<'a> OemSbcs<'a> {
         source: *const u16,
         count: usize,
     ) -> bool {
+        // SAFETY: the same contract.
+        unsafe { self.from_unicode_with(destination, source, count, |unit| unit) }
+    }
+
+    /// As [`Self::from_unicode`], after `change` was applied to each unit.
+    ///
+    /// # Safety
+    /// As there.
+    pub unsafe fn from_unicode_with(
+        &self,
+        destination: *mut u8,
+        source: *const u16,
+        count: usize,
+        change: impl Fn(u16) -> u16,
+    ) -> bool {
         let mut mapped = true;
         for index in 0..count {
             // SAFETY: `index` is below `count`, the length of both buffers.
-            let unit = unsafe { source.add(index).read_unaligned() };
+            let unit = change(unsafe { source.add(index).read_unaligned() });
             let byte = self.byte(unit);
             mapped &= byte != self.default_byte || unit == self.default_unit;
             // SAFETY: as above.

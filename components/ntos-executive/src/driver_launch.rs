@@ -38,6 +38,10 @@ pub(crate) mod hosted_driver_frame_capture;
 mod hosted_source_retirement;
 #[path = "hosted_driver_oem_exports.rs"]
 mod hosted_driver_oem_exports;
+#[path = "hosted_driver_rtl_bitmap.rs"]
+mod hosted_driver_rtl_bitmap;
+#[path = "hosted_driver_rtl_strings.rs"]
+mod hosted_driver_rtl_strings;
 #[path = "hosted_driver_preload.rs"]
 mod hosted_driver_preload;
 #[path = "hosted_driver_image_fetch.rs"]
@@ -7419,15 +7423,6 @@ static mut HOSTED_DEVICE_INTERFACE_REGISTRATIONS: Option<Vec<HostedDeviceInterfa
     None;
 
 #[inline]
-fn ascii_upcase_u16(c: u16) -> u16 {
-    if (b'a' as u16..=b'z' as u16).contains(&c) {
-        c - 32
-    } else {
-        c
-    }
-}
-
-#[inline]
 fn ascii_upcase_u8(c: u8) -> u8 {
     if c.is_ascii_lowercase() {
         c - 32
@@ -8463,82 +8458,6 @@ extern "win64" fn s_rtl_copy_unicode_string(dst: u64, src: u64) {
     unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dst as *mut u8, src as *const u8) }
 }
 
-/// `LONG RtlCompareUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN CaseInsensitive)`.
-extern "win64" fn s_rtl_compare_unicode_string(left: u64, right: u64, case_insensitive: u8) -> i32 {
-    unsafe {
-        let (left_len, _left_max, left_buf) = unicode_string_triplet(left).unwrap_or((0, 0, 0));
-        let (right_len, _right_max, right_buf) = unicode_string_triplet(right).unwrap_or((0, 0, 0));
-        let left_chars = (left_len / 2) as u64;
-        let right_chars = (right_len / 2) as u64;
-        let common = left_chars.min(right_chars);
-        let mut i = 0u64;
-        while i < common {
-            let mut a = if left_buf == 0 {
-                0
-            } else {
-                read_unaligned((left_buf + i * 2) as *const u16)
-            };
-            let mut b = if right_buf == 0 {
-                0
-            } else {
-                read_unaligned((right_buf + i * 2) as *const u16)
-            };
-            if case_insensitive != 0 {
-                a = ascii_upcase_u16(a);
-                b = ascii_upcase_u16(b);
-            }
-            if a != b {
-                return a as i32 - b as i32;
-            }
-            i += 1;
-        }
-        left_chars as i32 - right_chars as i32
-    }
-}
-
-/// `NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Dest, PCUNICODE_STRING Src, BOOLEAN Allocate)`.
-extern "win64" fn s_rtl_upcase_unicode_string(dst: u64, src: u64, allocate: u8) -> i32 {
-    if dst == 0 || src == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        let (src_len, _src_max, src_buf) = unicode_string_triplet(src).unwrap_or((0, 0, 0));
-        if src_len != 0 && src_buf == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let dst_buf = if allocate != 0 {
-            let alloc_len = (src_len as u64).max(2);
-            let p = pool_alloc(alloc_len);
-            if p == 0 {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            write_unaligned(
-                (dst + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *mut u16,
-                alloc_len as u16,
-            );
-            write_unaligned((dst + UNICODE_STRING_BUFFER_OFFSET) as *mut u64, p);
-            p
-        } else {
-            let max_len =
-                read_unaligned((dst + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *const u16) & !1;
-            let p = read_unaligned((dst + UNICODE_STRING_BUFFER_OFFSET) as *const u64);
-            if src_len > max_len || (src_len != 0 && p == 0) {
-                write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, 0);
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-            p
-        };
-        let mut off = 0u64;
-        while off < src_len as u64 {
-            let c = read_unaligned((src_buf + off) as *const u16);
-            write_unaligned((dst_buf + off) as *mut u16, ascii_upcase_u16(c));
-            off += 2;
-        }
-        write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, src_len);
-    }
-    STATUS_SUCCESS
-}
-
 /// `NTSTATUS RtlAppendUnicodeStringToString(PUNICODE_STRING Dest, PCUNICODE_STRING Src)`.
 extern "win64" fn s_rtl_append_unicode_string_to_string(dst: u64, src: u64) -> i32 {
     if dst == 0 || src == 0 {
@@ -8595,37 +8514,6 @@ extern "win64" fn s_rtl_append_unicode_to_string(dst: u64, src: u64) -> i32 {
         }
     }
     STATUS_SUCCESS
-}
-
-/// `BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN)`.
-extern "win64" fn s_rtl_equal_unicode_string(left: u64, right: u64, case_insensitive: u8) -> u8 {
-    (s_rtl_compare_unicode_string(left, right, case_insensitive) == 0) as u8
-}
-
-/// `BOOLEAN RtlPrefixUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN)`.
-extern "win64" fn s_rtl_prefix_unicode_string(prefix: u64, string: u64, case_insensitive: u8) -> u8 {
-    unsafe {
-        let (Some((prefix_len, _, prefix_buf)), Some((string_len, _, string_buf))) =
-            (unicode_string_triplet(prefix), unicode_string_triplet(string))
-        else {
-            return 0;
-        };
-        if prefix_len > string_len || prefix_buf == 0 || string_buf == 0 {
-            return 0;
-        }
-        for index in 0..usize::from(prefix_len / 2) {
-            let mut left = read_unaligned((prefix_buf + (index * 2) as u64) as *const u16);
-            let mut right = read_unaligned((string_buf + (index * 2) as u64) as *const u16);
-            if case_insensitive != 0 {
-                left = nt_compat_exports::rtl::upcase_char(left);
-                right = nt_compat_exports::rtl::upcase_char(right);
-            }
-            if left != right {
-                return 0;
-            }
-        }
-        1
-    }
 }
 
 unsafe fn ansi_string_triplet(s: u64) -> Option<(u16, u16, u64)> {
@@ -8846,37 +8734,6 @@ extern "win64" fn s_rtl_unicode_to_multibyte_n(
         }
     }
     STATUS_SUCCESS
-}
-
-/// `LONG RtlCompareString(PCANSI_STRING, PCANSI_STRING, BOOLEAN)`.
-extern "win64" fn s_rtl_compare_string(left: u64, right: u64, case_insensitive: u8) -> i32 {
-    unsafe {
-        let (left_len, _left_max, left_buf) = ansi_string_triplet(left).unwrap_or((0, 0, 0));
-        let (right_len, _right_max, right_buf) = ansi_string_triplet(right).unwrap_or((0, 0, 0));
-        let common = (left_len as u64).min(right_len as u64);
-        let mut i = 0u64;
-        while i < common {
-            let mut a = if left_buf == 0 {
-                0
-            } else {
-                read_unaligned((left_buf + i) as *const u8)
-            };
-            let mut b = if right_buf == 0 {
-                0
-            } else {
-                read_unaligned((right_buf + i) as *const u8)
-            };
-            if case_insensitive != 0 {
-                a = ascii_upcase_u8(a);
-                b = ascii_upcase_u8(b);
-            }
-            if a != b {
-                return a as i32 - b as i32;
-            }
-            i += 1;
-        }
-        left_len as i32 - right_len as i32
-    }
 }
 
 /// `wcsncmp`.
@@ -19090,97 +18947,6 @@ extern "win64" fn s_ex_delete_lookaside_list(la: u64) {
 /// macros compile to this; an unbound no-op silently corrupts every FCB name + file data buffer).
 // memcpy / memset / RtlCompareMemory are pure, driver-agnostic byte primitives —
 // shared with the Subsystem (win32k) class in [`crate::ntoskrnl_shared`] (bound by name below).
-
-/// `VOID RtlInitializeBitMap(PRTL_BITMAP, PULONG, ULONG)`.
-extern "win64" fn s_rtl_initialize_bitmap(bm: u64, buffer: u64, size: u32) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::initialize(bm as *mut u8, buffer, size) };
-    }
-}
-
-/// `VOID RtlClearAllBits(PRTL_BITMAP)`.
-extern "win64" fn s_rtl_clear_all_bits(bm: u64) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::clear_all(bm as *mut u8) };
-    }
-}
-
-/// `VOID RtlSetAllBits(PRTL_BITMAP)`.
-extern "win64" fn s_rtl_set_all_bits(bm: u64) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::set_all(bm as *mut u8) };
-    }
-}
-
-/// `ULONG RtlFindClearBits(PRTL_BITMAP, ULONG, ULONG)`.
-extern "win64" fn s_rtl_find_clear_bits(bm: u64, count: u32, hint: u32) -> u32 {
-    if bm == 0 {
-        return rtl_bitmap::BITMAP_NONE;
-    }
-    unsafe { rtl_bitmap::find_clear_bits(bm as *const u8, count, hint) }
-}
-
-/// `ULONG RtlFindClearBitsAndSet(PRTL_BITMAP, ULONG, ULONG)`.
-extern "win64" fn s_rtl_find_clear_bits_and_set(bm: u64, count: u32, hint: u32) -> u32 {
-    if bm == 0 {
-        return rtl_bitmap::BITMAP_NONE;
-    }
-    unsafe { rtl_bitmap::find_clear_bits_and_set(bm as *mut u8, count, hint) }
-}
-
-/// `ULONG RtlNumberOfSetBits(PRTL_BITMAP)`.
-extern "win64" fn s_rtl_number_of_set_bits(bm: u64) -> u32 {
-    if bm == 0 {
-        return 0;
-    }
-    unsafe { rtl_bitmap::number_of_set_bits(bm as *const u8) }
-}
-
-/// `BOOLEAN RtlTestBit(PRTL_BITMAP, ULONG)`.
-extern "win64" fn s_rtl_test_bit(bm: u64, i: u32) -> u8 {
-    if bm != 0 && unsafe { rtl_bitmap::test_bit(bm as *const u8, i) } {
-        1
-    } else {
-        0
-    }
-}
-
-/// `VOID RtlSetBit(PRTL_BITMAP, ULONG)`.
-extern "win64" fn s_rtl_set_bit(bm: u64, i: u32) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::set_bit(bm as *mut u8, i) };
-    }
-}
-
-/// `VOID RtlClearBit(PRTL_BITMAP, ULONG)`.
-extern "win64" fn s_rtl_clear_bit(bm: u64, i: u32) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::clear_bit(bm as *mut u8, i) };
-    }
-}
-
-/// `VOID RtlSetBits(PRTL_BITMAP, ULONG, ULONG)`.
-extern "win64" fn s_rtl_set_bits(bm: u64, start: u32, count: u32) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::set_bits(bm as *mut u8, start, count) };
-    }
-}
-
-/// `VOID RtlClearBits(PRTL_BITMAP, ULONG, ULONG)`.
-extern "win64" fn s_rtl_clear_bits(bm: u64, start: u32, count: u32) {
-    if bm != 0 {
-        unsafe { rtl_bitmap::clear_bits(bm as *mut u8, start, count) };
-    }
-}
-
-/// `BOOLEAN RtlAreBitsClear(PRTL_BITMAP, ULONG, ULONG)`.
-extern "win64" fn s_rtl_are_bits_clear(bm: u64, start: u32, count: u32) -> u8 {
-    if bm != 0 && unsafe { rtl_bitmap::are_bits_clear(bm as *const u8, start, count) } {
-        1
-    } else {
-        0
-    }
-}
 
 fn round_up4(value: usize) -> Option<usize> {
     value.checked_add(3).map(|v| v & !3)
@@ -37883,18 +37649,12 @@ fn register_fsd_trampolines() -> bool {
     crate::rtl_avl_exports::bind_rtl_avl_exports(reg);
     crate::rtl_generic_table_exports::bind(reg);
     hosted_driver_oem_exports::bind(reg);
+    hosted_driver_rtl_bitmap::bind(reg);
+    hosted_driver_rtl_strings::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);
     reg.bind(
         "RtlCopyUnicodeString",
         s_rtl_copy_unicode_string as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlCompareUnicodeString",
-        s_rtl_compare_unicode_string as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlUpcaseUnicodeString",
-        s_rtl_upcase_unicode_string as *const () as usize as u64,
     );
     reg.bind(
         "RtlAppendUnicodeStringToString",
@@ -37935,14 +37695,6 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "RtlUnicodeToMultiByteN",
         s_rtl_unicode_to_multibyte_n as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlEqualUnicodeString",
-        s_rtl_equal_unicode_string as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlPrefixUnicodeString",
-        s_rtl_prefix_unicode_string as *const () as usize as u64,
     );
     reg.bind(
         "RtlInitAnsiString",
@@ -38678,48 +38430,8 @@ fn register_fsd_trampolines() -> bool {
     reg.bind("wcscpy", s_wcscpy as *const () as usize as u64);
     reg.bind("wcsncat", s_wcsncat as *const () as usize as u64);
     reg.bind(
-        "RtlInitializeBitMap",
-        s_rtl_initialize_bitmap as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlClearAllBits",
-        s_rtl_clear_all_bits as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlSetAllBits",
-        s_rtl_set_all_bits as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlFindClearBits",
-        s_rtl_find_clear_bits as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlFindClearBitsAndSet",
-        s_rtl_find_clear_bits_and_set as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlNumberOfSetBits",
-        s_rtl_number_of_set_bits as *const () as usize as u64,
-    );
-    reg.bind("RtlTestBit", s_rtl_test_bit as *const () as usize as u64);
-    reg.bind("RtlSetBit", s_rtl_set_bit as *const () as usize as u64);
-    reg.bind("RtlClearBit", s_rtl_clear_bit as *const () as usize as u64);
-    reg.bind("RtlSetBits", s_rtl_set_bits as *const () as usize as u64);
-    reg.bind(
-        "RtlClearBits",
-        s_rtl_clear_bits as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlAreBitsClear",
-        s_rtl_are_bits_clear as *const () as usize as u64,
-    );
-    reg.bind(
         "RtlCompareMemoryUlong",
         s_rtl_compare_memory as *const () as usize as u64,
-    );
-    reg.bind(
-        "RtlCompareString",
-        s_rtl_compare_string as *const () as usize as u64,
     );
     reg.bind(
         "RtlDowncaseUnicodeChar",

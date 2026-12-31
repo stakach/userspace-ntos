@@ -201,6 +201,19 @@ fn requests_are_read_from_their_stack_location() {
 }
 
 #[test]
+fn only_locks_without_cached_writes_are_shared() {
+    let request = |level: u32, flags: u32| {
+        let longs = [0x000c_0001u32, level, flags];
+        unsafe { CachingRequest::at(longs.as_ptr().cast()) }
+    };
+    for (level, shared) in [(1, true), (3, true), (5, false), (7, false), (0, false)] {
+        assert_eq!(request(level, 1).is_shared(), shared, "{level}");
+    }
+    let answer = request(1, 2);
+    assert!(!answer.asks() && !answer.is_shared());
+}
+
+#[test]
 fn nothing_remains_when_the_break_or_the_holder_leaves_nothing() {
     for (access, answer) in [(Access::Write, true), (READ, false)] {
         let mut lock = Lock::held(Kind::Level1);

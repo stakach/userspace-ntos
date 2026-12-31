@@ -151,13 +151,25 @@ pub unsafe fn number_of_clear_bits(bm: *const u8) -> u32 {
 /// # Safety
 /// `bm` must be an initialized bitmap.
 pub unsafe fn are_bits_clear(bm: *const u8, start: u32, count: u32) -> bool {
+    are_bits(bm, start, count, false)
+}
+
+/// `RtlAreBitsSet(RTL_BITMAP*, ULONG start, ULONG count)` — false for no bits, as above.
+///
+/// # Safety
+/// `bm` must be an initialized bitmap.
+pub unsafe fn are_bits_set(bm: *const u8, start: u32, count: u32) -> bool {
+    are_bits(bm, start, count, true)
+}
+
+unsafe fn are_bits(bm: *const u8, start: u32, count: u32, set: bool) -> bool {
     let size = hdr_size(bm);
     if count == 0 || start.checked_add(count).map_or(true, |e| e > size) {
         return false;
     }
     let buf = hdr_buffer(bm);
     for i in start..start + count {
-        if get_bit(buf, i) {
+        if get_bit(buf, i) != set {
             return false;
         }
     }
@@ -307,6 +319,27 @@ pub unsafe fn find_next_forward_run_set(
 /// `bm` must be an initialized bitmap; `starting_run_index` must be writable.
 pub unsafe fn find_first_run_clear(bm: *const u8, starting_run_index: *mut u32) -> u32 {
     unsafe { find_next_forward_run_clear(bm, 0, starting_run_index) }
+}
+
+/// `RtlFindLongestRunClear(RTL_BITMAP*, PULONG start)` — the first of the longest clear runs.
+/// `start` is left alone when no bit is clear.
+///
+/// # Safety
+/// `bm` must be an initialized bitmap; `starting_run_index` must be writable.
+pub unsafe fn find_longest_run_clear(bm: *const u8, starting_run_index: *mut u32) -> u32 {
+    let (mut from, mut longest) = (0, 0);
+    loop {
+        let mut start = 0;
+        let length = unsafe { find_next_forward_run_clear(bm, from, &mut start) };
+        if length == 0 {
+            return longest;
+        }
+        if length > longest {
+            longest = length;
+            unsafe { core::ptr::write_unaligned(starting_run_index, start) };
+        }
+        from = start + length;
+    }
 }
 
 unsafe fn find_last_backward_run(
@@ -588,6 +621,23 @@ mod tests {
             assert_eq!(index, 4);
             assert_eq!(find_last_backward_run_clear(b.c(), 3, &mut index), 0);
             assert_eq!(index, 4);
+        }
+    }
+
+    #[test]
+    fn a_volume_finds_its_longest_free_run() {
+        let mut bm = Bm::new(100);
+        let mut start = 7;
+        unsafe {
+            set_all(bm.p());
+            assert_eq!((find_longest_run_clear(bm.c(), &mut start), start), (0, 7));
+            assert!(are_bits_set(bm.c(), 0, 100) && !are_bits_set(bm.c(), 0, 101));
+            clear_bits(bm.p(), 3, 4);
+            clear_bits(bm.p(), 30, 5);
+            clear_bits(bm.p(), 95, 5);
+            assert_eq!((find_longest_run_clear(bm.c(), &mut start), start), (5, 30));
+            assert!(are_bits_set(bm.c(), 7, 23) && !are_bits_set(bm.c(), 7, 24));
+            assert!(!are_bits_set(bm.c(), 7, 0));
         }
     }
 }

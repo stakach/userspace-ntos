@@ -122,10 +122,45 @@ extern "win64" fn rtl_unicode_string_to_oem_string(
     }
 }
 
+/// `NTSTATUS RtlOemStringToUnicodeString(PUNICODE_STRING, POEM_STRING, BOOLEAN Allocate)`.
+extern "win64" fn rtl_oem_string_to_unicode_string(
+    destination: *mut CountedString,
+    source: *const CountedString,
+    allocate: u8,
+) -> i32 {
+    unsafe {
+        let source = read_unaligned(source);
+        store(destination, allocate != 0, |to| to.unicode(source.length), |buffer, room| {
+            oem_page().to_unicode(buffer as *mut u16, u32::from(room.length),
+                source.buffer as *const u8, u32::from(source.length));
+            write_unaligned((buffer + u64::from(room.length)) as *mut u16, 0);
+            0
+        })
+    }
+}
+
 extern "win64" fn rtl_unicode_string_to_counted_oem_string(
     destination: *mut CountedString,
     source: *const CountedString,
     allocate: u8,
+) -> i32 {
+    unsafe { to_counted_oem(destination, source, allocate, |unit| unit) }
+}
+
+/// `NTSTATUS RtlUpcaseUnicodeStringToCountedOemString(POEM_STRING, PCUNICODE_STRING, BOOLEAN)`.
+extern "win64" fn rtl_upcase_unicode_string_to_counted_oem_string(
+    destination: *mut CountedString,
+    source: *const CountedString,
+    allocate: u8,
+) -> i32 {
+    unsafe { to_counted_oem(destination, source, allocate, nt_compat_exports::rtl::upcase_char) }
+}
+
+unsafe fn to_counted_oem(
+    destination: *mut CountedString,
+    source: *const CountedString,
+    allocate: u8,
+    change: impl Fn(u16) -> u16,
 ) -> i32 {
     unsafe {
         let source = read_unaligned(source);
@@ -133,8 +168,8 @@ extern "win64" fn rtl_unicode_string_to_counted_oem_string(
             return 0;
         }
         store(destination, allocate != 0, |to| to.counted_oem(source.length), |buffer, room| {
-            let mapped = oem_page().from_unicode(
-                buffer as *mut u8, source.buffer as *const u16, usize::from(room.length));
+            let mapped = oem_page().from_unicode_with(
+                buffer as *mut u8, source.buffer as *const u16, usize::from(room.length), change);
             if mapped { 0 } else { STATUS_UNMAPPABLE_CHARACTER as i32 }
         })
     }
@@ -147,7 +182,21 @@ extern "win64" fn rtl_free_oem_string(string: *const CountedString) {
     }
 }
 
+/// `ULONG RtlxOemStringToUnicodeSize(PCOEM_STRING)`: with the terminator.
+extern "win64" fn oem_string_to_unicode_size(string: *const CountedString) -> u32 {
+    (u32::from(unsafe { read_unaligned(string) }.length) + 1) * 2
+}
+
+/// `ULONG RtlxUnicodeStringToOemSize(PCUNICODE_STRING)`: with the terminator.
+extern "win64" fn unicode_string_to_oem_size(string: *const CountedString) -> u32 {
+    u32::from(unsafe { read_unaligned(string) }.length) / 2 + 1
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind("RtlOemStringToUnicodeString", rtl_oem_string_to_unicode_string as *const () as usize as u64);
+    reg.bind("RtlUpcaseUnicodeStringToCountedOemString", rtl_upcase_unicode_string_to_counted_oem_string as *const () as usize as u64);
+    reg.bind("RtlxOemStringToUnicodeSize", oem_string_to_unicode_size as *const () as usize as u64);
+    reg.bind("RtlxUnicodeStringToOemSize", unicode_string_to_oem_size as *const () as usize as u64);
     reg.bind("RtlOemToUnicodeN", rtl_oem_to_unicode_n as *const () as usize as u64);
     reg.bind("RtlOemStringToCountedUnicodeString", rtl_oem_string_to_counted_unicode_string as *const () as usize as u64);
     reg.bind("RtlUnicodeStringToOemString", rtl_unicode_string_to_oem_string as *const () as usize as u64);

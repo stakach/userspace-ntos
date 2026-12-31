@@ -86,6 +86,22 @@ unsafe extern "win64" fn dissect_name(
     remaining.write_unaligned(rest.map_or_else(UnicodeString::default, string));
 }
 
+unsafe fn bytes<'a>(string: *const AnsiString) -> &'a [u8] {
+    let string = string.read_unaligned();
+    if string.buffer.is_null() { return &[]; }
+    core::slice::from_raw_parts(string.buffer, usize::from(string.length))
+}
+
+/// `BOOLEAN FsRtlIsDbcsInExpression(PANSI_STRING Expression, PANSI_STRING Name)`. The caller put
+/// both in upper case. The system's OEM code pages have no double-byte characters.
+unsafe extern "win64" fn is_oem_name_in_expression(
+    expression: *const AnsiString,
+    name: *const AnsiString,
+) -> u8 {
+    let same = |expected, byte| expected == byte;
+    u8::from(name_expression::is_name_in_expression(bytes(expression), bytes(name), same))
+}
+
 /// `BOOLEAN FsRtlIsFatDbcsLegal(ANSI_STRING, BOOLEAN, BOOLEAN, BOOLEAN)`. The system's OEM code
 /// pages have no double-byte characters.
 unsafe extern "win64" fn is_fat_name(
@@ -94,9 +110,8 @@ unsafe extern "win64" fn is_fat_name(
     path: u8,
     leading_backslash: u8,
 ) -> u8 {
-    let name = name.read_unaligned();
-    if name.buffer.is_null() { return 0; }
-    let name = core::slice::from_raw_parts(name.buffer, usize::from(name.length));
+    if name.read_unaligned().buffer.is_null() { return 0; }
+    let name = bytes(name);
     let allowed = Allowed {
         wildcards: wildcards != 0,
         path: path != 0,
@@ -132,9 +147,10 @@ pub(super) fn legal_characters() -> u64 {
 }
 
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
-    let exports: [(&'static str, u64); 8] = [
+    let exports: [(&'static str, u64); 9] = [
         ("FsRtlDoesNameContainWildCards", has_wildcards as *const () as u64),
         ("FsRtlIsNameInExpression", is_name_in_expression as *const () as u64),
+        ("FsRtlIsDbcsInExpression", is_oem_name_in_expression as *const () as u64),
         ("FsRtlAreNamesEqual", are_names_equal as *const () as u64),
         ("FsRtlDissectName", dissect_name as *const () as u64),
         ("FsRtlIsFatDbcsLegal", is_fat_name as *const () as u64),
