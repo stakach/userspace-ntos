@@ -128,6 +128,13 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "ExInitializeZone",
+    "IoAttachDeviceByPointer",
+    "IoGetAttachedDevice",
+    "MmIsNonPagedSystemAddressValid",
+    "MmIsThisAnNtAsSystem",
+    "RtlSecondsSince1970ToTime",
+    "RtlTimeToSecondsSince1970",
     "IoVolumeDeviceToGuid",
     "IoVolumeDeviceToGuidPath",
     "SeFilterToken",
