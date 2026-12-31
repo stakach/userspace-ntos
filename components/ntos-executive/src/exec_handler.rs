@@ -197,6 +197,8 @@ mod named_sections;
 
 #[path = "exec_named_directories.rs"]
 mod named_directories;
+#[path = "exec_private_namespaces.rs"]
+mod private_namespaces;
 #[path = "exec_driver_symbolic_links.rs"]
 mod driver_symbolic_links;
 #[path = "exec_named_symbolic_links.rs"]
@@ -4174,6 +4176,7 @@ impl ExecNtHandler {
         );
         write_field!(obj_ns, obj_ns);
         write_field!(directory_security, directory_security);
+        write_field!(private_namespaces, nt_object_manager::private_namespace::PrivateNamespaces::new());
         write_field!(canonical_directories,
             nt_user_host::canonical_directory_backing::CanonicalDirectoryBackings::new());
         write_field!(directory_next_owner, 1);
@@ -24449,6 +24452,7 @@ impl ExecNtHandler {
             self.drop_named_object_security(identity);
             self.retire_namespace_slot(index);
             self.directory_security.retain(|record| record.identity() != identity);
+            self.private_namespaces.remove(identity);
             if let Some(identity) = parent_identity {
                 self.retire_directory_security_body(parent, identity);
             }
@@ -37960,6 +37964,14 @@ impl ExecNtHandler {
                     args, ctx.previous_mode, ctx.service == NativeService::NtCreateDirectoryObject,
                 )
             },
+            NativeService::NtCreatePrivateNamespace | NativeService::NtOpenPrivateNamespace => unsafe {
+                self.nt_private_namespace_service(
+                    args, ctx.previous_mode, ctx.service == NativeService::NtCreatePrivateNamespace,
+                )
+            },
+            NativeService::NtDeletePrivateNamespace => {
+                self.nt_delete_private_namespace(args[0], ctx.previous_mode)
+            }
             // Enumerate the canonical namespace through the shared NT x64 packing contract.
             NativeService::NtQueryDirectoryObject => unsafe {
                 self.nt_query_directory_object(ctx, args)

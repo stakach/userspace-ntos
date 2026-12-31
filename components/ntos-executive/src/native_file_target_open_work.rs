@@ -139,10 +139,11 @@ pub(crate) unsafe fn park(
     work.reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     assert_ne!(work.reply, 0);
     let badge = work.badge;
+    let idle = next_deadline().is_none();
     queue.push(work);
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, badge);
-    RETRY.wake(monotonic_time_100ns());
+    RETRY.request_added(monotonic_time_100ns(), idle);
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }

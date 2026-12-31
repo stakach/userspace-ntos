@@ -95,3 +95,10 @@ EXPORTS
     NtInitializeRegistry
     NtQuerySystemInformation
     NtQuerySystemInformationEx
+    NtOpenEvent
+    NtCreatePrivateNamespace
+    NtOpenPrivateNamespace
+    NtDeletePrivateNamespace
+    RtlCreateBoundaryDescriptor
+    RtlAddSIDToBoundaryDescriptor
+    RtlDeleteBoundaryDescriptor

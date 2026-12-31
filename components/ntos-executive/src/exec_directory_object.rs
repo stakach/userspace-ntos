@@ -116,7 +116,9 @@ impl ExecNtHandler {
         &self,
         security: &directory_security::DirectorySecurityAdmission,
     ) -> Result<Vec<u16>, u32> {
-        let (parent, leaf) = security.parent_and_leaf();
+        let Some((parent, leaf)) = security.parent_and_leaf() else {
+            return Ok(Vec::new());
+        };
         let mut parent_path = [0u8; NAMED_OBJECT_PATH_CAP];
         let parent_len = self.object_namespace_path_exact(parent, &mut parent_path)
             .ok_or(0xC000_0033u32)?;
@@ -180,6 +182,21 @@ impl ExecNtHandler {
         let security =
             self.prepare_directory_object_security(captured, caller, desired_access, create, None)?;
         self.reserve_directory_object_open_from_security(security, caller, captured.attributes)
+    }
+
+    pub(crate) fn reserve_private_namespace_open(
+        &mut self,
+        boundary: nt_object_manager::private_namespace::Boundary,
+        captured: &CapturedNamedObjectAttributes,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        desired_access: u32,
+        create: bool,
+    ) -> Result<ReservedDirectoryObjectOpen, u32> {
+        let _durable = allocator::enter_durable();
+        let security = self.prepare_private_namespace_security(
+            boundary, captured, caller, desired_access, create)?;
+        // The object service gets neither OBJ_PERMANENT nor OBJ_OPENIF: a boundary has one owner.
+        self.reserve_directory_object_open_from_security(security, caller, 0)
     }
 
     fn reserve_directory_object_open_from_security(

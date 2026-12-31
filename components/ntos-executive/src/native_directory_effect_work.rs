@@ -92,8 +92,8 @@ pub(crate) fn note_close_failure(stage: &[u8], tid: u64, identity: u64, status: 
 }
 
 pub(crate) fn wake_now() {
-    HAS_DETACHED.store(true, Ordering::Release);
-    DETACHED_RETRY.wake(monotonic_time_100ns());
+    let idle = !HAS_DETACHED.swap(true, Ordering::AcqRel);
+    DETACHED_RETRY.request_added(monotonic_time_100ns(), idle);
     unsafe { crate::service_sec_image::rearm_registered_active_delay_timer() };
 }
 
@@ -319,11 +319,12 @@ pub(crate) unsafe fn park(handler: &mut ExecNtHandler,
     };
     work.reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     assert_ne!(work.reply, 0);
+    let idle = queue.iter().all(|row| row.phase == EffectPhase::Quarantined);
     queue.push(work);
     park.commit();
     let work = queue.last().unwrap();
     thread_wait_state_park_badge_waiting(handler, work.badge);
-    EFFECT_RETRY.wake(monotonic_time_100ns());
+    EFFECT_RETRY.request_added(monotonic_time_100ns(), idle);
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }

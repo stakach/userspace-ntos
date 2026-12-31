@@ -14,11 +14,16 @@ impl DirectorySecurityRecord {
     }
 }
 
+/// Where the directory is found.
+enum DirectoryPlace {
+    Named { parent: usize, parent_identity: u64, leaf: Vec<u8> },
+    /// A private namespace; `None` when an existing one is opened.
+    Private(Option<nt_object_manager::private_namespace::Boundary>),
+}
+
 pub(crate) struct DirectorySecurityAdmission {
     subject: nt_user_host::native_caller_subject::NativeCallerSubject,
-    parent: usize,
-    parent_identity: u64,
-    leaf: Vec<u8>,
+    place: DirectoryPlace,
     references: Vec<(usize, u64)>,
     existing: Option<(usize, u64)>,
     descriptor: Option<Vec<u8>>,
@@ -39,8 +44,12 @@ impl DirectorySecurityAdmission {
         self.existing.map(|(_, identity)| identity)
     }
 
-    pub(super) fn parent_and_leaf(&self) -> (usize, &[u8]) {
-        (self.parent, &self.leaf)
+    /// `None` for a directory without a name.
+    pub(super) fn parent_and_leaf(&self) -> Option<(usize, &[u8])> {
+        match &self.place {
+            DirectoryPlace::Named { parent, leaf, .. } => Some((*parent, leaf)),
+            DirectoryPlace::Private(_) => None,
+        }
     }
 
     pub(super) fn case_insensitive(&self) -> bool { self.case_insensitive }
@@ -81,6 +90,37 @@ fn assignment_audit(audit: nt_security::SecurityAssignmentAudit) {
         PRIVILEGES_USED.fetch_add(u64::from(granted), Ordering::Relaxed);
         PRIVILEGE_DENIALS.fetch_add(u64::from(!granted), Ordering::Relaxed);
     }
+}
+
+/// The descriptor of a directory about to be created, and the access its creator's handle gets.
+fn secure_new_directory(
+    subject: &nt_security::CapturedSubjectTokens<'_>,
+    creator: Option<&[u8]>,
+    parent: Option<&[u8]>,
+    desired_access: u32,
+    mode: nt_security::ProcessorMode,
+) -> Result<(Vec<u8>, u32), u32> {
+    let mut audit = nt_security::SecurityAssignmentAudit::default();
+    let assigned =
+        nt_security::assign_directory_security(subject, creator, parent, mode, &mut audit);
+    assignment_audit(audit);
+    let descriptor = assigned?;
+    let mut privilege_audit = None;
+    let granted = nt_security::prepare_object_creation_grant(
+        subject,
+        desired_access,
+        &nt_security::DIRECTORY_GENERIC_MAPPING,
+        mode,
+        &mut privilege_audit,
+    );
+    if let Some(audit) = privilege_audit {
+        PRIVILEGES_USED.fetch_add(
+            u64::from(audit.attributes & nt_security::SE_PRIVILEGE_USED_FOR_ACCESS != 0),
+            Ordering::Relaxed,
+        );
+        PRIVILEGE_DENIALS.fetch_add(u64::from(!audit.granted), Ordering::Relaxed);
+    }
+    Ok((descriptor, granted?))
 }
 
 pub(super) fn capture_boot_protection_mode(bytes: &[u8]) -> Result<u32, u32> {
@@ -427,32 +467,9 @@ impl ExecNtHandler {
                         result.status);
                     return Err(result.status);
                 }
-                let mut audit = nt_security::SecurityAssignmentAudit::default();
-                let assigned = nt_security::assign_directory_security(
-                    &tokens,
-                    creator.as_deref(),
-                    Some(parent_descriptor),
-                    mode,
-                    &mut audit,
-                );
-                assignment_audit(audit);
-                let descriptor = assigned?;
-                let mut privilege_audit = None;
-                let granted = nt_security::prepare_object_creation_grant(
-                    &tokens,
-                    desired_access,
-                    &nt_security::DIRECTORY_GENERIC_MAPPING,
-                    mode,
-                    &mut privilege_audit,
-                );
-                if let Some(audit) = privilege_audit {
-                    PRIVILEGES_USED.fetch_add(
-                        u64::from(audit.attributes & nt_security::SE_PRIVILEGE_USED_FOR_ACCESS != 0),
-                        Ordering::Relaxed,
-                    );
-                    PRIVILEGE_DENIALS.fetch_add(u64::from(!audit.granted), Ordering::Relaxed);
-                }
-                (Some(descriptor), granted?, false)
+                let (descriptor, granted) = secure_new_directory(
+                    &tokens, creator.as_deref(), Some(parent_descriptor), desired_access, mode)?;
+                (Some(descriptor), granted, false)
             };
             let mut owned_leaf = Vec::new();
             owned_leaf
@@ -495,9 +512,7 @@ impl ExecNtHandler {
                 Ok(DirectorySecurityAdmission {
                     handle_attributes,
                     subject,
-                    parent,
-                    parent_identity,
-                    leaf,
+                    place: DirectoryPlace::Named { parent, parent_identity, leaf },
                     references,
                     existing,
                     descriptor,
@@ -517,6 +532,100 @@ impl ExecNtHandler {
         }
     }
 
+    /// Admit the create or open of the private namespace at `boundary`.
+    pub(super) fn prepare_private_namespace_security(
+        &mut self,
+        mut boundary: nt_object_manager::private_namespace::Boundary,
+        captured: &CapturedNamedObjectAttributes,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        desired_access: u32,
+        create: bool,
+    ) -> Result<DirectorySecurityAdmission, u32> {
+        let _durable = allocator::enter_durable();
+        let attributes = nt_object_manager::directory::admit_directory_object_attributes(
+            captured.attributes,
+            caller.mode(),
+        )
+        .map_err(|status| status.0 as u32)?;
+        let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
+            &self.pm,
+            &mut self.token_store,
+            caller,
+        )?;
+        let result = (|| {
+            let creator = if captured.security_descriptor != 0 {
+                Some(self.capture_named_creator_security_descriptor(captured.security_descriptor)?)
+            } else {
+                None
+            };
+            let tokens = subject.resolve(&self.token_store)?;
+            let mode = subject.mode();
+            let package = tokens.package_sid()?;
+            // The flag says that the caller's package belongs to the boundary: a package must say
+            // so, and nobody else can.
+            if boundary.adds_package() != package.is_some()
+                || !tokens.is_inside_boundary(boundary.sids(), boundary.integrity_level())?
+            {
+                return Err(0xC000_0022);
+            }
+            if let Some(package) = package {
+                boundary.add_package(&package).map_err(private_namespaces::boundary_status)?;
+            }
+            let Some(identity) = self.private_namespaces.find(&boundary) else {
+                if !create {
+                    return Err(0xC000_003A);
+                }
+                let (descriptor, granted) = secure_new_directory(
+                    &tokens, creator.as_deref(), None, desired_access, mode)?;
+                return Ok((Some(boundary), None, Vec::new(), Some(descriptor), granted));
+            };
+            if create {
+                return Err(0xC000_0035);
+            }
+            let index = self.directory_namespace_index_for_identity(identity)?;
+            let result = nt_security::authorize_directory_open(
+                &tokens,
+                self.directory_security_descriptor(index)?,
+                desired_access,
+                mode,
+            )?;
+            access_audit(&result);
+            if result.status != 0 {
+                return Err(result.status);
+            }
+            let granted = result.granted_access
+                & (nt_security::DIRECTORY_GENERIC_MAPPING.generic_all
+                    | nt_security::ACCESS_SYSTEM_SECURITY);
+            let references = self.prepare_namespace_directory_references([Some(index), None, None])?;
+            Ok((None, Some((index, identity)), references, None, granted))
+        })();
+        match result {
+            Ok((boundary, existing, references, descriptor, granted_access)) => {
+                self.retain_namespace_directory_references(&references);
+                Ok(DirectorySecurityAdmission {
+                    handle_attributes: attributes
+                        & (nt_process::native_handle::OBJ_KERNEL_HANDLE | 0x2),
+                    subject,
+                    place: DirectoryPlace::Private(boundary),
+                    references,
+                    existing,
+                    descriptor,
+                    granted_access,
+                    opened_existing: false,
+                    case_insensitive: false,
+                    permanent: false,
+                    released: false,
+                })
+            }
+            Err(status) => {
+                subject
+                    .release(&mut self.token_store)
+                    .expect("private namespace admission retains exact subject until release");
+                Err(status)
+            }
+        }
+    }
+
     pub(super) fn commit_directory_object_security(
         &mut self,
         admission: &mut DirectorySecurityAdmission,
@@ -527,17 +636,20 @@ impl ExecNtHandler {
         }
         self.pm
             .validate_native_handle_caller(admission.subject.caller())?;
-        let parent = self.obj_ns.get(admission.parent).ok_or(0xC000_0008u32)?;
-        if !parent.is_live()
-            || parent.kind != OBJ_KIND_DIRECTORY
-            || parent.identity != admission.parent_identity
-        {
-            return Err(0xC000_0008);
-        }
-        let current = if admission.leaf.is_empty() {
-            Some(admission.parent)
-        } else {
-            self.obj_child_case(admission.parent, &admission.leaf, admission.case_insensitive)
+        let occupied = match &admission.place {
+            DirectoryPlace::Named { parent, parent_identity, leaf } => {
+                let entry = self.obj_ns.get(*parent).ok_or(0xC000_0008u32)?;
+                if !entry.is_live()
+                    || entry.kind != OBJ_KIND_DIRECTORY
+                    || entry.identity != *parent_identity
+                {
+                    return Err(0xC000_0008);
+                }
+                leaf.is_empty()
+                    || self.obj_child_case(*parent, leaf, admission.case_insensitive).is_some()
+            }
+            DirectoryPlace::Private(boundary) => boundary.as_ref()
+                .is_some_and(|boundary| self.private_namespaces.find(boundary).is_some()),
         };
         if let Some((index, identity)) = admission.existing {
             if !self.obj_ns[index].is_live()
@@ -549,25 +661,33 @@ impl ExecNtHandler {
             self.directory_security_descriptor(index)?;
             return Ok((index, false));
         }
-        if current.is_some() {
+        if occupied {
             return Err(0xC000_0035);
         }
         self.directory_security
             .try_reserve(1)
             .map_err(|_| 0xC000_009Au32)?;
         self.obj_ns.try_reserve(1).map_err(|_| 0xC000_009Au32)?;
+        self.private_namespaces.try_reserve().map_err(|_| 0xC000_009Au32)?;
         let descriptor = admission.descriptor.take().ok_or(0xC000_0008u32)?;
-        let Some(index) = self.obj_ns.push_dir(
-            &admission.leaf, admission.parent, admission.permanent,
-        ) else {
+        let (leaf, parent) = match &admission.place {
+            DirectoryPlace::Named { parent, leaf, .. } => (&leaf[..], *parent),
+            DirectoryPlace::Private(_) => (&[][..], OBJ_PARENT_ANONYMOUS),
+        };
+        let Some(index) = self.obj_ns.push_dir(leaf, parent, admission.permanent) else {
             admission.descriptor = Some(descriptor);
             return Err(0xC000_009A);
         };
+        let identity = self.obj_ns[index].identity;
         self.directory_security.push(DirectorySecurityRecord {
-            identity: self.obj_ns[index].identity,
+            identity,
             descriptor,
             references: 0,
         });
+        if let DirectoryPlace::Private(boundary) = &mut admission.place {
+            let boundary = boundary.take().expect("a new private namespace has its boundary");
+            assert!(self.private_namespaces.insert(boundary, identity), "the boundary was free");
+        }
         Ok((index, true))
     }
 
@@ -593,7 +713,10 @@ impl ExecNtHandler {
             || entry.parent != OBJ_PARENT_ANONYMOUS || entry.wait_references != 0
             // Live child names own their containing directory in the append-only namespace.
             || self.obj_ns.iter().any(|child| child.is_live() && child.parent == index)
-            || self.pm.handle_object_count(nt_process::HandleObject::ObjectDirectory(identity)) != 0
+            // A handle that is bound but not yet published to its caller counts too: a new private
+            // namespace has nothing else that keeps it.
+            || self.pm.handle_object_reference_count(
+                nt_process::HandleObject::ObjectDirectory(identity)) != 0
         {
             return;
         }
@@ -609,6 +732,7 @@ impl ExecNtHandler {
         }
         self.directory_security
             .retain(|record| record.identity != identity);
+        self.private_namespaces.remove(identity);
         self.obj_ns[index].unlink();
     }
 

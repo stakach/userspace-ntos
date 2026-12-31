@@ -26,6 +26,7 @@ pub mod name_query;
 pub mod object_attributes;
 pub mod object_security;
 pub mod object_type;
+pub mod private_namespace;
 pub mod slot_ledger;
 pub mod type_catalog;
 mod store;
