@@ -48,6 +48,16 @@ fn each_wait_admission_accepts_a_client_without_a_reply() {
     assert!(target.contains("Self::DeadClient { .. } => Ok(HostedReturnTarget::abandoned())"));
 }
 
+/// A parked service wait has a token of its own, above the one of the callback. win32k held the
+/// user lock forever when the callback's token had to be the top one.
+#[test]
+fn the_service_wait_of_a_dead_client_lies_above_its_callback() {
+    let admission = item(SERVICE, "unsafe fn service_wait_admit_with_transfer(");
+    let (origin, rest) = admission.split_once("if pending.snapshot.callback_token").unwrap();
+    assert!(origin.contains("NestedWaitTransfer::DeadClient { token } => token != 0,"));
+    assert!(rest.contains("lanes.transfer_callback_to_service_wait_external_owned("));
+}
+
 const SUPPORT: &str = r##"
 #![allow(static_mut_refs)]
 use core::sync::atomic::{AtomicU64, Ordering};

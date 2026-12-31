@@ -2714,6 +2714,8 @@ unsafe fn service_wait_admit_with_transfer(
             && win32k_glue::in_callback_nested_wait_token_is_current(
                 pending.snapshot.client, captured, token,
             ),
+        // The wait's own token is above the callback's. The lane checks that order below.
+        NestedWaitTransfer::DeadClient { token } => token != 0,
         _ => transfer.admits(pending.snapshot.client, lane),
     };
     if pending.snapshot.callback_token != transfer.token() {
