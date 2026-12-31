@@ -342,19 +342,13 @@ impl UserProcessOps for NativeUserProcessOps {
 
         let caller_environment = process_params::environment_pointer(caller_block);
         let mut environment = 0;
+        let mut environment_size = 0;
         if caller_environment != 0 {
             // SAFETY: a process environment is a readable block of NUL-terminated UTF-16 strings
             // ended by an empty string.
             let block = unsafe {
-                let start = caller_environment as *const u16;
-                let mut units = 0usize;
-                while start.add(units).read_unaligned() != 0 {
-                    while start.add(units).read_unaligned() != 0 {
-                        units += 1;
-                    }
-                    units += 1;
-                }
-                core::slice::from_raw_parts(caller_environment as *const u8, (units + 1) * 2)
+                let units = process_params::environment_units(caller_environment as *const u16);
+                core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2)
             };
             // SAFETY: the process handle grants VM operation and write access to its creator.
             unsafe {
@@ -368,10 +362,12 @@ impl UserProcessOps for NativeUserProcessOps {
                 )?;
                 Self::write(process, base, block)?;
                 environment = base;
+                environment_size = block.len() as u64;
             }
         }
 
-        let child_block = child_parameter_block(caller_block, parameters, environment);
+        let child_block =
+            child_parameter_block(caller_block, parameters, environment, environment_size);
         // SAFETY: the process handle grants VM operation and write access to its creator.
         unsafe {
             let (base, _) = Self::allocate(
