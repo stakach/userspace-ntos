@@ -23,6 +23,8 @@ const SUBJECT_CLIENT: u64 = 5;
 const SUBJECT_PRIMARY: u64 = 6;
 const FILTER: u64 = 7;
 const TOKEN_PRIVILEGE: u64 = 8;
+/// Its answer's second word is 1 when root holds the subject, which a CREATE brought.
+const SUBJECT_PRIVILEGE: u64 = 9;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -140,9 +142,7 @@ pub(super) extern "win64" fn se_single_privilege_check(privilege: u64, mode: u8)
 pub(super) unsafe extern "win64" fn se_privilege_check(
     set: *mut u8, subject: *const SecuritySubjectContext, mode: u8,
 ) -> u8 {
-    if mode == 0 {
-        return 1;
-    }
+    let address = subject as u64;
     let subject = subject.read_unaligned();
     let client = subject.client_token.0;
     if client != 0
@@ -150,9 +150,16 @@ pub(super) unsafe extern "win64" fn se_privilege_check(
     {
         return 0;
     }
+    if mode == 0 {
+        return 1;
+    }
     let token = if client != 0 { client } else { subject.primary_token.0 };
     u8::from(nt_security::privilege_set::check(set, |luid| {
         let luid = u64::from(luid.low) | u64::from(luid.high as u32) << 32;
+        let (status, held, retained) = ask(SUBJECT_PRIVILEGE, address, luid);
+        if status != STATUS_SUCCESS || retained == 1 {
+            return status == STATUS_SUCCESS && held == 1;
+        }
         let (status, held, _) = ask(TOKEN_PRIVILEGE, token, luid);
         status == STATUS_SUCCESS && held == 1
     }))
@@ -281,6 +288,8 @@ pub(super) fn service(
             TOKEN_PRIVILEGE => {
                 token_holds_privilege(provider, value, options).map(|held| (held, 0))
             }
+            SUBJECT_PRIVILEGE => subject_holds_privilege(provider, value, options)
+                .map(|held| (u64::from(held == Some(true)), u64::from(held.is_some()))),
             FILTER => filter(index, provider, caller, value, options).map(|token| (token, 0)),
             SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
             SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
@@ -498,6 +507,29 @@ fn token_holds_privilege(
         })
     }
     .map_err(|status| status as i32)
+}
+
+/// Whether the subject that a CREATE brought to this driver has the privilege enabled. `None` when
+/// the context is not of a CREATE: the driver captured it, and its tokens are projections.
+fn subject_holds_privilege(
+    provider: DriverInstance,
+    subject_context: u64,
+    privilege: u64,
+) -> Result<Option<bool>, i32> {
+    let luid = nt_security::Luid { low: privilege as u32, high: (privilege >> 32) as i32 };
+    unsafe {
+        let Some(identity) =
+            hosted_source_create_security::lookup_subject_context(provider, subject_context)
+        else {
+            return Ok(None);
+        };
+        crate::with_provider_security_managers(|_, tokens| {
+            let subject = hosted_source_create_security::resolve(provider, identity, tokens)?;
+            let (token, level) = subject.effective_token();
+            Ok(Some(nt_security::holds_single_privilege(token, level, luid)))
+        })
+    }
+    .map_err(|status: u32| status as i32)
 }
 
 fn token_type(provider: DriverInstance, token: u64) -> Result<u64, i32> {

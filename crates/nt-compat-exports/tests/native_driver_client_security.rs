@@ -55,3 +55,19 @@ fn a_reply_is_checked_by_its_message_length() {
     // `call_on4` shifts the length away and returns the label, which is zero in every reply.
     assert!(function("fn ask(").contains("call_on4_raw((LABEL << 12) | 4,"));
 }
+
+/// A file system checks a privilege of the subject in a CREATE's access state. Root keeps those
+/// tokens itself, so the token addresses there name nothing; the context's address does.
+#[test]
+fn a_privilege_of_the_subject_of_a_create_is_asked_by_its_context() {
+    let check = function("fn se_privilege_check(");
+    let context = check.find("ask(SUBJECT_PRIVILEGE, address, luid)").expect("the context first");
+    assert!(context < check.find("ask(TOKEN_PRIVILEGE, token, luid)").unwrap());
+    // A client that lends nothing refuses the kernel's own check as well.
+    assert!(check.find("return 0;").unwrap() < check.find("mode == 0").unwrap());
+
+    let held = function("fn subject_holds_privilege(");
+    assert!(held.contains("hosted_source_create_security::lookup_subject_context("));
+    assert!(held.contains("hosted_source_create_security::resolve("));
+    assert!(held.contains("subject.effective_token()"));
+}
