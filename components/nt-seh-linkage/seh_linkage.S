@@ -725,6 +725,8 @@ SehRaisingCall:
     RAISING_CALL CcPinRead
     RAISING_CALL CcPinMappedData
     RAISING_CALL CcPreparePinWrite
+    RAISING_CALL CcCopyReadEx
+    RAISING_CALL CcCopyWriteEx
 
     .section .rdata,"dr"
     .p2align 3
