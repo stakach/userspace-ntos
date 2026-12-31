@@ -53,6 +53,11 @@ class NtfsVolumeTests(unittest.TestCase):
             text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
             self.assertFalse(contains_listed_file(text, "d", "changed.txt", 47), entry)
 
+    def test_the_pointer_can_cover_a_letter_of_the_heading(self):
+        # As read from the listing in run 52925966484.
+        text = "C:\\Users\\User>dir d:\\\n\nDireckory of d:\\\n\nSAM\n\n41 proof.txt\n"
+        self.assertTrue(contains_listed_file(text, "d", "proof.txt", 41))
+
     def test_a_listing_must_name_the_file_with_its_size(self):
         heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"
         line = f"12/28/2026  02:01 AM                {PROOF_FILE_SIZE} {PROOF_FILE}\n"
