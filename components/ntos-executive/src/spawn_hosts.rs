@@ -3448,6 +3448,13 @@ pub(crate) unsafe fn component_pump_restore_nested_parent(
     Ok(NestedParentRestoreOutcome::Restored)
 }
 
+/// Whether the receive that follows this owed restore could claim its exception slot now. Asked
+/// before the restore, which lets the lane run again.
+pub(crate) unsafe fn nested_restore_receive_ready(previous: &PumpResult) -> bool {
+    !previous.nested_restore_yield.is_some_and(|ticket| hosted_seh_pump::SehLease::busy(
+        ticket.identity().route(), ticket.identity().dispatch(), previous.reply_cap))
+}
+
 /// The outer owner calls this only after it recorded the acknowledged parent restore. A refused
 /// SEH lease claim returns before receiving; any returned PumpResult owns the entered receive.
 pub(crate) unsafe fn component_pump_continue_nested_restore_receive(

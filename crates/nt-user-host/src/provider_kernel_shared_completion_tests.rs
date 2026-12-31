@@ -292,3 +292,30 @@ fn shared_terminal_ack_is_not_a_ready_receipt_and_local_refusal_preserves_owner(
         .record_shared_completion(attempt, &f.pm, &f.lanes, Ok(()))
         .is_ok());
 }
+
+/// A receive can stop while its lane is lent to a nested provider. The job then owes the restore
+/// of that lane, and until it is done nothing may run on the lane or be received from it.
+#[test]
+fn a_job_whose_lane_is_lent_owes_its_restore_before_it_may_receive() {
+    let mut f = Fixture::new();
+    let dispatch = f.caller.dispatch();
+    assert!(
+        f.activations.validate_restore_owed(f.caller, &f.pm, &f.catalog, &f.lanes).is_err(),
+        "a running lane owes no restore"
+    );
+    let mut scope = f
+        .receiver
+        .suspend_for_nested_execution(f.route, dispatch, &mut f.lanes, &f.peers, |_, _| {
+            Ok::<_, u8>(ReplyBindingObservation::Free)
+        })
+        .unwrap();
+    assert_eq!(f.activations.validate_restore_owed(f.caller, &f.pm, &f.catalog, &f.lanes), Ok(()));
+    assert!(f.activations.validate_yielded(f.caller, &f.pm, &f.catalog, &f.lanes, None).is_err());
+    f.receiver
+        .resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, |_, _| {
+            Ok::<_, u8>(ReplyBindingObservation::Free)
+        })
+        .unwrap();
+    assert_eq!(f.activations.validate_yielded(f.caller, &f.pm, &f.catalog, &f.lanes, None), Ok(()));
+    assert!(f.activations.validate_restore_owed(f.caller, &f.pm, &f.catalog, &f.lanes).is_err());
+}
