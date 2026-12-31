@@ -1180,6 +1180,10 @@ pub(crate) unsafe fn spawn_sec_image(
             b"stack",
         );
     }
+    if setup_env {
+        // For KUSER_SHARED_DATA, and in a WOW64 process for all pages of its environment.
+        map_initial_process_page_table(pi, pml4, KUSER_VA, b"kuser-pt");
+    }
     let ipcbuf = alloc_frame();
     let _ = checked_spawn_page_map(ipcbuf, environment.ipc_buffer(), RW_NX, pml4, b"ipcbuf");
     vspace_caps.push_mapped(ipcbuf);
@@ -1585,10 +1589,8 @@ pub(crate) unsafe fn spawn_sec_image(
             nt_address_space::PAGE_READWRITE,
             b"params-env",
         );
-        // KUSER_SHARED_DATA uses the constructor-owned parents installed before image paging.
         // LdrpInitialize reads it early (e.g. 0x7FFE0274); an unmapped read would #PF. A zeroed
         // page satisfies the early reads (a real cookie/NtGlobalFlag can be filled in later).
-        map_initial_process_page_table(pi, pml4, KUSER_VA, b"kuser-pt");
         // Build the KUSER page via a scratch mapping so we can populate the fields the Win32 create
         // path reads. KUSER_SHARED_DATA.ImageNumberLow(@0x260)/ImageNumberHigh(@0x262) bound the
         // machine types kernel32's CreateProcessInternalW allows (proc.c:3474 —
