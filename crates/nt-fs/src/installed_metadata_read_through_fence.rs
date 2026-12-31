@@ -41,7 +41,10 @@ pub enum PossibleScsiEffect {
 /// to the medium: QUEUE_ACTION_ENABLE, DISABLE_SYNCH_TRANSFER, NO_QUEUE_FREEZE,
 /// ADAPTER_CACHE_ENABLE and PORT_DRIVER_ALLOCSENSE. The class driver picks them by what the device
 /// reports, such as tagged queuing.
-const SRB_POLICY_FLAGS: u32 = 0x02 | 0x08 | 0x100 | 0x200 | 0x20_0000;
+const SRB_POLICY_FLAGS: u32 = 0x02 | 0x08 | 0x100 | 0x200 | 0x20_0000 | SRB_CLASS_FLAGS;
+/// `SRB_CLASS_FLAGS_*` of classpnp.h: LOW_PRIORITY, PERSISTANT, PAGING and FREE_MDL. The class
+/// driver keeps them in the request for itself.
+const SRB_CLASS_FLAGS: u32 = 0xF000_0000;
 /// What file systems ask a volume about its medium before they mount it. A driver that does not
 /// know one, such as a hard disk's for those of a CD, refuses it. Whatever the lengths, each only
 /// reports.
@@ -293,6 +296,25 @@ mod tests {
             assert_eq!(PossibleScsiEffect::from_legacy_srb(&other),
                 PossibleScsiEffect::PossiblyMutating);
         }
+    }
+
+    #[test]
+    fn the_class_drivers_own_notes_do_not_make_a_read_a_write() {
+        // fastfat.sys asks a volume of the boot disk whether it is FAT, with paging reads.
+        let mut srb = [0u8; 0x58];
+        srb[0..2].copy_from_slice(&0x58u16.to_le_bytes());
+        srb[0x0a] = 10;
+        srb[0x10..0x14].copy_from_slice(&4096u32.to_le_bytes());
+        srb[0x48] = 0x28;
+        srb[0x4d] = 1;
+        srb[0x50] = 8;
+        for notes in [0, 0x1000_0000u32, 0x2000_0000, 0x4000_0000, 0x8000_0000] {
+            srb[0x0c..0x10].copy_from_slice(&(0x20_0342 | notes).to_le_bytes());
+            assert_eq!(PossibleScsiEffect::from_legacy_srb(&srb),
+                PossibleScsiEffect::ProvenReadOnly, "{notes:#x}");
+        }
+        srb[0x0c..0x10].copy_from_slice(&0x4400_0342u32.to_le_bytes()); // unknown bit
+        assert_eq!(PossibleScsiEffect::from_legacy_srb(&srb), PossibleScsiEffect::PossiblyMutating);
     }
 
     #[test]
