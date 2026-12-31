@@ -438,14 +438,14 @@ fn the_child_block_is_denormalized_and_points_at_the_child_environment() {
     // The caller (kernel32) normalizes its block at the address it lives at.
     let caller_address = 0x1_0000_3000u64;
     let mut caller = built.block;
-    process_params::set_environment_pointer(&mut caller, 0x1_0000_9000);
+    process_params::set_environment(&mut caller, 0x1_0000_9000, 0);
     process_params::normalize(&mut caller, caller_address);
     assert_ne!(caller, denormalized);
 
-    let child = child_parameter_block(&caller, caller_address, 0x2_0000);
+    let child = child_parameter_block(&caller, caller_address, 0x2_0000, 0x90);
     assert_eq!(process_params::environment_pointer(&child), 0x2_0000);
     let mut expected = denormalized;
-    process_params::set_environment_pointer(&mut expected, 0x2_0000);
+    process_params::set_environment(&mut expected, 0x2_0000, 0x90);
     assert_eq!(child, expected, "the strings are block-relative again and the flag is clear");
 }
 

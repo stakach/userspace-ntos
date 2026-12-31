@@ -271,6 +271,48 @@ pub struct RtlUserProcessParameters {
     pub shell_info: UnicodeString,
     /// `RuntimeData`.
     pub runtime_data: UnicodeString,
+    /// `CurrentDirectories` — the per-drive current directories.
+    pub current_directories: [RtlDriveLetterCurdir; RTL_MAX_DRIVE_LETTERS],
+    /// `EnvironmentSize` — bytes of the `Environment` block, its terminators included.
+    pub environment_size: u64,
+    /// `EnvironmentVersion`.
+    pub environment_version: u64,
+    /// `PackageDependencyData`.
+    pub package_dependency_data: u64,
+    /// `ProcessGroupId` — the console process group; 0 until the process's loader starts a group.
+    pub process_group_id: u32,
+    /// `LoaderThreads`.
+    pub loader_threads: u32,
+    /// `RedirectionDllName`.
+    pub redirection_dll_name: UnicodeString,
+    /// `HeapPartitionName`.
+    pub heap_partition_name: UnicodeString,
+    /// `DefaultThreadpoolCpuSetMasks`.
+    pub default_threadpool_cpu_set_masks: u64,
+    /// `DefaultThreadpoolCpuSetMaskCount`.
+    pub default_threadpool_cpu_set_mask_count: u32,
+    /// `DefaultThreadpoolThreadMaximum`.
+    pub default_threadpool_thread_maximum: u32,
+    /// `HeapMemoryTypeMask`.
+    pub heap_memory_type_mask: u32,
+    _pad2: u32,
+}
+
+/// `RTL_MAX_DRIVE_LETTERS`.
+pub const RTL_MAX_DRIVE_LETTERS: usize = 32;
+
+/// `RTL_DRIVE_LETTER_CURDIR` — one entry of `RTL_USER_PROCESS_PARAMETERS.CurrentDirectories`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RtlDriveLetterCurdir {
+    /// `Flags`.
+    pub flags: u16,
+    /// `Length`.
+    pub length: u16,
+    /// `TimeStamp`.
+    pub time_stamp: u32,
+    /// `DosPath`.
+    pub dos_path: UnicodeString,
 }
 
 /// `PEB.BeingDebugged` — the third byte of the PEB's leading flags (x64 `PEB+0x02`).
@@ -561,6 +603,11 @@ const _: () = assert!(offset_of!(RtlUserProcessParameters, image_path_name) == 0
 const _: () = assert!(offset_of!(RtlUserProcessParameters, command_line) == 0x70);
 const _: () = assert!(offset_of!(RtlUserProcessParameters, environment) == 0x80);
 const _: () = assert!(offset_of!(RtlUserProcessParameters, window_title) == 0xB0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, current_directories) == 0xF0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, environment_size) == 0x3F0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, process_group_id) == 0x408);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, heap_memory_type_mask) == 0x440);
+const _: () = assert!(size_of::<RtlUserProcessParameters>() == 0x448);
 
 /// `RTL_USER_PROC_PARAMS_NORMALIZED` — the `Flags` bit set once process params are normalized
 /// (absolute pointers). ntdll's `RtlNormalizeProcessParams` sets it; the loader keys off it.
