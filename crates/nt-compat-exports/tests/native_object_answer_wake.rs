@@ -65,6 +65,61 @@ fn an_answer_only_ever_moves_the_deadline_earlier() {
 }
 
 #[test]
+fn the_first_request_of_an_idle_owner_is_due_from_its_arrival() {
+    // The timer census reported a request as 163 s late: the owner had been idle for so long, and
+    // the deadline of its last pass was still there (#637).
+    let gate = RetryGate::new();
+    gate.after_pass(500, true, RETRY);
+    gate.request_added(9_000_000, true);
+    assert_eq!(gate.deadline(), 9_000_000);
+    // A request that joins others does not hide how long they have been due.
+    gate.request_added(9_500_000, false);
+    assert_eq!(gate.deadline(), 9_000_000);
+    gate.after_pass(9_500_000, false, RETRY);
+    gate.request_added(9_600_000, false);
+    assert_eq!(gate.deadline(), 9_600_000);
+}
+
+#[test]
+fn every_queue_tells_the_gate_whether_it_was_idle() {
+    for (owner, source, gate) in [
+        ("open", OPEN, "RETRY"),
+        ("effect", EFFECT, "EFFECT_RETRY"),
+        ("target", TARGET, "RETRY"),
+    ] {
+        let park = source.split_once("pub(crate) unsafe fn park").unwrap().1;
+        let park = park.split_once("\n}\n").unwrap().0;
+        let idle = park.find("let idle = ").unwrap_or_else(|| panic!("{owner} asks first"));
+        let push = park.find(".push(work)").unwrap();
+        let added = park
+            .find(&format!("{gate}.request_added(monotonic_time_100ns(), idle)"))
+            .unwrap_or_else(|| panic!("{owner} starts its gate"));
+        assert!(idle < push && push < added, "{owner}");
+    }
+}
+
+#[test]
+fn a_detached_close_and_the_broker_start_their_idle_gate_too() {
+    // Handles closed at process exit do not go through `park`: 162 s late in the guest (#637).
+    let wake = EFFECT.split_once("pub(crate) fn wake_now()").unwrap().1;
+    let wake = wake.split_once("\n}\n").unwrap().0;
+    assert!(wake.contains("let idle = !HAS_DETACHED.swap(true, Ordering::AcqRel);"));
+    assert!(wake.contains("DETACHED_RETRY.request_added(monotonic_time_100ns(), idle);"));
+
+    for (entry, join) in [
+        ("unsafe fn submit_publish(", "self.pending[index].publish = Some("),
+        ("unsafe fn submit_effect(", "self.effects.push("),
+    ] {
+        let body = BROKER.split_once(entry).unwrap_or_else(|| panic!("no {entry}")).1;
+        let body = body.split_once("\n    }\n").unwrap().0;
+        let idle = body.find("let idle = !self.has_timed_work();").unwrap_or_else(|| panic!("{entry}"));
+        let join = body.find(join).unwrap_or_else(|| panic!("{entry} joins"));
+        let added = body.find("RETRY.request_added(crate::monotonic_time_100ns(), idle);").unwrap();
+        assert!(idle < join && join < added, "{entry}");
+    }
+}
+
+#[test]
 fn a_close_no_longer_costs_two_retry_periods() {
     // Submit (no progress yet), answer at 300, take it, then deliver the Reply.
     let gate = RetryGate::new();
