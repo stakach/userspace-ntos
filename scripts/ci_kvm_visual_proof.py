@@ -205,6 +205,13 @@ def contains_wow64_shell(text):
     return command is not None and re.search(r"(?im)^\W*x86\s+program", text[command.end():]) is not None
 
 
+def contains_wow64_registry(text):
+    """Require that a 32-bit reg.exe listed the values of the user's `Environment` key."""
+    command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('reg.exe')}", text)
+    value = r"(?i)\bTEMP\s+REG\W?_?\s?(EXPAND\W?_?\s?)?SZ\b"
+    return command is not None and re.search(value, text[command.end():]) is not None
+
+
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
     # The pointer can cover letters of "Directory". Only the heading has "of" before the drive.
@@ -1804,6 +1811,12 @@ def prove_program_text(image, program, line):
     """Require a line that `program` printed."""
     return _prove_console_text(image, lambda text: contains_program_text(text, program, line),
                                "program text", f"line of {program} not visible: {line}")
+
+
+def prove_wow64_registry(image):
+    """Require the visible values of `HKEY_CURRENT_USER\\Environment` from a 32-bit program."""
+    return _prove_console_text(image, contains_wow64_registry, "32-bit registry query",
+                               "values from the 32-bit reg.exe not visible")
 
 
 def prove_wow64_shell(image):

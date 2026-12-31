@@ -11,6 +11,8 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "wow64-shell", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\cmd.exe\n"}, {"type": "echo %processor_architecture% program\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4}
+    {"name": "wow64-shell", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\cmd.exe\n"}, {"type": "echo %processor_architecture% program\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
+    {"name": "wow64-registry", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\reg.exe query hkcu\\environment\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
+    {"name": "wow64-window", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\notepad.exe\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4}
   ]
 }

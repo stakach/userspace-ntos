@@ -3,7 +3,7 @@
 //! the responsibility of the future native Nt/Zw adapter.
 
 use crate::namespace::ResolvedPath;
-use crate::object_attributes::{attributes_are_known, KERNEL_EXCLUSIVE};
+use crate::object_attributes::{attributes_are_known, user_mode_attributes, KERNEL_EXCLUSIVE};
 use crate::store::ObjectRef;
 use crate::{DirectoryBody, ObjectBody, ObjectManager};
 use alloc::vec::Vec;
@@ -42,7 +42,7 @@ pub fn admit_named_object_attributes(
         return Err(NtStatus::INVALID_PARAMETER);
     }
     let normalized = if mode == AccessMode::UserMode {
-        attributes & !(0x200 | KERNEL_EXCLUSIVE)
+        user_mode_attributes(attributes)
     } else {
         attributes
     };
