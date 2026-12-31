@@ -73,6 +73,59 @@ pub struct OwnedIoCreateFileRequest {
     pub extra_create_parameters: Option<Vec<u8>>,
 }
 
+/// The security part of a CREATE: the creator's self-relative descriptor, empty when it named
+/// none, and the client's quality of service as `nt_security::client_qos_word`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateSecurity<'a> {
+    pub descriptor: &'a [u8],
+    pub client_qos: u32,
+}
+
+impl OwnedIoCreateFileRequest {
+    /// The security that the target driver is to see. The request came out of a driver, so both
+    /// structures are checked here again.
+    pub fn create_security(&self) -> Result<CreateSecurity<'_>, u32> {
+        let descriptor = match self.security_descriptor.as_deref() {
+            Some(bytes) => {
+                nt_security::validate_security_descriptor_bytes(bytes)?;
+                bytes
+            }
+            None => &[],
+        };
+        let qos = self
+            .security_qos
+            .as_deref()
+            .map(nt_security::SecurityQualityOfService::from_native_bytes)
+            .transpose()?;
+        Ok(CreateSecurity {
+            descriptor,
+            client_qos: nt_security::client_qos_word::encode(qos),
+        })
+    }
+
+    /// The input of the CREATE request: name, extended attributes, creator's descriptor.
+    pub fn create_irp_input(&self, relative_name: &[u16]) -> Result<Vec<u8>, u32> {
+        const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
+        let descriptor = self.security_descriptor.as_deref().unwrap_or(&[]);
+        let length = relative_name
+            .len()
+            .checked_mul(2)
+            .and_then(|length| length.checked_add(self.ea.len()))
+            .and_then(|length| length.checked_add(descriptor.len()))
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(length)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        for unit in relative_name {
+            input.extend_from_slice(&unit.to_le_bytes());
+        }
+        input.extend_from_slice(&self.ea);
+        input.extend_from_slice(descriptor);
+        Ok(input)
+    }
+}
+
 fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, u32> {
     let mut owned = Vec::new();
     owned
