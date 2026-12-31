@@ -253,8 +253,11 @@ def contains_run_dialog(text):
 
 
 def contains_new_notepad(text):
-    """Require the title of a Notepad window without a file."""
-    return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
+    """Require the title of a Notepad window without a file.
+
+    Its first letter can be lost or misread where the edge of another window meets it.
+    """
+    return re.search(r"(?i)\b\w?ntitled\s*\W\s*notepad\b", text) is not None
 
 
 def contains_notepad_text(text, line):

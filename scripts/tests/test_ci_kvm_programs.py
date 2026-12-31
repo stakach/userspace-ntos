@@ -70,7 +70,10 @@ class ProgramsTests(unittest.TestCase):
         self.assertTrue(contains_run_dialog("Run\n\nType the name of a program, folder"))
         self.assertFalse(contains_run_dialog("Run\n\nProgram Files"))
         self.assertTrue(contains_new_notepad("Untitled - Notepad"))
+        # Run 53053284502 read the title like this, where another window begins behind it.
+        self.assertTrue(contains_new_notepad("Intitled - Notepad"))
         self.assertFalse(contains_new_notepad("Open: notepad"))
+        self.assertFalse(contains_new_notepad("Entitled notes - Notepad"))
 
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
