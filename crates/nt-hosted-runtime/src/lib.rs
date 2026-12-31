@@ -1233,7 +1233,8 @@ pub enum HostedProviderExportSideEffect {
     NdisShutdownRegistration,
     NdisShutdownDeregistration,
     NdisPacketFree,
-    NdisSendComplete,
+    /// The miniport gives back a packet that ndis lent it.
+    NdisPacketReturn,
     Ndis6(Ndis6Effect),
 }
 
@@ -1731,13 +1732,15 @@ pub fn hosted_provider_export_marshal_policy(
         "NdisMResetComplete" => void_export_policy(&[ProviderHandle, Scalar, Scalar]),
         "NdisMSendComplete" => export_policy_with_effect_and_result(
             &[ProviderHandle, CallerInOutPacket, Scalar],
-            HostedProviderExportSideEffect::NdisSendComplete,
+            HostedProviderExportSideEffect::NdisPacketReturn,
             HostedProviderExportResultSemantics::Void,
         ),
         "NdisMSendResourcesAvailable" => void_export_policy(&[ProviderHandle]),
-        "NdisMTransferDataComplete" => {
-            void_export_policy(&[ProviderHandle, CallerInOutPacket, Scalar, Scalar])
-        }
+        "NdisMTransferDataComplete" => export_policy_with_effect_and_result(
+            &[ProviderHandle, CallerInOutPacket, Scalar, Scalar],
+            HostedProviderExportSideEffect::NdisPacketReturn,
+            HostedProviderExportResultSemantics::Void,
+        ),
         "NdisRequest" => void_export_policy(&[CallerOutStatus, ProviderHandle, CallerInOutRequest]),
         "NdisDeregisterProtocol" => export_policy_with_effect_and_result(
             &[CallerOutStatus, ProviderHandle],
@@ -2858,6 +2861,10 @@ mod tests {
         );
         assert_eq!(policy.args[2], HostedProviderArgumentMarshal::Scalar);
         assert_eq!(policy.args[3], HostedProviderArgumentMarshal::Scalar);
+        assert_eq!(
+            policy.side_effect,
+            HostedProviderExportSideEffect::NdisPacketReturn
+        );
         assert_eq!(
             policy.result_semantics,
             HostedProviderExportResultSemantics::Void
@@ -4061,6 +4068,7 @@ mod file_pump_return;
 mod backend_pump_rows;
 mod backend_irp_operations;
 mod completion_step;
+mod provider_worker_choice;
 pub mod paging_transfer;
 mod redrive_pass;
 mod work_rows;
@@ -4071,6 +4079,9 @@ pub use redrive_pass::{drive_until_settled, RedrivePass};
 pub use work_rows::{fill_row, free_row};
 mod file_dispatch_tail;
 pub use file_dispatch_tail::{FileTailBuffer, FileTailNext, FileTailStage};
+pub use provider_worker_choice::{
+    choose_provider_worker, ProviderWorkerChoice, ProviderWorkerUse,
+};
 pub use backend_pump_rows::{BackendCollect, BackendTicket, KeptBackendPumps};
 pub use backend_irp_operations::{IrpOperationAdmission, IrpOperationKey, IrpOperations};
 pub use file_pump_return::{scoped_resume, FilePumpCollect, FilePumpReturned, KeptFilePump, ScopedResume};

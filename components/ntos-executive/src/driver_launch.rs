@@ -64,8 +64,8 @@ mod hosted_dpc_fence;
 mod hosted_completion_boost;
 #[path = "hosted_dxg_registration.rs"]
 mod hosted_dxg_registration;
-#[path = "hosted_ndis_send_shadow.rs"]
-mod hosted_ndis_send_shadow;
+#[path = "hosted_ndis_packet_loan.rs"]
+mod hosted_ndis_packet_loan;
 #[path = "hosted_ndis6.rs"]
 mod hosted_ndis6;
 #[path = "hosted_ndis6_lists.rs"]
@@ -74,6 +74,8 @@ mod hosted_ndis6_lists;
 mod hosted_packet_dma;
 #[path = "hosted_driver_provider_callback.rs"]
 mod hosted_driver_provider_callback;
+#[path = "hosted_provider_callback_lane.rs"]
+mod hosted_provider_callback_lane;
 #[path = "hosted_port_string_io.rs"]
 pub(crate) mod hosted_port_string_io;
 #[path = "hosted_driver_receive.rs"]
@@ -31558,6 +31560,7 @@ unsafe fn provider_marshal_emit_callback_thunk_reserved(
         abort_instance_executable_thunk(provider_instance, reservation);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    hosted_provider_callback_lane::queue(record);
     Ok(reservation.address(provider_instance))
 }
 
@@ -33917,7 +33920,7 @@ unsafe fn complete_provider_export_side_effects(
             hosted_ndis_shutdown::deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
         HostedProviderExportSideEffect::NdisPacketFree
-        | HostedProviderExportSideEffect::NdisSendComplete => Ok(()),
+        | HostedProviderExportSideEffect::NdisPacketReturn => Ok(()),
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
             if result == STATUS_SUCCESS as u64 {
                 hosted_ndis6::attributes_set(state)
@@ -35197,7 +35200,7 @@ unsafe fn prepare_hosted_provider_export_call(
             print_str(b"[provider-export] reject stage=dxg-worker-owner\n");
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
         };
-        let dependent = hosted_provider_export_lane::Dependent::Hosted(dependent_index);
+        let dependent = hosted_provider_export_lane::Caller::Hosted(dependent_index);
         match hosted_provider_export_lane::prepare(
             singleton.instance, dependent, owner, provider_publication_cookie) {
             Ok(hosted_provider_export_lane::PrepareState::Ready) => {}
@@ -35287,16 +35290,6 @@ unsafe fn prepare_hosted_provider_export_call(
                 }
                 None => None,
             };
-            // The depth-local marshal slot does not isolate the resource projection or port
-            // capabilities of a target's entered, suspended parent. A nested call runs with
-            // them as they are, so it can bring no other device.
-            if !resources.target_bank.admits(binding) {
-                trace_hosted_provider_export_rejection(
-                    &singleton.provider, provider_publication_cookie, provider_export_rva,
-                    STATUS_POSSIBLE_DEADLOCK, b"borrowed-bank",
-                );
-                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
-            }
             binding
         }
         None => current_hosted_device_dispatch_binding(dependent_index)
@@ -35383,7 +35376,7 @@ unsafe fn prepare_hosted_provider_export_call(
     } else {
         None
     };
-    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_owned());
+    let borrowed_bank = irq_resources.is_some_and(|resources| !resources.target_bank.is_prepared_by_call());
     if dependent_binding.is_none() && marshal_state.resource_projection_required {
         trace_hosted_provider_export_rejection(
             &singleton.provider,
@@ -35397,6 +35390,30 @@ unsafe fn prepare_hosted_provider_export_call(
     } else if borrowed_bank {
         // These fields live only within one driver service, and the suspended parent is in a
         // provider call. Everything else in the bank is still the parent's.
+        clear_provider_dma_request_state(provider_shared);
+    } else if irq_resources.is_some() {
+        // The lane's bank comes from the device's canonical record: the caller's own page has no
+        // DMA records. Without a device the lane loses what an earlier call left in it.
+        if let Err(status) = project_device_into_irq_lane(
+            dependent_binding, provider_shared, provider_cnode,
+        ) {
+            trace_hosted_provider_export_rejection(
+                &singleton.provider, provider_publication_cookie, provider_export_rva,
+                status.raw(), b"resource",
+            );
+            abort_provider_export_marshal_before_dispatch(&marshal_state);
+            if dependent_binding.is_none()
+                || hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
+                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
+                })
+            {
+                // A provider child has not entered, but a failed native port-cap
+                // delete/copy may still own the exact target CNode. Preserve the
+                // broker's target transaction and authority lease until reconciled.
+                return Err(ProviderExportService::Fenced);
+            }
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status.raw())));
+        }
         clear_provider_dma_request_state(provider_shared);
     } else if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
@@ -35413,35 +35430,8 @@ unsafe fn prepare_hosted_provider_export_call(
                 b"resource",
             );
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            if irq_resources.is_some()
-                && hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
-                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
-                })
-            {
-                // A provider child has not entered, but a failed native port-cap
-                // delete/copy may still own the exact target CNode. Preserve the
-                // broker's target transaction and authority lease until reconciled.
-                return Err(ProviderExportService::Fenced);
-            }
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
-    } else if irq_resources.is_some() {
-        // A new private transaction can reuse the lane from an earlier resource-bearing
-        // call. Clear its physical port caps and previous device fields before entry.
-        // The earlier projection's canonical allocation/graph leases remain owned.
-        if let Err(status) = prepare_hosted_dpc_resource_projection(
-            None, singleton.instance, provider_shared, provider_cnode,
-        ) {
-            trace_hosted_provider_export_rejection(
-                &singleton.provider, provider_publication_cookie, provider_export_rva,
-                status.raw(), b"resource-clear",
-            );
-            abort_provider_export_marshal_before_dispatch(&marshal_state);
-            // The CNode ledger may own an uncertain delete. Retain the exact IRQ
-            // session and its target transaction; no normal service Reply is safe.
-            return Err(ProviderExportService::Fenced);
-        }
-        clear_provider_dma_request_state(provider_shared);
     }
     let image_frames = if provider_inst.image_frames == 0 {
         singleton.image_frames
@@ -35479,8 +35469,8 @@ struct PreparedProviderExport {
 impl PreparedProviderExport {
     /// What must be true before the provider runs, and cannot wait for its return.
     unsafe fn before_entry(&self) {
-        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisSendComplete {
-            hosted_ndis_send_shadow::complete(
+        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisPacketReturn {
+            hosted_ndis_packet_loan::complete(
                 self.tail.singleton.instance,
                 self.tail.dependent_index,
                 self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
@@ -35865,7 +35855,8 @@ unsafe fn component_target_free(instance_index: usize) -> bool {
         .is_some_and(|route| matches!(runtime::ready_for_admission(route), Ok(true)))
 }
 
-/// `None` leaves the target driver as it was.
+/// `inst` names the bank to use: the driver's own, or that of its second lane. `None` leaves the
+/// target driver as it was.
 unsafe fn prepare_hosted_component_target(
     instance_index: usize,
     inst: DriverInstance,
@@ -35874,11 +35865,15 @@ unsafe fn prepare_hosted_component_target(
     args: [u64; 4],
     stack_args: [u64; PROVIDER_CALLBACK_STACK_QWORDS],
 ) -> Option<(crate::spawn_hosts::PumpChannel, u64)> {
-    if !component_target_free(instance_index) {
-        return None;
-    }
-    let inst = instance(instance_index).unwrap_or(inst);
     let shared = inst.exec_shared_va;
+    let inst = instance(instance_index).unwrap_or(inst);
+    let second_lane = if shared != inst.exec_shared_va {
+        Some(hosted_provider_export_lane::enter_callback(instance_index, shared)?)
+    } else if component_target_free(instance_index) {
+        None
+    } else {
+        return None;
+    };
     write_volatile(
         (shared + SH_REQ_MAJOR) as *mut u64,
         FSD_DISPATCH_PROVIDER_CALLBACK,
@@ -35905,6 +35900,9 @@ unsafe fn prepare_hosted_component_target(
     write_volatile((shared + SH_ACTIVE_DATA_CAP) as *mut u64, 0);
     write_volatile((shared + SH_ACTIVE_FILE_OBJECT) as *mut u64, 0);
 
+    if let Some(ch) = second_lane {
+        return Some((ch, shared));
+    }
     let ch = crate::spawn_hosts::PumpChannel {
         fault_ep: inst.fault_ep,
         physical_domain: instance_domain_identity(inst),
@@ -36045,6 +36043,7 @@ unsafe fn dispatch_hosted_component_target_at_root(
 unsafe fn finish_hosted_component_target(
     instance_index: usize, shared: u64, pr: crate::spawn_hosts::PumpResult,
 ) -> Result<u64, HostedComponentDispatchError> {
+    hosted_provider_export_lane::finish_callback(shared, &pr);
     if pr.refused_before_entry {
         // The target never ran this request, so it is neither faulted nor answered for: the
         // caller receives the refusal itself.
@@ -36562,7 +36561,7 @@ unsafe fn service_ndis_send_callback(
     arg1: u64,
     arg2: u64,
 ) -> Result<u64, i32> {
-    let shadow = hosted_ndis_send_shadow::lend(
+    let shadow = hosted_ndis_packet_loan::lend(
         provider_instance,
         provider_inst,
         record.dependent_instance,
@@ -36577,7 +36576,7 @@ unsafe fn service_ndis_send_callback(
         [arg0, shadow.dependent_component_va, arg2, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
-        let result = hosted_ndis_send_shadow::call_returned(
+        let result = hosted_ndis_packet_loan::call_returned(
             provider_instance,
             provider_inst,
             record.dependent_instance,
@@ -36637,7 +36636,7 @@ unsafe fn service_ndis_send_packets_callback(
         let dependent_packet = if provider_packet == 0 {
             0
         } else {
-            match hosted_ndis_send_shadow::lend(
+            match hosted_ndis_packet_loan::lend(
                 provider_instance,
                 provider_inst,
                 record.dependent_instance,
@@ -36646,7 +36645,7 @@ unsafe fn service_ndis_send_packets_callback(
             ) {
                 Ok(shadow) => shadow.dependent_component_va,
                 Err(status) => {
-                    hosted_ndis_send_shadow::take_back_unsent(
+                    hosted_ndis_packet_loan::take_back_unsent(
                         provider_instance, record.dependent_instance, provider_array_exec, index);
                     return Err(status);
                 }
@@ -36668,7 +36667,7 @@ unsafe fn service_ndis_send_packets_callback(
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
         if kept_result.is_err() {
-            hosted_ndis_send_shadow::take_back_unsent(
+            hosted_ndis_packet_loan::take_back_unsent(
                 provider_instance, record.dependent_instance, provider_array_exec, count);
         }
         let result = kept_result?;
@@ -36774,19 +36773,12 @@ unsafe fn service_ndis_transfer_data_callback(
     let provider_bytes_exec =
         marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg1, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
-    let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+    let shadow = hosted_ndis_packet_loan::lend(
         provider_instance,
         provider_inst,
         record.dependent_instance,
         dependent_inst,
         arg0,
-    )?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
     )?;
 
     let dependent_bytes_component = marshal_window.component_base;
@@ -36809,27 +36801,16 @@ unsafe fn service_ndis_transfer_data_callback(
         ],
         stack_args,
     ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    copy_bytes(provider_bytes_exec, dependent_bytes_exec, 4);
-    if result == STATUS_SUCCESS as u64 {
-        let Some((_index, refreshed)) = find_hosted_provider_ndis_packet_shadow_by_dependent(
-            provider_instance,
-            record.dependent_instance,
-            shadow.dependent_component_va,
-        ) else {
-            HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        sync_ndis_packet_shadow_to_provider(
+        let result = hosted_ndis_packet_loan::call_returned(
             provider_instance,
             provider_inst,
             record.dependent_instance,
             dependent_inst,
-            refreshed,
-            true,
+            shadow,
+            kept_result,
         )?;
-    }
-    Ok(result)
+        copy_bytes(provider_bytes_exec, dependent_bytes_exec, 4);
+        Ok(result)
     })
 }
 
@@ -37752,11 +37733,24 @@ unsafe fn service_hosted_provider_callback_with_dispatch(
 /// A callback that did not run because its driver is inside a call of its own (#1269).
 fn trace_provider_callback_busy(record: HostedProviderCallbackRecord) {
     static BUSY: AtomicU64 = AtomicU64::new(0);
-    let n = BUSY.fetch_add(1, Ordering::Relaxed) + 1;
+    trace_provider_callback(b"[provider-callback-busy]", &BUSY, record);
+}
+
+/// A callback that ran on its driver's second lane (#1269).
+fn trace_provider_callback_second_lane(record: HostedProviderCallbackRecord) {
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    trace_provider_callback(b"[provider-callback-second-lane]", &SECOND, record);
+}
+
+fn trace_provider_callback(
+    label: &[u8], count: &AtomicU64, record: HostedProviderCallbackRecord,
+) {
+    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 32 && !n.is_power_of_two() {
         return;
     }
-    print_str(b"[provider-callback-busy] n/provider/dependent/kind/offset=");
+    print_str(label);
+    print_str(b" n/provider/dependent/kind/offset=");
     for value in [n, record.provider_instance as u64, record.dependent_instance as u64,
         u64::from(record.callback_kind), u64::from(record.callback_offset)]
     {
@@ -37770,7 +37764,7 @@ unsafe fn service_hosted_provider_callback_service(
     provider_channel: &crate::spawn_hosts::PumpChannel,
     callback_cookie: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    marshal_window_source: HostedProviderMarshalWindowSource,
+    mut marshal_window_source: HostedProviderMarshalWindowSource,
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     keeps: bool,
     last_attempt: bool,
@@ -37807,9 +37801,6 @@ unsafe fn service_hosted_provider_callback_service(
     let Some(dependent_inst) = instance(record.dependent_instance) else {
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
-    let Some(marshal_window) = marshal_window_source.resolve(dependent_inst.exec_shared_va) else {
-        return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
-    };
     let provider_channel_domain = hosted_domain_identity_for_pml4(provider_channel.pml4);
     if record.provider_instance != provider_instance
         || provider_channel_domain != Some(record.provider_domain)
@@ -37837,15 +37828,28 @@ unsafe fn service_hosted_provider_callback_service(
     else {
         return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
     };
-    if keeps && !component_target_free(record.dependent_instance) {
-        if !last_attempt {
-            return CallbackService::Replied(hosted_driver_provider_callback::BUSY);
+    let dependent_inst = if keeps && !component_target_free(record.dependent_instance) {
+        match hosted_provider_callback_lane::target(record, dependent_inst) {
+            Some((second_lane, window)) => {
+                marshal_window_source.target_exact = Some(window);
+                trace_provider_callback_second_lane(record);
+                second_lane
+            }
+            None if !last_attempt =>
+                return CallbackService::Replied(hosted_driver_provider_callback::BUSY),
+            None => {
+                trace_provider_callback_busy(record);
+                hosted_ndis6::undelivered(record, marshal_window_source, provider_inst, arg0, arg1,
+                    nt_status::NtStatus::DEVICE_BUSY.raw());
+                return hosted_provider_callback_failure(nt_status::NtStatus::DEVICE_BUSY.raw());
+            }
         }
-        trace_provider_callback_busy(record);
-        hosted_ndis6::undelivered(record, marshal_window_source, provider_inst, arg0, arg1,
-            nt_status::NtStatus::DEVICE_BUSY.raw());
-        return hosted_provider_callback_failure(nt_status::NtStatus::DEVICE_BUSY.raw());
-    }
+    } else {
+        dependent_inst
+    };
+    let Some(marshal_window) = marshal_window_source.resolve(dependent_inst.exec_shared_va) else {
+        return hosted_provider_callback_failure(STATUS_DEVICE_NOT_READY);
+    };
     record_provider_protocol_receive_request(record);
     let callback_args = [arg0, arg1, arg2, arg3];
     let callback_binding = match hosted_provider_callback_device_binding(
@@ -67469,7 +67473,8 @@ pub(crate) unsafe fn hosted_io_port_fault_grant(
     // A dispatch worker's bank holds its own device projection (#427).
     let (instance, inst) = instance_by_shared_va(shared_va)
         .or_else(|| hosted_irq_instance_by_shared_va(shared_va))
-        .or_else(|| hosted_class_irp_lane::instance_for_shared(shared_va))?;
+        .or_else(|| hosted_class_irp_lane::instance_for_shared(shared_va))
+        .or_else(|| hosted_provider_export_lane::instance_for_shared(shared_va))?;
     let pdo_object = read_volatile((shared_va + SH_RESOURCE_PDO_OBJECT) as *const u64);
     let current = hosted_device_bindings()?.iter().copied().find(|binding| {
         binding.used && binding.instance == instance && binding.pdo_object == pdo_object

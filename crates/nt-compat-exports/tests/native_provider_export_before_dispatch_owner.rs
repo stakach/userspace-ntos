@@ -167,7 +167,7 @@ fn hosted_driver_device_route_by_device_id(id: u64) -> Option<(usize, DriverInst
 
 #[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, provider: &'static str, image_frames: u64 }
 const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2, provider: "fixture", image_frames: 1 };
-#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisSendComplete, Ndis6(Ndis6Effect) }
+#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisPacketReturn, Ndis6(Ndis6Effect) }
 #[derive(Clone, Copy, PartialEq)] enum Ndis6Effect { OidRequestCompletion, SendCompletion }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
@@ -228,7 +228,7 @@ fn trace_hosted_provider_export_rejection(_: &str, _: u64, _: u64, _: i32, _: &[
 fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
 fn write_refused_provider_status(_: HostedProviderExportMarshalPolicy, _: &ProviderMarshalState,
     _: usize, _: DriverInstance, _: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], _: i32) {}
-mod hosted_ndis_send_shadow {
+mod hosted_ndis_packet_loan {
     pub fn complete(_: usize, _: usize, _: u64) { panic!("unexpected send completion"); }
 }
 mod hosted_ndis6 {
@@ -287,7 +287,7 @@ enum ProviderExportService {
     RootTurn { finish: ExportFinish, turn: component_scheduler::service_continuation::RootTurnPump, tail: ProviderExportTail },
 }
 struct DependentChannel { shared_va: u64 }
-fn prepare_hosted_dpc_resource_projection(_: Option<()>, _: usize, _: u64, _: u64) -> Result<(), nt_status::NtStatus> {
+fn project_device_into_irq_lane(_: Option<HostedDeviceBinding>, _: u64, _: u64) -> Result<(), nt_status::NtStatus> {
     panic!("resource-bearing fixture must not clear the authorized bank")
 }
 fn clear_provider_dma_request_state(_: u64) { panic!("resource-bearing fixture must not clear an empty bank") }
@@ -314,7 +314,7 @@ unsafe fn prepare(irq_source: bool) -> Result<PreparedProviderExport, ProviderEx
     let reentrant = Some(SELECTION);
     let dependent_binding = Some(BINDING);
     #[derive(Clone, Copy)] struct NoIrqBank;
-    impl NoIrqBank { fn is_owned(&self) -> bool { unreachable!("an ordinary export has no IRQ bank") } }
+    impl NoIrqBank { fn is_prepared_by_call(&self) -> bool { unreachable!("an ordinary export has no IRQ bank") } }
     #[derive(Clone, Copy)] struct NoIrqResources { target_bank: NoIrqBank }
     let irq_resources = None::<NoIrqResources>;
     let policy = POLICY;

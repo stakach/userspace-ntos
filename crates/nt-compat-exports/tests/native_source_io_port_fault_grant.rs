@@ -120,6 +120,9 @@ fn hosted_irq_instance_by_shared_va(shared_va: u64) -> Option<(usize, DriverInst
     Some((ACTIVE_INSTANCE.load(Ordering::Relaxed) as usize, DriverInstance { driver_id: 42 }))
 }
 
+mod hosted_provider_export_lane {
+    pub unsafe fn instance_for_shared(_: u64) -> Option<(usize, super::DriverInstance)> { None }
+}
 mod hosted_class_irp_lane {
     use super::*;
     pub unsafe fn instance_for_shared(shared_va: u64) -> Option<(usize, DriverInstance)> {

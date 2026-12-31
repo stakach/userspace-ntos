@@ -93,6 +93,8 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
         "unsafe fn provider_import_resource_binding(",
         "unsafe fn provider_import_service(",
         "unsafe fn finish_unpublished_import(",
+        "unsafe fn enter_target_bank(",
+        "unsafe fn return_target_bank(",
         "fn suspend_provider_import(",
         "unsafe fn import_live_lane(",
         "unsafe fn provider_import_terminal_owned(",
@@ -229,6 +231,12 @@ const BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 107, used:
 const TARGET_BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 187, used: true, projection_instance: 2, projection_domain: TARGET_DOMAIN, pdo_device_id: 181 };
 fn hosted_dpc_binding_for_resource(resource: u64, instance: usize) -> Option<HostedDeviceBinding> {
     assert_eq!((resource, instance), (109, SOURCE.projection_instance)); Some(BINDING)
+}
+static mut BANK: Vec<(Option<HostedDeviceBinding>, u64, u64)> = Vec::new();
+static REFUSE_BANK: AtomicBool = AtomicBool::new(false);
+unsafe fn project_device_into_irq_lane(device: Option<HostedDeviceBinding>, shared: u64, cnode: u64) -> Result<(), nt_status::NtStatus> {
+    BANK.push((device, shared, cnode));
+    if REFUSE_BANK.load(Ordering::SeqCst) { Err(nt_status::NtStatus::DEVICE_BUSY) } else { Ok(()) }
 }
 fn lane_has_connection_grant(_: HostedIrqLaneView, _: HostedIrqGrantIdentity) -> bool { panic!("unexpected connection grant") }
 struct Connection { binding: HostedDeviceBinding }
@@ -435,7 +443,7 @@ unsafe fn prepare_hosted_provider_export(channel: &Channel, rva: u64, cookie: u6
     assert_eq!((bank.source_instance, bank.source_identity, bank.source_shared), (SOURCE.projection_instance, SOURCE_ID, SOURCE.shared_va));
     assert_eq!((bank.target_instance, bank.target_identity, bank.target_shared, bank.target_cnode), (TARGET.projection_instance, TARGET_ID, TARGET.shared_va, TARGET.cnode));
     assert_eq!(bank.binding, Some(BINDING));
-    assert!(bank.target_bank.is_owned());
+    assert_eq!(bank.target_bank, HostedIrqTargetBank::Owned);
     PREPARES.fetch_add(1, Ordering::SeqCst);
     if REFUSE_PREPARE.load(Ordering::SeqCst) { return Err(ProviderExportService::Fenced); }
     let lease = acquire_hosted_provider_dependency_dispatch_lease(2, 1, COOKIE).unwrap();
@@ -637,6 +645,33 @@ fn uncertain_exchange_is_not_a_no_entry_cleanup() {
         assert_eq!(ABORTS.load(Ordering::SeqCst), 0);
         assert_eq!(TAIL_FINISH.load(Ordering::SeqCst), 0);
         assert_eq!(DEPENDENCIES[0].in_flight, 2);
+    }
+}
+/// tcpip sends from its own timer DPC, which has no device. The card's driver completes the packet
+/// inside its send handler, and that call is about its card.
+#[test]
+fn a_nested_call_lends_the_bank_and_gives_the_parents_device_back() {
+    unsafe {
+        for (held, device, replaces) in [(None, Some(BINDING), true), (Some(TARGET_BINDING), Some(BINDING), true),
+            (Some(BINDING), Some(BINDING), false), (Some(BINDING), None, false), (None, None, false)] {
+            for refused in [false, true] {
+                let (mut session, _) = setup(false);
+                BANK.clear(); REFUSE_BANK.store(refused, Ordering::SeqCst);
+                session.lanes.push(HostedIrqActiveLane { lane: TARGET, transaction: TARGET_TX, owns_transaction: true, bank: held, parked_services: Vec::new() });
+                let target = HostedIrqPreparedTarget { lane_index: 1, depth: 1, owns_transaction: false };
+                let target_bank = session.enter_target_bank(target, device);
+                assert_eq!(target_bank.is_prepared_by_call(), replaces);
+                assert_eq!(session.lanes[1].bank, if replaces { device } else { held });
+                let resources = HostedIrqProviderExportResources { source_instance: 1, source_identity: SOURCE_ID, source_shared: SOURCE.shared_va,
+                    target_instance: 2, target_identity: TARGET_ID, target_shared: TARGET.shared_va, target_cnode: TARGET.cnode, target_bank, binding: device };
+                let returned = session.return_target_bank(target, resources);
+                if !replaces { assert!(returned.is_ok() && BANK.is_empty()); assert_eq!(session.lanes[1].bank, held); continue; }
+                assert_eq!(BANK.as_slice(), &[(held, TARGET.shared_va, TARGET.cnode)]);
+                assert_eq!(returned.is_err(), refused);
+                assert_eq!(session.lanes[1].bank, if refused { device } else { held });
+            }
+        }
+        REFUSE_BANK.store(false, Ordering::SeqCst);
     }
 }
 /// Only a root step without open imports can be tried again, so the whole session is kept.

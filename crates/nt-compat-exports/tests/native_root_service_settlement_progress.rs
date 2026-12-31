@@ -28,6 +28,7 @@ fn actual_root_wait_retries_after_settlement_without_an_incidental_wake() {
     );
     for (source, signature) in [
         (ROOT, "pub(crate) unsafe fn drain_root_restores("),
+        (ROOT, "pub(crate) unsafe fn start_queued_provider_worker("),
         (ROOT, "pub(crate) enum RootPassError"),
         (ROOT, "pub(crate) unsafe fn root_progress_pass("),
         (SERVICE, "unsafe fn drive_unguarded("),
@@ -95,6 +96,10 @@ static RECEIVES: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
 static ROOT_QUEUE_RESTORED: AtomicU64 = AtomicU64::new(0);
 static PLAIN_RETURNED: AtomicU64 = AtomicU64::new(0);
+static QUEUED_WORKERS: AtomicU64 = AtomicU64::new(0);
+static STACK_FULL: AtomicU64 = AtomicU64::new(0);
+static ADD_DEVICE: AtomicU64 = AtomicU64::new(0);
+static CHILD_PENDING: AtomicU64 = AtomicU64::new(0);
 static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
 fn count(counter: &AtomicU64) -> u64 { counter.load(Ordering::Relaxed) }
 fn inc(counter: &AtomicU64) { counter.fetch_add(1, Ordering::Relaxed); }
@@ -190,10 +195,22 @@ mod nested { pub(crate) use crate::finish_service_await; }
 
 struct ExecNtHandler;
 static mut HANDLER: ExecNtHandler = ExecNtHandler;
+struct Snapshot { add_device_exclusive: bool }
+fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: count(&ADD_DEVICE) != 0 } }
+mod root_stack_room {
+    pub fn admits_nested_work() -> bool { crate::count(&crate::STACK_FULL) == 0 }
+}
 fn redrive_nested_hosted_file_work() -> (usize, bool) { (0, false) }
 fn trace_root_restore_drain(_: nt_component_suspension::RootRestoreDrain) {}
 fn drain_nested_pump_timer_delivery() -> bool { false }
 mod driver_launch {
+    pub mod hosted_provider_export_lane {
+        pub unsafe fn drain_queued_startups() -> usize {
+            let queued = crate::count(&crate::QUEUED_WORKERS);
+            crate::QUEUED_WORKERS.store(queued.saturating_sub(1), crate::Ordering::Relaxed);
+            queued.min(1) as usize
+        }
+    }
     pub struct ComponentSchedulerScope;
     impl ComponentSchedulerScope {
         pub fn enter() -> Self { Self }
@@ -225,6 +242,7 @@ mod spawn_hosts {
         use crate::{executive_ingress::AutonomousServiceProgress, nt_component_suspension::IngressExecutionOwner};
         pub struct Message;
         impl Message { pub fn badge(&self) -> u64 { 0 } }
+        pub fn receive_child_pending() -> bool { crate::count(&crate::CHILD_PENDING) != 0 }
         pub enum Arrival { Notification(Message), Hosted }
         pub fn resume_acknowledged_retained_services() -> Result<bool, ()> { Ok(false) }
         pub fn service_autonomous() -> Result<AutonomousServiceProgress, ()> { Ok(AutonomousServiceProgress::Idle) }
@@ -253,7 +271,8 @@ mod spawn_hosts {
 const CASES: &str = r#"
 unsafe fn reset() {
     for counter in [&TAIL_ATTEMPTS, &RESTORES, &REPLIES, &PREPARES, &RECEIVES, &RETRIES,
-        &ROOT_QUEUE_RESTORED, &PLAIN_RETURNED] {
+        &ROOT_QUEUE_RESTORED, &PLAIN_RETURNED, &QUEUED_WORKERS, &STACK_FULL, &ADD_DEVICE,
+        &CHILD_PENDING] {
         counter.store(0, Ordering::Relaxed);
     }
     SERVICE_DELAY_DRAIN_HANDLER.store(core::ptr::addr_of_mut!(HANDLER) as u64, Ordering::Relaxed);
@@ -338,6 +357,24 @@ fn completed_root_queue_or_plain_file_work_gets_one_retry_without_spinning() { u
         assert_eq!(wait_for_target(), RootPumpWait::Retained(TARGET));
         assert_eq!((count(&PREPARES), count(&RECEIVES), count(&RETRIES)), (2, 2, 1));
         assert_eq!((count(&RESTORES), count(&REPLIES)), (0, 0));
+    }
+}}
+/// #1269: a request waited here for a call that waited for a worker, and only the turn after
+/// the request started workers.
+#[test]
+fn a_queued_worker_starts_while_root_waits_in_place() { unsafe {
+    reset();
+    QUEUED_WORKERS.store(1, Ordering::Relaxed);
+    assert_eq!(wait_for_target(), RootPumpWait::Retained(TARGET));
+    assert_eq!(count(&QUEUED_WORKERS), 0, "the worker must start before root sleeps");
+    assert_eq!((count(&RETRIES), count(&RECEIVES)), (1, 1), "its waiter gets one retry first");
+    // The worker stays queued where it may not start or has no stack, and root does not spin.
+    for reason in [&STACK_FULL, &ADD_DEVICE, &CHILD_PENDING] {
+        reset();
+        QUEUED_WORKERS.store(1, Ordering::Relaxed);
+        reason.store(1, Ordering::Relaxed);
+        assert_eq!(wait_for_target(), RootPumpWait::Retained(TARGET));
+        assert_eq!((count(&QUEUED_WORKERS), count(&RECEIVES)), (1, 1));
     }
 }}
 #[test]

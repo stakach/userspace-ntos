@@ -1873,6 +1873,14 @@ pub(crate) unsafe fn await_service(handle: &ParkedParentHandle) -> Result<(), Er
     Ok(())
 }
 
+/// [`await_service`] for a service whose state is all in its kept row. The frames of this call
+/// unwind, and the service may need a lane that an older parent holds (#1269), so no older parent
+/// waits for this one.
+pub(crate) unsafe fn await_kept_service(handle: &ParkedParentHandle) -> Result<(), Error> {
+    await_service(handle)?;
+    leave_restore_order(handle.ticket())
+}
+
 /// The service settled and its reply is stored: hand the row to the lane's owner, whose next
 /// retry restores it. A row that no longer matches its held parent is fenced, never restored.
 pub(crate) unsafe fn finish_service_await(

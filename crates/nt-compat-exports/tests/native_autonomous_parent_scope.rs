@@ -48,6 +48,8 @@ fn native_autonomous_parent_scope_is_exact_and_lifo() {
         "pub(crate) unsafe fn quarantine_held_autonomous_parent(",
         "pub(crate) unsafe fn finish_autonomous_service_await(",
         "pub(crate) unsafe fn await_service(",
+        "pub(crate) unsafe fn await_kept_service(",
+        "pub(crate) unsafe fn leave_restore_order(",
         "pub(crate) unsafe fn retained_autonomous_park_failure("]
         .map(|marker| body(NESTED, marker)).join("\n");
     let actual_parent = body(CRATE_FIXTURE, "fn parent(&mut self, domain: u64)");
@@ -154,6 +156,24 @@ fn exact_ancestor_is_retained_but_only_innermost_parent_has_child_authority() { 
     assert!(held_autonomous_parent(outer_ticket));
     assert_eq!(finish_autonomous_service_await(outer).unwrap(), outer_ticket);
     assert_eq!(PARENTS[0].as_ref().unwrap().phase, ParentPhase::RestorePending);
+} }
+
+/// #1269: KVM 52836880504. The service of the newest parent waited for ndis.sys, whose own lane was
+/// held for an older one. That one waited for the newest to be restored first.
+#[test]
+fn an_older_parent_is_restored_while_a_newer_one_waits_for_a_kept_service() { unsafe {
+    let mut f = Fixture::new();
+    let ndis = f.park(1, 30);
+    let completion = f.park(2, 31);
+    LANES = f.lanes;
+    PARENTS = vec![Some(ndis), Some(completion)];
+    let mut ndis = PARENTS[0].as_mut().unwrap().scope.take().unwrap();
+    assert!(!lanes().nested_restore_turn(&ndis), "the newer one is still on the root stack");
+    let completion = handle(1);
+    await_kept_service(&completion).unwrap();
+    assert_eq!(PARENTS[1].as_ref().unwrap().phase, ParentPhase::ServiceAwait);
+    assert!(await_kept_service(&completion).is_err(), "it waits for one service");
+    f.receiver.resume_nested_execution(&mut ndis, lanes(), &f.peers, bound).unwrap();
 } }
 
 #[test]

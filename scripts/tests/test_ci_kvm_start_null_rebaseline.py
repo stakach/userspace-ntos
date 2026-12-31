@@ -1,5 +1,6 @@
 """Recorded Start cursor loss across a foreground console repaint."""
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -63,7 +64,7 @@ def second_repaint(root, frames, *, pointer):
 
 class StartNullRebaselineTests(unittest.TestCase):
     def replay(self, root, *, fresh=False, foreign=False, stale=False,
-               unstable=False, expire=False, repaint_again=False,
+               unstable=False, expire=False, repaint_again=False, lose_arrow=False,
                clock_scale=1.0, step_name="start-menu"):
         target = (28, 743)
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
@@ -88,6 +89,8 @@ class StartNullRebaselineTests(unittest.TestCase):
                 source = second_neutral if name.endswith("-neutral.ppm") else second_aim
             elif repaint_again and "-rebaseline-1-aim-" in name:
                 source = second_aim
+            elif lose_arrow and "-rebaseline-2-" in name:
+                source = fresh_frame if name.endswith("-neutral.ppm") else frames["aim5"]
             elif name.endswith("-rebaseline-1-neutral.ppm"):
                 source = fresh_frame if fresh else frames["neutral"]
                 if expire:
@@ -106,6 +109,11 @@ class StartNullRebaselineTests(unittest.TestCase):
 
         def probe(before, after, point):
             measured = prove_cursor_position(root / before, root / after, point)
+            if lose_arrow and "-rebaseline-1-aim-" in after:
+                attempt = int(after.rsplit("-aim-", 1)[1].removesuffix(".ppm"))
+                return (CursorProof((point[0] - 20, point[1] + 14), after, measured.image_sha256,
+                                    (11, 20), 110)
+                        if attempt <= 2 else CursorProof(None, after, measured.image_sha256))
             if foreign and "-rebaseline-" not in after:
                 return CursorProof(None, "foreign.ppm", measured.image_sha256)
             if stale and "-rebaseline-" not in after:
@@ -179,6 +187,19 @@ class StartNullRebaselineTests(unittest.TestCase):
                        (root / "interaction.jsonl").read_text().splitlines()]
             self.assertEqual(len({entry["stable_frame_sha256"] for entry in entries
                                   if entry["event"] == "cursor-rebaseline"}), 2)
+
+    def test_a_window_that_closes_after_the_retake_does_not_lose_the_arrow_for_good(self):
+        """KVM 52848794044: a console opened before the first desktop picture was replaced, and
+        closed while the arrow was being corrected."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, _frames, inputs, captures, _clock = self.replay(
+                root, lose_arrow=True, step_name="desktop-pointer")
+            with contextlib.chdir(root):  # as in a run
+                self.assertTrue(runner._verified_click(step, target))
+            self.assertIn("-rebaseline-2-neutral.ppm", " ".join(captures))
+            self.assertNotIn("-rebaseline-3-", " ".join(captures))
+            self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
 
     def test_foreign_or_stale_null_receipts_cannot_trigger_rebaseline_or_button(self):
         for variant in ("foreign", "stale"):
