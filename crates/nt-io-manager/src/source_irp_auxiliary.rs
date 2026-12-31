@@ -73,11 +73,15 @@ impl SourceMemoryIdentity {
         }
     }
 
-    fn pool_address(self) -> Option<u64> {
+    fn pool_block(self) -> Option<SourcePoolAllocationIdentity> {
         match self {
-            Self::Pool { allocation, .. } => Some(allocation.component_address),
+            Self::Pool { allocation, .. } => Some(allocation),
             Self::MappedRange { .. } => None,
         }
+    }
+
+    fn pool_address(self) -> Option<u64> {
+        self.pool_block().map(|block| block.component_address)
     }
 }
 
@@ -112,6 +116,23 @@ pub struct SourceIrpAuxiliary {
 }
 
 impl SourceIrpAuxiliary {
+    /// The driver pool blocks besides the packet that have to be intact in `phase`.
+    pub fn pool_blocks(
+        self,
+        phase: SourceIrpAuxiliaryPhase,
+    ) -> impl Iterator<Item = SourcePoolAllocationIdentity> {
+        let protected = phase == SourceIrpAuxiliaryPhase::Protected;
+        [
+            self.completion.event.pool_block(),
+            self.completion.iosb.pool_block(),
+            self.system_buffer.filter(|_| protected),
+            self.mdl.map(|mdl| mdl.pool).filter(|_| protected),
+            self.transfer_buffer.and_then(SourceMemoryIdentity::pool_block).filter(|_| protected),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn valid(self) -> bool {
         self.ticket.domain == self.source.domain
             && self.system_buffer.is_none_or(SourcePoolAllocationIdentity::valid)

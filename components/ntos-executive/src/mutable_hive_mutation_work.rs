@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_hive_core::{CellId, CreateChildError, DeleteKeyEditError, DeleteValueEditError,
     LastWriteTimeError,
-    RegistryValueType, RenameKeyError, ResolvedHiveKey, SetKeySecurityError, SetValueError};
+    RegistryValueType, RenameKeyError, ResolvedHiveKey, SetKeySecurityError, SetValueError,
+    SubtreeEditError};
 use crate::mutable_hive_prepared_edit::{AnchoredRecord, PreparedEdit as Prepared};
 use nt_process::native_handle::NativeThreadProcessReference;
 use nt_process::RegistryKeyHandlePublication;
@@ -38,6 +39,7 @@ enum Pending {
     DeleteValue { key: CellId, name: String },
     DeleteKey { key: CellId },
     RenameKey { key: CellId, name: String },
+    RestoreKey { key: CellId, image: Vec<u8>, force: bool },
     LastWriteTime { key: CellId, time: u64 },
 }
 
@@ -47,6 +49,7 @@ impl Pending {
         match self {
             Self::Value { key, .. } | Self::Security { key, .. } | Self::DeleteValue { key, .. }
             | Self::DeleteKey { key } | Self::RenameKey { key, .. }
+            | Self::RestoreKey { key, .. }
             | Self::LastWriteTime { key, .. }
             | Self::Child { parent: key, .. } => *key,
         }
@@ -124,6 +127,7 @@ enum Reported {
     KeyDeleted(String),
     /// The key, and the namespace name it had before the rename.
     KeyRenamed(CellId, String),
+    KeyRestored(CellId),
 }
 
 struct Work {
@@ -218,6 +222,19 @@ pub(crate) fn rename_key_error(error: RenameKeyError) -> u32 {
     }
 }
 
+pub(crate) fn restore_key_error(error: SubtreeEditError) -> u32 {
+    match error {
+        SubtreeEditError::NotFound => STATUS_KEY_DELETED,
+        SubtreeEditError::MustBeDurable => 0xC000_0181,
+        SubtreeEditError::Corrupt => 0xC000_014C,
+        SubtreeEditError::InsufficientResources => 0xC000_009A,
+        SubtreeEditError::RetainedPublication => 0xC000_00A3,
+        // A restore names no new key and may replace a hive's root.
+        SubtreeEditError::InvalidName | SubtreeEditError::NameTaken | SubtreeEditError::Root =>
+            nt_fs::STATUS_INVALID_PARAMETER,
+    }
+}
+
 pub(crate) fn last_write_time_error(error: LastWriteTimeError) -> u32 {
     match error {
         LastWriteTimeError::NotFound => STATUS_KEY_DELETED,
@@ -286,6 +303,13 @@ pub(crate) unsafe fn submit_hosted_rename_key(
     submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::RenameKey { name })
 }
 
+/// `NtRestoreKey`: the key keeps its old content until its exact record is anchored.
+pub(crate) unsafe fn submit_hosted_restore_key(
+    handler: &mut ExecNtHandler, key_ref: KeyRef, key: ResolvedHiveKey, image: Vec<u8>, force: bool,
+) -> Result<(), u32> {
+    submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::RestoreKey { image, force })
+}
+
 /// `NtSetInformationKey`: the key keeps its old time until its exact record is anchored.
 pub(crate) unsafe fn submit_hosted_last_write_time(
     handler: &mut ExecNtHandler, key_ref: KeyRef, key: ResolvedHiveKey, time: u64,
@@ -299,6 +323,7 @@ enum ExistingEdit {
     DeleteValue { name: String },
     DeleteKey,
     RenameKey { name: String },
+    RestoreKey { image: Vec<u8>, force: bool },
     LastWriteTime { time: u64 },
 }
 
@@ -317,6 +342,8 @@ fn pending_existing_edit(handler: &ExecNtHandler, key: ResolvedHiveKey, edit: Ex
         ExistingEdit::DeleteValue { name } => Pending::DeleteValue { key: key.key, name },
         ExistingEdit::DeleteKey => Pending::DeleteKey { key: key.key },
         ExistingEdit::RenameKey { name } => Pending::RenameKey { key: key.key, name },
+        ExistingEdit::RestoreKey { image, force } =>
+            Pending::RestoreKey { key: key.key, image, force },
         ExistingEdit::LastWriteTime { time } => Pending::LastWriteTime { key: key.key, time },
     };
     let mut log_path = handler.mutable_hive_checkpoint_path_owned(key.hive)
@@ -778,6 +805,7 @@ unsafe fn advance(
                     Pending::RenameKey { key, .. } => handler.mutable_hives
                         .key_name(ResolvedHiveKey { hive: work.hive, key: *key })
                         .map(|old| Reported::KeyRenamed(*key, old)),
+                    Pending::RestoreKey { key, .. } => Some(Reported::KeyRestored(*key)),
                     // A time is not a change that a registry notification reports.
                     Pending::Child { .. } | Pending::LastWriteTime { .. } => None,
                 };
@@ -823,6 +851,13 @@ unsafe fn advance(
                     Pending::RenameKey { key, name } =>
                         handler.mutable_hives.prepare_owned_rename_key(work.hive, key, &path, &name)
                             .map(Prepared::RenameKey).map_err(rename_key_error),
+                    // A key below may have been opened while an earlier edit had the hive.
+                    Pending::RestoreKey { key, force: false, .. }
+                        if handler.mutable_key_open_below(ResolvedHiveKey { hive: work.hive, key }) =>
+                            Err(0xC000_0022),
+                    Pending::RestoreKey { key, image, .. } =>
+                        handler.mutable_hives.prepare_owned_restore_key(work.hive, key, &path, &image)
+                            .map(Prepared::RestoreKey).map_err(restore_key_error),
                     Pending::LastWriteTime { key, time } =>
                         handler.mutable_hives.prepare_owned_last_write_time(work.hive, key, &path, time)
                             .map(Prepared::LastWriteTime).map_err(last_write_time_error),
@@ -888,6 +923,8 @@ unsafe fn advance(
                 }
                 (None, Some(Reported::KeyRenamed(key, old))) => handler
                     .mutable_registry_key_renamed(ResolvedHiveKey { hive: work.hive, key }, &old),
+                (None, Some(Reported::KeyRestored(key))) => handler
+                    .mutable_registry_key_restored(ResolvedHiveKey { hive: work.hive, key }),
                 (None, None) => {}
             }
             work.installation = Some((continuation, pair));
