@@ -201,7 +201,8 @@ def contains_program_text(text, program, line):
 
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
-    command = re.search(rf"(?i)Directory\s+of\s+{drive}:", text)
+    # The pointer can cover letters of "Directory". Only the heading has "of" before the drive.
+    command = re.search(rf"(?i)\b\w+\s+of\s+{drive}:", text)
     # The gap between the columns can be read as an underscore.
     entry = rf"(?i)\b{size}[\s_]+{_file_name(name)}"
     return command is not None and re.search(entry, text[command.end():]) is not None

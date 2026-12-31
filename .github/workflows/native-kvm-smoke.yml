@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, fat-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
       second_card:
         description: The network card that the second-card profile adds
         type: choice
@@ -469,7 +469,7 @@ jobs:
               ntfs-volume|disc-volume) interact_args=(--interact scripts/kvm_ntfs_volume_interaction_steps.json) ;;
               disc-change) interact_args=(--interact scripts/kvm_disc_change_interaction_steps.json) ;;
               firewall) interact_args=(--interact scripts/kvm_firewall_interaction_steps.json) ;;
-              exfat-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
+              exfat-volume|fat-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
               driver-start) interact_args=(--interact scripts/kvm_driver_start_interaction_steps.json) ;;
               programs) interact_args=(--interact scripts/kvm_programs_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
@@ -479,7 +479,7 @@ jobs:
           fi
           data_disk_args=()
           case "$INTERACTION_PROFILE" in
-            ntfs-volume|exfat-volume)
+            ntfs-volume|exfat-volume|fat-volume)
               python3 scripts/ci_kvm_data_disk.py --file-system "${INTERACTION_PROFILE%-volume}" native-kvm-data-disk.img
               data_disk_args=(--data-disk native-kvm-data-disk.img)
               ;;
@@ -569,9 +569,11 @@ jobs:
           elif [ "$boot_status" -ne 0 ]; then
             exit "$boot_status"
           fi
-          if [ "$INTERACTION_PROFILE" = exfat-volume ]; then
-            python3 scripts/ci_kvm_data_disk.py --check-written native-kvm-data-disk.img
-          fi
+          case "$INTERACTION_PROFILE" in
+            exfat-volume|fat-volume)
+              python3 scripts/ci_kvm_data_disk.py --file-system "${INTERACTION_PROFILE%-volume}" --check-written native-kvm-data-disk.img
+              ;;
+          esac
       - name: Correlate bounded installer child phases
         if: always()
         run: |

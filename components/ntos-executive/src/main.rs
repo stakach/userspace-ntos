@@ -49,6 +49,7 @@ mod native_alpc_disconnect_work;
 mod native_alpc_impersonate;
 mod native_alpc_port_security;
 mod access_denial_trace;
+mod create_refusal_trace;
 mod native_alpc_connect_accept_work;
 mod native_alpc_send_receive_work;
 mod native_srm_command_work;

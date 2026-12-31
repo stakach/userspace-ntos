@@ -4,7 +4,7 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import (PARTITION_TYPE, PROOF_FILE, PROOF_FILE_SIZE,
+from scripts.ci_kvm_data_disk import (PARTITION_TYPES, PROOF_FILE, PROOF_FILE_SIZE,
                                       PROOF_TEXT, partition_table, qemu_arguments)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
 from scripts.ci_kvm_visual_proof import contains_file_text, contains_listed_file
@@ -16,11 +16,11 @@ COMMAND = f"C:\\Users\\User>{TYPED}"
 
 class NtfsVolumeTests(unittest.TestCase):
     def test_the_table_names_one_partition(self):
-        sector = partition_table(2048, 131072)
+        sector = partition_table(PARTITION_TYPES["ntfs"], 2048, 131072)
         self.assertEqual((len(sector), sector[510:]), (512, b"\x55\xAA"))
         self.assertNotEqual(sector[0x1B8:0x1BC], bytes(4), "NT signs a disk without a signature")
         entry = sector[0x1BE:0x1CE]
-        self.assertEqual(entry[4], PARTITION_TYPE)
+        self.assertEqual(entry[4], PARTITION_TYPES["ntfs"])
         self.assertEqual(struct.unpack_from("<II", entry, 8), (2048, 131072))
         self.assertEqual(sector[0x1CE:0x1FE], bytes(48))
 
@@ -52,6 +52,17 @@ class NtfsVolumeTests(unittest.TestCase):
         for entry in ("47changed.txt", "47_unchanged.txt", "147_changed.txt", "47 changed txt"):
             text = "Directory of d:\\\n\n12/29/2026 06:58 PM\n\n" + entry
             self.assertFalse(contains_listed_file(text, "d", "changed.txt", 47), entry)
+
+    def test_the_pointer_can_cover_a_letter_of_the_heading(self):
+        # As read from the listing in run 52925966484.
+        text = "C:\\Users\\User>dir d:\\\n\nDireckory of d:\\\n\nSAM\n\n41 proof.txt\n"
+        self.assertTrue(contains_listed_file(text, "d", "proof.txt", 41))
+
+    def test_the_pointer_can_spoil_the_word_of_the_heading(self):
+        # As read from the listing in run 52935035434.
+        text = "C:\\Users\\User>dir d:\\\n\npidtctory of d:\\\n\n09:01 AM\n\n41 proof.txt\n"
+        self.assertTrue(contains_listed_file(text, "d", "proof.txt", 41))
+        self.assertFalse(contains_listed_file(text.replace(" of d:", " of c:"), "d", "proof.txt", 41))
 
     def test_a_listing_must_name_the_file_with_its_size(self):
         heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"

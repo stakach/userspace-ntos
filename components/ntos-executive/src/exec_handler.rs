@@ -27576,6 +27576,7 @@ impl ExecNtHandler {
             return None;
         };
         if (status as i32) < 0 {
+            crate::create_refusal_trace::report(self.pi, file_id, major, status);
             return Some(HostedCreatePublication {
                 status,
                 information,
