@@ -595,7 +595,7 @@ fn pinned_virtual_context_retains_exact_provider_allocation_through_miniport_cal
     assert!(compact.contains("runtime_guard:Option<StartOutputGuard>"),
         "virtual runtime context needs a retained provider allocation owner");
     assert!(compact.contains("StartOutputGuard::capture(provider_inst,record.provider_domain,")
-        && compact.contains("layout.runtime_context(),1,provider_fdo_allocation"),
+        && compact.contains("layout.runtime_context(),1)?"),
         "capture the exact runtime context before entering the miniport");
     assert!(compact.contains("runtime_guard.as_ref().map_or(0,|guard|guard.allocation.pool_generation)"),
         "the context key must use the captured provider allocation generation");

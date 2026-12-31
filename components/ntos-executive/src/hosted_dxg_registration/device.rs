@@ -51,8 +51,6 @@ pub(super) unsafe fn create(
     let dependent_pdo = alias.dependent_alias.ok_or(STATUS_INVALID_PARAMETER)?;
     let context_allocation = alias.context_allocation.ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_pdo = alias.provider_pdo;
-    let provider_fdo_allocation = alias.provider_fdo_allocation;
-    let provider_fdo = alias.provider_fdo;
     if instance_domain_identity(provider_inst) != Some(record.provider_domain)
         || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
         || hosted_device_allocations::capture_allocation(dependent_inst, provider_context).ok()
@@ -67,7 +65,7 @@ pub(super) unsafe fn create(
     { return Err(STATUS_INVALID_PARAMETER); }
     provider_callback_marshal_window(marshal_window, 0x20, 0)?;
     let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
-        provider_request, 0x20, provider_fdo_allocation, provider_fdo)?;
+        provider_request, 0x20)?;
     let request_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_request, 0x20)
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -127,7 +125,7 @@ pub(super) unsafe fn create(
     let kmd_device = read_unaligned(marshal_window.exec_base as *const u64);
     if kmd_device == 0 { return Err(STATUS_INVALID_PARAMETER); }
     let kmd_guard = StartOutputGuard::capture(dependent_inst, record.dependent_domain,
-        kmd_device, 1, provider_fdo_allocation, provider_fdo)?;
+        kmd_device, 1)?;
     let key = DxgDeviceAliasKey::new(authority, provider_context,
         context_allocation.pool_generation, kmd_process, process_generation,
         kmd_device, kmd_guard.allocation.pool_generation)

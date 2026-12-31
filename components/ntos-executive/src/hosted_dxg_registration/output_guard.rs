@@ -2,34 +2,27 @@
 
 use super::*;
 
-/// A provider output cell is either inside the exact published FDO or in a
-/// separate pool allocation pinned for this callback. Interior pointers are
-/// resolved to their physical allocation before the miniport is entered.
+/// A provider output cell is either inside a device object of the provider, such as the FDO
+/// or the PDO of a child, or in a separate pool allocation pinned for this callback. Interior
+/// pointers are resolved to their physical allocation before the miniport is entered.
 pub(super) struct StartOutputGuard {
     pub(super) address: u64,
     bytes: u64,
     pub(super) allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-    owned_fdo: Option<HostedDevicePointerRegistration>,
+    owner: Option<HostedDevicePointerRegistration>,
     pub(super) pin: Option<hosted_device_allocations::TemporaryPoolPin>,
 }
 
 impl StartOutputGuard {
     pub(super) unsafe fn capture(inst: DriverInstance, domain: HostedDomainIdentity,
-        address: u64, bytes: u64,
-        fdo_allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-        fdo: HostedDevicePointerRegistration) -> Result<Self, i32>
+        address: u64, bytes: u64) -> Result<Self, i32>
     {
         let allocation = hosted_device_allocations::capture_range_allocation(inst, address, bytes)
             .map_err(|status| status.raw())?;
-        let owned_fdo = if allocation == fdo_allocation
-            && io_manager_mut().hosted_device_pointer_registration(domain, fdo.address())
-                == Some(fdo)
-        {
-            Some(fdo)
-        } else {
-            None
-        };
-        let pin = if owned_fdo.is_none() {
+        // The memory of a device object lives as long as the device and takes no pin.
+        let owner = io_manager_mut()
+            .hosted_device_pointer_registration(domain, allocation.component_address);
+        let pin = if owner.is_none() {
             let pin = hosted_device_allocations::pin_temporary_pool_range(inst, address, bytes)
                 .map_err(|status| status.raw())?;
             if pin.allocation() != allocation {
@@ -41,15 +34,15 @@ impl StartOutputGuard {
         } else {
             None
         };
-        Ok(Self { address, bytes, allocation, owned_fdo, pin })
+        Ok(Self { address, bytes, allocation, owner, pin })
     }
 
     pub(super) unsafe fn live(&self, inst: DriverInstance, domain: HostedDomainIdentity) -> bool {
         hosted_device_allocations::capture_range_allocation(inst, self.address, self.bytes).ok()
             == Some(self.allocation)
-            && self.owned_fdo.is_none_or(|fdo| {
-                io_manager_mut().hosted_device_pointer_registration(domain, fdo.address())
-                    == Some(fdo)
+            && self.owner.is_none_or(|device| {
+                io_manager_mut().hosted_device_pointer_registration(domain, device.address())
+                    == Some(device)
             })
             && self.pin.as_ref().is_none_or(|pin| {
                 !hosted_device_allocations::temporary_pool_pin_uncertain(pin)
@@ -133,16 +126,13 @@ pub(super) enum DxgQueryOutputGuard {
 
 impl DxgQueryOutputGuard {
     pub(super) unsafe fn capture(instance: usize, inst: DriverInstance, domain: HostedDomainIdentity,
-        address: u64, bytes: u64, fdo_allocation:
-            nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-        fdo: HostedDevicePointerRegistration) -> Result<Self, i32>
+        address: u64, bytes: u64) -> Result<Self, i32>
     {
         if bytes == 0 { return Err(STATUS_INVALID_PARAMETER); }
         if let Some(exec) = provider_stack_exec(instance, inst, address, bytes) {
             return Ok(Self::Stack { instance, address, bytes, exec, domain });
         }
-        Ok(Self::Pool(StartOutputGuard::capture(inst, domain, address, bytes,
-            fdo_allocation, fdo)?))
+        Ok(Self::Pool(StartOutputGuard::capture(inst, domain, address, bytes)?))
     }
 
     pub(super) unsafe fn write_bytes(&self, instance_index: usize, inst: DriverInstance,

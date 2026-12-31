@@ -19,10 +19,8 @@ pub(super) unsafe fn query(
 ) -> Result<u64, i32> {
     let alias_index = vidpn::admit_callback_alias(provider_inst, record,
         dependent_inst, provider_context)?;
-    let alias = &pdo_aliases_mut()[alias_index];
     let hold = |address, bytes| DxgQueryOutputGuard::capture(record.provider_instance,
-        provider_inst, record.provider_domain, address, bytes,
-        alias.provider_fdo_allocation, alias.provider_fdo);
+        provider_inst, record.provider_domain, address, bytes);
     let source = |address, bytes| hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, address, bytes).ok_or(STATUS_INVALID_PARAMETER);
 

@@ -74,8 +74,6 @@ struct DxgPdoAlias {
     authority: Option<DxgPdoAliasAuthority>,
     context: u64,
     context_allocation: Option<nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity>,
-    provider_fdo_allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-    provider_fdo: HostedDevicePointerRegistration,
     start_sources_output: Option<StartOutputGuard>,
     start_children_output: Option<StartOutputGuard>,
     child_relations_output: Option<StartOutputGuard>,
@@ -615,7 +613,7 @@ pub(super) unsafe fn service_add_device_callback(
     let provider_pdo = hosted_add_device_rollback::active_pdo_registration(
         record.provider_instance, record.provider_domain, provider_pdo_address)
         .ok_or(STATUS_INVALID_PARAMETER)?;
-    let (_, output_allocation, provider_fdo) = hosted_add_device_rollback::active_created_output(
+    let (_, output_allocation, _) = hosted_add_device_rollback::active_created_output(
         record.provider_instance, record.provider_domain, provider_pdo,
         provider_context_out).ok_or(STATUS_INVALID_PARAMETER)?;
     let owner = hosted_provider_object_owner_for_pair(
@@ -653,8 +651,6 @@ pub(super) unsafe fn service_add_device_callback(
             authority: None,
             context: 0,
             context_allocation: None,
-            provider_fdo_allocation: output_allocation,
-            provider_fdo,
             start_sources_output: None,
             start_children_output: None,
             child_relations_output: None,
@@ -804,8 +800,7 @@ pub(super) unsafe fn service_query_child_relations_callback(
     let provider_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_relations, layout.bytes()).ok_or(STATUS_INVALID_PARAMETER)?;
     let guard = StartOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_relations, layout.bytes(), alias.provider_fdo_allocation,
-        alias.provider_fdo)?;
+        provider_relations, layout.bytes())?;
     copy_bytes(marshal_window.exec_base, provider_exec, layout.bytes());
     pdo_aliases_mut()[alias_index].child_relations_output = Some(guard);
     pdo_aliases_mut()[alias_index].blocked = true;
@@ -966,8 +961,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
         stack_exec(input_address, input_len as u64).ok_or(STATUS_INVALID_PARAMETER)?
     } else { 0 };
     let output_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
-        record.provider_domain, output_address, output_len as u64,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
+        record.provider_domain, output_address, output_len as u64)?;
     let output_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, output_address, output_len as u64)
         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -1000,8 +994,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
         nested_offset.checked_add(nested_len).ok_or(STATUS_INVALID_PARAMETER)?, 0)?;
     let nested_guard = if nested_len != 0 {
         Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
-            record.provider_domain, nested_address, nested_len,
-            alias.provider_fdo_allocation, alias.provider_fdo)?)
+            record.provider_domain, nested_address, nested_len)?)
     } else { None };
     copy_bytes(marshal_window.exec_base, query_exec, 0x28);
     if input_len != 0 {
@@ -1384,10 +1377,10 @@ pub(super) unsafe fn service_start_device_callback(
             && row.provider_publication_cookie == record.provider_publication_cookie
     })).ok_or(STATUS_DEVICE_NOT_READY)?;
     let source_output = StartOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_sources_out, 4, alias.provider_fdo_allocation, alias.provider_fdo)
+        provider_sources_out, 4)
         .map_err(|status| reject(b"start-sources-owner", status))?;
     let child_output = StartOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_children_out, 4, alias.provider_fdo_allocation, alias.provider_fdo)
+        provider_children_out, 4)
         .map_err(|status| reject(b"start-children-owner", status))?;
 
     let count = table.callbacks().count();

@@ -63,8 +63,8 @@ pub static mut MEMORY: [[u8; 0x1000]; 3] = [[0; 0x1000]; 3];
 pub fn exec_base(area: usize) -> u64 { unsafe { &raw mut MEMORY[area] as u64 } }
 pub type HostedDomainIdentity = u32;
 pub type HostedDevicePointerRegistration = Fdo;
-#[derive(Clone, Copy, PartialEq)] pub struct Fdo;
-impl Fdo { pub fn address(self) -> u64 { 0 } }
+#[derive(Clone, Copy, PartialEq)] pub struct Fdo { pub generation: u64 }
+impl Fdo { pub fn address(self) -> u64 { POOL } }
 #[derive(Clone, Copy)] pub struct DriverInstance { pub exec_stack_va: u64 }
 pub fn instance_domain_identity(_: DriverInstance) -> Option<u32> { Some(9) }
 pub fn translate_component_range(address: u64, bytes: u64, base: u64, len: u64, exec: u64) -> Option<u64> {
@@ -74,6 +74,8 @@ thread_local! {
     /// Where root maps the worker's stack, while the worker exists.
     pub static WORKER: Cell<Option<u64>> = const { Cell::new(None) };
     pub static PINS: Cell<i32> = const { Cell::new(0) };
+    /// The device object that the pool allocation is, if it is one.
+    pub static DEVICE: Cell<Option<Fdo>> = const { Cell::new(None) };
 }
 pub fn hosted_worker_stack_exec_va(instance: usize, address: u64, bytes: u64) -> Option<u64> {
     if instance != 26 { return None; }
@@ -104,6 +106,8 @@ pub mod hosted_device_allocations {
         translate_component_range(address, bytes, POOL, 0x1000, 1).map(|_| Allocation { component_address: POOL }).ok_or(Status)
     }
     pub unsafe fn pin_temporary_pool_range(_: DriverInstance, _: u64, _: u64) -> Result<TemporaryPoolPin, Status> {
+        // The memory of a device object belongs to the device.
+        if DEVICE.get().is_some() { return Err(Status); }
         PINS.set(PINS.get() + 1); Ok(TemporaryPoolPin)
     }
     pub unsafe fn release_temporary_pool_pin(_: &mut TemporaryPoolPin) -> Result<(), Status> { PINS.set(PINS.get() - 1); Ok(()) }
@@ -115,7 +119,9 @@ pub mod hosted_device_allocations {
     }
 }
 pub struct Manager; impl Manager {
-    pub fn hosted_device_pointer_registration(&self, _: u32, _: u64) -> Option<Fdo> { None }
+    pub fn hosted_device_pointer_registration(&self, _: u32, address: u64) -> Option<Fdo> {
+        DEVICE.get().filter(|_| address == POOL)
+    }
 }
 pub fn io_manager_mut() -> Manager { Manager }
 
@@ -125,7 +131,7 @@ pub unsafe fn provider_callback_marshal_window(window: HostedProviderMarshalWind
     if bytes <= window.capacity { Ok((bytes, bytes)) } else { Err(-4) }
 }
 pub struct Alias {
-    pub provider_fdo_allocation: Allocation, pub provider_fdo: Fdo, pub blocked: bool,
+    pub blocked: bool,
     pub query_output: Option<module::DxgQueryOutputGuard>, pub query_nested: Option<module::DxgQueryOutputGuard>,
 }
 static mut ALIASES: Vec<Alias> = Vec::new();
@@ -156,8 +162,7 @@ fn a_descriptor_reaches_the_caller_on_any_of_its_stacks() { unsafe {
     let inst = DriverInstance { exec_stack_va: exec_base(0) };
     let record = HostedProviderCallbackRecord { provider_instance: 26, provider_domain: 9 };
     WORKER.set(Some(exec_base(2)));
-    *pdo_aliases_mut() = vec![Alias { provider_fdo_allocation: Allocation { component_address: 1 }, provider_fdo: Fdo,
-        blocked: false, query_output: None, query_nested: None }];
+    *pdo_aliases_mut() = vec![Alias { blocked: false, query_output: None, query_nested: None }];
     let exec = |address| hosted_driver_component_object_exec_va(26, inst, address, 1).unwrap();
     let mut room = [0u8; 256];
     let window = HostedProviderMarshalWindow { exec_base: room.as_mut_ptr() as u64, component_base: WINDOW, capacity: 256 };
@@ -187,19 +192,23 @@ fn a_descriptor_reaches_the_caller_on_any_of_its_stacks() { unsafe {
         assert_eq!(ask(request, buffer, 0x77, Ok(0xc01d_0001)), (Ok(0xc01d_0001), b"old!".to_vec()));
         assert!(!pdo_aliases_mut()[0].blocked);
     }
+    // dxgkrnl keeps the EDID in the extension of the child's own device object.
+    DEVICE.set(Some(Fdo { generation: 2 }));
+    assert_eq!(ask(worker, POOL + 0x20, 0x77, Ok(0)), (Ok(0), b"EDID".to_vec()));
+    DEVICE.set(None);
     assert_eq!(PINS.get(), 0);
     assert_eq!(ask(main, main, 0x77, Ok(0)).0.is_err(), true, "the buffer lies in the request");
     assert_eq!(ask(main, main + 0x40, 0x78, Ok(0)).0, Err(-5), "no such adapter");
 
     // The thread must still be the same one when the answer comes.
-    let guard = module::DxgQueryOutputGuard::capture(26, inst, 9, worker, 4, Allocation { component_address: 1 }, Fdo).ok().unwrap();
+    let guard = module::DxgQueryOutputGuard::capture(26, inst, 9, worker, 4).ok().unwrap();
     assert!(guard.live(inst, 9) && !guard.live(inst, 8));
     assert!(guard.write_bytes(25, inst, 9, b"EDID").is_err());
     WORKER.set(Some(exec_base(1)));
     assert!(!guard.live(inst, 9) && guard.write_bytes(26, inst, 9, b"EDID").is_err());
     WORKER.set(None);
     assert!(!guard.live(inst, 9));
-    assert!(module::DxgQueryOutputGuard::capture(26, inst, 9, worker, 4, Allocation { component_address: 1 }, Fdo).is_err());
+    assert!(module::DxgQueryOutputGuard::capture(26, inst, 9, worker, 4).is_err());
 
     // A miniport that never came back keeps the adapter.
     WORKER.set(Some(exec_base(2)));

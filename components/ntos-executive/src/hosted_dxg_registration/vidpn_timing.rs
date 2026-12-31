@@ -24,12 +24,10 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
 ) -> Result<u64, i32> {
     let alias_index = admit_callback_alias(provider_inst, record,
         dependent_inst, provider_context)?;
-    let alias = &pdo_aliases_mut()[alias_index];
 
     let request_len = DxgSetTimingsRequest::BYTES as u64;
     let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
-        record.provider_domain, provider_request, request_len,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
+        record.provider_domain, provider_request, request_len)?;
     let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, request_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(
@@ -39,8 +37,7 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
         .ok_or(STATUS_INVALID_PARAMETER)?;
     provider_callback_marshal_window(marshal_window, used, 0)?;
     let results_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
-        record.provider_domain, request.results(), 4,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
+        record.provider_domain, request.results(), 4)?;
     let results_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, request.results(), 4).ok_or(STATUS_INVALID_PARAMETER)?;
     let (paths_guard, paths_exec) = if request.path_count() == 0 {
@@ -48,15 +45,13 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
     } else {
         let bytes = request.path_bytes() as u64;
         (Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
-            record.provider_domain, request.paths(), bytes,
-            alias.provider_fdo_allocation, alias.provider_fdo)?),
+            record.provider_domain, request.paths(), bytes)?),
         hosted_driver_component_object_exec_va(record.provider_instance,
             provider_inst, request.paths(), bytes).ok_or(STATUS_INVALID_PARAMETER)?)
     };
     let vidpn_guard = if request.vidpn() == 0 { None } else {
         Some(StartOutputGuard::capture(provider_inst,
-            record.provider_domain, request.vidpn(), 8,
-            alias.provider_fdo_allocation, alias.provider_fdo)?)
+            record.provider_domain, request.vidpn(), 8)?)
     };
     copy_bytes(marshal_window.exec_base, request_exec, request_len);
     copy_bytes(marshal_window.exec_base + RESULTS_OFFSET, results_exec, 4);
