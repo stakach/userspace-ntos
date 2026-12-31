@@ -6,7 +6,7 @@ use crate::working_set::STATUS_INVALID_PARAMETER;
 /// Select the lowest recorded client-frame or pagefile address in `[base, end)` for `pi`.
 ///
 /// Bounds must be page aligned and ordered; an empty aligned range has no candidate. This
-/// allocates nothing and scans records, not virtual pages. It intentionally includes non-owning
+/// allocates nothing and looks at no more pages than there are records. It intentionally includes non-owning
 /// mappings, reclaiming/retiring rows and foreign lifetime generations: none is absent backing.
 /// The caller must revalidate exact ownership, access, locks and retirement state before effects,
 /// and enumerate again after callbacks. The returned address is not a retained snapshot or grant.
@@ -23,14 +23,11 @@ pub fn next_private_page_in_range(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let resident = frames
-        .records()
-        .filter(|record| record.pi == pi)
-        .map(|record| record.page);
-    Ok(resident
-        .chain(pagefile.pages_for_owner(pi))
+    let paged = pagefile
+        .pages_for_owner(pi)
         .filter(|page| *page >= base && *page < end)
-        .min())
+        .min();
+    Ok(frames.first_page_in_range(pi, base, paged.unwrap_or(end)).or(paged))
 }
 
 #[cfg(test)]

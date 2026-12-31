@@ -3,7 +3,7 @@
 use super::loop_flow::*;
 use super::loop_receive::receive;
 use super::*;
-use crate::turn_phase_census::{enter, TurnPhase};
+use crate::turn_phase_census::{enter, enter_for, TurnPhase};
 use crate::executor::local;
 
 /// What the syscall prelude establishes for the routes and the tail: the caller's resume
@@ -1097,7 +1097,7 @@ unsafe fn syscall_with_start_driver_transfer(
     };
     if let Some(route) = nt_syscall_abi::NativeIngressRoute::select(
         lp.msg.m0, native_call_transport, table_entry.is_some()) {
-        enter(TurnPhase::NativeService);
+        enter_for(TurnPhase::NativeService, lp.msg.m0);
         loop_syscall_nt::syscall_nt_route(lp, ev, &call, &mut sc, route)?;
     } else if lp.msg.m0 >= win32k_subsystem::WIN32K_SERVICE_BASE
         && (hosted_non_native_top_level_badge(&nt_handler, lp.msg.badge)
@@ -1106,7 +1106,7 @@ unsafe fn syscall_with_start_driver_transfer(
                     role != nt_exe_image::HostedProcessRole::NativeSession
                 })))
     {
-        enter(TurnPhase::Win32kService);
+        enter_for(TurnPhase::Win32kService, lp.msg.m0);
         loop_syscall_win32k::syscall_win32k_route(lp, ev, &call, &mut sc)?;
     } else {
         // SSNs absent from the registered native table are complete dispatcher decisions:
