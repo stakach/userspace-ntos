@@ -64,3 +64,14 @@ fn netkvm_finds_every_call() {
         NdisTerminateWrapper NdisUnchainBufferAtFront NdisWaitEvent",
     ), [""; 0]);
 }
+
+#[test]
+fn smsc95xx_finds_every_call() {
+    assert_eq!(missing(
+        "NdisAllocateIoWorkItem NdisAllocateNetBufferAndNetBufferList NdisAllocateNetBufferListPool
+        NdisFreeIoWorkItem NdisFreeNetBufferList NdisFreeNetBufferListPool
+        NdisMDeregisterMiniportDriver NdisMGetDeviceProperty NdisMIndicateReceiveNetBufferLists
+        NdisMIndicateStatusEx NdisMRegisterMiniportDriver NdisMSendNetBufferListsComplete
+        NdisMSetMiniportAttributes NdisMSleep NdisQueueIoWorkItem",
+    ), [""; 0]);
+}
