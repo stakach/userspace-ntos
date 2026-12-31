@@ -218,7 +218,7 @@ pub(super) unsafe fn prepare(
                     let dependent_exec = component_to_exec_va_for_instance(dependent_instance,
                         dependent_inst, args[1], kind.object_bytes() as u64)
                         .ok_or(STATUS_INVALID_PARAMETER)?;
-                    let provider_exec = component_to_exec_va_for_instance(provider_instance,
+                    let provider_exec = hosted_driver_component_object_exec_va(provider_instance,
                         provider_inst, object.provider_pointer, kind.object_bytes() as u64)
                         .ok_or(STATUS_INVALID_PARAMETER)?;
                     add_mode_copy = Some((provider_exec, dependent_exec,
@@ -336,7 +336,7 @@ unsafe fn project_object(
         dependent_pointer: None, dependent_allocation: None,
         pending, references: 1, provider_consumed: false });
     let index = held.mode_objects.len() - 1;
-    let provider_exec = component_to_exec_va_for_instance(provider_instance,
+    let provider_exec = hosted_driver_component_object_exec_va(provider_instance,
         provider_inst, provider_pointer, bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let dependent_pointer = hosted_instance_pool_alloc(dependent_inst, bytes)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;

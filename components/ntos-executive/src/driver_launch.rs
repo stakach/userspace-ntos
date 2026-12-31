@@ -16011,8 +16011,9 @@ unsafe fn complete_hosted_irp_with_owner(irp: u64, boost: u8) -> HostedIrpComple
         // the current IRP field, rather than the request's original buffer, is authoritative.
         // The buffer the driver actually filled is the live SystemBuffer. NPFS may replace the
         // original buffered-I/O allocation while completing a queued read.
-        let sysbuf = read_unaligned((irp + 0x18) as *const u64);
         let irp_flags = read_unaligned((irp + 0x10) as *const u32);
+        let sysbuf = nt_io_manager::irp_request_flags::system_buffer_of(
+            irp_flags, read_unaligned((irp + 0x18) as *const u64));
         let scsi_capture_valid = target.scsi_route.is_none_or(|route| {
             hosted_scsi_srb_provider::capture_completion(
                 route, IrpId(canonical_irp_id), target.data,
@@ -17597,6 +17598,12 @@ fn hosted_driver_runtime_for_worker_component_range(
     }
 }
 
+/// An address on the stack of one of the driver's own threads, as root maps it.
+fn hosted_worker_stack_exec_va(instance: usize, component_va: u64, bytes: u64) -> Option<u64> {
+    hosted_driver_runtime_for_worker_component_range(instance, component_va, bytes)
+        .and_then(|runtime| hosted_worker_stack_or_scratch_to_exec_va(runtime, component_va, bytes))
+}
+
 fn hosted_driver_wait_array_exec_va(
     instance: usize,
     inst: DriverInstance,
@@ -17637,12 +17644,8 @@ fn hosted_driver_component_object_exec_va(
     component_object: u64,
     bytes: u64,
 ) -> Option<u64> {
-    component_to_exec_va_for_instance(instance, inst, component_object, bytes).or_else(|| {
-        hosted_driver_runtime_for_worker_component_range(instance, component_object, bytes)
-            .and_then(|runtime| {
-                hosted_worker_stack_or_scratch_to_exec_va(runtime, component_object, bytes)
-            })
-    })
+    component_to_exec_va_for_instance(instance, inst, component_object, bytes)
+        .or_else(|| hosted_worker_stack_exec_va(instance, component_object, bytes))
 }
 
 pub(crate) enum HostedDriverWaitServiceResult {
@@ -37691,6 +37694,10 @@ unsafe fn service_hosted_provider_callback_service(
                             hosted_dxg_registration::service_destroy_context_callback(
                                 dispatch, provider_inst, record, dependent_inst,
                                 exec_code_va, arg0),
+                        Some(nt_hosted_runtime::DxgDdiSignature::QueryDeviceDescriptor) =>
+                            hosted_dxg_registration::service_query_device_descriptor_callback(
+                                dispatch, marshal_window, provider_inst, record,
+                                dependent_inst, exec_code_va, arg0, arg1, arg2),
                         Some(nt_hosted_runtime::DxgDdiSignature::GetNodeMetadata) =>
                             hosted_dxg_registration::service_get_node_metadata_callback(
                                 dispatch, marshal_window, provider_inst, record,

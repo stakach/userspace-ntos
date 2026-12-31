@@ -66,8 +66,6 @@ pub(crate) unsafe fn create(
     let authority = alias.authority.ok_or(STATUS_INVALID_PARAMETER)?;
     let device_key = alias.devices[device_index].key.ok_or(STATUS_INVALID_PARAMETER)?;
     let device_guard = alias.devices[device_index].kmd_guard.as_ref().unwrap();
-    let provider_fdo_allocation = alias.provider_fdo_allocation;
-    let provider_fdo = alias.provider_fdo;
     if instance_domain_identity(provider_inst) != Some(record.provider_domain)
         || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
         || hosted_device_allocations::capture_allocation(dependent_inst, alias.context).ok()
@@ -82,9 +80,9 @@ pub(crate) unsafe fn create(
         || !device_guard.live(dependent_inst, record.dependent_domain)
     { return Err(STATUS_INVALID_PARAMETER); }
     provider_callback_marshal_window(marshal_window, 0x48, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_request, 0x48, provider_fdo_allocation, provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+        provider_request, 0x48)?;
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, 0x48).ok_or(STATUS_INVALID_PARAMETER)?;
     if !request_guard.live(provider_inst, record.provider_domain) {
         return Err(STATUS_INVALID_PARAMETER);
@@ -98,7 +96,7 @@ pub(crate) unsafe fn create(
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     let runtime_guard = if layout.runtime_context() != 0 {
         Some(StartOutputGuard::capture(provider_inst, record.provider_domain,
-            layout.runtime_context(), 1, provider_fdo_allocation, provider_fdo)?)
+            layout.runtime_context(), 1)?)
     } else { None };
     let mut original = [0u8; 0x48];
     original.copy_from_slice(request);
@@ -145,7 +143,7 @@ pub(crate) unsafe fn create(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let kmd_guard = match StartOutputGuard::capture(dependent_inst, record.dependent_domain,
-        kmd_context, 1, provider_fdo_allocation, provider_fdo) {
+        kmd_context, 1) {
         Ok(guard) => guard,
         Err(status) => {
             pdo_aliases_mut()[alias_index].devices[device_index].contexts[context_index]

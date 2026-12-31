@@ -18,13 +18,11 @@ pub(in crate::driver_launch) unsafe fn service_visibility_callback(
 ) -> Result<u64, i32> {
     let alias_index = admit_callback_alias(provider_inst, record,
         dependent_inst, provider_context)?;
-    let alias = &pdo_aliases_mut()[alias_index];
     let request_len = DxgSourceVisibilityRequest::BYTES as u64;
     provider_callback_marshal_window(marshal_window, request_len, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst,
-        record.provider_domain, provider_request, request_len,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
+        record.provider_domain, provider_request, request_len)?;
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, request_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(
         request_exec as *const u8, DxgSourceVisibilityRequest::BYTES);

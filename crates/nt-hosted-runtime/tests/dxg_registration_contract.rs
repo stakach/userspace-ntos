@@ -391,6 +391,27 @@ fn driver_entry_bootstrap_object_uses_exact_live_pool_generation() {
     assert!(DxgSourceDriverObject::admit(0, 0x1000, 91, 0).is_none());
 }
 
+/// #1447: a monitor's EDID comes through this call.
+#[test]
+fn a_descriptor_request_names_a_buffer_that_fits_behind_it() {
+    use nt_hosted_runtime::DxgDeviceDescriptorRequest as Request;
+    assert_eq!(DxgDdiSignature::for_offset(0x11007, 0x50),
+        Some(DxgDdiSignature::QueryDeviceDescriptor));
+    assert_eq!(DxgDdiSignature::QueryDeviceDescriptor.argument_count(), 3);
+    let request = |offset: u32, length: u32, buffer: u64| {
+        let mut bytes = [0u8; Request::BYTES];
+        bytes[..4].copy_from_slice(&offset.to_le_bytes());
+        bytes[4..8].copy_from_slice(&length.to_le_bytes());
+        bytes[8..].copy_from_slice(&buffer.to_le_bytes());
+        bytes
+    };
+    assert_eq!(Request::parse(&request(128, 128, 0x5000), 144).unwrap().buffer(), (0x5000, 128));
+    assert!(Request::parse(&request(128, 128, 0x5000), 143).is_none(), "too long");
+    assert!(Request::parse(&request(0, 0, 0x5000), 144).is_none(), "no bytes");
+    assert!(Request::parse(&request(0, 128, 0), 144).is_none(), "no buffer");
+    assert!(Request::parse(&request(0, u32::MAX, 0x5000), 144).is_none());
+}
+
 #[test]
 fn pinned_libernt_lifecycle_callbacks_have_explicit_x64_signatures() {
     for version in [0x5022, 0x5023, 0x11007] {

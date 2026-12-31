@@ -220,6 +220,7 @@ pub enum DxgDdiSignature {
     StopDevice,
     RemoveDevice,
     QueryChildRelations,
+    QueryDeviceDescriptor,
     QueryAdapterInfo,
     GetStandardAllocationDriverData,
     CreateAllocation,
@@ -250,6 +251,7 @@ impl DxgDdiSignature {
             0x18 => Some(Self::StopDevice),
             0x20 => Some(Self::RemoveDevice),
             0x40 => Some(Self::QueryChildRelations),
+            0x50 => Some(Self::QueryDeviceDescriptor),
             0x88 => Some(Self::QueryAdapterInfo),
             0x90 => Some(Self::CreateDevice),
             0x98 => Some(Self::CreateAllocation),
@@ -275,7 +277,7 @@ impl DxgDdiSignature {
         match self {
             Self::AddDevice => 2,
             Self::StartDevice => 5,
-            Self::QueryChildRelations => 3,
+            Self::QueryChildRelations | Self::QueryDeviceDescriptor => 3,
             Self::GetNodeMetadata => 3,
             Self::QueryAdapterInfo => 2,
             Self::CreateDevice | Self::CreateContext | Self::CreateAllocation
@@ -291,6 +293,30 @@ impl DxgDdiSignature {
             Self::StopDevice | Self::RemoveDevice => 1,
         }
     }
+}
+
+/// The x64 DXGK_DEVICE_DESCRIPTOR of DxgkDdiQueryDeviceDescriptor: which part of a child's
+/// descriptor, such as its EDID, the miniport is to put in the caller's buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DxgDeviceDescriptorRequest {
+    length: u32,
+    buffer: u64,
+}
+
+impl DxgDeviceDescriptorRequest {
+    pub const BYTES: usize = 16;
+    /// The two numbers in front of the buffer's address.
+    pub const NUMBERS: usize = 8;
+
+    /// `None` without a buffer, or when it does not fit behind the request.
+    pub fn parse(bytes: &[u8; Self::BYTES], capacity: u64) -> Option<Self> {
+        let length = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let buffer = u64::from_le_bytes(bytes[8..].try_into().ok()?);
+        (length != 0 && buffer != 0 && Self::BYTES as u64 + u64::from(length) <= capacity)
+            .then_some(Self { length, buffer })
+    }
+
+    pub const fn buffer(self) -> (u64, u64) { (self.buffer, self.length as u64) }
 }
 
 /// Pinned LiberNT's x64 DXGKARG_ISSUPPORTEDVIDPN. The BOOLEAN at byte 8 is

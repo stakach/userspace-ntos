@@ -65,8 +65,6 @@ pub(super) unsafe fn create(
     let dependent_pdo = alias.dependent_alias.ok_or(STATUS_INVALID_PARAMETER)?;
     let context_allocation = alias.context_allocation.ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_pdo = alias.provider_pdo;
-    let provider_fdo_allocation = alias.provider_fdo_allocation;
-    let provider_fdo = alias.provider_fdo;
     if instance_domain_identity(provider_inst) != Some(record.provider_domain)
         || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
         || hosted_device_allocations::capture_allocation(dependent_inst, provider_context).ok()
@@ -86,9 +84,9 @@ pub(super) unsafe fn create(
         _ => return Err(STATUS_NOT_SUPPORTED),
     };
     provider_callback_marshal_window(marshal_window, expected, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_request, expected, provider_fdo_allocation, provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+        provider_request, expected)?;
+    let request_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_request, expected)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     if !request_guard.live(provider_inst, record.provider_domain) {
@@ -103,7 +101,7 @@ pub(super) unsafe fn create(
         return Err(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     let source_guard = StartOutputGuard::capture(provider_inst, record.provider_domain,
-        layout.dxg_process(), 1, provider_fdo_allocation, provider_fdo)?;
+        layout.dxg_process(), 1)?;
     let mut original = [0u8; 0x38];
     original[..expected as usize].copy_from_slice(request);
     copy_bytes(marshal_window.exec_base, request_exec, expected);
@@ -143,7 +141,7 @@ pub(super) unsafe fn create(
     let kmd_process = read_unaligned((marshal_window.exec_base + 8) as *const u64);
     let kmd_guard = if kmd_process != 0 {
         Some(StartOutputGuard::capture(dependent_inst, record.dependent_domain,
-            kmd_process, 1, provider_fdo_allocation, provider_fdo)?)
+            kmd_process, 1)?)
     } else { None };
     let kmd_generation = kmd_guard.as_ref()
         .map_or(0, |guard| guard.allocation.pool_generation);
