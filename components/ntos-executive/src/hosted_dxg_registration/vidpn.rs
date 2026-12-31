@@ -430,7 +430,7 @@ unsafe fn prepare_topology_method(
             if !DxgVidPnPathLayout::has_no_nested_data(path_bytes) {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let provider_exec = component_to_exec_va_for_instance(provider_instance,
+            let provider_exec = hosted_driver_component_object_exec_va(provider_instance,
                 provider_inst, held.paths[index].provider_path,
                 DxgVidPnPathLayout::BYTES as u64).ok_or(STATUS_INVALID_PARAMETER)?;
             add_path_copy = Some((provider_exec, dependent_exec));
@@ -498,7 +498,7 @@ unsafe fn project_path(
     let bytes = DxgVidPnPathLayout::BYTES as u64;
     let provider_allocation = hosted_device_allocations::capture_range_allocation(
         provider_inst, provider_path, bytes).map_err(|status| status.raw())?;
-    let provider_exec = component_to_exec_va_for_instance(provider_instance,
+    let provider_exec = hosted_driver_component_object_exec_va(provider_instance,
         provider_inst, provider_path, bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_bytes = core::slice::from_raw_parts(provider_exec as *const u8,
         DxgVidPnPathLayout::BYTES);
@@ -598,7 +598,7 @@ pub(super) unsafe fn project_vidpn_interface(
                 held.provider_vidpn == provider_vidpn && !held.nested_uncertain
             })
     }).ok_or(STATUS_INVALID_PARAMETER)?;
-    let table_exec = component_to_exec_va_for_instance(provider_instance,
+    let table_exec = hosted_driver_component_object_exec_va(provider_instance,
         provider_inst, table_address, kind.bytes() as u64)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let table_bytes = core::slice::from_raw_parts(table_exec as *const u8,
@@ -766,21 +766,18 @@ pub(in crate::driver_launch) unsafe fn service_enum_cofunc_callback(
 ) -> Result<u64, i32> {
     let alias_index = admit_callback_alias(provider_inst, record,
         dependent_inst, provider_context)?;
-    let alias = &pdo_aliases_mut()[alias_index];
 
     let request_len = DxgEnumVidPnRequest::BYTES as u64;
     provider_callback_marshal_window(marshal_window, request_len, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst,
-        record.provider_domain, provider_request, request_len,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
+        record.provider_domain, provider_request, request_len)?;
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, request_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(
         request_exec as *const u8, DxgEnumVidPnRequest::BYTES);
     let request = DxgEnumVidPnRequest::parse(request_bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let vidpn_guard = StartOutputGuard::capture(provider_inst,
-        record.provider_domain, request.vidpn(), 8,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
+        record.provider_domain, request.vidpn(), 8)?;
     copy_bytes(marshal_window.exec_base, request_exec, request_len);
     let mut expected = [0u8; DxgEnumVidPnRequest::BYTES];
     expected.copy_from_slice(core::slice::from_raw_parts(
@@ -847,14 +844,12 @@ pub(in crate::driver_launch) unsafe fn service_is_supported_callback(
 ) -> Result<u64, i32> {
     let alias_index = admit_callback_alias(provider_inst, record,
         dependent_inst, provider_context)?;
-    let alias = &pdo_aliases_mut()[alias_index];
 
     let request_len = DxgIsSupportedVidPnRequest::BYTES as u64;
     provider_callback_marshal_window(marshal_window, request_len, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst,
-        record.provider_domain, provider_request, request_len,
-        alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
+        record.provider_domain, provider_request, request_len)?;
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, request_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(
         request_exec as *const u8, DxgIsSupportedVidPnRequest::BYTES);
@@ -862,8 +857,7 @@ pub(in crate::driver_launch) unsafe fn service_is_supported_callback(
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let vidpn_guard = if request.vidpn() == 0 { None } else {
         Some(StartOutputGuard::capture(provider_inst,
-            record.provider_domain, request.vidpn(), 8,
-            alias.provider_fdo_allocation, alias.provider_fdo)?)
+            record.provider_domain, request.vidpn(), 8)?)
     };
     copy_bytes(marshal_window.exec_base, request_exec, request_len);
     pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight {

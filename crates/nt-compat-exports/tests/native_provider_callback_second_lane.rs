@@ -61,6 +61,11 @@ pub struct HostedProviderMarshalWindow(pub u64, pub u64, pub u64);
 impl HostedProviderMarshalWindow {
     pub fn new(component: u64, executive: u64, bytes: u64) -> Option<Self> { Some(Self(component, executive, bytes)) }
 }
+pub mod hosted_dxg_registration {
+    use super::*;
+    thread_local! { pub static IN_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    pub unsafe fn adapter_in_call(_: HostedProviderCallbackRecord) -> bool { IN_CALL.get() }
+}
 pub mod hosted_provider_export_lane {
     use super::*;
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum Caller { Library(usize) }
@@ -108,6 +113,15 @@ fn a_lane_that_is_not_ready_serves_no_call() {
         STATE.set(state);
         assert!(unsafe { module::target(RECORD, DRIVER) }.is_none());
     }
+}
+
+/// #1447: two threads of dxgkrnl ask the same miniport; the second has to try again.
+#[test]
+fn an_adapter_that_is_in_a_call_gets_no_second_one() {
+    hosted_dxg_registration::IN_CALL.set(true);
+    assert!(unsafe { module::target(RECORD, DRIVER) }.is_none());
+    hosted_dxg_registration::IN_CALL.set(false);
+    assert!(unsafe { module::target(RECORD, DRIVER) }.is_some());
 }
 
 #[test]

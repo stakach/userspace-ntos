@@ -25,12 +25,14 @@ unsafe fn state(record: HostedProviderCallbackRecord) -> Option<HostedProviderOb
 }
 
 /// The driver as the call has to see it, with the bank and the capabilities of the second lane,
-/// and that lane's marshal window. `None` when the lane has not started or is in use itself.
+/// and that lane's marshal window. `None` when the lane has not started or is in use itself, or
+/// when the call is for an adapter that is in one already.
 pub(super) unsafe fn target(
     record: HostedProviderCallbackRecord,
     driver: DriverInstance,
 ) -> Option<(DriverInstance, HostedProviderMarshalWindow)> {
     let owner = state(record)?;
+    if hosted_dxg_registration::adapter_in_call(record) { return None; }
     let lane = hosted_provider_export_lane::select(
         record.dependent_instance, Caller::Library(record.provider_instance), owner,
         record.provider_publication_cookie)?;
