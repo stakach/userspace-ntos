@@ -7,6 +7,8 @@ const GUARD: &str = include_str!(
     "../../../components/ntos-executive/src/hosted_dxg_registration/output_guard.rs");
 const DESCRIPTOR: &str = include_str!(
     "../../../components/ntos-executive/src/hosted_dxg_registration/device_descriptor.rs");
+const OPEN: &str = include_str!(
+    "../../../components/ntos-executive/src/hosted_dxg_registration/open_allocation.rs");
 const BRIDGE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_dxg_registration.rs");
 
@@ -14,15 +16,17 @@ const BRIDGE: &str =
 fn an_argument_may_be_on_the_stack_of_any_thread_of_the_library() {
     let module = format!(
         "use super::*;\npub mod output_guard {{\n{}\n}}\npub mod device_descriptor {{\n{}\n}}\n\
-         pub use output_guard::*;",
+         pub mod open_allocation {{\n{}\n}}\npub use output_guard::*;",
         GUARD.replace("pub(super)", "pub").replace("//!", "//"),
-        DESCRIPTOR.replace("pub(super)", "pub"));
+        DESCRIPTOR.replace("pub(super)", "pub"),
+        OPEN.replace("pub(in super::super)", "pub").replace("//!", "//"));
     let layouts = include_str!("../../nt-hosted-runtime/src/dxg_registration.rs");
     let item = |from: &str, end: &str| {
         let start = layouts.find(from).unwrap_or_else(|| panic!("{from}"));
         &layouts[start..start + layouts[start..].find(end).unwrap() + end.len()]
     };
-    let support = format!("{SUPPORT}\npub mod nt_hosted_runtime {{\n{}\n{}\n{}\n}}",
+    let support = format!("{SUPPORT}\npub mod nt_hosted_runtime {{\n{}\n{}\n{}\n{}\n}}",
+        include_str!("../../nt-hosted-runtime/src/dxg_open_allocation.rs").replace("//!", "//"),
         item("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct DxgDeviceDescriptorRequest", "\n}\n"),
         item("impl DxgDeviceDescriptorRequest", "\n}\n"),
         item("pub const fn dxg_query_output_regions_disjoint", "\n}\n"));
@@ -36,6 +40,7 @@ fn no_display_call_looks_at_the_main_stack_only() {
         ("allocation", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/allocation.rs")),
         ("context", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/device/context.rs")),
         ("device", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/device.rs")),
+        ("open", OPEN),
         ("process", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/process.rs")),
         ("recommendation", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/recommendation.rs")),
         ("vidpn", include_str!("../../../components/ntos-executive/src/hosted_dxg_registration/vidpn.rs")),
@@ -53,6 +58,8 @@ use std::cell::{Cell, RefCell};
 use std::ptr::{read_unaligned, write_unaligned};
 pub const STATUS_INVALID_PARAMETER: i32 = -1;
 pub const STATUS_DEVICE_NOT_READY: i32 = -2;
+pub const STATUS_NOT_SUPPORTED: i32 = -8;
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -9;
 pub const FSD_STACK_VADDR: u64 = 0x1_0000;
 pub const FSD_STACK_BYTES: u64 = 0x1000;
 pub const POOL: u64 = 0x5_0000;
@@ -133,6 +140,16 @@ pub unsafe fn provider_callback_marshal_window(window: HostedProviderMarshalWind
 pub struct Alias {
     pub blocked: bool,
     pub query_output: Option<module::DxgQueryOutputGuard>, pub query_nested: Option<module::DxgQueryOutputGuard>,
+    pub devices: Vec<device::DxgDeviceAlias>,
+}
+pub mod device {
+    #[derive(Default)]
+    pub struct DxgDeviceAlias { pub opened: Vec<u64>, pub held: Vec<super::module::DxgQueryOutputGuard> }
+    /// The adapter's one device is called 0x99.
+    pub unsafe fn admit(_: super::DriverInstance, _: super::HostedProviderCallbackRecord,
+        _: super::DriverInstance, handle: u64) -> Result<(usize, usize), i32> {
+        if handle == 0x99 && !super::pdo_aliases_mut()[0].blocked { Ok((0, 0)) } else { Err(-5) }
+    }
 }
 static mut ALIASES: Vec<Alias> = Vec::new();
 pub unsafe fn pdo_aliases_mut() -> &'static mut Vec<Alias> { &mut *(&raw mut ALIASES) }
@@ -162,7 +179,8 @@ fn a_descriptor_reaches_the_caller_on_any_of_its_stacks() { unsafe {
     let inst = DriverInstance { exec_stack_va: exec_base(0) };
     let record = HostedProviderCallbackRecord { provider_instance: 26, provider_domain: 9 };
     WORKER.set(Some(exec_base(2)));
-    *pdo_aliases_mut() = vec![Alias { blocked: false, query_output: None, query_nested: None }];
+    *pdo_aliases_mut() = vec![Alias { blocked: false, query_output: None, query_nested: None,
+        devices: vec![Default::default()] }];
     let exec = |address| hosted_driver_component_object_exec_va(26, inst, address, 1).unwrap();
     let mut room = [0u8; 256];
     let window = HostedProviderMarshalWindow { exec_base: room.as_mut_ptr() as u64, component_base: WINDOW, capacity: 256 };
@@ -214,5 +232,76 @@ fn a_descriptor_reaches_the_caller_on_any_of_its_stacks() { unsafe {
     WORKER.set(Some(exec_base(2)));
     assert_eq!(ask(worker, POOL + 0x20, 0x77, Err(-7)), (Err(-7), b"old!".to_vec()));
     assert!(pdo_aliases_mut()[0].blocked && PINS.get() == 1);
+    *pdo_aliases_mut() = Vec::new();
+    assert_eq!(PINS.get(), 0);
+    allocations_open_and_close(inst, record);
 } }
+
+unsafe fn allocations_open_and_close(inst: DriverInstance, record: HostedProviderCallbackRecord) {
+    *pdo_aliases_mut() = vec![Alias { blocked: false, query_output: None, query_nested: None,
+        devices: vec![Default::default()] }];
+    let exec = |address| hosted_driver_component_object_exec_va(26, inst, address, 1).unwrap();
+    let put = |address, value: u64| write_unaligned(exec(address) as *mut u64, value);
+    let get = |address| read_unaligned(exec(address) as *const u64);
+    let mut room = [0u64; 32];
+    let window = HostedProviderMarshalWindow { exec_base: room.as_mut_ptr() as u64, component_base: WINDOW, capacity: 256 };
+    let seen = move |at: u64| read_unaligned((window.exec_base + at - WINDOW) as *const u64);
+    let device = || &mut pdo_aliases_mut()[0].devices[0];
+    // The request is on a worker's stack, its array and private data are in the pool. The first
+    // allocation has private data, the second has none.
+    let (request, infos, resource, private) = (WORKER_STACK + 0x100, POOL + 0x100, POOL + 0x200, POOL + 0x300);
+    let ask = |answer: Result<u64, i32>, count: u64| {
+        for (at, value) in [(0, count), (8, infos), (0x10, resource), (0x18, 6 | 1 << 32),
+            (0x20, 0), (0x28, 0), (0x30, 0)] { put(request + at, value); }
+        for (at, value) in [(0, 0x51), (8, private), (0x10, 12), (0x18, 0), (0x20, 0x52), (0x28, 0),
+            (0x30, 0), (0x38, 0)] { put(infos + at, value); }
+        put(resource, 7); put(private, 8); put(private + 8, 9);
+        let mut miniport: HostedProviderCallbackDispatcher = Box::new(move |[device, args, _, _]| {
+            assert_eq!((device, args), (0x99, WINDOW));
+            assert_eq!((seen(args), seen(args + 0x18)), (2, 6 | 1 << 32), "count, size and flags");
+            let (array, resource) = (seen(args + 8), seen(args + 0x10));
+            assert_eq!((seen(resource) & 0xffff_ffff_ffff, seen(array), seen(array + 0x20)), (7, 0x51, 0x52));
+            assert_eq!((seen(seen(array + 8)), seen(array + 0x28)), (8, 0));
+            let put = |at: u64, value: u64| write_unaligned((window.exec_base + at - WINDOW) as *mut u64, value);
+            put(array + 0x18, 0xa1); put(array + 0x38, 0xa2); put(seen(array + 8), 80);
+            answer
+        });
+        module::open_allocation::open(&mut miniport, window, inst, record, inst, 0, 0x99, request)
+    };
+    let shut = |handles: &[u64], answer: Result<u64, i32>| {
+        for (index, handle) in handles.iter().enumerate() { put(POOL + 0x400 + index as u64 * 8, *handle); }
+        put(request, handles.len() as u64); put(request + 8, POOL + 0x400);
+        let handles = handles.to_vec();
+        let mut miniport: HostedProviderCallbackDispatcher = Box::new(move |[device, args, _, _]| {
+            assert_eq!((device, seen(args)), (0x99, handles.len() as u64));
+            for (index, handle) in handles.iter().enumerate() {
+                assert_eq!(seen(seen(args + 8) + index as u64 * 8), *handle);
+            }
+            answer
+        });
+        module::open_allocation::close(&mut miniport, window, inst, record, inst, 0, 0x99, request)
+    };
+
+    assert_eq!(ask(Ok(0xc000_009a), 2), Ok(0xc000_009a));
+    assert_eq!((get(infos + 0x18), get(private), device().opened.len()), (0, 8, 0), "nothing was opened");
+    assert_eq!(ask(Ok(0), 2), Ok(0));
+    assert_eq!((get(infos + 0x18), get(infos + 0x38)), (0xa1, 0xa2));
+    assert_eq!((get(infos), get(infos + 8), get(private), get(private + 8)), (0x51, private, 80, 9));
+    assert_eq!((get(request + 8), get(request + 0x10)), (infos, resource), "the caller's addresses stay");
+    assert_eq!(device().opened, [0xa1, 0xa2]);
+
+    assert_eq!(shut(&[0xa1, 0xb0], Ok(0)), Err(STATUS_INVALID_PARAMETER), "a handle of nobody");
+    assert_eq!(shut(&[0xa1, 0xa1], Ok(0)), Err(STATUS_INVALID_PARAMETER), "the same one twice");
+    assert_eq!(shut(&[0xa1], Ok(0xc000_0001)), Ok(0xc000_0001));
+    assert_eq!(device().opened, [0xa1, 0xa2], "a refused close closes nothing");
+    assert_eq!(shut(&[0xa1], Ok(0)), Ok(0));
+    assert_eq!(device().opened, [0xa2]);
+    assert_eq!(shut(&[0xa1], Ok(0)), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(ask(Ok(0), 9), Err(STATUS_NOT_SUPPORTED), "more than the window holds");
+    assert_eq!((PINS.get(), device().held.len(), pdo_aliases_mut()[0].blocked), (0, 0, false));
+
+    // A miniport that never came back keeps the adapter, the memory and the handles.
+    assert_eq!(shut(&[0xa2], Err(-7)), Err(-7));
+    assert!(pdo_aliases_mut()[0].blocked && PINS.get() == 1 && device().opened == [0xa2]);
+}
 "#;

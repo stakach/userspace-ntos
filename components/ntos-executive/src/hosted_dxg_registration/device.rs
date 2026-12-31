@@ -15,6 +15,10 @@ pub(super) struct DxgDeviceAlias {
     retirement: Option<DxgDeviceCookieRetirement>,
     destroy_entered: bool,
     contexts: Vec<context::DxgContextAlias>,
+    /// The miniport's handles of the allocations that this device has open.
+    pub(super) opened: Vec<u64>,
+    /// The memory of dxgkrnl that an open or close in progress names.
+    pub(super) held: Vec<DxgQueryOutputGuard>,
 }
 
 impl DxgDeviceAlias {
@@ -100,7 +104,7 @@ pub(super) unsafe fn create(
     pdo_aliases_mut()[alias_index].devices.push(DxgDeviceAlias {
         request_guard: Some(request_guard), kmd_guard: None, key: None,
         free_route: None, retirement: None, destroy_entered: false,
-        contexts: Vec::new(),
+        contexts: Vec::new(), opened: Vec::new(), held: Vec::new(),
     });
     pdo_aliases_mut()[alias_index].blocked = true;
     let device_index = pdo_aliases_mut()[alias_index].devices.len() - 1;
@@ -170,51 +174,9 @@ pub(super) unsafe fn destroy(
     exec_code_va: u64,
     kmd_device: u64,
 ) -> Result<u64, i32> {
-    if kmd_device == 0 { return Err(STATUS_INVALID_PARAMETER); }
-    let owner = hosted_provider_object_owner_for_pair(
-        record.provider_instance, record.dependent_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
-    let (alias_index, device_index) = {
-        let mut match_row = None;
-        for (alias_index, alias) in pdo_aliases_mut().iter().enumerate() {
-            if alias.provider_instance != record.provider_instance
-                || alias.dependent_instance != record.dependent_instance
-                || alias.provider_domain != record.provider_domain
-                || alias.dependent_domain != record.dependent_domain
-                || alias.provider_publication_cookie != record.provider_publication_cookie
-                || !alias.start_succeeded || alias.blocked || alias.pointer_retired
-            { continue; }
-            let Some(authority) = alias.authority else { continue; };
-            for (device_index, device) in alias.devices.iter().enumerate() {
-                if device.destroy_entered || !device.contexts.is_empty() { continue; }
-                let Some(guard) = device.kmd_guard.as_ref() else { continue; };
-                if device.key.is_some_and(|key| key.matches_destroy(authority,
-                    kmd_device, guard.allocation.pool_generation)) {
-                    if match_row.replace((alias_index, device_index)).is_some() {
-                        return Err(STATUS_INVALID_PARAMETER);
-                    }
-                }
-            }
-        }
-        match_row.ok_or(STATUS_INVALID_PARAMETER)?
-    };
+    let (alias_index, device_index) = admit(provider_inst, record, dependent_inst, kmd_device)?;
     let alias = &pdo_aliases_mut()[alias_index];
-    let dependent_pdo = alias.dependent_alias.ok_or(STATUS_INVALID_PARAMETER)?;
-    let authority = alias.authority.ok_or(STATUS_INVALID_PARAMETER)?;
-    let context_allocation = alias.context_allocation.ok_or(STATUS_INVALID_PARAMETER)?;
-    if instance_domain_identity(provider_inst) != Some(record.provider_domain)
-        || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
-        || hosted_device_allocations::capture_allocation(dependent_inst, alias.context).ok()
-            != Some(context_allocation)
-        || io_manager_mut().hosted_device_pointer_registration(
-            record.provider_domain, alias.provider_pdo.address()) != Some(alias.provider_pdo)
-        || io_manager_mut().hosted_device_pointer_registration(
-            record.dependent_domain, dependent_pdo.address()) != Some(dependent_pdo)
-        || !authority.matches(owner, record.provider_publication_cookie,
-            alias.provider_pdo.device_id().raw(), alias.provider_pdo.address(),
-            alias.provider_pdo.generation(), dependent_pdo.address(), dependent_pdo.generation())
-        || !alias.devices[device_index].kmd_guard.as_ref().unwrap()
-            .live(dependent_inst, record.dependent_domain)
-    { return Err(STATUS_INVALID_PARAMETER); }
+    if !alias.devices[device_index].contexts.is_empty() { return Err(STATUS_INVALID_PARAMETER); }
     let route = hosted_ingress_sources::primary_route(record.dependent_instance)
         .ok_or(STATUS_DEVICE_NOT_READY)?;
     if route.identity().executor != dependent_inst.tcb
@@ -254,6 +216,62 @@ pub(super) unsafe fn destroy(
     pdo_aliases_mut()[alias_index].blocked = false;
     Ok(result)
     })
+}
+
+/// The adapter and the device that a call names by the miniport's own device handle, if both are
+/// live and no other call is in the adapter.
+pub(super) unsafe fn admit(
+    provider_inst: DriverInstance,
+    record: HostedProviderCallbackRecord,
+    dependent_inst: DriverInstance,
+    kmd_device: u64,
+) -> Result<(usize, usize), i32> {
+    if kmd_device == 0 { return Err(STATUS_INVALID_PARAMETER); }
+    let owner = hosted_provider_object_owner_for_pair(
+        record.provider_instance, record.dependent_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
+    let (alias_index, device_index) = {
+        let mut found = None;
+        for (alias_index, alias) in pdo_aliases_mut().iter().enumerate() {
+            if alias.provider_instance != record.provider_instance
+                || alias.dependent_instance != record.dependent_instance
+                || alias.provider_domain != record.provider_domain
+                || alias.dependent_domain != record.dependent_domain
+                || alias.provider_publication_cookie != record.provider_publication_cookie
+                || !alias.start_succeeded || alias.blocked || alias.pointer_retired
+            { continue; }
+            let Some(authority) = alias.authority else { continue; };
+            for (device_index, device) in alias.devices.iter().enumerate() {
+                let Some(guard) = device.kmd_guard.as_ref() else { continue; };
+                if !device.destroy_entered && device.key.is_some_and(|key|
+                    key.matches_destroy(authority, kmd_device,
+                        guard.allocation.pool_generation)) {
+                    if found.replace((alias_index, device_index)).is_some() {
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                }
+            }
+        }
+        found.ok_or(STATUS_INVALID_PARAMETER)?
+    };
+    let alias = &pdo_aliases_mut()[alias_index];
+    let dependent_pdo = alias.dependent_alias.ok_or(STATUS_INVALID_PARAMETER)?;
+    let context_allocation = alias.context_allocation.ok_or(STATUS_INVALID_PARAMETER)?;
+    let authority = alias.authority.ok_or(STATUS_INVALID_PARAMETER)?;
+    let device_guard = alias.devices[device_index].kmd_guard.as_ref().unwrap();
+    if instance_domain_identity(provider_inst) != Some(record.provider_domain)
+        || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
+        || hosted_device_allocations::capture_allocation(dependent_inst, alias.context).ok()
+            != Some(context_allocation)
+        || io_manager_mut().hosted_device_pointer_registration(
+            record.provider_domain, alias.provider_pdo.address()) != Some(alias.provider_pdo)
+        || io_manager_mut().hosted_device_pointer_registration(
+            record.dependent_domain, dependent_pdo.address()) != Some(dependent_pdo)
+        || !authority.matches(owner, record.provider_publication_cookie,
+            alias.provider_pdo.device_id().raw(), alias.provider_pdo.address(),
+            alias.provider_pdo.generation(), dependent_pdo.address(), dependent_pdo.generation())
+        || !device_guard.live(dependent_inst, record.dependent_domain)
+    { return Err(STATUS_INVALID_PARAMETER); }
+    Ok((alias_index, device_index))
 }
 
 pub(super) unsafe fn defer_cookie_free(

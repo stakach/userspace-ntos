@@ -35,6 +35,8 @@ mod process;
 mod node_metadata;
 #[path = "hosted_dxg_registration/device.rs"]
 mod device;
+#[path = "hosted_dxg_registration/open_allocation.rs"]
+pub(super) mod open_allocation;
 #[path = "hosted_dxg_registration/standard_allocation.rs"]
 mod standard_allocation;
 #[path = "hosted_dxg_registration/allocation.rs"]

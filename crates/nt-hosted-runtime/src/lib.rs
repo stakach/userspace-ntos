@@ -79,6 +79,7 @@ mod file_redrive;
 mod mounted_completion_pass;
 mod retained_system_fold_phase;
 mod driver_load_receipt;
+mod dxg_open_allocation;
 mod dxg_registration;
 mod ndis6_export_policy;
 pub use ndis6_export_policy::{Ndis6Argument, Ndis6Effect};
@@ -157,6 +158,9 @@ pub use contiguous_ram::{ContiguousRamCachePolicy, ContiguousRamError, Contiguou
 pub use caller_marshal::{
     classify_hosted_caller_arguments, hosted_wddm_bridge_send_ioctl_marshal_policy,
     HostedCallerArgument, HostedCallerMarshalError,
+};
+pub use dxg_open_allocation::{
+    DxgCloseAllocationRequest, DxgMarshalRoom, DxgOpenAllocationInfo, DxgOpenAllocationRequest,
 };
 pub use dxg_registration::{
     dxg_recommendation_settle_admitted,

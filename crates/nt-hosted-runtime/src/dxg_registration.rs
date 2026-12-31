@@ -225,6 +225,8 @@ pub enum DxgDdiSignature {
     GetStandardAllocationDriverData,
     CreateAllocation,
     DestroyAllocation,
+    OpenAllocation,
+    CloseAllocation,
     CreateDevice,
     DestroyDevice,
     CreateContext,
@@ -264,6 +266,8 @@ impl DxgDdiSignature {
             0x148 => Some(Self::SetVidPnSourceVisibility),
             0x168 => Some(Self::RecommendVidPnTopology),
             0x190 => Some(Self::DestroyDevice),
+            0x198 => Some(Self::OpenAllocation),
+            0x1a0 => Some(Self::CloseAllocation),
             0x1d0 => Some(Self::CreateContext),
             0x1d8 => Some(Self::DestroyContext),
             0x298 => Some(Self::GetNodeMetadata),
@@ -281,7 +285,7 @@ impl DxgDdiSignature {
             Self::GetNodeMetadata => 3,
             Self::QueryAdapterInfo => 2,
             Self::CreateDevice | Self::CreateContext | Self::CreateAllocation
-            | Self::DestroyAllocation
+            | Self::DestroyAllocation | Self::OpenAllocation | Self::CloseAllocation
             | Self::GetStandardAllocationDriverData => 2,
             Self::DestroyDevice | Self::DestroyContext => 1,
             Self::CreateProcess | Self::DestroyProcess => 2,

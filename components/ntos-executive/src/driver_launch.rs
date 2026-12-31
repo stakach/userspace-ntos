@@ -37677,6 +37677,14 @@ unsafe fn service_hosted_provider_callback_service(
                             hosted_dxg_registration::service_destroy_allocation_callback(
                                 dispatch, marshal_window, provider_inst, record,
                                 dependent_inst, exec_code_va, arg0, arg1),
+                        Some(nt_hosted_runtime::DxgDdiSignature::OpenAllocation) =>
+                            hosted_dxg_registration::open_allocation::open(
+                                dispatch, marshal_window, provider_inst, record,
+                                dependent_inst, exec_code_va, arg0, arg1),
+                        Some(nt_hosted_runtime::DxgDdiSignature::CloseAllocation) =>
+                            hosted_dxg_registration::open_allocation::close(
+                                dispatch, marshal_window, provider_inst, record,
+                                dependent_inst, exec_code_va, arg0, arg1),
                         Some(nt_hosted_runtime::DxgDdiSignature::CreateDevice) =>
                             hosted_dxg_registration::service_create_device_callback(
                                 dispatch, marshal_window, provider_inst, record,
