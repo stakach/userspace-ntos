@@ -33,15 +33,17 @@ impl ClientEnvironment {
         automatic_limit: USER_ADDRESS_LIMIT,
     };
 
-    /// A WOW64 process: whatever its 32-bit code reads is below 2 GB. The pages share the last
-    /// 2 MiB with KUSER_SHARED_DATA, above everything a 32-bit program asks for by address. The
-    /// windows of further threads end where these 2 MiB begin.
+    /// A WOW64 process: whatever its 32-bit code reads is below 2 GB. The pages are in the last
+    /// MiB before KUSER_SHARED_DATA's end, which CSRSS leaves alone when it chooses the address of
+    /// its shared section. Every client maps that section at CSRSS's own address, directly below.
+    /// The windows of further threads are below it, just above the 32-bit `ntdll`, where no system
+    /// DLL asks to be.
     const WOW64: Self = Self {
         main_teb: 0x7ffd_b000,
         peb: 0x7ffd_e000,
         nls_tables: 0x7ff5_0000,
         peb32: Some(0x7ffd_f000),
-        thread_windows: 0x7f60_0000,
+        thread_windows: 0x7cc0_0000,
         automatic_limit: 0x7fff_0000,
     };
 
@@ -70,12 +72,10 @@ impl ClientEnvironment {
         }
     }
 
-    /// The addresses, up to KUSER_SHARED_DATA, that the program itself cannot have.
-    pub(crate) const fn low_pages(self) -> Option<(u64, u64)> {
-        match self.peb32 {
-            Some(_) => Some((self.thread_windows, KUSER_VA - self.thread_windows)),
-            None => None,
-        }
+    /// The ranges below 2 GB, first and end address, that the program itself cannot have.
+    pub(crate) fn low_ranges(self) -> impl Iterator<Item = (u64, u64)> {
+        let windows = (self.thread_windows, self.thread_windows + ThreadWindow::ALL_BYTES);
+        self.peb32.map(|_| [windows, (self.nls_tables, KUSER_VA)]).into_iter().flatten()
     }
 
     pub(crate) const fn start_context(self) -> u64 {
@@ -108,7 +108,11 @@ const _: () = {
     assert!(NLS_CASE_FRAMES * 0x1000 <= NLS_TABLE_STRIDE);
     let wow64 = ClientEnvironment::WOW64;
     assert!(wow64.thread_windows % 0x20_0000 == 0);
-    assert!(wow64.thread_windows + ThreadWindow::ALL_BYTES == KUSER_VA & !0x1f_ffff);
+    // Room for CSRSS's shared section, whose size the registry sets.
+    const SHARED_SECTION_END: u64 = 0x7ff0_0000;
+    const SHARED_SECTION_ROOM: u64 = 40 << 20;
+    assert!(wow64.thread_windows + ThreadWindow::ALL_BYTES + SHARED_SECTION_ROOM <= SHARED_SECTION_END);
+    assert!(SHARED_SECTION_END <= wow64.nls_tables);
     assert!(wow64.nls_tables / 0x20_0000 == KUSER_VA / 0x20_0000);
     assert!(wow64.case_table() + NLS_TABLE_STRIDE <= wow64.ipc_buffer());
     assert!(wow64.ipc_buffer() + 0x1000 <= wow64.main_teb);

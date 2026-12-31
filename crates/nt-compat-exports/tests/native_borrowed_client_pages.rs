@@ -30,18 +30,19 @@ unsafe fn kuser_page_source(_: usize) -> u64 {
 }
 
 /// Stand-in for the addresses that processes are created with.
-struct ClientEnvironment(Option<(u64, u64)>);
+struct ClientEnvironment(&'static [(u64, u64)]);
 
 impl ClientEnvironment {
     unsafe fn of_process(pi: usize) -> Self {
-        Self((pi == WOW64).then_some((LOW_PAGES, KUSER_VA - LOW_PAGES)))
+        Self(if pi == WOW64 { &[WINDOWS, SYSTEM_PAGES] } else { &[] })
     }
-    fn low_pages(self) -> Option<(u64, u64)> {
-        self.0
+    fn low_ranges(self) -> impl Iterator<Item = (u64, u64)> {
+        self.0.iter().copied()
     }
 }
 
-const LOW_PAGES: u64 = 0x7f60_0000;
+const WINDOWS: (u64, u64) = (0x7cc0_0000, 0x7d40_0000);
+const SYSTEM_PAGES: (u64, u64) = (0x7ff5_0000, KUSER_VA);
 
 mod win32k_session_views {
     use nt_memory_manager::session_view_band::{ClientRegion, CommittedPage, SessionViewBand};
@@ -161,11 +162,14 @@ fn nothing_is_placed_over_a_borrowed_page() {
 fn a_wow64_process_places_nothing_among_its_system_pages() {
     world();
     unsafe {
-        let low = Some((LOW_PAGES, KUSER_VA));
-        assert_eq!(first_overlap(WOW64, LOW_PAGES, LOW_PAGES + 0x1000), low);
-        assert_eq!(first_overlap(WOW64, 0x1_0000, KUSER_VA), low);
-        assert_eq!(first_overlap(WOW64, 0x1_0000, LOW_PAGES), None);
-        assert_eq!(first_overlap(CONSOLE, LOW_PAGES, KUSER_VA), None, "a 64-bit process");
+        for range in [WINDOWS, SYSTEM_PAGES] {
+            assert_eq!(first_overlap(WOW64, range.0, range.0 + 0x1000), Some(range));
+            assert_eq!(first_overlap(WOW64, range.1 - 0x1000, range.1), Some(range));
+        }
+        assert_eq!(first_overlap(WOW64, 0x1_0000, KUSER_VA), Some(WINDOWS), "the lowest");
+        assert_eq!(first_overlap(WOW64, 0x1_0000, WINDOWS.0), None);
+        assert_eq!(first_overlap(WOW64, WINDOWS.1, SYSTEM_PAGES.0), None, "the section of CSRSS");
+        assert_eq!(first_overlap(CONSOLE, WINDOWS.0, KUSER_VA), None, "a 64-bit process");
     }
 }
 
