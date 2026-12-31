@@ -17,6 +17,9 @@ fn canonical_scsi_owner_fences_media_before_provider_entry() {
     assert!(capture < fence && fence < begin);
     assert!(NATIVE_BLOCK.contains("PossibleScsiEffect::from_legacy_srb"));
     assert!(NATIVE_BLOCK.contains("fence.before_effect"));
+    // btrfs.sys opens every disk by name (#1476). The commands an open causes come as SRBs.
+    assert!(NATIVE_BLOCK.contains(
+        "IoParameters::Create(_) | IoParameters::Cleanup | IoParameters::Close | IoParameters::Read(_)"));
 }
 
 #[test]

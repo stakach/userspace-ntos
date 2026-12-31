@@ -132,9 +132,9 @@ mod hosted_consumer_device_objects {
         domain: HostedDomainIdentity,
         _: FileId,
         device: DeviceId,
-        _: &[u16],
-        _: WdmDeviceObjectInit,
+        describe: impl FnOnce() -> Result<(Vec<u16>, WdmDeviceObjectInit), i32>,
     ) -> Result<DeviceOwner, i32> {
+        describe()?;
         let io = io_manager_mut();
         let reg = io
             .bind_hosted_device_pointer(domain, 0x6000, device)

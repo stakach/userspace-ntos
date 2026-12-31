@@ -35,34 +35,10 @@ struct Row {
     allocations: [Option<u64>; ALLOCATION_COUNT],
     device: Option<HostedDevicePointerRegistration>,
     device_owner: Option<DeviceOwner>,
-    related_top_owners: Vec<RelatedTopOwner>,
+    related_top_owners: Vec<DeviceOwner>,
     file: Option<HostedFileIdentity>,
     projection: Option<ConsumerFileProjection>,
     phase: Phase,
-}
-
-enum RelatedTopOwner {
-    Registered(HostedDevicePointerRegistration),
-    Projected(DeviceOwner),
-}
-
-impl RelatedTopOwner {
-    fn registration(&self) -> HostedDevicePointerRegistration {
-        match self {
-            Self::Registered(registration) => *registration,
-            Self::Projected(owner) => owner.registration(),
-        }
-    }
-
-    unsafe fn release(&mut self) -> Result<(), i32> {
-        match self {
-            Self::Registered(registration) => io_manager_mut()
-                .dereference_hosted_device_pointer(*registration)
-                .map(|_| ())
-                .map_err(|status| status.raw()),
-            Self::Projected(owner) => release_device(owner),
-        }
-    }
 }
 
 struct Metadata {
@@ -261,14 +237,16 @@ unsafe fn build(id: u64, metadata: &Metadata) -> Result<(), i32> {
         domain,
         file_id,
         device_id,
-        &metadata.driver_name,
-        WdmDeviceObjectInit {
-            device_object_address: 0, // The shared-device builder supplies the final provider VA.
-            flags: metadata.device_flags,
-            characteristics: metadata.device_characteristics,
-            device_type: metadata.device_type,
-            stack_size: metadata.device_stack_size,
-            ..Default::default()
+        || {
+            let init = WdmDeviceObjectInit {
+                device_object_address: 0, // The shared-device builder supplies the provider VA.
+                flags: metadata.device_flags,
+                characteristics: metadata.device_characteristics,
+                device_type: metadata.device_type,
+                stack_size: metadata.device_stack_size,
+                ..Default::default()
+            };
+            Ok((copy_units(&metadata.driver_name)?, init))
         },
     )?;
     let registration = owner.registration();
@@ -331,7 +309,7 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
         }
     }
     while let Some(owner) = row(id).related_top_owners.last_mut() {
-        owner.release()?;
+        release_device(owner)?;
         row(id).related_top_owners.pop();
     }
     if let Some(owner) = row(id).device_owner.as_mut() {
@@ -620,7 +598,7 @@ pub(super) unsafe fn related_top(
         if let Some(registration) = row(id)
             .related_top_owners
             .iter()
-            .map(RelatedTopOwner::registration)
+            .map(DeviceOwner::registration)
             .find(|registration| registration.device_id() == top)
         {
             return projection
@@ -634,29 +612,10 @@ pub(super) unsafe fn related_top(
             .related_top_owners
             .try_reserve(1)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let owner = if let Some(address) =
-            io_manager_mut().hosted_device_address_by_identity(domain, top)
-        {
-            let registration = io_manager_mut()
-                .hosted_device_pointer_registration(domain, address)
-                .ok_or(STATUS_INVALID_HANDLE)?;
-            io_manager_mut()
-                .reference_hosted_device_pointer(registration)
-                .map_err(|status| status.raw())?;
-            RelatedTopOwner::Registered(registration)
-        } else {
-            let (name, init) = related_top_metadata(top)?;
-            let (instance_index, _) =
-                instance_for_pump_channel(ch, reply_cap).ok_or(STATUS_ACCESS_DENIED)?;
-            RelatedTopOwner::Projected(acquire_device(
-                instance_index,
-                domain,
-                file,
-                top,
-                &name,
-                init,
-            )?)
-        };
+        let (instance_index, _) =
+            instance_for_pump_channel(ch, reply_cap).ok_or(STATUS_ACCESS_DENIED)?;
+        let owner =
+            acquire_device(instance_index, domain, file, top, || related_top_metadata(top))?;
         let registration = owner.registration();
         row(id).related_top_owners.push(owner);
         row(id)

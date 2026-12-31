@@ -44,7 +44,7 @@ fn confirmed_registry_retirement_retains_no_effect_refusals_without_panicking() 
     let status = real_pm_refusal_status();
     let mut fixture = format!("{SUPPORT}\nconst REAL_PM_REFUSAL:u32={status};\n#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n");
     for marker in ["pub(crate) struct RegistryPublicationDispatch {",
-        "struct Pending {", "unsafe fn pending_index(",
+        "fn same_job(", "struct Pending {", "unsafe fn pending_index(",
         "pub(crate) unsafe fn abort_driver_registry_publication(",
         "unsafe fn abort_pending_publication(",
         "pub(crate) unsafe fn retire_confirmed_dispatches("] {
@@ -122,8 +122,11 @@ unsafe fn release_target(target:u32){
         PENDING.push(pending(FOREIGN,202,22,102,0x89,152,false));
     }
 }
+fn job(route:Route,dispatch:u64,system_thread:bool)->RegistryPublicationDispatch{
+    RegistryPublicationDispatch{route,dispatch:nt_component_suspension::LaneDispatchIdentity(dispatch),system_thread}
+}
 fn pending(route:Route,dispatch:u64,caller:u64,id:u64,value:u64,target:u32,refuse:bool)->Option<Pending>{
-    Some(Pending{dispatch:RegistryPublicationDispatch{route,dispatch:nt_component_suspension::LaneDispatchIdentity(dispatch)},caller,
+    Some(Pending{dispatch:job(route,dispatch,false),caller,
         publication:RegistryKeyHandlePublication{identity:id,value,target:Some(target),refuse}})
 }
 unsafe fn reset(rows:Vec<Option<Pending>>){
@@ -135,6 +138,26 @@ unsafe fn remaining(index:usize)->Option<(u64,u32)>{
 "#;
 
 const CASES: &str = r#"
+/// Root ends the dispatch of a system thread with every reply (#1476), so the thread's next call,
+/// which publishes the handle or gives it up, comes from another dispatch.
+#[test]
+fn a_system_threads_next_call_finds_its_handle(){unsafe{
+    let mut row=pending(RETIRED,101,11,1,0x44,51,false);
+    row.as_mut().unwrap().dispatch=job(RETIRED,101,true);
+    reset(vec![row]);
+    for (stranger,caller) in [(job(FOREIGN,102,true),11),(job(RETIRED,102,true),12)] {
+        assert_eq!(pending_index(stranger,caller,0x44),Err(STATUS_INVALID_HANDLE));
+    }
+    assert_eq!(pending_index(job(RETIRED,102,true),11,0x48),Err(STATUS_INVALID_HANDLE));
+    assert_eq!(abort_driver_registry_publication(job(RETIRED,102,true),11,0x44),Ok(()));
+    assert_eq!(RELEASED.as_slice(),&[51]);
+}}
+#[test]
+fn another_job_of_a_worker_lane_does_not_find_it(){unsafe{
+    reset(vec![pending(RETIRED,101,11,1,0x44,51,false)]);
+    assert_eq!(pending_index(job(RETIRED,102,false),11,0x44),Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pending_index(job(RETIRED,101,false),11,0x44),Ok(0));
+}}
 #[test]
 fn refused_owner_does_not_panic_or_starve_another_exact_retired_row(){unsafe{
     reset(vec![
@@ -195,7 +218,7 @@ fn successful_exact_rows_retire_and_foreign_route_remains_untouched(){unsafe{
 #[test]
 fn canonical_abort_refusal_keeps_the_bound_owner_before_retirement_policy(){unsafe{
     reset(vec![pending(RETIRED,101,11,1,0x44,51,true)]);
-    let dispatch=RegistryPublicationDispatch{route:RETIRED,dispatch:nt_component_suspension::LaneDispatchIdentity(101)};
+    let dispatch=job(RETIRED,101,false);
     assert_eq!(abort_driver_registry_publication(dispatch,11,0x44),Err(REAL_PM_REFUSAL as i32));
     assert_eq!(ATTEMPTS.as_slice(),&[1]);
     assert_eq!(remaining(0),Some((1,51)));

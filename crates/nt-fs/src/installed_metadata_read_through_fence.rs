@@ -48,7 +48,7 @@ const SRB_CLASS_FLAGS: u32 = 0xF000_0000;
 /// What file systems ask a volume about its medium before they mount it. A driver that does not
 /// know one, such as a hard disk's for those of a CD, refuses it. Whatever the lengths, each only
 /// reports.
-const MOUNT_QUERIES: [u32; 14] = [
+const MOUNT_QUERIES: [u32; 15] = [
     0x0002_4000, // IOCTL_CDROM_READ_TOC
     0x0002_4038, // IOCTL_CDROM_GET_LAST_SESSION
     0x0002_404c, // IOCTL_CDROM_GET_DRIVE_GEOMETRY
@@ -57,6 +57,7 @@ const MOUNT_QUERIES: [u32; 14] = [
     0x0004_1010, // IOCTL_SCSI_GET_CAPABILITIES
     0x0007_0024, // IOCTL_DISK_IS_WRITABLE
     0x0007_0048, // IOCTL_DISK_GET_PARTITION_INFO_EX
+    0x0007_0050, // IOCTL_DISK_GET_DRIVE_LAYOUT_EX
     0x0007_4004, // IOCTL_DISK_GET_PARTITION_INFO
     0x0007_405c, // IOCTL_DISK_GET_LENGTH_INFO
     0x0007_4800, // IOCTL_DISK_CHECK_VERIFY
@@ -269,13 +270,13 @@ mod tests {
             (0x0002_4054, 4, 1364), (0x0002_4038, 0, 12), (0x0002_4000, 0, 804),
             (0x0002_404c, 0, 24), (0x0004_1010, 0, 32), (0x0007_4004, 0, 32),
             (0x0007_0048, 0, 144), (0x0007_405c, 0, 8), (0x0007_0024, 0, 0),
-            (0x002d_0c14, 0, 8),
+            (0x002d_0c14, 0, 8), (0x0007_0050, 0, 1024),
         ] {
             assert_eq!(PossibleScsiEffect::from_disk_device_control(code, input, output),
                 PossibleScsiEffect::ProvenReadOnly, "{code:#x}");
         }
         // Eject, set partition information, SCSI pass-through, trim.
-        for code in [0x002d_4808, 0x0007_c008, 0x0004_d004, 0x002d_9404] {
+        for code in [0x002d_4808, 0x0007_c008, 0x0007_c054, 0x0004_d004, 0x002d_9404] {
             assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, 0),
                 PossibleScsiEffect::PossiblyMutating, "{code:#x}");
         }

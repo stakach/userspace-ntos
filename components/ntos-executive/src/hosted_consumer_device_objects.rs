@@ -31,13 +31,17 @@ static mut ROWS: Vec<Row> = Vec::new();
 static mut NEXT_ID: u64 = 1;
 
 #[must_use = "release this File's shared consumer Device owner"]
-pub(super) struct DeviceOwner {
-    row_id: u64,
-    lease: ConsumerDeviceLease,
+pub(super) enum DeviceOwner {
+    /// A pointer that the driver had. Its own owner retires it, after this reference is gone.
+    Registered(HostedDevicePointerRegistration),
+    Shared { row_id: u64, lease: ConsumerDeviceLease },
 }
 impl DeviceOwner {
     pub(super) fn registration(&self) -> HostedDevicePointerRegistration {
-        self.lease.registration()
+        match self {
+            Self::Registered(registration) => *registration,
+            Self::Shared { lease, .. } => lease.registration(),
+        }
     }
 }
 
@@ -206,13 +210,14 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
     Ok(())
 }
 
+/// A device of another driver as this File's driver sees it. `describe` gives the owning driver's
+/// name and the device's fields when a copy must be made.
 pub(super) unsafe fn acquire_device(
     instance_index: usize,
     domain: HostedDomainIdentity,
     file: FileId,
     device: DeviceId,
-    name: &[u16],
-    init: WdmDeviceObjectInit,
+    describe: impl FnOnce() -> Result<(Vec<u16>, WdmDeviceObjectInit), i32>,
 ) -> Result<DeviceOwner, i32> {
     let inst = instance(instance_index).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
     if instance_domain_identity(inst) != Some(domain) {
@@ -235,23 +240,17 @@ pub(super) unsafe fn acquire_device(
         }
         id
     } else {
+        // The driver may have the device already: its own, or a copy that it made (#1476).
         if let Some(address) = io_manager_mut().hosted_device_address_by_identity(domain, device) {
-            let registration = io_manager_mut().hosted_device_pointer_registration(domain, address);
-            print_str(b"[consumer-device-acquire-denied] stage=existing-registration domain=");
-            print_hex64(domain.domain_id.0);
-            print_str(b" generation=");
-            print_hex64(domain.cookie);
-            print_str(b" file=");
-            print_hex64(file.0);
-            print_str(b" device=");
-            print_hex64(device.0);
-            print_str(b" new-address=0x0 existing-address=");
-            print_hex64(address);
-            print_str(b" registration-generation=");
-            print_hex64(registration.map_or(0, |value| value.generation()));
-            print_str(b"\n");
-            return Err(STATUS_OBJECT_NAME_COLLISION);
+            let registration = io_manager_mut()
+                .hosted_device_pointer_registration(domain, address)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            io_manager_mut()
+                .reference_hosted_device_pointer(registration)
+                .map_err(|status| status.raw())?;
+            return Ok(DeviceOwner::Registered(registration));
         }
+        let (name, init) = describe()?;
         let id = NEXT_ID;
         let next = id.checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         rows()
@@ -272,7 +271,7 @@ pub(super) unsafe fn acquire_device(
             retiring: false,
         });
         NEXT_ID = next;
-        if let Err(status) = build(id, name, init) {
+        if let Err(status) = build(id, &name, init) {
             row(id).retiring = true;
             let _ = retire(id);
             return Err(status);
@@ -295,20 +294,29 @@ pub(super) unsafe fn acquire_device(
         }
     };
     row(id).retiring = false;
-    Ok(DeviceOwner { row_id: id, lease })
+    Ok(DeviceOwner::Shared { row_id: id, lease })
 }
 
 pub(super) unsafe fn release_device(owner: &mut DeviceOwner) -> Result<(), i32> {
-    live_instance(owner.row_id)?;
-    let projection = row(owner.row_id)
+    let (row_id, lease) = match owner {
+        DeviceOwner::Registered(registration) => {
+            return io_manager_mut()
+                .dereference_hosted_device_pointer(*registration)
+                .map(|_| ())
+                .map_err(|status| status.raw());
+        }
+        DeviceOwner::Shared { row_id, lease } => (*row_id, lease),
+    };
+    live_instance(row_id)?;
+    let projection = row(row_id)
         .projection
         .as_mut()
         .ok_or(STATUS_INVALID_HANDLE)?;
     projection
-        .release(io_manager_mut(), &mut owner.lease)
+        .release(io_manager_mut(), lease)
         .map_err(|status| status.raw())?;
     if projection.lease_count() == 0 {
-        row(owner.row_id).retiring = true;
+        row(row_id).retiring = true;
     }
     // The exact lease is released once; physical cleanup has an independent retained journal.
     redrive();

@@ -7,6 +7,14 @@ use nt_process::{native_handle::NativeHandleCaller, RegistryKeyHandlePublication
 pub(crate) struct RegistryPublicationDispatch {
     route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
+    /// Root ends the dispatch of a system thread with every reply.
+    system_thread: bool,
+}
+
+/// Whether two calls come from one job of the caller: one dispatch of a worker's lane, or one
+/// system thread. A handle is opened by one call and published by the next.
+fn same_job(one: RegistryPublicationDispatch, other: RegistryPublicationDispatch) -> bool {
+    one == other || (one.route == other.route && one.system_thread && other.system_thread)
 }
 
 impl RegistryPublicationDispatch {
@@ -25,7 +33,9 @@ impl RegistryPublicationDispatch {
             .map_err(|_| nt_process::STATUS_INVALID_HANDLE)?
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let dispatch = runtime::dispatch(route).map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
-        Ok(Self { route, dispatch })
+        let source = runtime::physical_source(route).map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
+        let system_thread = matches!(source.kind, runtime::PhysicalSourceKind::SystemThread { .. });
+        Ok(Self { route, dispatch, system_thread })
     }
 }
 
@@ -46,7 +56,9 @@ unsafe fn pending_index(
         .iter()
         .position(|row| {
             row.as_ref().is_some_and(|row| {
-                row.dispatch == dispatch && row.caller == caller && row.publication.value() == value
+                same_job(row.dispatch, dispatch)
+                    && row.caller == caller
+                    && row.publication.value() == value
             })
         })
         .ok_or(STATUS_INVALID_HANDLE)
