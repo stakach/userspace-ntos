@@ -278,11 +278,12 @@ pub(crate) unsafe fn park(
     work.reply = reply;
     work.parked_at_100ns = monotonic_time_100ns();
     trace_park(&work);
+    let idle = next_deadline().is_none();
     (&mut *core::ptr::addr_of_mut!(PENDING)).push(work);
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, (&*core::ptr::addr_of!(PENDING))
         .last().expect("parked native directory operation").badge);
-    RETRY.wake(monotonic_time_100ns());
+    RETRY.request_added(monotonic_time_100ns(), idle);
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }

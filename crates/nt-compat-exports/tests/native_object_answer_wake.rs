@@ -65,6 +65,40 @@ fn an_answer_only_ever_moves_the_deadline_earlier() {
 }
 
 #[test]
+fn the_first_request_of_an_idle_owner_is_due_from_its_arrival() {
+    // The timer census reported a request as 163 s late: the owner had been idle for so long, and
+    // the deadline of its last pass was still there (#637).
+    let gate = RetryGate::new();
+    gate.after_pass(500, true, RETRY);
+    gate.request_added(9_000_000, true);
+    assert_eq!(gate.deadline(), 9_000_000);
+    // A request that joins others does not hide how long they have been due.
+    gate.request_added(9_500_000, false);
+    assert_eq!(gate.deadline(), 9_000_000);
+    gate.after_pass(9_500_000, false, RETRY);
+    gate.request_added(9_600_000, false);
+    assert_eq!(gate.deadline(), 9_600_000);
+}
+
+#[test]
+fn every_queue_tells_the_gate_whether_it_was_idle() {
+    for (owner, source, gate) in [
+        ("open", OPEN, "RETRY"),
+        ("effect", EFFECT, "EFFECT_RETRY"),
+        ("target", TARGET, "RETRY"),
+    ] {
+        let park = source.split_once("pub(crate) unsafe fn park").unwrap().1;
+        let park = park.split_once("\n}\n").unwrap().0;
+        let idle = park.find("let idle = ").unwrap_or_else(|| panic!("{owner} asks first"));
+        let push = park.find(".push(work)").unwrap();
+        let added = park
+            .find(&format!("{gate}.request_added(monotonic_time_100ns(), idle)"))
+            .unwrap_or_else(|| panic!("{owner} starts its gate"));
+        assert!(idle < push && push < added, "{owner}");
+    }
+}
+
+#[test]
 fn a_close_no_longer_costs_two_retry_periods() {
     // Submit (no progress yet), answer at 300, take it, then deliver the Reply.
     let gate = RetryGate::new();
