@@ -107,6 +107,13 @@ impl Hive {
         Ok(cells)
     }
 
+    /// Whether `key` lies below `ancestor`. A key that is gone lies nowhere.
+    pub fn is_below(&self, key: CellId, ancestor: CellId) -> bool {
+        let parent = |id: CellId| self.key(id)?.parent;
+        core::iter::successors(parent(key), |id| parent(*id))
+            .any(|parent| parent == ancestor)
+    }
+
     /// Copy durable `source` and its durable keys and values to its new sibling `name`. The
     /// copied keys are written now, in one write.
     pub fn copy_key(&mut self, source: CellId, name: &str) -> Result<CellId, SubtreeEditError> {

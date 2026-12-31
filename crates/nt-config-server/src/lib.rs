@@ -390,6 +390,13 @@ fn apply_system_hive_mutation(
                 .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             transaction.delete_subtree(key).map_err(subtree_edit_status)
         }
+        HiveMutation::RestoreSubtree { path, image, .. } => {
+            let key = transaction
+                .open_key(&relative(&path)?)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let source = nt_hive_core::decode_image(image).map_err(|_| STATUS_REGISTRY_CORRUPT)?;
+            transaction.replace_subtree(key, &source).map_err(subtree_edit_status)
+        }
         HiveMutation::SetKeyClass { path, class_name } => {
             let key = transaction
                 .open_key(&relative(&path)?)
@@ -432,6 +439,7 @@ fn subtree_edit_status(error: nt_hive_core::SubtreeEditError) -> i32 {
         Error::InvalidName | Error::MustBeDurable => STATUS_INVALID_PARAMETER,
         Error::NameTaken => STATUS_OBJECT_NAME_COLLISION,
         Error::Root => STATUS_CANNOT_DELETE,
+        Error::Corrupt => STATUS_REGISTRY_CORRUPT,
         Error::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
         Error::RetainedPublication => STATUS_DEVICE_BUSY,
     }
@@ -494,8 +502,8 @@ fn mirror_reaches(path: &str, current: &CurrentControlSet) -> Result<bool, i32> 
 }
 
 /// Whether `mutations` can only be mirrored by importing the hive again: the selected control set
-/// changed, a rename moved a key into or out of the subtrees the mirror holds, or a whole subtree
-/// came or went there.
+/// changed, a rename moved a key into or out of the subtrees the mirror holds, a whole subtree
+/// came or went there, or a key was restored: what a restored key had below it is not known here.
 fn mirror_needs_import(
     previous: &CurrentControlSet,
     current: &CurrentControlSet,
@@ -514,6 +522,7 @@ fn mirror_needs_import(
                 }
                 continue;
             }
+            HiveMutation::RestoreSubtree { .. } => return Ok(true),
             _ => continue,
         };
         let old = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -562,7 +571,9 @@ fn project_system_hive_mutations(
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
             // [`mirror_needs_import`] answers for the subtrees that the mirror holds.
-            HiveMutation::CopyKey { .. } | HiveMutation::DeleteSubtree { .. } => continue,
+            HiveMutation::CopyKey { .. }
+            | HiveMutation::DeleteSubtree { .. }
+            | HiveMutation::RestoreSubtree { .. } => continue,
             // The mirror has no key times.
             HiveMutation::WriteTime { .. }
             | HiveMutation::SetLastWriteTime { .. }
@@ -624,6 +635,7 @@ fn project_system_hive_mutations(
             }
             HiveMutation::CopyKey { .. }
             | HiveMutation::DeleteSubtree { .. }
+            | HiveMutation::RestoreSubtree { .. }
             | HiveMutation::WriteTime { .. }
             | HiveMutation::SetLastWriteTime { .. }
             | HiveMutation::PublishDeviceAction { .. } => unreachable!(),
@@ -2253,6 +2265,7 @@ impl CmServer {
             | HiveMutation::RenameKey { path, .. }
             | HiveMutation::CopyKey { path, .. }
             | HiveMutation::DeleteSubtree { path }
+            | HiveMutation::RestoreSubtree { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetLastWriteTime { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
@@ -2299,6 +2312,9 @@ impl CmServer {
             HiveMutation::RenameKey { name, .. } => HiveLogOp::RenameKey { path: &relative, name },
             HiveMutation::CopyKey { name, .. } => HiveLogOp::CopyKey { path: &relative, name },
             HiveMutation::DeleteSubtree { .. } => HiveLogOp::DeleteSubtree { path: &relative },
+            HiveMutation::RestoreSubtree { image, .. } => {
+                HiveLogOp::RestoreSubtree { path: &relative, image }
+            }
             HiveMutation::SetKeyClass { class_name, .. } => HiveLogOp::SetKeyClass {
                 path: &relative,
                 class_name: class_name.as_deref(),
@@ -2327,6 +2343,15 @@ impl CmServer {
         let (system_hive, cm) = (&mut self.system_hive, &mut self.cm);
         let mounted = system_hive.as_mut().ok_or(STATUS_DEVICE_NOT_READY)?;
         let previous_control_set = mounted.current_control_set.clone();
+        for mutation in mutations {
+            let HiveMutation::RestoreSubtree { path, force: false, .. } = mutation else { continue };
+            let relative = system_hive_relative_path(path, &previous_control_set)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let key = mounted.hive.open_key(&relative).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            if self.system_key_leases.any_open(|open| mounted.hive.is_below(open, key)) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+        }
         let mut transaction = mounted.hive.begin_transaction();
         let mut durable_journal = Vec::new();
         let mut normalized = Vec::new();

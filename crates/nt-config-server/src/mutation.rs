@@ -55,6 +55,12 @@ pub(crate) enum HiveMutation {
     DeleteSubtree {
         path: String,
     },
+    /// `force`: also when keys below it are open.
+    RestoreSubtree {
+        path: String,
+        image: Vec<u8>,
+        force: bool,
+    },
     SetKeyClass {
         path: String,
         class_name: Option<String>,
@@ -350,6 +356,17 @@ pub(crate) fn decode_mutation_journal(bytes: &[u8]) -> Option<Vec<HiveMutation>>
                     && data.is_empty() =>
             {
                 HiveMutation::DeleteSubtree { path }
+            }
+            hive_mutation_kind::RESTORE_SUBTREE
+                if header.flags & !hive_mutation_flags::FORCE == 0
+                    && header.value_type == 0
+                    && name.is_empty() =>
+            {
+                HiveMutation::RestoreSubtree {
+                    path,
+                    image: data.to_vec(),
+                    force: header.flags & hive_mutation_flags::FORCE != 0,
+                }
             }
             hive_mutation_kind::SET_KEY_CLASS
                 if header.flags & !hive_mutation_flags::CLASS_PRESENT == 0
