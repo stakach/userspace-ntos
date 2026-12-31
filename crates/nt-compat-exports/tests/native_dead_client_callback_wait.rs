@@ -58,6 +58,18 @@ fn the_service_wait_of_a_dead_client_lies_above_its_callback() {
     assert!(rest.contains("lanes.transfer_callback_to_service_wait_external_owned("));
 }
 
+/// The service can end before the next pass of the loop, and its end looks for the frame.
+#[test]
+fn the_service_wait_of_a_dead_client_is_admitted_at_once() {
+    const RETENTION: &str =
+        include_str!("../../../components/ntos-executive/src/service_callback_wait_retention.rs");
+    let retain = item(RETENTION, "pub(crate) unsafe fn retain_dead_client_wait(");
+    let (_, admission) = retain.split_once("let outcome = match wait.wait {").unwrap();
+    let service = admission.find("CallbackWait::Service(pending) => service_wait_admit_with_transfer(");
+    assert!(service.unwrap() < admission.find("_ => RetainedWaitAdmission::RefusedNoEffect").unwrap());
+    assert!(admission.contains(".retain_reserved(wait, outcome);"));
+}
+
 const SUPPORT: &str = r##"
 #![allow(static_mut_refs)]
 use core::sync::atomic::{AtomicU64, Ordering};

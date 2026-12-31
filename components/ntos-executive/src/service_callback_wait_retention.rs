@@ -146,9 +146,12 @@ pub(super) unsafe fn admit_reserved_callback_wait(
     disposition
 }
 
-/// Keep the wait that win32k entered after the callback of a dead client was failed. The next
-/// service pass admits it like any other. It ends without a Reply, and then the callbacks
-/// around it can be unwound.
+/// Keep the wait that win32k entered after the callback of a dead client was failed. It ends
+/// without a Reply, and then the callbacks around it can be unwound.
+///
+/// The wait for a service is admitted at once: the service may end before the next pass, and its
+/// end looks for the suspended frame. The next pass admits the other kinds, as they need the
+/// handler, and what was refused here.
 pub(crate) unsafe fn retain_dead_client_wait(
     wait: win32k_glue::DispatcherWait,
     callback_token: u64,
@@ -166,10 +169,18 @@ pub(crate) unsafe fn retain_dead_client_wait(
         transfer: NestedWaitTransfer::DeadClient { token: callback_token },
         destination: HostedContinuationDestination::Win32k,
     };
-    let _ = (&mut *core::ptr::addr_of_mut!(RETAINED))
-        .retain_reserved(wait, RetainedWaitAdmission::RefusedNoEffect);
+    let outcome = match wait.wait {
+        CallbackWait::Service(pending) => service_wait_admit_with_transfer(
+            pending, wait.reply_cap, wait.transfer, wait.destination,
+        ),
+        _ => RetainedWaitAdmission::RefusedNoEffect,
+    };
+    let disposition =
+        (&mut *core::ptr::addr_of_mut!(RETAINED)).retain_reserved(wait, outcome);
     reservation.active = false;
-    trace(b"dead client wait retained", 0);
+    if disposition != Disposition::Admitted {
+        trace(b"dead client wait retained", 0);
+    }
 }
 
 /// Hold the wait of a caller that cannot be continued (#729): its callback completed into a

@@ -202,7 +202,7 @@ def contains_program_text(text, program, line):
 def contains_wow64_shell(text):
     """Require the answer of a 32-bit cmd.exe to `echo %processor_architecture% program`."""
     command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('cmd.exe')}", text)
-    return command is not None and re.search(r"(?im)^\W*x86\s+program", text[command.end():]) is not None
+    return command is not None and re.search(r"(?i)\bx86\s+program\b", text[command.end():]) is not None
 
 
 def contains_wow64_registry(text):

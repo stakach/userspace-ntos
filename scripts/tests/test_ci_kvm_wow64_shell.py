@@ -23,6 +23,9 @@ class Wow64ShellTests(unittest.TestCase):
 
     def test_only_the_answer_of_a_32_bit_shell_passes(self):
         self.assertTrue(contains_wow64_shell(f"{START}LiberNT\n\n{QUESTION}x86 program\n"))
+        # A window over the desktop icons: their names are read as the start of a line.
+        self.assertTrue(contains_wow64_shell(f"{START}{QUESTION}My x86 program\n"))
+        self.assertFalse(contains_wow64_shell(f"{START}Version 0.4.17-x86-dev\n{QUESTION}"))
         for answer in ("AMD64 program\n", "%processor_architecture% program\n", ""):
             self.assertFalse(contains_wow64_shell(f"{START}{QUESTION}{answer}"))
         self.assertFalse(contains_wow64_shell(f"{QUESTION}x86 program\n"))
