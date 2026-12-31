@@ -22687,6 +22687,8 @@ struct ProviderMarshalState {
     ndis_packet_copyback_bytes: u64,
     ndis_packet_array_copyback_provider_exec_va: u64,
     ndis_packet_array_copyback_count: u64,
+    ndis_returned_packets_exec_va: u64,
+    ndis_returned_packets_count: u64,
     ndis_packet_free_on_success: bool,
     ndis_packet_free_dependent_component_va: u64,
     ndis6_context: Option<hosted_ndis6::NamedContext>,
@@ -22765,6 +22767,8 @@ impl ProviderMarshalState {
             ndis_packet_copyback_bytes: 0,
             ndis_packet_array_copyback_provider_exec_va: 0,
             ndis_packet_array_copyback_count: 0,
+            ndis_returned_packets_exec_va: 0,
+            ndis_returned_packets_count: 0,
             ndis_packet_free_on_success: false,
             ndis_packet_free_dependent_component_va: 0,
             ndis6_context: None,
@@ -22790,6 +22794,8 @@ struct HostedProviderNdisPacketShadow {
     dependent_sg_component_owned_by_bridge: bool,
     construction_buffer_component_vas: [u64; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
     construction_buffer_count: u8,
+    /// Set while a protocol holds a packet that ndis indicated to it.
+    received: Option<hosted_ndis_packet_loan::Received>,
 }
 
 impl HostedProviderNdisPacketShadow {
@@ -22810,6 +22816,7 @@ impl HostedProviderNdisPacketShadow {
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         }
     }
 }
@@ -26738,7 +26745,10 @@ unsafe fn ensure_hosted_provider_ndis_buffer_shadow_for_dependent_from_provider(
     } else {
         None
     };
-    let Some(provider_data_exec) = provider_data_exec.or(dma_data_exec) else {
+    let Some(provider_data_exec) = provider_data_exec.or(dma_data_exec).or_else(|| {
+        hosted_ndis_packet_loan::card_data_exec_va(
+            provider_instance, provider_component_va, provider_data_component_va, bytes)
+    }) else {
         HOSTED_PROVIDER_NDIS_BUFFER_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -27110,6 +27120,7 @@ unsafe fn construct_hosted_provider_ndis_packet_shadow_from_provider(
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         })?;
 
     let provider_head =
@@ -27305,6 +27316,7 @@ unsafe fn ensure_hosted_provider_ndis_packet_shadow_for_provider_from_dependent(
             dependent_sg_component_owned_by_bridge: false,
             construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
             construction_buffer_count: 0,
+            received: None,
         })?;
     let Some(provider_component_va) = hosted_instance_pool_alloc(provider_inst, packet_bytes)
     else {
@@ -27429,7 +27441,9 @@ unsafe fn sync_ndis_buffer_shadow_to_provider(
     ) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    copy_bytes(provider_data_exec, dependent_data_exec, bytes);
+    if dependent_data_exec != provider_data_exec {
+        copy_bytes(provider_data_exec, dependent_data_exec, bytes);
+    }
     write_ndis_mdl(provider_mdl_exec, provider_data_va, bytes, provider_next);
     Ok(())
 }
@@ -27471,7 +27485,9 @@ unsafe fn sync_ndis_buffer_shadow_to_dependent(
         dependent_inst,
         provider_data_va,
         bytes,
-    ) else {
+    ).or_else(|| hosted_ndis_packet_loan::card_data_exec_va(
+        provider_instance, shadow.provider_component_va, provider_data_va, bytes,
+    )) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let Some(dependent_data_exec) = component_or_dma_common_to_exec_va(
@@ -27491,7 +27507,10 @@ unsafe fn sync_ndis_buffer_shadow_to_dependent(
     ) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    copy_bytes(dependent_data_exec, provider_data_exec, bytes);
+    // Memory shared with a card is the same on both sides, and the card may be writing to it.
+    if dependent_data_exec != provider_data_exec {
+        copy_bytes(dependent_data_exec, provider_data_exec, bytes);
+    }
     write_ndis_mdl(dependent_mdl_exec, dependent_data_va, bytes, dependent_next);
     Ok(())
 }
@@ -28018,6 +28037,8 @@ unsafe fn provider_marshal_ndis_packet(
         HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
     };
+    // A protocol only reads a received packet, while ndis keeps its references in it.
+    let sync_to_provider = sync_to_provider && shadow.received.is_none();
     if shadow.provider_component_owned_by_bridge && !sync_to_provider {
         HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
         return Err(STATUS_INVALID_PARAMETER);
@@ -28075,6 +28096,10 @@ unsafe fn provider_marshal_ndis_packet_array(
         let dependent_packet = read_unaligned((dependent_array_exec + index * 8) as *const u64);
         let provider_packet = if dependent_packet == 0 {
             0
+        } else if !copyback {
+            hosted_ndis_packet_loan::received_packet(
+                provider_instance, dependent_instance, dependent_packet,
+            ).ok_or(STATUS_INVALID_PARAMETER)?
         } else {
             provider_marshal_ndis_packet(
                 state,
@@ -28094,6 +28119,9 @@ unsafe fn provider_marshal_ndis_packet_array(
     if copyback {
         state.ndis_packet_array_copyback_provider_exec_va = provider_exec_va;
         state.ndis_packet_array_copyback_count = count;
+    } else {
+        state.ndis_returned_packets_exec_va = provider_exec_va;
+        state.ndis_returned_packets_count = count;
     }
     Ok(provider_component_va)
 }
@@ -28625,6 +28653,7 @@ unsafe fn complete_provider_ndis_packet_allocation(
         dependent_sg_component_owned_by_bridge: false,
         construction_buffer_component_vas: [0; NDIS_PACKET_BUFFER_CHAIN_MAX as usize],
         construction_buffer_count: 0,
+        received: None,
     }) {
         hosted_instance_pool_free(dependent_inst, dependent_packet);
         write_provider_ndis_status(state, STATUS_INSUFFICIENT_RESOURCES);
@@ -33365,7 +33394,8 @@ unsafe fn complete_provider_export_side_effects(
             hosted_ndis_shutdown::deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
         HostedProviderExportSideEffect::NdisPacketFree
-        | HostedProviderExportSideEffect::NdisPacketReturn => Ok(()),
+        | HostedProviderExportSideEffect::NdisPacketReturn
+        | HostedProviderExportSideEffect::NdisReceivedPacketReturn => Ok(()),
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
             if result == STATUS_SUCCESS as u64 {
                 hosted_ndis6::attributes_set(state)
@@ -34916,6 +34946,14 @@ impl PreparedProviderExport {
                 self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
             );
         }
+        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisReceivedPacketReturn {
+            hosted_ndis_packet_loan::given_back(
+                self.tail.singleton.instance,
+                self.tail.dependent_index,
+                self.tail.marshal_state.ndis_returned_packets_exec_va,
+                self.tail.marshal_state.ndis_returned_packets_count,
+            );
+        }
         if self.tail.policy.side_effect
             == HostedProviderExportSideEffect::Ndis6(Ndis6Effect::OidRequestCompletion)
         {
@@ -36155,40 +36193,23 @@ unsafe fn service_ndis_return_packet_callback(
     dispatch: &mut HostedProviderCallbackDispatcher<'_>,
     _marshal_window: HostedProviderMarshalWindow,
     provider_instance: usize,
-    provider_inst: DriverInstance,
+    _provider_inst: DriverInstance,
     record: HostedProviderCallbackRecord,
     dependent_inst: DriverInstance,
     exec_code_va: u64,
     arg0: u64,
     arg1: u64,
 ) -> Result<u64, i32> {
+    // The miniport gets back its own packet, which nobody else has written to.
     let shadow = provider_callback_packet_shadow(provider_instance, record, arg1)?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
-    )?;
-    with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
+    dispatch_dependent_provider_callback(
         dispatch,
         record,
         dependent_inst,
         exec_code_va,
         [arg0, shadow.dependent_component_va, 0, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    sync_ndis_packet_shadow_to_provider(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
-        true,
-    )?;
-    Ok(result)
-    })
+    )
 }
 
 unsafe fn service_ndis_transfer_data_callback(
@@ -36759,19 +36780,12 @@ unsafe fn service_ndis_protocol_receive_packet_callback(
     arg0: u64,
     arg1: u64,
 ) -> Result<u64, i32> {
-    let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+    let shadow = hosted_ndis_packet_loan::indicate(
         provider_instance,
         provider_inst,
         record.dependent_instance,
         dependent_inst,
         arg1,
-    )?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
     )?;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch,
@@ -36780,25 +36794,10 @@ unsafe fn service_ndis_protocol_receive_packet_callback(
         exec_code_va,
         [arg0, shadow.dependent_component_va, 0, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
-    ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    let Some((_index, refreshed)) = find_hosted_provider_ndis_packet_shadow_by_dependent(
-        provider_instance,
-        record.dependent_instance,
-        shadow.dependent_component_va,
-    ) else {
-        HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-        return Err(STATUS_INVALID_PARAMETER);
-    };
-    sync_ndis_packet_shadow_to_provider(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        refreshed,
-        true,
-    )?;
-    Ok(result)
+    ), move |_dispatch, result| {
+        hosted_ndis_packet_loan::indicated(
+            provider_instance, record.dependent_instance, shadow, result);
+        result
     })
 }
 

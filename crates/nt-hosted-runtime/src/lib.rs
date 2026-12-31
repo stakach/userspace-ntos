@@ -1230,6 +1230,8 @@ pub enum HostedProviderExportSideEffect {
     NdisPacketFree,
     /// The miniport gives back a packet that ndis lent it.
     NdisPacketReturn,
+    /// A protocol gives received packets back.
+    NdisReceivedPacketReturn,
     Ndis6(Ndis6Effect),
 }
 
@@ -1786,7 +1788,11 @@ pub fn hosted_provider_export_marshal_policy(
             Scalar,
             Scalar,
         ]),
-        "NdisReturnPackets" => void_export_policy(&[CallerInPointerArray { count_arg: 1 }, Scalar]),
+        "NdisReturnPackets" => export_policy_with_effect_and_result(
+            &[CallerInPointerArray { count_arg: 1 }, Scalar],
+            HostedProviderExportSideEffect::NdisReceivedPacketReturn,
+            HostedProviderExportResultSemantics::Void,
+        ),
         _ => ndis6_export_policy::policy(export_name),
     }
 }
@@ -2778,6 +2784,10 @@ mod tests {
         assert_eq!(
             policy.args[0],
             HostedProviderArgumentMarshal::CallerInPointerArray { count_arg: 1 }
+        );
+        assert_eq!(
+            policy.side_effect,
+            HostedProviderExportSideEffect::NdisReceivedPacketReturn
         );
         assert_eq!(policy.args[1], HostedProviderArgumentMarshal::Scalar);
     }

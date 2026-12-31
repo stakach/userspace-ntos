@@ -167,7 +167,7 @@ fn hosted_driver_device_route_by_device_id(id: u64) -> Option<(usize, DriverInst
 
 #[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, provider: &'static str, image_frames: u64 }
 const SINGLETON: HostedProviderSingleton = HostedProviderSingleton { instance: 2, provider: "fixture", image_frames: 1 };
-#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisPacketReturn, Ndis6(Ndis6Effect) }
+#[derive(Clone, Copy, PartialEq)] enum HostedProviderExportSideEffect { None, DxgVidPnMethod, NdisPacketReturn, NdisReceivedPacketReturn, Ndis6(Ndis6Effect) }
 #[derive(Clone, Copy, PartialEq)] enum Ndis6Effect { OidRequestCompletion, SendCompletion }
 #[derive(Clone, Copy)] struct HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect }
 const POLICY: HostedProviderExportMarshalPolicy = HostedProviderExportMarshalPolicy { side_effect: HostedProviderExportSideEffect::None };
@@ -181,6 +181,8 @@ struct ProviderMarshalState {
     ndis6_indicated: Option<hosted_ndis6_lists::Indicated>,
     resource_projection_required: bool,
     ndis_packet_copyback_dependent_component_va: u64,
+    ndis_returned_packets_exec_va: u64,
+    ndis_returned_packets_count: u64,
 }
 fn marshal_state() -> ProviderMarshalState {
     ProviderMarshalState {
@@ -193,6 +195,8 @@ fn marshal_state() -> ProviderMarshalState {
         ndis6_indicated: None,
         resource_projection_required: true,
         ndis_packet_copyback_dependent_component_va: 0,
+        ndis_returned_packets_exec_va: 0,
+        ndis_returned_packets_count: 0,
     }
 }
 const COOKIE: u64 = 110;
@@ -226,6 +230,7 @@ fn write_refused_provider_status(_: HostedProviderExportMarshalPolicy, _: &Provi
     _: usize, _: DriverInstance, _: &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], _: i32) {}
 mod hosted_ndis_packet_loan {
     pub fn complete(_: usize, _: usize, _: u64) { panic!("unexpected send completion"); }
+    pub fn given_back(_: usize, _: usize, _: u64, _: u64) { panic!("unexpected return"); }
 }
 mod hosted_ndis6 {
     #[derive(Clone, Copy)] pub struct NamedContext;
