@@ -872,6 +872,8 @@ mod hosted_driver_fs_support;
 mod hosted_driver_cache;
 #[path = "hosted_driver_cache_map.rs"]
 mod hosted_driver_cache_map;
+#[path = "hosted_driver_cache_lock.rs"]
+mod hosted_driver_cache_lock;
 #[path = "hosted_driver_cache_mdl.rs"]
 mod hosted_driver_cache_mdl;
 #[path = "hosted_driver_cache_control.rs"]
