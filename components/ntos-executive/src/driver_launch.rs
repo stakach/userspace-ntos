@@ -9742,7 +9742,10 @@ extern "win64" fn s_io_detach_device(lower: u64) {
             panic!("IoDetachDevice target has no upper attachment");
         }
         let status = hosted_device_detach(lower, upper);
-        assert_eq!(status, STATUS_SUCCESS, "hosted IoDetachDevice failed");
+        if status != STATUS_SUCCESS {
+            trace_hosted_device_api_refusal(b"detach", 1, lower, upper, 0, status);
+            panic!("hosted IoDetachDevice failed");
+        }
         crate::hosted_driver_projection::detach_hosted_device_projection(lower);
     }
 }

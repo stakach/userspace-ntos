@@ -155,7 +155,7 @@ impl RetainedFileLifecycleForward {
         let source = io
             .device(id.source_device.device_id())
             .ok_or(FileLifecycleForwardError::InvalidStack)?;
-        if source.attached_to != Some(id.lower_device.device_id()) {
+        if !source.sent_requests_to(id.lower_device.device_id()) {
             return Err(FileLifecycleForwardError::InvalidStack);
         }
         let file = io
@@ -469,10 +469,10 @@ impl<P> IoManager<P> {
         let outer_irp = lower.subsidiary_file_lifecycle?;
         let outer = self.irp(outer_irp)?;
         let file_id = lower.file_id?;
-        let (source_device, _) = self
-            .devices
-            .iter()
-            .find(|(_, device)| device.attached_to == Some(lower.origin_device_id))?;
+        let (source_device, _) = self.devices.iter().find(|(id, device)| {
+            device.sent_requests_to(lower.origin_device_id)
+                && self.passes_file_request_on(outer, *id)
+        })?;
         if outer.file_id != Some(file_id)
             || outer.origin_major != lower.origin_major
             || !matches!(
@@ -480,7 +480,6 @@ impl<P> IoManager<P> {
                 major::IRP_MJ_CREATE | major::IRP_MJ_CLEANUP | major::IRP_MJ_CLOSE
             )
             || self.file(file_id).is_none()
-            || !self.passes_file_request_on(outer, source_device)
         {
             return None;
         }
