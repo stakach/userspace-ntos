@@ -1,11 +1,12 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
 //! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token,
-//! `Se{Capture,Release}SubjectContext`, `SeSinglePrivilegeCheck` of the calling thread,
+//! `SeSinglePrivilegeCheck` of the calling thread,
 //! `SePrivilegeCheck` of a captured subject, and `SeFilterToken`.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
 
+use super::driver_hosted_token_projection::SubjectTokenRole;
 use super::*;
 use nt_kernel_abi::security_create_x64::SecuritySubjectContext;
 use nt_security::token_filter_block::{CapturedTokenFilter, Counts, Writer, HEADER_LEN};
@@ -19,11 +20,12 @@ const CREATE: u64 = 1;
 const IMPERSONATE: u64 = 2;
 const TOKEN_TYPE: u64 = 3;
 const PRIVILEGE: u64 = 4;
-const SUBJECT_CLIENT: u64 = 5;
-const SUBJECT_PRIMARY: u64 = 6;
+/// Of the calling thread, or of the CREATE whose subject context is named.
+pub(super) const SUBJECT_CLIENT: u64 = 5;
+pub(super) const SUBJECT_PRIMARY: u64 = 6;
 const FILTER: u64 = 7;
 const TOKEN_PRIVILEGE: u64 = 8;
-/// Its answer's second word is 1 when root holds the subject, which a CREATE brought.
+/// Of the CREATE whose subject context is named.
 const SUBJECT_PRIVILEGE: u64 = 9;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
@@ -31,7 +33,7 @@ const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i3
 
 // ---- Driver side ----
 
-fn ask(op: u64, value: u64, options: u64) -> (i32, u64, u64) {
+pub(super) fn ask(op: u64, value: u64, options: u64) -> (i32, u64, u64) {
     let (words, status, result, detail, reserved) =
         unsafe { call_on4_raw((LABEL << 12) | 4, op, value, options, 0) };
     if words != 4 || reserved != 0 {
@@ -156,11 +158,11 @@ pub(super) unsafe extern "win64" fn se_privilege_check(
     let token = if client != 0 { client } else { subject.primary_token.0 };
     u8::from(nt_security::privilege_set::check(set, |luid| {
         let luid = u64::from(luid.low) | u64::from(luid.high as u32) << 32;
-        let (status, held, retained) = ask(SUBJECT_PRIVILEGE, address, luid);
-        if status != STATUS_SUCCESS || retained == 1 {
-            return status == STATUS_SUCCESS && held == 1;
-        }
-        let (status, held, _) = ask(TOKEN_PRIVILEGE, token, luid);
+        let (status, held, _) = if token == 0 {
+            ask(SUBJECT_PRIVILEGE, address, luid)
+        } else {
+            ask(TOKEN_PRIVILEGE, token, luid)
+        };
         status == STATUS_SUCCESS && held == 1
     }))
 }
@@ -230,40 +232,6 @@ pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
     token
 }
 
-/// `VOID SeCaptureSubjectContext(PSECURITY_SUBJECT_CONTEXT)`. The call cannot fail; a subject that
-/// could not be captured names no token, and every check with it is refused.
-pub(super) unsafe extern "win64" fn se_capture_subject_context(context: u64) {
-    let mut subject = SecuritySubjectContext::default();
-    let (status, primary, process_id) = ask(SUBJECT_PRIMARY, 0, 0);
-    if status == STATUS_SUCCESS {
-        let (status, client, level) = ask(SUBJECT_CLIENT, 0, 0);
-        if status == STATUS_SUCCESS {
-            subject.client_token = nt_kernel_abi::GuestAddr(client);
-            subject.impersonation_level = level as u32;
-            subject.primary_token = nt_kernel_abi::GuestAddr(primary);
-            subject.process_audit_id = nt_kernel_abi::GuestAddr(process_id);
-        } else {
-            // Without its client the subject would be the more powerful process.
-            s_ps_dereference_primary_token(primary);
-        }
-    }
-    write_unaligned(context as *mut SecuritySubjectContext, subject);
-}
-
-/// `VOID SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT)`: gives back both token references.
-pub(super) unsafe extern "win64" fn se_release_subject_context(context: u64) {
-    const CLIENT_TOKEN: u64 = 0x00;
-    const PRIMARY_TOKEN: u64 = 0x10;
-    for slot in [CLIENT_TOKEN, PRIMARY_TOKEN] {
-        let slot = (context + slot) as *mut u64;
-        let token = read_unaligned(slot);
-        if token != 0 {
-            write_unaligned(slot, 0);
-            s_ps_dereference_primary_token(token);
-        }
-    }
-}
-
 // ---- Root side ----
 
 pub(super) fn service(
@@ -288,11 +256,18 @@ pub(super) fn service(
             TOKEN_PRIVILEGE => {
                 token_holds_privilege(provider, value, options).map(|held| (held, 0))
             }
-            SUBJECT_PRIVILEGE => subject_holds_privilege(provider, value, options)
-                .map(|held| (u64::from(held == Some(true)), u64::from(held.is_some()))),
+            SUBJECT_PRIVILEGE => {
+                subject_holds_privilege(provider, value, options).map(|held| (u64::from(held), 0))
+            }
             FILTER => filter(index, provider, caller, value, options).map(|token| (token, 0)),
             SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
             SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
+            SUBJECT_CLIENT if options == 0 => {
+                hosted_create_subject_tokens::project(provider, value, SubjectTokenRole::Client)
+            }
+            SUBJECT_PRIMARY if options == 0 => {
+                hosted_create_subject_tokens::project(provider, value, SubjectTokenRole::Primary)
+            }
             PRIVILEGE if options == 0 => holds_privilege(caller, value).map(|held| (held, 0)),
             _ => Err(STATUS_INVALID_PARAMETER),
         }
@@ -515,18 +490,16 @@ fn subject_holds_privilege(
     provider: DriverInstance,
     subject_context: u64,
     privilege: u64,
-) -> Result<Option<bool>, i32> {
+) -> Result<bool, i32> {
     let luid = nt_security::Luid { low: privilege as u32, high: (privilege >> 32) as i32 };
     unsafe {
-        let Some(identity) =
+        let identity =
             hosted_source_create_security::lookup_subject_context(provider, subject_context)
-        else {
-            return Ok(None);
-        };
+                .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
         crate::with_provider_security_managers(|_, tokens| {
             let subject = hosted_source_create_security::resolve(provider, identity, tokens)?;
             let (token, level) = subject.effective_token();
-            Ok(Some(nt_security::holds_single_privilege(token, level, luid)))
+            Ok(nt_security::holds_single_privilege(token, level, luid))
         })
     }
     .map_err(|status: u32| status as i32)

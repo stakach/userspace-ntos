@@ -48,6 +48,12 @@ pub struct SecuritySubjectContext {
     pub process_audit_id: GuestAddr,
 }
 
+impl SecuritySubjectContext {
+    pub fn names_token(&self) -> bool {
+        !self.client_token.is_null() || !self.primary_token.is_null()
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct LuidAndAttributes {

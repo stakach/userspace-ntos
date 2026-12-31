@@ -56,13 +56,14 @@ fn a_reply_is_checked_by_its_message_length() {
     assert!(function("fn ask(").contains("call_on4_raw((LABEL << 12) | 4,"));
 }
 
-/// A file system checks a privilege of the subject in a CREATE's access state. Root keeps those
-/// tokens itself, so the token addresses there name nothing; the context's address does.
+/// A file system checks a privilege of the subject in a CREATE's access state. Unless the driver
+/// locked the context before, it names no token there, and its address finds the CREATE.
 #[test]
 fn a_privilege_of_the_subject_of_a_create_is_asked_by_its_context() {
     let check = function("fn se_privilege_check(");
-    let context = check.find("ask(SUBJECT_PRIVILEGE, address, luid)").expect("the context first");
-    assert!(context < check.find("ask(TOKEN_PRIVILEGE, token, luid)").unwrap());
+    let own = check.split_once("if token == 0 {").expect("a named token counts").1;
+    assert!(own.trim_start().starts_with("ask(SUBJECT_PRIVILEGE, address, luid)"));
+    assert!(own.contains("ask(TOKEN_PRIVILEGE, token, luid)"));
     // A client that lends nothing refuses the kernel's own check as well.
     assert!(check.find("return 0;").unwrap() < check.find("mode == 0").unwrap());
 

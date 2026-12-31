@@ -104,49 +104,56 @@ pub(super) fn project(
         &mut nt_security::TokenStore,
     ) -> Result<ReferencedToken, u32>,
 ) -> Result<u64, i32> {
+    reserve_and_bind(provider, |reserved, pm, tokens| match select(pm, tokens) {
+        Ok(selected) => unsafe {
+            projections::bind_primary(
+                reserved, selected.process_body, selected.process_sequence, selected.token, tokens,
+            )
+        }
+        .map(|projection| projection.address),
+        Err(status) => Err((status as i32, reserved)),
+    })
+}
+
+/// Reserve storage in `provider` and let `bind` make a token's projection of it. `bind` gives
+/// the storage back with an error, and must not enter a driver.
+pub(super) fn reserve_and_bind(
+    provider: DriverInstance,
+    bind: impl FnOnce(
+        ReservedTokenProjection,
+        &mut nt_process::ProcessManager,
+        &mut nt_security::TokenStore,
+    ) -> Result<u64, (i32, ReservedTokenProjection)>,
+) -> Result<u64, i32> {
     // Reserve one failure receipt before any pool operation. Allocation failure here has no
     // effect; after this point an uncertain pool free always has a durable owner.
     let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_RESERVED) };
     if pending.try_reserve(1).is_err() {
         return Err(RESOURCES);
     }
-    let mut reserved = match unsafe { projections::reserve(provider) } {
-        Ok(reserved) => Some(reserved),
-        Err((status, maybe_reserved)) => {
-            if let Some(receipt) = maybe_reserved {
-                if let Err(receipt) = unsafe { projections::release_reserved(receipt) } {
-                    pending.push(PendingReserved { provider, receipt });
-                }
+    let bound = match unsafe { projections::reserve(provider) } {
+        Ok(reserved) => {
+            let mut unbound = None;
+            unsafe {
+                crate::with_provider_security_managers(|pm, tokens| {
+                    bind(reserved, pm, tokens).map_err(|(status, receipt)| {
+                        unbound = Some(receipt);
+                        status as u32
+                    })
+                })
             }
-            return Err(status);
+            .map_err(|status| (status as i32, unbound))
         }
+        Err(refused) => Err(refused),
     };
-    let result = unsafe {
-        crate::with_provider_security_managers(|pm, tokens| {
-            let selected = select(pm, tokens)?;
-            let receipt = reserved.take().expect("unbound primary reservation is retained");
-            match projections::bind_primary(
-                receipt, selected.process_body, selected.process_sequence, selected.token, tokens,
-            ) {
-                Ok(projection) => Ok(projection.address),
-                Err((status, receipt)) => {
-                    reserved = Some(receipt);
-                    Err(status as u32)
-                }
-            }
-        })
-    };
-    match result {
-        Ok(address) => Ok(address),
-        Err(status) => {
-            if let Some(receipt) = reserved {
-                if let Err(receipt) = unsafe { projections::release_reserved(receipt) } {
-                    pending.push(PendingReserved { provider, receipt });
-                }
-            }
-            Err(status as i32)
+    bound.map_err(|(status, receipt)| {
+        if let Some(Err(receipt)) =
+            receipt.map(|receipt| unsafe { projections::release_reserved(receipt) })
+        {
+            pending.push(PendingReserved { provider, receipt });
         }
-    }
+        status
+    })
 }
 
 fn dereference(
@@ -161,11 +168,16 @@ fn dereference(
     let result = unsafe {
         crate::with_provider_security_managers(|pm, tokens| {
             pm.validate_native_handle_caller(caller)?;
-            projections::retire_primary(provider, address, tokens).map_err(|status| status as u32)
+            if projections::holds_for_create(provider, address) {
+                return Ok(None);
+            }
+            projections::retire_primary(provider, address, tokens).map(Some).map_err(|status| status as u32)
         })
     };
     let receipt = match result {
-        Ok(receipt) => receipt,
+        Ok(Some(receipt)) => receipt,
+        // The CREATE that brought this token holds it.
+        Ok(None) => return (STATUS_SUCCESS, 0),
         Err(status) => return (status as i32, 0),
     };
     match unsafe { projections::free_retired_primary(receipt) } {
