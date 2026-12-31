@@ -302,7 +302,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
             let outcome = crate::service_sec_image::with_section_metadata_context(
                 handler, work.pi, work.tid, work.badge, work.resume_ip, work.sp,
                 work.flags, work.native_call_transport, work.service_number,
-                |handler| {
+                |handler| handler.with_retained_reply(work.badge, |handler| {
                     let status = handler.with_previous_mode(work.previous_mode, |handler| match work.kind {
                         Kind::Open => handler.nt_open_file_captured(
                             &work.args, &work.captured, FileParseRoot::Absolute,
@@ -323,7 +323,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                         work.resume_ip, work.sp, work.flags,
                     );
                     (status, transferred)
-                },
+                }),
             );
             match outcome {
                 Some((_, true)) => {

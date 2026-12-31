@@ -4223,6 +4223,7 @@ impl ExecNtHandler {
         write_field!(current_flags, 0);
         write_field!(current_service_number, 0);
         write_field!(current_native_call_transport, false);
+        write_field!(retained_reply_badge, None);
         write_field!(current_previous_mode, nt_syscall::ProcessorMode::KernelMode);
         write_field!(current_user_memory, SyscallUserMemory::CurrentProcess);
         write_field!(active_synchronous_file_retry, None);
@@ -27281,8 +27282,7 @@ impl ExecNtHandler {
         }
         let server = major == major::IRP_MJ_CREATE_NAMED_PIPE;
         if !self.reserve_pending_file_io_owner()
-            || REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
-            || !wait_reply_pool_has_free()
+            || !self.caller_can_wait()
             || (provider_context != 0 && !crate::reserve_pipe_create_metadata(server))
         {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
