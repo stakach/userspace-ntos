@@ -4,7 +4,7 @@ extern crate std;
 
 use super::*;
 use std::collections::BTreeMap as Map;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::vec;
 
 const STREAM: u64 = 0x1000;
@@ -39,6 +39,8 @@ struct Host {
     changed: Condvar,
     disk: Mutex<Disk>,
     threads: bool,
+    /// The next write meets it twice: when it begins and before it reaches the disk.
+    slow_write: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Host {
@@ -127,6 +129,11 @@ impl CacheHost for Host {
     fn write(&self, file: u64, offset: u64, buffer: *const u8, length: u32) -> Result<(), i32> {
         self.assert_free();
         assert!(offset.is_multiple_of(PAGE_BYTES) && u64::from(length).is_multiple_of(PAGE_BYTES));
+        let slow = self.slow_write.lock().unwrap().take();
+        if let Some(meeting) = slow {
+            meeting.wait();
+            meeting.wait();
+        }
         let mut disk = self.disk();
         disk.writes.push((offset, length));
         if disk.fail_writes {
@@ -1104,4 +1111,28 @@ fn one_thread_at_a_time_writes_a_stream_lazily() {
     });
     assert!(!cache.has_unwritten(|_| true));
     assert_eq!(cache.host.disk().second_writers, 0);
+}
+
+#[test]
+fn data_on_its_way_to_the_disk_is_not_written_yet() {
+    let mut cache = cache(vec![0; PAGE], 4);
+    cache.host.threads = true;
+    write(&cache, 0, b"new").unwrap();
+    let meeting = Arc::new(Barrier::new(2));
+    *cache.host.slow_write.lock().unwrap() = Some(meeting.clone());
+    let (unwritten, seen) = std::thread::scope(|scope| {
+        scope.spawn(|| cache.lazy_write());
+        meeting.wait();
+        let unwritten = cache.has_unwritten(|_| true);
+        let second = scope.spawn(|| {
+            cache.lazy_write();
+            cache.host.disk().files[&FILE][..3].to_vec()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        meeting.wait();
+        (unwritten, second.join().unwrap())
+    });
+    assert!(unwritten);
+    assert_eq!(seen, b"new");
+    assert!(!cache.has_unwritten(|_| true));
 }

@@ -168,10 +168,14 @@ enum Source {
 }
 
 impl Stream {
+    /// Whether the disk does not have all data yet. That includes data on its way there.
+    fn has_unwritten(&self) -> bool {
+        self.views.iter().any(|view| view.dirty | view.writing != 0)
+    }
+
     /// Whether the lazy writer writes this stream's data. The last close asks for that too.
     fn is_lazily_written(&self) -> bool {
-        (self.openers.is_empty() || !self.attributes.no_write_behind)
-            && self.views.iter().any(|view| view.dirty != 0)
+        (self.openers.is_empty() || !self.attributes.no_write_behind) && self.has_unwritten()
     }
 }
 
@@ -812,7 +816,7 @@ impl<H: CacheHost> DriverCache<H> {
         let streams = &unsafe { self.state() }.streams;
         let found = streams
             .values()
-            .any(|known| known.views.iter().any(|view| view.dirty != 0) && of(known.file));
+            .any(|known| known.has_unwritten() && of(known.file));
         self.host.unlock();
         found
     }
@@ -1054,15 +1058,17 @@ impl<H: CacheHost> DriverCache<H> {
     }
 
     /// Write everything that waits, under each stream's lazy write callbacks, and let go of the
-    /// closed streams. Returns whether data is left to write.
+    /// closed streams. What another thread is writing lazily is written too when this returns.
+    /// Returns whether data is left to write.
     pub fn lazy_write(&self) -> bool {
         self.host.lock();
         let mut after = 0;
         // SAFETY: the lock is held at every use.
         unsafe {
             loop {
-                let waiting =
-                    |known: &Stream| known.openers.is_empty() || known.is_lazily_written();
+                let waiting = |known: &Stream| {
+                    known.openers.is_empty() || known.lazy_writer || known.is_lazily_written()
+                };
                 let next = self
                     .state()
                     .streams
