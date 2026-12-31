@@ -413,7 +413,10 @@ impl OuterTail {
             b"done", self.record, self.callback_args, &self.provider_stack, result);
         match result {
             Ok(value) => value,
-            Err(status) => hosted_provider_callback_failure(status),
+            Err(status) => {
+                trace_hosted_provider_callback_failure_stage(self.record, b"service", status);
+                hosted_provider_callback_failure(status)
+            }
         }
     }
 }

@@ -1,9 +1,10 @@
-//! The miniport's shadow of a sent packet (#1268).
+//! The miniport's shadow of a packet that ndis lends it, to send (#1268) or to fill (#1269).
 //!
-//! ndis lends a packet to the miniport from `MiniportSend` until the miniport completes it,
-//! either by returning something other than `PENDING` or through `NdisMSendComplete`. The shadow
-//! and the buffers made for it live exactly that long: ndis hands the packet's address out again
-//! once the send is over, and a shadow that outlived it would describe the wrong packet.
+//! The loan lasts from `MiniportSend` or `MiniportTransferData` until the miniport completes it,
+//! either by returning something other than `PENDING` or through `NdisMSendComplete` or
+//! `NdisMTransferDataComplete`. The shadow and the buffers made for it live exactly that long:
+//! the packet's address is handed out again once the loan is over, and a shadow that outlived it
+//! would describe the wrong packet.
 
 use super::*;
 
@@ -17,7 +18,7 @@ pub(super) unsafe fn lend(
     dependent_inst: DriverInstance,
     packet: u64,
 ) -> Result<HostedProviderNdisPacketShadow, i32> {
-    // ndis cannot send a packet that the miniport still owns, so this one is left over.
+    // ndis cannot lend a packet that the miniport still owns, so this one is left over.
     if let Some((index, _)) = find_hosted_provider_ndis_packet_shadow_by_provider_for_dependent(
         provider_instance, dependent_instance, packet,
     ) {
@@ -29,7 +30,7 @@ pub(super) unsafe fn lend(
     )
 }
 
-/// `MiniportSend` has ended with `result`. The packet stays lent only while it is pending.
+/// The miniport's handler has ended with `result`. The packet stays lent only while it is pending.
 pub(super) unsafe fn call_returned(
     provider_instance: usize,
     provider_inst: DriverInstance,
@@ -59,7 +60,7 @@ pub(super) unsafe fn call_returned(
     synced.and(result)
 }
 
-/// The miniport completes `dependent_packet`. ndis returns it to its protocol inside this call,
+/// The miniport gives `dependent_packet` back. ndis returns it to its protocol inside this call,
 /// so the shadow ends before ndis is entered.
 pub(super) unsafe fn complete(
     provider_instance: usize, dependent_instance: usize, dependent_packet: u64,
