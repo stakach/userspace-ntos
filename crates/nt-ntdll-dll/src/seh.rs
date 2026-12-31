@@ -889,6 +889,9 @@ pub unsafe fn rtl_unwind_ex(
     };
 }
 
+/// The walk came to the end of the stack without a frame at the target address.
+const STATUS_INVALID_UNWIND_TARGET: u32 = 0xC000_0029;
+
 unsafe fn rtl_unwind_ex_from_context(
     target_frame: u64,
     target_ip: u64,
@@ -926,6 +929,8 @@ unsafe fn rtl_unwind_ex_from_context(
         exception_record
     };
 
+    // Without a target the unwind goes to the end of the stack.
+    let mut reached = target_frame == 0;
     // Work on a copy so we can advance frame-by-frame while running finallys.
     let mut work = AlignedContext::zeroed();
     // SAFETY: copy the caller context.
@@ -989,6 +994,7 @@ unsafe fn rtl_unwind_ex_from_context(
 
         if establisher == target_frame {
             // Reached the target: transfer control to target_ip at target_frame with RAX=retval.
+            reached = true;
             break;
         }
 
@@ -1026,6 +1032,13 @@ unsafe fn rtl_unwind_ex_from_context(
         }
         // SAFETY: this non-target frame and its termination handler completed successfully.
         unsafe { publish_completed_unwind_frame(context_record, work_ptr) };
+    }
+
+    if !reached {
+        // The registers of the target function are not known, so nothing can go on there.
+        // SAFETY: raising from this live frame.
+        unsafe { rtl_raise_status(STATUS_INVALID_UNWIND_TARGET) };
+        return;
     }
 
     // Continue in the target function with the registers it had at its call, so also with its

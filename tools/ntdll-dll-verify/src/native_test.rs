@@ -70,6 +70,7 @@ const FILE_IMPORTS: &[&str] = &[
     "RtlLookupFunctionEntry",
     "RtlVirtualUnwind",
     "RtlUnwindEx",
+    "__C_specific_handler",
     "RtlUserThreadStart",
     "RtlExitUserThread",
     "sin",

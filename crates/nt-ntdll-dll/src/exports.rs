@@ -22479,6 +22479,38 @@ pub unsafe extern "system" fn rtl_virtual_unwind(
     }
 }
 
+/// The unwind information of a dispatcher that the kernel enters with a CONTEXT at RSP: the machine
+/// frame lies `$machine_frame` bytes above it. A stack walk goes on from here in the interrupted
+/// code with the registers of the CONTEXT.
+#[cfg(target_arch = "x86_64")]
+macro_rules! seh_context_frame {
+    ($machine_frame:literal) => {
+        concat!(
+            ".seh_pushframe\n",
+            ".seh_stackalloc ", $machine_frame, "\n",
+            ".seh_savereg rbx, 0x90\n",
+            ".seh_savereg rbp, 0xA0\n",
+            ".seh_savereg rsi, 0xA8\n",
+            ".seh_savereg rdi, 0xB0\n",
+            ".seh_savereg r12, 0xD8\n",
+            ".seh_savereg r13, 0xE0\n",
+            ".seh_savereg r14, 0xE8\n",
+            ".seh_savereg r15, 0xF0\n",
+            ".seh_savexmm xmm6, 0x200\n",
+            ".seh_savexmm xmm7, 0x210\n",
+            ".seh_savexmm xmm8, 0x220\n",
+            ".seh_savexmm xmm9, 0x230\n",
+            ".seh_savexmm xmm10, 0x240\n",
+            ".seh_savexmm xmm11, 0x250\n",
+            ".seh_savexmm xmm12, 0x260\n",
+            ".seh_savexmm xmm13, 0x270\n",
+            ".seh_savexmm xmm14, 0x280\n",
+            ".seh_savexmm xmm15, 0x290\n",
+            ".seh_endprologue\n",
+        )
+    };
+}
+
 /// `KiUserApcDispatcher` — user-mode APC entry.
 ///
 /// ReactOS enters this symbol with `RSP` pointing at an amd64 `CONTEXT` frame. The first four qwords
@@ -22493,6 +22525,8 @@ pub unsafe extern "system" fn rtl_virtual_unwind(
 #[export_name = "KiUserApcDispatcher"]
 pub unsafe extern "C" fn ki_user_apc_dispatcher() -> ! {
     core::arch::naked_asm!(
+        ".seh_proc {this}",
+        seh_context_frame!("0x530"),
         // CONTEXT.P4Home = NormalRoutine. A null routine is a bare alert: just resume.
         "mov r10, [rsp + 0x18]",
         "test r10, r10",
@@ -22510,6 +22544,8 @@ pub unsafe extern "C" fn ki_user_apc_dispatcher() -> ! {
         "mov ecx, eax",
         "call {raise_status}",
         "int3",
+        ".seh_endproc",
+        this = sym ki_user_apc_dispatcher,
         continue_ex = sym nt_ntdll::trap_stubs::nt_continue_ex,
         raise_status = sym rtl_raise_status,
     );
@@ -22565,6 +22601,8 @@ pub unsafe extern "system" fn ki_raise_user_exception_dispatcher() {
 #[export_name = "KiUserExceptionDispatcher"]
 pub unsafe extern "C" fn ki_user_exception_dispatcher() -> ! {
     core::arch::naked_asm!(
+        ".seh_proc {this}",
+        seh_context_frame!("0x590"),
         "cld",
         "mov rax, [rip + {prepare}]",
         "test rax, rax",
@@ -22577,6 +22615,8 @@ pub unsafe extern "C" fn ki_user_exception_dispatcher() -> ! {
         "mov rdx, rsp",
         "call {dispatch}",
         "ud2",
+        ".seh_endproc",
+        this = sym ki_user_exception_dispatcher,
         prepare = sym crate::wow64_process::PREPARE_FOR_EXCEPTION,
         dispatch = sym crate::seh::ki_user_exception_dispatcher,
     );
@@ -22615,6 +22655,11 @@ const USER32_CALLBACK_COUNT: u32 = 21;
 #[export_name = "KiUserCallbackDispatcher"]
 pub unsafe extern "C" fn ki_user_callback_dispatcher() -> ! {
     core::arch::naked_asm!(
+        // A UCALLOUT_FRAME ends with a machine frame. The callback's caller is above it.
+        ".seh_proc {this}",
+        ".seh_pushframe",
+        ".seh_stackalloc 0x30",
+        ".seh_endprologue",
         // ReactOS amd64 dispatch.S requires an aligned, fully materialized UCALLOUT_FRAME.
         "test rsp, 15",
         "jnz 3f",
@@ -22667,6 +22712,8 @@ pub unsafe extern "C" fn ki_user_callback_dispatcher() -> ! {
         "mov ecx, eax",
         "call {raise_status}",
         "int3",
+        ".seh_endproc",
+        this = sym ki_user_callback_dispatcher,
         callback_count = const USER32_CALLBACK_COUNT,
         callback_return = sym nt_ntdll::trap_stubs::nt_callback_return,
         raise_status = sym rtl_raise_status,

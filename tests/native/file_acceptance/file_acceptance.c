@@ -102,6 +102,7 @@ IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
 IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
+IMPORT int __C_specific_handler(void *, void *, void *, void *);
 IMPORT void RtlUserThreadStart(void *, void *);
 IMPORT void RtlExitUserThread(NTSTATUS);
 IMPORT void *RtlAddVectoredExceptionHandler(uint32_t, void *);
@@ -1614,6 +1615,43 @@ static void leave_by_unwind(void *frame, void *landing, void *stack)
     (void)stack;
     RtlUnwindEx(frame, landing, 0, (void *)0x55, &context, 0);
 }
+/* The fault of the processor itself. The unwind goes from the exception filter through the frame that
+   the kernel made for the exception, and the `__finally` runs on the way. */
+static volatile uint32_t fault_finally;
+__declspec(noinline) static void fault(void)
+{
+    __asm__ volatile("movl $0x9999, %%r12d" ::: "r12");
+    *(volatile int *)0x10 = 1;
+}
+/* Clang guards the calls in a `__try`, not its own loads and stores. */
+__declspec(noinline) static void fault_in_try(void)
+{
+    __try {
+        fault();
+    } __finally {
+        ++fault_finally;
+    }
+}
+static int unwind_from_filter(void **pointers, void *frame, void *landing)
+{
+    CONTEXT context;
+    RtlUnwindEx(frame, landing, pointers[0], (void *)0x33, &context, 0);
+    return 0;
+}
+static void leave_by_fault(void *frame, void *landing, void *stack)
+{
+    (void)stack;
+    fault_finally = 0;
+    __try { fault_in_try(); }
+    __except (unwind_from_filter((void **)_exception_info(), frame, landing)) { fail(); }
+}
+static uint32_t unwind_to_no_frame(void)
+{
+    CONTEXT context; volatile uint32_t code = 0;
+    __try { RtlUnwindEx((void *)8, (void *)8, 0, 0, &context, 0); }
+    __except (code = (uint32_t)_exception_code(), 1) { return code; }
+    return 0;
+}
 static void unwind_end(const char *name, void (*leave)(void *, void *, void *), uint64_t value,
                        uint64_t kept)
 {
@@ -1629,6 +1667,9 @@ static void unwind_case(void)
     unwind_end("unwind-consolidated", leave_by_consolidation, 0x77, 0x1234);
     eq("unwind-consolidated", "next-frame", consolidation_seen, 2 << 16 | 0x1234);
     eq("unwind-consolidated", "next-stack", consolidation_stack != 0, 1);
+    unwind_end("unwind-fault", leave_by_fault, 0x33, 0x1234);
+    eq("unwind-fault", "finally", fault_finally, 1);
+    eq("unwind-no-target", "status", unwind_to_no_frame(), 0xc0000029u);
     ++completed;
 }
 

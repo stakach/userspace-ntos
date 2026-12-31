@@ -688,6 +688,12 @@ REQUIRED = {
     ("unwind-consolidated", "stack"): 0,
     ("unwind-consolidated", "next-frame"): 0x21234,
     ("unwind-consolidated", "next-stack"): 1,
+    ("unwind-fault", "landed"): 1,
+    ("unwind-fault", "value"): 0x33,
+    ("unwind-fault", "register"): 0x1234,
+    ("unwind-fault", "stack"): 0,
+    ("unwind-fault", "finally"): 1,
+    ("unwind-no-target", "status"): 0xC0000029,
     ("PASS", "cases"): 55,
     ("EXIT-REQUEST", "status"): 0,
 }
