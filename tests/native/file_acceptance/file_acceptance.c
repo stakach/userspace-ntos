@@ -1591,8 +1591,19 @@ static void leave_by_long_jump(void *frame, void *landing, void *stack)
 {
     CONTEXT context; EXCEPTION_RECORD record = {0};
     _Alignas(16) uint64_t buffer[32] = {0};
-    buffer[0] = buffer[3] = (uintptr_t)frame; buffer[1] = buffer[2] = (uintptr_t)stack;
-    buffer[6] = 0x5678; buffer[10] = (uintptr_t)landing; buffer[11] = 0x027f00001f80ull;
+    /* The registers of unwind_frame, as setjmp saves them there. Only R12 is another value. */
+    uint64_t image = 0, establisher = 0; void *data = 0;
+    RtlCaptureContext(&context);
+    uint64_t rip = *reg(&context, CONTEXT_RIP);
+    void *function = RtlLookupFunctionEntry(rip, &image, 0);
+    (void)RtlVirtualUnwind(0, image, rip, function, &context, &data, &establisher, 0);
+    static const uint16_t saved[] = {0x90, 0x98, 0xa0, 0xa8, 0xb0, 0xd8, 0xe0, 0xe8, 0xf0};
+    for (unsigned index = 0; index != 9; ++index) buffer[1 + index] = *reg(&context, saved[index]);
+    for (unsigned index = 0; index != 20; ++index)
+        buffer[12 + index] = *reg(&context, 0x200 + index * 8);
+    if (buffer[2] != (uintptr_t)stack || buffer[3] != (uintptr_t)frame) fail();
+    buffer[0] = (uintptr_t)frame; buffer[6] = 0x5678;
+    buffer[10] = (uintptr_t)landing; buffer[11] = 0x027f00001f80ull;
     record.Code = 0x80000026u; record.Count = 1;
     record.Information[0] = (uintptr_t)buffer;
     RtlUnwindEx(frame, landing, &record, (void *)0x99, &context, 0);
