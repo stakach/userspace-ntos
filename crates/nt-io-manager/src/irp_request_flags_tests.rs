@@ -213,8 +213,15 @@ fn illegal_driver_words_are_refused() {
 #[test]
 fn an_associated_irp_is_the_drivers_own_affair() {
     assert_eq!(split(major::IRP_MJ_READ, IRP_ASSOCIATED_IRP), split(major::IRP_MJ_READ, 0));
+}
+
+#[test]
+fn only_a_buffered_request_has_a_system_buffer() {
+    assert_eq!(system_buffer_of(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER, 0x3000), 0x3000);
+    // A part of a request: the union holds the whole one.
     assert_eq!(system_buffer_of(IRP_ASSOCIATED_IRP | IRP_NOCACHE, 0x3000), 0);
-    assert_eq!(system_buffer_of(IRP_NOCACHE, 0x3000), 0x3000);
+    // The whole one: the union holds the number of parts that are not done.
+    assert_eq!(system_buffer_of(IRP_PAGING_IO | IRP_NOCACHE | IRP_SYNCHRONOUS_PAGING_IO, 1), 0);
 }
 
 #[test]

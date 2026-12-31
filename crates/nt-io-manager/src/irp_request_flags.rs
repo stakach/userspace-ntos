@@ -33,10 +33,11 @@ pub const fn is_operation_synchronous(irp_flags: u32, file_flags: u32) -> bool {
     }
 }
 
-/// The system buffer that `Irp->AssociatedIrp` names, 0 for none. In an IRP that is a part of
-/// another one (`IoMakeAssociatedIrp`) the union holds that other IRP.
+/// The system buffer that `Irp->AssociatedIrp` names, 0 for none. The union is that only in
+/// buffered I/O. When a driver splits a request, it holds the number of parts in the whole
+/// request, and the whole request in a part (`IoMakeAssociatedIrp`).
 pub const fn system_buffer_of(irp_flags: u32, associated: u64) -> u64 {
-    if irp_flags & IRP_ASSOCIATED_IRP != 0 { 0 } else { associated }
+    if irp_flags & (IRP_BUFFERED_IO | IRP_ASSOCIATED_IRP) == IRP_BUFFERED_IO { associated } else { 0 }
 }
 
 /// The Memory Manager transfer that issued a paging IRP.

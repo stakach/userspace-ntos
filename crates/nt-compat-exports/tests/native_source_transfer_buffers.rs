@@ -26,12 +26,23 @@ fn a_forwarded_read_finds_its_buffers() {
         String::from_utf8_lossy(&ran.stderr));
 }
 
+/// cdfs marks a request that it splits by putting the number of its parts in the union.
+#[test]
+fn a_completed_request_that_was_split_has_no_system_buffer() {
+    let launch: String = include_str!("../../../components/ntos-executive/src/driver_launch.rs")
+        .split_whitespace().collect();
+    let completion = launch.split_once("letinformation=read_unaligned((irp+0x38)as*constu64);").unwrap().1;
+    let completion = &completion[..completion.find("letsource=").unwrap()];
+    assert!(completion.contains("letsysbuf=nt_io_manager::irp_request_flags::system_buffer_of(irp_flags,"));
+}
+
 /// The production rule for `Irp->AssociatedIrp`.
 const RULE: &str = include_str!("../../nt-io-manager/src/irp_request_flags.rs");
 
 const SUPPORT: &str = r##"
 use core::ptr::read_unaligned;
 const IRP_ASSOCIATED_IRP: u32 = 8;
+const IRP_BUFFERED_IO: u32 = 0x10;
 #[derive(Clone, Copy, PartialEq, Debug)] struct Domain;
 #[derive(Clone, Copy, PartialEq, Debug)] enum SourceIrpOwner { HostedDriver(usize), HostedCaller(usize), Win32k }
 #[derive(Clone, Copy, PartialEq, Debug)] struct SourceIrpTicket;
@@ -92,7 +103,7 @@ fn buffers(owner: SourceIrpOwner, mdl: u64, system: u64, user: u64) -> Option<So
 }
 fn transfer(kind: DeviceTransferKind, owner: SourceIrpOwner, mdl: u64, system: u64, user: u64)
     -> Option<SourceDeviceTransferBuffers> {
-    sent(kind, owner, 0, mdl, system, user)
+    sent(kind, owner, if system != 0 { IRP_BUFFERED_IO } else { 0 }, mdl, system, user)
 }
 fn sent(kind: DeviceTransferKind, owner: SourceIrpOwner, flags: u32, mdl: u64, associated: u64, user: u64)
     -> Option<SourceDeviceTransferBuffers> {
