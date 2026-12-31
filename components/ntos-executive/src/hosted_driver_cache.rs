@@ -2,6 +2,7 @@
 //! domain; this gives it memory, a lock, paging requests and a lazy writer.
 
 use super::hosted_driver_file_request::FileRequest;
+use super::hosted_driver_cache_lock::CacheLock;
 use super::hosted_driver_cache_mdl as mdl;
 use super::*;
 use alloc::vec::Vec;
@@ -25,32 +26,20 @@ const SECTION_SHARED_CACHE_MAP: u64 = 0x08;
 const UNINITIALIZE_EVENT: u64 = 0x08;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 
-/// A thread that waits for the cache, on its own stack.
-struct Waiter {
-    event: [u64; 3],
-    next: *mut Waiter,
-}
-
 pub(super) struct Host {
-    mutex: [u64; 7], // FAST_MUTEX
+    lock: CacheLock,
     timer: [u64; 8],
     dpc: [u64; 8],
     work_item: [u64; 4],
-    waiters: AtomicU64,
     timer_armed: AtomicBool,
     work_queued: AtomicBool,
 }
 
 pub(super) type Cache = DriverCache<Host>;
 
-const _: () = assert!(nt_kernel_exec::executive_sync::fast_mutex_layout::SIZE_OF <= 56);
 const _: () = assert!(KDPC_SIZE <= 64);
 
 impl Host {
-    fn mutex(&self) -> u64 {
-        self.mutex.as_ptr() as u64
-    }
-
     fn queue_lazy_write(&self) {
         if self.work_queued.swap(true, Ordering::AcqRel) {
             return;
@@ -79,40 +68,19 @@ impl Host {
 
 impl CacheHost for Host {
     fn lock(&self) {
-        hosted_driver_fast_mutex::acquire(self.mutex());
+        self.lock.acquire();
     }
 
     fn unlock(&self) {
-        hosted_driver_fast_mutex::release(self.mutex());
+        self.lock.release();
     }
 
     fn wait(&self) {
-        let mut waiter = Waiter {
-            event: [0; 3],
-            next: self.waiters.load(Ordering::Relaxed) as *mut Waiter,
-        };
-        let event = waiter.event.as_mut_ptr() as u64;
-        s_ke_initialize_event(event, 0, 0);
-        self.waiters.store(&raw mut waiter as u64, Ordering::Relaxed);
-        self.unlock();
-        let status = s_ke_wait_for_single_object(event, 0, 0, 0, 0);
-        if status != STATUS_SUCCESS {
-            // The event is still on the list, so this frame cannot be left.
-            unsafe { crate::provider_bugcheck::report(0x34, [event, status as u32 as u64, 0, 0]) };
-        }
-        self.lock();
+        self.lock.wait();
     }
 
     fn notify(&self) {
-        let mut waiter = self.waiters.swap(0, Ordering::Relaxed) as *mut Waiter;
-        while !waiter.is_null() {
-            // SAFETY: the lock is held, and a waiter needs it to leave its frame.
-            unsafe {
-                let next = (*waiter).next;
-                s_ke_set_event((*waiter).event.as_mut_ptr() as u64, 0, 0);
-                waiter = next;
-            }
-        }
+        self.lock.notify();
     }
 
     fn allocate_view(&self) -> *mut u8 {
@@ -253,17 +221,15 @@ fn cache() -> Result<&'static Cache, i32> {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         let host = Host {
-            mutex: [0; 7],
+            lock: CacheLock::new(),
             timer: [0; 8],
             dpc: [0; 8],
             work_item: [0; 4],
-            waiters: AtomicU64::new(0),
             timer_armed: AtomicBool::new(false),
             work_queued: AtomicBool::new(false),
         };
         (memory as *mut Cache).write(Cache::new(host, MAXIMUM_VIEWS));
         let made = &*(memory as *const Cache);
-        hosted_driver_fast_mutex::initialize(made.host.mutex());
         s_ke_initialize_timer(made.host.timer.as_ptr() as u64);
         let routine = lazy_write_due as *const () as usize as u64;
         s_ke_initialize_dpc(made.host.dpc.as_ptr() as u64, routine, 0);
