@@ -33,6 +33,12 @@ pub const fn is_operation_synchronous(irp_flags: u32, file_flags: u32) -> bool {
     }
 }
 
+/// The system buffer that `Irp->AssociatedIrp` names, 0 for none. In an IRP that is a part of
+/// another one (`IoMakeAssociatedIrp`) the union holds that other IRP.
+pub const fn system_buffer_of(irp_flags: u32, associated: u64) -> u64 {
+    if irp_flags & IRP_ASSOCIATED_IRP != 0 { 0 } else { associated }
+}
+
 /// The Memory Manager transfer that issued a paging IRP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagingTransfer {

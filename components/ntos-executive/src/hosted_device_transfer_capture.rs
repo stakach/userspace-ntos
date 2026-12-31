@@ -4,6 +4,7 @@ use super::*;
 use super::hosted_source_pool_memory::SourcePoolMemory;
 use nt_io_manager::{
     hosted_forward_target::HostedForwardTarget,
+    irp_request_flags::system_buffer_of,
     kernel_irp_builder::{validate_kernel_irp_dispatch_cursor, KernelIrpDispatchHeader},
     retained_query_path_forward::SourceIrpTicket,
     source_device_transfer::{admit_source_device_transfer, DeviceTransferKind,
@@ -166,7 +167,7 @@ fn request_from_packet(
         byte_offset: read.byte_offset,
         stack_flags: stack.flags,
         irp_flags: irp.flags,
-        system_buffer: irp.associated_irp_system_buffer.0,
+        system_buffer: system_buffer_of(irp.flags, irp.associated_irp_system_buffer.0),
         mdl: irp.mdl_address.0,
         user_buffer: irp.user_buffer.0,
     }

@@ -1,6 +1,7 @@
 //! Root-owned lifetime authority for driver-allocated and caller-projected source IRPs.
 
 use super::*;
+use nt_io_manager::irp_request_flags::system_buffer_of;
 use nt_io_manager::pending_irp_graph::captured::{CapturedGraph, GraphRoles, PreparedInventory};
 use nt_io_manager::pending_irp_graph::GraphReleaseKind;
 use nt_io_manager::pending_irp_graph_retirement::{retire_whole_graph, RETIRE_WHOLE_GRAPH};
@@ -4234,7 +4235,9 @@ unsafe fn packet_transfer_buffers_unlocked(
     let irp = hosted_pool_allocation_exec_va(
         inst.exec_pool_va, owner.component_address, owner.bytes,
     )?;
-    let system_address = read_unaligned((irp + 0x18) as *const u64);
+    let system_address = system_buffer_of(
+        read_unaligned((irp + 0x10) as *const u32), read_unaligned((irp + 0x18) as *const u64),
+    );
     let mdl_address = read_unaligned((irp + 0x08) as *const u64);
     let bytes = u64::from(length);
     let system_buffer = if system_address != 0 {
