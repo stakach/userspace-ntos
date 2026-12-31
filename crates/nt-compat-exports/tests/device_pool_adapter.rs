@@ -1322,6 +1322,22 @@ fn disk_vpb_is_allocated_by_executive_and_retired_by_exact_owner() {
         assert_eq!(read_unaligned((vpb_exec + 2) as *const u16), 0x60);
         assert_eq!(read_unaligned((vpb_exec + 0x10) as *const u64), ADDRESS);
         assert!(native::generic_free_admission(pool.inst, vpb).is_err());
+
+        // A file system that gives up a volume puts its spare block into the device and frees the
+        // first one. What stands in the device then belongs to the device.
+        let spare = hosted_instance_pool_alloc_unlocked_for_test(pool.inst, 0x60);
+        let small = hosted_instance_pool_alloc_unlocked_for_test(pool.inst, 0x10);
+        for refused in [small, spare + 8, ADDRESS] {
+            write_unaligned((device_exec + 0x38) as *mut u64, refused);
+            assert!(native::generic_free_admission(pool.inst, vpb).is_err(), "{refused:#x}");
+        }
+        assert!(hosted_instance_pool_free_for_test(pool.inst, small));
+        write_unaligned((device_exec + 0x38) as *mut u64, spare);
+        assert!(native::generic_free_admission(pool.inst, spare).is_ok(), "not yet the device's");
+        assert!(native::generic_free_admission(pool.inst, vpb).is_ok());
+        assert!(hosted_instance_pool_free_for_test(pool.inst, vpb));
+        assert!(native::generic_free_admission(pool.inst, spare).is_err());
+        let vpb = spare;
         let registration = io_manager_mut().bind_hosted_device_pointer(domain, ADDRESS, device).unwrap();
         native::record_accepted_registration(pool.inst, registration).unwrap();
         io_manager_mut().retire_hosted_device_pointer(registration).unwrap();
