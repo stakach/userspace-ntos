@@ -28,6 +28,7 @@ struct Disk {
     views: usize,
     most_views: usize,
     lazy: i32,
+    second_writers: u32,
     urgent: bool,
     refuse_lazy: bool,
 }
@@ -149,6 +150,8 @@ impl CacheHost for Host {
         self.assert_free();
         assert_eq!(owner.callbacks, 7);
         let mut disk = self.disk();
+        // File systems keep the lazy writer's thread, of which there is one for a file.
+        disk.second_writers += u32::from(disk.lazy != 0);
         disk.lazy += i32::from(!disk.refuse_lazy);
         !disk.refuse_lazy
     }
@@ -1063,4 +1066,42 @@ fn an_aborted_write_leaves_what_the_file_holds() {
     cache.abort(STREAM, pieces);
     assert!(read(&cache, 0, 2 * PAGE) == file[..2 * PAGE]);
     assert_eq!(read(&cache, 2 * PAGE, 3), b"new");
+}
+
+#[test]
+fn one_thread_at_a_time_writes_a_stream_lazily() {
+    const ROUNDS: usize = 200;
+    let host = Host {
+        threads: true,
+        ..Host::default()
+    };
+    let cache = DriverCache::new(host, 4);
+    cache.host.disk().files.insert(FILE, vec![0; VIEW]);
+    let owner = LazyWriteOwner {
+        callbacks: 7,
+        context: 8,
+    };
+    let sizes = CcFileSizes {
+        allocation_size: VIEW as i64,
+        file_size: VIEW as i64,
+        valid_data_length: 0,
+    };
+    assert_eq!(cache.open(STREAM, FILE, sizes, owner), Ok(true));
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            let cache = &cache;
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    let byte = [round as u8];
+                    assert_eq!(write(cache, thread * PAGE, &byte), Ok(true));
+                    cache.lazy_write();
+                    // Whoever wrote it, it is written when this returns.
+                    let disk = cache.host.disk();
+                    assert_eq!(disk.files[&FILE][thread * PAGE], byte[0]);
+                }
+            });
+        }
+    });
+    assert!(!cache.has_unwritten(|_| true));
+    assert_eq!(cache.host.disk().second_writers, 0);
 }

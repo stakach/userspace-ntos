@@ -137,6 +137,8 @@ struct Stream {
     active: u32,
     views: Vec<View>,
     events: Vec<u64>,
+    /// A thread writes under the lazy write callbacks. File systems expect one at a time.
+    lazy_writer: bool,
     failed_writes: u32,
 }
 
@@ -367,6 +369,7 @@ impl<H: CacheHost> DriverCache<H> {
                     active: 0,
                     views: Vec::new(),
                     events: Vec::new(),
+                    lazy_writer: false,
                     failed_writes: 0,
                 }),
             );
@@ -1088,7 +1091,17 @@ impl<H: CacheHost> DriverCache<H> {
         }
     }
 
+    /// Another thread's lazy write of the stream ends first.
     unsafe fn lazy_write_stream(&self, key: u64) {
+        while core::mem::replace(&mut self.state().stream(key).lazy_writer, true) {
+            self.host.wait();
+        }
+        self.lazy_write_alone(key);
+        self.state().stream(key).lazy_writer = false;
+        self.host.notify();
+    }
+
+    unsafe fn lazy_write_alone(&self, key: u64) {
         let owner = self.state().stream(key).owner;
         if !self.unlocked(|| self.host.acquire_for_lazy_write(owner)) {
             return;
