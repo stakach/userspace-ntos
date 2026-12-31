@@ -1708,11 +1708,11 @@ def prove_pointer_masked_command_prompt_search_result(
     return _prove_exact_command_query(image, masked)
 
 
-def _prove_console_text(image, predicate, name, missing, *, table=False):
+def _prove_console_text(image, predicate, name, missing):
     """Require text in the original PPM, or in its console window alone.
 
-    Scattered-text recognition can return the cells of a table row in any order, or drop one, so a
-    `table` is also read row by row.
+    Scattered-text recognition can return the words of a row in any order, or drop one, so the
+    console's text is read row by row last.
     """
     proof = _prove_image(image, predicate, missing)
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
@@ -1724,8 +1724,7 @@ def _prove_console_text(image, predicate, name, missing, *, table=False):
     interiors = [(left + 8, top + 28, right - 24, bottom - 8)
                  for left, top, right, bottom in windows]
     readings = [(crop, "11") for crop in [*windows, *interiors]]
-    if table:
-        readings += [(crop, "6") for crop in interiors]
+    readings += [(crop, "6") for crop in interiors]
     for crop, layout in readings:
         try:
             frame = crop_ppm(image, *crop)
@@ -1809,8 +1808,7 @@ def prove_closed_programs(image, names):
 def prove_process_list(image, names):
     """Require the running processes `names` in tasklist's table."""
     return _prove_console_text(image, lambda text: contains_process_list(text, names),
-                               "process list", f"not every process listed of {', '.join(names)}",
-                               table=True)
+                               "process list", f"not every process listed of {', '.join(names)}")
 
 
 def prove_run_dialog(image):

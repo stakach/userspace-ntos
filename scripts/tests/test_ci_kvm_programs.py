@@ -6,7 +6,7 @@ from unittest import mock
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
                                          contains_new_notepad, contains_process_list,
-                                         contains_run_dialog, prove_ping,
+                                         contains_run_dialog, prove_closed_programs,
                                          prove_process_list, VisualProof)
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
@@ -77,7 +77,7 @@ class ProgramsTests(unittest.TestCase):
         self.assertFalse(contains_process_list(text, ["cmd.exe"]))
         self.assertFalse(contains_process_list(text, ["sv.exe"]))
 
-    def test_a_table_is_read_by_rows_when_scattered_text_loses_a_cell(self):
+    def test_a_console_is_read_by_rows_when_scattered_text_loses_a_word(self):
         # First boot of run 52900991952: explorer.exe's id came before its name.
         scattered = "Command Prompt\n\n488\n\nexplorer.exe\n\n19,160\n"
         readings = []
@@ -95,9 +95,24 @@ class ProgramsTests(unittest.TestCase):
             self.assertTrue(prove_process_list("frame.ppm", ["explorer.exe"]).passed)
             self.assertEqual(readings, ["11", "11", "6"])
             self.assertFalse(prove_process_list("frame.ppm", ["cmd.exe"]).passed)
-            readings.clear()
-            self.assertFalse(prove_ping("frame.ppm", "127.0.0.1").passed)
-            self.assertEqual(readings, ["11", "11"], "other text keeps its readings")
+
+    def test_a_closed_program_is_found_when_its_row_was_scattered(self):
+        # First boot of run 52907570114: a word of the row before stood between name and id.
+        scattered = 'Command Prompt\n\n"winmine. exe\n\nsent to\n\nwith PID 1160,\n'
+        self.assertFalse(contains_closed_programs(scattered, ["winmine.exe"]))
+        row = 'Close message sent to top-level windows of process "winmine.exe" with PID 1160.\n'
+
+        def recognise(command, **_):
+            text = row if command[-1] == "6" else scattered
+            return SimpleNamespace(stdout=text.encode(), stderr=b"", returncode=0)
+
+        module = "scripts.ci_kvm_visual_proof."
+        with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
+                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "crop_ppm", return_value=b""), \
+                mock.patch(module + "subprocess.run", side_effect=recognise):
+            self.assertTrue(prove_closed_programs("frame.ppm", ["winmine.exe"]).passed)
+            self.assertFalse(prove_closed_programs("frame.ppm", ["calc.exe"]).passed)
 
 
 if __name__ == "__main__":
