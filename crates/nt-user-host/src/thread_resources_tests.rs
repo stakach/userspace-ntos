@@ -16,8 +16,8 @@ fn resources() -> ThreadMemoryResources<3> {
     resources.teb2_owner = 40;
     resources.teb2_target = 41;
     resources.teb2_scratch = 42;
-    resources.acs_owner = 50;
-    resources.acs_target = 51;
+    resources.teb3_owner = 50;
+    resources.teb3_target = 51;
     resources.ipc_owner = 60;
     resources.tramp_owner = 70;
     resources.tramp_target = 71;
@@ -52,7 +52,7 @@ fn unbuilt_target_does_not_fall_back_to_existing_backing_or_mirror() {
     resources.stack_target[0] = 0;
     resources.teb_target = 0;
     resources.teb2_target = 0;
-    resources.acs_target = 0;
+    resources.teb3_target = 0;
     resources.tramp_target = 0;
     for page in [0x10000, 0x13000, 0x14000, 0x15000, 0x16000] {
         assert_eq!(resources.expected_mapping_cap(page), None);

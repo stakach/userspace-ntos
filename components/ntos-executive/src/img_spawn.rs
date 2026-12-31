@@ -4,7 +4,7 @@
 use crate::*;
 
 #[path = "wow64_spawn.rs"]
-mod wow64_spawn;
+pub(crate) mod wow64_spawn;
 
 static NEXT_UNPUBLISHED_IMAGE_TOKEN: AtomicU64 = AtomicU64::new(1);
 

@@ -64,8 +64,8 @@ fn main_transport_transfer_leaves_private_stack_in_registry() {
     main.teb2_owner = 40;
     main.teb2_target = 41;
     main.teb2_scratch = 42;
-    main.acs_owner = 50;
-    main.acs_target = 51;
+    main.teb3_owner = 50;
+    main.teb3_target = 51;
     main.ipc_owner = 60;
     main.tramp_owner = 70;
     main.tramp_target = 71;
@@ -336,8 +336,8 @@ fn resources(pi: usize) -> ThreadMemoryResources<3> {
     resources.teb2_owner = 40;
     resources.teb2_target = 41;
     resources.teb2_scratch = 42;
-    resources.acs_owner = 50;
-    resources.acs_target = 51;
+    resources.teb3_owner = 50;
+    resources.teb3_target = 51;
     resources.ipc_owner = 60;
     resources.tramp_owner = 70;
     resources.tramp_target = 71;

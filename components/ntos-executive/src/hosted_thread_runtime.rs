@@ -579,7 +579,7 @@ impl HostedThreadRuntimeTable {
             let registered = owner.registered_memory.as_ref()
                 .filter(|registered| registered.matches(&owner.resources))
                 .ok_or(ThreadReconciliationError::OwnerChanged)?;
-            let mut pages = [0u64; TP_WORKER_STACK_FRAME_COUNT + 2];
+            let mut pages = [0u64; TP_WORKER_STACK_FRAME_COUNT + nt_user_host::thread_construction::TEB_PAGES];
             let mut len = 0;
             for page in registered.pages() {
                 *pages.get_mut(len).ok_or(ThreadReconciliationError::OwnershipConflict)? = page;

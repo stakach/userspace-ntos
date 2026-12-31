@@ -139,3 +139,24 @@ fn present_zero_and_wrapping_teb_are_errors_not_absence() {
         );
     }
 }
+
+/// A WOW64 thread has a second stack, which its 32-bit TEB describes with 32-bit fields.
+#[test]
+fn the_32_bit_teb_asks_for_the_release_of_its_own_stack() {
+    let (process, thread) = identity();
+    let capture = |flag: u8| {
+        ThreadStackReleaseRequest::capture_32_bit(process, thread, 0x7fdb_0000, |address, bytes| {
+            match address {
+                0x7fdb_2f75 => bytes[0] = flag,
+                0x7fdb_2e0c if flag != 0 => bytes.copy_from_slice(&0x0123_0000u32.to_le_bytes()),
+                _ => panic!("unexpected read at {address:#x}"),
+            }
+            Ok(())
+        })
+        .unwrap()
+    };
+    assert!(capture(0).is_none());
+    let request = capture(1).unwrap();
+    assert_eq!(request.deallocation_stack(), 0x0123_0000);
+    assert!(request.matches(process, thread, 0x7fdb_0000));
+}

@@ -13578,7 +13578,7 @@ unsafe fn spawn_requested_local_thread(
     procs: &[ProcExec],
     fault_ep: u64,
 ) -> Result<(), u32> {
-    if let ThreadStackOrigin::Caller(initial_teb) = request.stack_origin {
+    if let Some(initial_teb) = request.stack_origin.allocated_stack() {
         if let Err(status) = nt_handler.validate_hosted_caller_stack(
             request.publication.owner_pi, request.start, initial_teb,
         ) {
@@ -13738,7 +13738,7 @@ pub(crate) unsafe fn spawn_requested_remote_thread(
     }
     let badge = tp_worker_badge(request.target_pi, request.slot);
     let role = HostedThreadRole::TpWorker { slot: request.slot };
-    if let ThreadStackOrigin::Caller(initial_teb) = request.stack_origin {
+    if let Some(initial_teb) = request.stack_origin.allocated_stack() {
         if let Err(status) = nt_handler.validate_hosted_caller_stack(
             request.target_pi, request.start, initial_teb,
         ) {

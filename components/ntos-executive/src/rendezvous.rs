@@ -122,10 +122,10 @@ pub(crate) unsafe fn spawn_slot_thread(
     } else {
         (None, None)
     };
-    let user_context = if use_loader || matches!(stack_origin, ThreadStackOrigin::Caller(_)) {
-        let initial_teb = match stack_origin {
-            ThreadStackOrigin::Caller(initial_teb) => initial_teb,
-            ThreadStackOrigin::ConstructorStack => {
+    let user_context = if use_loader || stack_origin.allocated_stack().is_some() {
+        let initial_teb = match stack_origin.allocated_stack() {
+            Some(initial_teb) => initial_teb,
+            None => {
                 if start.rsp != window.context_rsp() {
                     return Err(HostedThreadSpawnFailure::Unstarted);
                 }

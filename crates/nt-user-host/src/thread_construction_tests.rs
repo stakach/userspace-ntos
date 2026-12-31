@@ -55,6 +55,9 @@ fn completed_registration_requires_every_observed_stack_and_teb_publication() {
         assert!(complete.matches(&resources));
         assert_eq!(complete.pages().collect::<Vec<_>>(), [0x10000, 0x11000, 0x30000, 0x31000]);
         assert_eq!(progress.completed_registration(&resources).unwrap(), complete);
+        progress.record_teb(2);
+        let wow64 = progress.completed_registration(&resources).unwrap();
+        assert!(wow64.pages().eq([0x10000, 0x11000, 0x30000, 0x31000, 0x32000]), "with its 32-bit TEB");
         let mut changed = resources;
         changed.client_pi = pi + 1;
         assert!(!complete.matches(&changed));

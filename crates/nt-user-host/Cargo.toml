@@ -28,6 +28,7 @@ nt-address-space = { workspace = true }
 nt-memory-manager = { workspace = true }
 nt-syscall-abi = { workspace = true }
 nt-user-callback = { workspace = true }
+nt-wow64 = { path = "../nt-wow64" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

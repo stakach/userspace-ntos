@@ -38,7 +38,8 @@ pub struct ThreadMemoryLayout {
 }
 
 impl ThreadMemoryLayout {
-    /// TEB memory includes both TEB pages and its private activation-context-stack page.
+    /// TEB memory is the two TEB pages and a third one: the activation context stack of a 64-bit
+    /// thread, or the 32-bit TEB of a WOW64 one.
     pub const fn new(
         stack_base: u64,
         stack_frames: u64,
@@ -164,8 +165,8 @@ pub struct ThreadMemoryResources<const STACK: usize> {
     pub teb2_scratch: u64,
     pub teb2_local_mirror: u64,
     pub teb2_local_source: u64,
-    pub acs_owner: u64,
-    pub acs_target: u64,
+    pub teb3_owner: u64,
+    pub teb3_target: u64,
     /// Directly allocated physical backing, mapped into the target, not a copied target alias.
     pub ipc_owner: u64,
     pub tramp_owner: u64,
@@ -190,8 +191,8 @@ impl<const STACK: usize> ThreadMemoryResources<STACK> {
             teb2_scratch: 0,
             teb2_local_mirror: 0,
             teb2_local_source: 0,
-            acs_owner: 0,
-            acs_target: 0,
+            teb3_owner: 0,
+            teb3_target: 0,
             ipc_owner: 0,
             tramp_owner: 0,
             tramp_target: 0,
@@ -229,8 +230,8 @@ impl<const STACK: usize> ThreadMemoryResources<STACK> {
                 self.teb2_scratch,
                 self.teb2_local_mirror,
                 self.teb2_local_source,
-                self.acs_owner,
-                self.acs_target,
+                self.teb3_owner,
+                self.teb3_target,
                 self.ipc_owner,
                 self.tramp_owner,
                 self.tramp_target,
@@ -315,8 +316,8 @@ impl<const STACK: usize> ThreadMemoryResources<STACK> {
                 ),
                 (
                     layout.teb.base + 2 * PAGE_SIZE,
-                    self.acs_owner,
-                    [self.acs_target, 0, 0, 0],
+                    self.teb3_owner,
+                    [self.teb3_target, 0, 0, 0],
                 ),
                 (layout.ipc.base, self.ipc_owner, [0, 0, 0, 0]),
                 (
@@ -383,7 +384,7 @@ impl<const STACK: usize> ThreadMemoryResources<STACK> {
                     self.teb2_local_source,
                 ],
             ),
-            (self.acs_owner, [self.acs_target, 0, 0, 0]),
+            (self.teb3_owner, [self.teb3_target, 0, 0, 0]),
             (self.ipc_owner, [0, 0, 0, 0]),
             (self.tramp_owner, [self.tramp_target, 0, 0, 0]),
         ] {

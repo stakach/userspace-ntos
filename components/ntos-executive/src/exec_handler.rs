@@ -13882,7 +13882,7 @@ impl ExecNtHandler {
         if start.rip == 0 {
             reject!(b"null-start-address", STATUS_INVALID_PARAMETER);
         }
-        if let Err(status) = self.admit_additional_thread(target_pi, initial_context.is_for_32_bit_code()) {
+        if let Err(status) = self.admit_start_mode(target_pi, &initial_context) {
             reject!(b"start-mode", status);
         }
         if let Err(status) = self.validate_hosted_caller_stack(target_pi, start, initial_teb) {
@@ -13894,7 +13894,7 @@ impl ExecNtHandler {
         let Some(slot) = self.first_free_hosted_tp_worker_slot(target_pi) else {
             reject!(b"no-free-thread-slot", STATUS_INSUFFICIENT_RESOURCES);
         };
-        let publication = match self.prepare_hosted_thread_publication(
+        let mut publication = match self.prepare_hosted_thread_publication(
             target_pi,
             caller_pid,
             start,
@@ -13914,7 +13914,16 @@ impl ExecNtHandler {
             self.abort_hosted_thread_publication(publication);
             reject!(b"reserve-thread-slot", STATUS_INSUFFICIENT_RESOURCES);
         }
-        if !self.remember_hosted_thread_user_stack(tid, initial_teb) {
+        let thread = match self.prepare_thread_start(target_pi, initial_context, initial_teb) {
+            Ok(thread) => thread,
+            Err(status) => {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return status;
+            }
+        };
+        publication.native_stack = thread.native_stack;
+        let start = thread.context.startup_projection();
+        if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
             return nt_process::STATUS_INVALID_PARAMETER;
         }
@@ -13923,8 +13932,8 @@ impl ExecNtHandler {
             slot,
             pml4,
             start,
-            initial_context,
-            stack_origin: ThreadStackOrigin::Caller(initial_teb),
+            initial_context: thread.context,
+            stack_origin: thread.origin,
             cid_proc: target_pid as u64,
             cid_thread: tid,
             resume: !create_suspended,
@@ -14002,7 +14011,10 @@ impl ExecNtHandler {
         hide_from_debugger: bool,
         handle_out: u64,
     ) -> Result<HostedThreadSpawnRequest, u32> {
-        self.admit_additional_thread(target_pi, false)?;
+        // The kernel would also have to make the stack of the 32-bit code.
+        if unsafe { ClientEnvironment::of_process(target_pi) }.peb32.is_some() {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
         let (slot, publication) = self.create_hosted_worker_thread_from_start(
             target_pi,
             caller_pid,
@@ -14315,6 +14327,7 @@ impl ExecNtHandler {
             client_id_out,
             kind,
             fresh,
+            native_stack: None,
         })
     }
 
@@ -14384,6 +14397,9 @@ impl ExecNtHandler {
         publication: PreparedHostedThreadPublication,
     ) {
         let _ = self.pm.cancel_bound_handle(publication.handle);
+        if let Some(native_stack) = publication.native_stack {
+            unsafe { self.free_native_stack(publication.owner_pi, native_stack) };
+        }
         if publication.handle_out != 0 {
             self.queue_write(publication.handle_out, 0);
         }
@@ -14541,9 +14557,7 @@ impl ExecNtHandler {
         let Some(pid) = self.pm_pid_for_pi(self.pi) else {
             return STATUS_INVALID_HANDLE;
         };
-        if let Err(status) = self.admit_additional_thread(
-            self.pi, initial_context.is_for_32_bit_code(),
-        ) {
+        if let Err(status) = self.admit_start_mode(self.pi, &initial_context) {
             return status;
         }
         let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
@@ -14563,7 +14577,7 @@ impl ExecNtHandler {
             print_str(b"\n");
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        let publication = match self.prepare_hosted_thread_publication(
+        let mut publication = match self.prepare_hosted_thread_publication(
             self.pi,
             pid,
             start,
@@ -14583,7 +14597,16 @@ impl ExecNtHandler {
             self.abort_hosted_thread_publication(publication);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if !self.remember_hosted_thread_user_stack(tid, initial_teb) {
+        let thread = match self.prepare_thread_start(self.pi, initial_context, initial_teb) {
+            Ok(thread) => thread,
+            Err(status) => {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return status;
+            }
+        };
+        publication.native_stack = thread.native_stack;
+        let start = thread.context.startup_projection();
+        if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
             return STATUS_INVALID_PARAMETER;
         }
@@ -14591,8 +14614,8 @@ impl ExecNtHandler {
             pi: self.pi,
             slot,
             start,
-            initial_context,
-            stack_origin: ThreadStackOrigin::Caller(initial_teb),
+            initial_context: thread.context,
+            stack_origin: thread.origin,
             publication,
         });
         print_str(b"[tp-worker] claimed pi=");

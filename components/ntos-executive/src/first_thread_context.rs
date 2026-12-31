@@ -28,10 +28,9 @@ impl ExecNtHandler {
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         // A WOW64 thread starts in 64-bit code, on a stack that its creator knows nothing about.
         if self.admit_start_mode(binding.pi, context)? {
-            let native = self.prepare_wow64_thread(binding, teb, context, stack)?;
-            return self.install_native_start(
-                binding, teb, &native.context, native.stack, native.stack_base,
-            );
+            let (context, stack, stack_base) =
+                self.prepare_wow64_thread(binding, teb, context, stack)?;
+            return self.install_native_start(binding, teb, &context, stack, stack_base);
         }
         self.install_native_start(binding, teb, context, stack, stack.stack_base)
     }

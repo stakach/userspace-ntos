@@ -52,7 +52,10 @@ pub struct Teb32 {
     _rsvd_f10: [u8; 0xF70 - 0xF10],
     /// `GdiBatchCount`: in a WOW64 thread the address of the 64-bit TEB.
     pub gdi_batch_count: u32,
-    _rsvd_f74: [u8; 0xFDC - 0xF74],
+    _rsvd_f74: u8,
+    /// Set by a thread that ends itself: the kernel is to free its 32-bit stack.
+    pub free_stack_on_termination: u8,
+    _rsvd_f76: [u8; 0xFDC - 0xF76],
     pub wow_teb_offset: i32,
     _rsvd_fe0: [u8; 0x1000 - 0xFE0],
 }
@@ -68,6 +71,7 @@ const _: () = assert!(offset_of!(Teb32, static_unicode_buffer) == 0xC00);
 const _: () = assert!(offset_of!(Teb32, deallocation_stack) == 0xE0C);
 const _: () = assert!(offset_of!(Teb32, tls_slots) == 0xE10);
 const _: () = assert!(offset_of!(Teb32, gdi_batch_count) == 0xF70);
+const _: () = assert!(offset_of!(Teb32, free_stack_on_termination) == 0xF75);
 const _: () = assert!(offset_of!(Teb32, wow_teb_offset) == 0xFDC);
 const _: () = assert!(size_of::<Teb32>() == 0x1000);
 const _: () = assert!(size_of::<Teb>() <= TEB32_OFFSET as usize);

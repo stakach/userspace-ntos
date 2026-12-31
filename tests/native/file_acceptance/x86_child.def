@@ -3,3 +3,10 @@ EXPORTS
     NtQueryInformationProcess
     NtAllocateVirtualMemory
     NtTerminateProcess
+    NtQueryVirtualMemory
+    NtWaitForSingleObject
+    NtQueryInformationThread
+    NtDelayExecution
+    NtClose
+    RtlCreateUserThread
+    RtlExitUserThread
