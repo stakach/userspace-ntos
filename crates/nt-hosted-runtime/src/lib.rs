@@ -172,7 +172,7 @@ pub use dxg_registration::{
     DxgSetTimingsRequest,
     DxgSourceVisibilityRequest,
     DxgRecommendationRequest, DxgVidPnInterfaceLayout, DxgVidPnPathLayout,
-    DxgModeSetMethod, DxgVidPnMethodRouteKey, DxgVidPnTableKind,
+    DxgModeSetMethod, DxgRecommendMonitorModesRequest, DxgVidPnMethodRouteKey, DxgVidPnTableKind,
     DxgContextAliasKey, DxgContextCookieRetirement,
     DxgCreateAllocationLayout, DxgCreateContextLayout, DxgCreateDeviceLayout,
     DxgDestroyAllocationLayout,

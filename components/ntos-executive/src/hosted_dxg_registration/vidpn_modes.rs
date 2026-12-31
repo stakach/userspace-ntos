@@ -51,7 +51,22 @@ impl ModeMethodFrame {
 }
 
 fn is_mode_set(kind: DxgVidPnTableKind) -> bool {
-    matches!(kind, DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet)
+    matches!(kind, DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet
+        | DxgVidPnTableKind::MonitorModeSet)
+}
+
+impl VidPnInFlight {
+    /// The mode set that a RecommendMonitorModes call is about. The miniport neither acquired it
+    /// nor has to release it, so it counts as assigned.
+    pub(super) fn hold_monitor_modes(&mut self, handle: u64, target: u32) -> Result<(), i32> {
+        let provider_allocation = self.vidpn.as_ref()
+            .ok_or(STATUS_DEVICE_NOT_READY)?.allocation;
+        self.mode_sets.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        self.mode_sets.push(ModeSetReceipt { kind: DxgVidPnTableKind::MonitorModeSet,
+            provider_handle: handle, provider_allocation, source_or_target_id: target,
+            references: 1, assigned: true });
+        Ok(())
+    }
 }
 
 fn hands_out_mode(method: DxgModeSetMethod) -> bool {
