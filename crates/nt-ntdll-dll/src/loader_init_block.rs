@@ -42,6 +42,21 @@ impl SystemDllInitBlock {
         self.set(9, module as usize);
     }
 
+    /// Write the block to the 32-bit `ntdll`.
+    ///
+    /// # Safety
+    /// `target` is that image's block, and no thread uses it yet.
+    unsafe fn copy_defined_words(&self, target: *mut u64) {
+        // SAFETY: the target has `DEFINED_WORDS` words, and this block has more.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(self).cast::<u64>(),
+                target,
+                DEFINED_WORDS,
+            );
+        }
+    }
+
     fn populate(&self, module: usize, entries: [usize; 5]) {
         for (index, entry) in entries.into_iter().enumerate() {
             self.set(index + 3, entry);
@@ -75,6 +90,10 @@ pub struct GuestEntries {
 
 const _: () = assert!(core::mem::size_of::<SystemDllInitBlock>() == 0xf0);
 
+/// The words with a meaning. The 32-bit `ntdll` has room for these only, although its block also
+/// says it has 0xf0 bytes; its other data follows directly.
+const DEFINED_WORDS: usize = 12;
+
 /// Data export, not a function. The object is initialized on DLL process attach.
 #[unsafe(no_mangle)]
 pub static LdrSystemDllInitBlock: SystemDllInitBlock = SystemDllInitBlock::new();
@@ -103,18 +122,35 @@ pub fn install(module: usize) {
 pub unsafe fn install_guest(module: u64, entries: GuestEntries) {
     LdrSystemDllInitBlock.populate_guest(module, entries);
     // SAFETY: the export is a writable object with the same layout; no thread uses it yet.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(LdrSystemDllInitBlock).cast::<u8>(),
-            entries.init_block as *mut u8,
-            core::mem::size_of::<SystemDllInitBlock>(),
-        );
-    }
+    unsafe { LdrSystemDllInitBlock.copy_defined_words(entries.init_block as *mut u64) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_32_bit_copy_leaves_the_data_behind_the_block() {
+        let block = SystemDllInitBlock::new();
+        block.populate_guest(
+            0x7c92_0000,
+            GuestEntries {
+                initialize_thunk: 1,
+                exception_dispatcher: 2,
+                apc_dispatcher: 3,
+                callback_dispatcher: 4,
+                thread_start: 5,
+                query_debug_information: 6,
+                init_block: 7,
+                freeze_time_bias: 8,
+            },
+        );
+        let mut guest = [u64::MAX; 30];
+        // SAFETY: the array is longer than the block.
+        unsafe { block.copy_defined_words(guest.as_mut_ptr()) };
+        assert_eq!(guest[..12], [0xf0, 0, 0, 1, 2, 3, 4, 5, 6, 0x7c92_0000, 7, 8]);
+        assert_eq!(guest[12..], [u64::MAX; 18]);
+    }
 
     #[test]
     fn block_has_released_size_and_reserved_words() {
