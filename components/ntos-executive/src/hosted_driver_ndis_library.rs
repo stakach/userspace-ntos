@@ -1,5 +1,5 @@
 //! NDIS library calls that work only with the calling driver's own objects, run by that driver
-//! (#1444): events, strings, the buffers of a packet and the driver's unload routine.
+//! (#1444): events, strings, the buffers of a packet, work items and the driver's unload routine.
 
 use super::*;
 
@@ -11,6 +11,16 @@ const NOTIFICATION_EVENT: u32 = 0;
 const PACKET_HEAD: u64 = 0x08;
 const PACKET_TAIL: u64 = 0x10;
 const PACKET_VALID_COUNTS: u64 = 0x28;
+
+/// `NDIS_HANDLE` of an I/O work item: a `WORK_QUEUE_ITEM`, then the caller's routine and context.
+const WORK_ITEM_ROUTINE: u64 = 0x10;
+const WORK_ITEM_PARAMETER: u64 = 0x18;
+const WORK_ITEM_CALLERS_ROUTINE: u64 = 0x20;
+const WORK_ITEM_CALLERS_CONTEXT: u64 = 0x28;
+const WORK_ITEM_BYTES: u64 = 0x30;
+const NON_PAGED_POOL: u64 = 0;
+const WORK_ITEM_TAG: u64 = u32::from_le_bytes(*b"NDwi") as u64;
+const DELAYED_WORK_QUEUE: u32 = 1;
 
 pub(super) fn export(dll: &str, name: &str) -> Option<u64> {
     if !dll.eq_ignore_ascii_case("ndis.sys") {
@@ -24,6 +34,9 @@ pub(super) fn export(dll: &str, name: &str) -> Option<u64> {
         "NdisInitializeString" => initialize_string as *const () as u64,
         "NdisUnchainBufferAtFront" => unchain_buffer_at_front as *const () as u64,
         "NdisMRegisterUnloadHandler" => register_unload_handler as *const () as u64,
+        "NdisAllocateIoWorkItem" => allocate_io_work_item as *const () as u64,
+        "NdisQueueIoWorkItem" => queue_io_work_item as *const () as u64,
+        "NdisFreeIoWorkItem" => free_io_work_item as *const () as u64,
         _ => return None,
     })
 }
@@ -83,4 +96,35 @@ pub(super) extern "win64" fn register_unload_handler(_wrapper: u64, routine: u64
             write_unaligned((driver + WDM_X64_DRIVER_UNLOAD_OFFSET as u64) as *mut u64, routine);
         }
     }
+}
+
+/// The adapter that the handle names cannot go away earlier: its driver has to free the item first.
+pub(super) extern "win64" fn allocate_io_work_item(_object: u64) -> u64 {
+    let item = s_ex_alloc_pool_tag(NON_PAGED_POOL, WORK_ITEM_BYTES, WORK_ITEM_TAG);
+    if item != 0 {
+        unsafe { core::ptr::write_bytes(item as *mut u8, 0, WORK_ITEM_BYTES as usize) };
+    }
+    item
+}
+
+pub(super) extern "win64" fn queue_io_work_item(item: u64, routine: u64, context: u64) {
+    unsafe {
+        write_unaligned((item + WORK_ITEM_ROUTINE) as *mut u64, run_io_work_item as *const () as u64);
+        write_unaligned((item + WORK_ITEM_PARAMETER) as *mut u64, item);
+        write_unaligned((item + WORK_ITEM_CALLERS_ROUTINE) as *mut u64, routine);
+        write_unaligned((item + WORK_ITEM_CALLERS_CONTEXT) as *mut u64, context);
+    }
+    s_ex_queue_work_item(item, DELAYED_WORK_QUEUE);
+}
+
+/// The routine may queue the item again or free it.
+unsafe extern "win64" fn run_io_work_item(item: u64) {
+    let routine = read_unaligned((item + WORK_ITEM_CALLERS_ROUTINE) as *const u64);
+    let context = read_unaligned((item + WORK_ITEM_CALLERS_CONTEXT) as *const u64);
+    let routine: unsafe extern "win64" fn(u64, u64) = core::mem::transmute(routine);
+    routine(context, item);
+}
+
+pub(super) extern "win64" fn free_io_work_item(item: u64) {
+    s_ex_free_pool_tag(item, WORK_ITEM_TAG);
 }

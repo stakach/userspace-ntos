@@ -9,7 +9,9 @@ const LEDGER: &str =
 fn a_forwarded_read_finds_its_buffers() {
     let lookup = LEDGER.split_once("unsafe fn device_transfer_buffers_unlocked(").unwrap().1
         .split_once("/// Where the executive reaches the data of a captured transfer").unwrap().0;
-    let source = format!("{SUPPORT}\nunsafe fn device_transfer_buffers_unlocked({lookup}\n{CASES}");
+    let rule = RULE.split_once("pub const fn system_buffer_of(").map_or(String::new(), |(_, rest)|
+        format!("const fn system_buffer_of({}\n}}\n", rest.split_once("\n}\n").unwrap().0));
+    let source = format!("{SUPPORT}\n{rule}\nunsafe fn device_transfer_buffers_unlocked({lookup}\n{CASES}");
     let directory = std::env::temp_dir().join(format!("nt-read-buffers-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let (input, binary) = (directory.join("fixture.rs"), directory.join("fixture"));
@@ -24,8 +26,23 @@ fn a_forwarded_read_finds_its_buffers() {
         String::from_utf8_lossy(&ran.stderr));
 }
 
+/// cdfs marks a request that it splits by putting the number of its parts in the union.
+#[test]
+fn a_completed_request_that_was_split_has_no_system_buffer() {
+    let launch: String = include_str!("../../../components/ntos-executive/src/driver_launch.rs")
+        .split_whitespace().collect();
+    let completion = launch.split_once("letinformation=read_unaligned((irp+0x38)as*constu64);").unwrap().1;
+    let completion = &completion[..completion.find("letsource=").unwrap()];
+    assert!(completion.contains("letsysbuf=nt_io_manager::irp_request_flags::system_buffer_of(irp_flags,"));
+}
+
+/// The production rule for `Irp->AssociatedIrp`.
+const RULE: &str = include_str!("../../nt-io-manager/src/irp_request_flags.rs");
+
 const SUPPORT: &str = r##"
 use core::ptr::read_unaligned;
+const IRP_ASSOCIATED_IRP: u32 = 8;
+const IRP_BUFFERED_IO: u32 = 0x10;
 #[derive(Clone, Copy, PartialEq, Debug)] struct Domain;
 #[derive(Clone, Copy, PartialEq, Debug)] enum SourceIrpOwner { HostedDriver(usize), HostedCaller(usize), Win32k }
 #[derive(Clone, Copy, PartialEq, Debug)] struct SourceIrpTicket;
@@ -86,8 +103,12 @@ fn buffers(owner: SourceIrpOwner, mdl: u64, system: u64, user: u64) -> Option<So
 }
 fn transfer(kind: DeviceTransferKind, owner: SourceIrpOwner, mdl: u64, system: u64, user: u64)
     -> Option<SourceDeviceTransferBuffers> {
+    sent(kind, owner, if system != 0 { IRP_BUFFERED_IO } else { 0 }, mdl, system, user)
+}
+fn sent(kind: DeviceTransferKind, owner: SourceIrpOwner, flags: u32, mdl: u64, associated: u64, user: u64)
+    -> Option<SourceDeviceTransferBuffers> {
     let mut irp = [0u64; 32];
-    (irp[1], irp[3], irp[14]) = (mdl, system, user);
+    (irp[1], irp[2], irp[3], irp[14]) = (mdl, u64::from(flags), associated, user);
     let inst = DriverInstance { exec_pool_va: irp.as_ptr() as u64 };
     unsafe { device_transfer_buffers_unlocked(3, inst, SourceIrpAllocation { owner, ..PACKET },
         SourceIrpTicket, kind, 0x200) }
@@ -120,6 +141,19 @@ fn a_write_names_its_data_and_a_flush_or_shutdown_names_nothing() {
     for kind in [Flush, Shutdown] {
         let none = transfer(kind, BUILT, 0, 0, 0).expect("a request without data");
         assert_eq!((none.memory, none.system_buffer, none.mdl), (None, None, None));
+    }
+}
+
+/// #1450: cdfs reads the last, partly used sector of a file with an IRP of its own. The union that
+/// holds a system buffer elsewhere holds the request that the IRP is a part of.
+#[test]
+fn a_part_of_a_request_does_not_take_the_whole_for_a_buffer() {
+    use DeviceTransferKind::{Read, Write};
+    for kind in [Read, Write] {
+        for master in [0x3000, 0xa000] {
+            let part = sent(kind, BUILT, IRP_ASSOCIATED_IRP, 0x2000, master, 0).expect("a locked MDL");
+            assert_eq!((part.memory, part.system_buffer), (Some(at(0x5000)), None));
+        }
     }
 }
 

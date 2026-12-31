@@ -16011,8 +16011,9 @@ unsafe fn complete_hosted_irp_with_owner(irp: u64, boost: u8) -> HostedIrpComple
         // the current IRP field, rather than the request's original buffer, is authoritative.
         // The buffer the driver actually filled is the live SystemBuffer. NPFS may replace the
         // original buffered-I/O allocation while completing a queued read.
-        let sysbuf = read_unaligned((irp + 0x18) as *const u64);
         let irp_flags = read_unaligned((irp + 0x10) as *const u32);
+        let sysbuf = nt_io_manager::irp_request_flags::system_buffer_of(
+            irp_flags, read_unaligned((irp + 0x18) as *const u64));
         let scsi_capture_valid = target.scsi_route.is_none_or(|route| {
             hosted_scsi_srb_provider::capture_completion(
                 route, IrpId(canonical_irp_id), target.data,
