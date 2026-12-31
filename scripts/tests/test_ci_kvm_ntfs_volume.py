@@ -88,7 +88,7 @@ class NtfsVolumeTests(unittest.TestCase):
         self.assertIn(f"scripts/{SCRIPT.name}", workflow)
         self.assertIn("scripts/ci_kvm_data_disk.py --file-system", workflow)
         self.assertIn("disc-volume", options)
-        self.assertIn(f"ntfs-volume|disc-volume) interact_args=(--interact scripts/{SCRIPT.name})",
+        self.assertIn(f"ntfs-volume|disc-volume|udf-volume) interact_args=(--interact scripts/{SCRIPT.name})",
                       workflow)
         self.assertIn("--data-disk native-kvm-data-disk.iso", workflow)
         self.assertIn("xorriso", workflow)

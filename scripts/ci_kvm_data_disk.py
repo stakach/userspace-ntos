@@ -133,6 +133,14 @@ def make_disc(path, label="PROOF", name=PROOF_FILE, text=PROOF_TEXT, program=Non
                         "-o", str(path), directory], check=True)
 
 
+def make_udf_disc(path):
+    """A UDF disc. It has an ISO 9660 side too, but the file is hidden there."""
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / PROOF_FILE).write_bytes(f"{PROOF_TEXT}\r\n".encode("ascii"))
+        subprocess.run(["genisoimage", "-quiet", "-udf", "-V", "PROOF",
+                        "-hide", PROOF_FILE, "-o", str(path), directory], check=True)
+
+
 def describe_difference(found, expected):
     """What is wrong with a file's contents; empty when nothing is."""
     if found is None:
@@ -196,7 +204,7 @@ def qemu_arguments(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--file-system", choices=[*FORMATS, "disc", "second-disc"], default="ntfs")
+    parser.add_argument("--file-system", choices=[*FORMATS, "disc", "second-disc", "udf"], default="ntfs")
     parser.add_argument("--check-written", action="store_true",
                         help="check the files on the disk instead of making it")
     parser.add_argument("--program", type=Path, help="put this file on the disc too")
@@ -206,6 +214,8 @@ def main():
         check_written(args.path, args.file_system)
     elif args.file_system == "disc":
         make_disc(args.path, program=args.program)
+    elif args.file_system == "udf":
+        make_udf_disc(args.path)
     elif args.file_system == "second-disc":
         make_disc(args.path, "CHANGED", SECOND_DISC_FILE, SECOND_DISC_TEXT)
     else:
