@@ -8,6 +8,7 @@ use nt_object_manager::object_attributes;
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
 use nt_address_space::placeholder::PlaceholderUse;
+use nt_address_space::status_block::StatusBlock;
 use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
@@ -150,6 +151,8 @@ mod exec_thread_context;
 mod first_thread_context;
 #[path = "wow64_thread_context.rs"]
 mod wow64_thread_context;
+#[path = "wow64_status_block.rs"]
+mod wow64_status_block;
 #[path = "wow64_thread_start.rs"]
 mod wow64_thread_start;
 #[path = "initial_thread_creation.rs"]
@@ -12397,7 +12400,7 @@ impl ExecNtHandler {
         let apc = nt_process::UserApc {
             routine: apc_routine,
             normal_context: apc_context,
-            system_argument1: iosb,
+            system_argument1: StatusBlock::from_word(iosb).address(),
             system_argument2: 0,
             options: nt_types::UserApcOptions::NONE,
         };
@@ -12668,16 +12671,14 @@ impl ExecNtHandler {
         status: u32,
         information: u64,
     ) -> bool {
-        if iosb == 0 || !self.probe_user_output(iosb, 16) {
-            return false;
-        }
-        self.publish_file_io_status(iosb, status, information).is_ok()
+        self.probe_file_io_output(iosb, None).is_ok()
+            && self.publish_file_io_status(iosb, status, information).is_ok()
     }
 
     unsafe fn nt_device_io_control_file_service(&mut self, args: &[u64]) -> u32 {
         let iosb = args[4];
-        if iosb == 0 || !self.probe_user_output(iosb, 16) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.probe_file_io_output(iosb, None) {
+            return status;
         }
 
         let ioctl = nt_ulong_arg(args[5]);
@@ -13162,10 +13163,10 @@ impl ExecNtHandler {
         if iosb == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        if iosb & 7 != 0 || (buffer_length != 0 && buffer & 3 != 0) {
+        if !StatusBlock::from_word(iosb).is_aligned() || (buffer_length != 0 && buffer & 3 != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if !self.probe_user_output(iosb, 16)
+        if self.probe_file_io_output(iosb, None).is_err()
             || (buffer_length != 0
                 && (buffer == 0 || !self.probe_user_output(buffer, buffer_length as usize)))
         {
@@ -13425,7 +13426,7 @@ impl ExecNtHandler {
         } else {
             None
         };
-        if iosb == 0 || !self.probe_user_output(iosb, 16) || args[5] == 0 || args[6] == 0 {
+        if self.probe_file_io_output(iosb, None).is_err() || args[5] == 0 || args[6] == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
         let byte_offset = match self.capture_user_u64(args[5]) {
@@ -32721,6 +32722,12 @@ impl ExecNtHandler {
         args: &[u64],
         _out: &mut alloc::vec::Vec<u8>,
     ) -> u32 {
+        // SAFETY: the current process is the caller.
+        let with_32_bit_block = match unsafe { self.with_32_bit_status_block(ctx.service, args) } {
+            Ok(changed) => changed,
+            Err(status) => return status,
+        };
+        let args = with_32_bit_block.as_ref().map_or(args, |changed| &changed[..args.len()]);
         match ctx.service {
             NativeService::NtGetCurrentProcessorNumber => {
                 // The scalar route owns this syscall before table dispatch. This arm is
@@ -33610,8 +33617,8 @@ impl ExecNtHandler {
             // manufacturing pipe progress.
             NativeService::NtFsControlFile => unsafe {
                 let iosb = args[4];
-                if iosb == 0 || !self.probe_user_output(iosb, 16) {
-                    return STATUS_ACCESS_VIOLATION;
+                if let Err(status) = self.probe_file_io_output(iosb, None) {
+                    return status;
                 }
                 // Route endpoint and root/control FSCTLs through the canonical File/device owner.
                 // ReactOS NPFS itself owns LISTEN, WAIT, timeout, cancellation, and wake ordering.
@@ -33862,8 +33869,7 @@ impl ExecNtHandler {
                     && !routed_hosted_fsctl
                     && self.current_apc_handoff.is_none()
                 {
-                    self.xas_write_buf(iosb, &(status as u32).to_le_bytes());
-                    self.xas_write_buf(iosb + 8, &information.to_le_bytes());
+                    let _ = self.write_current_iosb(iosb, status as u32, information);
                 }
                 if routed_hosted_fsctl
                     && (status as u32) != STATUS_PENDING

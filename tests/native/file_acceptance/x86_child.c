@@ -14,6 +14,9 @@ IMPORT(NtWaitForSingleObject, void *, uint32_t, const int64_t *);
 IMPORT(NtQueryInformationThread, void *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT(NtDelayExecution, uint32_t, const int64_t *);
 IMPORT(NtClose, void *);
+IMPORT(NtCreateEvent, void **, uint32_t, void *, uint32_t, uint32_t);
+IMPORT(NtOpenFile, void **, uint32_t, void *, uint32_t *, uint32_t, uint32_t);
+IMPORT(NtReadFile, void *, void *, void *, void *, uint32_t *, void *, uint32_t, const int64_t *, void *);
 IMPORT(RtlCreateUserThread, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, void *,
     void **, uint32_t *);
 IMPORT(RtlExitUserThread, NTSTATUS);
@@ -105,6 +108,44 @@ static uint32_t runs_thread(void)
     return stack32 && stack64 ? result : 0;
 }
 
+static volatile uint32_t called;
+static uint32_t *expected_block;
+static void __stdcall read_done(void *context, uint32_t *block, uint32_t reserved)
+{
+    if (context == (void *)0x7654321 && block == expected_block && reserved == 0) ++called;
+}
+
+/* Read from a file opened for asynchronous I/O. Bit 0: an Event reports the end. Bit 1: an APC
+   does. The status block has 8 bytes; what follows it must stay. */
+static uint32_t reads_asynchronously(void)
+{
+    static uint16_t path[] = L"\\SystemRoot\\System32\\ntdll.dll";
+    static const int64_t wait = -20 * 10000000LL, start = 0;
+    struct { uint16_t length, maximum; uint16_t *buffer; } name = { sizeof path - 2, sizeof path, path };
+    struct { uint32_t length; void *root, *name; uint32_t attributes; void *security[2]; } object =
+        { 24, 0, &name, 0x40, { 0, 0 } };
+    uint32_t opened[2], result = 0;
+    void *file = 0, *event = 0;
+    /* FILE_READ_DATA | SYNCHRONIZE; share all; FILE_NON_DIRECTORY_FILE. */
+    if (NtOpenFile(&file, 0x100001, &object, opened, 7, 0x40)) return 0;
+    if (NtCreateEvent(&event, 0x1f0003, 0, 0, 0)) return 0;
+    for (int apc = 0; apc < 2; ++apc) {
+        uint32_t block[4] = { 0x11111111, 0x22222222, 0x33333333, 0x44444444 };
+        uint16_t bytes[32] = { 0 };
+        expected_block = block;
+        NTSTATUS status = NtReadFile(file, apc ? 0 : event, apc ? (void *)read_done : 0,
+            apc ? (void *)0x7654321 : 0, block, bytes, sizeof bytes, &start, 0);
+        if (status < 0) continue;
+        if (apc) NtDelayExecution(1, &wait);
+        else if (NtWaitForSingleObject(event, 0, &wait)) continue;
+        if (block[0] == 0 && block[1] == sizeof bytes && block[2] == 0x33333333
+            && block[3] == 0x44444444 && bytes[0] == 0x5a4d && called == (uint32_t)apc) result |= 1u << apc;
+    }
+    NtClose(event);
+    NtClose(file);
+    return result;
+}
+
 void __stdcall NtProcessStartup(void *peb)
 {
     /* PROCESS_BASIC_INFORMATION, then a canary. */
@@ -126,6 +167,7 @@ void __stdcall NtProcessStartup(void *peb)
     /* More threads, one after another, than a process can have at a time. */
     for (int index = 0; index < 40 && threads == 3; ++index) threads = runs_thread();
     if (threads == 3) found |= 256;
+    found |= reads_asynchronously() << 9;
     NtTerminateProcess(CURRENT_PROCESS, 0x32b17000 | found);
     for (;;) { }
 }

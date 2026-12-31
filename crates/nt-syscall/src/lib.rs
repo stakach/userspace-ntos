@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 pub mod hard_error;
 pub mod copy_preflight;
 pub mod input_pagein;
+pub mod status_block_argument;
 pub mod supported_architectures;
 pub mod system_information;
 

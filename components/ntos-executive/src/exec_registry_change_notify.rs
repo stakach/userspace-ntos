@@ -4,6 +4,7 @@
 //! completions (NT `ntos/config/ntapi.c` `NtNotifyChangeMultipleKeys`, `cmnotify.c`).
 
 use super::*;
+use nt_address_space::status_block::StatusBlock;
 use crate::driver_launch::hosted_zw_notify_change_key::DriverKeyWatcher;
 use nt_config_notify::{ArmError, Armed, ChangeNotifier, Completion, KeyBody, PostId};
 
@@ -95,11 +96,11 @@ impl ExecNtHandler {
             print_str(b"\n");
             return STATUS_NOT_IMPLEMENTED;
         }
-        if iosb & 3 != 0 || (length != 0 && buffer & 3 != 0) {
+        if StatusBlock::from_word(iosb).address() & 3 != 0 || (length != 0 && buffer & 3 != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
         if iosb == 0
-            || !self.probe_user_output(iosb, 16)
+            || self.probe_file_io_output(iosb, None).is_err()
             || (length != 0 && !self.probe_user_output(buffer, length as usize))
         {
             return STATUS_ACCESS_VIOLATION;
@@ -219,7 +220,8 @@ impl ExecNtHandler {
     unsafe fn write_registry_notify_iosb(&mut self, pi: usize, iosb: u64, status: u32) -> Result<(), u32> {
         let mut block = [0u8; 16];
         block[..4].copy_from_slice(&status.to_le_bytes());
-        self.process_memory_write_status(pi, iosb, &block)
+        let target = StatusBlock::from_word(iosb);
+        self.process_memory_write_status(pi, target.address(), &block[..target.bytes() as usize])
     }
 
     fn release_registry_notify_request(&mut self, request: RegistryNotifyRequest) {
@@ -424,7 +426,7 @@ impl ExecNtHandler {
                         let apc = nt_process::UserApc {
                             routine: apc_routine,
                             normal_context: apc_context,
-                            system_argument1: request.iosb,
+                            system_argument1: StatusBlock::from_word(request.iosb).address(),
                             system_argument2: 0,
                             options: nt_types::UserApcOptions::NONE,
                         };

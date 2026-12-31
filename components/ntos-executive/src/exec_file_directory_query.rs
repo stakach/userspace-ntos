@@ -1,6 +1,7 @@
 //! Native directory query admission and completion for a canonical hosted File.
 
 use super::*;
+use nt_address_space::status_block::StatusBlock;
 
 impl ExecNtHandler {
     /// `NtQueryDirectoryFile` and `NtQueryDirectoryFileEx`, whose arguments differ only in how
@@ -57,7 +58,7 @@ impl ExecNtHandler {
         // kernel it models, so a legitimately 4-aligned buffer was rejected with
         // STATUS_DATATYPE_MISALIGNMENT ⇒ `GetLastError() == 998`. The IO_STATUS_BLOCK is
         // still ULONGLONG-aligned (a pointer-sized field pair), as NT requires.
-        if iosb & 7 != 0 || output & 3 != 0 {
+        if !StatusBlock::from_word(iosb).is_aligned() || output & 3 != 0 {
             crate::writable_fs::QUERY_DIR_MISALIGNED.fetch_add(1, Ordering::Relaxed);
             crate::writable_fs::trace_dir_refusal(
                 b"REFUSED misaligned",
@@ -70,7 +71,7 @@ impl ExecNtHandler {
             );
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if !self.probe_user_output(iosb, 16) {
+        if self.probe_file_io_output(iosb, None).is_err() {
             crate::writable_fs::QUERY_DIR_IOSB_UNREACHABLE.fetch_add(1, Ordering::Relaxed);
             crate::writable_fs::trace_dir_refusal(
                 b"REFUSED iosb-unreachable",

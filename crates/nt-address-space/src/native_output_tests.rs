@@ -20,6 +20,30 @@ const QUERY: VmBasicQueryOutput = VmBasicQueryOutput {
 };
 
 #[test]
+fn a_32_bit_status_block_has_its_two_halves_written_and_no_more() {
+    let mut stores = Vec::new();
+    let block = StatusBlock::Compat(0x2000).word();
+    publish_file_io_status_checked(block, 0x8000_0005, 0x1_0000_0042, |address, bytes| {
+        stores.push((address, bytes.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        stores,
+        [(0x2004, 0x42u32.to_le_bytes().to_vec()), (0x2000, 0x8000_0005u32.to_le_bytes().to_vec())]
+    );
+}
+
+#[test]
+fn a_32_bit_status_block_is_probed_for_its_own_size() {
+    let mut memory = Memory::default();
+    memory.seed(0x2000, &[0; 8]);
+    let block = StatusBlock::Compat(0x2000).word();
+    assert_eq!(probe_file_io_output(&mut memory, block, None, LIMIT), Ok(()));
+    assert!(probe_file_io_output(&mut memory, 0x2000, None, LIMIT).is_err());
+}
+
+#[test]
 fn checked_file_status_preserves_failure_origin_at_either_store_and_exact_retry() {
     for failure in [
         MemoryCopyFailure::UserFault(STATUS_ACCESS_VIOLATION),

@@ -8,5 +8,8 @@ EXPORTS
     NtQueryInformationThread
     NtDelayExecution
     NtClose
+    NtCreateEvent
+    NtOpenFile
+    NtReadFile
     RtlCreateUserThread
     RtlExitUserThread

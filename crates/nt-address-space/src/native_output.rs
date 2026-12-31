@@ -4,6 +4,7 @@
 use crate::copy::{
     probe_write_scalar, probe_write_user_range, MemoryCopyFailure, WriteProbeMemory,
 };
+use crate::status_block::StatusBlock;
 
 pub trait VmOutputMemory: WriteProbeMemory {
     fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), u32>;
@@ -35,8 +36,9 @@ pub fn publish_file_create_result_checked(
     }
 }
 
-/// Publish an x64 IO_STATUS_BLOCK with Status as the final completion indicator. Information
+/// Publish an IO_STATUS_BLOCK with Status as the final completion indicator. Information
 /// precedes a release fence and the four-byte Status store; the union padding is untouched.
+/// `iosb` is a [`StatusBlock`] word; a 32-bit block gets the low half of Information.
 /// Address-space admission belongs to the memory backend. Overflow is rejected before any store,
 /// and the first backend error stops publication without rolling back an accepted Information.
 /// A caller retaining the immutable terminal result may retry this sequence after a store failure.
@@ -62,14 +64,14 @@ pub fn publish_file_io_status_checked(
     information: u64,
     mut write_bytes: impl FnMut(u64, &[u8]) -> Result<(), MemoryCopyFailure>,
 ) -> Result<(), MemoryCopyFailure> {
-    iosb.checked_add(15)
+    let block = StatusBlock::from_word(iosb);
+    let (address, half) = (block.address(), block.bytes() / 2);
+    address
+        .checked_add(block.bytes() - 1)
         .ok_or(MemoryCopyFailure::UserFault(crate::STATUS_ACCESS_VIOLATION))?;
-    let information_address = iosb
-        .checked_add(8)
-        .ok_or(MemoryCopyFailure::UserFault(crate::STATUS_ACCESS_VIOLATION))?;
-    write_bytes(information_address, &information.to_le_bytes())?;
+    write_bytes(address + half, &information.to_le_bytes()[..half as usize])?;
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    write_bytes(iosb, &status.to_le_bytes())
+    write_bytes(address, &status.to_le_bytes())
 }
 
 /// Admit file I/O before event reset or dispatch. The full (possibly unaligned) IOSB is captured
@@ -83,7 +85,12 @@ pub fn probe_file_io_output(
     if iosb == 0 {
         return Err(crate::STATUS_ACCESS_VIOLATION);
     }
-    probe_write_scalar::<16>(memory, iosb, user_limit)?;
+    match StatusBlock::from_word(iosb) {
+        StatusBlock::Native(address) => probe_write_scalar::<16>(memory, address, user_limit)?,
+        StatusBlock::Compat(address) => {
+            probe_write_scalar::<8>(memory, u64::from(address), user_limit)?;
+        }
+    }
     if let Some((address, length)) = read_buffer {
         if address == 0 && length != 0 {
             return Err(crate::STATUS_ACCESS_VIOLATION);
