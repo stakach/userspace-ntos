@@ -69,6 +69,16 @@ fn termination_registration_retains_real_broker_object_before_canonical_storage(
 }
 
 #[test]
+fn termination_registration_translates_a_process_local_alpc_handle_first() {
+    let calls = focused_calls("register_native_thread_termination_port").0;
+    let at = |name: &str| calls.iter().position(|call| call == name);
+    let translated = at("resolve_native_connected_port_service_handle")
+        .expect("an ALPC handle belongs to the process's table, not to the port service");
+    assert!(translated < at("query_handle").unwrap());
+    assert!(translated < at("retain_port_object").unwrap());
+}
+
+#[test]
 fn termination_delivery_keeps_registration_until_checked_delivery_and_release() {
     let calls = notification_calls();
     assert!(

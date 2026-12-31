@@ -43,7 +43,10 @@ pub struct Teb32 {
     pub win32_thread_info: u32,
     _rsvd_44: [u8; 0x6B4 - 0x44],
     pub real_client_id: [u32; 2],
-    _rsvd_6bc: [u8; 0xBF8 - 0x6BC],
+    _rsvd_6bc: [u8; 0x6CC - 0x6BC],
+    /// See [`crate::ClientInfo32`].
+    pub win32_client_info: [u32; 62],
+    _rsvd_7c4: [u8; 0xBF8 - 0x7C4],
     pub static_unicode_string: UnicodeString32,
     pub static_unicode_buffer: [u16; STATIC_BUFFER_UNITS],
     _rsvd_e0a: u16,
@@ -66,6 +69,8 @@ const _: () = assert!(offset_of!(Teb32, process_environment_block) == 0x30);
 const _: () = assert!(offset_of!(Teb32, last_error_value) == 0x34);
 const _: () = assert!(offset_of!(Teb32, win32_thread_info) == 0x40);
 const _: () = assert!(offset_of!(Teb32, real_client_id) == 0x6B4);
+const _: () = assert!(offset_of!(Teb32, win32_client_info) == 0x6CC);
+const _: () = assert!(size_of::<[u32; 62]>() == size_of::<crate::ClientInfo32>());
 const _: () = assert!(offset_of!(Teb32, static_unicode_string) == 0xBF8);
 const _: () = assert!(offset_of!(Teb32, static_unicode_buffer) == 0xC00);
 const _: () = assert!(offset_of!(Teb32, deallocation_stack) == 0xE0C);

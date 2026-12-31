@@ -137,13 +137,25 @@ impl ProcessManager {
     /// other type must never alias a raw broker handle with the same number.
     pub fn resolve_native_user_port_service_handle(&self, caller: NativeHandleCaller,
         value: u64, owner_generation: u64) -> Result<u64, u32> {
+        self.resolve_native_port_service_handle(caller, value, |pm|
+            pm.resolve_native_alpc_listen_service_handle(caller, value, owner_generation))
+    }
+
+    /// The same for a service that also takes the client end of a connection.
+    pub fn resolve_native_connected_port_service_handle(&self, caller: NativeHandleCaller,
+        value: u64, owner_generation: u64) -> Result<u64, u32> {
+        self.resolve_native_port_service_handle(caller, value, |pm|
+            Ok(pm.lookup_native_alpc_port(caller, value, owner_generation)?.service_handle))
+    }
+
+    fn resolve_native_port_service_handle(&self, caller: NativeHandleCaller, value: u64,
+        resolve_alpc: impl FnOnce(&Self) -> Result<u64, u32>) -> Result<u64, u32> {
         self.validate_native_handle_caller(caller)?;
         if value == 0 { return Err(STATUS_INVALID_HANDLE); }
         let occupied = u32::try_from(value).ok()
             .and_then(|handle| self.lookup_handle(caller.effective_process(), handle));
         match occupied {
-            Some(HandleObject::AlpcPort { .. }) =>
-                self.resolve_native_alpc_listen_service_handle(caller, value, owner_generation),
+            Some(HandleObject::AlpcPort { .. }) => resolve_alpc(self),
             Some(_) => Err(STATUS_INVALID_HANDLE),
             None => Ok(value),
         }
@@ -406,6 +418,26 @@ mod tests {
             Err(STATUS_INVALID_HANDLE), "typed table objects cannot alias an LPC broker handle");
         assert_eq!(pm.resolve_native_user_port_service_handle(caller, 0x4c50_0002, 7),
             Ok(0x4c50_0002), "an unoccupied value remains eligible for broker validation");
+    }
+
+    #[test]
+    fn a_thread_may_name_its_connected_alpc_port_as_its_termination_port() {
+        let (mut pm, caller, pid) = fixture();
+        let mut later = pm.reserve_native_alpc_later_port_handle(caller, 7, (17, 19)).unwrap();
+        later.bind(&mut pm, 0x4c50_0002).unwrap();
+        let later_value = later.publish(&mut pm).unwrap();
+        assert_eq!(pm.resolve_native_connected_port_service_handle(caller, later_value, 7),
+            Ok(0x4c50_0002));
+        assert_eq!(pm.resolve_native_connected_port_service_handle(caller, later_value, 8),
+            Err(STATUS_INVALID_HANDLE));
+
+        let other = pm.insert_handle(pid, HandleObject::Opaque(0xABCD), 0).unwrap();
+        assert_eq!(pm.resolve_native_connected_port_service_handle(caller, other as u64, 7),
+            Err(STATUS_INVALID_HANDLE));
+        assert_eq!(pm.resolve_native_connected_port_service_handle(caller, 0x4c50_0003, 7),
+            Ok(0x4c50_0003), "an LPC handle is the port service's own");
+        assert_eq!(pm.resolve_native_connected_port_service_handle(caller, 0, 7),
+            Err(STATUS_INVALID_HANDLE));
     }
 
     #[test]
