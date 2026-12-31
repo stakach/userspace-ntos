@@ -3252,6 +3252,10 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
             crate::seh::run_selftest();
         }
     }
+    if !crate::wow64_process::is_wow64() {
+        // SAFETY: the process is loaded and has its static TLS.
+        unsafe { crate::debugger_stop::stop_for_debugger() };
+    }
     // (3) Run DLL_PROCESS_ATTACH for every dependent DLL (the live LdrpRunInitializeRoutines seam).
     // kernel32's DllMain runs InitCommandLines() so GetCommandLineA is non-NULL — winlogon's msvcrt
     // CRT startup does strdup(GetCommandLineA()), which strlen(NULL)-faults without this.

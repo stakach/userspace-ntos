@@ -10947,6 +10947,11 @@ impl ExecNtHandler {
             0 => self.pm.main_thread(pid).unwrap_or(0),
             hint => hint as nt_process::ThreadId,
         };
+        let record = if self.thread_runs_32_bit_code(tid) {
+            record.raised_by_32_bit_code()
+        } else {
+            record
+        };
         if self
             .pm
             .report_exception(pid, tid, record, first_chance)
@@ -10957,6 +10962,17 @@ impl ExecNtHandler {
         DBGK_EXCEPTIONS_FORWARDED.fetch_add(1, Ordering::Relaxed);
         self.sync_debug_object_signals();
         true
+    }
+
+    /// Whether the user registers of the stopped thread are those of 32-bit code.
+    fn thread_runs_32_bit_code(&self, tid: nt_process::ThreadId) -> bool {
+        self.hosted_thread_tcb(u64::from(tid))
+            .filter(|&tcb| tcb > 1)
+            // SAFETY: the runtime table owns the TCB of a live thread.
+            .and_then(|tcb| unsafe { crate::thread_context::LegacyThreadContext::read(tcb) }.ok())
+            .is_some_and(|context| {
+                context.registers[2] & nt_thread_start::amd64_context::CODE32_FLAG != 0
+            })
     }
 
     /// ★ TARGET-SIDE BLOCKING — `DbgkpQueueMessage`'s wait on `DebugEvent->ContinueEvent`.
@@ -11269,14 +11285,21 @@ impl ExecNtHandler {
         else {
             return false;
         };
-        let written = unsafe {
-            img_spawn::client_copyout_mapped(
-                pi as u64,
-                peb + PEB_BEING_DEBUGGED_OFFSET,
-                &[u8::from(being_debugged)],
-                scratch_base,
-            )
-        };
+        // The 32-bit code of a WOW64 process looks into its own PEB.
+        let peb32 = ClientEnvironment::of_process(pi).peb32.map(|peb32| {
+            u64::from(peb32) + nt_wow64::peb::PEB32_BEING_DEBUGGED_OFFSET as u64
+        });
+        let written = [Some(peb + PEB_BEING_DEBUGGED_OFFSET), peb32]
+            .into_iter()
+            .flatten()
+            .all(|address| unsafe {
+                img_spawn::client_copyout_mapped(
+                    pi as u64,
+                    address,
+                    &[u8::from(being_debugged)],
+                    scratch_base,
+                )
+            });
         if written {
             DBGK_PEB_MARKS.fetch_add(1, Ordering::Relaxed);
         }

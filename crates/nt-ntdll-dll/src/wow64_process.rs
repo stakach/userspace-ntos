@@ -78,6 +78,7 @@ pub unsafe fn initialize() -> Result<(), u32> {
         }
         PREPARE_FOR_EXCEPTION.store(prepare, Ordering::Release);
         ENTER_GUEST.store(enter, Ordering::Release);
+        crate::debugger_stop::stop_for_debugger();
     }
     Ok(())
 }

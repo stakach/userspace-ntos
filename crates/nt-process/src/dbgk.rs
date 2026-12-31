@@ -323,6 +323,17 @@ impl ExceptionRecord {
         }
     }
 
+    /// The record as a debugger gets it if 32-bit code raised the exception
+    /// (`STATUS_WX86_BREAKPOINT`, `STATUS_WX86_SINGLE_STEP`).
+    pub fn raised_by_32_bit_code(mut self) -> Self {
+        self.exception_code = match self.exception_code {
+            STATUS_BREAKPOINT => 0x4000_001F,
+            STATUS_SINGLE_STEP => 0x4000_001E,
+            code => code,
+        };
+        self
+    }
+
     /// Attach `parameters` (`ExceptionInformation`, at most 15 — `EXCEPTION_MAXIMUM_PARAMETERS`)
     /// and set `NumberParameters` accordingly. Extra entries beyond 15 are dropped, exactly as
     /// `KiDispatchException` clamps.
@@ -1546,6 +1557,18 @@ mod tests {
         // Flushing the remainder clears the signal.
         assert_eq!(object.flush_process(9).len(), 1);
         assert!(!object.events_present());
+    }
+
+    /// `wow64.dll` turns these codes back into the plain ones for a 32-bit debugger. A 64-bit one
+    /// sees by them which code stopped, and as ordinary exceptions.
+    #[test]
+    fn a_debugger_can_tell_a_breakpoint_of_32_bit_code_from_one_of_64_bit_code() {
+        let record = |code| ExceptionRecord::new(code, 0x40_1000).raised_by_32_bit_code();
+        assert_eq!(record(STATUS_BREAKPOINT).exception_code, 0x4000_001F);
+        assert_eq!(record(STATUS_SINGLE_STEP).exception_code, 0x4000_001E);
+        assert_eq!(record(STATUS_ACCESS_VIOLATION).exception_code, STATUS_ACCESS_VIOLATION);
+        let message = DbgKmMessage::Exception { record: record(STATUS_BREAKPOINT), first_chance: 1 };
+        assert_eq!(message.state(), DBG_EXCEPTION_STATE_CHANGE);
     }
 
     #[test]

@@ -97,6 +97,10 @@ IMPORT NTSTATUS NtNotifyChangeDirectoryFileEx(HANDLE, HANDLE, void *, void *, IO
 IMPORT NTSTATUS NtGetContextThread(HANDLE, void *);
 IMPORT NTSTATUS NtSetContextThread(HANDLE, void *);
 IMPORT NTSTATUS NtResumeThread(HANDLE, uint32_t *);
+IMPORT NTSTATUS NtCreateDebugObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtDebugActiveProcess(HANDLE, HANDLE);
+IMPORT NTSTATUS NtWaitForDebugEvent(HANDLE, unsigned char, int64_t *, void *);
+IMPORT NTSTATUS NtDebugContinue(HANDLE, CLIENT_ID *, NTSTATUS);
 IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t *);
 IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
@@ -2415,6 +2419,46 @@ static void x86_run_case(void)
     ++completed;
 }
 
+/* The same program under a debugger. The 64-bit loader stops once and then the 32-bit one, whose
+   breakpoint has a code of its own. The program's two faults go back to its own handler. */
+static void x86_debug_case(void)
+{
+    static const char path[] = "\\SystemRoot\\System32\\x86_child.exe";
+    struct { uint32_t state, pad; CLIENT_ID client; EXCEPTION_RECORD record; uint64_t chance; } event;
+    _Static_assert(sizeof(event) == 0xb8, "DBGUI_WAIT_STATE_CHANGE");
+    PROCESS_BASIC_INFORMATION basic = {0}; X86_PROCESS child; HANDLE debug = 0;
+    uint64_t peb32 = 0; uint32_t states[2] = {0}, codes[2] = {0}, stops = 0, faults = 0, waited;
+    status("wow-debug", x86_create(path, 1, &child), SUCCESS);
+    status("wow-debug-object", NtCreateDebugObject(&debug, 0x1f000f, 0, 0), SUCCESS);
+    status("wow-debug-attach", NtDebugActiveProcess(child.process, debug), SUCCESS);
+    (void)NtQueryInformationProcess(child.process, 26, &peb32, sizeof(peb32), 0);
+    eq("wow-debug-attach", "marked", x86_dword(child.process, peb32) >> 16 & 0xff, 1);
+    (void)NtResumeThread(child.thread, 0);
+    do {
+        int64_t timeout = -600000000ll; NTSTATUS answer = 0x00010002;
+        waited = (uint32_t)NtWaitForDebugEvent(debug, 0, &timeout, &event);
+        if (waited != 0) break;
+        if (event.state >= 6 && event.state <= 8) {
+            uint32_t code = event.record.Code;
+            if (code == 0xc000001du || code == 0xc0000005u) { ++faults; answer = (NTSTATUS)0x80010001; }
+            else { if (stops < 2) { states[stops] = event.state; codes[stops] = code; } ++stops; }
+        }
+        if (NtDebugContinue(debug, &event.client, answer) != SUCCESS) break;
+    } while (event.state != 5);
+    eq("wow-debug-wait", "status", waited, 0);
+    eq("wow-debug-stops", "count", stops, 2);
+    eq("wow-debug-native", "state", states[0], 7);
+    eq("wow-debug-native", "code", codes[0], 0x80000003u);
+    eq("wow-debug-guest", "state", states[1], 6);
+    eq("wow-debug-guest", "code", codes[1], 0x4000001fu);
+    eq("wow-debug-faults", "count", faults >= 4 && faults % 2 == 0, 1);
+    status("wow-debug-end", NtWaitForSingleObject(child.process, 0, 0), SUCCESS);
+    (void)NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0);
+    eq("wow-debug-end", "found", (uint32_t)basic.ExitStatus, 0x32b177ff);
+    (void)NtClose(debug); (void)NtClose(child.thread); (void)NtClose(child.process);
+    ++completed;
+}
+
 /* Which pages of an allocation were written, by this program or by the system for it. */
 static unsigned char *written_base;
 static NTSTATUS written_query(uint32_t flags, void *base, size_t size, uintptr_t capacity, uint64_t *mask)
@@ -2914,7 +2958,8 @@ void NtProcessStartup(void *peb)
     x86_image_case();
     x86_process_case();
     x86_run_case();
-    eq("PASS", "cases", completed, 55);
+    x86_debug_case();
+    eq("PASS", "cases", completed, 56);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

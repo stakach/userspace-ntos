@@ -59,6 +59,9 @@ pub struct Peb32 {
     _rsvd_20c: [u8; 0x480 - 0x20C],
 }
 
+/// `PEB32.BeingDebugged`.
+pub const PEB32_BEING_DEBUGGED_OFFSET: usize = offset_of!(Peb32, flags_bytes) + 2;
+
 const _: () = assert!(offset_of!(Peb32, process_heap) == 0x18);
 const _: () = assert!(offset_of!(Peb32, kernel_callback_table) == 0x2C);
 const _: () = assert!(offset_of!(Peb32, ansi_code_page_data) == 0x58);

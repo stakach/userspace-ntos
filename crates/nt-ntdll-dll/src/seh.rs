@@ -45,7 +45,7 @@ const CTX_RAX: usize = 0x78;
 /// `CONTEXT.Rsp` @ 0x98.
 const CTX_RSP: usize = 0x98;
 /// `CONTEXT.Rip` @ 0xF8.
-const CTX_RIP: usize = 0xF8;
+pub(crate) const CTX_RIP: usize = 0xF8;
 /// `CONTEXT.Xmm0` @ 0x1A0 (within FltSave).
 const CTX_XMM0: usize = 0x1A0;
 /// `CONTEXT` size in bytes.
@@ -58,11 +58,11 @@ const CONTEXT_FULL: u32 = 0x0010_000b;
 pub(crate) use nt_thread_start::AlignedAmd64Context as AlignedContext;
 
 #[repr(C)]
-struct RawExceptionRecord {
-    code: u32,
+pub(crate) struct RawExceptionRecord {
+    pub(crate) code: u32,
     flags: u32,
     chained_record: u64,
-    address: u64,
+    pub(crate) address: u64,
     parameter_count: u32,
     padding: u32,
     information: [u64; 15],
