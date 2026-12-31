@@ -24,6 +24,11 @@ const DXG_REGISTRATION_IOCTL: u32 = 0x230047;
 const PE_EXECUTE: u32 = 0x2000_0000;
 static NEXT_AUTHORITY_COOKIE: AtomicU64 = AtomicU64::new(1);
 
+#[path = "hosted_dxg_registration/output_guard.rs"]
+mod output_guard;
+use output_guard::{DxgQueryOutputGuard, StartOutputGuard};
+#[path = "hosted_dxg_registration/device_descriptor.rs"]
+mod device_descriptor;
 #[path = "hosted_dxg_registration/process.rs"]
 mod process;
 #[path = "hosted_dxg_registration/node_metadata.rs"]
@@ -104,184 +109,6 @@ struct DxgInterfaceCallback {
     provider_rva: u64,
     binding: HostedExecutableThunkBinding,
 }
-
-/// A provider output cell is either inside the exact published FDO or in a
-/// separate pool allocation pinned for this callback. Interior pointers are
-/// resolved to their physical allocation before the miniport is entered.
-struct StartOutputGuard {
-    address: u64,
-    bytes: u64,
-    allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-    owned_fdo: Option<HostedDevicePointerRegistration>,
-    pin: Option<hosted_device_allocations::TemporaryPoolPin>,
-}
-
-impl StartOutputGuard {
-    unsafe fn capture(inst: DriverInstance, domain: HostedDomainIdentity,
-        address: u64, bytes: u64,
-        fdo_allocation: nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-        fdo: HostedDevicePointerRegistration) -> Result<Self, i32>
-    {
-        let allocation = hosted_device_allocations::capture_range_allocation(inst, address, bytes)
-            .map_err(|status| status.raw())?;
-        let owned_fdo = if allocation == fdo_allocation
-            && io_manager_mut().hosted_device_pointer_registration(domain, fdo.address())
-                == Some(fdo)
-        {
-            Some(fdo)
-        } else {
-            None
-        };
-        let pin = if owned_fdo.is_none() {
-            let pin = hosted_device_allocations::pin_temporary_pool_range(inst, address, bytes)
-                .map_err(|status| status.raw())?;
-            if pin.allocation() != allocation {
-                let mut pin = pin;
-                let _ = hosted_device_allocations::release_temporary_pool_pin(&mut pin);
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            Some(pin)
-        } else {
-            None
-        };
-        Ok(Self { address, bytes, allocation, owned_fdo, pin })
-    }
-
-    unsafe fn live(&self, inst: DriverInstance, domain: HostedDomainIdentity) -> bool {
-        hosted_device_allocations::capture_range_allocation(inst, self.address, self.bytes).ok()
-            == Some(self.allocation)
-            && self.owned_fdo.is_none_or(|fdo| {
-                io_manager_mut().hosted_device_pointer_registration(domain, fdo.address())
-                    == Some(fdo)
-            })
-            && self.pin.as_ref().is_none_or(|pin| {
-                !hosted_device_allocations::temporary_pool_pin_uncertain(pin)
-                    && pin.allocation() == self.allocation
-            })
-    }
-
-    unsafe fn write(&self, instance_index: usize, inst: DriverInstance,
-        domain: HostedDomainIdentity,
-        value: u32) -> Result<(), i32>
-    {
-        if self.bytes != 4 { return Err(STATUS_INVALID_PARAMETER); }
-        self.write_bytes(instance_index, inst, domain, &value.to_le_bytes())
-    }
-
-    unsafe fn write_bytes(&self, instance_index: usize, inst: DriverInstance,
-        domain: HostedDomainIdentity, bytes: &[u8]) -> Result<(), i32>
-    {
-        if bytes.len() as u64 != self.bytes { return Err(STATUS_INVALID_PARAMETER); }
-        if !self.live(inst, domain) { return Err(STATUS_INVALID_PARAMETER); }
-        if let Some(pin) = self.pin.as_ref() {
-            let offset = self.address - self.allocation.component_address;
-            hosted_device_allocations::write_temporary_pool_pin(pin, offset, bytes)
-                .map_err(|status| status.raw())
-        } else {
-            let exec = component_to_exec_va_for_instance(
-                instance_index, inst, self.address, self.bytes)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
-            copy_bytes(exec, bytes.as_ptr() as u64, self.bytes);
-            Ok(())
-        }
-    }
-
-    fn retain_uncertain(&self) {
-        if let Some(pin) = self.pin.as_ref() {
-            hosted_device_allocations::retain_temporary_pool_pin_uncertain(pin);
-        }
-    }
-
-    unsafe fn release(&mut self) -> Result<(), i32> {
-        if let Some(pin) = self.pin.as_mut() {
-            hosted_device_allocations::release_temporary_pool_pin(pin)
-                .map_err(|status| status.raw())?;
-            self.pin = None;
-        }
-        Ok(())
-    }
-
-    /// Complete a miniport-requested cookie free after its Destroy callback
-    /// and retained Reply have both finished. The pin prevents interim reuse.
-    unsafe fn complete_deferred_free(&mut self) -> Result<(), i32> {
-        let pin = self.pin.as_mut().ok_or(STATUS_INVALID_PARAMETER)?;
-        hosted_device_allocations::retire_owned_temporary_pool_allocation(pin)
-            .map_err(|status| status.raw())?;
-        self.pin = None;
-        Ok(())
-    }
-}
-
-impl Drop for StartOutputGuard {
-    fn drop(&mut self) {
-        unsafe { let _ = self.release(); }
-    }
-}
-
-/// A QueryAdapterInfo output belongs either to the parked provider's stack or
-/// to an exact pool allocation pinned before the dependent miniport runs.
-enum DxgQueryOutputGuard {
-    Stack { address: u64, bytes: u64, domain: HostedDomainIdentity },
-    Pool(StartOutputGuard),
-}
-
-impl DxgQueryOutputGuard {
-    unsafe fn capture(inst: DriverInstance, domain: HostedDomainIdentity,
-        address: u64, bytes: u64, fdo_allocation:
-            nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity,
-        fdo: HostedDevicePointerRegistration) -> Result<Self, i32>
-    {
-        if bytes == 0 { return Err(STATUS_INVALID_PARAMETER); }
-        if translate_component_range(address, bytes, FSD_STACK_VADDR,
-            FSD_STACK_BYTES, inst.exec_stack_va).is_some() {
-            return Ok(Self::Stack { address, bytes, domain });
-        }
-        Ok(Self::Pool(StartOutputGuard::capture(inst, domain, address, bytes,
-            fdo_allocation, fdo)?))
-    }
-
-    unsafe fn write_bytes(&self, instance_index: usize, inst: DriverInstance,
-        domain: HostedDomainIdentity, bytes: &[u8]) -> Result<(), i32>
-    {
-        match self {
-            Self::Stack { address, bytes: expected, domain: held } => {
-                if *expected != bytes.len() as u64 || *held != domain
-                    || instance_domain_identity(inst) != Some(domain)
-                { return Err(STATUS_INVALID_PARAMETER); }
-                let exec = translate_component_range(*address, *expected,
-                    FSD_STACK_VADDR, FSD_STACK_BYTES, inst.exec_stack_va)
-                    .ok_or(STATUS_INVALID_PARAMETER)?;
-                if component_to_exec_va_for_instance(instance_index, inst,
-                    *address, *expected) != Some(exec) {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                copy_bytes(exec, bytes.as_ptr() as u64, *expected);
-                Ok(())
-            }
-            Self::Pool(guard) => guard.write_bytes(instance_index, inst, domain, bytes),
-        }
-    }
-
-    unsafe fn live(&self, inst: DriverInstance, domain: HostedDomainIdentity) -> bool {
-        match self {
-            Self::Stack { address, bytes, domain: held } => *held == domain
-                && instance_domain_identity(inst) == Some(domain)
-                && translate_component_range(*address, *bytes, FSD_STACK_VADDR,
-                    FSD_STACK_BYTES, inst.exec_stack_va).is_some(),
-            Self::Pool(guard) => guard.live(inst, domain),
-        }
-    }
-
-    fn retain_uncertain(&self) {
-        if let Self::Pool(guard) = self { guard.retain_uncertain(); }
-    }
-
-    unsafe fn release(&mut self) -> Result<(), i32> {
-        if let Self::Pool(guard) = self { guard.release()?; }
-        Ok(())
-    }
-}
-
 
 static mut PDO_ALIASES: Vec<DxgPdoAlias> = Vec::new();
 
@@ -974,7 +801,7 @@ pub(super) unsafe fn service_query_child_relations_callback(
             alias.provider_pdo.generation(), dependent_pdo.address(),
             dependent_pdo.generation())
     { return Err(STATUS_INVALID_PARAMETER); }
-    let provider_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let provider_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_relations, layout.bytes()).ok_or(STATUS_INVALID_PARAMETER)?;
     let guard = StartOutputGuard::capture(provider_inst, record.provider_domain,
         provider_relations, layout.bytes(), alias.provider_fdo_allocation,
@@ -1116,8 +943,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
             dependent_pdo.generation())
     { return Err(STATUS_INVALID_PARAMETER); }
     let stack_exec = |address, bytes| {
-        translate_component_range(address, bytes, FSD_STACK_VADDR,
-            FSD_STACK_BYTES, provider_inst.exec_stack_va)
+        output_guard::provider_stack_exec(record.provider_instance, provider_inst, address, bytes)
     };
     let query_exec = stack_exec(query_address, 0x28).ok_or(STATUS_INVALID_PARAMETER)?;
     let bytes = core::slice::from_raw_parts(query_exec as *const u8, 0x28);
@@ -1139,10 +965,10 @@ pub(super) unsafe fn service_query_adapter_info_callback(
     let input_exec = if input_len != 0 {
         stack_exec(input_address, input_len as u64).ok_or(STATUS_INVALID_PARAMETER)?
     } else { 0 };
-    let output_guard = DxgQueryOutputGuard::capture(provider_inst,
+    let output_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, output_address, output_len as u64,
         alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let output_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let output_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, output_address, output_len as u64)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let output_bytes = core::slice::from_raw_parts(output_exec as *const u8,
@@ -1173,7 +999,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
     provider_callback_marshal_window(marshal_window,
         nested_offset.checked_add(nested_len).ok_or(STATUS_INVALID_PARAMETER)?, 0)?;
     let nested_guard = if nested_len != 0 {
-        Some(DxgQueryOutputGuard::capture(provider_inst,
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
             record.provider_domain, nested_address, nested_len,
             alias.provider_fdo_allocation, alias.provider_fdo)?)
     } else { None };
@@ -1185,7 +1011,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
     copy_bytes(marshal_window.exec_base + output_offset, output_exec,
         output_len as u64);
     if nested_len != 0 {
-        let nested_exec = component_to_exec_va_for_instance(record.provider_instance,
+        let nested_exec = hosted_driver_component_object_exec_va(record.provider_instance,
             provider_inst, nested_address, nested_len).ok_or(STATUS_INVALID_PARAMETER)?;
         copy_bytes(marshal_window.exec_base + nested_offset, nested_exec, nested_len);
     }
@@ -1310,6 +1136,30 @@ pub(super) unsafe fn service_create_process_callback(
 ) -> Result<u64, i32> {
     process::create(dispatch, marshal_window, provider_inst, record,
         dependent_inst, exec_code_va, provider_context, provider_request)
+}
+
+pub(super) unsafe fn service_query_device_descriptor_callback(
+    dispatch: &mut HostedProviderCallbackDispatcher<'_>,
+    marshal_window: HostedProviderMarshalWindow,
+    provider_inst: DriverInstance,
+    record: HostedProviderCallbackRecord,
+    dependent_inst: DriverInstance,
+    exec_code_va: u64,
+    provider_context: u64,
+    child_uid: u64,
+    provider_request: u64,
+) -> Result<u64, i32> {
+    device_descriptor::query(dispatch, marshal_window, provider_inst, record,
+        dependent_inst, exec_code_va, provider_context, child_uid, provider_request)
+}
+
+/// Whether a call of this library is inside an adapter of this driver. An adapter takes one call
+/// at a time, so a second thread of the library has to wait (#1447).
+pub(super) unsafe fn adapter_in_call(record: HostedProviderCallbackRecord) -> bool {
+    record.callback_kind == HOSTED_PROVIDER_CALLBACK_KIND_DXG
+        && pdo_aliases_mut().iter().any(|alias| alias.blocked
+            && alias.provider_instance == record.provider_instance
+            && alias.dependent_instance == record.dependent_instance)
 }
 
 pub(super) unsafe fn service_get_node_metadata_callback(
@@ -1518,10 +1368,10 @@ pub(super) unsafe fn service_start_device_callback(
         print_str(b"\n");
         return Err(reject(b"start-alias-identity", STATUS_INVALID_PARAMETER));
     }
-    let start_info_exec = component_to_exec_va_for_instance(
+    let start_info_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_start_info, START_INFO_LEN)
         .ok_or_else(|| reject(b"start-info-range", STATUS_INVALID_PARAMETER))?;
-    let interface_exec = component_to_exec_va_for_instance(
+    let interface_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_interface, INTERFACE_LEN)
         .ok_or_else(|| reject(b"start-interface-range", STATUS_INVALID_PARAMETER))?;
     let interface_bytes = core::slice::from_raw_parts(interface_exec as *const u8,

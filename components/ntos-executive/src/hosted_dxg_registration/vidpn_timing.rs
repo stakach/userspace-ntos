@@ -27,10 +27,10 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
     let alias = &pdo_aliases_mut()[alias_index];
 
     let request_len = DxgSetTimingsRequest::BYTES as u64;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, provider_request, request_len,
         alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, request_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(
         request_exec as *const u8, DxgSetTimingsRequest::BYTES);
@@ -38,19 +38,19 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
     let used = PATHS_OFFSET.checked_add(request.path_bytes() as u64)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     provider_callback_marshal_window(marshal_window, used, 0)?;
-    let results_guard = DxgQueryOutputGuard::capture(provider_inst,
+    let results_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, request.results(), 4,
         alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let results_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let results_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, request.results(), 4).ok_or(STATUS_INVALID_PARAMETER)?;
     let (paths_guard, paths_exec) = if request.path_count() == 0 {
         (None, 0)
     } else {
         let bytes = request.path_bytes() as u64;
-        (Some(DxgQueryOutputGuard::capture(provider_inst,
+        (Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
             record.provider_domain, request.paths(), bytes,
             alias.provider_fdo_allocation, alias.provider_fdo)?),
-        component_to_exec_va_for_instance(record.provider_instance,
+        hosted_driver_component_object_exec_va(record.provider_instance,
             provider_inst, request.paths(), bytes).ok_or(STATUS_INVALID_PARAMETER)?)
     };
     let vidpn_guard = if request.vidpn() == 0 { None } else {

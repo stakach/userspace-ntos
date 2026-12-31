@@ -93,17 +93,17 @@ pub(super) unsafe fn create(
 
     // Capture the provider's stack/pool identity before reading its nested
     // request. No miniport effect occurs until every input is pinned.
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
         provider_request, 0x28, provider_fdo_allocation, provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, 0x28).ok_or(STATUS_INVALID_PARAMETER)?;
     let mut original_request = [0u8; 0x28];
     original_request.copy_from_slice(core::slice::from_raw_parts(
         request_exec as *const u8, 0x28));
     let info_address = u64::from_le_bytes(original_request[16..24].try_into().unwrap());
-    let info_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+    let info_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
         info_address, 0x58, provider_fdo_allocation, provider_fdo)?;
-    let info_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let info_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, info_address, 0x58).ok_or(STATUS_INVALID_PARAMETER)?;
     let mut original_info = [0u8; 0x58];
     original_info.copy_from_slice(core::slice::from_raw_parts(info_exec as *const u8, 0x58));
@@ -114,12 +114,12 @@ pub(super) unsafe fn create(
     let (request_private_address, request_private_len) = layout.request_private();
     let (allocation_private_address, allocation_private_len) = layout.private_driver_data();
     let request_private = if request_private_len != 0 {
-        Some(DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
             request_private_address, request_private_len as u64,
             provider_fdo_allocation, provider_fdo)?)
     } else { None };
     let allocation_private = if allocation_private_len != 0 {
-        Some(DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
             allocation_private_address, allocation_private_len as u64,
             provider_fdo_allocation, provider_fdo)?)
     } else { None };
@@ -128,14 +128,14 @@ pub(super) unsafe fn create(
     copy_bytes(marshal_window.exec_base + layout.info_offset(),
         original_info.as_ptr() as u64, 0x58);
     if request_private_len != 0 {
-        let source = component_to_exec_va_for_instance(record.provider_instance,
+        let source = hosted_driver_component_object_exec_va(record.provider_instance,
             provider_inst, request_private_address, request_private_len as u64)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         copy_bytes(marshal_window.exec_base + layout.private_offset(),
             source, request_private_len as u64);
     }
     if allocation_private_len != 0 {
-        let source = component_to_exec_va_for_instance(record.provider_instance,
+        let source = hosted_driver_component_object_exec_va(record.provider_instance,
             provider_inst, allocation_private_address, allocation_private_len as u64)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         copy_bytes(marshal_window.exec_base + layout.allocation_private_offset(),
@@ -298,17 +298,17 @@ pub(super) unsafe fn destroy(
             dependent_pdo.generation())
     { return Err(STATUS_INVALID_PARAMETER); }
 
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
         provider_request, 0x20, provider_fdo_allocation, provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, 0x20).ok_or(STATUS_INVALID_PARAMETER)?;
     let mut original_request = [0u8; 0x20];
     original_request.copy_from_slice(core::slice::from_raw_parts(
         request_exec as *const u8, 0x20));
     let list_address = u64::from_le_bytes(original_request[8..16].try_into().unwrap());
-    let list_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+    let list_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
         list_address, 8, provider_fdo_allocation, provider_fdo)?;
-    let list_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let list_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, list_address, 8).ok_or(STATUS_INVALID_PARAMETER)?;
     let kmd_allocation = read_unaligned(list_exec as *const u64);
     let layout = DxgDestroyAllocationLayout::parse(record.callback_version,

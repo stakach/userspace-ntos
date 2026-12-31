@@ -50,7 +50,7 @@ pub(super) unsafe fn query(
         node_ordinal, provider_output, marshal_window.capacity)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     provider_callback_marshal_window(marshal_window, layout.bytes(), 0)?;
-    let output_guard = DxgQueryOutputGuard::capture(provider_inst,
+    let output_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, provider_output, layout.bytes(),
         provider_fdo_allocation, provider_fdo)?;
     if !output_guard.live(provider_inst, record.provider_domain) {

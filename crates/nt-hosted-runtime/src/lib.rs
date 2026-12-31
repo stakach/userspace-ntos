@@ -168,7 +168,7 @@ pub use dxg_registration::{
     DxgAllocationCookieRetirement,
     DxgCallbackSlot, DxgCallbackSlots,
     DxgChildRelationsLayout, DxgDdiSignature, DxgEnumVidPnRequest,
-    DxgIsSupportedVidPnRequest,
+    DxgDeviceDescriptorRequest, DxgIsSupportedVidPnRequest,
     DxgSetTimingsRequest,
     DxgSourceVisibilityRequest,
     DxgRecommendationRequest, DxgVidPnInterfaceLayout, DxgVidPnPathLayout,

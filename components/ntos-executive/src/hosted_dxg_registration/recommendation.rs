@@ -88,10 +88,10 @@ pub(in crate::driver_launch) unsafe fn service_recommendation_callback(
     // Only after the exact adapter/context pair is admitted may the parked
     // provider's request be read. Capture its allocation before parsing the
     // opaque VidPN handle and the optional target vector it names.
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, provider_request, request_len,
         alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(
+    let request_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_request, request_len,
     ).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_data = core::slice::from_raw_parts(request_exec as *const u8, request_len as usize);
@@ -104,13 +104,13 @@ pub(in crate::driver_launch) unsafe fn service_recommendation_callback(
         record.provider_domain, request.vidpn(), 8,
         alias.provider_fdo_allocation, alias.provider_fdo)?;
     let targets_guard = if targets_len == 0 { None } else {
-        Some(DxgQueryOutputGuard::capture(provider_inst,
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
             record.provider_domain, request.targets(), targets_len,
             alias.provider_fdo_allocation, alias.provider_fdo)?)
     };
     copy_bytes(marshal_window.exec_base, request_exec, request_len);
     if targets_len != 0 {
-        let targets_exec = component_to_exec_va_for_instance(
+        let targets_exec = hosted_driver_component_object_exec_va(
             record.provider_instance, provider_inst, request.targets(), targets_len,
         ).ok_or(STATUS_INVALID_PARAMETER)?;
         copy_bytes(marshal_window.exec_base + request_len, targets_exec, targets_len);

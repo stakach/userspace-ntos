@@ -66,9 +66,9 @@ pub(super) unsafe fn create(
             provider_pdo.generation(), dependent_pdo.address(), dependent_pdo.generation())
     { return Err(STATUS_INVALID_PARAMETER); }
     provider_callback_marshal_window(marshal_window, 0x20, 0)?;
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
         provider_request, 0x20, provider_fdo_allocation, provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(
+    let request_exec = hosted_driver_component_object_exec_va(
         record.provider_instance, provider_inst, provider_request, 0x20)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     if !request_guard.live(provider_inst, record.provider_domain) {
