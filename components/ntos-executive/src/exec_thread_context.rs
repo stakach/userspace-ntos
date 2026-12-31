@@ -20,9 +20,9 @@ enum ThreadPlace {
     Registers,
 }
 
-/// Where the executive put the start code of the thread with this TEB.
-const fn start_code_va(teb: u64) -> u64 {
-    if teb == SMSS_TEB_VA {
+/// Where the executive put the start code of the thread with this role and TEB.
+fn start_code_va(role: Option<HostedThreadRole>, teb: u64) -> u64 {
+    if role == Some(HostedThreadRole::Main) {
         SMSS_TRAMP_VA
     } else {
         teb + (TP_WORKER_TRAMP_VA - TP_WORKER_TEB_VA)
@@ -81,9 +81,10 @@ impl ExecNtHandler {
             .thread(tid)
             .and_then(|thread| self.pi_for_pid(thread.process_id))
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let role = self.hosted_thread_role(u64::from(tid));
         let place = match snapshot.call_wait {
             None => match self.pm.thread_teb(tid) {
-                Some(teb) if teb != 0 && snapshot.registers[0] == start_code_va(teb) => {
+                Some(teb) if teb != 0 && snapshot.registers[0] == start_code_va(role, teb) => {
                     let context_va = teb + nt_thread_start::START_CONTEXT_TEB_OFFSET;
                     let start = CapturedAmd64Context::capture(
                         |address, bytes| self.process_memory_read_status(pi, address, bytes),

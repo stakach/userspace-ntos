@@ -369,7 +369,14 @@ pub(super) unsafe fn vm_fault(
                 }
                 if registered {
                     if matches!(role, HostedThreadRole::Main) {
-                        let _ = smss_copyout(SMSS_TEB_VA + 0x10, &page.to_le_bytes());
+                        // NtTib.StackLimit
+                        if let Some(teb) = nt_handler
+                            .pm
+                            .thread_teb(nt_handler.current_tid as nt_process::ThreadId)
+                            .filter(|teb| *teb != 0)
+                        {
+                            let _ = smss_copyout(teb + 0x10, &page.to_le_bytes());
+                        }
                     }
                     print_str(b"[stack-growth] pi=");
                     print_u64(pi as u64);

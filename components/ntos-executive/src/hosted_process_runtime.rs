@@ -407,6 +407,7 @@ pub(crate) unsafe fn spawn_hosted_sec_image_for_image(
         fault_ep_c,
         ntdll,
         setup_env,
+        ClientEnvironment::NATIVE,
         u64::from(initial_priority),
         runtime.env_scratch_va,
         runtime.stack_mirror_va,

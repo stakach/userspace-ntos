@@ -11231,7 +11231,7 @@ impl ExecNtHandler {
     /// The write uses the SAME general cross-process client-memory path `NtWriteVirtualMemory` uses
     /// (`client_copyout_mapped` against the target's registered frames / demand-fill scratch); every
     /// hosted process's PEB frame is registered with a permanent executive alias at spawn
-    /// (`csrss_frame_put_at(pi, SMSS_PEB_VA, peb, scr + 0x1000)`), so no new mechanism is invented
+    /// (`csrss_frame_put_at(pi, environment.peb, peb, scr + 0x1000)`), so no new mechanism is invented
     /// and the write works with or without the loop context.
     ///
     /// ★ SAFETY: only ever reached from the five dbgk service arms, none of which runs on a boot
@@ -11252,10 +11252,16 @@ impl ExecNtHandler {
             // its registered permanent alias, which `client_copyout_mapped` consults first.
             None => 0,
         };
+        let Some(peb) = self
+            .pm_pid_for_pi(pi)
+            .and_then(|pid| self.pm.peb_base(pid))
+        else {
+            return false;
+        };
         let written = unsafe {
             img_spawn::client_copyout_mapped(
                 pi as u64,
-                SMSS_PEB_VA + PEB_BEING_DEBUGGED_OFFSET,
+                peb + PEB_BEING_DEBUGGED_OFFSET,
                 &[u8::from(being_debugged)],
                 scratch_base,
             )

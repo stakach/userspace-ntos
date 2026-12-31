@@ -508,6 +508,7 @@ impl HostedProcessVspaceCaps {
 pub(crate) struct SecImageSpawn {
     pub(crate) lifetime: nt_memory_manager::MemoryLifetime,
     pub(crate) layout: nt_exe_image::ProcessImageLayout,
+    pub(crate) environment: ClientEnvironment,
     pub(crate) pml4: u64,
     pub(crate) main_tcb: u64,
     pub(crate) main_mechanism: HostedThreadMechanismCaps,
@@ -949,6 +950,7 @@ pub(crate) unsafe fn spawn_sec_image(
     fault_ep_c: u64,
     ntdll: Option<(u64, &nt_pe_loader::PeFile)>,
     setup_env: bool,
+    environment: ClientEnvironment,
     prio: u64,
     scr_base: u64,
     stack_mirror: u64,
@@ -972,7 +974,7 @@ pub(crate) unsafe fn spawn_sec_image(
     // precedes cap allocation and publication, so an incomplete DLL cannot leave native effects.
     let stack_top = STACK_BASE + STACK_FRAMES * 0x1000 - 16;
     let startup = if setup_env {
-        Some(crate::process_start::prepare(ntdll, layout.entry(), stack_top)?)
+        Some(crate::process_start::prepare(ntdll, layout.entry(), stack_top, environment)?)
     } else {
         None
     };
@@ -1158,12 +1160,12 @@ pub(crate) unsafe fn spawn_sec_image(
         );
     }
     let ipcbuf = alloc_frame();
-    let _ = checked_spawn_page_map(ipcbuf, IPCBUF_VADDR, RW_NX, pml4, b"ipcbuf");
+    let _ = checked_spawn_page_map(ipcbuf, environment.ipc_buffer(), RW_NX, pml4, b"ipcbuf");
     vspace_caps.push_mapped(ipcbuf);
     if setup_env {
         checked_register_spawn_private_mapping(
             pi,
-            IPCBUF_VADDR,
+            environment.ipc_buffer(),
             0x1000,
             nt_address_space::PAGE_READWRITE,
             b"ipcbuf",
@@ -1193,8 +1195,8 @@ pub(crate) unsafe fn spawn_sec_image(
         let teb = alloc_frame();
         let _ = checked_spawn_page_map(teb, scr, RW_NX, CAP_INIT_THREAD_VSPACE, b"teb-scratch");
         zero_scratch_page(scr);
-        core::ptr::write_volatile((scr + 0x30) as *mut u64, SMSS_TEB_VA); // NtTib.Self
-        core::ptr::write_volatile((scr + 0x60) as *mut u64, SMSS_PEB_VA); // ProcessEnvironmentBlock
+        core::ptr::write_volatile((scr + 0x30) as *mut u64, environment.main_teb); // NtTib.Self
+        core::ptr::write_volatile((scr + 0x60) as *mut u64, environment.peb); // ProcessEnvironmentBlock
         core::ptr::write_volatile((scr + 0x40) as *mut u64, client_process_id); // ClientId.UniqueProcess
         core::ptr::write_volatile((scr + 0x48) as *mut u64, client_thread_id); // ClientId.UniqueThread
                                                                                // NtTib.StackBase(+0x08)/StackLimit(+0x10) — LdrpInitialize queries the memory region at
@@ -1222,8 +1224,8 @@ pub(crate) unsafe fn spawn_sec_image(
         let acs_va = ACS_PAGE_VA; // private page, one past the two TEB pages
         core::ptr::write_volatile((scr + 0x2c8) as *mut u64, acs_va);
         let teb_client = checked_spawn_copy_cap(teb, b"teb-target");
-        let _ = checked_spawn_page_map(teb_client, SMSS_TEB_VA, RW_NX, pml4, b"teb-target");
-        checked_spawn_frame_put_at(pi, lifetime, SMSS_TEB_VA, teb_client, scr, teb, teb, b"teb-head");
+        let _ = checked_spawn_page_map(teb_client, environment.main_teb, RW_NX, pml4, b"teb-target");
+        checked_spawn_frame_put_at(pi, lifetime, environment.main_teb, teb_client, scr, teb, teb, b"teb-head");
         // The x64 TEB is ~0x1818 bytes (TLS slots, ActiveFrame, FlsData …) — map a second page for
         // the TEB tail (StaticUnicodeString/Buffer), shared into the process like the first.
         let teb2 = alloc_frame();
@@ -1270,7 +1272,7 @@ pub(crate) unsafe fn spawn_sec_image(
         // fails process init. Set MaximumLength = 261*sizeof(WCHAR) = 522 and point Buffer at the
         // in-TEB StaticUnicodeBuffer. Both live in the 2nd TEB page (offset 0x258/0x268).
         core::ptr::write_volatile((scr + 0x5000 + 0x25a) as *mut u16, 522); // MaximumLength
-        core::ptr::write_volatile((scr + 0x5000 + 0x260) as *mut u64, SMSS_TEB_VA + 0x1268); // Buffer
+        core::ptr::write_volatile((scr + 0x5000 + 0x260) as *mut u64, environment.main_teb + 0x1268); // Buffer
         // GUI state remains zero until the real win32k thread/desktop connection publishes it.
         // In particular, user32 GetW32ThreadInfo must enter NtUserGetThreadState on first use.
         crate::seed_teb_tail_canary(scr + 0x5000);
@@ -1283,7 +1285,7 @@ pub(crate) unsafe fn spawn_sec_image(
         let teb2_client_cap = checked_spawn_copy_cap(teb2, b"teb-tail-target");
         let _ = checked_spawn_page_map(
             teb2_client_cap,
-            SMSS_TEB_VA + 0x1000,
+            environment.main_teb + 0x1000,
             RW_NX,
             pml4,
             b"teb-tail-target",
@@ -1291,7 +1293,7 @@ pub(crate) unsafe fn spawn_sec_image(
         checked_spawn_frame_put_at(
             pi,
             lifetime,
-            SMSS_TEB_VA + 0x1000,
+            environment.main_teb + 0x1000,
             teb2_client_cap,
             scr + 0x5000,
             teb2,
@@ -1300,7 +1302,7 @@ pub(crate) unsafe fn spawn_sec_image(
         );
         checked_register_spawn_private_mapping(
             pi,
-            SMSS_TEB_VA,
+            environment.main_teb,
             0x2000,
             nt_address_space::PAGE_READWRITE,
             b"teb",
@@ -1337,27 +1339,27 @@ pub(crate) unsafe fn spawn_sec_image(
         // MaximumNumberOfHeaps@0xEC, ProcessHeaps@0xF0.
         core::ptr::write_volatile((scr + 0x1000 + 0xE8) as *mut u32, 0);
         core::ptr::write_volatile((scr + 0x1000 + 0xEC) as *mut u32, 16);
-        core::ptr::write_volatile((scr + 0x1000 + 0xF0) as *mut u64, SMSS_PEB_VA + 0x800);
+        core::ptr::write_volatile((scr + 0x1000 + 0xF0) as *mut u64, environment.peb + 0x800);
         // PEB.TlsBitmap/TlsExpansionBitmap (and the TLS indices ntdll reserves) are published by
         // our ntdll's LdrpInitializeProcess before any DLL can call TlsAlloc, as in ReactOS and
         // Wine; process start leaves those PEB fields zero.
         // FLS globals used by kernel32 FlsAlloc/FlsSetValue. x64 PEB: FlsListHead@0x328,
         // FlsBitmap@0x338, FlsBitmapBits[4]@0x340, FlsHighIndex@0x350. The bitmap header lives in
         // process-lifetime PEB page tail; bit 0 is reserved.
-        core::ptr::write_volatile((scr + 0x1000 + 0x328) as *mut u64, SMSS_PEB_VA + 0x328);
-        core::ptr::write_volatile((scr + 0x1000 + 0x330) as *mut u64, SMSS_PEB_VA + 0x328);
+        core::ptr::write_volatile((scr + 0x1000 + 0x328) as *mut u64, environment.peb + 0x328);
+        core::ptr::write_volatile((scr + 0x1000 + 0x330) as *mut u64, environment.peb + 0x328);
         core::ptr::write_volatile((scr + 0x1000 + 0x8C0) as *mut u32, 128);
-        core::ptr::write_volatile((scr + 0x1000 + 0x8C8) as *mut u64, SMSS_PEB_VA + 0x340);
-        core::ptr::write_volatile((scr + 0x1000 + 0x338) as *mut u64, SMSS_PEB_VA + 0x8C0);
+        core::ptr::write_volatile((scr + 0x1000 + 0x8C8) as *mut u64, environment.peb + 0x340);
+        core::ptr::write_volatile((scr + 0x1000 + 0x338) as *mut u64, environment.peb + 0x8C0);
         core::ptr::write_volatile((scr + 0x1000 + 0x340) as *mut u32, 1);
         // NLS code-page data pointers — LdrpInitializeProcess (ntdll+0x9e81) reads these and
         // passes them to RtlInitNlsTables, which builds the WideChar<->MultiByte tables
         // RtlUnicodeToMultiByteN needs (else it indexes a null table). x64 PEB (verified from the
         // disasm reading [PEB+0xa0/0xa8/0xb0]): AnsiCodePageData@0xA0, OemCodePageData@0xA8,
         // UnicodeCaseTableData@0xB0.
-        core::ptr::write_volatile((scr + 0x1000 + 0xA0) as *mut u64, NLS_SMSS_ANSI_VA);
-        core::ptr::write_volatile((scr + 0x1000 + 0xA8) as *mut u64, NLS_SMSS_OEM_VA);
-        core::ptr::write_volatile((scr + 0x1000 + 0xB0) as *mut u64, NLS_SMSS_CASE_VA);
+        core::ptr::write_volatile((scr + 0x1000 + 0xA0) as *mut u64, environment.ansi_table());
+        core::ptr::write_volatile((scr + 0x1000 + 0xA8) as *mut u64, environment.oem_table());
+        core::ptr::write_volatile((scr + 0x1000 + 0xB0) as *mut u64, environment.case_table());
         core::ptr::write_volatile(
             (scr + 0x1000 + 0xB8) as *mut u32,
             SYSTEM_PROCESSOR_COUNT.load(Ordering::Relaxed) as u32,
@@ -1369,36 +1371,36 @@ pub(crate) unsafe fn spawn_sec_image(
         // The genuine win32k process-create callout maps its canonical GDI Section into this
         // suspended process and writes PEB->GdiSharedHandleTable before its loader runs.
         let peb_client = checked_spawn_copy_cap(peb, b"peb-target");
-        let _ = checked_spawn_page_map(peb_client, SMSS_PEB_VA, RW_NX, pml4, b"peb-target");
+        let _ = checked_spawn_page_map(peb_client, environment.peb, RW_NX, pml4, b"peb-target");
         // Cross-process process creation finishes by writing Peb->ProcessParameters through
         // NtWriteVirtualMemory. Register the live PEB frame and its persistent executive alias so
         // the generic remote-copy path updates the child rather than requiring an SSN-specific
         // synthetic success.
-        checked_spawn_frame_put_at(pi, lifetime, SMSS_PEB_VA, peb_client, scr + 0x1000, peb, peb, b"peb");
+        checked_spawn_frame_put_at(pi, lifetime, environment.peb, peb_client, scr + 0x1000, peb, peb, b"peb");
         checked_register_spawn_private_mapping(
             pi,
-            SMSS_PEB_VA,
+            environment.peb,
             0x1000,
             nt_address_space::PAGE_READWRITE,
             b"peb",
         );
         // Share the NLS tables (read off disk into the shared buffers at storage bring-up) into
         // smss at their own page table (the 0xE0_0000 2 MiB region covers all three).
-        map_initial_process_page_table(pi, pml4, NLS_SMSS_ANSI_VA, b"nls-pt");
+        map_initial_process_page_table(pi, pml4, environment.ansi_table(), b"nls-pt");
         for (start, va, frames) in [
             (
                 NLS_ANSI_START.load(Ordering::Relaxed),
-                NLS_SMSS_ANSI_VA,
+                environment.ansi_table(),
                 NLS_ANSI_FRAMES,
             ),
             (
                 NLS_OEM_START.load(Ordering::Relaxed),
-                NLS_SMSS_OEM_VA,
+                environment.oem_table(),
                 NLS_OEM_FRAMES,
             ),
             (
                 NLS_CASE_START.load(Ordering::Relaxed),
-                NLS_SMSS_CASE_VA,
+                environment.case_table(),
                 NLS_CASE_FRAMES,
             ),
         ] {
@@ -1653,7 +1655,7 @@ pub(crate) unsafe fn spawn_sec_image(
         b"secimage-set-space",
     );
     checked_spawn_tcb_op(
-        tcb_set_ipc_buffer_r(tcb, IPCBUF_VADDR, ipcbuf),
+        tcb_set_ipc_buffer_r(tcb, environment.ipc_buffer(), ipcbuf),
         tcb,
         b"secimage-set-ipc",
     );
@@ -1663,7 +1665,7 @@ pub(crate) unsafe fn spawn_sec_image(
         b"secimage-write-registers",
     );
     if setup_env {
-        checked_spawn_tcb_op(tcb_set_gs_base_r(tcb, SMSS_TEB_VA), tcb, b"secimage-set-gs");
+        checked_spawn_tcb_op(tcb_set_gs_base_r(tcb, environment.main_teb), tcb, b"secimage-set-gs");
     }
     checked_spawn_tcb_op(tcb_set_priority_r(tcb, prio), tcb, b"secimage-set-priority");
     // Transport selection (ntdll_plan Step 6.A): every hosted Windows thread gets the rust-micro
@@ -1712,6 +1714,7 @@ pub(crate) unsafe fn spawn_sec_image(
     Ok(SecImageSpawn {
         lifetime,
         layout,
+        environment,
         pml4,
         main_tcb: tcb,
         main_mechanism: HostedThreadMechanismCaps::new(raw, cnode, sched_context),
@@ -1721,7 +1724,7 @@ pub(crate) unsafe fn spawn_sec_image(
             process_id: client_process_id,
             thread_id: client_thread_id,
             entry: layout.entry(),
-            teb: setup_env.then_some(SMSS_TEB_VA),
+            teb: setup_env.then_some(environment.main_teb),
             teb_alias: setup_env.then_some(scr_base),
             create_time_100ns: nt_system_time_100ns() as i64,
             started: start_immediately,

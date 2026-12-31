@@ -10995,7 +10995,11 @@ unsafe fn spawn_requested_hosted_exe(
         }
     };
 
-    if !nt_handler.publish_created_process(request.process_handle_out, process_handle, SMSS_PEB_VA)
+    let child_peb = nt_handler
+        .pm
+        .peb_base(child_pid)
+        .ok_or(HostedExeSpawnError::Entered(nt_process::STATUS_INVALID_HANDLE))?;
+    if !nt_handler.publish_created_process(request.process_handle_out, process_handle, child_peb)
     {
         return Err(HostedExeSpawnError::Entered(0xC000_0005));
     }
