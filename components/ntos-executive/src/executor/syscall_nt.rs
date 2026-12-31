@@ -191,6 +191,8 @@ pub(super) unsafe fn syscall_nt_route(
         "previous syscall leaked a File IRP drain reservation"
     );
     nt_handler.dbgk_block_request = false;
+    nt_handler.dbgk_reported_exception = None;
+    nt_handler.debug_event_wait = None;
     nt_handler.pipe_endpoint_progress = false;
     nt_handler.lpc_endpoint_progress = false;
     nt_handler.lpc_reply_published = false;
@@ -1229,6 +1231,7 @@ pub(super) unsafe fn syscall_nt_route(
     if nt_handler.wait_park_event >= 0 {
         sc.park_wait_event = nt_handler.wait_park_event;
         sc.park_wait_event_identity = nt_handler.wait_park_event_identity;
+        sc.park_debug_event = nt_handler.debug_event_wait.take();
         sc.park_wait_alertable = nt_handler.wait_alertable;
         sc.park_wait_deadline = nt_handler.wait_timeout.deadline();
     }

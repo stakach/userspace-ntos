@@ -4301,6 +4301,8 @@ impl ExecNtHandler {
         write_field!(pending_file_cleanup_wait, None);
         write_field!(pending_file_irp_drain, None);
         write_field!(dbgk_block_request, false);
+        write_field!(dbgk_reported_exception, None);
+        write_field!(debug_event_wait, None);
         write_field!(pipe_endpoint_progress, false);
         write_field!(anon_event_seq, anon_event_seq);
         write_field!(pnp_live_action, None);
@@ -8574,6 +8576,27 @@ impl ExecNtHandler {
         Ok(self.current_apc_handoff.is_some())
     }
 
+    /// The caller's CONTEXT at `context_ptr`, and the state to go on with there.
+    unsafe fn captured_continuation(&mut self, tcb: u64, context_ptr: u64) -> Result<(
+        nt_thread_start::amd64_context::CapturedAmd64Context,
+        nt_thread_start::amd64_context::LegacyContextRestore,
+    ), u32> {
+        let captured = nt_thread_start::amd64_context::CapturedAmd64Context::capture(
+            |address, bytes| self.process_memory_read_status(self.pi, address, bytes),
+            context_ptr,
+        ).map_err(|error| error.status())?;
+        let context = captured.prepare_continue(
+            self.current_resume_ip, self.current_sp, self.current_flags,
+            HIGHEST_USER_ADDRESS,
+        ).map_err(|error| error.status())?;
+        // The registers a partial context leaves alone are the caller's, not its message.
+        if context.register_mask == (1 << 18) - 1 {
+            return Ok((captured, context));
+        }
+        let frame = self.current_native_call_frame(tcb)?;
+        Ok((captured, frame.map_or(context, |frame| frame.leave(&context))))
+    }
+
     /// NtContinue(*Context, BOOLEAN TestAlert) and
     /// NtContinueEx(*Context, *KCONTINUE_ARGUMENT or BOOLEAN).
     unsafe fn nt_continue(&mut self, context_ptr: u64, test_alert: bool) -> u32 {
@@ -8586,28 +8609,9 @@ impl ExecNtHandler {
         else {
             return STATUS_INVALID_HANDLE;
         };
-        let captured = match nt_thread_start::amd64_context::CapturedAmd64Context::capture(
-            |address, bytes| self.process_memory_read_status(self.pi, address, bytes),
-            context_ptr,
-        ) {
-            Ok(context) => context,
-            Err(error) => return error.status(),
-        };
-        let context = match captured.prepare_continue(
-            self.current_resume_ip, self.current_sp, self.current_flags,
-            HIGHEST_USER_ADDRESS,
-        ) {
-            Ok(context) => context,
-            Err(error) => return error.status(),
-        };
-        // The registers a partial context leaves alone are the caller's, not its message.
-        let context = if context.register_mask == (1 << 18) - 1 {
-            context
-        } else {
-            match self.current_native_call_frame(tcb) {
-                Ok(frame) => frame.map_or(context, |frame| frame.leave(&context)),
-                Err(status) => return status,
-            }
+        let (captured, context) = match self.captured_continuation(tcb, context_ptr) {
+            Ok(captured) => captured,
+            Err(status) => return status,
         };
         let context = if test_alert {
             match self.test_alert_on_continue(tcb, context) {
@@ -8654,11 +8658,13 @@ impl ExecNtHandler {
             Ok(record) => record,
             Err(status) => return status,
         };
-        let context: [u8; nt_thread_start::AMD64_CONTEXT_SIZE] =
-            match unsafe { self.capture_user(context_ptr) } {
-                Ok(context) => context,
-                Err(status) => return status,
-            };
+        let Some(tcb) = self.hosted_thread_tcb(self.current_tid).filter(|tcb| *tcb > 1) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let context = match unsafe { self.captured_continuation(tcb, context_ptr) } {
+            Ok((_, context)) => context,
+            Err(status) => return status,
+        };
         let code = read_le_u32_at(&record, EXCEPTION_RECORD_CODE_OFFSET);
         let flags = read_le_u32_at(&record, EXCEPTION_RECORD_FLAGS_OFFSET);
         let chained_record = read_le_u64_at(&record, EXCEPTION_RECORD_RECORD_OFFSET);
@@ -8668,8 +8674,8 @@ impl ExecNtHandler {
             return STATUS_INVALID_PARAMETER;
         }
         let parameter_count = parameter_count as usize;
-        let context_rip = read_le_u64_at(&context, nt_thread_start::CONTEXT_RIP_OFFSET as usize);
-        let context_rsp = read_le_u64_at(&context, nt_thread_start::CONTEXT_RSP_OFFSET as usize);
+        let context_rip = context.registers[nt_user_callback::USER_CONTEXT_RIP];
+        let context_rsp = context.registers[nt_user_callback::USER_CONTEXT_RSP];
         let mut parameters = [0u64; 15];
         for (index, slot) in parameters.iter_mut().take(parameter_count).enumerate() {
             *slot = read_le_u64_at(&record, EXCEPTION_RECORD_INFORMATION_OFFSET + index * 8);
@@ -8711,14 +8717,41 @@ impl ExecNtHandler {
             number_parameters: parameter_count as u32,
             exception_information: parameters,
         };
+        // KiRaiseException: the thread goes on in the given context, whatever happens next. A
+        // debugger sees it there, and the exception is raised from there.
+        if unsafe { crate::thread_context::replace_waiting(tcb, &context) }.is_err() {
+            return STATUS_INVALID_PARAMETER;
+        }
         if self.dbgk_forward_exception(self.pi, self.current_tid, debug_record, first_chance) {
             self.dbgk_block_request = true;
-            return STATUS_UNHANDLED_EXCEPTION;
+            return nt_process::STATUS_SUCCESS;
         }
         if first_chance {
-            return STATUS_UNHANDLED_EXCEPTION;
+            if let Some(dispatch) = unsafe { self.dispatch_of_raised(&debug_record) } {
+                self.context_continue_redirected = true;
+                self.post_action = dispatch;
+                return nt_process::STATUS_SUCCESS;
+            }
         }
         unsafe { self.terminate_process_for_exception(self.pi, self.current_tid, code) }
+    }
+
+    /// Send the current thread with `record` to its own handlers. `None`: they cannot get it.
+    unsafe fn dispatch_of_raised(
+        &mut self,
+        record: &nt_process::dbgk::ExceptionRecord,
+    ) -> Option<ExecPostAction> {
+        let ctx = self.loop_ctx.filter(|ctx| !ctx.ntdll_pe.is_null())?;
+        let (tcb, context) = crate::user_exception_delivery::prepare_dispatch(
+            self,
+            self.pi,
+            self.current_badge,
+            &crate::user_exception_delivery::user_record(record),
+            None,
+            REPLY_MAIN_SLOT.load(Ordering::Relaxed),
+            (ctx.nt_base, &*ctx.ntdll_pe),
+        ).ok()?;
+        Some(ExecPostAction::ContinueCurrentThread { tid: self.current_tid, tcb, context })
     }
 
     /// NtTerminateProcess's policy for terminating a whole process from outside its final
@@ -10947,6 +10980,8 @@ impl ExecNtHandler {
             0 => self.pm.main_thread(pid).unwrap_or(0),
             hint => hint as nt_process::ThreadId,
         };
+        self.dbgk_reported_exception =
+            Some(nt_process::dbgk::BlockedException { record, first_chance });
         let record = if self.thread_runs_32_bit_code(tid) {
             record.raised_by_32_bit_code()
         } else {
@@ -11007,6 +11042,7 @@ impl ExecNtHandler {
         resume_flags: u64,
         resume_status: u64,
     ) -> bool {
+        let exception = self.dbgk_reported_exception.take();
         let Some(pid) = self.pm_pid_for_pi(pi) else {
             return false;
         };
@@ -11043,6 +11079,7 @@ impl ExecNtHandler {
             resume_sp,
             resume_flags,
             resume_status,
+            exception,
         };
         if !block.is_blocked() || !self.pm.block_reporter(object, client_id, block) {
             return false;
@@ -11059,8 +11096,9 @@ impl ExecNtHandler {
     /// | continue status | what happens to the reporting thread |
     /// |---|---|
     /// | `DBG_CONTINUE` / `DBG_EXCEPTION_HANDLED` | **RESUMED** with its fault-flavoured reply — the exception is dismissed and it CONTINUES EXECUTION (a `#PF` retries the faulting instruction, an int3 resumes past it, a syscall returns its status) |
-    /// | `DBG_EXCEPTION_NOT_HANDLED` at a FAULT | left blocked: the fault site's own unrecoverable handling stands (today's outcome). Its win32k user-mode callbacks are unwound, exactly as `park_and_log!` does |
-    /// | `DBG_EXCEPTION_NOT_HANDLED` from a SYSCALL | resumed (there is no exception to decline — the syscall simply completes) |
+    /// | `DBG_EXCEPTION_NOT_HANDLED`, first chance | the thread's own handlers get the exception |
+    /// | `DBG_EXCEPTION_NOT_HANDLED`, second chance | the process ends with the exception's code |
+    /// | `DBG_EXCEPTION_NOT_HANDLED`, no exception | resumed |
     /// | `DBG_TERMINATE_THREAD` | **ENFORCED**: the reporting thread is really terminated and never resumed |
     /// | `DBG_TERMINATE_PROCESS` | **ENFORCED**: its whole process is terminated (every thread), and never resumed |
     ///
@@ -11079,11 +11117,38 @@ impl ExecNtHandler {
             WakeAction::Resume => {
                 dbgk_reporter_resume(self, &block);
             }
-            WakeAction::LeaveBlocked => {
+            WakeAction::DispatchException(record) => {
+                use crate::parked_page_fault::{raise_parked_exception, ParkedFaultEnd};
+                // An `int 3` is delivered at its own address, as without a debugger. A raised
+                // exception has its context in the thread already.
+                let ip = match block.kind {
+                    nt_process::dbgk::DBGK_BLOCK_SYSCALL => None,
+                    _ if record.exception_code == nt_process::dbgk::STATUS_BREAKPOINT => {
+                        Some(record.exception_address)
+                    }
+                    _ => Some(block.resume_ip),
+                };
+                let user = crate::user_exception_delivery::user_record(&record);
+                match raise_parked_exception(
+                    self, block.pi as usize, block.badge, block.reply_cap, &user, ip,
+                ) {
+                    ParkedFaultEnd::Raised => {
+                        release_reply_pool_cap(block.reply_cap);
+                        thread_wait_state_clear_badge_ready(self, block.badge);
+                        DBGK_REPORTERS_RESUMED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ParkedFaultEnd::Terminated | ParkedFaultEnd::Refused => {
+                        dbgk_reporter_abandon(&block);
+                        DBGK_REPORTERS_LEFT_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                        // The reporter never returns, so any win32k callback it owns is unwound.
+                        crate::win32k_glue::unwind_dead_client_user_callbacks(block.pi);
+                    }
+                }
+            }
+            WakeAction::EndProcess(code) => {
                 dbgk_reporter_abandon(&block);
-                DBGK_REPORTERS_LEFT_BLOCKED.fetch_add(1, Ordering::Relaxed);
-                // The reporter will never return, so any win32k user-mode callback it owns must be
-                // unwound — the same dead-client discipline `park_and_log!` applies.
+                crate::parked_page_fault::terminate(self, block.pi as usize, code);
+                DBGK_TERMINATES_ENFORCED.fetch_add(1, Ordering::Relaxed);
                 crate::win32k_glue::unwind_dead_client_user_callbacks(block.pi);
             }
             WakeAction::TerminateThread => {
@@ -11122,9 +11187,8 @@ impl ExecNtHandler {
     /// target parked forever — which would be a boot that fails to quiesce.
     ///
     /// Faithful to `DbgkClearProcessDebugObject`, which marks every flushed event
-    /// `STATUS_DEBUGGER_INACTIVE` and wakes its target: a **syscall** reporter is genuinely resumed
-    /// (its operation completes), while a **fault** reporter — whose fault was unrecoverable and
-    /// whose site would have parked it anyway — is left blocked with its Reply object recycled.
+    /// `STATUS_DEBUGGER_INACTIVE` and wakes its target: an exception then counts as declined, and
+    /// any other operation completes.
     /// Returns how many reporters were released.
     pub(crate) unsafe fn dbgk_release_blocked_reporters(
         &mut self,
@@ -11147,13 +11211,10 @@ impl ExecNtHandler {
             if n == 0 {
                 break;
             }
-            for (_client, block) in released[..n].iter().copied() {
-                if block.is_fault() {
-                    dbgk_reporter_abandon(&block);
-                    crate::win32k_glue::unwind_dead_client_user_callbacks(block.pi);
-                } else {
-                    dbgk_reporter_resume(self, &block);
-                }
+            for (client, block) in released[..n].iter().copied() {
+                self.dbgk_wake_target(
+                    client, Some(block), nt_process::dbgk::DBG_EXCEPTION_NOT_HANDLED,
+                );
                 DBGK_REPORTERS_RELEASED.fetch_add(1, Ordering::Relaxed);
             }
             total += n;
@@ -11223,6 +11284,7 @@ impl ExecNtHandler {
         // `DbgkMapViewOfSection` queues with flags 0 ⇒ the MAPPING THREAD BLOCKS on the continue.
         // The park needs this caller's resume context, so latch the request for the reply site.
         self.dbgk_block_request = true;
+        self.dbgk_reported_exception = None;
         self.sync_debug_object_signals();
         true
     }
@@ -11319,6 +11381,34 @@ impl ExecNtHandler {
             };
             if self.pm.process_debug_port(pid) == Some(object) {
                 unsafe { self.dbgk_mark_process_peb(pi, false) };
+            }
+        }
+    }
+
+    /// `DbgkpCloseObject` for an object that takes its debuggees along: end every process still
+    /// attached to `object`, and with it the threads blocked on the debugger.
+    pub(crate) unsafe fn dbgk_end_debuggees(&mut self, object: nt_process::dbgk::DebugObjectId) {
+        if !self.pm.debug_object(object).is_some_and(|object| object.kill_process_on_exit()) {
+            return;
+        }
+        for pi in 0..MAX_PI {
+            let Some(pid) = self.pm_pid_for_pi(pi)
+                .filter(|&pid| self.pm.process_debug_port(pid) == Some(object))
+            else {
+                continue;
+            };
+            let mut blocked =
+                [(nt_process::ClientId { unique_process: 0, unique_thread: 0 },
+                  nt_process::dbgk::ReporterBlock::default()); PM_DEBUG_EVENTS_PER_OBJECT];
+            let count = self.pm.drain_blocked_reporters_into(object, Some(pid), &mut blocked);
+            for (_, block) in &blocked[..count] {
+                dbgk_reporter_abandon(block);
+            }
+            crate::parked_page_fault::terminate(
+                self, pi, nt_process::dbgk::STATUS_DEBUGGER_INACTIVE,
+            );
+            if count != 0 {
+                crate::win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
             }
         }
     }
@@ -20508,6 +20598,7 @@ impl ExecNtHandler {
             // detach every debuggee, and drop it.
             nt_process::HandleObject::DebugObject(object) => {
                 if self.pm.release_debug_object_handle(object).unwrap_or(false) {
+                    unsafe { self.dbgk_end_debuggees(object) };
                     // ★ ESCAPE HATCH: the DEBUGGER IS GONE. Release every target still blocked on
                     // one of this object's events before the object (and its event list) is dropped
                     // — otherwise a debugger that dies mid-event would leave a reporter parked
@@ -32725,17 +32816,17 @@ impl ExecNtHandler {
             return 0xC000_0005;
         }
         let debugger = self.pm_pid_for_pi(self.pi).unwrap_or(0);
-        let result = match self.pm.wait_for_debug_event(object, debugger) {
-            Ok(result) => result,
-            Err(status) => return status,
-        };
-        self.sync_debug_object_signal(object);
-        if let Some(result) = result {
-            if !self.xas_try_write_buf(state_change, &result.state_change) {
-                return 0xC000_0005;
+        let mut wait = crate::debug_event_wait::DebugEventWait::new(object, state_change);
+        if let Some(status) = wait.take(self, debugger) {
+            return wait.publish(self, self.pi, u64::from(status))
+                .map_or_else(|status| status, |status| status as u32);
+        }
+        let alertable = nt_boolean_arg(args[1]);
+        if alertable {
+            match self.interrupt_alertable_wait() {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
-            DBGK_WAITS_SERVED.fetch_add(1, Ordering::Relaxed);
-            return 0;
         }
         // Nothing reportable. An immediate (zero/positive) timeout returns STATUS_TIMEOUT;
         // anything else parks the caller on the object's EventsPresent dispatcher event, so the
@@ -32754,6 +32845,8 @@ impl ExecNtHandler {
         match self.pm.debug_object(object).map(|o| o.host_event) {
             Some(key) if key != 0 => {
                 self.wait_park_event = (key - 1) as i64;
+                self.wait_alertable = alertable;
+                self.debug_event_wait = Some(wait);
                 0x102
             }
             // No dispatcher object could be bound at create time — report the timeout rather than

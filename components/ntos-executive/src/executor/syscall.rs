@@ -120,6 +120,7 @@ pub(super) struct SyscallOutcome<'a> {
     pub(super) park_wait_event: i64,
     /// Namespace identity captured when the park object's handle was resolved.
     pub(super) park_wait_event_identity: u64,
+    pub(super) park_debug_event: Option<crate::debug_event_wait::DebugEventWait>,
     pub(super) park_wait_identities: [u64; 64],
     // Array-wait park: the typed dispatcher/process/thread/File set + WaitAll flag.
     // count 0 = no array-park. Consumed next to park_wait_event in the reply block.
@@ -183,6 +184,7 @@ impl<'a> SyscallOutcome<'a> {
             active_callback_bad_resume: false,
             park_wait_event: -1,
             park_wait_event_identity: 0,
+            park_debug_event: None,
             park_wait_identities: [0; 64],
             park_wait_set: &mut *core::ptr::addr_of_mut!(PARK_WAIT_SET_WORK),
             park_wait_indices: &mut *core::ptr::addr_of_mut!(PARK_WAIT_INDEX_WORK),

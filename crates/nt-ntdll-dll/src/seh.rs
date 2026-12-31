@@ -781,6 +781,10 @@ unsafe fn rtl_raise_exception_with_caller(record: *mut c_void, caller_rip: u64, 
         }
         // record->ExceptionAddress @ +0x10 = the caller Rip (the real raise site).
         core::ptr::write_unaligned((record as *mut u8).add(0x10) as *mut u64, rip);
+        if crate::debugger_stop::is_debugged() {
+            // The debugger gets the first chance; the kernel then sends the thread on.
+            nt_raise_exception(record, ctx.as_mut_ptr(), 1);
+        }
         // First-chance dispatch through the live stack. NOTE: if a `__except` filter fires, the
         // language handler calls `RtlUnwindEx`, which restores the target CONTEXT and never returns
         // here — so control does not come back for the caught case. `rtl_dispatch_exception` returns

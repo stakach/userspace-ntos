@@ -3427,6 +3427,7 @@ fn reporter(kind: u8, tid: ThreadId, cap: u64) -> dbgk::ReporterBlock {
         resume_sp: 0x1_0000,
         resume_flags: 0x202,
         resume_status: 0,
+        exception: None,
     }
 }
 
@@ -3532,12 +3533,21 @@ fn dbgk_wake_action_maps_every_continue_status_for_both_flavours() {
             dbgk::WakeAction::Resume
         );
     }
-    // NOT_HANDLED: a FAULT reporter is left blocked (the fault site's own handling stands); a
-    // syscall-reported event has no exception to decline, so the syscall completes.
-    assert_eq!(
-        dbgk::wake_action(&fault, dbgk::DBG_EXCEPTION_NOT_HANDLED),
-        dbgk::WakeAction::LeaveBlocked
-    );
+    // NOT_HANDLED: an exception goes on as without a debugger. Another event has nothing to
+    // decline, so the syscall completes.
+    let record = dbgk::ExceptionRecord::new(0xC000_001D, 0x40_1000);
+    for (block, first_chance, action) in [
+        (fault, true, dbgk::WakeAction::DispatchException(record)),
+        (syscall, true, dbgk::WakeAction::DispatchException(record)),
+        (syscall, false, dbgk::WakeAction::EndProcess(0xC000_001D)),
+    ] {
+        let block = dbgk::ReporterBlock {
+            exception: Some(dbgk::BlockedException { record, first_chance }),
+            ..block
+        };
+        assert_eq!(dbgk::wake_action(&block, dbgk::DBG_EXCEPTION_NOT_HANDLED), action);
+        assert_eq!(dbgk::wake_action(&block, dbgk::DBG_CONTINUE), dbgk::WakeAction::Resume);
+    }
     assert_eq!(
         dbgk::wake_action(&syscall, dbgk::DBG_EXCEPTION_NOT_HANDLED),
         dbgk::WakeAction::Resume

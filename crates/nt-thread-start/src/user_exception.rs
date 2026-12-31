@@ -60,6 +60,8 @@ const BREAKPOINT_BREAK: u64 = 0;
 pub struct ExceptionRecord {
     pub code: u32,
     pub flags: u32,
+    /// Address of a further record in the memory of the process, or 0.
+    pub chained: u64,
     pub address: u64,
     pub parameter_count: u32,
     pub parameters: [u64; EXCEPTION_MAXIMUM_PARAMETERS],
@@ -70,6 +72,7 @@ impl ExceptionRecord {
         let mut record = Self {
             code,
             flags: 0,
+            chained: 0,
             address,
             parameter_count: parameters.len() as u32,
             parameters: [0; EXCEPTION_MAXIMUM_PARAMETERS],
@@ -82,7 +85,7 @@ impl ExceptionRecord {
         let mut out = [0u8; EXCEPTION_RECORD_SIZE];
         out[0..4].copy_from_slice(&self.code.to_le_bytes());
         out[4..8].copy_from_slice(&self.flags.to_le_bytes());
-        // ExceptionRecord (chained) @8 stays NULL.
+        out[8..16].copy_from_slice(&self.chained.to_le_bytes());
         out[0x10..0x18].copy_from_slice(&self.address.to_le_bytes());
         out[0x18..0x1c].copy_from_slice(&self.parameter_count.to_le_bytes());
         for (index, parameter) in self.parameters.iter().enumerate() {

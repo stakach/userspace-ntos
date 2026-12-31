@@ -9,11 +9,8 @@ const CONTINUE_EXECUTION: i32 = 0;
 const CONTINUE_SEARCH: i32 = 1;
 const STATUS_BREAKPOINT: u32 = 0x8000_0003;
 
-/// Stop if the kernel marked the process as debugged.
-///
-/// # Safety
-/// The PEB is mapped and the exception dispatcher works.
-pub unsafe fn stop_for_debugger() {
+/// `PEB.BeingDebugged`.
+pub fn is_debugged() -> bool {
     let being_debugged: u8;
     // SAFETY: GS holds the TEB, which names the PEB.
     unsafe {
@@ -26,7 +23,15 @@ pub unsafe fn stop_for_debugger() {
             options(nostack, preserves_flags, readonly)
         );
     }
-    if being_debugged != 0 {
+    being_debugged != 0
+}
+
+/// Stop if the kernel marked the process as debugged.
+///
+/// # Safety
+/// The PEB is mapped and the exception dispatcher works.
+pub unsafe fn stop_for_debugger() {
+    if is_debugged() {
         // SAFETY: the breakpoint has its own handler.
         unsafe { guarded_breakpoint() };
     }

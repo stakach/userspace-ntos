@@ -127,6 +127,8 @@ fn a_general_protection_fault_is_decoded_from_its_instruction() {
 #[test]
 fn the_frame_is_checked_against_the_stack_the_thread_faulted_on() {
     let delivery = include_str!("../../../components/ntos-executive/src/user_exception_delivery.rs");
-    assert!(calls(delivery, "deliver_user_exception", "exception_stack_bottom"));
+    assert!(calls(delivery, "deliver_user_exception", "deliver_user_record"));
+    assert!(calls(delivery, "deliver_user_record", "prepare_dispatch"));
+    assert!(calls(delivery, "prepare_dispatch", "exception_stack_bottom"));
     assert!(calls(delivery, "exception_stack_bottom", "extent_at"));
 }

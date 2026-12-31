@@ -1,13 +1,14 @@
-//! The exception of a page fault whose Call is parked with a page-in.
+//! The exception of a thread whose Call is parked: a page fault that waited for its page-in, or an
+//! exception that a debugger declined.
 //!
 //! The fault arm raises a failure it sees at once (`executor/user_exception.rs`). A page-in
 //! that fails later has no message of its own: the parked Call still holds the fault, and the
 //! exception restarts the thread from it, as KiPageFault does after a failed MmAccessFault.
 
 use crate::spawn_hosts::shared_ingress::owner::runtime;
-use crate::user_exception_delivery::{deliver_user_exception, trace_delivery, NotDelivered};
+use crate::user_exception_delivery::{deliver_user_record, trace_delivery, NotDelivered};
 use crate::*;
-use nt_thread_start::user_exception::{HardwareFault, PageFaultOutcome};
+use nt_thread_start::user_exception::{classify, ExceptionRecord, HardwareFault, PageFaultOutcome};
 
 /// The registers of a retained page-fault Call.
 #[derive(Clone, Copy)]
@@ -59,24 +60,37 @@ pub(crate) unsafe fn raise_parked_page_fault(
     let Some(fault) = runtime::retained_page_fault(reply) else {
         return ParkedFaultEnd::Refused;
     };
-    let Some(ctx) = handler.loop_ctx.filter(|ctx| !ctx.ntdll_pe.is_null()) else {
-        return ParkedFaultEnd::Refused;
-    };
     let exception = HardwareFault::PageFault {
         error_code: fault.error_code,
         address: fault.address,
         outcome: PageFaultOutcome::from_access_fault_status(status),
     };
+    let (record, ip) = classify(exception, fault.ip);
+    raise_parked_exception(handler, pi, badge, reply, &record, Some(ip))
+}
+
+/// Hand the exception `record` to the own handlers of the thread parked under `reply`.
+pub(crate) unsafe fn raise_parked_exception(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    badge: u64,
+    reply: u64,
+    record: &ExceptionRecord,
+    ip: Option<u64>,
+) -> ParkedFaultEnd {
+    let Some(ctx) = handler.loop_ctx.filter(|ctx| !ctx.ntdll_pe.is_null()) else {
+        return ParkedFaultEnd::Refused;
+    };
     let ntdll = (ctx.nt_base, &*ctx.ntdll_pe);
-    match deliver_user_exception(handler, pi, badge, exception, fault.ip, reply, ntdll) {
+    match deliver_user_record(handler, pi, badge, record, ip, reply, ntdll) {
         Ok(code) => {
             if trace_delivery() {
-                trace(b"delivered", pi, badge, code, fault.ip);
+                trace(b"delivered", pi, badge, code, record.address);
             }
             ParkedFaultEnd::Raised
         }
         Err(reason) => {
-            trace(b"not delivered", pi, badge, status, fault.ip);
+            trace(b"not delivered", pi, badge, record.code, record.address);
             match reason {
                 NotDelivered::Unwritable(unwritable) => terminate(handler, pi, unwritable.code),
                 _ => ParkedFaultEnd::Refused,
@@ -87,7 +101,11 @@ pub(crate) unsafe fn raise_parked_page_fault(
 
 /// End the process whose exception can never reach a handler. The maintenance pass reclaims
 /// its mechanisms. A critical process's bugcheck is a turn action this caller cannot take.
-unsafe fn terminate(handler: &mut ExecNtHandler, pi: usize, code: u32) -> ParkedFaultEnd {
+pub(crate) unsafe fn terminate(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    code: u32,
+) -> ParkedFaultEnd {
     let Some(pid) = handler.pm_pid_for_pi(pi) else { return ParkedFaultEnd::Refused };
     if provider_process_termination::reserve().is_err() {
         return ParkedFaultEnd::Refused;
