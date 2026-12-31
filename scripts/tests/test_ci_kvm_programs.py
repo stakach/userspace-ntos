@@ -52,6 +52,14 @@ class ProgramsTests(unittest.TestCase):
         self.assertFalse(contains_closed_programs(text, ["ver.exe"]))
         self.assertFalse(contains_closed_programs("taskkill /im notepad.exe\n", ["notepad.exe"]))
 
+    def test_a_misread_name_before_the_process_id_is_no_missing_program(self):
+        # Run 53046264784 read the same line in these ways.
+        for read in ('devngmt.exe"', 'devmgmt exe"', "devngmt .exe'"):
+            text = f"Close message sent to top-level windows of process \u201c{read} with PID 1252."
+            self.assertTrue(contains_closed_programs(text, ["devmgmt.exe"]), read)
+            self.assertFalse(contains_closed_programs(text, ["mgmt.exe"]), read)
+            self.assertFalse(contains_closed_programs(text, ["devmgr.exe"]), read)
+
     def test_the_run_dialog_is_opened_by_its_hotkey_and_then_starts_a_program(self):
         steps = json.loads(SCRIPT.read_text())["steps"][-2:]
         self.assertEqual([step["name"] for step in steps], ["run-dialog", "run-dialog-program"])
