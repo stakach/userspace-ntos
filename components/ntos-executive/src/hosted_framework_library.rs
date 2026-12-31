@@ -99,7 +99,7 @@ pub(super) fn service_driver_object(
         };
     }
     let known = unsafe { hosted_private_images::images(inst.exec_shared_va) }
-        .any(|image| image.library && image.driver_object.load(Ordering::Acquire) == address);
+        .any(|image| image.guest.load(Ordering::Acquire) && image.driver_object.load(Ordering::Acquire) == address);
     if !known {
         return STATUS_ACCESS_DENIED;
     }
@@ -116,24 +116,28 @@ unsafe fn hosted(name: u64) -> Option<&'static PrivateImage> {
     let path = unicode_string_to_hosted_ascii::<HOSTED_REGISTRY_PATH_MAX>(name, false)?;
     let service = nt_hosted_runtime::driver_service_of_registry_path(path.as_str())?;
     hosted_private_images::images(FSD_SHARED_VADDR)
-        .filter(|image| image.library)
+        .filter(|image| image.guest.load(Ordering::Acquire))
         .find(|image| image.service.as_str().eq_ignore_ascii_case(service))
 }
 
 /// `ZwLoadDriver` for a library of this client. `None`: it is a driver like any other.
 pub(super) unsafe fn load(name: u64) -> Option<i32> {
-    let image = hosted(name)?;
+    Some(start(hosted(name)?, name))
+}
+
+/// Run the `DriverEntry` of a guest, whose registry path is `name`, on this thread.
+pub(super) unsafe fn start(image: &PrivateImage, name: u64) -> i32 {
     let driver = crate::spawn_hosts::new_driver_object(&fsd_driver_object_spec());
     if driver == 0 {
-        return Some(STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     if !hosted_driver_object_image::describe(driver, image) {
         hosted_driver_object_image::free(driver);
-        return Some(STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     if image.driver_object.compare_exchange(0, driver, Ordering::AcqRel, Ordering::Acquire).is_err() {
         hosted_driver_object_image::free(driver);
-        return Some(STATUS_IMAGE_ALREADY_LOADED);
+        return STATUS_IMAGE_ALREADY_LOADED;
     }
     let mut status = announce(driver, true);
     if status == STATUS_SUCCESS {
@@ -145,12 +149,12 @@ pub(super) unsafe fn load(name: u64) -> Option<i32> {
         hosted_driver_object_image::free(driver);
         image.driver_object.store(0, Ordering::Release);
     }
-    print_str(b"[framework-library] load ");
+    print_str(b"[guest-driver] load ");
     print_str(image.service.as_str().as_bytes());
     print_str(b" status=0x");
     print_hex(status as u32);
     print_str(b"\n");
-    Some(status)
+    status
 }
 
 /// `ZwUnloadDriver` for a library of this client. `None`: it is a driver like any other.
@@ -199,7 +203,7 @@ unsafe fn announce(driver: u64, present: bool) -> i32 {
 /// The driver objects of the libraries that run.
 unsafe fn running() -> impl Iterator<Item = u64> {
     hosted_private_images::images(FSD_SHARED_VADDR)
-        .filter(|image| image.library)
+        .filter(|image| image.guest.load(Ordering::Acquire))
         .map(|image| image.driver_object.load(Ordering::Acquire))
         .filter(|driver| !matches!(*driver, 0 | SPENT))
 }

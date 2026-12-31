@@ -9,7 +9,7 @@ const MODULE: &str =
 const SUPPORT: &str = r#"
 use std::cell::RefCell;
 use std::ptr::{read_unaligned, write_unaligned};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const FSD_SHARED_VADDR: u64 = 0;
 const FSD_SERVICE_DEVICE_LABEL: u64 = 1;
@@ -42,12 +42,12 @@ unsafe fn unicode_string_to_hosted_ascii<const N: usize>(name: u64, _: bool) -> 
 mod hosted_private_images {
     use super::*;
     pub struct PrivateImage {
-        pub base: u64, pub size: u32, pub entry: u64, pub service: Text, pub library: bool,
+        pub base: u64, pub size: u32, pub entry: u64, pub service: Text, pub guest: AtomicBool,
         pub driver_object: AtomicU64,
     }
     thread_local!(pub static IMAGES: &'static [PrivateImage] = {
         let image = |entry, service, library| PrivateImage {
-            base: 0x1000, size: 0x2000, entry, service: Text(service), library,
+            base: 0x1000, size: 0x2000, entry, service: Text(service), guest: AtomicBool::new(library),
             driver_object: AtomicU64::new(0),
         };
         Box::leak(Box::new([

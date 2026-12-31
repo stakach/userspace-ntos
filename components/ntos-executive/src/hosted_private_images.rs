@@ -27,13 +27,14 @@ pub(super) struct PrivateImage {
     pub dll_initialize: u64,
     /// As `SystemModuleInformation` reports it.
     pub path: HostedAscii<NAME_MAX>,
-    /// The service of the driver or of a library; a DLL has none.
+    /// The service of the driver or of a guest; a DLL has none.
     pub service: HostedAscii<NAME_MAX>,
     /// The name of the driver object; a DLL has none.
     pub object_name: HostedAscii<NAME_MAX>,
-    /// Whether this is a framework library, which `ZwLoadDriver` starts.
-    pub library: bool,
-    /// A library's driver object, see [`hosted_framework_library`].
+    /// Whether this DLL is a driver too and has its driver object here: a framework library, or
+    /// a service that was started ([`hosted_joined_service`]).
+    pub guest: AtomicBool,
+    /// A guest's driver object, see [`hosted_framework_library`].
     pub driver_object: AtomicU64,
 }
 
@@ -66,6 +67,27 @@ pub(super) unsafe fn append(shared_va: u64, image: PrivateImage) -> Option<()> {
     core::ptr::write(slot(shared_va, u64::from(count)) as *mut PrivateImage, image);
     write_volatile((shared_va + SH_PRIVATE_IMAGE_COUNT) as *mut u32, count + 1);
     Some(())
+}
+
+/// The DLL at `index` is a driver with this service from now on.
+pub(super) unsafe fn make_guest(
+    shared_va: u64,
+    index: usize,
+    service: HostedAscii<NAME_MAX>,
+    object_name: HostedAscii<NAME_MAX>,
+) -> bool {
+    let count = read_volatile((shared_va + SH_PRIVATE_IMAGE_COUNT) as *const u32);
+    if index as u64 >= u64::from(count).min(CAPACITY) {
+        return false;
+    }
+    let image = slot(shared_va, index as u64) as *mut PrivateImage;
+    if (*image).guest.load(Ordering::Acquire) {
+        return false;
+    }
+    core::ptr::addr_of_mut!((*image).service).write(service);
+    core::ptr::addr_of_mut!((*image).object_name).write(object_name);
+    (*image).guest.store(true, Ordering::Release);
+    true
 }
 
 // --- in either ---
