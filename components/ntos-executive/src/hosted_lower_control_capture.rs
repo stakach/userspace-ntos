@@ -91,7 +91,7 @@ impl CapturedLowerControl {
             || io_manager_mut().hosted_device_by_identity(self.allocation.domain,
                 self.target_address) != Some(self.lower_device_id)
             || io_manager_mut().device(self.upper_device_id)
-                .and_then(|device| device.attached_to) != Some(self.lower_device_id) {
+                .is_none_or(|device| !device.sent_requests_to(self.lower_device_id)) {
             return Err(CaptureError::InvalidSource);
         }
         Ok(memory)
