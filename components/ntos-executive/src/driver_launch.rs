@@ -179,6 +179,8 @@ pub(crate) use hosted_mmio_broker::service_hosted_driver_mmio_request;
 pub(crate) mod hosted_component_mmio_fault;
 #[path = "hosted_exception_images.rs"]
 mod hosted_exception_images;
+#[path = "hosted_reported_device.rs"]
+pub(crate) mod hosted_reported_device;
 #[path = "hosted_zw_notify_change_key.rs"]
 pub(crate) mod hosted_zw_notify_change_key;
 #[path = "hosted_zw_query_process.rs"]
@@ -38555,6 +38557,7 @@ fn register_fsd_trampolines() -> bool {
         "ZwQueryValueKey",
         s_zw_query_value_key as *const () as usize as u64,
     );
+    hosted_reported_device::bind(reg);
     hosted_zw_notify_change_key::bind(reg);
     hosted_zw_query_process::bind(reg);
     reg.bind("ZwQueryKey", hosted_zw_key_information::s_zw_query_key as *const () as usize as u64);
@@ -63741,7 +63744,7 @@ pub(crate) fn service_hosted_root_pdo_pnp(
                     && binding.pdo_device_id == device_id.raw()
             })
         })
-    };
+    } || hosted_reported_device::is_reported_by(identity, device_id);
     if !authorized {
         return RootPdoAnswer::Handled(nt_status::NtStatus::ACCESS_DENIED.raw());
     }
@@ -65005,6 +65008,62 @@ pub(crate) struct HostedPdoDescription {
     pub capabilities: nt_pnp_manager::PdoCapabilities,
     pub resource_publication: nt_root_bus::PdoResourcePublication,
     pub translated_boot_resources: nt_pnp_manager::PropertyBlobState,
+}
+
+impl HostedPdoDescription {
+    /// A root-enumerated device without resources.
+    pub(crate) fn root_enumerated() -> Self {
+        Self {
+            bus_information: nt_pnp_manager::PnpBusInformation {
+                bus_type_guid: nt_pnp_manager::GUID_BUS_TYPE_INTERNAL,
+                legacy_bus_type: nt_pnp_manager::INTERFACE_TYPE_PNP_BUS,
+                bus_number: 0,
+            },
+            capabilities: nt_pnp_manager::PdoCapabilities {
+                removable: false,
+                eject_supported: false,
+                surprise_removal_ok: false,
+                raw_device_ok: false,
+                address: nt_pnp_manager::DEVICE_ADDRESS_UNAVAILABLE,
+            },
+            resource_publication: nt_root_bus::PdoResourcePublication::none(),
+            translated_boot_resources: nt_pnp_manager::PropertyBlobState::KnownNone,
+        }
+    }
+}
+
+/// The PDO of a root-enumerated device, with its devnode. The device keeps the one it has.
+unsafe fn publish_root_pdo<H, C>(
+    instance_path: &str,
+    hardware_ids: &[H],
+    compatible_ids: &[C],
+    description: HostedPdoDescription,
+) -> Result<u64, nt_status::NtStatus>
+where
+    H: AsRef<str>,
+    C: AsRef<str>,
+{
+    let pdo_device_id = ensure_hosted_root_pdo(
+        instance_path, hardware_ids, compatible_ids, description.resource_publication,
+    )?;
+    let pdo_device = nt_io_manager::DeviceId(pdo_device_id);
+    let raw_boot_resources = hosted_root_bus_mut()
+        .query_resources(pdo_device)
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+        .and_then(pnp_property_blob_from_bus_query)?;
+    let resource_requirements = hosted_root_bus_mut()
+        .query_resource_requirements(pdo_device)
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+        .and_then(pnp_property_blob_from_bus_query)?;
+    let properties = nt_pnp_manager::PdoProperties::enumerated(
+        description.bus_information, description.capabilities,
+        raw_boot_resources, description.translated_boot_resources,
+        resource_requirements,
+    );
+    hosted_pnp_manager_mut()
+        .register_enumerated_pdo(instance_path, pdo_device_id, properties)
+        .map_err(hosted_pnp_status)?;
+    Ok(pdo_device_id)
 }
 
 fn pnp_property_blob_from_bus_query(
@@ -72426,6 +72485,9 @@ pub(crate) fn service_hosted_driver_registry(
         return hosted_driver_interface_registry::service_register(
             ch, a1, a2, a3, active_reply_cap,
         );
+    }
+    if op == HOSTED_REGISTRY_OP_REPORT_DEVICE {
+        return unsafe { hosted_reported_device::service(ch, a1, a2, active_reply_cap) };
     }
     if op != HOSTED_REGISTRY_OP_CREATE_RELATIVE_KEY {
         return ProviderRegistryResult::Ready(service_hosted_driver_registry_sync(

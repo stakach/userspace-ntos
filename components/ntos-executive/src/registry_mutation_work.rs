@@ -261,7 +261,7 @@ pub(crate) fn retain_hosted_existing(handler: &mut ExecNtHandler, key: KeyRef) -
 #[path = "registry_mutation_provider.rs"]
 mod provider;
 pub(crate) use provider::{
-    submit_provider, submit_provider_existing, submit_provider_interface, DeferredRegistryExisting, ProviderRegistryResult,
+    submit_provider, submit_provider_existing, submit_provider_interface, submit_provider_reported_device, DeferredRegistryExisting, ProviderRegistryResult,
     ProviderKeyMutation,
 };
 
@@ -280,9 +280,7 @@ impl Caller {
 
     /// Whether a stale BEGIN is repeated once the leased Key it names answers again.
     fn rebases_by_key(&self) -> bool {
-        !matches!(self, Self::Provider(provider::ProviderCaller {
-            admission: provider::ProviderAdmission::InterfaceRegister(_), ..
-        }))
+        !matches!(self, Self::Provider(caller) if caller.admission.device_write_mount().is_some())
     }
 
     fn leaf(&self) -> &str {
@@ -2148,9 +2146,8 @@ unsafe fn advance(
                     }
                 } else if attempt.outcome_status() == Some(0xC000_0059u32 as i32)
                     && !work.cancelled
-                    && matches!(&work.caller, Caller::Provider(provider::ProviderCaller {
-                        admission: provider::ProviderAdmission::InterfaceRegister(_), ..
-                    }))
+                    && matches!(&work.caller, Caller::Provider(caller)
+                        if caller.admission.device_write_mount().is_some())
                 {
                     // The old BEGIN is durably ACKed with no effect. A concurrent writer may
                     // advance SYSTEM, but the original interface may retry only on the same
@@ -2159,13 +2156,8 @@ unsafe fn advance(
                         let generation = LIVE_CONFIG_MANAGER_SYSTEM_PUBLISHED_GENERATION.load(Ordering::Acquire);
                         let mount = LIVE_CONFIG_MANAGER_SYSTEM_MOUNT
                             .ok_or(0xC000_00A3u32 as i32)?;
-                        let value = match &mut work.caller {
-                            Caller::Provider(provider::ProviderCaller {
-                                admission: provider::ProviderAdmission::InterfaceRegister(value), ..
-                            }) => value,
-                            _ => unreachable!(),
-                        };
-                        if mount != value.mount {
+                        let Caller::Provider(caller) = &mut work.caller else { unreachable!() };
+                        if caller.admission.device_write_mount() != Some(mount) {
                             return Err(0xC000_00A3u32 as i32);
                         }
                         if generation <= attempt.expected_generation() {
@@ -2173,12 +2165,12 @@ unsafe fn advance(
                         }
                         CONFIG_CLIENT_PTR.as_mut()
                             .ok_or(0xC000_00A3u32 as i32)?
-                            .validate_system_hive_mount(value.mount, generation)?;
-                        value.revalidate_for_revision_retry(
+                            .validate_system_hive_mount(mount, generation)?;
+                        caller.admission.revalidate_device_write(
                             mount, attempt.expected_generation(), generation,
                         )?;
-                        attempts.retry_acknowledged_revision(attempt, value.mount, generation)?;
-                        value.expected_generation = generation;
+                        attempts.retry_acknowledged_revision(attempt, mount, generation)?;
+                        caller.rebased_to(generation);
                         Ok(())
                     })();
                     match rebase {
@@ -2374,7 +2366,8 @@ unsafe fn advance(
                     | HostedCompletion::ControlSet { .. }, ..
             }) | Caller::Provider(provider::ProviderCaller {
                 admission: provider::ProviderAdmission::Existing(_)
-                    | provider::ProviderAdmission::InterfaceRegister(_), ..
+                    | provider::ProviderAdmission::InterfaceRegister(_)
+                    | provider::ProviderAdmission::ReportedDevice(_), ..
             })) {
                 work.published = !work.cancelled;
                 work.phase = Phase::Acknowledge;

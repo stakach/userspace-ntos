@@ -812,7 +812,9 @@ pub(super) unsafe fn before_external_scsi_effect(
     let effect = match &projection.parameters {
         IoParameters::Scsi(parameters) if metadata_disk(parameters.route) == metadata_disk(route.scsi) =>
             nt_fs::PossibleScsiEffect::from_legacy_srb(&parameters.srb),
-        IoParameters::Read(_) if targets_disk => nt_fs::PossibleScsiEffect::ProvenReadOnly,
+        // The commands that an open or a close makes the disk's drivers send come here as SRBs.
+        IoParameters::Create(_) | IoParameters::Cleanup | IoParameters::Close | IoParameters::Read(_)
+            if targets_disk => nt_fs::PossibleScsiEffect::ProvenReadOnly,
         IoParameters::DeviceControl(parameters) if targets_disk =>
             nt_fs::PossibleScsiEffect::from_disk_device_control(
                 parameters.ioctl_code, parameters.input_len, parameters.output_len),

@@ -41,7 +41,20 @@ fn interface_revision_retry_retains_mount_and_revalidates_live_registration() {
     assert!(provider.contains("revalidate_interface_registration_revision("));
     assert!(provider.contains("hosted_interface_instance_path(self.pdo.raw())"));
     assert!(provider.contains("devnode_identity_for_pdo(pdo.raw())"));
-    assert!(mutation.contains("validate_system_hive_mount(value.mount, generation)"));
-    assert!(mutation.contains("value.revalidate_for_revision_retry("));
-    assert!(mutation.contains("retry_acknowledged_revision(attempt, value.mount, generation)"));
+    // In this order: a hive that was mounted again may have a lower generation, and waiting for
+    // a newer one would never end.
+    let steps = [
+        "caller.admission.device_write_mount() != Some(mount)",
+        "if generation <= attempt.expected_generation() {",
+        "validate_system_hive_mount(mount, generation)",
+        "caller.admission.revalidate_device_write(",
+        "retry_acknowledged_revision(attempt, mount, generation)",
+    ];
+    let mut rest = mutation;
+    for step in steps {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("missing or out of order: {step}")).1;
+    }
+    let admission = include_str!("../../../components/ntos-executive/src/registry_mutation_provider.rs");
+    assert!(admission.contains("Self::InterfaceRegister(value) => Some(value.mount),"));
+    assert!(admission.contains("value.revalidate_for_revision_retry(mount, previous_generation, generation)"));
 }

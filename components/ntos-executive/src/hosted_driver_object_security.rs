@@ -6,7 +6,7 @@
 //!
 //! Descriptors are data, so the driver's half captures, copies and edits them itself. Decisions
 //! that need a token go to root, which resolves the subject from its own retained CREATE or token
-//! projection; the subject context the driver names is only a key into those.
+//! projection; the subject context the driver names and what it holds are only keys into those.
 
 use super::*;
 use nt_kernel_abi::security_create_x64::{AccessState, SecuritySubjectContext};
@@ -52,6 +52,14 @@ unsafe fn capture(descriptor: u64) -> Result<Option<Vec<u8>>, i32> {
     nt_security::capture_security_descriptor_bytes(&HostedRegistryDescriptorMemory, descriptor)
         .map(Some)
         .map_err(|status| status as i32)
+}
+
+/// What the subject context at `address` holds. A driver may keep it anywhere, such as its stack.
+unsafe fn read_subject(address: u64) -> [u8; 32] {
+    if address == 0 {
+        return [0; 32];
+    }
+    read_unaligned(address as *const [u8; 32])
 }
 
 /// A pool copy the driver owns and frees.
@@ -170,6 +178,7 @@ unsafe fn assign(
                     desired_access: 0,
                     previously_granted: 0,
                     mapping,
+                    subject: read_subject(subject_context),
                     object: parent.as_deref(),
                     creator: creator.as_deref(),
                 },
@@ -230,6 +239,7 @@ pub(super) extern "win64" fn se_access_check(
                     desired_access,
                     previously_granted,
                     mapping,
+                    subject: read_subject(subject_context),
                     object: object.as_deref(),
                     creator: None,
                 },
@@ -300,8 +310,10 @@ unsafe fn audit_open(object: &[u8], name: u64, access_state: u64, granted: bool)
             core::slice::from_raw_parts(name.buffer.0 as *const u8, usize::from(name.length))
         }
     };
+    let subject_context =
+        access_state + core::mem::offset_of!(AccessState, subject_security_context) as u64;
     let answer = ask(
-        access_state + core::mem::offset_of!(AccessState, subject_security_context) as u64,
+        subject_context,
         &DriverSecurityRequest {
             operation: DriverSecurityOperation::AuditOpen { granted },
             mode: ProcessorMode::UserMode,
@@ -312,6 +324,7 @@ unsafe fn audit_open(object: &[u8], name: u64, access_state: u64, granted: bool)
             },
             previously_granted: 0,
             mapping: FILE_GENERIC_MAPPING,
+            subject: read_subject(subject_context),
             object: Some(object),
             creator: (!name.is_empty()).then_some(name),
         },
@@ -444,6 +457,7 @@ pub(super) extern "win64" fn ob_set_security_object_by_pointer(
                     desired_access: security_information,
                     previously_granted: 0,
                     mapping: FILE_GENERIC_MAPPING,
+                    subject: [0; 32],
                     object: None,
                     creator: Some(&descriptor),
                 },
@@ -605,8 +619,9 @@ unsafe fn decide(
 ) -> Result<(u32, Vec<u8>), i32> {
     // A driver may put another token into the context of its CREATE. Root's record of the subject
     // counts only while the context names no token.
-    let projected = hosted_source_create_security::read_subject_context(provider, subject_context)
-        .filter(SecuritySubjectContext::names_token);
+    let projected =
+        Some(read_unaligned(request.subject.as_ptr() as *const SecuritySubjectContext))
+            .filter(SecuritySubjectContext::names_token);
     let source = match projected {
         Some(_) => None,
         None => Some(
@@ -685,7 +700,7 @@ unsafe fn decide(
     .map_err(|status| status as i32)
 }
 
-/// The subject of a forwarded CREATE: its token addresses must be live projections in this exact
+/// The subject of a context that names tokens: their addresses must be live projections in this exact
 /// domain, and the level can only lower what the token itself allows.
 unsafe fn projected_subject<'a>(
     provider: DriverInstance,

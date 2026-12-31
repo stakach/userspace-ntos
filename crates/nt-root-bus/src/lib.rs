@@ -16,6 +16,9 @@
 
 extern crate alloc;
 
+mod reported;
+pub use reported::ReportedDevice;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use nt_io_abi::DeviceId;

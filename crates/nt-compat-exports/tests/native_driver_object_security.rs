@@ -41,6 +41,18 @@ fn a_kernel_check_never_asks_and_a_user_check_is_decided_by_root() {
     assert!(decide.contains("subject.check_access_after("));
 }
 
+/// `btrfs.sys` captures the calling thread's context on its stack, which root does not read (#1476).
+#[test]
+fn the_driver_sends_what_its_subject_context_holds() {
+    for call in ["unsafe fn assign(", "fn se_access_check(", "unsafe fn audit_open("] {
+        let body = &SECURITY[SECURITY.find(call).unwrap()..];
+        assert!(body[..body.find("\n}\n").unwrap()].contains("read_subject("), "{call}");
+    }
+    let decide = &SECURITY[SECURITY.find("unsafe fn decide(").unwrap()..];
+    let named = decide.find("request.subject").unwrap();
+    assert!(named < decide.find("projected_subject(provider, ").unwrap());
+}
+
 #[test]
 fn a_create_passes_the_descriptor_its_caller_named() {
     let capture = &HANDLER[HANDLER.find("unsafe fn capture_file_object_attributes(").unwrap()..];

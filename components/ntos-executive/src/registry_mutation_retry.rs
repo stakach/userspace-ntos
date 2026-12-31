@@ -38,7 +38,8 @@ pub(super) unsafe fn revalidate_revision(
                 (admission.parent_lease, None, None, false),
             provider::ProviderAdmission::Existing(admission) =>
                 (admission.lease, Some(&mut admission.physical_path), None, true),
-            provider::ProviderAdmission::InterfaceRegister(_) => return Err(INVALID_KEY),
+            provider::ProviderAdmission::InterfaceRegister(_)
+                | provider::ProviderAdmission::ReportedDevice(_) => return Err(INVALID_KEY),
         },
     };
     // A hidden PM handle keeps the Key alive. Check its target again because a numeric

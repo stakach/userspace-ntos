@@ -23070,7 +23070,8 @@ fn current_driver_host_can_boot_launch_live(
     binding: &nt_config_client::DriverServiceBinding,
 ) -> bool {
     match binding.class {
-        nt_config_client::DriverServiceClass::FileSystem => binding.devnodes.is_empty(),
+        // The PnP plan takes no file system, also not one that reported a device (#1476).
+        nt_config_client::DriverServiceClass::FileSystem => true,
         nt_config_client::DriverServiceClass::Device => {
             binding.devnodes.is_empty()
                 && nt_config_manager::hosted_boot_legacy_device_group(
