@@ -179,6 +179,7 @@ statuses! {
     WRONG_VOLUME = 0xC000_0012u32;
     /// A view size (e.g. an ALPC section view) exceeds the underlying section.
     INVALID_VIEW_SIZE = 0xC000_0027u32;
+    NOT_FOUND = 0xC000_0225u32;
 }
 
 #[cfg(test)]

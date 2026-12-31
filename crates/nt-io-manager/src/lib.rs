@@ -103,6 +103,7 @@ mod hosted_file_system_registry;
 use hosted_file_system_registry::FileSystemClass;
 pub mod mount_points;
 pub mod volume_mount;
+mod volume_names;
 pub mod volume_mount_search;
 pub mod shutdown_notification;
 pub mod hosted_pool_arena;
@@ -457,6 +458,7 @@ pub struct IoManager<P> {
     disconnected_client_retries: Vec<ClientId>,
     /// Driver-made link changes that the user-mode name table has not applied yet.
     link_changes: Vec<link_changes::LinkChange>,
+    volume_names: volume_names::VolumeNames,
     port: P,
     backends: Vec<Box<dyn DriverDispatchBackend>>,
     #[cfg(test)]
@@ -492,6 +494,7 @@ impl<P> IoManager<P> {
             owned_peer_file_lifecycle: false,
             disconnected_client_retries: Vec::new(),
             link_changes: Vec::new(),
+            volume_names: volume_names::VolumeNames::default(),
             port,
             backends: Vec::new(),
             #[cfg(test)]
