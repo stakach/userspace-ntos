@@ -92,8 +92,8 @@ pub(crate) fn note_close_failure(stage: &[u8], tid: u64, identity: u64, status: 
 }
 
 pub(crate) fn wake_now() {
-    HAS_DETACHED.store(true, Ordering::Release);
-    DETACHED_RETRY.wake(monotonic_time_100ns());
+    let idle = !HAS_DETACHED.swap(true, Ordering::AcqRel);
+    DETACHED_RETRY.request_added(monotonic_time_100ns(), idle);
     unsafe { crate::service_sec_image::rearm_registered_active_delay_timer() };
 }
 

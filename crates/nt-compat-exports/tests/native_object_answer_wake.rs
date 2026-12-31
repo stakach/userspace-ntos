@@ -99,6 +99,27 @@ fn every_queue_tells_the_gate_whether_it_was_idle() {
 }
 
 #[test]
+fn a_detached_close_and_the_broker_start_their_idle_gate_too() {
+    // Handles closed at process exit do not go through `park`: 162 s late in the guest (#637).
+    let wake = EFFECT.split_once("pub(crate) fn wake_now()").unwrap().1;
+    let wake = wake.split_once("\n}\n").unwrap().0;
+    assert!(wake.contains("let idle = !HAS_DETACHED.swap(true, Ordering::AcqRel);"));
+    assert!(wake.contains("DETACHED_RETRY.request_added(monotonic_time_100ns(), idle);"));
+
+    for (entry, join) in [
+        ("unsafe fn submit_publish(", "self.pending[index].publish = Some("),
+        ("unsafe fn submit_effect(", "self.effects.push("),
+    ] {
+        let body = BROKER.split_once(entry).unwrap_or_else(|| panic!("no {entry}")).1;
+        let body = body.split_once("\n    }\n").unwrap().0;
+        let idle = body.find("let idle = !self.has_timed_work();").unwrap_or_else(|| panic!("{entry}"));
+        let join = body.find(join).unwrap_or_else(|| panic!("{entry} joins"));
+        let added = body.find("RETRY.request_added(crate::monotonic_time_100ns(), idle);").unwrap();
+        assert!(idle < join && join < added, "{entry}");
+    }
+}
+
+#[test]
 fn a_close_no_longer_costs_two_retry_periods() {
     // Submit (no progress yet), answer at 300, take it, then deliver the Reply.
     let gate = RetryGate::new();

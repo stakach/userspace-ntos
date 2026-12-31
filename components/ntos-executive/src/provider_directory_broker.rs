@@ -180,6 +180,12 @@ impl Broker {
         Ok(token)
     }
 
+    /// Whether any row waits for the retry gate.
+    fn has_timed_work(&self) -> bool {
+        self.pending.iter().any(publish_retryable)
+            || self.effects.iter().any(|effect| effect.phase != EffectPhase::Indeterminate)
+    }
+
     unsafe fn submit_publish(
         &mut self,
         handler: &mut ExecNtHandler,
@@ -221,6 +227,7 @@ impl Broker {
                 .expect("unsubmitted directory requestor reference");
             return SubmitResult::Ready((STATUS_INSUFFICIENT_RESOURCES as i32, 0, 0, 0));
         }
+        let idle = !self.has_timed_work();
         self.pending[index].publish = Some(PublishWork {
             reply,
             token: wait_token,
@@ -229,7 +236,7 @@ impl Broker {
             status: 0,
         });
         self.pending[index].phase = PendingPhase::Publishing;
-        RETRY.wake(crate::monotonic_time_100ns());
+        RETRY.request_added(crate::monotonic_time_100ns(), idle);
         SubmitResult::Deferred
     }
 
@@ -280,6 +287,7 @@ impl Broker {
                 .expect("unsubmitted directory effect requestor reference");
             return SubmitResult::Ready((STATUS_INSUFFICIENT_RESOURCES as i32, 0, 0, 0));
         }
+        let idle = !self.has_timed_work();
         self.effects.push(EffectWork { route, dispatch, reply, token, reference,
             kind, phase: EffectPhase::CanonicalStart, identity, status: 0,
             definite_close_retries: 0 });
@@ -313,7 +321,7 @@ impl Broker {
                 Err(_) => work.phase = EffectPhase::Indeterminate,
             }
         }
-        RETRY.wake(crate::monotonic_time_100ns());
+        RETRY.request_added(crate::monotonic_time_100ns(), idle);
         SubmitResult::Deferred
     }
 
@@ -1321,10 +1329,7 @@ fn trace_redrive_entry(source: &[u8]) {
 }
 
 pub(crate) fn next_deadline() -> Option<u64> {
-    (unsafe { (&*core::ptr::addr_of!(BROKER)).pending.iter().any(publish_retryable)
-        || (&*core::ptr::addr_of!(BROKER)).effects.iter().any(|effect|
-            effect.phase != EffectPhase::Indeterminate) })
-        .then(|| RETRY.deadline())
+    unsafe { (&*core::ptr::addr_of!(BROKER)).has_timed_work() }.then(|| RETRY.deadline())
 }
 
 /// Includes quarantined owners that have no retry timer. A dormant timer is not proof that
