@@ -199,6 +199,12 @@ def contains_program_text(text, program, line):
     return command is not None and re.search(words, text[command.end():]) is not None
 
 
+def contains_wow64_shell(text):
+    """Require the answer of a 32-bit cmd.exe to `echo %processor_architecture% program`."""
+    command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('cmd.exe')}", text)
+    return command is not None and re.search(r"(?im)^\W*x86\s+program", text[command.end():]) is not None
+
+
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
     # The pointer can cover letters of "Directory". Only the heading has "of" before the drive.
@@ -1798,6 +1804,12 @@ def prove_program_text(image, program, line):
     """Require a line that `program` printed."""
     return _prove_console_text(image, lambda text: contains_program_text(text, program, line),
                                "program text", f"line of {program} not visible: {line}")
+
+
+def prove_wow64_shell(image):
+    """Require that a 32-bit cmd.exe runs in the console and answers."""
+    return _prove_console_text(image, contains_wow64_shell, "32-bit shell",
+                               "no answer of a 32-bit cmd.exe visible")
 
 
 def prove_closed_programs(image, names):
