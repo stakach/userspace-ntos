@@ -119,3 +119,20 @@ fn dormant_initial_client() {
     );
     fs::remove_dir_all(temp).unwrap();
 }
+
+/// win32k is loaded at boot, but the Win32 subsystem process initializes it. Its cleanup of a
+/// process needs what that made, so a program created earlier gets no win32k process state: it
+/// can end before the subsystem starts, as in a boot program that runs a console program (#1480).
+#[test]
+fn a_win32_program_gets_no_win32k_state_before_its_subsystem_runs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../components/ntos-executive/src");
+    let initial = fs::read_to_string(root.join("initial_thread_creation.rs")).unwrap();
+    let capture = initial
+        .split("unsafe fn capture_initial_win32k_client(").nth(1).unwrap()
+        .split("/// The initial TCB is deliberately closed").next().unwrap();
+    let gate = capture.find("if role != Some(HostedProcessRole::Win32Subsystem)")
+        .expect("RED: every Win32 program enters win32k when it is created");
+    let live = capture.find("unique_live_execution_target(HostedProcessRole::Win32Subsystem)")
+        .expect("RED: the subsystem is not looked for");
+    assert!(gate < live && live < capture.find("registered_win32k_callouts()").unwrap());
+}

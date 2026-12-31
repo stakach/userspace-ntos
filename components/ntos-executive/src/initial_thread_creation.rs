@@ -382,6 +382,8 @@ unsafe fn precommit_initial_win32k_role(
 
 /// Capture the dormant target's exact provider identity from its retained initial owner. The
 /// catalog describes GUI eligibility; only the owner above supplies a privileged process role.
+/// Before the Win32 subsystem process runs, win32k is loaded but not initialized: a program then
+/// gets no win32k process, whose cleanup would need what that initialization makes.
 unsafe fn capture_initial_win32k_client(
     handler: &ExecNtHandler,
     binding: Binding,
@@ -393,6 +395,12 @@ unsafe fn capture_initial_win32k_client(
         .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let role = precommit_initial_win32k_role(handler, binding)?;
     if !role.unwrap_or(image.role).uses_win32_client_gdi() { return Ok(None); }
+    use nt_exe_image::HostedProcessRole;
+    if role != Some(HostedProcessRole::Win32Subsystem)
+        && handler.unique_live_execution_target(HostedProcessRole::Win32Subsystem).is_none()
+    {
+        return Ok(None);
+    }
     if crate::win32k_subsystem::registered_win32k_callouts().is_none() {
         return Err(0xC000_00A3);
     }
