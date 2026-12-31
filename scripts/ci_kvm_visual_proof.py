@@ -208,7 +208,8 @@ def contains_wow64_shell(text):
 def contains_wow64_registry(text):
     """Require that a 32-bit reg.exe listed the values of the user's `Environment` key."""
     command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('reg.exe')}", text)
-    value = r"(?i)\bTEMP\s+REG\W?_?\s?(EXPAND\W?_?\s?)?SZ\b"
+    # The gaps between the columns and the underscores can be read as each other or as a dash.
+    value = r"(?i)\bTEMP[\W_]+REG[\W_]{1,3}(EXPAND[\W_]{1,3})?SZ\b"
     return command is not None and re.search(value, text[command.end():]) is not None
 
 
