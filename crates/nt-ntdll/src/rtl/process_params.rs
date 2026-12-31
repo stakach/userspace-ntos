@@ -22,15 +22,15 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nt_ntdll_layout::RTL_USER_PROC_PARAMS_NORMALIZED;
+use nt_ntdll_layout::{RtlUserProcessParameters, RTL_USER_PROC_PARAMS_NORMALIZED};
 
 /// `MAX_PATH` (the current-directory reserve, per ppb.c `Length += (MAX_PATH * sizeof(WCHAR))`).
 pub const MAX_PATH: usize = 260;
 
 /// `sizeof(RTL_USER_PROCESS_PARAMETERS)` on x64 (the fixed header before the packed strings).
-/// Derived from the byte-exact `nt_ntdll_layout::RtlUserProcessParameters` (0xE0 = last
-/// `UNICODE_STRING` `RuntimeData` + 0x10 = 0xF0).
-pub const PARAMS_HEADER_SIZE: usize = 0xF0;
+/// kernel32 writes fields behind `RuntimeData` (`ProcessGroupId`), so the strings start only after
+/// the last field of the structure.
+pub const PARAMS_HEADER_SIZE: usize = core::mem::size_of::<RtlUserProcessParameters>();
 
 // --- The x64 field offsets used by the block builder + a consumer (matching the layout crate) -----
 
@@ -54,6 +54,9 @@ pub const OFF_DESKTOP_INFO: usize = 0xC0;
 pub const OFF_SHELL_INFO: usize = 0xD0;
 /// `RuntimeData` (`UNICODE_STRING`).
 pub const OFF_RUNTIME_DATA: usize = 0xE0;
+
+/// `EnvironmentSize` (`SIZE_T`).
+pub const OFF_ENVIRONMENT_SIZE: usize = 0x3F0;
 
 /// The offset of each `UNICODE_STRING`'s `Buffer` field within its 16-byte record (Length@0,
 /// MaximumLength@2, pad@4, Buffer@8).
@@ -305,7 +308,7 @@ pub fn create_process_parameters(input: &ParamsInput) -> BuiltParams {
         for (i, &u) in input.environment.iter().enumerate() {
             write_u16(&mut block, start + i * 2, u);
         }
-        write_u64(&mut block, OFF_ENVIRONMENT, start as u64);
+        set_environment(&mut block, start as u64, env_size_bytes as u64);
         (start as u64, env_size_bytes as u64)
     } else {
         (0, 0)
@@ -340,10 +343,35 @@ fn write_string_record(block: &mut [u8], field: usize, length: u16, max: u16, bu
     write_u64(block, field + US_BUFFER, buffer);
 }
 
-/// Write the Environment field. The field is not part of the normalized string-buffer set; callers
-/// that know the live source environment VA use this after the pure layout step.
-pub fn set_environment_pointer(block: &mut [u8], environment: u64) {
+/// Write the `Environment` and `EnvironmentSize` fields. `Environment` is not part of the
+/// normalized string-buffer set; callers that know the live source environment VA use this after
+/// the pure layout step.
+pub fn set_environment(block: &mut [u8], environment: u64, size: u64) {
     write_u64(block, OFF_ENVIRONMENT, environment);
+    write_u64(block, OFF_ENVIRONMENT_SIZE, size);
+}
+
+/// The UTF-16 units of an environment block: NUL-terminated strings ended by an empty string, all
+/// terminators included. A block without variables is that one empty string.
+///
+/// # Safety
+/// `environment` is null or points at a readable environment block, which the returned slice
+/// borrows.
+pub unsafe fn environment_units<'a>(environment: *const u16) -> &'a [u16] {
+    if environment.is_null() {
+        return &[];
+    }
+    let mut units = 0usize;
+    // SAFETY: the walk stops at the empty string that ends the block.
+    unsafe {
+        while *environment.add(units) != 0 {
+            while *environment.add(units) != 0 {
+                units += 1;
+            }
+            units += 1;
+        }
+        core::slice::from_raw_parts(environment, units + 1)
+    }
 }
 
 /// Read the Environment field.
@@ -492,6 +520,30 @@ mod tests {
         assert_eq!(cline, "\\??\\C:\\Windows\\system32\\csrss.exe");
     }
 
+    /// kernel32 stores `ProcessGroupId` into the block it gets from `RtlCreateProcessParameters`.
+    /// With strings packed right behind `RuntimeData` that store landed inside `DllPath`.
+    #[test]
+    fn storing_the_late_fields_does_not_touch_a_string() {
+        let long_path = "C:\\Program Files\\Program;".repeat(20);
+        let environment = env_block(&["SystemRoot=C:\\Windows"]);
+        let mut built = create_process_parameters(&ParamsInput {
+            image_path_name: ParamString::new(&u("C:\\Windows\\system32\\cmd.exe")),
+            dll_path: ParamString::new(&u(&long_path)),
+            current_directory: ParamString::new(&u("C:\\")),
+            environment: environment.clone(),
+            ..ParamsInput::default()
+        });
+        assert_eq!(read_u64(&built.block, 0x3F0), environment.len() as u64 * 2, "EnvironmentSize");
+        // CurrentDirectories up to HeapMemoryTypeMask.
+        built.block[0xF0..0x448].fill(0xA5);
+        assert_eq!(read_string(&built.block, OFF_DLL_PATH).3, long_path);
+        assert_eq!(read_string(&built.block, OFF_CURRENT_DIRECTORY).3, "C:\\");
+        assert_eq!(
+            read_string(&built.block, OFF_IMAGE_PATH_NAME).3,
+            "C:\\Windows\\system32\\cmd.exe"
+        );
+    }
+
     #[test]
     fn current_directory_gets_trailing_backslash() {
         let mut input = ParamsInput::default();
@@ -575,6 +627,21 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_ends_at_its_empty_string() {
+        let mut block = env_block(&["A=1", "Path=C:\\"]);
+        let length = block.len();
+        block.extend([7, 7]);
+        // SAFETY: each pointer names a live block (or is null).
+        unsafe {
+            assert_eq!(environment_units(block.as_ptr()), &block[..length]);
+            assert_eq!(environment_units([0u16, 7, 7].as_ptr()), &[0]);
+            assert!(environment_units(core::ptr::null()).is_empty());
+            let long = env_block(&["V=".repeat(0x5000).as_str()]);
+            assert_eq!(environment_units(long.as_ptr()).len(), long.len());
+        }
+    }
+
+    #[test]
     fn normalize_denormalize_roundtrip() {
         let mut input = ParamsInput::default();
         input.image_path_name = ParamString::new(&u("\\??\\C:\\csrss.exe"));
@@ -643,7 +710,7 @@ mod tests {
 
         let mut built = create_process_parameters(&input);
         const ENV_SOURCE: u64 = 0x0000_0100_3000_0000;
-        set_environment_pointer(&mut built.block, ENV_SOURCE);
+        set_environment(&mut built.block, ENV_SOURCE, 0x40);
 
         const BASE: u64 = 0x0000_0100_4000_0000;
         normalize(&mut built.block, BASE);
@@ -671,6 +738,7 @@ mod tests {
         assert_eq!(OFF_DESKTOP_INFO, offset_of!(P, desktop_info));
         assert_eq!(OFF_SHELL_INFO, offset_of!(P, shell_info));
         assert_eq!(OFF_RUNTIME_DATA, offset_of!(P, runtime_data));
+        assert_eq!(OFF_ENVIRONMENT_SIZE, offset_of!(P, environment_size));
         // The header size covers the whole fixed struct.
         assert_eq!(PARAMS_HEADER_SIZE, core::mem::size_of::<P>());
     }

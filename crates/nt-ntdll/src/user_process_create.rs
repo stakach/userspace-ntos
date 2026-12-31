@@ -479,9 +479,14 @@ pub fn failure_record(failure: &Failure) -> RecordBuffer<96> {
 /// block, its `Environment` pointing at the copy in the new process, and its strings
 /// de-normalized. The new process's loader normalizes the block against its own address before
 /// anything reads it, exactly as it does for a block written by `RtlCreateUserProcess`.
-pub fn child_parameter_block(caller_block: &[u8], caller_address: u64, environment: u64) -> Vec<u8> {
+pub fn child_parameter_block(
+    caller_block: &[u8],
+    caller_address: u64,
+    environment: u64,
+    environment_size: u64,
+) -> Vec<u8> {
     let mut block = caller_block.to_vec();
-    crate::rtl::process_params::set_environment_pointer(&mut block, environment);
+    crate::rtl::process_params::set_environment(&mut block, environment, environment_size);
     crate::rtl::process_params::denormalize(&mut block, caller_address);
     block
 }
