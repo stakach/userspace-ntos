@@ -28547,23 +28547,16 @@ impl ExecNtHandler {
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
 
-    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent.
+    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent, and
+    /// a request that is pending on a synchronous File is not waited for: a program asks this
+    /// about a console handle on which its parent is reading.
     unsafe fn service_hosted_query_device_information(
         &mut self,
-        handle: u64,
         iosb: u64,
         output: u64,
-        capture: &file_capture::HostedFileCapture,
         device: nt_io_manager::DeviceId,
         mounted: bool,
     ) -> u32 {
-        let route = capture.route;
-        match self.prepare_hosted_file_io(route, handle, capture.granted_access) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_PENDING,
-            Err(status) => return status,
-        }
-        // Inline queries own Busy/reference retirement, but never change the File event.
         let result = driver_launch::device_information(device, mounted).and_then(|bytes| {
             if self.xas_try_write_buf(output, &bytes)
                 && self.write_current_iosb(iosb, nt_fs::STATUS_SUCCESS, bytes.len() as u64)
@@ -28573,7 +28566,6 @@ impl ExecNtHandler {
                 Err(STATUS_ACCESS_VIOLATION)
             }
         });
-        self.release_file_reference(route.file_id);
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
 
@@ -38069,7 +38061,7 @@ impl ExecNtHandler {
                         Ok(VolumeQueryRoute::Driver) => {}
                         Ok(VolumeQueryRoute::Device { device, mounted }) => {
                             return self.service_hosted_query_device_information(
-                                args[0], iosb, output, capture, device, mounted,
+                                iosb, output, device, mounted,
                             );
                         }
                         Err(status) => return status,
