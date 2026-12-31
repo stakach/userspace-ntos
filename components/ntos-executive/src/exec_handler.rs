@@ -2180,14 +2180,8 @@ fn allocate_vad_between(
 /// `MM_HIGHEST_VAD_ADDRESS` for x64 user space.
 const HIGHEST_VAD_ADDRESS: u64 = 0x0000_07ff_fffd_ffff;
 
-/// How a private allocation without a requested address chooses one.
-#[derive(Clone, Copy)]
-pub(crate) enum PrivatePlacement {
-    /// `NtAllocateVirtualMemory`: that many high address bits must be zero.
-    ZeroBits(u64),
-    /// `NtAllocateVirtualMemoryEx`: the caller's address requirements.
-    Within(VmPlacement, PlaceholderUse),
-}
+/// Where a private allocation may go, and what it does with a placeholder there.
+pub(crate) type PrivatePlacement = (VmPlacement, PlaceholderUse);
 
 /// `NtAllocateVirtualMemory` bounds on the captured `*BaseAddress` and `*RegionSize`.
 fn check_private_allocate_range(base_in: u64, want: u64) -> Result<(), u32> {
@@ -17185,6 +17179,11 @@ impl ExecNtHandler {
             Ok(range) => range,
             Err(status) => return status,
         };
+        let Some(placement) =
+            nt_address_space::zero_bits::placement(zero_bits, base_in, PRIVATE_VM_LIMIT)
+        else {
+            return nt_address_space::STATUS_INVALID_PARAMETER_3;
+        };
         self.allocate_captured_range(
             args[0],
             memory,
@@ -17193,7 +17192,7 @@ impl ExecNtHandler {
                 size_pointer: size_ptr,
             },
             (base_in, want),
-            PrivatePlacement::ZeroBits(zero_bits),
+            (placement, PlaceholderUse::None),
             allocation_type,
             protection,
         )
@@ -17261,7 +17260,7 @@ impl ExecNtHandler {
         target_pi: usize,
         base_in: u64,
         want: u64,
-        placement: PrivatePlacement,
+        (placement, placeholder): PrivatePlacement,
         allocation_type: u32,
         protection: u32,
         lock_memory_privilege: bool,
@@ -17290,19 +17289,6 @@ impl ExecNtHandler {
         if created_vad && copy_on_write {
             return Err(nt_address_space::STATUS_INVALID_PAGE_PROTECTION);
         }
-        let (placement, placeholder) = match placement {
-            PrivatePlacement::ZeroBits(zero_bits) if base_in == 0 && zero_bits != 0 => {
-                let highest = u64::MAX >> zero_bits;
-                if highest > HIGHEST_VAD_ADDRESS {
-                    return Err(nt_address_space::STATUS_INVALID_PARAMETER_3);
-                }
-                (VmPlacement::below(PRIVATE_VM_LIMIT.min(highest + 1)), PlaceholderUse::None)
-            }
-            PrivatePlacement::ZeroBits(_) => {
-                (VmPlacement::below(PRIVATE_VM_LIMIT), PlaceholderUse::None)
-            }
-            PrivatePlacement::Within(placement, placeholder) => (placement, placeholder),
-        };
         let procs = &mut *ctx.procs;
         let target = procs[target_pi];
         if target.pml4 == 0 || target.scratch_base == 0 {
@@ -40386,7 +40372,7 @@ impl ExecNtHandler {
                     info[0x26..0x28].copy_from_slice(&headers.major_subsystem_version.to_le_bytes());
                     info[0x2c..0x2e].copy_from_slice(&headers.characteristics.to_le_bytes());
                     info[0x30..0x32].copy_from_slice(&headers.machine.to_le_bytes());
-                    info[0x32] = 1;
+                    info[0x32] = u8::from(headers.contains_code());
                     info[0x38..0x3c].copy_from_slice(&headers.size_of_image.to_le_bytes());
                     basic_info[8..12].copy_from_slice(&(SECTION_ATTR_SEC_IMAGE | SECTION_ATTR_SEC_FILE).to_le_bytes());
                     basic_info[16..24].copy_from_slice(&u64::from(headers.size_of_image).to_le_bytes());

@@ -34,6 +34,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtFlushBuffersFile",
     "NtCreateSection",
     "NtMapViewOfSection",
+    "NtQuerySection",
     "NtUnmapViewOfSection",
     "NtSuspendProcess",
     "NtResumeProcess",

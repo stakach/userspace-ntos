@@ -1,11 +1,11 @@
-//! # `nt-pe-loader` — a checked PE32+/x86_64 kernel-image loader
+//! # `nt-pe-loader` — checked PE image metadata and an x86_64 kernel-image loader
 //!
 //! Parse, validate, map, relocate, and list the imports of a Windows kernel-mode
 //! PE image (a `.sys` driver), so a Driver Host can load it. **Every** access is
 //! bounds-checked and every failure is a structured [`PeError`] — a malformed
 //! image returns an error, never panics or executes (spec §7.2). `no_std` +
-//! `alloc`, no `unsafe`. PE32+/x86_64 only; x86/ARM64, TLS, resources, packed
-//! images, and unsupported relocations are rejected.
+//! `alloc`, no `unsafe`. [`PeFile`] takes PE32+/x86_64 only. [`PeLayout`], the metadata of an
+//! image Section, also takes PE32/i386: a 32-bit program's images are mapped like any other.
 
 #![no_std]
 
@@ -35,7 +35,8 @@ pub use exports::ExportedSymbol;
 pub use framework_binding::{framework_bindings, FrameworkBinding};
 pub use headers::{
     DataDirectory, Headers, Section, DIRECTORY_ENTRY_DELAY_IMPORT, DIRECTORY_ENTRY_EXPORT,
-    DIRECTORY_ENTRY_RESOURCE, DIRECTORY_ENTRY_TLS,
+    DIRECTORY_ENTRY_RESOURCE, DIRECTORY_ENTRY_TLS, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_I386,
 };
 pub use image::MappedImage;
 pub use image_header_capture::{
@@ -159,10 +160,12 @@ pub enum PeError {
     BadDosSignature,
     /// The PE `PE\0\0` signature is missing.
     BadNtSignature,
-    /// The machine type is not `IMAGE_FILE_MACHINE_AMD64`.
+    /// The machine type is not one the caller takes.
     UnsupportedMachine(u16),
-    /// The optional header is not `PE32+`.
+    /// An AMD64 image's optional header is not `PE32+`.
     NotPe32Plus(u16),
+    /// An i386 image's optional header is not `PE32`.
+    NotPe32(u16),
     /// An implausible section count.
     TooManySections(u16),
     /// A section's raw/virtual extents are out of bounds.
@@ -239,7 +242,7 @@ pub(crate) fn bytes_at(b: &[u8], off: usize, len: usize) -> Result<&[u8], PeErro
     b.get(off..end).ok_or(PeError::Truncated)
 }
 
-/// Return the checked byte offset of a PE32+ image's NT headers.
+/// Return the checked byte offset of an image's NT headers.
 pub fn image_nt_header_offset(image: &[u8]) -> Result<usize, PeError> {
     Ok(Headers::parse(image)?.nt_offset)
 }
@@ -254,7 +257,7 @@ pub fn image_directory_entry(
     mapped_as_image: bool,
     directory: usize,
 ) -> Result<Option<(usize, u32)>, PeError> {
-    let pe = PeFile::parse(image)?;
+    let pe = PeLayout::parse(image)?;
     if directory >= pe.headers().number_of_rva_and_sizes as usize {
         return Ok(None);
     }
@@ -289,12 +292,13 @@ impl core::fmt::Debug for PeFile<'_> {
 }
 
 impl<'a> PeFile<'a> {
-    /// Parse + validate the headers and section table of `bytes`.
+    /// Parse + validate the headers and section table of the AMD64 image `bytes`.
     pub fn parse(bytes: &'a [u8]) -> Result<PeFile<'a>, PeError> {
-        Ok(PeFile {
-            bytes,
-            layout: PeLayout::parse(bytes)?,
-        })
+        let layout = PeLayout::parse(bytes)?;
+        if layout.headers.machine != IMAGE_FILE_MACHINE_AMD64 {
+            return Err(PeError::UnsupportedMachine(layout.headers.machine));
+        }
+        Ok(PeFile { bytes, layout })
     }
 
     pub fn layout(&self) -> &PeLayout {

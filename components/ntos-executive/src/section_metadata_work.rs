@@ -1390,7 +1390,7 @@ unsafe fn advance(
                     return Step::Progress;
                 }
                 if offset == file_size {
-                    if nt_pe_loader::PeFile::parse(&work.image_header).is_ok() {
+                    if nt_pe_loader::PeLayout::parse(&work.image_header).is_ok() {
                         work.phase = Phase::Publish;
                     } else {
                         work.status = STATUS_INVALID_IMAGE_FORMAT;

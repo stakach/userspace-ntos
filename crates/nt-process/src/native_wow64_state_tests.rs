@@ -23,6 +23,9 @@ fn wow64_pointer_requires_validated_image_and_exact_live_process_body() {
     );
     assert_eq!(manager.admit_validated_process_image(first, &parsed), Ok(()));
     assert_eq!(manager.process_wow64_pointer(first), Ok(0));
+    assert_eq!(manager.process_machine(first), Ok(0x8664));
+    assert_eq!(manager.process_machine(second), Err(STATUS_INVALID_IMAGE_FORMAT));
+    assert_eq!(manager.process_machine(9999), Err(STATUS_INVALID_HANDLE));
     assert_eq!(manager.wow64_pointer_for_kernel_process_object(0x1000), Ok(0));
     assert_eq!(manager.process_wow64_pointer(second), Err(STATUS_INVALID_IMAGE_FORMAT));
     assert_eq!(

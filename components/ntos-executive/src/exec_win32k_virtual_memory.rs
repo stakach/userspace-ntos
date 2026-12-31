@@ -27,7 +27,7 @@ impl ExecNtHandler {
             target_pi,
             base,
             size,
-            PrivatePlacement::ZeroBits(0),
+            (VmPlacement::below(PRIVATE_VM_LIMIT), PlaceholderUse::None),
             allocation_type,
             protection,
             true,
