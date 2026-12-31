@@ -38560,6 +38560,10 @@ fn register_fsd_trampolines() -> bool {
         hosted_kernel_file_control::s_zw_fs_control_file as *const () as usize as u64,
     );
     reg.bind(
+        "ZwDeviceIoControlFile",
+        hosted_kernel_file_control::s_zw_device_io_control_file as *const () as usize as u64,
+    );
+    reg.bind(
         "ZwWriteFile",
         hosted_kernel_file_write::s_zw_write_file as *const () as usize as u64,
     );
@@ -72511,9 +72515,10 @@ pub(crate) unsafe fn service_hosted_driver_zw_fs_control_file(
     packet: u64,
     packet_length: u64,
     handle: u64,
+    request: u64,
     active_reply_cap: u64,
 ) -> Option<i32> {
-    hosted_kernel_file_control::submit(ch, packet, packet_length, handle, active_reply_cap)
+    hosted_kernel_file_control::submit(ch, packet, packet_length, handle, request, active_reply_cap)
 }
 
 pub(crate) unsafe fn redrive_hosted_driver_zw_fs_control_file() {
