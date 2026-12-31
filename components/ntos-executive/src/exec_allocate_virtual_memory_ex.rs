@@ -33,7 +33,7 @@ impl ExecNtHandler {
             memory,
             output,
             (base, size),
-            PrivatePlacement::Within(parameters.placement(PRIVATE_VM_LIMIT), placeholder),
+            (parameters.placement(PRIVATE_VM_LIMIT), placeholder),
             allocation_type,
             protection,
         )

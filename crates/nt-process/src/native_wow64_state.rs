@@ -25,6 +25,16 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// `PsGetProcessMachine`: the machine whose code one exact process runs.
+    pub fn process_machine(&self, pid: ProcessId) -> Result<u16, u32> {
+        let process = self.processes.get(&pid).ok_or(STATUS_INVALID_HANDLE)?;
+        match process.architecture_proof {
+            Some(ProcessArchitectureProof::NativeKernel | ProcessArchitectureProof::Amd64Image) =>
+                Ok(nt_pe_loader::IMAGE_FILE_MACHINE_AMD64),
+            None => Err(STATUS_INVALID_IMAGE_FORMAT),
+        }
+    }
+
     /// The kernel's `WOW64_PROCESS*` for one exact process. Zero is proved by AMD64 image
     /// admission; an image-less process has no architecture evidence and is refused.
     pub fn process_wow64_pointer(&self, pid: ProcessId) -> Result<u64, u32> {

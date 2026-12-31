@@ -19,6 +19,7 @@ fn plan_with_alignment(target: u32, section_alignment: u32) -> nt_pe_loader::Map
         size_of_optional_header: 240,
         characteristics: 0x2022,
         magic: 0x20b,
+        size_of_code: 0,
         entry_point_rva: 0,
         image_base: 0x180000000,
         section_alignment,

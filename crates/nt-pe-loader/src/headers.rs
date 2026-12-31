@@ -4,7 +4,9 @@ use crate::{u16_at, u32_at, u64_at, PeError};
 
 pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010b;
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020b;
 
 pub const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
@@ -35,7 +37,43 @@ pub struct DataDirectory {
     pub size: u32,
 }
 
-/// The validated PE headers.
+/// Which optional header an image has. The fields from `SectionAlignment` up to
+/// `DllCharacteristics` lie at the same offsets in both.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum OptionalHeaderKind {
+    Pe32,
+    Pe32Plus,
+}
+
+impl OptionalHeaderKind {
+    fn of_machine(machine: u16, magic: u16) -> Result<Self, PeError> {
+        match (machine, magic) {
+            (IMAGE_FILE_MACHINE_I386, IMAGE_NT_OPTIONAL_HDR32_MAGIC) => Ok(Self::Pe32),
+            (IMAGE_FILE_MACHINE_I386, _) => Err(PeError::NotPe32(magic)),
+            (IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC) => Ok(Self::Pe32Plus),
+            (IMAGE_FILE_MACHINE_AMD64, _) => Err(PeError::NotPe32Plus(magic)),
+            _ => Err(PeError::UnsupportedMachine(machine)),
+        }
+    }
+
+    /// Bytes before the data directories.
+    fn fixed_size(self) -> usize {
+        match self {
+            Self::Pe32 => 96,
+            Self::Pe32Plus => 112,
+        }
+    }
+
+    /// Read a field that is as wide as the image's addresses.
+    fn address_at(self, b: &[u8], offset: usize) -> Result<u64, PeError> {
+        match self {
+            Self::Pe32 => u32_at(b, offset).map(u64::from),
+            Self::Pe32Plus => u64_at(b, offset),
+        }
+    }
+}
+
+/// The validated PE headers of an i386 or AMD64 image.
 #[derive(Clone, Debug)]
 pub struct Headers {
     pub nt_offset: usize,
@@ -50,15 +88,16 @@ pub struct Headers {
     pub size_of_optional_header: u16,
     pub characteristics: u16,
     pub magic: u16,
+    pub size_of_code: u32,
     pub entry_point_rva: u32,
     pub image_base: u64,
     pub section_alignment: u32,
     pub file_alignment: u32,
     pub size_of_image: u32,
     pub size_of_headers: u32,
-    /// Raw PE32+ SizeOfStackReserve; stack allocation policy is not applied by the parser.
+    /// Raw SizeOfStackReserve; stack allocation policy is not applied by the parser.
     pub size_of_stack_reserve: u64,
-    /// Raw PE32+ SizeOfStackCommit; may require validation against reserve by the caller.
+    /// Raw SizeOfStackCommit; may require validation against reserve by the caller.
     pub size_of_stack_commit: u64,
     pub subsystem: u16,
     pub major_subsystem_version: u16,
@@ -97,7 +136,7 @@ impl Headers {
         // File (COFF) header at nt_offset + 4.
         let fh = position.checked_add(4).ok_or(PeError::Truncated)?;
         let machine = u16_at(b, fh)?;
-        if machine != IMAGE_FILE_MACHINE_AMD64 {
+        if !matches!(machine, IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_AMD64) {
             return Err(PeError::UnsupportedMachine(machine));
         }
         let number_of_sections = u16_at(b, fh + 2)?;
@@ -110,7 +149,7 @@ impl Headers {
         let size_of_optional_header = u16_at(b, fh + 16)?;
         let characteristics = u16_at(b, fh + 18)?;
 
-        // Optional header (PE32+) at fh + 20.
+        // Optional header at fh + 20.
         let oh = fh.checked_add(20).ok_or(PeError::Truncated)?;
         let optional_size = size_of_optional_header as usize;
         let optional_end = nt_offset
@@ -120,37 +159,43 @@ impl Headers {
         if optional_end as u64 > file_size {
             return Err(PeError::Truncated);
         }
-        if optional_size < 112 {
+        if optional_size < 2 {
             return Err(PeError::Truncated);
         }
         let magic = u16_at(b, oh)?;
-        if magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
-            return Err(PeError::NotPe32Plus(magic));
+        let kind = OptionalHeaderKind::of_machine(machine, magic)?;
+        let fixed_size = kind.fixed_size();
+        if optional_size < fixed_size {
+            return Err(PeError::Truncated);
         }
+        let size_of_code = u32_at(b, oh + 4)?;
         let entry_point_rva = u32_at(b, oh + 16)?;
-        let image_base = u64_at(b, oh + 24)?;
+        let (image_base, stack_commit_offset) = match kind {
+            OptionalHeaderKind::Pe32 => (u64::from(u32_at(b, oh + 28)?), 76),
+            OptionalHeaderKind::Pe32Plus => (u64_at(b, oh + 24)?, 80),
+        };
         let section_alignment = u32_at(b, oh + 32)?;
         let file_alignment = u32_at(b, oh + 36)?;
         let size_of_image = u32_at(b, oh + 56)?;
         let size_of_headers = u32_at(b, oh + 60)?;
         let subsystem = u16_at(b, oh + 68)?;
-        let size_of_stack_reserve = u64_at(b, oh + 72)?;
-        let size_of_stack_commit = u64_at(b, oh + 80)?;
+        let size_of_stack_reserve = kind.address_at(b, oh + 72)?;
+        let size_of_stack_commit = kind.address_at(b, oh + stack_commit_offset)?;
         // MajorSubsystemVersion@oh+48, MinorSubsystemVersion@oh+50 (optional-header offsets 0x30/0x32).
         let major_subsystem_version = u16_at(b, oh + 48)?;
         let minor_subsystem_version = u16_at(b, oh + 50)?;
-        let number_of_rva_and_sizes = u32_at(b, oh + 108)?;
+        let number_of_rva_and_sizes = u32_at(b, oh + fixed_size - 4)?;
 
         let mut data_directories = [DataDirectory::default(); 16];
         let count = (number_of_rva_and_sizes as usize).min(16);
-        if 112usize
+        if fixed_size
             .checked_add(count.checked_mul(8).ok_or(PeError::Truncated)?)
             .is_none_or(|required| required > optional_size)
         {
             return Err(PeError::Truncated);
         }
         for (i, dir) in data_directories.iter_mut().enumerate().take(count) {
-            let dd = oh + 112 + i * 8;
+            let dd = oh + fixed_size + i * 8;
             *dir = DataDirectory {
                 virtual_address: u32_at(b, dd)?,
                 size: u32_at(b, dd + 4)?,
@@ -166,6 +211,7 @@ impl Headers {
             size_of_optional_header,
             characteristics,
             magic,
+            size_of_code,
             entry_point_rva,
             image_base,
             section_alignment,
@@ -193,6 +239,11 @@ impl Headers {
     /// File offset of the section table (after the optional header).
     pub fn section_table_offset(&self) -> usize {
         self.nt_offset + 24 + self.size_of_optional_header as usize
+    }
+
+    /// `SECTION_IMAGE_INFORMATION.ImageContainsCode`, as Wine's `server/mapping.c` decides it.
+    pub fn contains_code(&self) -> bool {
+        self.size_of_code != 0 || self.entry_point_rva != 0 || self.section_alignment & 0xfff != 0
     }
 
     /// True if the file is marked executable.

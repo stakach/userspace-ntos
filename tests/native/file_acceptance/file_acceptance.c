@@ -112,6 +112,7 @@ IMPORT NTSTATUS NtCreateSection(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, int64_t
 IMPORT NTSTATUS NtMapViewOfSection(HANDLE, HANDLE, void **, uintptr_t, size_t, int64_t *, size_t *,
                                   uint32_t, uint32_t, uint32_t);
 IMPORT NTSTATUS NtUnmapViewOfSection(HANDLE, void *);
+IMPORT NTSTATUS NtQuerySection(HANDLE, uint32_t, void *, size_t, size_t *);
 IMPORT NTSTATUS NtFlushBuffersFile(HANDLE, IO_STATUS_BLOCK *);
 IMPORT NTSTATUS NtSuspendProcess(HANDLE);
 IMPORT NTSTATUS NtResumeProcess(HANDLE);
@@ -2105,6 +2106,42 @@ static void mapped_image_case(void)
     status("image-done", NtClose(file), SUCCESS);
 }
 
+/* A 32-bit program's image is a section like any other. This 64-bit process may map it, and is
+ * told that the code is not its own. */
+static void low_allocation(const char *name, uintptr_t zero_bits, NTSTATUS expected)
+{
+    void *base = 0; size_t size = 0x1000;
+    status(name, NtAllocateVirtualMemory(CURRENT_PROCESS, &base, zero_bits, &size, 0x3000, PAGE_RW),
+           expected);
+    if (expected) return;
+    eq(name, "low", (uintptr_t)base < 0x80000000u, 1);
+    *(volatile uint32_t *)base = 1;
+    status("x86-free", NtFreeVirtualMemory(CURRENT_PROCESS, &base, &size, 0x8000), SUCCESS);
+}
+
+static void x86_image_case(void)
+{
+    HANDLE file = 0, section = 0; void *view = 0; size_t size = 0;
+    _Alignas(8) unsigned char information[64];
+    status("x86-open", open_path("\\SystemRoot\\SysWOW64\\ntdll.dll", &file, 0x21, 1), SUCCESS);
+    status("x86-section", image_section(&section, file), SUCCESS);
+    status("x86-query", NtQuerySection(section, 1, information, sizeof(information), 0), SUCCESS);
+    eq("x86-query", "machine", *(uint16_t *)(information + 0x30), 0x14c);
+    eq("x86-query", "code", information[0x32], 1);
+    status("x86-view", NtMapViewOfSection(section, CURRENT_PROCESS, &view, 0x7fffffff, 0, 0, &size, 2, 0,
+           0x20), (NTSTATUS)0x4000000eu); /* STATUS_IMAGE_MACHINE_TYPE_MISMATCH */
+    eq("x86-view", "low", (uintptr_t)view + size <= 0x80000000u, 1);
+    const unsigned char *bytes = view;
+    eq("x86-view", "machine", *(uint16_t *)(bytes + *(uint32_t *)(bytes + 0x3c) + 4), 0x14c);
+    status("x86-unmap", NtUnmapViewOfSection(CURRENT_PROCESS, view), SUCCESS);
+    status("x86-section-close", NtClose(section), SUCCESS);
+    status("x86-close", NtClose(file), SUCCESS);
+    low_allocation("x86-count", 1, SUCCESS);
+    low_allocation("x86-mask", 0x7fffffff, SUCCESS);
+    low_allocation("x86-no-count", 22, (NTSTATUS)0xc00000f1u);
+    ++completed;
+}
+
 /* Which pages of an allocation were written, by this program or by the system for it. */
 static unsigned char *written_base;
 static NTSTATUS written_query(uint32_t flags, void *base, size_t size, uintptr_t capacity, uint64_t *mask)
@@ -2600,7 +2637,8 @@ void NtProcessStartup(void *peb)
     io_object_case();
     private_namespace_case();
     restore_key_case();
-    eq("PASS", "cases", completed, 51);
+    x86_image_case();
+    eq("PASS", "cases", completed, 52);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

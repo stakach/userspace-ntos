@@ -37,6 +37,7 @@ pub mod secure_range;
 pub mod view_space;
 pub mod vm_lock_continuation;
 pub mod write_watch;
+pub mod zero_bits;
 
 use extended_allocation::VmPlacement;
 use placeholder::Placeholder;
@@ -819,7 +820,6 @@ pub fn validate_allocate_parameters(
     allocation_type: u32,
     protection: u32,
 ) -> Result<(), u32> {
-    const MI_MAX_ZERO_BITS: u64 = 53;
     const ALLOWED: u32 = MEM_COMMIT
         | MEM_RESERVE
         | MEM_RESET
@@ -828,7 +828,7 @@ pub fn validate_allocate_parameters(
         | MEM_WRITE_WATCH
         | MEM_LARGE_PAGES;
 
-    if zero_bits > MI_MAX_ZERO_BITS {
+    if zero_bits::highest_address(zero_bits).is_none() {
         return Err(STATUS_INVALID_PARAMETER_3);
     }
     if allocation_type & !ALLOWED != 0

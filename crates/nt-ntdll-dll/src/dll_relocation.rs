@@ -10,6 +10,7 @@ const INVALID_IMAGE: u32 = 0xc000_007b;
 const NO_MEMORY: u32 = 0xc000_0017;
 const CONFLICT: u32 = 0xc000_0018;
 const IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
+const IMAGE_MACHINE_TYPE_MISMATCH: u32 = 0x4000_000e;
 
 struct ViewOwner {
     next: *mut ViewOwner,
@@ -88,7 +89,7 @@ impl DllLoad {
             (*self.owner).base = base;
             (*self.owner).size = size;
         }
-        if status != 0 && status != IMAGE_NOT_AT_BASE {
+        if !matches!(status, 0 | IMAGE_NOT_AT_BASE | IMAGE_MACHINE_TYPE_MISMATCH) {
             // Negative status can follow a committed map and a failed output store too.
             return Err(status);
         }
@@ -96,6 +97,12 @@ impl DllLoad {
             Err(Failure {
                 status: INVALID_IMAGE,
                 uncertain: true,
+            })
+        } else if status == IMAGE_MACHINE_TYPE_MISMATCH {
+            // Mapped, but not for this process: give the view back.
+            Err(Failure {
+                status: INVALID_IMAGE,
+                uncertain: false,
             })
         } else if status == IMAGE_NOT_AT_BASE {
             unsafe { relocate(self.owner, base, size) }
@@ -186,7 +193,7 @@ unsafe fn relocate(owner: *mut ViewOwner, base: u64, extent: u64) -> Result<(), 
         .ok_or(PeError::Truncated)?;
     let optional_len = usize::try_from(optional_end).map_err(|_| PeError::Truncated)?;
     let optional_headers = unsafe { capture(base, 0, optional_len, extent) }?;
-    // The shared parser validates AMD64/PE32+ and bounded section count before table capture.
+    // The shared parser validates the header kind and bounded section count before table capture.
     let headers = Headers::parse(&optional_headers)?;
     let header_end = optional_end
         .checked_add(u64::from(headers.number_of_sections) * 40)

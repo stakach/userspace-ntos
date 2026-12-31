@@ -2,7 +2,7 @@
 //! placeholders for `NtMapViewOfSectionEx` (`references/wine/dlls/ntdll/unix/virtual.c`).
 
 use crate::extended_allocation::{ExtendedParameters, VmPlacement};
-use crate::image_view_placement::x64_map_view_zero_bits_count;
+use crate::zero_bits;
 use crate::{
     ALLOCATION_GRANULARITY, MEM_LARGE_PAGES, MEM_RESERVE, MEM_TOP_DOWN, PAGE_SIZE,
     STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_3, STATUS_INVALID_PARAMETER_4,
@@ -35,7 +35,7 @@ pub fn admit_map_view_arguments(inherit: u64, allocation_type: u32) -> Result<()
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewSpace {
-    /// Raw x64 `ZeroBits`: a count below 32, a mask at or above 32.
+    /// Raw x64 `ZeroBits`; see [`crate::zero_bits`].
     ZeroBits(u64),
     Extended { parameters: ExtendedParameters, replace_placeholder: bool },
 }
@@ -94,7 +94,7 @@ impl ViewSpace {
         }
         let unit = match self {
             Self::ZeroBits(raw) => {
-                let highest = u64::MAX >> x64_map_view_zero_bits_count(raw)?;
+                let highest = zero_bits::highest_address(raw).ok_or(STATUS_INVALID_PARAMETER_4)?;
                 if base + view_size > highest {
                     return Err(STATUS_INVALID_PARAMETER_4);
                 }
@@ -119,12 +119,7 @@ impl ViewSpace {
     pub fn placement(self, base: u64, limit: u64) -> Result<VmPlacement, u32> {
         match self {
             Self::ZeroBits(raw) => {
-                let count = x64_map_view_zero_bits_count(raw)?;
-                Ok(VmPlacement::below(if base == 0 && count != 0 {
-                    limit.min((u64::MAX >> count).saturating_add(1))
-                } else {
-                    limit
-                }))
+                zero_bits::placement(raw, base, limit).ok_or(STATUS_INVALID_PARAMETER_4)
             }
             Self::Extended { parameters, .. } => Ok(parameters.placement(limit)),
         }

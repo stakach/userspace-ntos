@@ -128,9 +128,16 @@ impl ExecNtHandler {
         if size > remaining { return Err(0xc000_001f); }
         let size = size.checked_add(0xfff).map(|size| size & !0xfff).ok_or(0xc000_001f_u32)?;
         let preferred = pe.headers().image_base.checked_add(offset).ok_or(0xc000_007b_u32)?;
-        let (vad_space, zero_bits) = match request.space {
-            ViewSpace::ZeroBits(raw) => (VmPlacement::below(USER_ADDRESS_LIMIT), raw),
-            ViewSpace::Extended { .. } => (request.space.placement(base, USER_ADDRESS_LIMIT)?, 0),
+        let vad_space = request.space.placement(base, USER_ADDRESS_LIMIT)?;
+        let zero_bits = match request.space {
+            ViewSpace::ZeroBits(raw) => raw,
+            ViewSpace::Extended { .. } => 0,
+        };
+        let status_in_process = {
+            let (process_machine, headers) = (self.pm.process_machine(pid)?, pe.headers());
+            let (machine, contains_code) = (headers.machine, headers.contains_code());
+            move |placement: nt_address_space::image_view_placement::ImageViewPlacement|
+                placement.status_in(process_machine, machine, contains_code)
         };
         let mut placement_request = nt_address_space::image_view_placement::ImageViewPlacementRequest {
             preferred_base: preferred, requested_base: (base != 0).then_some(base),
@@ -217,7 +224,7 @@ impl ExecNtHandler {
             self.process_memory_write_checked(self.pi, request.offset_pointer, &offset.to_le_bytes())
                 .map_err(nt_address_space::copy::MemoryCopyFailure::status)?;
         }
-        Ok(Some(placement.status))
+        Ok(Some(status_in_process(placement)))
     }
 
     pub(super) fn native_image_view_contains(&self, pi: usize, base: u64) -> bool {

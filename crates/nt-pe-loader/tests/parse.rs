@@ -19,6 +19,9 @@ mod image_view_layout;
 #[path = "parse/owned_image_layout.rs"]
 mod owned_image_layout;
 
+#[path = "parse/pe32_layout.rs"]
+mod pe32_layout;
+
 #[path = "parse/image_header_capture.rs"]
 mod image_header_capture;
 
@@ -935,7 +938,7 @@ fn malformed_images_are_rejected_without_panic() {
     b[NT_OFF] = 0;
     assert_eq!(PeFile::parse(&b).unwrap_err(), PeError::BadNtSignature);
 
-    // Wrong machine (i386).
+    // Wrong machine (ARM64).
     let mut b = build_pe(
         BASE,
         0x1000,
@@ -943,10 +946,10 @@ fn malformed_images_are_rejected_without_panic() {
         &[text_section(0x1000, vec![0xC3])],
         &[],
     );
-    put_u16(&mut b, NT_OFF + 4, 0x014c);
+    put_u16(&mut b, NT_OFF + 4, 0xaa64);
     assert_eq!(
         PeFile::parse(&b).unwrap_err(),
-        PeError::UnsupportedMachine(0x014c)
+        PeError::UnsupportedMachine(0xaa64)
     );
 
     // PE32 (not PE32+).
