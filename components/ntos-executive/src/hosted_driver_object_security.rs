@@ -576,9 +576,9 @@ fn trace_refusal(provider: DriverInstance, request: &DriverSecurityRequest<'_>, 
         DriverSecurityOperation::SetDevice => b"[driver-set-security-refused] driver=".as_slice(),
     });
     print_u64(provider.driver_id);
-    print_str(b" desired=0x");
+    print_str(b" desired=");
     print_hex(request.desired_access);
-    print_str(b" status=0x");
+    print_str(b" status=");
     print_hex(status as u32);
     print_str(b"\n");
 }

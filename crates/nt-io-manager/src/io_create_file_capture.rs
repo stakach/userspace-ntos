@@ -101,8 +101,16 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
-/// Capture the ordinary-file subset needed by Mup. Security descriptors, QoS, and typed
-/// pipe/mailslot extra structures require separate structural capture before they may cross IPC.
+struct SecurityMemory<'a, R: DriverMemoryReader>(&'a R);
+
+impl<R: DriverMemoryReader> nt_security::ClientMemory for SecurityMemory<'_, R> {
+    fn read(&self, address: u64, destination: &mut [u8]) -> bool {
+        self.0.read(address, destination)
+    }
+}
+
+/// Capture an ordinary create with the creator's descriptor and quality of service. The typed
+/// pipe/mailslot extra structures need a capture of their own before they may cross IPC.
 pub fn capture_ordinary(
     reader: &impl DriverMemoryReader,
     args: RawIoCreateFileArguments,
@@ -118,9 +126,21 @@ pub fn capture_ordinary(
     if u32_at(&oa, 0) != 48 || u32_at(&oa, 24) & !0x0000_07f2 != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if u64_at(&oa, 32) != 0 || u64_at(&oa, 40) != 0 {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
+    let security_descriptor = match u64_at(&oa, 32) {
+        0 => None,
+        address => Some(nt_security::capture_security_descriptor_bytes(
+            &SecurityMemory(reader),
+            address,
+        )?),
+    };
+    let security_qos = match u64_at(&oa, 40) {
+        0 => None,
+        address => {
+            let native = read_array::<12>(reader, address)?;
+            nt_security::SecurityQualityOfService::from_native_bytes(&native)?;
+            Some(native)
+        }
+    };
     let name_address = u64_at(&oa, 16);
     if name_address == 0 {
         return Err(STATUS_OBJECT_NAME_INVALID);
@@ -168,8 +188,8 @@ pub fn capture_ordinary(
         name: &name,
         allocation_size,
         ea: &ea,
-        security_descriptor: None,
-        security_qos: None,
+        security_descriptor: security_descriptor.as_deref(),
+        security_qos: security_qos.as_ref().map(|native| native.as_slice()),
         extra_create_parameters: None,
     })?;
     Ok(CapturedDriverCreate {
@@ -347,13 +367,7 @@ mod tests {
 
     #[test]
     fn unsupported_pointer_structures_are_not_forwarded() {
-        let (mut memory, mut args) = fixture();
-        memory.0[0].1[32..40].copy_from_slice(&0x7000u64.to_le_bytes());
-        assert!(matches!(
-            capture_ordinary(&memory, args, AccessMode::KernelMode),
-            Err(STATUS_NOT_SUPPORTED)
-        ));
-        memory.0[0].1[32..40].fill(0);
+        let (memory, mut args) = fixture();
         args.create_file_type = 1;
         assert!(matches!(
             capture_ordinary(&memory, args, AccessMode::KernelMode),
