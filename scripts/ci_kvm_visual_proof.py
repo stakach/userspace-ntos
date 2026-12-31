@@ -254,6 +254,12 @@ def contains_new_notepad(text):
     return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
 
 
+def contains_notepad_text(text, line):
+    """Require `line` in a Notepad window without a file, and not behind a console prompt."""
+    words = r"(?im)^\W{0,3}" + r"\s+".join(map(re.escape, line.split()))
+    return contains_new_notepad(text) and re.search(words, text) is not None
+
+
 def contains_ver_input(text):
     """Require the last console input line to be an exact, unreturned `ver`."""
     title = READY_TITLE.search(text)
@@ -1846,6 +1852,12 @@ def prove_run_dialog(image):
 def prove_new_notepad(image):
     """Require that a new Notepad window is on the screen."""
     return _prove_image(image, contains_new_notepad, "Notepad window not visible")
+
+
+def prove_notepad_text(image, line):
+    """Require that a new Notepad window shows the typed `line`."""
+    return _prove_image(image, lambda text: contains_notepad_text(text, line),
+                        f"typed text not visible in Notepad: {line}")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

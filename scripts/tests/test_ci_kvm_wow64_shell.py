@@ -3,10 +3,12 @@ from pathlib import Path
 import unittest
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
-from scripts.ci_kvm_visual_proof import contains_wow64_registry, contains_wow64_shell
+from scripts.ci_kvm_visual_proof import (contains_notepad_text, contains_wow64_registry,
+                                          contains_wow64_shell)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_wow64_shell_interaction_steps.json")
+NOTEPAD_LINE = "thirty two bits of text"
 START = "C:\\Users\\User>c:\\windows\\syswow64\\cmd.exe\n"
 QUESTION = "C:\\Users\\User>echo %processor_architecture% program\n"
 
@@ -18,7 +20,8 @@ class Wow64ShellTests(unittest.TestCase):
         self.assertEqual([step["name"] for step in steps[:8]],
                          [step["name"] for step in desktop[:8]])
         self.assertEqual([step["name"] for step in steps[8:]],
-                         ["wow64-shell", "wow64-registry", "wow64-window"])
+                         ["wow64-shell", "wow64-registry", "wow64-window", "wow64-typing"])
+        self.assertEqual(steps[-1]["actions"], [{"type": NOTEPAD_LINE}])
         load_script(SCRIPT)
 
     def test_only_the_answer_of_a_32_bit_shell_passes(self):
@@ -37,6 +40,15 @@ class Wow64ShellTests(unittest.TestCase):
             self.assertTrue(contains_wow64_registry(f"{command}{key}    TEMP    {kind}    x\n"))
         self.assertFalse(contains_wow64_registry(f"{command}{key}"))
         self.assertFalse(contains_wow64_registry("    TEMP    REG_SZ    x\n"))
+
+    def test_the_typed_line_is_in_the_window_and_not_at_the_prompt(self):
+        title = "*Untitled - Notepad\nFile Edit Format View Help\n"
+        self.assertTrue(contains_notepad_text(f"{title}{NOTEPAD_LINE}\n", NOTEPAD_LINE))
+        self.assertTrue(contains_notepad_text(f"{title}| {NOTEPAD_LINE}|\n", NOTEPAD_LINE))
+        self.assertFalse(contains_notepad_text(title, NOTEPAD_LINE))
+        self.assertFalse(contains_notepad_text(f"{NOTEPAD_LINE}\n", NOTEPAD_LINE))
+        self.assertFalse(contains_notepad_text(
+            f"{title}C:\\Users\\User>{NOTEPAD_LINE}\n", NOTEPAD_LINE))
 
     def test_the_workflow_offers_the_profile(self):
         workflow = (ROOT / ".github/workflows/native-kvm-smoke.yml").read_text()

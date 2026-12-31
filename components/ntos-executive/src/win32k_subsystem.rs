@@ -11206,6 +11206,8 @@ struct Win32kThreadContextRecord {
     generation: u64,
     teb: u64,
     callout_teb: u64,
+    /// The process's `WOW64_PROCESS`, known once `callout_teb` is allocated.
+    wow64_process: u64,
     ethread: u64,
     w32thread: u64,
 }
@@ -11418,6 +11420,7 @@ thread_ctx_getter!(thread_ctx_pi, pi);
 thread_ctx_getter!(thread_ctx_generation, generation);
 thread_ctx_getter!(thread_ctx_teb, teb);
 thread_ctx_getter!(thread_ctx_callout_teb, callout_teb);
+thread_ctx_getter!(thread_ctx_wow64_process, wow64_process);
 thread_ctx_getter!(thread_ctx_ethread, ethread);
 thread_ctx_getter!(thread_ctx_w32thread, w32thread);
 thread_ctx_setter!(set_thread_ctx_pid, pid);
@@ -11425,6 +11428,7 @@ thread_ctx_setter!(set_thread_ctx_pi, pi);
 thread_ctx_setter!(set_thread_ctx_generation, generation);
 thread_ctx_setter!(set_thread_ctx_teb, teb);
 thread_ctx_setter!(set_thread_ctx_callout_teb, callout_teb);
+thread_ctx_setter!(set_thread_ctx_wow64_process, wow64_process);
 thread_ctx_setter!(set_thread_ctx_ethread, ethread);
 thread_ctx_setter!(set_thread_ctx_w32thread, w32thread);
 
@@ -11653,10 +11657,11 @@ unsafe fn finalize_thread_ctx_record(index: usize) -> bool {
         return note_context_retirement_failure(b"thread", record.tid);
     }
 
+    let callout_teb_bytes = nt_user_host::win32k_teb::view_bytes(record.wow64_process != 0);
     let owns_callout_teb = if record.callout_teb == 0 {
         false
     } else {
-        match provider_storage_owned(record.callout_teb, 0x1000) {
+        match provider_storage_owned(record.callout_teb, callout_teb_bytes) {
             Ok(true) => true,
             Ok(false) | Err(()) => {
                 return note_context_retirement_failure(b"thread-teb-storage", record.tid)
@@ -11667,7 +11672,7 @@ unsafe fn finalize_thread_ctx_record(index: usize) -> bool {
     let mut owned = [(0u64, 0u64); 1];
     let mut owned_len = 0usize;
     if owns_callout_teb {
-        owned[owned_len] = (record.callout_teb, 0x1000);
+        owned[owned_len] = (record.callout_teb, callout_teb_bytes);
         owned_len += 1;
     }
     let retirement = if owned_len == 0 {
@@ -11717,6 +11722,7 @@ unsafe fn finalize_thread_ctx_record(index: usize) -> bool {
             generation: 0,
             teb: 0,
             callout_teb: 0,
+            wow64_process: 0,
             ethread: 0,
             w32thread: 0,
         },
@@ -12575,8 +12581,11 @@ unsafe fn seed_win32k_callout_teb(thread_index: usize) -> Option<u64> {
     let teb = if existing != 0 {
         existing
     } else {
-        let allocated = pool_alloc(0x1000);
+        // `WowTebOffset` of the view stays 0: root writes the 32-bit CLIENTINFO of the client.
+        let wow64_process = s_ps_get_process_wow64_process(eprocess);
+        let allocated = pool_alloc(nt_user_host::win32k_teb::view_bytes(wow64_process != 0));
         if allocated != 0 {
+            set_thread_ctx_wow64_process(thread_index, wow64_process);
             set_thread_ctx_callout_teb(thread_index, allocated);
             WIN32K_CONTEXT_CALLOUT_TEB_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             allocated
@@ -13017,6 +13026,7 @@ unsafe fn ensure_thread_context(
             generation,
             teb,
             callout_teb: 0,
+            wow64_process: 0,
             ethread: supplied_ethread,
             w32thread: 0,
         },
@@ -18250,14 +18260,16 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
     // TEB view rather than the caller's, start it from the caller's value and publish what
     // win32k set when the dispatch returns.
     let last_error_view = (teb_context != client_teb && client_teb != 0).then(|| {
-        let seeded = read_volatile(
-            (client_teb + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *const u32,
+        let slots = nt_user_host::win32k_teb::last_error_slots(
+            client_teb,
+            thread_ctx_wow64_process(thread_index) != 0,
         );
+        let seeded = read_volatile(slots.0 as *const u32);
         write_volatile(
             (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32,
             seeded,
         );
-        seeded
+        (slots, seeded)
     });
     let t = current_w32thread();
     sync_threadinfo_process(t);
@@ -18405,17 +18417,17 @@ unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) 
         handler_return = outcome.handler_return;
         outcome.result
     };
-    if let Some(seeded) = last_error_view {
+    if let Some(((caller_slot, native_slot), seeded)) = last_error_view {
         let after = read_volatile(
             (teb_context + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *const u32,
         );
         if let Some(error) =
             nt_user_host::win32k_teb::caller_last_error_after_dispatch(seeded, after)
         {
-            write_volatile(
-                (client_teb + nt_user_host::win32k_teb::TEB_LAST_ERROR_VALUE) as *mut u32,
-                error,
-            );
+            write_volatile(caller_slot as *mut u32, error);
+            if let Some(slot) = native_slot {
+                write_volatile(slot as *mut u32, error);
+            }
         }
     }
     if ssn == SSN_NT_USER_LOAD_KEYBOARD_LAYOUT_EX && result != 0 {

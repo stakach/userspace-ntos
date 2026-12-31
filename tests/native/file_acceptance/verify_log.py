@@ -316,7 +316,7 @@ REQUIRED = {
     ("wow-run", "status"): 0,
     ("wow-run-end", "status"): 0,
     ("wow-run-result", "status"): 0,
-    ("wow-run-result", "found"): 0x32B1701F,
+    ("wow-run-result", "found"): 0x32B177FF,
     ("continued-fault", "handler"): 1,
     ("continued-fault", "carry"): 1,
     ("continued-fault", "xmm1"): 1,
