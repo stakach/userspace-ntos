@@ -74,6 +74,7 @@ impl MountedSystemHive {
                 | HiveMutation::RenameKey { path, .. }
                 | HiveMutation::CopyKey { path, .. }
                 | HiveMutation::DeleteSubtree { path }
+                | HiveMutation::RestoreSubtree { path, .. }
                 | HiveMutation::SetKeyClass { path, .. }
                 | HiveMutation::SetLastWriteTime { path, .. }
                 | HiveMutation::SetKeySecurity { path, .. } => path,

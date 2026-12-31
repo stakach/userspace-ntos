@@ -180,6 +180,11 @@ impl SystemKeyLeaseBank {
             .flatten()
     }
 
+    /// Whether an open key satisfies `predicate`.
+    pub(crate) fn any_open(&self, predicate: impl Fn(CellId) -> bool) -> bool {
+        self.leases.iter().flatten().any(|lease| lease.valid && predicate(lease.key))
+    }
+
     pub(crate) fn invalidate(&mut self) {
         // The old cell is no longer readable, but its outstanding owner still needs exact close
         // evidence. Keep only that identity until an explicit close consumes it.

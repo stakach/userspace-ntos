@@ -700,6 +700,33 @@ impl Registry {
         self.record(key).map(|k| k.values.as_slice()).unwrap_or(&[])
     }
 
+    /// Give `target` the name, values, attributes and order of subkeys of `source`, a key of
+    /// `fresh` with the same subkeys.
+    pub(crate) fn take_contents(
+        &mut self,
+        target: RegistryKeyId,
+        fresh: &Registry,
+        source: RegistryKeyId,
+    ) {
+        let source = fresh.record(source).expect("the source key exists");
+        let target = self.record_mut(target).expect("the target key exists");
+        let position = |folded: &str| {
+            source
+                .subkeys
+                .iter()
+                .position(|(name, _)| name.as_str() == folded)
+        };
+        target.subkeys.sort_by_key(|(name, _)| position(name));
+        target.name.clone_from(&source.name);
+        target.values.clone_from(&source.values);
+        target.volatile = source.volatile;
+        target
+            .security_descriptor
+            .clone_from(&source.security_descriptor);
+        target.class_name.clone_from(&source.class_name);
+        target.symbolic_link = source.symbolic_link;
+    }
+
     /// Walk the whole tree (skipping the anonymous root) as `(path, volatile, values)` — the
     /// input to a persistence snapshot (spec §9.4). Ordered so parents precede children.
     pub fn snapshot_keys(&self) -> Vec<(String, bool, Vec<RegistryValue>)> {

@@ -2,7 +2,7 @@
 
 use nt_hive_core::{
     CellId, MutableHiveSet, OwnedPreparedCreateChild, OwnedPreparedDeleteKey,
-    OwnedPreparedDeleteValue, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, OwnedPreparedSetKeySecurity, OwnedPreparedSetValue,
+    OwnedPreparedDeleteValue, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, OwnedPreparedRestoreKey, OwnedPreparedSetKeySecurity, OwnedPreparedSetValue,
 };
 
 use crate::{
@@ -40,6 +40,10 @@ pub type HiveDeleteKeyWalPublicationRefusal =
 /// A refused rename retains both the edit and the exact anchor receipt.
 pub type HiveRenameKeyWalPublicationRefusal =
     (HiveWalPublicationError, OwnedPreparedRenameKey, AnchoredWalPublication);
+
+/// A refused restore retains both the edit and the exact anchor receipt.
+pub type HiveRestoreKeyWalPublicationRefusal =
+    (HiveWalPublicationError, OwnedPreparedRestoreKey, AnchoredWalPublication);
 
 /// A refused explicit time retains both the edit and the exact anchor receipt.
 pub type HiveLastWriteTimeWalPublicationRefusal =
@@ -192,6 +196,27 @@ pub fn publish_anchored_hive_rename_key(
     }
     let sequence = prepared.sequence();
     if let Err((_, prepared)) = unsafe { set.publish_owned_rename_key_unchecked(prepared, sequence) } {
+        return Err((HiveWalPublicationError::WrongHiveOwner, prepared, anchored));
+    }
+    let (continuation, pair, _) = anchored.into_parts();
+    Ok((continuation, pair))
+}
+
+/// Publish a restored key only from its exact newly anchored hive log record.
+pub fn publish_anchored_hive_restore_key(
+    set: &mut MutableHiveSet,
+    mut prepared: OwnedPreparedRestoreKey,
+    anchored: AnchoredWalPublication,
+    file_id: u64,
+    expected_log_len: u64,
+    log_path: &str,
+) -> Result<(RegistryWalContinuation, VerifiedPairedWalSnapshot), HiveRestoreKeyWalPublicationRefusal> {
+    unsafe { prepared.mark_entered(); }
+    if !matches_exact_hive_record(&anchored, prepared.record(), file_id, expected_log_len, log_path) {
+        return Err((HiveWalPublicationError::WrongPayload, prepared, anchored));
+    }
+    let sequence = prepared.sequence();
+    if let Err((_, prepared)) = unsafe { set.publish_owned_restore_key_unchecked(prepared, sequence) } {
         return Err((HiveWalPublicationError::WrongHiveOwner, prepared, anchored));
     }
     let (continuation, pair, _) = anchored.into_parts();
