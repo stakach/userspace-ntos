@@ -1,6 +1,6 @@
-//! #1268: the miniport's shadow of a sent packet ends with the send. ndis hands the packet's
-//! address out again at once, so the executive's own functions are run here over two "driver"
-//! memories to send packets that reuse the addresses of earlier ones.
+//! #1268, #1269: the miniport's shadow of a packet it sends or fills ends with that loan. The
+//! packet's address is handed out again at once, so the executive's own functions are run here
+//! over two "driver" memories with packets that reuse the addresses of earlier ones.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,7 +8,7 @@ use std::process::Command;
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const RUNTIME: &str = include_str!("../../nt-hosted-runtime/src/lib.rs");
 const SHADOW: &str =
-    include_str!("../../../components/ntos-executive/src/hosted_ndis_send_shadow.rs");
+    include_str!("../../../components/ntos-executive/src/hosted_ndis_packet_loan.rs");
 
 fn item<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -70,7 +70,7 @@ const CONSTANTS: [&str; 10] = [
     "const HOSTED_SG_LIST_SIZE_ONE",
 ];
 
-const FUNCTIONS: [&str; 44] = [
+const FUNCTIONS: [&str; 45] = [
     "hosted_provider_ndis_packet_shadows_mut", "hosted_provider_ndis_packet_shadows",
     "hosted_provider_ndis_buffer_shadows_mut", "hosted_provider_ndis_buffer_shadows",
     "ndis_packet_shadow_len", "ndis_packet_sg_info_cell_exec",
@@ -105,13 +105,14 @@ const FUNCTIONS: [&str; 44] = [
     "provider_marshal_sync_packet_buffers",
     "sync_ndis_packet_shadow_to_provider_with_construction",
     "sync_ndis_packet_shadow_to_provider",
-    "service_ndis_send_callback", "service_ndis_send_packets_callback", "copy_bytes",
+    "service_ndis_send_callback", "service_ndis_send_packets_callback",
+    "service_ndis_transfer_data_callback", "copy_bytes",
 ];
 
 #[test]
-fn a_reused_packet_address_is_sent_with_its_own_buffers() {
+fn a_reused_packet_address_is_lent_with_its_own_buffers() {
     let directory = std::env::temp_dir()
-        .join(format!("ntos-ndis-send-shadow-{}", std::process::id()));
+        .join(format!("ntos-ndis-packet-loan-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let _remove = Directory(directory.clone());
     let mdl = directory.join("libnt_mdl.rlib");
@@ -142,7 +143,7 @@ fn a_reused_packet_address_is_sent_with_its_own_buffers() {
     for name in ["component_subrange_offset", "hosted_provider_mdl_key", "hosted_dependent_mdl_key"] {
         source.push_str(item(DRIVER, &format!("\nfn {name}(")));
     }
-    source.push_str(&format!("\nmod hosted_ndis_send_shadow {{\n{}\n}}\n",
+    source.push_str(&format!("\nmod hosted_ndis_packet_loan {{\n{}\n}}\n",
         SHADOW.replace("//!", "//")));
     source.push_str(CASES);
 
@@ -152,7 +153,7 @@ fn a_reused_packet_address_is_sent_with_its_own_buffers() {
     rustc(&["--test", "--extern", &format!("nt_mdl={}", mdl.display()),
         "-o", binary.to_str().unwrap()], &input);
     let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
-    assert!(run.status.success(), "send shadow regression:\n{}{}",
+    assert!(run.status.success(), "packet loan regression:\n{}{}",
         String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
 }
 
@@ -163,6 +164,7 @@ use std::ptr::{read_unaligned, write_unaligned};
 use std::sync::atomic::{AtomicU64, Ordering};
 use nt_mdl::MdlKey;
 
+const STATUS_SUCCESS: i32 = 0;
 const STATUS_INVALID_PARAMETER: i32 = 0xc000_000du32 as i32;
 const STATUS_DEVICE_NOT_READY: i32 = 0xc000_00a3u32 as i32;
 const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xc000_009au32 as i32;
@@ -364,7 +366,7 @@ fn send(packet: u64, miniport: &mut dyn FnMut(u64) -> Result<u64, i32>) -> Resul
             instance(NIC).unwrap(), 0, 0, packet, 0)
     }
 }
-fn complete(packet: u64) { unsafe { hosted_ndis_send_shadow::complete(NDIS, NIC, packet) } }
+fn complete(packet: u64) { unsafe { hosted_ndis_packet_loan::complete(NDIS, NIC, packet) } }
 fn nothing_left() {
     assert!(world().live.is_empty(), "the miniport's copies leaked: {}", world().live.len());
     assert!(world().mdls.is_empty());
@@ -554,6 +556,82 @@ fn a_stopped_miniport_keeps_its_packet_for_the_teardown() {
     let packet = memory.fill(&[b"last"]);
     assert_eq!(send(packet, &mut |_| { unsafe { STOPPED = Some(NIC) }; Err(BUSY) }), Err(BUSY));
     assert!(!world().live.is_empty());
+}
+
+/// ndis asks the miniport for `into`'s worth of a received frame.
+fn transfer(
+    packet: u64, miniport: &mut dyn FnMut(u64) -> Result<(u64, u32), i32>,
+) -> (Result<u64, i32>, u32) {
+    let (window_memory, moved) = ([0u64; 1], [0u32; 1]);
+    let base = window_memory.as_ptr() as u64;
+    let window = HostedProviderMarshalWindow { component_base: base, exec_base: base, capacity: 8 };
+    let mut call = |args: [u64; 4]| miniport(args[0]).map(|(status, bytes)| {
+        unsafe { write_unaligned(args[1] as *mut u32, bytes) };
+        status
+    });
+    let result = unsafe {
+        service_ndis_transfer_data_callback(&mut HostedProviderCallbackDispatcher(&mut call), window,
+            HostedProviderMarshalWindowSource, NDIS, instance(NDIS).unwrap(),
+            HostedProviderCallbackRecord { dependent_instance: NIC }, instance(NIC).unwrap(),
+            0, packet, moved.as_ptr() as u64, 0, 0, [0; PROVIDER_CALLBACK_STACK_QWORDS])
+    };
+    (result, unsafe { std::ptr::read_volatile(moved.as_ptr()) })
+}
+/// The miniport copies `frame` from its card into the packet's one buffer.
+unsafe fn receive(packet: u64, frame: &[u8]) {
+    let mdl = read_unaligned((packet + NDIS_PACKET_PRIVATE_HEAD_OFFSET_X64) as *const u64);
+    let (va, count) = ndis_mdl_virtual_address(mdl).unwrap();
+    assert_eq!(count, frame.len() as u64);
+    copy_bytes(va, frame.as_ptr() as u64, count);
+}
+
+/// The packet of the next frame comes out of the same memory, with a buffer somewhere else.
+#[test]
+fn a_transfer_fills_the_buffer_of_its_own_packet() {
+    reset();
+    let mut memory = Packet::new();
+    let mut earlier = Vec::new();
+    for frame in [&b"an offer"[..], &b"a longer acknowledgement"[..], &b"arp"[..], &b"offer #2"[..]] {
+        let packet = memory.fill(&[&vec![0u8; frame.len()]]);
+        assert_eq!(
+            transfer(packet, &mut |lent| { unsafe { receive(lent, frame) }; Ok((0, frame.len() as u32)) }),
+            (Ok(0), frame.len() as u32));
+        assert_eq!(unsafe { wire(packet) }, frame);
+        nothing_left();
+        // Keep the old data in use, so that the next buffer has another address.
+        earlier.append(&mut memory.data);
+    }
+}
+
+#[test]
+fn a_refused_transfer_leaves_nothing_behind() {
+    reset();
+    let mut memory = Packet::new();
+    let packet = memory.fill(&[b"....."]);
+    assert_eq!(transfer(packet, &mut |_| Err(BUSY)), (Err(BUSY), 0));
+    nothing_left();
+    assert_eq!(transfer(packet, &mut |_| Ok((0xc000_0001, 0))), (Ok(0xc000_0001), 0));
+    nothing_left();
+}
+
+#[test]
+fn a_pending_transfer_is_over_when_the_miniport_completes_it() {
+    reset();
+    let mut memory = Packet::new();
+    let packet = memory.fill(&[b"....."]);
+    let mut theirs = 0;
+    assert_eq!(transfer(packet, &mut |lent| { theirs = lent; Ok((PENDING, 0)) }), (Ok(PENDING), 0));
+    assert!(!world().live.is_empty(), "the miniport still fills it");
+    // `NdisMTransferDataComplete` brings the packet back before ndis is entered.
+    unsafe {
+        receive(theirs, b"later");
+        let (_, shadow) = find_hosted_provider_ndis_packet_shadow_by_dependent(NDIS, NIC, theirs).unwrap();
+        sync_ndis_packet_shadow_to_provider(
+            NDIS, instance(NDIS).unwrap(), NIC, instance(NIC).unwrap(), shadow, true).unwrap();
+    }
+    complete(theirs);
+    assert_eq!(unsafe { wire(packet) }, b"later");
+    nothing_left();
 }
 
 #[test]

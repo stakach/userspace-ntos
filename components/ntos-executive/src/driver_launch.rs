@@ -64,8 +64,8 @@ mod hosted_dpc_fence;
 mod hosted_completion_boost;
 #[path = "hosted_dxg_registration.rs"]
 mod hosted_dxg_registration;
-#[path = "hosted_ndis_send_shadow.rs"]
-mod hosted_ndis_send_shadow;
+#[path = "hosted_ndis_packet_loan.rs"]
+mod hosted_ndis_packet_loan;
 #[path = "hosted_ndis6.rs"]
 mod hosted_ndis6;
 #[path = "hosted_ndis6_lists.rs"]
@@ -33920,7 +33920,7 @@ unsafe fn complete_provider_export_side_effects(
             hosted_ndis_shutdown::deregistered(provider_instance, dependent_instance,
                 state.callback_parent_input_provider_handle),
         HostedProviderExportSideEffect::NdisPacketFree
-        | HostedProviderExportSideEffect::NdisSendComplete => Ok(()),
+        | HostedProviderExportSideEffect::NdisPacketReturn => Ok(()),
         HostedProviderExportSideEffect::Ndis6(Ndis6Effect::AdapterAttributesSet) => {
             if result == STATUS_SUCCESS as u64 {
                 hosted_ndis6::attributes_set(state)
@@ -35469,8 +35469,8 @@ struct PreparedProviderExport {
 impl PreparedProviderExport {
     /// What must be true before the provider runs, and cannot wait for its return.
     unsafe fn before_entry(&self) {
-        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisSendComplete {
-            hosted_ndis_send_shadow::complete(
+        if self.tail.policy.side_effect == HostedProviderExportSideEffect::NdisPacketReturn {
+            hosted_ndis_packet_loan::complete(
                 self.tail.singleton.instance,
                 self.tail.dependent_index,
                 self.tail.marshal_state.ndis_packet_copyback_dependent_component_va,
@@ -36561,7 +36561,7 @@ unsafe fn service_ndis_send_callback(
     arg1: u64,
     arg2: u64,
 ) -> Result<u64, i32> {
-    let shadow = hosted_ndis_send_shadow::lend(
+    let shadow = hosted_ndis_packet_loan::lend(
         provider_instance,
         provider_inst,
         record.dependent_instance,
@@ -36576,7 +36576,7 @@ unsafe fn service_ndis_send_callback(
         [arg0, shadow.dependent_component_va, arg2, 0],
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
-        let result = hosted_ndis_send_shadow::call_returned(
+        let result = hosted_ndis_packet_loan::call_returned(
             provider_instance,
             provider_inst,
             record.dependent_instance,
@@ -36636,7 +36636,7 @@ unsafe fn service_ndis_send_packets_callback(
         let dependent_packet = if provider_packet == 0 {
             0
         } else {
-            match hosted_ndis_send_shadow::lend(
+            match hosted_ndis_packet_loan::lend(
                 provider_instance,
                 provider_inst,
                 record.dependent_instance,
@@ -36645,7 +36645,7 @@ unsafe fn service_ndis_send_packets_callback(
             ) {
                 Ok(shadow) => shadow.dependent_component_va,
                 Err(status) => {
-                    hosted_ndis_send_shadow::take_back_unsent(
+                    hosted_ndis_packet_loan::take_back_unsent(
                         provider_instance, record.dependent_instance, provider_array_exec, index);
                     return Err(status);
                 }
@@ -36667,7 +36667,7 @@ unsafe fn service_ndis_send_packets_callback(
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     ), move |_dispatch, kept_result| {
         if kept_result.is_err() {
-            hosted_ndis_send_shadow::take_back_unsent(
+            hosted_ndis_packet_loan::take_back_unsent(
                 provider_instance, record.dependent_instance, provider_array_exec, count);
         }
         let result = kept_result?;
@@ -36773,19 +36773,12 @@ unsafe fn service_ndis_transfer_data_callback(
     let provider_bytes_exec =
         marshal_window_source.source_component_to_exec(provider_instance, provider_inst, arg1, 4)
             .ok_or(STATUS_INVALID_PARAMETER)?;
-    let shadow = ensure_hosted_provider_ndis_packet_shadow_for_dependent_from_provider(
+    let shadow = hosted_ndis_packet_loan::lend(
         provider_instance,
         provider_inst,
         record.dependent_instance,
         dependent_inst,
         arg0,
-    )?;
-    sync_ndis_packet_shadow_to_dependent(
-        provider_instance,
-        provider_inst,
-        record.dependent_instance,
-        dependent_inst,
-        shadow,
     )?;
 
     let dependent_bytes_component = marshal_window.component_base;
@@ -36808,27 +36801,16 @@ unsafe fn service_ndis_transfer_data_callback(
         ],
         stack_args,
     ), move |_dispatch, kept_result| {
-        let result = kept_result?;
-    copy_bytes(provider_bytes_exec, dependent_bytes_exec, 4);
-    if result == STATUS_SUCCESS as u64 {
-        let Some((_index, refreshed)) = find_hosted_provider_ndis_packet_shadow_by_dependent(
-            provider_instance,
-            record.dependent_instance,
-            shadow.dependent_component_va,
-        ) else {
-            HOSTED_PROVIDER_NDIS_PACKET_SHADOW_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        sync_ndis_packet_shadow_to_provider(
+        let result = hosted_ndis_packet_loan::call_returned(
             provider_instance,
             provider_inst,
             record.dependent_instance,
             dependent_inst,
-            refreshed,
-            true,
+            shadow,
+            kept_result,
         )?;
-    }
-    Ok(result)
+        copy_bytes(provider_bytes_exec, dependent_bytes_exec, 4);
+        Ok(result)
     })
 }
 
