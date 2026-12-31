@@ -269,14 +269,6 @@ pub(super) unsafe fn lookup_subject_context(
         .map(|row| row.identity)
 }
 
-/// The subject context a driver holds in its own pool. Its addresses are claims to verify.
-pub(super) unsafe fn read_subject_context(
-    source: DriverInstance,
-    address: u64,
-) -> Option<nt_kernel_abi::security_create_x64::SecuritySubjectContext> {
-    SourcePoolMemory::new(source)?.read_value(address)
-}
-
 /// The retained subject's tokens, borrowed from the canonical store.
 pub(super) fn resolve<'a>(
     source: DriverInstance,

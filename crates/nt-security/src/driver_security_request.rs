@@ -1,8 +1,9 @@
 //! What a driver in its own domain asks the executive to decide: `SeAccessCheck`,
 //! `SeAssignSecurity`, `SeOpenObjectAuditAlarm` and `ObSetSecurityObjectByPointer`.
 //!
-//! The driver sends its arguments and the descriptors' bytes. The subject is not part of the
-//! message: the executive resolves the retained subject itself, so nothing here is authority.
+//! The driver sends its arguments, the descriptors' bytes and what its subject context holds. The
+//! tokens there are claims: the executive finds the driver's live token at each address, or
+//! resolves the retained subject itself, so nothing here is authority.
 
 use alloc::vec::Vec;
 
@@ -12,7 +13,8 @@ use crate::{
 };
 
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
-const HEADER_WORDS: usize = 16;
+const HEADER_WORDS: usize = 24;
+const SUBJECT_AT: usize = 64;
 
 const ASSIGN_EXTENDED: u32 = 1;
 const ASSIGN_OBJECT_TYPE: u32 = 2;
@@ -41,6 +43,8 @@ pub struct DriverSecurityRequest<'a> {
     pub desired_access: AccessMask,
     pub previously_granted: AccessMask,
     pub mapping: GenericMapping,
+    /// The driver's `SECURITY_SUBJECT_CONTEXT`, wherever it keeps it. Zero for `SetDevice`.
+    pub subject: [u8; 32],
     /// The object's descriptor for a check, the parent's for an assignment.
     pub object: Option<&'a [u8]>,
     /// The creator's descriptor for an assignment, the object's UTF-16 name for an audit, the new
@@ -83,6 +87,8 @@ impl<'a> DriverSecurityRequest<'a> {
             }
         }
         let [options, flags, guid @ ..] = assignment;
+        let subject = self.subject.as_chunks::<4>().0;
+        let subject = |index: usize| u32::from_le_bytes(subject[index]);
         Some([
             operation,
             u32::from(self.mode == ProcessorMode::UserMode),
@@ -100,6 +106,14 @@ impl<'a> DriverSecurityRequest<'a> {
             guid[1],
             guid[2],
             guid[3],
+            subject(0),
+            subject(1),
+            subject(2),
+            subject(3),
+            subject(4),
+            subject(5),
+            subject(6),
+            subject(7),
         ])
     }
 
@@ -165,6 +179,7 @@ impl<'a> DriverSecurityRequest<'a> {
                 generic_execute: word(6),
                 generic_all: word(7),
             },
+            subject: header[SUBJECT_AT..].try_into().unwrap(),
             object: present(object),
             creator: present(creator),
         })

@@ -1,6 +1,9 @@
 use super::*;
 use crate::FILE_GENERIC_MAPPING;
 
+/// Every byte differs, so a shifted or swapped word shows.
+const SUBJECT: [u8; 32] = *b"0123456789abcdefghijklmnopqrstuv";
+
 fn check<'a>(object: Option<&'a [u8]>) -> DriverSecurityRequest<'a> {
     DriverSecurityRequest {
         operation: DriverSecurityOperation::AccessCheck,
@@ -8,6 +11,7 @@ fn check<'a>(object: Option<&'a [u8]>) -> DriverSecurityRequest<'a> {
         desired_access: 0x12_0089,
         previously_granted: 4,
         mapping: FILE_GENERIC_MAPPING,
+        subject: SUBJECT,
         object,
         creator: None,
     }
@@ -15,7 +19,7 @@ fn check<'a>(object: Option<&'a [u8]>) -> DriverSecurityRequest<'a> {
 
 #[test]
 fn a_request_survives_the_page_with_every_field() {
-    let mut page = [0xa5u8; 128];
+    let mut page = [0xa5u8; 160];
     for (operation, mode, object, creator) in [
         (DriverSecurityOperation::AccessCheck, ProcessorMode::UserMode, Some(&[1u8, 2, 3][..]), None),
         (DriverSecurityOperation::AccessCheck, ProcessorMode::KernelMode, None, None),
@@ -66,6 +70,7 @@ fn a_request_survives_the_page_with_every_field() {
             (operation, mode, object, creator)
         );
         assert_eq!((read.desired_access, read.previously_granted), (0x12_0089, 4));
+        assert_eq!(read.subject, SUBJECT);
         assert_eq!(read.mapping.generic_all, FILE_GENERIC_MAPPING.generic_all);
         assert_eq!(read.mapping.generic_execute, FILE_GENERIC_MAPPING.generic_execute);
     }
@@ -73,7 +78,7 @@ fn a_request_survives_the_page_with_every_field() {
 
 #[test]
 fn a_malformed_or_oversized_request_is_refused() {
-    let mut page = [0u8; 96];
+    let mut page = [0u8; 128];
     assert!(check(Some(&[0; 33])).encode(&mut page).is_none());
     assert!(check(Some(&[])).encode(&mut page).is_none());
     let creator_on_check = DriverSecurityRequest { creator: Some(&[1]), ..check(None) };
@@ -115,8 +120,8 @@ fn setting_a_device_needs_the_new_descriptor() {
         operation: DriverSecurityOperation::SetDevice,
         ..check(None)
     };
-    assert_eq!(request.encode(&mut [0; 128]), None);
-    let mut page = [0; 128];
+    assert_eq!(request.encode(&mut [0; 160]), None);
+    let mut page = [0; 160];
     let length = DriverSecurityRequest { creator: Some(&[1]), ..request }.encode(&mut page).unwrap();
     page[36] = 0;
     assert!(DriverSecurityRequest::decode(&page[..length - 1]).is_none());
