@@ -7,7 +7,7 @@
 use super::*;
 use nt_hosted_runtime::{
     DxgChildRelationsLayout, DxgEntryAuthority, DxgInitializationData, DxgPdoAliasAuthority,
-    DxgDriverCapsLayout, DxgFixedQueryLayout, DxgQueryAdapterInfoPrefix,
+    DxgDriverCapsLayout, DxgQueryAdapterInfoPrefix,
     DxgSegmentQueryLayout,
     DxgStartInterface,
     DxgRegistrationKey, DxgSourceDriverObject,
@@ -940,7 +940,8 @@ pub(super) unsafe fn service_query_adapter_info_callback(
     let stack_exec = |address, bytes| {
         output_guard::provider_stack_exec(record.provider_instance, provider_inst, address, bytes)
     };
-    let query_exec = stack_exec(query_address, 0x28).ok_or(STATUS_INVALID_PARAMETER)?;
+    let query_bytes = nt_hosted_runtime::dxg_query_adapter_info_bytes(record.callback_version);
+    let query_exec = stack_exec(query_address, query_bytes).ok_or(STATUS_INVALID_PARAMETER)?;
     let bytes = core::slice::from_raw_parts(query_exec as *const u8, 0x28);
     print_str(b"[dxg-query] kind=");
     print_u64(read_unaligned(bytes.as_ptr() as *const u32) as u64);
@@ -958,7 +959,8 @@ pub(super) unsafe fn service_query_adapter_info_callback(
     let (input_address, input_len) = prefix.input();
     let (output_address, output_len) = prefix.output();
     let input_exec = if input_len != 0 {
-        stack_exec(input_address, input_len as u64).ok_or(STATUS_INVALID_PARAMETER)?
+        hosted_driver_component_object_exec_va(record.provider_instance, provider_inst,
+            input_address, input_len as u64).ok_or(STATUS_INVALID_PARAMETER)?
     } else { 0 };
     let output_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
         record.provider_domain, output_address, output_len as u64)?;
@@ -973,11 +975,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
                 .ok_or(STATUS_NOT_SUPPORTED)?;
             (0, 0)
         }
-        13 | 14 => {
-            DxgFixedQueryLayout::parse(prefix, marshal_window.capacity)
-                .ok_or(STATUS_NOT_SUPPORTED)?;
-            (0, 0)
-        }
+        kind if nt_hosted_runtime::dxg_query_is_flat(kind) => (0, 0),
         _ => DxgSegmentQueryLayout::parse(prefix, output_bytes,
             marshal_window.capacity).ok_or(STATUS_NOT_SUPPORTED)?.descriptors(),
     };
@@ -985,7 +983,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
         output_address, output_len as u64, nested_address, nested_len) {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let input_offset = 0x28u64;
+    let input_offset = query_bytes;
     let output_offset = provider_marshal_align8(input_offset + input_len as u64)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let nested_offset = provider_marshal_align8(output_offset + output_len as u64)
@@ -996,7 +994,7 @@ pub(super) unsafe fn service_query_adapter_info_callback(
         Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
             record.provider_domain, nested_address, nested_len)?)
     } else { None };
-    copy_bytes(marshal_window.exec_base, query_exec, 0x28);
+    copy_bytes(marshal_window.exec_base, query_exec, query_bytes);
     if input_len != 0 {
         copy_bytes(marshal_window.exec_base + input_offset, input_exec,
             input_len as u64);

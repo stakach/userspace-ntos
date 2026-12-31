@@ -1099,39 +1099,23 @@ pub struct DxgSegmentQueryLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DxgDriverCapsLayout { output_bytes: u64 }
 
-/// The two WDDM 2.0 GPU MMU queries have only fixed POD input and output.
-/// Their output must never be interpreted as a nested segment descriptor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DxgFixedQueryLayout {
-    input_bytes: u64,
-    output_bytes: u64,
+/// Questions whose input and output hold no pointers. They pass through as plain bytes, and the
+/// miniport judges their lengths: those grow with the WDDM version.
+pub const fn dxg_query_is_flat(kind: u32) -> bool {
+    matches!(kind,
+        // UMDRIVERPRIVATE, NUMPOWERCOMPONENTS, POWERCOMPONENTINFO
+        0 | 6 | 7
+        // GPUMMUCAPS, PAGETABLELEVELDESC, PHYSICALADAPTERCAPS
+        | 13 | 14 | 15
+        // NODEPERFDATA, ADAPTERPERFDATA, ADAPTERPERFDATA_CAPS, GPUVERSION
+        | 24 | 25 | 26 | 27)
 }
 
-impl DxgFixedQueryLayout {
-    pub const fn parse(prefix: DxgQueryAdapterInfoPrefix,
-        marshal_capacity: u64) -> Option<Self>
-    {
-        let (input_bytes, output_bytes) = match prefix.kind {
-            // DXGK_QUERYGPUMMUCAPSIN -> DXGK_GPUMMUCAPS.
-            13 => (4, 0x18),
-            // DXGK_QUERYPAGETABLELEVELDESCIN -> DXGK_PAGE_TABLE_LEVEL_DESC.
-            14 => (4, 0x14),
-            _ => return None,
-        };
-        if prefix.input.1 as u64 != input_bytes
-            || prefix.output.1 as u64 != output_bytes
-            || prefix.input.0 == 0 || prefix.output.0 == 0
-            || input_bytes > marshal_capacity || output_bytes > marshal_capacity
-            || prefix.input.0.checked_add(input_bytes).is_none()
-            || prefix.output.0.checked_add(output_bytes).is_none()
-        {
-            return None;
-        }
-        Some(Self { input_bytes, output_bytes })
-    }
-
-    pub const fn input_bytes(self) -> u64 { self.input_bytes }
-    pub const fn output_bytes(self) -> u64 { self.output_bytes }
+/// How much of `DXGKARG_QUERYADAPTERINFO` a miniport of this version reads. WDDM 2.4 appended
+/// `hKmdProcessHandle`.
+pub const fn dxg_query_adapter_info_bytes(version: u32) -> u64 {
+    const WDDM_2_4: u32 = 0x9006;
+    if version >= WDDM_2_4 { 0x30 } else { 0x28 }
 }
 
 #[cfg(test)]

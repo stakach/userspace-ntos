@@ -1,6 +1,9 @@
-//! Pinned LiberNT WDDM 2.0 fixed POD QueryAdapterInfo contracts.
+//! QueryAdapterInfo questions whose input and output hold no pointers.
 
-use super::{dxg_query_restores_nested_pointer, DxgFixedQueryLayout, DxgQueryAdapterInfoPrefix};
+use super::{
+    dxg_query_adapter_info_bytes, dxg_query_is_flat, dxg_query_restores_nested_pointer,
+    DxgQueryAdapterInfoPrefix,
+};
 
 fn prefix(
     kind: u32,
@@ -19,38 +22,43 @@ fn prefix(
     DxgQueryAdapterInfoPrefix::parse(&wire, capacity)
 }
 
-#[test]
-fn gpu_mmu_caps_and_level_descriptor_use_exact_fixed_pod_extents() {
-    // DXGKQAITYPE_GPUMMUCAPS: QUERYGPUMMUCAPSIN (4) -> GPUMMUCAPS (0x18).
-    // DXGKQAITYPE_PAGETABLELEVELDESC: QUERY...IN (4) -> LEVEL_DESC (0x14).
-    for (kind, output_bytes) in [(13, 0x18), (14, 0x14)] {
-        let request = prefix(kind, 0x1000, 4, 0x2000, output_bytes, 0x100).unwrap();
-        let layout = DxgFixedQueryLayout::parse(request, 0x100)
-            .expect("released SoftGpu fixed query must be admitted");
-        assert_eq!(layout.input_bytes(), 4);
-        assert_eq!(layout.output_bytes(), output_bytes as u64);
-        assert!(!dxg_query_restores_nested_pointer(kind),
-            "fixed POD output has no descriptor pointer to rewrite");
+/// UMDRIVERPRIVATE, NUMPOWERCOMPONENTS, POWERCOMPONENTINFO, GPUMMUCAPS, PAGETABLELEVELDESC,
+/// PHYSICALADAPTERCAPS, NODEPERFDATA, ADAPTERPERFDATA, ADAPTERPERFDATA_CAPS, GPUVERSION.
+const FLAT: [u32; 10] = [0, 6, 7, 13, 14, 15, 24, 25, 26, 27];
 
-        for short in 0..4 {
-            let request = prefix(kind, 0x1000, short, 0x2000, output_bytes, 0x100).unwrap();
-            assert!(DxgFixedQueryLayout::parse(request, 0x100).is_none());
-        }
-        let request = prefix(kind, 0x1000, 4, 0x2000, output_bytes - 1, 0x100).unwrap();
-        assert!(DxgFixedQueryLayout::parse(request, 0x100).is_none());
-        let request = prefix(kind, 0x1000, 4, 0x2000, output_bytes + 1, 0x100).unwrap();
-        assert!(DxgFixedQueryLayout::parse(request, 0x100).is_none());
+#[test]
+fn a_question_without_pointers_is_the_miniports_to_answer() {
+    for kind in FLAT {
+        assert!(dxg_query_is_flat(kind), "kind {kind}");
+        assert!(!dxg_query_restores_nested_pointer(kind),
+            "flat output has no descriptor pointer to rewrite");
+    }
+}
+
+/// Driver caps and the segment questions have layouts of their own; SEGMENTMEMORYSTATE and
+/// UEFIFRAMEBUFFERRANGES carry a pointer in their input.
+#[test]
+fn a_question_with_pointers_or_of_unknown_shape_is_not_flat() {
+    for kind in (0..64).filter(|kind| !FLAT.contains(kind)) {
+        assert!(!dxg_query_is_flat(kind), "kind {kind}");
     }
 }
 
 #[test]
-fn fixed_query_refuses_unowned_or_unsupported_shapes_before_callback() {
-    for kind in [0, 1, 2, 5, 11, 12, 15] {
-        let request = prefix(kind, 0x1000, 4, 0x2000, 0x18, 0x100).unwrap();
-        assert!(DxgFixedQueryLayout::parse(request, 0x100).is_none());
-    }
+fn regions_outside_the_window_are_refused_before_the_callback() {
     assert!(prefix(13, 0, 4, 0x2000, 0x18, 0x100).is_none());
     assert!(prefix(13, 0x1000, 4, 0, 0x18, 0x100).is_none());
     assert!(prefix(13, 0x1000, 4, 0x2000, 0x18, 0x17).is_none());
     assert!(prefix(13, u64::MAX - 1, 4, 0x2000, 0x18, 0x100).is_none());
+    assert!(prefix(6, 0, 0, 0x2000, 4, 0x100).is_some(), "a question may have no input");
+}
+
+/// `hKmdProcessHandle` at 0x28 came with WDDM 2.4 (0x9006). A miniport that reads it must not
+/// find the query's input there.
+#[test]
+fn the_question_is_as_long_as_the_miniports_version_reads_it() {
+    for (version, bytes) in [(0x5022, 0x28), (0x5023, 0x28), (0x8001, 0x28), (0x9005, 0x28),
+        (0x9006, 0x30), (0x11007, 0x30)] {
+        assert_eq!(dxg_query_adapter_info_bytes(version), bytes, "version {version:#x}");
+    }
 }

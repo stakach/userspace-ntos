@@ -10,8 +10,8 @@ fn fixed_gpu_mmu_queries_reach_the_owned_callback_and_guarded_copyout() {
         .expect("QueryAdapterInfo callback boundary") + start;
     let body = &BRIDGE[start..end];
 
-    let fixed = body.find("DxgFixedQueryLayout::parse(")
-        .expect("kind 13/14 fixed POD admission before provider entry");
+    let fixed = body.find("dxg_query_is_flat(")
+        .expect("admission of a flat question before provider entry");
     let guard = body.find("DxgQueryOutputGuard::capture(")
         .expect("exact output allocation guard");
     let enter = body.find("dispatch_dependent_provider_callback(")
@@ -22,6 +22,10 @@ fn fixed_gpu_mmu_queries_reach_the_owned_callback_and_guarded_copyout() {
     assert!(body.contains("dxg_query_output_regions_disjoint("));
     assert!(body.contains("dxg_query_restores_nested_pointer(prefix.kind())"),
         "fixed POD output must bypass segment pointer restoration");
+    assert!(body.contains("let query_bytes = nt_hosted_runtime::dxg_query_adapter_info_bytes("));
+    assert!(body.contains("let input_offset = query_bytes;"),
+        "the input must not lie inside the question");
+    assert!(body.contains("copy_bytes(marshal_window.exec_base, query_exec, query_bytes);"));
     assert!(!body.contains("return Ok(STATUS_SUCCESS)"),
         "GPU MMU capabilities must come from the released provider");
 }
