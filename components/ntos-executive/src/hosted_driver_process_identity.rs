@@ -17,6 +17,8 @@ pub(super) const QUERY_IS_THREAD_TERMINATING: u64 = 7;
 pub(super) const QUERY_PROCESS_SESSION_ID: u64 = 8;
 const QUERY_PROCESS_CREATE_TIME: u64 = 9;
 pub(super) const QUERY_PROCESS_INHERITED_FROM: u64 = 10;
+/// The request and the answer are on the argument page.
+pub(super) const QUERY_INFORMATION: u64 = 11;
 const STATUS_UNSUPPORTED_OBJECT: i32 = STATUS_NOT_SUPPORTED;
 
 #[derive(Clone, Copy)]
@@ -28,7 +30,7 @@ struct ProcessLease {
 
 static mut PROCESS_LEASES: Vec<ProcessLease> = Vec::new();
 
-fn request(op: u64, value: u64) -> (i32, u64) {
+pub(super) fn request(op: u64, value: u64) -> (i32, u64) {
     unsafe {
         let (words, raw, result, unused0, unused1) =
             call_on4_raw((LABEL << 12) | 4, op, value, 0, 0);
@@ -332,6 +334,9 @@ pub(crate) fn service(
                 Ok(parent) => (STATUS_SUCCESS, parent),
                 Err(status) => (status as i32, 0),
             },
+            QUERY_INFORMATION if value == 0 => {
+                (hosted_zw_query_process::service(ch, inst, caller), 0)
+            }
             _ => (STATUS_INVALID_PARAMETER, 0),
         }
     }

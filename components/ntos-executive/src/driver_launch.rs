@@ -179,6 +179,10 @@ pub(crate) use hosted_mmio_broker::service_hosted_driver_mmio_request;
 pub(crate) mod hosted_component_mmio_fault;
 #[path = "hosted_exception_images.rs"]
 mod hosted_exception_images;
+#[path = "hosted_zw_notify_change_key.rs"]
+pub(crate) mod hosted_zw_notify_change_key;
+#[path = "hosted_zw_query_process.rs"]
+mod hosted_zw_query_process;
 #[path = "hosted_zw_load_driver.rs"]
 pub(crate) mod hosted_zw_load_driver;
 #[path = "hosted_zw_enumerate_value_key.rs"]
@@ -10196,19 +10200,36 @@ unsafe fn enqueue_hosted_work_item(
     arg0: u64,
     arg1: u64,
 ) -> bool {
+    if !publish_work_item(FSD_SHARED_VADDR, kind, work_item, routine, arg0, arg1) {
+        return false;
+    }
+    hosted_work_item_workers::queued();
+    true
+}
+
+/// Put an item into a driver's ring. The driver has the ring at `FSD_SHARED_VADDR`; root sees it
+/// in the shared window of the instance.
+unsafe fn publish_work_item(
+    shared: u64,
+    kind: u64,
+    work_item: u64,
+    routine: u64,
+    arg0: u64,
+    arg1: u64,
+) -> bool {
     if routine == 0 {
         return false;
     }
-    let admission = hosted_work_queue_admission(FSD_SHARED_VADDR);
+    let admission = hosted_work_queue_admission(shared);
     let reservation = match admission.reserve() {
         Ok(reservation) => reservation,
         Err(_) => {
-            (&*((FSD_SHARED_VADDR + SH_WORK_QUEUE_DROPS) as *const AtomicU64))
+            (&*((shared + SH_WORK_QUEUE_DROPS) as *const AtomicU64))
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         }
     };
-    let slot = hosted_work_queue_slot(FSD_SHARED_VADDR, reservation.sequence());
+    let slot = hosted_work_queue_slot(shared, reservation.sequence());
     write_volatile((slot + SH_WORK_QUEUE_ENTRY_KIND) as *mut u64, kind);
     write_volatile(
         (slot + SH_WORK_QUEUE_ENTRY_WORK_ITEM) as *mut u64,
@@ -10220,11 +10241,10 @@ unsafe fn enqueue_hosted_work_item(
     if admission.publish(reservation).is_err() {
         // The claimed reservation may have had an uncertain native effect. Keep its
         // slot fenced and report the provider failure without replaying its payload.
-        (&*((FSD_SHARED_VADDR + SH_WORK_QUEUE_DROPS) as *const AtomicU64))
+        (&*((shared + SH_WORK_QUEUE_DROPS) as *const AtomicU64))
             .fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    hosted_work_item_workers::queued();
     true
 }
 
@@ -38535,6 +38555,8 @@ fn register_fsd_trampolines() -> bool {
         "ZwQueryValueKey",
         s_zw_query_value_key as *const () as usize as u64,
     );
+    hosted_zw_notify_change_key::bind(reg);
+    hosted_zw_query_process::bind(reg);
     reg.bind("ZwQueryKey", hosted_zw_key_information::s_zw_query_key as *const () as usize as u64);
     reg.bind(
         "ZwSetValueKey",
@@ -73743,6 +73765,12 @@ fn service_hosted_driver_registry_sync(
                     Ok(()) => (STATUS_SUCCESS, 0, 0),
                     Err(status) => (status, 0, 0),
                 }
+            }
+            HOSTED_REGISTRY_OP_NOTIFY_CHANGE => {
+                let status = hosted_zw_notify_change_key::service(
+                    (_instance, inst), caller, arg, a1, a2, a3,
+                );
+                (status, 0, 0)
             }
             HOSTED_REGISTRY_OP_DELETE_KEY => {
                 let slot = match driver_registry_handle_slot(caller, a1, crate::DELETE_ACCESS) {

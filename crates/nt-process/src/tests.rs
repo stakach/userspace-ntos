@@ -4649,3 +4649,19 @@ fn initialized_child_wait_refs_pin_pre_spawn_lifetime_until_unentered_rollback()
     assert!(pm.abort_process_creation(child).is_some(),
         "proven-unentered cleanup must release both exact wait references");
 }
+
+#[test]
+fn basic_information_has_the_x64_layout() {
+    let basic = ProcessBasicInformation {
+        exit_status: 0x103,
+        peb_base_address: 0x7ff0_0000_1000,
+        affinity_mask: 0xf,
+        base_priority: -2,
+        unique_process_id: 936,
+        inherited_from_unique_process_id: 372,
+    };
+    let bytes = basic.encode();
+    let words: Vec<u64> =
+        bytes.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect();
+    assert_eq!(words, [0x103, 0x7ff0_0000_1000, 0xf, 0xffff_fffe, 936, 372]);
+}

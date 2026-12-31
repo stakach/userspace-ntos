@@ -15583,16 +15583,7 @@ impl ExecNtHandler {
         let length = match information_class {
             0 => {
                 let basic = self.pm.query_process_basic(caller_pid, handle)?;
-                put_u32(&mut output, 0, basic.exit_status);
-                put_u64(&mut output, 8, basic.peb_base_address);
-                put_u64(&mut output, 0x10, basic.affinity_mask);
-                put_i32(&mut output, 0x18, basic.base_priority);
-                put_u64(&mut output, 0x20, basic.unique_process_id as u64);
-                put_u64(
-                    &mut output,
-                    0x28,
-                    basic.inherited_from_unique_process_id as u64,
-                );
+                output[..0x30].copy_from_slice(&basic.encode());
                 0x30
             }
             1 => {

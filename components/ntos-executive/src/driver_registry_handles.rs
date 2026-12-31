@@ -427,10 +427,15 @@ pub(crate) unsafe fn close_driver_registry_handle(
     caller: NativeHandleCaller,
     value: u64,
 ) -> Result<(), nt_process::native_handle::NativePsCloseError> {
+    let body = hosted_zw_notify_change_key::key_body(caller, value);
     let retired = crate::with_provider_process_manager(|pm| {
         Ok(pm.close_native_registry_key_handle(caller, value))
     })
     .map_err(nt_process::native_handle::NativePsCloseError::Status)??;
+    // The requests of this open of the key end with it.
+    if let (Some((owner, handle)), Ok(handler)) = (body, driver_registry_live_handler()) {
+        handler.registry_notify_handle_closed(owner, handle);
+    }
     driver_registry_value_transfers::close(caller, value)
         .expect("closed canonical table scope remains admitted");
     release_target(retired);

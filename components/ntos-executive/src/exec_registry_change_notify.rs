@@ -4,11 +4,14 @@
 //! completions (NT `ntos/config/ntapi.c` `NtNotifyChangeMultipleKeys`, `cmnotify.c`).
 
 use super::*;
+use crate::driver_launch::hosted_zw_notify_change_key::DriverKeyWatcher;
 use nt_config_notify::{ArmError, Armed, ChangeNotifier, Completion, KeyBody, PostId};
 
 const KEY_NOTIFY: u32 = 0x0010;
 const STATUS_KEY_DELETED: u32 = 0xC000_017C;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
+/// The thread of a request that outlives the thread that made it.
+const NO_THREAD: u64 = 0;
 /// Completions traced per boot; watchers re-arm for the life of the system.
 const TRACE_LIMIT: u32 = 96;
 
@@ -20,6 +23,8 @@ enum Surface {
         apc_routine: u64,
         apc_context: u64,
     },
+    /// `PostAsyncKernel`: a driver's work item. No thread owns the request.
+    Driver(DriverKeyWatcher),
     /// `PostSynchronous`: the caller is parked until the status is known.
     Synchronous,
 }
@@ -178,6 +183,36 @@ impl ExecNtHandler {
                 self.release_registry_notify_request(request);
                 STATUS_INSUFFICIENT_RESOURCES
             }
+        }
+    }
+
+    /// The driver's half of `NtNotifyChangeKey`: `body` is an open of the key at `path` that the
+    /// caller has checked.
+    pub(crate) unsafe fn watch_key_for_driver(
+        &mut self,
+        (owner, handle): (nt_process::ProcessId, u64),
+        path: &str,
+        filter: u32,
+        watch_tree: bool,
+        watcher: DriverKeyWatcher,
+    ) -> u32 {
+        let request =
+            RegistryNotifyRequest { pi: 0, pid: owner, iosb: 0, surface: Surface::Driver(watcher) };
+        let armed = {
+            let _durable = allocator::enter_durable();
+            self.registry_change_notifications.notifier.arm(
+                KeyBody { process: u64::from(owner), handle }, path, filter, watch_tree,
+                NO_THREAD, request,
+            )
+        };
+        match armed {
+            Ok(Armed::Pending(_)) => STATUS_PENDING,
+            Ok(Armed::Posted(completion)) => {
+                self.deliver_registry_notifications(alloc::vec![completion]);
+                0
+            }
+            Err(ArmError::InvalidFilter(_)) => STATUS_INVALID_PARAMETER,
+            Err(ArmError::InsufficientResources(_)) => STATUS_INSUFFICIENT_RESOURCES,
         }
     }
 
@@ -360,6 +395,7 @@ impl ExecNtHandler {
             self.trace_registry_notify_completion(&completion, thread_live);
             let Completion { post, thread, status, request, .. } = completion;
             match request.surface {
+                Surface::Driver(watcher) => watcher.deliver(status),
                 Surface::Synchronous => {
                     if !thread_live {
                         // Its parked row finds the caller gone on its next turn.
@@ -421,10 +457,12 @@ impl ExecNtHandler {
         print_hex(completion.status);
         print_str(match completion.request.surface {
             Surface::Synchronous => b" sync",
+            Surface::Driver(_) => b" driver",
             Surface::Asynchronous { event: Some(_), .. } => b" event",
             Surface::Asynchronous { .. } => b" async",
         });
-        print_str(if thread_live { b"\n" } else { b" owner-gone\n" });
+        let owned = matches!(completion.request.surface, Surface::Driver(_));
+        print_str(if thread_live || owned { b"\n" } else { b" owner-gone\n" });
     }
 
     /// The status of a parked synchronous request, once.

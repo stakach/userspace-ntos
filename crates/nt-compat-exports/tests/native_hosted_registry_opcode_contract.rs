@@ -10,6 +10,8 @@ const KEY_INFORMATION: &str =
     include_str!("../../../components/ntos-executive/src/hosted_zw_key_information.rs");
 const ENUMERATE_VALUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_zw_enumerate_value_key.rs");
+const NOTIFY_CHANGE: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_zw_notify_change_key.rs");
 const DEFERRED_VALUE: &str =
     include_str!("../../../components/ntos-executive/src/driver_registry_deferred_value.rs");
 
@@ -34,10 +36,10 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
             panic!("hosted registry operation {number} is shared by {previous} and {name}");
         }
     }
-    assert_eq!(by_number.len(), 20, "all hosted registry operations must be covered");
+    assert_eq!(by_number.len(), 21, "all hosted registry operations must be covered");
     for name in by_number.values() {
         assert!(
-            [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE]
+            [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE, NOTIFY_CHANGE]
                 .iter()
                 .any(|source| source.contains(*name)),
             "{name} must be routed by the broker or used by a caller"
@@ -53,10 +55,12 @@ fn hosted_registry_broker_operations_have_distinct_numbers() {
         ("HOSTED_REGISTRY_OP_OPEN_INTERFACE_KEY", BROKER),
         ("HOSTED_REGISTRY_OP_DELETE_KEY", BROKER),
         ("HOSTED_REGISTRY_OP_DELETE_KEY", DEFERRED_VALUE),
+        ("HOSTED_REGISTRY_OP_NOTIFY_CHANGE", BROKER),
+        ("HOSTED_REGISTRY_OP_NOTIFY_CHANGE", NOTIFY_CHANGE),
     ] {
         assert!(source.contains(name), "{name} must reach its caller or broker branch");
     }
-    for source in [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE] {
+    for source in [BROKER, KEY_INFORMATION, ENUMERATE_VALUE, DEFERRED_VALUE, NOTIFY_CHANGE] {
         assert!(!source.lines().any(|line| line.contains("const HOSTED_REGISTRY_OP_")),
             "hosted registry operation numbers must be allocated in one module");
     }

@@ -485,6 +485,20 @@ pub struct ProcessBasicInformation {
     pub inherited_from_unique_process_id: ProcessId,
 }
 
+impl ProcessBasicInformation {
+    /// The x64 `PROCESS_BASIC_INFORMATION`.
+    pub fn encode(&self) -> [u8; 0x30] {
+        let mut bytes = [0; 0x30];
+        bytes[..4].copy_from_slice(&self.exit_status.to_le_bytes());
+        bytes[0x08..0x10].copy_from_slice(&self.peb_base_address.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&self.affinity_mask.to_le_bytes());
+        bytes[0x18..0x1C].copy_from_slice(&self.base_priority.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&u64::from(self.unique_process_id).to_le_bytes());
+        bytes[0x28..].copy_from_slice(&u64::from(self.inherited_from_unique_process_id).to_le_bytes());
+        bytes
+    }
+}
+
 /// Canonical process state exposed to kernel-mode providers that hold an `EPROCESS` pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelProcessState {
