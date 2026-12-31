@@ -3100,6 +3100,12 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
             let parameters = core::ptr::read_unaligned((peb + 0x20) as *const u64);
             if parameters != 0 {
                 crate::exports::rtl_normalize_process_params(parameters as *mut core::ffi::c_void);
+                // A process created outside its parent's console group starts its own.
+                let parameters =
+                    &mut *(parameters as *mut nt_ntdll_layout::RtlUserProcessParameters);
+                if parameters.process_group_id == 0 {
+                    parameters.process_group_id = (*current_teb()).client_id.unique_process as u32;
+                }
             }
         }
     }
@@ -10978,7 +10984,9 @@ pub unsafe fn rtl_set_environment_variable(
         if !environment.is_null() {
             core::ptr::write(environment, dst as u64);
         } else if peb_params != 0 {
-            core::ptr::write((peb_params + 0x80) as *mut u64, dst as u64);
+            let parameters = peb_params as *mut nt_ntdll_layout::RtlUserProcessParameters;
+            (*parameters).environment = dst as u64;
+            (*parameters).environment_size = bytes as u64;
         }
     }
     STATUS_SUCCESS_U as u32
@@ -11877,7 +11885,8 @@ pub unsafe fn rtl_create_process_parameters(
     runtime_data: *const u8,
 ) -> u32 {
     use nt_ntdll::rtl::process_params::{
-        create_process_parameters, denormalize, set_environment_pointer, ParamString, ParamsInput,
+        create_process_parameters, denormalize, environment_units, set_environment, ParamString,
+        ParamsInput,
     };
     if process_parameters.is_null() || image_path.is_null() {
         return 0xC000_000D; // STATUS_INVALID_PARAMETER
@@ -11935,7 +11944,7 @@ pub unsafe fn rtl_create_process_parameters(
         core::ptr::null()
     };
     // SAFETY: env_ptr NULL or a valid double-NUL UTF-16 block.
-    let env_units = unsafe { read_env_units(env_ptr) };
+    let env_units = unsafe { environment_units(env_ptr) }.to_vec();
 
     // --- The optional strings: NULL → EmptyString (or NullString for RuntimeData). ---
     // SAFETY: each NULL or a valid UNICODE_STRING.
@@ -11994,40 +12003,14 @@ pub unsafe fn rtl_create_process_parameters(
         // itself. `RtlCreateUserProcess` has the same requirement: it reads this live source pointer
         // before copying the block into the new process. Normalize/denormalize leave Environment
         // untouched, so record the source VA here instead of the private tail-copy VA.
-        set_environment_pointer(core::slice::from_raw_parts_mut(dst, total), env_ptr as u64);
+        set_environment(
+            core::slice::from_raw_parts_mut(dst, total),
+            env_ptr as u64,
+            built.environment_size,
+        );
         core::ptr::write(process_parameters, dst as u64);
     }
     0 // STATUS_SUCCESS
-}
-
-/// Measure a double-NUL UTF-16 environment block and return an owned copy INCLUDING the terminating
-/// double-NUL (so the pure builder copies it verbatim). Empty (NULL) → empty vec.
-///
-/// # Safety
-/// `env_ptr` NULL or a valid double-NUL UTF-16 block.
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_env_units(env_ptr: *const u16) -> alloc::vec::Vec<u16> {
-    if env_ptr.is_null() {
-        return alloc::vec::Vec::new();
-    }
-    let mut n = 0usize;
-    // SAFETY: measure to the double-NUL, including BOTH terminating NULs.
-    unsafe {
-        loop {
-            let a = *env_ptr.add(n);
-            let b = *env_ptr.add(n + 1);
-            if a == 0 && b == 0 {
-                n += 2; // include the terminating double-NUL
-                break;
-            }
-            n += 1;
-            if n > 0x8000 {
-                n += 2;
-                break;
-            }
-        }
-        core::slice::from_raw_parts(env_ptr, n).to_vec()
-    }
 }
 
 // =================================================================================================
@@ -12426,7 +12409,7 @@ unsafe fn rtlp_init_environment(
     // Environment: measure + allocate in the child + write + rebase the params' Environment pointer.
     if !env_ptr.is_null() {
         // SAFETY: env_ptr is a double-NUL block.
-        let env_units = unsafe { read_env_units(env_ptr) };
+        let env_units = unsafe { nt_ntdll::rtl::process_params::environment_units(env_ptr) };
         let env_bytes = env_units.len() * 2;
         if env_bytes != 0 {
             // SAFETY: allocate in the child.
@@ -12452,7 +12435,12 @@ unsafe fn rtlp_init_environment(
             }
             // ProcessParameters->Environment = base (in OUR copy, which we write below).
             // SAFETY: params + 0x80 is the Environment pointer.
-            unsafe { core::ptr::write_unaligned(params.add(0x80) as *mut u64, base) };
+            unsafe {
+                let parameters = params as *mut nt_ntdll_layout::RtlUserProcessParameters;
+                core::ptr::addr_of_mut!((*parameters).environment).write_unaligned(base);
+                core::ptr::addr_of_mut!((*parameters).environment_size)
+                    .write_unaligned(env_bytes as u64);
+            };
         }
     }
 

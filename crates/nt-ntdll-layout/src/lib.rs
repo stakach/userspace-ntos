@@ -271,6 +271,48 @@ pub struct RtlUserProcessParameters {
     pub shell_info: UnicodeString,
     /// `RuntimeData`.
     pub runtime_data: UnicodeString,
+    /// `CurrentDirectories` — the per-drive current directories.
+    pub current_directories: [RtlDriveLetterCurdir; RTL_MAX_DRIVE_LETTERS],
+    /// `EnvironmentSize` — bytes of the `Environment` block, its terminators included.
+    pub environment_size: u64,
+    /// `EnvironmentVersion`.
+    pub environment_version: u64,
+    /// `PackageDependencyData`.
+    pub package_dependency_data: u64,
+    /// `ProcessGroupId` — the console process group; 0 until the process's loader starts a group.
+    pub process_group_id: u32,
+    /// `LoaderThreads`.
+    pub loader_threads: u32,
+    /// `RedirectionDllName`.
+    pub redirection_dll_name: UnicodeString,
+    /// `HeapPartitionName`.
+    pub heap_partition_name: UnicodeString,
+    /// `DefaultThreadpoolCpuSetMasks`.
+    pub default_threadpool_cpu_set_masks: u64,
+    /// `DefaultThreadpoolCpuSetMaskCount`.
+    pub default_threadpool_cpu_set_mask_count: u32,
+    /// `DefaultThreadpoolThreadMaximum`.
+    pub default_threadpool_thread_maximum: u32,
+    /// `HeapMemoryTypeMask`.
+    pub heap_memory_type_mask: u32,
+    _pad2: u32,
+}
+
+/// `RTL_MAX_DRIVE_LETTERS`.
+pub const RTL_MAX_DRIVE_LETTERS: usize = 32;
+
+/// `RTL_DRIVE_LETTER_CURDIR` — one entry of `RTL_USER_PROCESS_PARAMETERS.CurrentDirectories`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct RtlDriveLetterCurdir {
+    /// `Flags`.
+    pub flags: u16,
+    /// `Length`.
+    pub length: u16,
+    /// `TimeStamp`.
+    pub time_stamp: u32,
+    /// `DosPath`.
+    pub dos_path: UnicodeString,
 }
 
 /// `PEB.BeingDebugged` — the third byte of the PEB's leading flags (x64 `PEB+0x02`).
@@ -315,12 +357,43 @@ pub struct Peb {
     pub number_of_processors: u32,
     /// `NtGlobalFlag` (offset 0xBC).
     pub nt_global_flag: u32,
-    _rsvd_c0: [u8; 0x128 - 0xC0],
+    /// `CriticalSectionTimeout` — a relative time, so negative (offset 0xC0).
+    pub critical_section_timeout: i64,
+    /// `HeapSegmentReserve` (offset 0xC8).
+    pub heap_segment_reserve: u64,
+    /// `HeapSegmentCommit` (offset 0xD0).
+    pub heap_segment_commit: u64,
+    /// `HeapDeCommitTotalFreeThreshold` (offset 0xD8).
+    pub heap_decommit_total_free_threshold: u64,
+    /// `HeapDeCommitFreeBlockThreshold` (offset 0xE0).
+    pub heap_decommit_free_block_threshold: u64,
+    /// `NumberOfHeaps` (offset 0xE8).
+    pub number_of_heaps: u32,
+    /// `MaximumNumberOfHeaps` (offset 0xEC).
+    pub maximum_number_of_heaps: u32,
+    /// `ProcessHeaps` (offset 0xF0).
+    pub process_heaps: u64,
+    /// `GdiSharedHandleTable` (offset 0xF8).
+    pub gdi_shared_handle_table: u64,
+    _rsvd_100: [u8; 0x118 - 0x100],
+    /// `OSMajorVersion` (offset 0x118).
+    pub os_major_version: u32,
+    /// `OSMinorVersion` (offset 0x11C).
+    pub os_minor_version: u32,
+    /// `OSBuildNumber` (offset 0x120).
+    pub os_build_number: u16,
+    /// `OSCSDVersion` (offset 0x122).
+    pub os_csd_version: u16,
+    /// `OSPlatformId` (offset 0x124).
+    pub os_platform_id: u32,
     /// The main PE's subsystem, visible to the creator before the first child thread runs.
     pub image_subsystem: u32,
     pub image_subsystem_major_version: u32,
     pub image_subsystem_minor_version: u32,
-    _rsvd_134: [u8; 0x2C0 - 0x134],
+    _rsvd_134: [u8; 4],
+    /// `ActiveProcessAffinityMask` (offset 0x138).
+    pub active_process_affinity_mask: u64,
+    _rsvd_140: [u8; 0x2C0 - 0x140],
     /// `SessionId` (offset 0x2C0).
     pub session_id: u32,
     _rsvd_2c4: [u8; 4],
@@ -446,6 +519,9 @@ pub struct Teb {
     _rsvd_17d8: [u8; 0x17EE - 0x17D8],
     /// `SameTebFlags` (offset 0x17EE); bit 3 is `DbgSkipThreadAttach`.
     pub same_teb_flags: u16,
+    _rsvd_17f0: [u8; 0x180C - 0x17F0],
+    /// `WowTebOffset` (offset 0x180C) — from this TEB to the 32-bit one of a WOW64 thread, else 0.
+    pub wow_teb_offset: i32,
 }
 
 // --- STATIC offset assertions (compile-time; each cites its source) ----------------------------
@@ -476,6 +552,13 @@ const _: () = assert!(offset_of!(Peb, image_base_address) == 0x10);
 const _: () = assert!(offset_of!(Peb, ldr) == 0x18); // C_ASSERT(... Ldr) == 0x18
 const _: () = assert!(offset_of!(Peb, process_parameters) == 0x20);
 const _: () = assert!(offset_of!(Peb, process_heap) == 0x30);
+const _: () = assert!(offset_of!(Peb, critical_section_timeout) == 0xC0);
+const _: () = assert!(offset_of!(Peb, number_of_heaps) == 0xE8);
+const _: () = assert!(offset_of!(Peb, gdi_shared_handle_table) == 0xF8);
+const _: () = assert!(offset_of!(Peb, os_major_version) == 0x118);
+const _: () = assert!(offset_of!(Peb, os_platform_id) == 0x124);
+const _: () = assert!(offset_of!(Peb, active_process_affinity_mask) == 0x138);
+const _: () = assert!(offset_of!(Teb, wow_teb_offset) == 0x180C);
 const _: () = assert!(offset_of!(Peb, fast_peb_lock) == 0x38); // C_ASSERT(... FastPebLock) == 0x038
 const _: () = assert!(offset_of!(Peb, ansi_code_page_data) == 0xA0); // live-RE NLS 1252
 const _: () = assert!(offset_of!(Peb, oem_code_page_data) == 0xA8); // live-RE NLS 437
@@ -561,6 +644,11 @@ const _: () = assert!(offset_of!(RtlUserProcessParameters, image_path_name) == 0
 const _: () = assert!(offset_of!(RtlUserProcessParameters, command_line) == 0x70);
 const _: () = assert!(offset_of!(RtlUserProcessParameters, environment) == 0x80);
 const _: () = assert!(offset_of!(RtlUserProcessParameters, window_title) == 0xB0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, current_directories) == 0xF0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, environment_size) == 0x3F0);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, process_group_id) == 0x408);
+const _: () = assert!(offset_of!(RtlUserProcessParameters, heap_memory_type_mask) == 0x440);
+const _: () = assert!(size_of::<RtlUserProcessParameters>() == 0x448);
 
 /// `RTL_USER_PROC_PARAMS_NORMALIZED` — the `Flags` bit set once process params are normalized
 /// (absolute pointers). ntdll's `RtlNormalizeProcessParams` sets it; the loader keys off it.

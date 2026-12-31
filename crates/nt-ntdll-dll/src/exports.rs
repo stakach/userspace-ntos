@@ -6320,10 +6320,10 @@ pub unsafe extern "system" fn rtl_set_current_environment(
         let previous = if params == 0 {
             core::ptr::null_mut()
         } else {
-            let slot = (params + 0x80) as *mut *mut u16;
-            let previous = core::ptr::read(slot);
-            core::ptr::write(slot, new_environment);
-            previous
+            let units = nt_ntdll::rtl::process_params::environment_units(new_environment);
+            let params = &mut *(params as *mut nt_ntdll_layout::RtlUserProcessParameters);
+            params.environment_size = core::mem::size_of_val(units) as u64;
+            core::mem::replace(&mut params.environment, new_environment as u64) as *mut u16
         };
         rtl_release_peb_lock();
         if !old_environment.is_null() {

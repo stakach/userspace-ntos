@@ -1028,6 +1028,13 @@ name = "nt-wmi"
 version = "0.1.0"
 
 [[package]]
+name = "nt-wow64"
+version = "0.1.0"
+dependencies = [
+ "nt-ntdll-layout",
+]
+
+[[package]]
 name = "ntdll-dll-verify"
 version = "0.1.0"
 dependencies = [
