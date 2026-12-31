@@ -273,6 +273,13 @@ impl BootLaunchController {
                 advanced += 1;
                 continue;
             }
+            // The image is in a driver whose lane is not free: the cursor stays until it is.
+            if unsafe {
+                driver_launch::hosted_joined_service::host_busy(
+                    spec.image_path.as_bytes(), spec.service_name.as_str())
+            } {
+                return advanced;
+            }
             let options = match self.phase {
                 Phase::ProviderSearch | Phase::SystemRemainder => HostedPnpStartOptions::boot_service(),
                 Phase::LiveSystemPnp | Phase::LiveDemandPnp => HostedPnpStartOptions::config_pnp(),
