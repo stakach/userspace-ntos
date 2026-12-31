@@ -216,6 +216,15 @@ fn an_associated_irp_is_the_drivers_own_affair() {
 }
 
 #[test]
+fn only_a_buffered_request_has_a_system_buffer() {
+    assert_eq!(system_buffer_of(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER, 0x3000), 0x3000);
+    // A part of a request: the union holds the whole one.
+    assert_eq!(system_buffer_of(IRP_ASSOCIATED_IRP | IRP_NOCACHE, 0x3000), 0);
+    // The whole one: the union holds the number of parts that are not done.
+    assert_eq!(system_buffer_of(IRP_PAGING_IO | IRP_NOCACHE | IRP_SYNCHRONOUS_PAGING_IO, 1), 0);
+}
+
+#[test]
 fn a_driver_may_name_the_operation_of_its_request() {
     for (major, bit) in [
         (major::IRP_MJ_CREATE, IRP_CREATE_OPERATION),
