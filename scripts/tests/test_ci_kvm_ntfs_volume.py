@@ -4,7 +4,7 @@ import struct
 import unittest
 from pathlib import Path
 
-from scripts.ci_kvm_data_disk import (PARTITION_TYPE, PROOF_FILE, PROOF_FILE_SIZE,
+from scripts.ci_kvm_data_disk import (PARTITION_TYPES, PROOF_FILE, PROOF_FILE_SIZE,
                                       PROOF_TEXT, partition_table, qemu_arguments)
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT
 from scripts.ci_kvm_visual_proof import contains_file_text, contains_listed_file
@@ -16,11 +16,11 @@ COMMAND = f"C:\\Users\\User>{TYPED}"
 
 class NtfsVolumeTests(unittest.TestCase):
     def test_the_table_names_one_partition(self):
-        sector = partition_table(2048, 131072)
+        sector = partition_table(PARTITION_TYPES["ntfs"], 2048, 131072)
         self.assertEqual((len(sector), sector[510:]), (512, b"\x55\xAA"))
         self.assertNotEqual(sector[0x1B8:0x1BC], bytes(4), "NT signs a disk without a signature")
         entry = sector[0x1BE:0x1CE]
-        self.assertEqual(entry[4], PARTITION_TYPE)
+        self.assertEqual(entry[4], PARTITION_TYPES["ntfs"])
         self.assertEqual(struct.unpack_from("<II", entry, 8), (2048, 131072))
         self.assertEqual(sector[0x1CE:0x1FE], bytes(48))
 

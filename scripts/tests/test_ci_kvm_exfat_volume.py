@@ -136,7 +136,7 @@ class ExfatVolumeTests(unittest.TestCase):
         self.assertIn("exfat-volume", options)
         self.assertIn(f"scripts/{SCRIPT.name}", workflow)
         self.assertIn("exfatprogs", workflow)
-        self.assertIn("ntfs-volume|exfat-volume)", workflow)
+        self.assertIn("ntfs-volume|exfat-volume|", workflow)
         self.assertGreater(workflow.index("--check-written native-kvm-data-disk.img"),
                            workflow.rindex('"${data_disk_args[@]}"'))
 

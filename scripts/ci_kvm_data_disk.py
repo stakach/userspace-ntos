@@ -10,17 +10,19 @@ from pathlib import Path
 
 try:
     from .ci_kvm_exfat import Volume
+    from .ci_kvm_fat import FatVolume
     from .ci_kvm_qmp_control import DISC_DRIVE
 except ImportError:
     from ci_kvm_exfat import Volume
+    from ci_kvm_fat import FatVolume
     from ci_kvm_qmp_control import DISC_DRIVE
 
 SECTOR = 512
 PARTITION_START = 2048
 PARTITION_SECTORS = 64 * 1024 * 1024 // SECTOR
 DISK_SIGNATURE = 0x4E54_4653
-# Both NTFS and exFAT.
-PARTITION_TYPE = 0x07
+# NTFS and exFAT share one; FAT32 with LBA has its own.
+PARTITION_TYPES = {"ntfs": 0x07, "exfat": 0x07, "fat": 0x0C}
 PROOF_FILE = "proof.txt"
 PROOF_TEXT = "This line was read from the second disk"
 PROOF_FILE_SIZE = len(PROOF_TEXT) + len("\r\n")
@@ -42,7 +44,7 @@ WRITTEN_TEXT = "This line was written by the guest"
 LONG_FILE = "long.txt"
 LONG_TEXT = "\r\n".join(
     f"This is line {line:03} of the long file".ljust(62, ".") for line in range(1, 33))
-COPIED_FILE = "copied.txt"
+COPIED_FILE = "copied-under-a-long-name.txt"
 # A program the guest runs from the boot disk and then from its own copy on this disk. Its size is
 # a whole number of sectors too.
 PROGRAM_FILE = "hostname.exe"
@@ -55,13 +57,13 @@ PROGRAM_COMMANDS = (
 )
 
 
-def partition_table(start, sectors):
+def partition_table(partition_type, start, sectors):
     """An MBR with a signature and one partition."""
     sector = bytearray(SECTOR)
     struct.pack_into("<I", sector, 0x1B8, DISK_SIGNATURE)
     beyond_chs = bytes((0xFE, 0xFF, 0xFF))
     sector[0x1BE:0x1CE] = struct.pack(
-        "<B3sB3sII", 0, beyond_chs, PARTITION_TYPE, beyond_chs, start, sectors)
+        "<B3sB3sII", 0, beyond_chs, partition_type, beyond_chs, start, sectors)
     sector[0x1FE:0x200] = b"\x55\xAA"
     return bytes(sector)
 
@@ -86,7 +88,15 @@ def format_exfat(volume, proof):
     subprocess.run(["fsck.exfat", "--repair-no", str(volume)], check=True)
 
 
-FORMATS = {"ntfs": format_ntfs, "exfat": format_exfat}
+def format_fat(volume, proof):
+    files = FatVolume(volume)
+    files.format(PARTITION_START)
+    files.add_file(PROOF_FILE, proof)
+    files.add_file(LONG_FILE, f"{LONG_TEXT}\r\n".encode("ascii"))
+    files.check()
+
+
+FORMATS = {"ntfs": format_ntfs, "exfat": format_exfat, "fat": format_fat}
 
 
 def make_disk(path, file_system):
@@ -96,7 +106,8 @@ def make_disk(path, file_system):
             image.truncate(PARTITION_SECTORS * SECTOR)
         FORMATS[file_system](volume, f"{PROOF_TEXT}\r\n".encode("ascii"))
         with path.open("wb") as disk:
-            disk.write(partition_table(PARTITION_START, PARTITION_SECTORS))
+            disk.write(partition_table(
+                PARTITION_TYPES[file_system], PARTITION_START, PARTITION_SECTORS))
             disk.seek(PARTITION_START * SECTOR)
             disk.write(volume.read_bytes())
 
@@ -137,19 +148,28 @@ def check_program(volume):
     print(f"{PROGRAM_FILE} on the data disk printed {expected.strip()!r}")
 
 
-def check_written(path):
-    """Read what the guest wrote to an exFAT disk, with the guest gone."""
-    with path.open("rb") as disk:
-        volume = Volume(disk, PARTITION_START * SECTOR)
-        expected = {PROOF_FILE: PROOF_TEXT, WRITTEN_FILE: WRITTEN_TEXT, LONG_FILE: LONG_TEXT,
-                    COPIED_FILE: LONG_TEXT}
-        for name, text in expected.items():
-            found = volume.read_file(name)
-            difference = describe_difference(found, f"{text}\r\n".encode("ascii"))
-            if difference:
-                raise SystemExit(f"{name} on the data disk {difference}")
-            print(f"{name} on the data disk is complete")
-        check_program(volume)
+def check_files(volume):
+    """Every file the guest read or wrote is there and complete."""
+    expected = {PROOF_FILE: PROOF_TEXT, WRITTEN_FILE: WRITTEN_TEXT, LONG_FILE: LONG_TEXT,
+                COPIED_FILE: LONG_TEXT}
+    for name, text in expected.items():
+        found = volume.read_file(name)
+        difference = describe_difference(found, f"{text}\r\n".encode("ascii"))
+        if difference:
+            raise SystemExit(f"{name} on the data disk {difference}")
+        print(f"{name} on the data disk is complete")
+    check_program(volume)
+
+
+def check_written(path, file_system):
+    """Read what the guest wrote to the disk, with the guest gone."""
+    if file_system == "fat":
+        volume = FatVolume(path, PARTITION_START * SECTOR)
+        check_files(volume)
+        volume.check()
+    else:
+        with path.open("rb") as disk:
+            check_files(Volume(disk, PARTITION_START * SECTOR))
 
 
 def qemu_arguments(path):
@@ -173,7 +193,7 @@ def main():
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.check_written:
-        check_written(args.path)
+        check_written(args.path, args.file_system)
     elif args.file_system == "disc":
         make_disc(args.path, program=args.program)
     elif args.file_system == "second-disc":
