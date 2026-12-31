@@ -87,6 +87,21 @@ unsafe fn write_teb32(
     Ok(())
 }
 
+/// Set the last error that the 32-bit code of a WOW64 thread reads. Other threads have only one.
+pub(crate) unsafe fn set_teb32_last_error(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    thread_id: nt_process::ThreadId,
+    error: u32,
+) -> Result<(), u32> {
+    if ClientEnvironment::of_process(pi).peb32.is_none() {
+        return Ok(());
+    }
+    let teb = handler.pm.thread_teb(thread_id).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let (slot, _) = nt_user_host::win32k_teb::last_error_slots(teb, true);
+    handler.process_memory_write_status(pi, slot, &error.to_le_bytes())
+}
+
 pub(super) unsafe fn service(
     channel: &spawn_hosts::PumpChannel,
     reply_cap: u64,

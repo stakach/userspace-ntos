@@ -142,6 +142,7 @@ pub(crate) mod root_service_gap_census;
 pub(crate) mod inline_file_retirement;
 #[path = "hosted_gui_client_info.rs"]
 mod hosted_gui_client_info;
+pub(crate) use hosted_gui_client_info::set_teb32_last_error;
 #[path = "provider_file_objects.rs"]
 mod provider_file_objects;
 pub(crate) use provider_file_objects::service_win32k_file_object_request;

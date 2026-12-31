@@ -3280,6 +3280,15 @@ pub(super) unsafe fn syscall_win32k_route(
                 WIN32_ERROR_INVALID_PARAMETER,
             );
         }
+        if let Some(caller) = dispatch_client.logical_caller {
+            // A thread without its TEB is ending and does not read the error.
+            let _ = crate::service_sec_image::set_teb32_last_error(
+                nt_handler,
+                caller.pi(),
+                caller.thread().thread_id(),
+                WIN32_ERROR_INVALID_PARAMETER,
+            );
+        }
     }
     let (mut st, mut ok): (u64, bool) = if sc.wl_milestone_park {
         // The bootstrap milestone owner handles this intentional park below.

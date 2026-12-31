@@ -225,3 +225,19 @@ fn initial_system_and_nonexecuting_lifecycle_keep_their_existing_exact_context_p
     assert!(!lifecycle.calls.iter().any(|name| name == "ensure_process_context"
         || name == "allocate_kernel_object_body"));
 }
+
+/// win32k writes the last error of a 32-bit process 0x2034 bytes into the TEB it runs on. A view
+/// of one page put that value into another allocation of the pool.
+#[test]
+fn the_teb_view_is_allocated_and_freed_with_the_size_that_the_process_needs() {
+    let file = source("win32k_subsystem.rs");
+    let seed = effects(&body(&file, "seed_win32k_callout_teb"));
+    assert!(position(&seed, "s_ps_get_process_wow64_process") < position(&seed, "view_bytes"));
+    assert!(position(&seed, "view_bytes") <= position(&seed, "pool_alloc") + 1);
+    let end = effects(&body(&file, "finalize_thread_ctx_record"));
+    assert!(position(&end, "view_bytes") < position(&end, "provider_storage_owned"));
+    let dispatch = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../components/ntos-executive/src/win32k_subsystem.rs")).unwrap();
+    let slots = dispatch.find("win32k_teb::last_error_slots(").expect("both TEBs get the error");
+    assert!(slots < dispatch.find("caller_last_error_after_dispatch(").unwrap());
+}

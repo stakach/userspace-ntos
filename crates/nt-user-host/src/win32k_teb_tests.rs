@@ -1,4 +1,4 @@
-use crate::win32k_teb::{caller_last_error_after_dispatch, purpose_for_win32k_syscall,
+use crate::win32k_teb::{caller_last_error_after_dispatch, last_error_slots, view_bytes, purpose_for_win32k_syscall,
     select_dispatch_teb, DispatchTebCandidates, DispatchTebPurpose, DispatchTebError};
 
 #[test]
@@ -130,4 +130,20 @@ fn a_win32k_error_on_the_bound_teb_reaches_the_caller() {
     assert_eq!(caller_last_error_after_dispatch(0x583, 0x57f), Some(0x57f));
     // Nothing set: the caller keeps its own value.
     assert_eq!(caller_last_error_after_dispatch(0x57f, 0x57f), None);
+}
+
+/// `EngSetLastError` writes `PTEB32(Teb + 0x2000)->LastErrorValue` for a 32-bit process, so
+/// win32k's view of such a TEB has to hold the 32-bit one too.
+#[test]
+fn the_view_of_a_teb_holds_all_that_win32k_writes() {
+    assert!(view_bytes(true) >= 0x2034 + 4);
+    // `WowTebOffset` at 0x180c, the last field that win32k reads.
+    assert!(view_bytes(false) >= 0x180c + 4);
+    assert!(view_bytes(false) < view_bytes(true));
+}
+
+#[test]
+fn a_32_bit_program_reads_its_last_error_in_the_32_bit_teb() {
+    assert_eq!(last_error_slots(0x7ffd_b000, false), (0x7ffd_b068, None));
+    assert_eq!(last_error_slots(0x7ffd_b000, true), (0x7ffd_d034, Some(0x7ffd_b068)));
 }
