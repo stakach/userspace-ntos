@@ -24,6 +24,7 @@ mod property;
 mod registry;
 mod registry_boot;
 mod registry_security;
+mod subtree_import;
 pub mod symbolic_link;
 
 use alloc::string::String;

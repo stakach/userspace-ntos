@@ -144,3 +144,39 @@ fn a_restore_waits_for_no_open_subkey_unless_it_is_forced() {
     assert_eq!(commit(&mut server, &[restore(r"ControlSet001\Gone", &source, false)]).unwrap_err(),
         STATUS_OBJECT_NAME_NOT_FOUND);
 }
+
+/// The registry also holds what no hive brings back: the HARDWARE tree and device interfaces.
+#[test]
+fn a_fresh_import_keeps_what_the_hive_does_not_own() {
+    const CPU: &str = r"\Registry\Machine\Hardware\Description\System\CentralProcessor\0";
+    let source = saved(&[r"New\Inner"]);
+    for mutation in [
+        restore("Spare", &source, false),
+        restore(r"ControlSet001\Services", &source, false),
+        restore("ControlSet001", &saved(&[r"Services\Disk", r"Enum\Root\Dev\0"]), false),
+        copy(r"ControlSet001\Services\Disk", "Disk2"),
+        delete(r"ControlSet001\Control"),
+    ] {
+        let mut server = server_with(&[
+            "Spare", r"ControlSet001\Services\Disk", r"ControlSet001\Control\Class\{one}",
+            r"ControlSet001\Enum\Root\Dev\0",
+        ]);
+        let registry = server.cm.registry_mut();
+        let cpu = registry.create_key(CPU);
+        registry.set_volatile(cpu, true);
+        registry.set_string(cpu, "Identifier", "one");
+        let device = registry
+            .open_key(r"\Registry\Machine\System\CurrentControlSet\Enum\Root\Dev\0").unwrap();
+        let generation = registry.generation(device);
+
+        commit(&mut server, core::slice::from_ref(&mutation)).unwrap();
+
+        let registry = server.cm.registry();
+        assert_eq!(registry.open_key(CPU), Some(cpu));
+        assert_eq!(registry.query_string(cpu, "Identifier").as_deref(), Some("one"));
+        assert!(registry.is_volatile(cpu));
+        assert_eq!(registry.open_key(
+            r"\Registry\Machine\System\CurrentControlSet\Enum\Root\Dev\0"), Some(device));
+        assert_eq!(registry.generation(device), generation);
+    }
+}

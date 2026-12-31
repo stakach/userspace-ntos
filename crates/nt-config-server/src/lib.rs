@@ -502,8 +502,8 @@ fn mirror_reaches(path: &str, current: &CurrentControlSet) -> Result<bool, i32> 
 }
 
 /// Whether `mutations` can only be mirrored by importing the hive again: the selected control set
-/// changed, a rename moved a key into or out of the subtrees the mirror holds, a whole subtree
-/// came or went there, or a key was restored: what a restored key had below it is not known here.
+/// changed, a rename moved a key into or out of the subtrees the mirror holds, or a whole subtree
+/// came, went or was restored there.
 fn mirror_needs_import(
     previous: &CurrentControlSet,
     current: &CurrentControlSet,
@@ -522,7 +522,15 @@ fn mirror_needs_import(
                 }
                 continue;
             }
-            HiveMutation::RestoreSubtree { .. } => return Ok(true),
+            HiveMutation::RestoreSubtree { path, .. } => {
+                let restored = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
+                let restored = restored.trim_matches('\\');
+                let above = restored.is_empty() || restored.eq_ignore_ascii_case(current.as_str());
+                if above || mirror_reaches(restored, current)? {
+                    return Ok(true);
+                }
+                continue;
+            }
             _ => continue,
         };
         let old = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -2438,7 +2446,7 @@ impl CmServer {
         }
         drop(registry);
         if import {
-            self.cm = topology.unwrap();
+            self.cm.take_hive_keys(&topology.unwrap());
         }
         if enum_changed {
             self.cm.refresh_registry_devnodes();
