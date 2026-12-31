@@ -486,6 +486,8 @@ impl Work {
         if self.kept_pump.is_some() { return false; }
         if self.retained.is_some() { self.poll_provider(); }
         if self.terminal.is_none() && self.canonical_irp.is_some() { return false; }
+        // The source's memory is written under its pool lock: wait until no thread holds it.
+        if self.terminal.is_some() && !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) { return false; }
         if self.terminal.is_some() { self.publish_source(); }
         self.reply_entered = true;
         let status = self.initial_status.expect("WRITE dispatch status");
