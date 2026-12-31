@@ -52,6 +52,18 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         self.append(26, 0x32, 1)
         self.assertEqual(self.receipt.wait_for(release, 0.01), 26)
 
+    def test_the_windows_key_is_reported_as_an_extended_key(self):
+        def event(down):
+            return {"type": "key", "data": {"down": down,
+                    "key": {"type": "qcode", "data": "meta_l"}}}
+        self.append(7, 0x5b, 2)
+        self.assertEqual(self.receipt.wait_for(event(True), 0.01), 7)
+        self.append(8, 0x5b, 3)
+        self.assertEqual(self.receipt.wait_for(event(False), 0.01), 8)
+        self.append(9, 0x5b, 0)
+        with self.assertRaisesRegex(RuntimeError, "meta_l make.*class receipt mismatch"):
+            self.receipt.wait_for(event(True), 0.01)
+
     def test_wrong_scan_code_fails_instead_of_acking_next_key(self):
         event = {"type": "key", "data": {"down": False,
                  "key": {"type": "qcode", "data": "r"}}}

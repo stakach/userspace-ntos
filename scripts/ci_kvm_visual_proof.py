@@ -229,6 +229,16 @@ def contains_process_list(text, names):
                for name in names)
 
 
+def contains_run_dialog(text):
+    """Require the prompt of Explorer's Run dialog."""
+    return re.search(r"(?i)name\s+of\s+a\s+program", text) is not None
+
+
+def contains_new_notepad(text):
+    """Require the title of a Notepad window without a file."""
+    return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
+
+
 def contains_ver_input(text):
     """Require the last console input line to be an exact, unreturned `ver`."""
     title = READY_TITLE.search(text)
@@ -1699,7 +1709,11 @@ def prove_pointer_masked_command_prompt_search_result(
 
 
 def _prove_console_text(image, predicate, name, missing):
-    """Require text in the original PPM, or in its console window alone."""
+    """Require text in the original PPM, or in its console window alone.
+
+    Scattered-text recognition can return the words of a row in any order, or drop one, so the
+    console's text is read row by row last.
+    """
     proof = _prove_image(image, predicate, missing)
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
@@ -1709,11 +1723,13 @@ def _prove_console_text(image, predicate, name, missing):
     # first glyphs of a line. The console's own text area cannot.
     interiors = [(left + 8, top + 28, right - 24, bottom - 8)
                  for left, top, right, bottom in windows]
-    for crop in [*windows, *interiors]:
+    readings = [(crop, "11") for crop in [*windows, *interiors]]
+    readings += [(crop, "6") for crop in interiors]
+    for crop, layout in readings:
         try:
             frame = crop_ppm(image, *crop)
             result = subprocess.run(
-                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", layout],
                 input=frame, capture_output=True, timeout=20, check=False,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -1793,6 +1809,16 @@ def prove_process_list(image, names):
     """Require the running processes `names` in tasklist's table."""
     return _prove_console_text(image, lambda text: contains_process_list(text, names),
                                "process list", f"not every process listed of {', '.join(names)}")
+
+
+def prove_run_dialog(image):
+    """Require that the Run dialog is on the screen."""
+    return _prove_image(image, contains_run_dialog, "Run dialog not visible")
+
+
+def prove_new_notepad(image):
+    """Require that a new Notepad window is on the screen."""
+    return _prove_image(image, contains_new_notepad, "Notepad window not visible")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

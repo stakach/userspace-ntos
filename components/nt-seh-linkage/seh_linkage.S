@@ -658,26 +658,20 @@ SehProbeAndLockPages:
 
     /* Kernel exports that do their work in the component and raise its failure in the driver. The
        component cannot raise by itself: a walk does not pass its frames. */
-    .macro RAISING_CALL name, number
-    .globl \name
-    .seh_proc \name
-\name:
+    .set raising_calls, 0
+    .macro RAISING_CALL name
+    .globl Seh\name
+    .seh_proc Seh\name
+Seh\name:
     .seh_endprologue
-    movl $\number, %eax
+    movl $raising_calls, %eax
     jmp.d32 SehRaisingCall
     .seh_endproc
+    .set raising_calls, raising_calls + 1
+    .pushsection .drectve,"yni"
+    .ascii " /export:Seh\name"
+    .popsection
     .endm
-    RAISING_CALL SehCcCopyRead, 0
-    RAISING_CALL SehCcCopyWrite, 1
-    RAISING_CALL SehCcInitializeCacheMap, 2
-    RAISING_CALL SehIoCreateStreamFileObject, 3
-    RAISING_CALL SehCcMdlRead, 4
-    RAISING_CALL SehCcPrepareMdlWrite, 5
-    RAISING_CALL SehCcZeroData, 6
-    RAISING_CALL SehCcMdlWriteComplete, 7
-    RAISING_CALL SehCcMapData, 8
-    RAISING_CALL SehIoCreateStreamFileObjectLite, 9
-    RAISING_CALL SehFsRtlAllocatePoolWithTag, 10
 
     /* SehRaisingCallStep(number, arguments, result) answers with an NTSTATUS. The driver's
        arguments are the unbroken array that begins at its home space. A negative status is
@@ -712,6 +706,22 @@ SehRaisingCall:
     callq SehRaiseStatus
     ud2
     .seh_endproc
+
+    /* In the order of RAISING_CALLS in nt-unwind, which gives each its number. They stand behind
+       SehRaisingCall, so that another one does not move its code. */
+    RAISING_CALL CcCopyRead
+    RAISING_CALL CcCopyWrite
+    RAISING_CALL CcInitializeCacheMap
+    RAISING_CALL IoCreateStreamFileObject
+    RAISING_CALL CcMdlRead
+    RAISING_CALL CcPrepareMdlWrite
+    RAISING_CALL CcZeroData
+    RAISING_CALL CcMdlWriteComplete
+    RAISING_CALL CcMapData
+    RAISING_CALL IoCreateStreamFileObjectLite
+    RAISING_CALL FsRtlAllocatePoolWithTag
+    RAISING_CALL FsRtlAddLargeMcbEntry
+    RAISING_CALL FsRtlRemoveLargeMcbEntry
 
     .section .rdata,"dr"
     .p2align 3

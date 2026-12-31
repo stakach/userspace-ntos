@@ -6,11 +6,13 @@ use nt_pe_loader::{immutable_support_image, ExportedSymbol, PeFile};
 use nt_unwind::{
     exception_images::BorrowedExceptionImage,
     exception_walk::{ExceptionFunction, ExceptionImageReader},
+    seh_linkage_image::{raising_call_number, RAISING_CALLS},
     unw_flag, UnwindInfoHeader,
 };
 use sha2::{Digest, Sha256};
 
-const EXPORTS: [&str; 34] = [
+/// The exports besides those of `RAISING_CALLS`.
+const EXPORTS: [&str; 23] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -32,17 +34,6 @@ const EXPORTS: [&str; 34] = [
     "SehProbeAndLockPages",
     "SehLockPagesStep",
     "SehRaiseException",
-    "SehCcCopyRead",
-    "SehCcCopyWrite",
-    "SehCcInitializeCacheMap",
-    "SehIoCreateStreamFileObject",
-    "SehCcMdlRead",
-    "SehCcPrepareMdlWrite",
-    "SehCcZeroData",
-    "SehCcMdlWriteComplete",
-    "SehCcMapData",
-    "SehIoCreateStreamFileObjectLite",
-    "SehFsRtlAllocatePoolWithTag",
     "SehRaisingCall",
     "SehRaisingCallStep",
 ];
@@ -108,20 +99,6 @@ const PROBE_AND_LOCK_PAGES: ReviewedEntry = ReviewedEntry {
         0x95, 0xda,
     ],
 };
-/// The exports that enter SehRaisingCall, by their number.
-const RAISING_CALLS: [&str; 11] = [
-    "SehCcCopyRead",
-    "SehCcCopyWrite",
-    "SehCcInitializeCacheMap",
-    "SehIoCreateStreamFileObject",
-    "SehCcMdlRead",
-    "SehCcPrepareMdlWrite",
-    "SehCcZeroData",
-    "SehCcMdlWriteComplete",
-    "SehCcMapData",
-    "SehIoCreateStreamFileObjectLite",
-    "SehFsRtlAllocatePoolWithTag",
-];
 // Reviewed homing of the arguments, step callback and raise of a refusal.
 const RAISING_CALL: ReviewedEntry = ReviewedEntry {
     prologue: &[
@@ -131,9 +108,9 @@ const RAISING_CALL: ReviewedEntry = ReviewedEntry {
     unwind_codes: &[24, 0x62],
     length: 85,
     sha256: [
-        0x7f, 0x2c, 0xb4, 0x11, 0xb7, 0x3a, 0xa6, 0xdc, 0x60, 0x13, 0x64, 0x7a, 0x4c, 0xe3, 0x17,
-        0x15, 0x7a, 0xf2, 0x30, 0x11, 0x1f, 0x8e, 0xc0, 0x1e, 0x5d, 0x26, 0x8e, 0x1a, 0x66, 0x29,
-        0xf9, 0xa2,
+        0x93, 0xdd, 0xbb, 0x51, 0x3b, 0x7a, 0x6f, 0x5c, 0xfe, 0xf6, 0x29, 0xd2, 0x45, 0xb2, 0x1b,
+        0xd7, 0xed, 0xc9, 0x25, 0x54, 0xe7, 0x3f, 0xce, 0xe6, 0x58, 0x14, 0x51, 0xaf, 0x59, 0x77,
+        0xc0, 0xfe,
     ],
 };
 const RESUME_CODE_SHA256: [u8; 32] = [
@@ -233,14 +210,21 @@ const COLLIDED_HANDLER: [u8; 88] = [
     0xb8, 3, 0, 0, 0, 0xc3, // ExceptionCollidedUnwind
 ];
 
+fn all_exports() -> Vec<String> {
+    let raising = RAISING_CALLS.iter().map(|name| format!("Seh{name}"));
+    EXPORTS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(raising)
+        .collect()
+}
+
 fn exact_exports(exports: &[ExportedSymbol]) -> bool {
-    exports.len() == EXPORTS.len()
-        && exports
-            .iter()
-            .all(|export| EXPORTS.contains(&export.name.as_str()))
-        && EXPORTS
-            .iter()
-            .all(|name| exports.iter().filter(|export| export.name == *name).count() == 1)
+    let mut expected = all_exports();
+    let mut found: Vec<_> = exports.iter().map(|export| export.name.as_str()).collect();
+    expected.sort_unstable();
+    found.sort_unstable();
+    found == expected
 }
 
 fn frame_encoding_is_exact(bytes: &[u8], function_rva: u32, unwind_rva: u32) -> bool {
@@ -1241,7 +1225,7 @@ fn verify(path: &str) -> Result<(), String> {
             verify_reviewed_entry(&pe, &mapped, &image, &export, &RAISING_CALL)?;
             continue;
         }
-        if let Some(number) = RAISING_CALLS.iter().position(|name| export.name == *name) {
+        if let Some(number) = raising_call_number(&export.name) {
             let prefix = [0xb8, number as u8, 0, 0, 0];
             verify_tail_entry(&pe, &mapped, &image, &export, prefix, raising_call_rva)?;
             continue;
@@ -1456,9 +1440,9 @@ mod tests {
 
     #[test]
     fn export_set_rejects_duplicates_and_extra_names() {
-        let all: Vec<_> = EXPORTS.iter().map(|name| export(name)).collect();
+        let all: Vec<_> = all_exports().iter().map(|name| export(name)).collect();
         assert!(exact_exports(&all));
-        for index in 0..EXPORTS.len() {
+        for index in 0..all.len() {
             let mut missing = all.clone();
             missing.remove(index);
             assert!(!exact_exports(&missing));

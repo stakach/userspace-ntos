@@ -340,6 +340,14 @@ pub(super) unsafe extern "win64" fn raising_call_step(
                 block => Ok(block),
             }
         }
+        Some(&"FsRtlAddLargeMcbEntry") => hosted_driver_extent_map::add(
+            argument(0), argument(1) as i64, argument(2) as i64, argument(3) as i64,
+        )
+        .map(u64::from),
+        Some(&"FsRtlRemoveLargeMcbEntry") => {
+            hosted_driver_extent_map::remove(argument(0), argument(1) as i64, argument(2) as i64)
+                .map(|()| 0)
+        }
         Some(&"CcMapData") => hosted_driver_cache_map::map(
             argument(0), argument(1), argument(2) as u32, argument(3) as u32, argument(4),
             argument(5),
