@@ -10,10 +10,12 @@ from pathlib import Path
 
 try:
     from .ci_kvm_exfat import Volume
+    from .ci_kvm_ext2 import Ext2Volume
     from .ci_kvm_fat import FatVolume
     from .ci_kvm_qmp_control import DISC_DRIVE
 except ImportError:
     from ci_kvm_exfat import Volume
+    from ci_kvm_ext2 import Ext2Volume
     from ci_kvm_fat import FatVolume
     from ci_kvm_qmp_control import DISC_DRIVE
 
@@ -22,7 +24,7 @@ PARTITION_START = 2048
 PARTITION_SECTORS = 64 * 1024 * 1024 // SECTOR
 DISK_SIGNATURE = 0x4E54_4653
 # NTFS and exFAT share one; FAT32 with LBA has its own.
-PARTITION_TYPES = {"ntfs": 0x07, "exfat": 0x07, "fat": 0x0C}
+PARTITION_TYPES = {"ntfs": 0x07, "exfat": 0x07, "fat": 0x0C, "ext2": 0x83}
 PROOF_FILE = "proof.txt"
 PROOF_TEXT = "This line was read from the second disk"
 PROOF_FILE_SIZE = len(PROOF_TEXT) + len("\r\n")
@@ -96,7 +98,15 @@ def format_fat(volume, proof):
     files.check()
 
 
-FORMATS = {"ntfs": format_ntfs, "exfat": format_exfat, "fat": format_fat}
+def format_ext2(volume, proof):
+    files = Ext2Volume(volume)
+    files.format({PROOF_FILE: proof, LONG_FILE: f"{LONG_TEXT}\r\n".encode("ascii")})
+    files.check()
+
+
+FORMATS = {"ntfs": format_ntfs, "exfat": format_exfat, "fat": format_fat, "ext2": format_ext2}
+# Volumes that a tool of their own can read and check.
+CHECKED_VOLUMES = {"fat": FatVolume, "ext2": Ext2Volume}
 
 
 def make_disk(path, file_system):
@@ -163,8 +173,8 @@ def check_files(volume):
 
 def check_written(path, file_system):
     """Read what the guest wrote to the disk, with the guest gone."""
-    if file_system == "fat":
-        volume = FatVolume(path, PARTITION_START * SECTOR)
+    if file_system in CHECKED_VOLUMES:
+        volume = CHECKED_VOLUMES[file_system](path, PARTITION_START * SECTOR)
         check_files(volume)
         volume.check()
     else:
