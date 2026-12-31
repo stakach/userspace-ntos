@@ -1028,14 +1028,14 @@ unsafe fn rtl_unwind_ex_from_context(
         unsafe { publish_completed_unwind_frame(context_record, work_ptr) };
     }
 
-    // Transfer control to the target: set Rip=target_ip, Rsp=target_frame (the __except handler runs
-    // on the establisher frame), Rax=return_value, then RtlRestoreContext (NtContinue) — no return.
+    // Continue in the target function with the registers it had at its call, so also with its
+    // stack pointer: that is below the target frame if it has allocated stack dynamically.
+    // A consolidated unwind has its place from the routine. Until then Rip stays at the call.
     // SAFETY: writing the target context + resuming it.
     unsafe {
-        core::ptr::write_unaligned(context_record.add(CTX_RIP) as *mut u64, target_ip);
-        // The __except body expects RSP at the establisher frame. RtlUnwindEx sets Rsp = TargetFrame.
-        if target_frame != 0 {
-            core::ptr::write_unaligned(context_record.add(CTX_RSP) as *mut u64, target_frame);
+        let code = core::ptr::read_unaligned(record as *const u32);
+        if code != nt_ntdll::rtl::unwind_context::STATUS_UNWIND_CONSOLIDATE {
+            core::ptr::write_unaligned(context_record.add(CTX_RIP) as *mut u64, target_ip);
         }
         core::ptr::write_unaligned(context_record.add(CTX_RAX) as *mut u64, return_value);
         core::ptr::write_unaligned(context_record.add(CTX_FLAGS) as *mut u32, CONTEXT_FULL);
@@ -1282,28 +1282,130 @@ pub unsafe extern "C" fn capture_context(_ctx: *mut u8) {
     );
 }
 
+/// Call `routine(record)`, the end of a consolidated unwind.
+///
+/// The unwind information of this function describes a machine frame with the registers of the
+/// CONTEXT in RCX. A stack walk, and so an exception in the routine, goes from here to the target
+/// function of the unwind and not through the frames that were unwound already. The information
+/// holds from the call on, once the registers are stored.
+///
+/// # Safety
+/// `context` a valid CONTEXT, `routine` a function with one pointer argument.
+#[unsafe(naked)]
+unsafe extern "win64" fn call_consolidation(
+    _context: *const u8,
+    _routine: u64,
+    _record: *mut c_void,
+) -> u64 {
+    core::arch::naked_asm!(
+        ".seh_proc {this}",
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 0x130",
+        // 0x108: Rip, SegCs, EFlags, Rsp, SegSs.
+        ".seh_pushframe",
+        ".seh_stackalloc 0x108",
+        ".seh_savereg rbx, 0x20",
+        ".seh_savereg rbp, 0x28",
+        ".seh_savereg rsi, 0x30",
+        ".seh_savereg rdi, 0x38",
+        ".seh_savereg r12, 0x40",
+        ".seh_savereg r13, 0x48",
+        ".seh_savereg r14, 0x50",
+        ".seh_savereg r15, 0x58",
+        ".seh_savexmm xmm6, 0x60",
+        ".seh_savexmm xmm7, 0x70",
+        ".seh_savexmm xmm8, 0x80",
+        ".seh_savexmm xmm9, 0x90",
+        ".seh_savexmm xmm10, 0xA0",
+        ".seh_savexmm xmm11, 0xB0",
+        ".seh_savexmm xmm12, 0xC0",
+        ".seh_savexmm xmm13, 0xD0",
+        ".seh_savexmm xmm14, 0xE0",
+        ".seh_savexmm xmm15, 0xF0",
+        ".seh_endprologue",
+        "mov rax, [rcx + 0xF8]",
+        "mov [rsp + 0x108], rax",
+        "mov rax, [rcx + 0x98]",
+        "mov [rsp + 0x120], rax",
+        "mov rax, [rcx + 0x90]",
+        "mov [rsp + 0x20], rax",
+        "mov rax, [rcx + 0xA0]",
+        "mov [rsp + 0x28], rax",
+        "mov rax, [rcx + 0xA8]",
+        "mov [rsp + 0x30], rax",
+        "mov rax, [rcx + 0xB0]",
+        "mov [rsp + 0x38], rax",
+        "mov rax, [rcx + 0xD8]",
+        "mov [rsp + 0x40], rax",
+        "mov rax, [rcx + 0xE0]",
+        "mov [rsp + 0x48], rax",
+        "mov rax, [rcx + 0xE8]",
+        "mov [rsp + 0x50], rax",
+        "mov rax, [rcx + 0xF0]",
+        "mov [rsp + 0x58], rax",
+        "movups xmm0, [rcx + 0x200]",
+        "movaps [rsp + 0x60], xmm0",
+        "movups xmm0, [rcx + 0x210]",
+        "movaps [rsp + 0x70], xmm0",
+        "movups xmm0, [rcx + 0x220]",
+        "movaps [rsp + 0x80], xmm0",
+        "movups xmm0, [rcx + 0x230]",
+        "movaps [rsp + 0x90], xmm0",
+        "movups xmm0, [rcx + 0x240]",
+        "movaps [rsp + 0xA0], xmm0",
+        "movups xmm0, [rcx + 0x250]",
+        "movaps [rsp + 0xB0], xmm0",
+        "movups xmm0, [rcx + 0x260]",
+        "movaps [rsp + 0xC0], xmm0",
+        "movups xmm0, [rcx + 0x270]",
+        "movaps [rsp + 0xD0], xmm0",
+        "movups xmm0, [rcx + 0x280]",
+        "movaps [rsp + 0xE0], xmm0",
+        "movups xmm0, [rcx + 0x290]",
+        "movaps [rsp + 0xF0], xmm0",
+        "mov rcx, r8",
+        "call rdx",
+        "nop", // the return address must not look like an epilogue
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
+        ".seh_endproc",
+        this = sym call_consolidation,
+    );
+}
+
 /// `RtlRestoreContext(ContextRecord, ExceptionRecord)`. The record of a long jump names the
-/// `jmp_buf` that has the registers to continue with. Does not return.
+/// `jmp_buf` that has the registers to continue with; the one of a consolidated unwind names the
+/// routine that returns the place to continue at. Does not return.
 ///
 /// # Safety
 /// `context` a valid CONTEXT to resume; `record` null or a valid EXCEPTION_RECORD.
 pub unsafe fn restore_with_record(context: *mut u8, record: *mut c_void) -> ! {
     use nt_ntdll::rtl::unwind_context::{
-        restore_from_jump_buffer, JUMP_BUFFER_SIZE, STATUS_LONGJUMP,
+        restore_from_jump_buffer, JUMP_BUFFER_SIZE, STATUS_LONGJUMP, STATUS_UNWIND_CONSOLIDATE,
     };
     let raw = record.cast::<RawExceptionRecord>();
-    // SAFETY: the record of a long jump carries the address of a live jmp_buf.
+    // SAFETY: the first parameter is a live jmp_buf or a routine, as the code says.
     unsafe {
         if !raw.is_null()
-            && core::ptr::read_unaligned(core::ptr::addr_of!((*raw).code)) == STATUS_LONGJUMP
             && core::ptr::read_unaligned(core::ptr::addr_of!((*raw).parameter_count)) >= 1
         {
-            let buffer = core::ptr::read_unaligned(core::ptr::addr_of!((*raw).information[0]))
-                as *const [u8; JUMP_BUFFER_SIZE];
-            let context = context.cast::<ex::raw_context::RawContext>();
-            let mut target = core::ptr::read_unaligned(context);
-            restore_from_jump_buffer(&mut target, &core::ptr::read_unaligned(buffer));
-            core::ptr::write_unaligned(context, target);
+            let parameter = core::ptr::read_unaligned(core::ptr::addr_of!((*raw).information[0]));
+            match core::ptr::read_unaligned(core::ptr::addr_of!((*raw).code)) {
+                STATUS_LONGJUMP => {
+                    let buffer = parameter as *const [u8; JUMP_BUFFER_SIZE];
+                    let context = context.cast::<ex::raw_context::RawContext>();
+                    let mut target = core::ptr::read_unaligned(context);
+                    restore_from_jump_buffer(&mut target, &core::ptr::read_unaligned(buffer));
+                    core::ptr::write_unaligned(context, target);
+                }
+                STATUS_UNWIND_CONSOLIDATE => {
+                    let place = call_consolidation(context, parameter, record);
+                    core::ptr::write_unaligned(context.add(CTX_RIP) as *mut u64, place);
+                }
+                _ => {}
+            }
         }
         nt_continue(context)
     }

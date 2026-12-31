@@ -35,6 +35,11 @@ impl<'ast> Visit<'ast> for Calls {
         );
         syn::visit::visit_path(self, path);
     }
+    // A constant in a match arm.
+    fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+        self.paths.push(vec![pattern.ident.to_string()]);
+        syn::visit::visit_pat_ident(self, pattern);
+    }
     fn visit_expr_break(&mut self, value: &'ast syn::ExprBreak) {
         self.breaks += 1;
         syn::visit::visit_expr_break(self, value);
@@ -155,4 +160,19 @@ fn an_unwind_ends_with_the_registers_of_a_long_jump() {
     for name in ["STATUS_LONGJUMP", "restore_from_jump_buffer", "nt_continue"] {
         assert!(restore.has(name), "{name}");
     }
+}
+
+/// #1489: a consolidated unwind gets its place from its routine, and no unwind moves the stack
+/// pointer of the target: the function may have allocated stack below its frame.
+#[test]
+fn an_unwind_can_end_in_a_routine_and_keeps_the_targets_stack_pointer() {
+    let source = syn::parse_file(include_str!("../../nt-ntdll-dll/src/seh.rs")).unwrap();
+    let mut restore = Calls::default();
+    restore.visit_block(function(&source, "restore_with_record"));
+    assert!(restore.has("STATUS_UNWIND_CONSOLIDATE") && restore.has("call_consolidation"));
+    let unwind = function(&source, "rtl_unwind_ex_from_context");
+    let mut end = Calls::default();
+    unwind.stmts.last().iter().for_each(|statement| end.visit_stmt(statement));
+    assert!(end.has("STATUS_UNWIND_CONSOLIDATE") && end.has("restore_with_record"));
+    assert!(end.has("CTX_RIP") && !end.has("CTX_RSP"));
 }

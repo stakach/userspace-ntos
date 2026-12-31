@@ -85,6 +85,9 @@ EXPORTS
     NtResumeThread
     NtReadVirtualMemory
     RtlCaptureContext
+    RtlLookupFunctionEntry
+    RtlVirtualUnwind
+    RtlUnwindEx
     RtlUserThreadStart
     RtlExitUserThread
     sin

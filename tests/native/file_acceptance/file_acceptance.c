@@ -99,6 +99,9 @@ IMPORT NTSTATUS NtSetContextThread(HANDLE, void *);
 IMPORT NTSTATUS NtResumeThread(HANDLE, uint32_t *);
 IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t *);
 IMPORT void RtlCaptureContext(void *);
+IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
+IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
+IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
 IMPORT void RtlUserThreadStart(void *, void *);
 IMPORT void RtlExitUserThread(NTSTATUS);
 IMPORT void *RtlAddVectoredExceptionHandler(uint32_t, void *);
@@ -1396,7 +1399,7 @@ static void process_suspend_case(void)
 typedef struct { _Alignas(16) unsigned char Bytes[0x4d0]; } CONTEXT;
 #define CONTEXT_FULL 0x0010000bu
 enum { CONTEXT_FLAGS = 0x30, CONTEXT_RAX = 0x78, CONTEXT_RCX = 0x80, CONTEXT_RDX = 0x88,
-       CONTEXT_RSP = 0x98, CONTEXT_RIP = 0xf8 };
+       CONTEXT_RSP = 0x98, CONTEXT_R12 = 0xd8, CONTEXT_RIP = 0xf8 };
 static uint64_t *reg(CONTEXT *context, size_t offset) { return (uint64_t *)(context->Bytes + offset); }
 static NTSTATUS get_context(HANDLE thread, CONTEXT *context)
 {
@@ -1543,6 +1546,78 @@ static void thread_context_case(void)
     eq("context-self", "passes", passes, 2);
     (void)NtClose(worker); (void)NtClose(never); (void)NtClose(context_gate);
     continued_fault();
+    ++completed;
+}
+
+/* An unwind can end in two more ways than at the given place with the unwound registers. */
+typedef struct { uint32_t Code, Flags; void *Record, *Address; uint32_t Count, Pad;
+                 uint64_t Information[15]; } EXCEPTION_RECORD;
+_Static_assert(sizeof(EXCEPTION_RECORD) == 0x98, "EXCEPTION_RECORD");
+extern int unwind_frame(void (*)(void *, void *, void *));
+extern char unwind_frame_end[];
+uint64_t unwind_landed[3];
+static uint64_t consolidation_seen, consolidation_stack;
+
+/* The body of a `catch` runs like this. An exception in it has to find the handlers around the
+   function that caught the first one, so the next frame is that function. */
+static void *consolidation(EXCEPTION_RECORD *record)
+{
+    CONTEXT context; uint64_t image = 0, frame = 0; void *data = 0;
+    RtlCaptureContext(&context);
+    for (unsigned depth = 0; depth != 3; ++depth) {
+        uint64_t rip = *reg(&context, CONTEXT_RIP);
+        if (rip - (uintptr_t)unwind_frame < (uintptr_t)unwind_frame_end - (uintptr_t)unwind_frame) {
+            consolidation_seen = depth << 16 | *reg(&context, CONTEXT_R12);
+            consolidation_stack = *reg(&context, CONTEXT_RSP);
+            break;
+        }
+        void *function = RtlLookupFunctionEntry(rip, &image, 0);
+        if (function == 0) break;
+        (void)RtlVirtualUnwind(0, image, rip, function, &context, &data, &frame, 0);
+    }
+    return (void *)record->Information[1];
+}
+static void leave_by_consolidation(void *frame, void *landing, void *stack)
+{
+    CONTEXT context; EXCEPTION_RECORD record = {0};
+    record.Code = 0x80000029u; record.Count = 3;
+    record.Information[0] = (uintptr_t)consolidation;
+    record.Information[1] = (uintptr_t)landing;
+    consolidation_stack = 0; consolidation_seen = 0;
+    record.Information[2] = (uintptr_t)stack;
+    RtlUnwindEx(frame, 0, &record, (void *)0x77, &context, 0);
+}
+static void leave_by_long_jump(void *frame, void *landing, void *stack)
+{
+    CONTEXT context; EXCEPTION_RECORD record = {0};
+    _Alignas(16) uint64_t buffer[32] = {0};
+    buffer[0] = buffer[3] = (uintptr_t)frame; buffer[1] = buffer[2] = (uintptr_t)stack;
+    buffer[6] = 0x5678; buffer[10] = (uintptr_t)landing; buffer[11] = 0x027f00001f80ull;
+    record.Code = 0x80000026u; record.Count = 1;
+    record.Information[0] = (uintptr_t)buffer;
+    RtlUnwindEx(frame, landing, &record, (void *)0x99, &context, 0);
+}
+static void leave_by_unwind(void *frame, void *landing, void *stack)
+{
+    CONTEXT context;
+    (void)stack;
+    RtlUnwindEx(frame, landing, 0, (void *)0x55, &context, 0);
+}
+static void unwind_end(const char *name, void (*leave)(void *, void *, void *), uint64_t value,
+                       uint64_t kept)
+{
+    eq(name, "landed", (uint32_t)unwind_frame(leave), 1);
+    eq(name, "value", unwind_landed[0], value);
+    eq(name, "register", unwind_landed[1], kept);
+    eq(name, "stack", unwind_landed[2], 0);
+}
+static void unwind_case(void)
+{
+    unwind_end("unwind-plain", leave_by_unwind, 0x55, 0x1234);
+    unwind_end("unwind-long-jump", leave_by_long_jump, 0x99, 0x5678);
+    unwind_end("unwind-consolidated", leave_by_consolidation, 0x77, 0x1234);
+    eq("unwind-consolidated", "next-frame", consolidation_seen, 2 << 16 | 0x1234);
+    eq("unwind-consolidated", "next-stack", consolidation_stack != 0, 1);
     ++completed;
 }
 
@@ -2773,6 +2848,7 @@ void NtProcessStartup(void *peb)
     private_security_case();
     library_case();
     thread_context_case();
+    unwind_case();
     directory_ex_case();
     last_known_good_case();
     process_list_case();
@@ -2786,7 +2862,7 @@ void NtProcessStartup(void *peb)
     x86_image_case();
     x86_process_case();
     x86_run_case();
-    eq("PASS", "cases", completed, 54);
+    eq("PASS", "cases", completed, 55);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -33,6 +33,7 @@ mkdir -p "$OUT"
     "/out:$OUT/x86_child.exe" "$OUT/x86_child.obj" "$OUT/ntdll-x86.lib"
 "$CLANG" --target=x86_64-pc-windows-msvc "-DX86_CHILD=\"$OUT/x86_child.exe\"" \
     -c "$HERE/x86_child_file.S" -o "$OUT/x86_child_file.obj"
+"$CLANG" --target=x86_64-pc-windows-msvc -c "$HERE/unwind_frame.S" -o "$OUT/unwind_frame.obj"
 if command -v "${LLVM_DLLTOOL:-llvm-dlltool}" >/dev/null 2>&1; then
     "${LLVM_DLLTOOL:-llvm-dlltool}" -m i386:x86-64 -d "$HERE/imports.def" -l "$OUT/ntdll.lib"
 else
@@ -53,7 +54,8 @@ else
 fi
 "$RUST_LLD" -flavor link /machine:x64 /subsystem:native,5.2 /osversion:5.2 /entry:NtProcessStartup \
     /nodefaultlib /dynamicbase /nxcompat /timestamp:0 /fixed:no \
-    "/out:$OUT/file_acceptance.exe" "$OUT/file_acceptance.obj" "$OUT/x86_child_file.obj" "$OUT/ntdll.lib"
+    "/out:$OUT/file_acceptance.exe" "$OUT/file_acceptance.obj" "$OUT/x86_child_file.obj" \
+    "$OUT/unwind_frame.obj" "$OUT/ntdll.lib"
 cargo run --manifest-path "$ROOT/Cargo.toml" -p ntdll-dll-verify \
     --bin nt-native-test-verify -- "$OUT/file_acceptance.exe" "$NTDLL" file-acceptance
 printf 'Prepared native file fixture (not executed): %s\n' "$OUT/file_acceptance.exe"
