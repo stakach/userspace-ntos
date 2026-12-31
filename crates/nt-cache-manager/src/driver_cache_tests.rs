@@ -348,9 +348,9 @@ fn a_shorter_file_forgets_its_end_and_a_longer_one_starts_empty() {
 fn a_purge_forgets_a_range_and_can_take_the_cache_maps_away() {
     let cache = cache(contents(2 * PAGE), 8);
     write(&cache, 0, &[1]).unwrap();
-    assert!(cache.purge(STREAM, Some((0, 1)), false).is_empty());
+    assert!(cache.purge(STREAM, Some((0, 1)), false).files.is_empty());
     assert_eq!(read(&cache, 0, 2), [0, 1]);
-    assert_eq!(cache.purge(STREAM, None, true), [FILE]);
+    assert_eq!(cache.purge(STREAM, None, true).files, [FILE]);
     let disk = cache.host.disk();
     assert_eq!(disk.closed, [(FILE, vec![])]);
     assert_eq!((disk.views, disk.attached.len()), (0, 0));
@@ -621,9 +621,11 @@ fn data_in_place_takes_at_most_a_quarter_of_the_views() {
     let too_much = cache.pieces_to_read(STREAM, 0, 2 * VIEW as u32 + 1);
     assert_eq!(too_much, Err(STATUS_INSUFFICIENT_RESOURCES));
     let first = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
-    let second = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
+    let second = cache.pieces_to_read(STREAM, VIEW as u64, 1).unwrap();
+    // More of the same view costs nothing.
+    let again = cache.pieces_to_read(STREAM, VIEW as u64, 9).unwrap();
     assert_eq!(
-        cache.pieces_to_read(STREAM, 0, 1),
+        cache.pieces_to_read(STREAM, 2 * VIEW as u64, 1),
         Err(STATUS_INSUFFICIENT_RESOURCES)
     );
     cache
@@ -632,9 +634,17 @@ fn data_in_place_takes_at_most_a_quarter_of_the_views() {
     cache
         .release(STREAM, second.iter().copied(), false, false)
         .unwrap();
+    // One of the views is still in use, the other one is not.
+    assert_eq!(
+        cache.pieces_to_read(STREAM, 2 * VIEW as u64, VIEW as u32 + 1),
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    );
+    cache
+        .release(STREAM, again.iter().copied(), false, false)
+        .unwrap();
     assert_eq!(
         cache
-            .pieces_to_read(STREAM, 0, 1)
+            .pieces_to_read(STREAM, 2 * VIEW as u64, VIEW as u32)
             .map(|pieces| pieces.len()),
         Ok(1)
     );
@@ -709,8 +719,15 @@ fn a_mapped_range_is_one_piece_of_the_cache() {
         cache.map(STREAM, at, 1, false),
         Ok(Mapping::InPlace(Piece { length: 1, ..piece }))
     );
-    // Two pieces are a quarter of the views.
-    assert_eq!(cache.map(STREAM, at, 1, true), Ok(Mapping::Copy));
+    // Two views are a quarter of all.
+    let Ok(Mapping::InPlace(other)) = cache.map(STREAM, 0, 1, true) else {
+        panic!("one view is in use");
+    };
+    assert_eq!(
+        cache.map(STREAM, 2 * VIEW as u64, 1, true),
+        Ok(Mapping::Copy)
+    );
+    cache.release(STREAM, [other], false, false).unwrap();
     for _ in 0..2 {
         cache.release(STREAM, [piece], false, false).unwrap();
     }
@@ -783,4 +800,143 @@ fn pages_of_a_file_that_is_not_cached_are_the_file_systems() {
         assert_eq!(cache.page_in(STREAM + 8, 0, page.as_mut_ptr(), PAGE), None);
         assert_eq!(cache.page_out(STREAM + 8, 0, page.as_ptr(), PAGE), None);
     }
+}
+
+fn pin(cache: &DriverCache<Host>, offset: usize, length: usize) -> Piece {
+    let pinned = cache.pin(STREAM, offset as u64, length as u32, true);
+    pinned.unwrap().expect("a pin that may wait ends")
+}
+
+#[test]
+fn pinned_data_is_changed_in_place_and_written_later() {
+    let file = contents(3 * PAGE);
+    let cache = cache(file.clone(), 8);
+    assert_eq!(cache.pin(STREAM, PAGE as u64, 32, false), Ok(None));
+    let piece = pin(&cache, PAGE + 32, 32);
+    assert_eq!(bytes(&piece), &file[PAGE + 32..PAGE + 64]);
+    cache.set_dirty(STREAM, piece);
+    unsafe { piece.data.write_bytes(0x5A, 32) };
+    assert_eq!(read(&cache, PAGE + 32, 32), [0x5A; 32]);
+    assert_eq!(cache.host.disk().writes, []);
+    assert_eq!(cache.unpin(STREAM, piece, true, false), Ok(()));
+    assert_eq!(cache.host.disk().writes, []);
+    assert!(!cache.lazy_write());
+    let disk = cache.host.disk();
+    assert_eq!(disk.writes, [(PAGE as u64, PAGE as u32)]);
+    assert_eq!(disk.files[&FILE][PAGE + 32..PAGE + 64], [0x5A; 32]);
+    assert!(disk.files[&FILE][PAGE + 64..] == file[PAGE + 64..]);
+}
+
+#[test]
+fn a_change_after_the_data_was_written_out_is_not_lost() {
+    let cache = cache(contents(PAGE), 8);
+    let piece = pin(&cache, 0, 32);
+    cache.set_dirty(STREAM, piece);
+    // The lazy writer comes between the mark and the change.
+    cache.lazy_write();
+    unsafe { piece.data.write_bytes(0x5A, 32) };
+    cache.unpin(STREAM, piece, true, false).unwrap();
+    cache.lazy_write();
+    assert_eq!(cache.host.disk().files[&FILE][..32], [0x5A; 32]);
+}
+
+#[test]
+fn a_pin_given_back_through_the_cache_tells_whether_the_write_failed() {
+    let cache = cache(contents(2 * PAGE), 8);
+    let piece = pin(&cache, 0, 32);
+    cache.set_dirty(STREAM, piece);
+    write(&cache, PAGE, b"other").unwrap();
+    cache.host.disk().fail_writes = true;
+    assert_eq!(cache.unpin(STREAM, piece, true, true), Err(FAILED));
+    cache.host.disk().fail_writes = false;
+    // The data waits for the next attempt, and only the pinned range is written.
+    let piece = pin(&cache, 0, 32);
+    assert_eq!(cache.unpin(STREAM, piece, true, true), Ok(()));
+    assert_eq!(cache.host.disk().writes.last(), Some(&(0, PAGE as u32)));
+}
+
+#[test]
+fn clean_pins_write_nothing() {
+    let cache = cache(contents(PAGE), 8);
+    let piece = pin(&cache, 0, 32);
+    assert_eq!(cache.unpin(STREAM, piece, false, true), Ok(()));
+    assert!(!cache.lazy_write());
+    assert_eq!(cache.host.disk().writes, []);
+}
+
+#[test]
+fn many_pins_share_views_and_leave_some_for_the_rest() {
+    let file = contents(8 * VIEW);
+    let cache = cache(file.clone(), 8);
+    // Every page of three views.
+    let pins: Vec<_> = (0..48).map(|page| pin(&cache, page * PAGE, PAGE)).collect();
+    let refused = Err(STATUS_INSUFFICIENT_RESOURCES);
+    assert_eq!(cache.pin(STREAM, 3 * VIEW as u64, 1, true), refused);
+    for piece in &pins {
+        cache.set_dirty(STREAM, *piece);
+    }
+    // Neither reads nor writes of the rest are held up by them.
+    write(&cache, 4 * VIEW, &vec![1; 4 * VIEW]).unwrap();
+    assert!(read(&cache, 0, 4 * VIEW) == file[..4 * VIEW]);
+    for piece in pins {
+        cache.unpin(STREAM, piece, true, false).unwrap();
+    }
+    let piece = pin(&cache, 3 * VIEW, 1);
+    cache.unpin(STREAM, piece, false, false).unwrap();
+}
+
+#[test]
+fn a_pin_lies_inside_one_view_and_the_file() {
+    let cache = cache(contents(2 * VIEW), 8);
+    // It cannot be copied, because the change would not reach the file.
+    let refused = Err(STATUS_INSUFFICIENT_RESOURCES);
+    assert_eq!(cache.pin(STREAM, VIEW as u64 - 1, 2, true), refused);
+    let refused = Err(STATUS_INVALID_PARAMETER);
+    assert_eq!(cache.pin(STREAM, 2 * VIEW as u64, 1, true), refused);
+    assert_eq!(cache.pin(STREAM + 8, 0, 1, true), refused);
+}
+
+#[test]
+fn data_in_use_is_not_purged() {
+    let file = contents(2 * VIEW);
+    let cache = cache(file.clone(), 8);
+    let piece = pin(&cache, 0, 32);
+    cache.set_dirty(STREAM, piece);
+    let purge = |range| cache.purge(STREAM, range, false).complete;
+    assert!(!purge(None));
+    assert!(!purge(Some((0, 1))));
+    assert!(purge(Some((VIEW as u64, 0))));
+    assert_eq!(bytes(&piece), &file[..32]);
+    cache.unpin(STREAM, piece, true, false).unwrap();
+    assert!(purge(None));
+    cache.lazy_write();
+    assert_eq!(cache.host.disk().writes, []);
+}
+
+#[test]
+fn a_closed_file_stays_until_its_pins_are_given_back() {
+    let cache = cache(contents(PAGE), 8);
+    let piece = pin(&cache, 0, 32);
+    assert!(cache.close(STREAM, FILE, None, None));
+    assert_eq!(cache.host.disk().closed, []);
+    unsafe { piece.data.write_bytes(0x5A, 32) };
+    cache.unpin(STREAM, piece, true, true).unwrap();
+    let disk = cache.host.disk();
+    assert_eq!(disk.closed, [(FILE, vec![])]);
+    assert_eq!(disk.files[&FILE][..32], [0x5A; 32]);
+}
+
+#[test]
+fn unwritten_data_is_known_by_its_file() {
+    let cache = cache(contents(PAGE), 8);
+    assert_eq!(
+        (cache.file_of(STREAM), cache.file_of(STREAM + 8)),
+        (Some(FILE), None)
+    );
+    assert!(!cache.has_unwritten(|_| true));
+    write(&cache, 0, b"new").unwrap();
+    assert!(cache.has_unwritten(|file| file == FILE));
+    assert!(!cache.has_unwritten(|file| file != FILE));
+    cache.flush(STREAM, None).0.unwrap();
+    assert!(!cache.has_unwritten(|_| true));
 }
