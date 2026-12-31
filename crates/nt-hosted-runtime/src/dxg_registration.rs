@@ -461,6 +461,22 @@ pub enum DxgVidPnTableKind {
     TargetModeSet,
 }
 
+/// What a slot of a mode-set table does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DxgModeSetMethod {
+    Count,
+    /// Hands out the first, pinned or preferred mode.
+    Acquire,
+    /// Hands out the mode after the given one.
+    AcquireNext,
+    Release,
+    Create,
+    /// Takes over a created mode.
+    Add,
+    /// Names a mode by its identifier.
+    Pin,
+}
+
 /// One nested VidPN method candidate. A shared provider function RVA is not
 /// sufficient to identify the in-flight VidPN or mode-set it acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -502,6 +518,16 @@ impl DxgVidPnMethodRouteKey {
 }
 
 impl DxgVidPnTableKind {
+    pub const fn mode_set_method(self, slot: usize) -> Option<DxgModeSetMethod> {
+        use DxgModeSetMethod::*;
+        let methods: &[DxgModeSetMethod] = match self {
+            Self::VidPn | Self::Topology => return None,
+            Self::SourceModeSet | Self::TargetModeSet =>
+                &[Count, Acquire, AcquireNext, Acquire, Release, Create, Add, Pin],
+        };
+        if slot < methods.len() { Some(methods[slot]) } else { None }
+    }
+
     pub const fn object_bytes(self) -> usize {
         match self {
             Self::VidPn | Self::Topology => 0,
