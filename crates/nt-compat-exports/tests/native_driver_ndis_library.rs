@@ -61,6 +61,13 @@ pub extern "C" fn s_rtl_ansi_string_to_unicode_string(destination: u64, ansi: u6
     }
     ANSWER.get()
 }
+pub extern "C" fn s_ex_alloc_pool_tag(kind: u64, bytes: u64, _: u64) -> u64 {
+    assert_eq!(kind, 0);
+    if ANSWER.get() != 0 { return 0; }
+    vec![u64::MAX; bytes as usize / 8].leak().as_ptr() as u64
+}
+pub extern "C" fn s_ex_free_pool_tag(address: u64, _: u64) { call("free", &[address]); }
+pub extern "C" fn s_ex_queue_work_item(item: u64, queue: u32) { call("queue", &[item, queue.into()]); }
 pub static DRIVER: [u64; 2] = [0, 0];
 pub const SH_DRVOBJ: u64 = 0;
 pub const WDM_X64_DRIVER_UNLOAD_OFFSET: usize = 0x68;
@@ -157,5 +164,31 @@ fn the_unload_routine_goes_into_the_drivers_own_object() {
     unsafe { SHARED[0] = driver.as_ptr() as u64 };
     register_unload_handler(0, 0xabc);
     assert_eq!(unsafe { std::ptr::read_volatile(&driver[0xd]) }, 0xabc);
+}
+
+/// What a worker thread does with a queued `WORK_QUEUE_ITEM`.
+unsafe fn work(item: u64) {
+    let [routine, parameter] = *((item + 0x10) as *const [u64; 2]);
+    std::mem::transmute::<u64, unsafe extern "C" fn(u64)>(routine)(parameter);
+}
+
+#[test]
+fn a_work_item_can_be_queued_again_or_freed_by_its_own_routine() {
+    unsafe extern "C" fn once_more(context: u64, item: u64) {
+        call("ran", &[context]);
+        queue_io_work_item(item, last as *const () as u64, context + 1);
+    }
+    unsafe extern "C" fn last(context: u64, item: u64) {
+        call("last", &[context]);
+        free_io_work_item(item);
+    }
+    let item = allocate_io_work_item(0xada);
+    assert_eq!(unsafe { *(item as *const [u64; 6]) }, [0; 6]);
+    queue_io_work_item(item, once_more as *const () as u64, 7);
+    unsafe { work(item); work(item) };
+    assert_eq!(CALLS.take(), [("queue", vec![item, 1]), ("ran", vec![7]), ("queue", vec![item, 1]),
+        ("last", vec![8]), ("free", vec![item])]);
+    ANSWER.set(-1);
+    assert_eq!(allocate_io_work_item(0xada), 0, "no memory");
 }
 "#;
