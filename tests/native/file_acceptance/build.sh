@@ -20,7 +20,8 @@ if [[ -z ${RUST_LLD:-} ]]; then
 fi
 [[ -f "$NTDLL" ]] || { printf 'Missing built ntdll: %s\n' "$NTDLL" >&2; exit 1; }
 mkdir -p "$OUT"
-"$CLANG" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin \
+# `-ffreestanding` leaves the unwind tables out, but the program is unwound.
+"$CLANG" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -funwind-tables \
     -fno-stack-protector -mno-stack-arg-probe -fno-ident -std=c11 \
     -Wall -Wextra -Werror -O2 -c "$HERE/file_acceptance.c" -o "$OUT/file_acceptance.obj"
 # The 32-bit program it runs is part of it.
