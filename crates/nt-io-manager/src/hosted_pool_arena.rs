@@ -13,7 +13,9 @@
 //! joining is one store that skips headers without changing them. `generation` moves before any
 //! freed space is handed out again, so an unchanged value proves a walk read no reused header.
 
-use super::hosted_pool_range::{header_capacity, HostedPoolAllocation, ROOT_KNOWS};
+use super::hosted_pool_range::{
+    header_capacity, walk_hosted_pool_allocation, HostedPoolAllocation, ROOT_KNOWS,
+};
 
 /// Offset of the end of the used part. It never decreases.
 pub const USED_OFFSET: u64 = 0;
@@ -183,8 +185,32 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
         Ok(address)
     }
 
+    /// The generation of the live block at `address` if the root has records of it. This needs
+    /// no lock: the block's header is reached through a chain that is valid after every store,
+    /// a free clears the mark, and the mark was set while the block was live.
+    pub fn known_generation(&self, address: u64) -> Option<u64> {
+        let offset = address.checked_sub(self.address)?;
+        loop {
+            let made = self.memory.read(GENERATION_OFFSET);
+            let found = walk_hosted_pool_allocation(
+                self.bytes, self.used()?, self.data_offset, offset, 1,
+                |header| Some(self.memory.read(header)),
+            )
+            .filter(|block| block.base == offset)
+            .filter(|block| self.memory.read(block.base - 16) & ROOT_KNOWS != 0)
+            .map(|block| self.memory.read(block.base - 8));
+            if self.memory.read(GENERATION_OFFSET) == made {
+                return found;
+            }
+        }
+    }
+
     /// What `address` names, for the root. A live block is marked, since the root may record it.
+    /// A block that already has the mark needs no lock.
     pub fn look_at(&mut self, address: u64) -> Option<HostedPoolBlockState> {
+        if self.known_generation(address).is_some() {
+            return Some(HostedPoolBlockState::Live);
+        }
         let state = self.state(address)?;
         if state == HostedPoolBlockState::Live {
             self.mark(address - self.address);

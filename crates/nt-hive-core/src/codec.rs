@@ -61,6 +61,7 @@ const OP_RENAME_KEY: u16 = 9;
 const OP_SET_LAST_WRITE_TIME: u16 = 10;
 const OP_COPY_KEY: u16 = 11;
 const OP_DELETE_SUBTREE: u16 = 12;
+const OP_RESTORE_SUBTREE: u16 = 13;
 
 const fn is_create_child(op: u16) -> bool {
     op == OP_CREATE_CHILD || op == OP_CREATE_LINK_CHILD
@@ -477,8 +478,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Hive, HiveDecodeError> {
     if crc32c(&bytes[..IMAGE_HEADER_LEN - 4]) != header_crc {
         return Err(HiveDecodeError::BadChecksum);
     }
-    let payload = bytes
-        .get(IMAGE_HEADER_LEN..IMAGE_HEADER_LEN + payload_len)
+    let payload = bytes[IMAGE_HEADER_LEN..]
+        .get(..payload_len)
         .ok_or(HiveDecodeError::Truncated)?;
     if crc32c(payload) != payload_crc {
         return Err(HiveDecodeError::BadChecksum);
@@ -918,6 +919,12 @@ pub enum HiveLogOp<'a> {
     DeleteSubtree {
         path: &'a str,
     },
+    /// Replace the content of the key at `path` by the root of the hive in `image`
+    /// ([`Hive::replace_subtree`]).
+    RestoreSubtree {
+        path: &'a str,
+        image: &'a [u8],
+    },
     SetKeyClass {
         path: &'a str,
         class_name: Option<&'a str>,
@@ -1009,6 +1016,11 @@ pub fn try_encode_log_record(
             p.str16(path);
             OP_DELETE_SUBTREE
         }
+        HiveLogOp::RestoreSubtree { path, image } => {
+            p.str16(path);
+            p.blob(image);
+            OP_RESTORE_SUBTREE
+        }
         HiveLogOp::SetKeyClass { path, class_name } => {
             p.str16(path);
             match class_name {
@@ -1078,6 +1090,9 @@ fn log_payload_len(op: &HiveLogOp<'_>) -> Result<usize, HiveEncodeError> {
         }
         HiveLogOp::SetKeySecurityDescriptor { path, descriptor } => {
             checked_add(str16_record_len(path)?, blob_record_len(descriptor.len())?)
+        }
+        HiveLogOp::RestoreSubtree { path, image } => {
+            checked_add(str16_record_len(path)?, blob_record_len(image.len())?)
         }
         HiveLogOp::SetLastWriteTime { path, .. } => checked_add(str16_record_len(path)?, 8),
     }
@@ -1310,6 +1325,13 @@ fn validate_log_payload(op: u16, payload: &[u8]) -> Result<(), HiveLogReplayErro
         OP_DELETE_SUBTREE => {
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
         }
+        OP_RESTORE_SUBTREE => {
+            r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
+            let image = r.blob().ok_or(HiveLogReplayError::InvalidPayload)?;
+            if image_len_if_valid(&image) != Ok(image.len()) {
+                return Err(HiveLogReplayError::InvalidPayload);
+            }
+        }
         OP_RENAME_KEY | OP_COPY_KEY => {
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             let name = r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
@@ -1409,6 +1431,14 @@ fn apply_log_operation(
             let path = r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             let key = hive.open_key(&path).ok_or(HiveLogReplayError::InvalidPayload)?;
             hive.delete_subtree(key).map_err(|_| HiveLogReplayError::InvalidPayload)?;
+        }
+        OP_RESTORE_SUBTREE => {
+            let (Some(path), Some(image)) = (r.str16(), r.blob()) else {
+                return Err(HiveLogReplayError::InvalidPayload);
+            };
+            let key = hive.open_key(&path).ok_or(HiveLogReplayError::InvalidPayload)?;
+            let source = decode_image(&image).map_err(|_| HiveLogReplayError::InvalidPayload)?;
+            hive.replace_subtree(key, &source).map_err(|_| HiveLogReplayError::InvalidPayload)?;
         }
         OP_SET_KEY_CLASS => {
             if let (Some(path), Some(has_class)) = (r.str16(), r.u8()) {

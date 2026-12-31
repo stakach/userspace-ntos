@@ -1,7 +1,7 @@
 use crate::snapshot_test_device::CachedDisk;
 use crate::{
     publish_anchored_hive_child, publish_anchored_hive_delete_key, publish_anchored_hive_last_write_time,
-    publish_anchored_hive_rename_key,
+    publish_anchored_hive_rename_key, publish_anchored_hive_restore_key,
     publish_anchored_hive_delete_value, publish_anchored_hive_security,
     publish_anchored_hive_value, AnchoredWalPublication, AsyncSnapshotHeaderRecheck,
     AsyncSnapshotIoKind, AsyncWalSnapshotAnchorUpdate, HiveLogWalPayload, OwnedBoundedBlockRange,
@@ -1037,6 +1037,28 @@ fn only_the_exact_anchor_publishes_a_rename() {
         if let Err((error, prepared, receipt)) = published {
             assert_eq!((file_id, error), (10, HiveWalPublicationError::WrongPayload));
             assert!(set.release_unentered_owned_rename_key(prepared).is_err());
+            core::mem::forget((receipt, disk));
+        }
+    }
+}
+
+#[test]
+fn only_the_exact_anchor_publishes_a_restored_key() {
+    let mut source = Hive::new(HiveKind::Software);
+    source.create_key("Restored");
+    let image = nt_hive_core::encode_image(&source);
+    for file_id in [9, 10] {
+        let (mut set, _, leaf) = mounted_leaf_for_deletion();
+        let prepared = set.prepare_owned_restore_key(7, leaf, "Leaf", &image).unwrap();
+        let payload = crate::encode_hive_log_wal_payload(HiveLogWalPayload {
+            file_id, expected_log_len: 0, path: LOG, record: prepared.record(),
+        }).unwrap();
+        let (disk, receipt) = anchored_payload(payload);
+        let published = publish_anchored_hive_restore_key(&mut set, prepared, receipt, 9, 0, LOG);
+        assert_eq!(set.hive(7).unwrap().open_key(r"Leaf\Restored").is_some(), file_id == 9);
+        if let Err((error, prepared, receipt)) = published {
+            assert_eq!((file_id, error), (10, HiveWalPublicationError::WrongPayload));
+            assert!(set.release_unentered_owned_restore_key(prepared).is_err());
             core::mem::forget((receipt, disk));
         }
     }

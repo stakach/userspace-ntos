@@ -312,6 +312,9 @@ pub mod hive_mutation_kind {
     pub const COPY_KEY: u16 = 13;
     /// Delete the key at `path` and everything below it; no name, no data.
     pub const DELETE_SUBTREE: u16 = 14;
+    /// Replace the content of the key at `path` by the root of the hive image in data; no name.
+    /// The only valid flag is FORCE.
+    pub const RESTORE_SUBTREE: u16 = 15;
 }
 
 pub mod hive_create_child_metadata;
@@ -325,6 +328,8 @@ pub mod hive_mutation_flags {
     /// Create the child as a symbolic link key (REG_OPTION_CREATE_LINK); a durable one is
     /// journaled with its kind.
     pub const SYMBOLIC_LINK: u16 = 1 << 2;
+    /// Restore a key even though keys below it are open; those then name deleted keys.
+    pub const FORCE: u16 = 1 << 3;
 }
 
 /// Operation carried by [`CmLaunchPlanRequest::operation`].

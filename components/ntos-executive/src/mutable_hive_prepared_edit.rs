@@ -3,8 +3,8 @@
 
 use nt_fs::{AnchoredWalPublication, RegistryWalContinuation, VerifiedPairedWalSnapshot};
 use nt_hive_core::{CellId, MutableHiveSet, OwnedPreparedCreateChild, OwnedPreparedDeleteKey,
-    OwnedPreparedDeleteValue, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, OwnedPreparedSetKeySecurity,
-    OwnedPreparedSetValue};
+    OwnedPreparedDeleteValue, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, OwnedPreparedRestoreKey,
+    OwnedPreparedSetKeySecurity, OwnedPreparedSetValue};
 
 pub(crate) enum PreparedEdit {
     Value(OwnedPreparedSetValue),
@@ -13,6 +13,7 @@ pub(crate) enum PreparedEdit {
     DeleteValue(OwnedPreparedDeleteValue),
     DeleteKey(OwnedPreparedDeleteKey),
     RenameKey(OwnedPreparedRenameKey),
+    RestoreKey(OwnedPreparedRestoreKey),
     LastWriteTime(OwnedPreparedLastWriteTime),
 }
 
@@ -35,6 +36,7 @@ impl PreparedEdit {
             Self::Security(security) => security.record(),
             Self::DeleteValue(delete) => delete.record(), Self::DeleteKey(delete) => delete.record(),
             Self::RenameKey(rename) => rename.record(),
+            Self::RestoreKey(restore) => restore.record(),
             Self::LastWriteTime(time) => time.record(),
         }
     }
@@ -48,6 +50,7 @@ impl PreparedEdit {
             Self::DeleteValue(delete) => delete.mark_entered(),
             Self::DeleteKey(delete) => delete.mark_entered(),
             Self::RenameKey(rename) => rename.mark_entered(),
+            Self::RestoreKey(restore) => restore.mark_entered(),
             Self::LastWriteTime(time) => time.mark_entered(),
         }
     }
@@ -67,6 +70,8 @@ impl PreparedEdit {
                 .map_err(|(_, prepared)| Self::DeleteKey(prepared)),
             Self::RenameKey(prepared) => hives.release_unentered_owned_rename_key(prepared)
                 .map_err(|(_, prepared)| Self::RenameKey(prepared)),
+            Self::RestoreKey(prepared) => hives.release_unentered_owned_restore_key(prepared)
+                .map_err(|(_, prepared)| Self::RestoreKey(prepared)),
             Self::LastWriteTime(prepared) => hives.release_unentered_owned_last_write_time(prepared)
                 .map_err(|(_, prepared)| Self::LastWriteTime(prepared)),
         }
@@ -102,6 +107,10 @@ impl PreparedEdit {
                 hives, prepared, anchored, file_id, expected_log_len, log_path,
             ).map(|(continuation, pair)| (None, continuation, pair))
                 .map_err(|(_, prepared, anchored)| (Self::RenameKey(prepared), anchored)),
+            Self::RestoreKey(prepared) => nt_fs::publish_anchored_hive_restore_key(
+                hives, prepared, anchored, file_id, expected_log_len, log_path,
+            ).map(|(continuation, pair)| (None, continuation, pair))
+                .map_err(|(_, prepared, anchored)| (Self::RestoreKey(prepared), anchored)),
             Self::LastWriteTime(prepared) => nt_fs::publish_anchored_hive_last_write_time(
                 hives, prepared, anchored, file_id, expected_log_len, log_path,
             ).map(|(continuation, pair)| (None, continuation, pair))

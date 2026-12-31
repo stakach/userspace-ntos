@@ -4402,6 +4402,15 @@ pub(super) fn pin_scsi(
     Some((ticket, use_ticket, owner))
 }
 
+/// Whether the driver's block at `component_address` is still the one that root recorded.
+/// Needs no pool lock.
+unsafe fn known_unlocked(inst: DriverInstance, component_address: u64, generation: u64) -> bool {
+    hosted_pool_arena(inst.exec_pool_va).known_generation(component_address) == Some(generation)
+}
+
+/// Whether the pinned request is intact and may be forwarded or completed. Root has records of
+/// every block involved, so a stopped thread of the driver that holds its pool lock cannot make
+/// an intact request look like one that is gone.
 pub(super) fn matches(
     instance_index: usize,
     owner: SourceIrpAllocation,
@@ -4420,9 +4429,9 @@ pub(super) fn matches(
     let Some(inst) = instance(instance_index) else {
         return false;
     };
-    let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
+    if !unsafe { known_unlocked(inst, owner.component_address, owner.pool_generation) } {
         return false;
-    };
+    }
     let mut current = allocation_unlocked(
         instance_index,
         inst,
@@ -4438,7 +4447,9 @@ pub(super) fn matches(
     }
     match auxiliary().snapshot(ticket, owner) {
         Ok((auxiliary, phase)) => unsafe {
-            auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase)
+            auxiliary.pool_blocks(phase).all(|block| {
+                known_unlocked(inst, block.component_address, block.pool_generation)
+            }) && auxiliary_matches_unlocked(instance_index, inst, auxiliary, phase)
         },
         Err(SourceIrpAuxiliaryError::NotFound) => true,
         Err(_) => false,

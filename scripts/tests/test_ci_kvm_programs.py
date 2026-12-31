@@ -1,9 +1,13 @@
 import json
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
-                                         contains_process_list)
+                                         contains_new_notepad, contains_process_list,
+                                         contains_run_dialog, prove_closed_programs,
+                                         prove_process_list, VisualProof)
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
 
@@ -48,6 +52,18 @@ class ProgramsTests(unittest.TestCase):
         self.assertFalse(contains_closed_programs(text, ["ver.exe"]))
         self.assertFalse(contains_closed_programs("taskkill /im notepad.exe\n", ["notepad.exe"]))
 
+    def test_the_run_dialog_is_opened_by_its_hotkey_and_then_starts_a_program(self):
+        steps = json.loads(SCRIPT.read_text())["steps"][-2:]
+        self.assertEqual([step["name"] for step in steps], ["run-dialog", "run-dialog-program"])
+        self.assertEqual(steps[0]["actions"], [{"key": ["meta_l", "r"]}])
+        self.assertTrue(all("readiness_poll_seconds" in step for step in steps))
+
+    def test_a_typed_command_is_neither_the_dialog_nor_the_program(self):
+        self.assertTrue(contains_run_dialog("Run\n\nType the name of a program, folder"))
+        self.assertFalse(contains_run_dialog("Run\n\nProgram Files"))
+        self.assertTrue(contains_new_notepad("Untitled - Notepad"))
+        self.assertFalse(contains_new_notepad("Open: notepad"))
+
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
         self.assertTrue(contains_process_list(table, ["explorer.exe"]))
@@ -60,6 +76,43 @@ class ProgramsTests(unittest.TestCase):
         self.assertTrue(contains_process_list(text, ["explorer.exe", "spoolsv.exe"]))
         self.assertFalse(contains_process_list(text, ["cmd.exe"]))
         self.assertFalse(contains_process_list(text, ["sv.exe"]))
+
+    def test_a_console_is_read_by_rows_when_scattered_text_loses_a_word(self):
+        # First boot of run 52900991952: explorer.exe's id came before its name.
+        scattered = "Command Prompt\n\n488\n\nexplorer.exe\n\n19,160\n"
+        readings = []
+
+        def recognise(command, **_):
+            readings.append(command[-1])
+            text = "explorer.exe 488 1 19,160 K\n" if command[-1] == "6" else scattered
+            return SimpleNamespace(stdout=text.encode(), stderr=b"", returncode=0)
+
+        module = "scripts.ci_kvm_visual_proof."
+        with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
+                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "crop_ppm", return_value=b""), \
+                mock.patch(module + "subprocess.run", side_effect=recognise):
+            self.assertTrue(prove_process_list("frame.ppm", ["explorer.exe"]).passed)
+            self.assertEqual(readings, ["11", "11", "6"])
+            self.assertFalse(prove_process_list("frame.ppm", ["cmd.exe"]).passed)
+
+    def test_a_closed_program_is_found_when_its_row_was_scattered(self):
+        # First boot of run 52907570114: a word of the row before stood between name and id.
+        scattered = 'Command Prompt\n\n"winmine. exe\n\nsent to\n\nwith PID 1160,\n'
+        self.assertFalse(contains_closed_programs(scattered, ["winmine.exe"]))
+        row = 'Close message sent to top-level windows of process "winmine.exe" with PID 1160.\n'
+
+        def recognise(command, **_):
+            text = row if command[-1] == "6" else scattered
+            return SimpleNamespace(stdout=text.encode(), stderr=b"", returncode=0)
+
+        module = "scripts.ci_kvm_visual_proof."
+        with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
+                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "crop_ppm", return_value=b""), \
+                mock.patch(module + "subprocess.run", side_effect=recognise):
+            self.assertTrue(prove_closed_programs("frame.ppm", ["winmine.exe"]).passed)
+            self.assertFalse(prove_closed_programs("frame.ppm", ["calc.exe"]).passed)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ pub(crate) enum CommittedChange {
     KeyDeleted,
     /// Carries the new canonical path; the change itself is named by the old one.
     KeyRenamed(String),
+    KeyRestored,
     KeyCreated,
     /// `Select` names a new control set: the keys that came and went with it.
     ControlSetSaved { saved: String, retired: Option<String> },
@@ -91,6 +92,7 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
                         CommittedChange::Values,
                     ExistingMutationKind::SetSecurity => CommittedChange::Security,
                     ExistingMutationKind::DeleteKey => CommittedChange::KeyDeleted,
+                    ExistingMutationKind::RestoreKey => CommittedChange::KeyRestored,
                     // A time is not a change that a registry notification reports.
                     ExistingMutationKind::SetLastWriteTime => return None,
                     ExistingMutationKind::RenameKey { .. } => unreachable!("matched above"),
@@ -116,6 +118,7 @@ unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: &Com
         CommittedChange::Security => handler.registry_key_security_changed(path),
         CommittedChange::KeyDeleted => handler.registry_key_deleted(path),
         CommittedChange::KeyRenamed(new) => handler.registry_key_renamed(path, new),
+        CommittedChange::KeyRestored => handler.registry_key_restored(path),
         CommittedChange::KeyCreated => handler.registry_subkey_created(path),
         CommittedChange::ControlSetSaved { saved, retired } => {
             handler.registry_subkey_created(saved);
@@ -183,6 +186,7 @@ enum ExistingMutationKind {
     DeleteKey,
     /// The canonical paths of the key before and after the rename, once CM committed it.
     RenameKey { name: String, committed: Option<(String, String)> },
+    RestoreKey,
 }
 
 /// CM has committed a rename: every handle at or below the key takes its new path before any other
@@ -1810,6 +1814,7 @@ pub(crate) unsafe fn submit_hosted_existing(
         SystemHiveMutation::SetLastWriteTime { path, .. } =>
             (ExistingMutationKind::SetLastWriteTime, *path),
         SystemHiveMutation::DeleteKey { path } => (ExistingMutationKind::DeleteKey, *path),
+        SystemHiveMutation::RestoreSubtree { path, .. } => (ExistingMutationKind::RestoreKey, *path),
         SystemHiveMutation::RenameKey { path, name } => (
             ExistingMutationKind::RenameKey { name: String::from(*name), committed: None }, *path),
         _ => {
@@ -2327,6 +2332,9 @@ unsafe fn advance(
                         ExistingMutationKind::RenameKey { .. } => {
                             CM_RUNTIME_SYSTEM_RENAME_KEYS.fetch_add(1, Ordering::Relaxed);
                         }
+                        ExistingMutationKind::RestoreKey => {
+                            CM_RUNTIME_SYSTEM_RESTORE_KEYS.fetch_add(1, Ordering::Relaxed);
+                        }
                         ExistingMutationKind::DeleteKey => {
                             CM_RUNTIME_SYSTEM_DELETE_KEYS.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2531,6 +2539,7 @@ unsafe fn advance(
                                             ExistingMutationKind::SetLastWriteTime => b"set-write-time-completion",
                                             ExistingMutationKind::DeleteKey => b"delete-key-completion",
                                             ExistingMutationKind::RenameKey { .. } => b"rename-key-completion",
+                                            ExistingMutationKind::RestoreKey => b"restore-key-completion",
                                         };
                                         crate::registry_security_audit::admission_error(
                                             operation, &path, work.status, caller.pi, caller.tid,

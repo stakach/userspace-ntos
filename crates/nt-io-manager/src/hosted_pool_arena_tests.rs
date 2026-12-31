@@ -283,3 +283,68 @@ fn a_block_the_root_allocates_is_known_to_it() {
     assert!(!pool.free_private(block));
     pool.free(block).unwrap();
 }
+
+/// A driver thread can be stopped after any store of its own allocation or free. The root still
+/// recognises the blocks it has records of, and no others.
+#[test]
+fn the_root_recognises_its_blocks_after_every_single_store() {
+    /// Takes a copy of the pool after each store.
+    struct Watched(Words, Vec<Vec<u64>>);
+    impl HostedPoolMemory for Watched {
+        fn read(&self, offset: u64) -> u64 {
+            self.0.read(offset)
+        }
+        fn write(&mut self, offset: u64, value: u64) {
+            self.0.write(offset, value);
+            self.1.push(self.0 .0.clone());
+        }
+        fn used(&self) -> u64 {
+            self.0.used()
+        }
+        fn publish_used(&mut self, used: u64) {
+            self.0.publish_used(used);
+            self.1.push(self.0 .0.clone());
+        }
+    }
+    const SMALL: u64 = 0x4000;
+    let memory = Watched(Words(vec![0; SMALL as usize / 8]), Vec::new());
+    let mut pool = HostedPoolArena::new(memory, ADDRESS, SMALL, DATA);
+    let mut known = Vec::new();
+    let mut private = Vec::new();
+    for size in [40, 200, 16, 500, 72] {
+        private.push(pool.allocate(size).unwrap());
+        let block = pool.allocate_known(size).unwrap();
+        let generation = pool.known_generation(block).expect("a block of the root");
+        known.push((block, generation));
+    }
+    pool.memory.1.clear();
+    // Splits, joins and extensions on both sides of every known block.
+    for size in [24, 300, 90, 700] {
+        for block in private.drain(..) {
+            assert!(pool.free_private(block));
+        }
+        for size in [size, 16, size / 2] {
+            private.push(pool.allocate(size).unwrap());
+        }
+    }
+    let copies = core::mem::take(&mut pool.memory.1);
+    assert!(copies.len() > 60, "{}", copies.len());
+    for copy in copies {
+        let stopped = HostedPoolArena::new(Words(copy), ADDRESS, SMALL, DATA);
+        for (block, generation) in &known {
+            assert_eq!(stopped.known_generation(*block), Some(*generation));
+            assert_eq!(stopped.known_generation(*block + 16), None);
+        }
+    }
+    for block in private {
+        assert_eq!(pool.known_generation(block), None, "the root has no record of it");
+    }
+    let (first, generation) = known[0];
+    pool.free(first).unwrap();
+    assert_eq!(pool.known_generation(first), None);
+    let again = pool.allocate_known(40).unwrap();
+    assert_ne!(pool.known_generation(again), Some(generation), "another block at that address");
+    for address in [0, 8, ADDRESS, ADDRESS + DATA, ADDRESS + SMALL, u64::MAX] {
+        assert_eq!(pool.known_generation(address), None);
+    }
+}
