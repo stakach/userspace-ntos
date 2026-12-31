@@ -1,10 +1,13 @@
 import json
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
                                          contains_new_notepad, contains_process_list,
-                                         contains_run_dialog)
+                                         contains_run_dialog, prove_ping,
+                                         prove_process_list, VisualProof)
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
 
@@ -73,6 +76,28 @@ class ProgramsTests(unittest.TestCase):
         self.assertTrue(contains_process_list(text, ["explorer.exe", "spoolsv.exe"]))
         self.assertFalse(contains_process_list(text, ["cmd.exe"]))
         self.assertFalse(contains_process_list(text, ["sv.exe"]))
+
+    def test_a_table_is_read_by_rows_when_scattered_text_loses_a_cell(self):
+        # First boot of run 52900991952: explorer.exe's id came before its name.
+        scattered = "Command Prompt\n\n488\n\nexplorer.exe\n\n19,160\n"
+        readings = []
+
+        def recognise(command, **_):
+            readings.append(command[-1])
+            text = "explorer.exe 488 1 19,160 K\n" if command[-1] == "6" else scattered
+            return SimpleNamespace(stdout=text.encode(), stderr=b"", returncode=0)
+
+        module = "scripts.ci_kvm_visual_proof."
+        with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
+                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "crop_ppm", return_value=b""), \
+                mock.patch(module + "subprocess.run", side_effect=recognise):
+            self.assertTrue(prove_process_list("frame.ppm", ["explorer.exe"]).passed)
+            self.assertEqual(readings, ["11", "11", "6"])
+            self.assertFalse(prove_process_list("frame.ppm", ["cmd.exe"]).passed)
+            readings.clear()
+            self.assertFalse(prove_ping("frame.ppm", "127.0.0.1").passed)
+            self.assertEqual(readings, ["11", "11"], "other text keeps its readings")
 
 
 if __name__ == "__main__":
