@@ -1,6 +1,7 @@
 //! Hosted native Key admission: captured subject, real namespace, exact grant and reserved output.
 
 use super::*;
+use nt_object_manager::object_attributes::user_mode_attributes;
 use nt_process::RegistryKeyHandlePublication;
 use nt_user_host::registry_subject::RegistrySubject;
 
@@ -168,7 +169,7 @@ impl ExecNtHandler {
         steps.mark(3, crate::disk_census_ticks());
         let mut publication = match self
             .pm
-            .reserve_native_registry_key_handle(caller, flags & (0x2 | 0x200))
+            .reserve_native_registry_key_handle(caller, user_mode_attributes(flags) & 0x2)
         {
             Ok(publication) => publication,
             Err(status) => {

@@ -8,6 +8,7 @@ use nt_object_manager::object_attributes;
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
 use nt_address_space::placeholder::PlaceholderUse;
+use nt_address_space::status_block::StatusBlock;
 use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
@@ -150,8 +151,13 @@ mod exec_thread_context;
 mod first_thread_context;
 #[path = "wow64_thread_context.rs"]
 mod wow64_thread_context;
+#[path = "wow64_status_block.rs"]
+mod wow64_status_block;
+#[path = "created_thread_stack.rs"]
+mod created_thread_stack;
 #[path = "wow64_thread_start.rs"]
 mod wow64_thread_start;
+pub(crate) use wow64_thread_start::MadeStacks;
 #[path = "initial_thread_creation.rs"]
 pub(crate) mod initial_thread_creation;
 
@@ -12397,7 +12403,7 @@ impl ExecNtHandler {
         let apc = nt_process::UserApc {
             routine: apc_routine,
             normal_context: apc_context,
-            system_argument1: iosb,
+            system_argument1: StatusBlock::from_word(iosb).address(),
             system_argument2: 0,
             options: nt_types::UserApcOptions::NONE,
         };
@@ -12668,16 +12674,14 @@ impl ExecNtHandler {
         status: u32,
         information: u64,
     ) -> bool {
-        if iosb == 0 || !self.probe_user_output(iosb, 16) {
-            return false;
-        }
-        self.publish_file_io_status(iosb, status, information).is_ok()
+        self.probe_file_io_output(iosb, None).is_ok()
+            && self.publish_file_io_status(iosb, status, information).is_ok()
     }
 
     unsafe fn nt_device_io_control_file_service(&mut self, args: &[u64]) -> u32 {
         let iosb = args[4];
-        if iosb == 0 || !self.probe_user_output(iosb, 16) {
-            return STATUS_ACCESS_VIOLATION;
+        if let Err(status) = self.probe_file_io_output(iosb, None) {
+            return status;
         }
 
         let ioctl = nt_ulong_arg(args[5]);
@@ -13162,10 +13166,10 @@ impl ExecNtHandler {
         if iosb == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        if iosb & 7 != 0 || (buffer_length != 0 && buffer & 3 != 0) {
+        if !StatusBlock::from_word(iosb).is_aligned() || (buffer_length != 0 && buffer & 3 != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
-        if !self.probe_user_output(iosb, 16)
+        if self.probe_file_io_output(iosb, None).is_err()
             || (buffer_length != 0
                 && (buffer == 0 || !self.probe_user_output(buffer, buffer_length as usize)))
         {
@@ -13425,7 +13429,7 @@ impl ExecNtHandler {
         } else {
             None
         };
-        if iosb == 0 || !self.probe_user_output(iosb, 16) || args[5] == 0 || args[6] == 0 {
+        if self.probe_file_io_output(iosb, None).is_err() || args[5] == 0 || args[6] == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
         let byte_offset = match self.capture_user_u64(args[5]) {
@@ -13882,7 +13886,7 @@ impl ExecNtHandler {
         if start.rip == 0 {
             reject!(b"null-start-address", STATUS_INVALID_PARAMETER);
         }
-        if let Err(status) = self.admit_additional_thread(target_pi, initial_context.is_for_32_bit_code()) {
+        if let Err(status) = self.admit_start_mode(target_pi, &initial_context) {
             reject!(b"start-mode", status);
         }
         if let Err(status) = self.validate_hosted_caller_stack(target_pi, start, initial_teb) {
@@ -13894,7 +13898,7 @@ impl ExecNtHandler {
         let Some(slot) = self.first_free_hosted_tp_worker_slot(target_pi) else {
             reject!(b"no-free-thread-slot", STATUS_INSUFFICIENT_RESOURCES);
         };
-        let publication = match self.prepare_hosted_thread_publication(
+        let mut publication = match self.prepare_hosted_thread_publication(
             target_pi,
             caller_pid,
             start,
@@ -13914,7 +13918,16 @@ impl ExecNtHandler {
             self.abort_hosted_thread_publication(publication);
             reject!(b"reserve-thread-slot", STATUS_INSUFFICIENT_RESOURCES);
         }
-        if !self.remember_hosted_thread_user_stack(tid, initial_teb) {
+        let thread = match self.prepare_thread_start(target_pi, initial_context, initial_teb) {
+            Ok(thread) => thread,
+            Err(status) => {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return status;
+            }
+        };
+        publication.made_stacks = thread.made_stacks;
+        let start = thread.context.startup_projection();
+        if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
             return nt_process::STATUS_INVALID_PARAMETER;
         }
@@ -13923,8 +13936,8 @@ impl ExecNtHandler {
             slot,
             pml4,
             start,
-            initial_context,
-            stack_origin: ThreadStackOrigin::Caller(initial_teb),
+            initial_context: thread.context,
+            stack_origin: thread.origin,
             cid_proc: target_pid as u64,
             cid_thread: tid,
             resume: !create_suspended,
@@ -13989,9 +14002,9 @@ impl ExecNtHandler {
         Ok((worker_slot, publication))
     }
 
-    /// Prepare a thread whose stack the kernel builds in its bounded worker window: the shared
-    /// admission for NtCreateThreadEx and kernel-mode RtlCreateUserThread. Nothing is published
-    /// until the service loop (or the provider spawn) commits the returned request.
+    /// Prepare a thread whose stack the kernel builds, for a 64-bit thread in its bounded worker
+    /// window: the shared admission for NtCreateThreadEx and kernel-mode RtlCreateUserThread.
+    /// Nothing is published until the service loop (or the provider spawn) commits the returned request.
     fn prepare_constructor_stack_thread(
         &mut self,
         target_pi: usize,
@@ -14001,9 +14014,14 @@ impl ExecNtHandler {
         create_suspended: bool,
         hide_from_debugger: bool,
         handle_out: u64,
+        stack: created_thread_stack::StackRequest,
     ) -> Result<HostedThreadSpawnRequest, u32> {
-        self.admit_additional_thread(target_pi, false)?;
-        let (slot, publication) = self.create_hosted_worker_thread_from_start(
+        let wow64 = unsafe { ClientEnvironment::of_process(target_pi) }.peb32.is_some();
+        // The stack in the worker window has a fixed size.
+        if !wow64 && stack != Default::default() {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        let (slot, mut publication) = self.create_hosted_worker_thread_from_start(
             target_pi,
             caller_pid,
             desired_access,
@@ -14013,6 +14031,30 @@ impl ExecNtHandler {
             handle_out,
             0,
         )?;
+        if wow64 {
+            let thread = match unsafe {
+                self.prepare_wow64_routine(target_pi, start.rip, start.rcx, stack)
+            } {
+                Ok(thread) => thread,
+                Err(status) => {
+                    self.abort_unbuilt_hosted_thread_request(publication);
+                    return Err(status);
+                }
+            };
+            publication.made_stacks = thread.made_stacks;
+            if !self.remember_hosted_thread_user_stack(publication.tid(), thread.stack) {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            return Ok(HostedThreadSpawnRequest {
+                pi: target_pi,
+                slot,
+                start: thread.context.startup_projection(),
+                initial_context: thread.context,
+                stack_origin: thread.origin,
+                publication,
+            });
+        }
         let start = nt_thread_start::Amd64ThreadContext { rsp: self.thread_window(target_pi, slot).context_rsp(), ..start };
         let initial_context = match nt_thread_start::amd64_context::InitialAmd64Context::constructor(
             start, HIGHEST_USER_ADDRESS,
@@ -14077,7 +14119,7 @@ impl ExecNtHandler {
         let out_writes = self.out_writes_n;
         let request = self.prepare_constructor_stack_thread(
             target_pi, caller.effective_process(), THREAD_ALL_ACCESS, start,
-            create_suspended, false, 0,
+            create_suspended, false, 0, Default::default(),
         )?;
         let publication = &request.publication;
         let (handle, tid) = (publication.handle(), publication.tid());
@@ -14122,9 +14164,8 @@ impl ExecNtHandler {
             self.queue_write(thread_handle_out, 0);
             return STATUS_NOT_SUPPORTED;
         }
-        // The hosted worker-window stack is fixed and owned by the kernel thread mechanism. Do not
-        // accept caller stack geometry until NtCreateThreadEx can honor it exactly.
-        if args[7] != 0 || args[8] != 0 || args[9] != 0 || args[10] != 0 {
+        // No attribute of the list is honoured yet.
+        if args[10] != 0 {
             self.queue_write(thread_handle_out, 0);
             return STATUS_NOT_SUPPORTED;
         }
@@ -14173,6 +14214,11 @@ impl ExecNtHandler {
             create_suspended,
             hide_from_debugger,
             thread_handle_out,
+            created_thread_stack::StackRequest {
+                zero_bits: args[7],
+                commit: args[8],
+                reserve: args[9],
+            },
         ) {
             Ok(request) => request,
             Err(status) => {
@@ -14315,6 +14361,7 @@ impl ExecNtHandler {
             client_id_out,
             kind,
             fresh,
+            made_stacks: Default::default(),
         })
     }
 
@@ -14384,6 +14431,7 @@ impl ExecNtHandler {
         publication: PreparedHostedThreadPublication,
     ) {
         let _ = self.pm.cancel_bound_handle(publication.handle);
+        unsafe { self.free_made_stacks(publication.owner_pi, publication.made_stacks) };
         if publication.handle_out != 0 {
             self.queue_write(publication.handle_out, 0);
         }
@@ -14541,9 +14589,7 @@ impl ExecNtHandler {
         let Some(pid) = self.pm_pid_for_pi(self.pi) else {
             return STATUS_INVALID_HANDLE;
         };
-        if let Err(status) = self.admit_additional_thread(
-            self.pi, initial_context.is_for_32_bit_code(),
-        ) {
+        if let Err(status) = self.admit_start_mode(self.pi, &initial_context) {
             return status;
         }
         let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
@@ -14563,7 +14609,7 @@ impl ExecNtHandler {
             print_str(b"\n");
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        let publication = match self.prepare_hosted_thread_publication(
+        let mut publication = match self.prepare_hosted_thread_publication(
             self.pi,
             pid,
             start,
@@ -14583,7 +14629,16 @@ impl ExecNtHandler {
             self.abort_hosted_thread_publication(publication);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if !self.remember_hosted_thread_user_stack(tid, initial_teb) {
+        let thread = match self.prepare_thread_start(self.pi, initial_context, initial_teb) {
+            Ok(thread) => thread,
+            Err(status) => {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return status;
+            }
+        };
+        publication.made_stacks = thread.made_stacks;
+        let start = thread.context.startup_projection();
+        if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
             return STATUS_INVALID_PARAMETER;
         }
@@ -14591,8 +14646,8 @@ impl ExecNtHandler {
             pi: self.pi,
             slot,
             start,
-            initial_context,
-            stack_origin: ThreadStackOrigin::Caller(initial_teb),
+            initial_context: thread.context,
+            stack_origin: thread.origin,
             publication,
         });
         print_str(b"[tp-worker] claimed pi=");
@@ -28492,23 +28547,16 @@ impl ExecNtHandler {
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
 
-    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent.
+    /// `FileFsDeviceInformation` from the device the File was opened on. No request is sent, and
+    /// a request that is pending on a synchronous File is not waited for: a program asks this
+    /// about a console handle on which its parent is reading.
     unsafe fn service_hosted_query_device_information(
         &mut self,
-        handle: u64,
         iosb: u64,
         output: u64,
-        capture: &file_capture::HostedFileCapture,
         device: nt_io_manager::DeviceId,
         mounted: bool,
     ) -> u32 {
-        let route = capture.route;
-        match self.prepare_hosted_file_io(route, handle, capture.granted_access) {
-            Ok(true) => {}
-            Ok(false) => return STATUS_PENDING,
-            Err(status) => return status,
-        }
-        // Inline queries own Busy/reference retirement, but never change the File event.
         let result = driver_launch::device_information(device, mounted).and_then(|bytes| {
             if self.xas_try_write_buf(output, &bytes)
                 && self.write_current_iosb(iosb, nt_fs::STATUS_SUCCESS, bytes.len() as u64)
@@ -28518,7 +28566,6 @@ impl ExecNtHandler {
                 Err(STATUS_ACCESS_VIOLATION)
             }
         });
-        self.release_file_reference(route.file_id);
         result.map_or_else(|status| status, |()| nt_fs::STATUS_SUCCESS)
     }
 
@@ -32698,6 +32745,12 @@ impl ExecNtHandler {
         args: &[u64],
         _out: &mut alloc::vec::Vec<u8>,
     ) -> u32 {
+        // SAFETY: the current process is the caller.
+        let with_32_bit_block = match unsafe { self.with_32_bit_status_block(ctx.service, args) } {
+            Ok(changed) => changed,
+            Err(status) => return status,
+        };
+        let args = with_32_bit_block.as_ref().map_or(args, |changed| &changed[..args.len()]);
         match ctx.service {
             NativeService::NtGetCurrentProcessorNumber => {
                 // The scalar route owns this syscall before table dispatch. This arm is
@@ -33587,8 +33640,8 @@ impl ExecNtHandler {
             // manufacturing pipe progress.
             NativeService::NtFsControlFile => unsafe {
                 let iosb = args[4];
-                if iosb == 0 || !self.probe_user_output(iosb, 16) {
-                    return STATUS_ACCESS_VIOLATION;
+                if let Err(status) = self.probe_file_io_output(iosb, None) {
+                    return status;
                 }
                 // Route endpoint and root/control FSCTLs through the canonical File/device owner.
                 // ReactOS NPFS itself owns LISTEN, WAIT, timeout, cancellation, and wake ordering.
@@ -33839,8 +33892,7 @@ impl ExecNtHandler {
                     && !routed_hosted_fsctl
                     && self.current_apc_handoff.is_none()
                 {
-                    self.xas_write_buf(iosb, &(status as u32).to_le_bytes());
-                    self.xas_write_buf(iosb + 8, &information.to_le_bytes());
+                    let _ = self.write_current_iosb(iosb, status as u32, information);
                 }
                 if routed_hosted_fsctl
                     && (status as u32) != STATUS_PENDING
@@ -38009,7 +38061,7 @@ impl ExecNtHandler {
                         Ok(VolumeQueryRoute::Driver) => {}
                         Ok(VolumeQueryRoute::Device { device, mounted }) => {
                             return self.service_hosted_query_device_information(
-                                args[0], iosb, output, capture, device, mounted,
+                                iosb, output, device, mounted,
                             );
                         }
                         Err(status) => return status,

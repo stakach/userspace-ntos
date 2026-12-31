@@ -143,3 +143,16 @@ fn native_publication_uses_shared_byte_exact_context_policy() {
         );
     }
 }
+
+#[test]
+fn an_unwind_ends_with_the_registers_of_a_long_jump() {
+    let source = syn::parse_file(include_str!("../../nt-ntdll-dll/src/seh.rs")).unwrap();
+    let mut unwind = Calls::default();
+    unwind.visit_block(function(&source, "rtl_unwind_ex_from_context"));
+    assert!(unwind.has("restore_with_record") && !unwind.has("nt_continue"));
+    let mut restore = Calls::default();
+    restore.visit_block(function(&source, "restore_with_record"));
+    for name in ["STATUS_LONGJUMP", "restore_from_jump_buffer", "nt_continue"] {
+        assert!(restore.has(name), "{name}");
+    }
+}

@@ -27,6 +27,7 @@ nt-types = { path = "../nt-types" }
 nt-unwind = { path = "../nt-unwind" }
 nt-user-host = { path = "../nt-user-host" }
 nt-wow64 = { path = "../nt-wow64" }
+nt-syscall-abi = { path = "../nt-syscall-abi" }
 nt-address-space = { path = "../nt-address-space" }
 nt-memory-manager = { path = "../nt-memory-manager" }
 nt-exe-image = { path = "../nt-exe-image" }

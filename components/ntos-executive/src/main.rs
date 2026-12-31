@@ -708,8 +708,13 @@ unsafe fn release_hosted_thread_resources(resources: HostedThreadResources) {
     recycle_mapped_cap(resources.teb2_scratch);
     release_unmapped_owned_thread_frame(resources.teb2_owner);
 
-    recycle_mapped_cap(resources.acs_target);
-    release_mapped_owned_thread_frame(resources.acs_owner);
+    take_registered_thread_page(
+        resources.client_pi,
+        resources.teb_va() + 0x2000,
+        resources.teb3_owner,
+    );
+    recycle_mapped_cap(resources.teb3_target);
+    release_mapped_owned_thread_frame(resources.teb3_owner);
     recycle_mapped_cap(resources.ipc_owner);
     recycle_mapped_cap(resources.tramp_target);
     release_mapped_owned_thread_frame(resources.tramp_owner);
@@ -19635,16 +19640,16 @@ unsafe fn terminate_hosted_thread_mechanism(
     }
     // The stop above already acknowledged; no second Suspend after cancellation erased its owner.
     let suspend = 0;
-    let stack_release = if suspend == 0 {
+    let stack_releases = if suspend == 0 {
         match handler.capture_hosted_thread_stack_release(tid, tcb) {
-            Ok(request) => request,
+            Ok(requests) => requests,
             Err(_) => {
                 trace_hosted_thread_retire_gate(tid, b"stack-capture", tcb);
                 return false;
             }
         }
     } else {
-        None
+        [None, None]
     };
     // Cancellation/redrive above may reenter native routing. Recheck the retained placement
     // immediately before deleting the physical TCB and its SC-bearing mechanism.
@@ -19671,7 +19676,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         }
         let runtime = handler.release_hosted_thread_runtime(tid);
         if let Some(runtime) = runtime {
-            if let Some(request) = stack_release {
+            for request in stack_releases.into_iter().flatten() {
                 if let Err(status) = handler.release_requested_thread_user_stack(runtime, request) {
                     handler.trace_thread_stack_release_failure(runtime, status, b"release");
                 }
@@ -24381,6 +24386,8 @@ pub(crate) struct PreparedHostedThreadPublication {
     client_id_out: u64,
     kind: HostedThreadPublicationKind,
     fresh: nt_process::FreshHostedThreadPreparation,
+    /// To be freed if the thread is given up.
+    made_stacks: exec_handler::MadeStacks,
 }
 
 impl PreparedHostedThreadPublication {
@@ -24405,7 +24412,36 @@ impl PreparedHostedThreadPublication {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ThreadStackOrigin {
     Caller(nt_thread_start::InitialTeb64),
+    /// The caller made the stack of the 32-bit code, the kernel the one the thread starts on.
+    Wow64(Wow64Thread),
     ConstructorStack,
+}
+
+/// A thread of a WOW64 process, after the first one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Wow64Thread {
+    pub(crate) native: nt_thread_start::InitialTeb64,
+    /// The saved 32-bit registers, which are also the end of the usable 64-bit stack.
+    pub(crate) cpu_area: u64,
+    pub(crate) stack32: nt_wow64::teb::Stack32,
+}
+
+impl ThreadStackOrigin {
+    /// The stack the thread starts on, if it is an ordinary allocation of the process.
+    pub(crate) const fn allocated_stack(self) -> Option<nt_thread_start::InitialTeb64> {
+        match self {
+            Self::Caller(stack) => Some(stack),
+            Self::Wow64(thread) => Some(thread.native),
+            Self::ConstructorStack => None,
+        }
+    }
+
+    const fn wow64(self) -> Option<Wow64Thread> {
+        match self {
+            Self::Wow64(thread) => Some(thread),
+            _ => None,
+        }
+    }
 }
 
 /// A prepared thread whose seL4 mechanism the service loop still has to build.
@@ -27457,7 +27493,7 @@ fn hosted_thread_client_frame_keys_available(t: &HostedThread, layout: ThreadMem
         }
         page += 0x1000;
     }
-    for page in [t.teb_va, t.teb_va + 0x1000] {
+    for page in [t.teb_va, t.teb_va + 0x1000, t.teb_va + 0x2000] {
         if unsafe { (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY)).get(t.client_pi, page) }
             .is_some()
         {
@@ -27483,7 +27519,7 @@ unsafe fn spawn_hosted_thread(
         return Err(HostedThreadSpawnFailure::Unstarted);
     }
     let caller_stack = t.user_context.filter(|context| {
-        matches!(context.stack_origin, ThreadStackOrigin::Caller(_))
+        context.stack_origin.allocated_stack().is_some()
     });
     if let Some(context) = caller_stack {
         if handler.validate_hosted_caller_stack(
@@ -27715,9 +27751,10 @@ unsafe fn spawn_hosted_thread_mechanism(
     core::ptr::write_volatile((scr + 0x40) as *mut u64, t.cid_proc);
     core::ptr::write_volatile((scr + 0x48) as *mut u64, t.cid_thread);
     core::ptr::write_volatile((scr + 0x60) as *mut u64, t.peb_va);
+    let wow64 = t.user_context.and_then(|context| context.stack_origin.wow64());
     let (teb_stack_base, teb_stack_limit, deallocation_stack) = match t.user_context {
         Some(loader) => (
-            loader.initial_teb.stack_base,
+            wow64.map_or(loader.initial_teb.stack_base, |thread| thread.cpu_area),
             loader.initial_teb.stack_limit,
             loader.initial_teb.allocated_stack_base,
         ),
@@ -27736,7 +27773,12 @@ unsafe fn spawn_hosted_thread_mechanism(
     // TEB. Measured (batch 53) on winlogon's main thread: the whole 2nd TEB page came back
     // overwritten with USER server-side data, so the ACS that used to live at TEB+0x1800 held the
     // non-pointer `ActiveFrame = 0x0000_0006_0010_0000`. Real NT keeps this structure on the heap.
-    let acs_va = t.teb_va + 0x2000;
+    // A WOW64 thread has its 32-bit TEB there. Its 64-bit stack is behind the 64-bit TEB.
+    let third_page = t.teb_va + 0x2000;
+    let acs_va = match wow64 {
+        Some(_) => t.teb_va + img_spawn::wow64_spawn::ACTIVATION_STACK_TEB_OFFSET,
+        None => third_page,
+    };
     core::ptr::write_volatile((scr + 0x2c8) as *mut u64, acs_va);
     // TEB page 2: StaticUnicodeString (MaximumLength=522, Buffer in TEB) + DeallocationStack.
     let teb2 = memory_cap!(b"teb-tail-frame", alloc_frame_r(), t.teb_va + 0x1000);
@@ -27812,28 +27854,54 @@ unsafe fn spawn_hosted_thread_mechanism(
             return failed!(b"teb-tail-register", ThreadConstructionError::Admission("registry-refused"), t.teb_va + 0x1000);
         }
     }
-    // The private ACS page is initialized only after scratch and target mappings are checked.
-    // Deliberately NOT `csrss_frame_put`-registered — win32k has no business with a
-    // thread's activation-context stack, and not registering it means a win32k fault at that VA can
-    // never be answered with this page.
-    let acs_frame = memory_cap!(b"activation-frame", alloc_frame_r(), acs_va);
-    resources.acs_owner = acs_frame;
-    let acs_scratch_map = page_map_r(acs_frame, scr + 0x4000, RW_NX, CAP_INIT_THREAD_VSPACE);
-    let acs_target_cap = memory_cap!(b"activation-target-cap", copy_thread_construction_cap(acs_frame), acs_va);
-    resources.acs_target = acs_target_cap;
-    let acs_target_map = page_map_r(acs_target_cap, acs_va, RW_NX, t.pml4);
-    if acs_scratch_map != 0 || acs_target_map != 0 {
-        print_str(b"[thread-life] ACS map failure scratch/target=");
-        print_u64(acs_scratch_map);
+    // The third page is initialized only after scratch and target mappings are checked. As the
+    // private ACS page it is deliberately NOT `csrss_frame_put`-registered — win32k has no
+    // business with a thread's activation-context stack, and not registering it means a win32k
+    // fault at that VA can never be answered with this page.
+    let third_frame = memory_cap!(b"teb-third-frame", alloc_frame_r(), third_page);
+    resources.teb3_owner = third_frame;
+    let third_scratch_map = page_map_r(third_frame, scr + 0x4000, RW_NX, CAP_INIT_THREAD_VSPACE);
+    let third_target_cap = memory_cap!(b"teb-third-target-cap", copy_thread_construction_cap(third_frame), third_page);
+    resources.teb3_target = third_target_cap;
+    let third_target_map = page_map_r(third_target_cap, third_page, RW_NX, t.pml4);
+    if third_scratch_map != 0 || third_target_map != 0 {
+        print_str(b"[thread-life] third TEB page map failure scratch/target=");
+        print_u64(third_scratch_map);
         print_str(b"/");
-        print_u64(acs_target_map);
+        print_u64(third_target_map);
         print_str(b"\n");
-        if acs_scratch_map != 0 {
-            return failed!(b"activation-scratch-map", ThreadConstructionError::Native(acs_scratch_map), scr + 0x4000);
+        if third_scratch_map != 0 {
+            return failed!(b"teb-third-scratch-map", ThreadConstructionError::Native(third_scratch_map), scr + 0x4000);
         }
-        return failed!(b"activation-target-map", ThreadConstructionError::Native(acs_target_map), acs_va);
+        return failed!(b"teb-third-target-map", ThreadConstructionError::Native(third_target_map), third_page);
     }
-    let acs = scr + 0x4000;
+    if let Some(thread) = wow64 {
+        // System calls name memory in the 32-bit TEB, so this third page is registered.
+        if !csrss_frame_put_with_source(
+            t.client_pi,
+            nt_memory_manager::MemoryLifetime::Process(binding.process),
+            third_page,
+            third_target_cap,
+            third_frame,
+        ) {
+            return failed!(b"teb32-register", ThreadConstructionError::Admission("registry-refused"), third_page);
+        }
+        memory_progress.record_teb(2);
+        let client = nt_ntdll_layout::ClientId {
+            unique_process: t.cid_proc, unique_thread: t.cid_thread,
+        };
+        let peb32 = ClientEnvironment::of_process(t.client_pi as usize).peb32;
+        let completed = peb32.is_some_and(|peb32| {
+            img_spawn::wow64_spawn::complete_thread_tebs(
+                scr, scr + 0x4000, t.teb_va, &client, peb32, &thread,
+            )
+            .is_ok()
+        });
+        if !completed {
+            return failed!(b"teb32", ThreadConstructionError::Admission("not-below-4gb"), third_page);
+        }
+    }
+    let acs = if wow64.is_some() { scr + (acs_va - t.teb_va) } else { scr + 0x4000 };
     core::ptr::write_volatile((acs + 0x00) as *mut u64, 0);
     core::ptr::write_volatile((acs + 0x08) as *mut u64, acs_va + 0x08);
     core::ptr::write_volatile((acs + 0x10) as *mut u64, acs_va + 0x08);
@@ -27994,6 +28062,10 @@ unsafe fn spawn_hosted_thread_mechanism(
     let e_gs = tcb_set_gs_base_r(tcb, t.teb_va);
     if e_gs != 0 {
         return failed!(b"tcb-set-gs", ThreadConstructionError::Native(e_gs), t.teb_va);
+    }
+    if wow64.is_some() {
+        let e_fs = tcb_set_fs_base_r(tcb, third_page);
+        if e_fs != 0 { return failed!(b"tcb-set-fs", ThreadConstructionError::Native(e_fs), third_page); }
     }
     let e_priority = tcb_set_priority_r(tcb, u64::from(initial_priority));
     if e_priority != 0 { return failed!(b"tcb-set-priority", ThreadConstructionError::Native(e_priority), tcb); }

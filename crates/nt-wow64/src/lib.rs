@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod client_info;
 pub mod context;
 pub mod cpu_area;
 pub mod parameters;
@@ -18,6 +19,7 @@ pub mod peb;
 pub mod selector;
 pub mod teb;
 
+pub use client_info::ClientInfo32;
 pub use context::I386Context;
 pub use cpu_area::CpuArea;
 pub use parameters::Parameters32;

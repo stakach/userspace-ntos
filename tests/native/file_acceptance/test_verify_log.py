@@ -1,4 +1,6 @@
+import re
 import unittest
+from pathlib import Path
 
 from verify_log import AFTER_EXIT, REQUIRED, REPEATED, TOKEN_REQUIRED, verify
 
@@ -43,6 +45,14 @@ def accepted_log():
 
 
 class AcceptanceParserTests(unittest.TestCase):
+    def test_the_values_are_the_ones_that_the_program_compares_with(self):
+        source = Path(__file__).with_name("file_acceptance.c").read_text()
+        checks = re.findall(r'^ *eq\("([^"]+)", "([^"]+)", .*, (0x[0-9a-fA-F]+|\d+)u?\);$', source, re.M)
+        compared = [(case, field, int(value, 0)) for case, field, value in checks
+                    if (case, field) in REQUIRED]
+        self.assertGreater(len(compared), 100)
+        self.assertEqual([check for check in compared if REQUIRED[check[:2]] != check[2]], [])
+
     def test_keyed_cross_object_exchange_requires_live_park_and_wake_receipts(self):
         baseline = accepted_log()
         self.assertEqual(verify(baseline), (413, 7))

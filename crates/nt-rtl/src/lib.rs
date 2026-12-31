@@ -10,3 +10,4 @@ pub mod generic_table;
 pub mod random;
 pub mod registry_query;
 pub mod splay;
+pub mod user_stack;

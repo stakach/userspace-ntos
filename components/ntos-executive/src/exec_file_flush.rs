@@ -83,7 +83,7 @@ impl ExecNtHandler {
     /// queued write data; driver_launch retains that IRP graph until the peer drains the queue and
     /// IoCompleteRequest reclaims it. This syscall has no event argument.
     pub(super) unsafe fn nt_flush_buffers_file(&mut self, handle: u64, iosb: u64) -> u32 {
-        let iosb_ok = iosb != 0 && self.probe_user_output(iosb, 16);
+        let iosb_ok = self.probe_file_io_output(iosb, None).is_ok();
         // A promoted hosted grant remains authoritative even if its numeric handle
         // was reused for an overlay File while this syscall was parked.
         if iosb_ok && handle <= u32::MAX as u64

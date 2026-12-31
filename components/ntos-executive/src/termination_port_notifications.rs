@@ -16,6 +16,20 @@ pub(crate) unsafe fn register_native_thread_termination_port(
     if lifetime.process_id() != process.pid {
         return nt_process::STATUS_INVALID_HANDLE;
     }
+    // An ALPC handle is an entry of the process's table; an LPC handle is the port service's own.
+    let Some(generation) = handler.hosted_process_generation(handler.pi) else {
+        return nt_process::STATUS_INVALID_HANDLE;
+    };
+    let handle = match handler
+        .native_handle_caller(nt_syscall::ProcessorMode::UserMode)
+        .and_then(|caller| {
+            handler
+                .pm
+                .resolve_native_connected_port_service_handle(caller, handle, generation)
+        }) {
+        Ok(handle) => handle,
+        Err(status) => return status,
+    };
     let Some(lpc) = lpc_client() else {
         return 0xC000_0001;
     };

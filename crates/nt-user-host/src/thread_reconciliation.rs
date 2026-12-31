@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::cell::OnceCell;
 use nt_memory_manager::ClientFrameRegistry;
 
-use crate::thread_construction::MemoryConstructionCoverage;
+use crate::thread_construction::{MemoryConstructionCoverage, TEB_PAGES};
 use crate::thread_registry::{ThreadRegistryError, ThreadRegistrySnapshot};
 use crate::thread_resources::ThreadMemoryResources;
 use crate::thread_retirement::ThreadMechanismRetirement;
@@ -103,7 +103,7 @@ impl<const STACK: usize> ThreadRegistryReconciliation<STACK> {
             return Ok(&prepared.snapshot);
         }
         let mut pages = Vec::new();
-        pages.try_reserve(STACK.saturating_add(2)).map_err(|_| {
+        pages.try_reserve(STACK.saturating_add(TEB_PAGES)).map_err(|_| {
             ReconciliationError::Registry(ThreadRegistryError::InsufficientResources)
         })?;
         pages.extend(registered_pages(resources, progress)?);
@@ -199,7 +199,7 @@ fn registered_pages<'a, const STACK: usize>(
         .filter(|&index| progress.stack_registered(index))
         .map(|index| resources.stack_base() + index as u64 * 4096)
         .chain(
-            (0..2)
+            (0..TEB_PAGES)
                 .filter(|&index| progress.teb_registered(index))
                 .map(|index| resources.teb_va() + index as u64 * 4096),
         ))

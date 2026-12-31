@@ -1,6 +1,7 @@
 //! Native virtual-memory copies through the same backing owners as user page faults.
 
 use super::*;
+use nt_address_space::status_block::StatusBlock;
 use nt_address_space::copy::{
     copy_page_plan_checked, copy_virtual_memory, probe_write_scalar, probe_write_user_range,
     capture_unicode_string16, read_prepared, read_prepared_page, CopyPageStep, MemoryCopyFailure,
@@ -535,6 +536,11 @@ impl ExecNtHandler {
         iosb: u64,
         read_buffer: Option<(u64, u64)>,
     ) -> Result<(), u32> {
+        if matches!(StatusBlock::from_word(iosb), StatusBlock::Compat(_))
+            && ClientEnvironment::of_process(self.pi).peb32.is_none()
+        {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
         nt_address_space::native_output::probe_file_io_output(
             &mut ProcessWriteProbe::current(self),
             iosb,

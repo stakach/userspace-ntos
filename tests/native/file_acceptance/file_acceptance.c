@@ -2283,7 +2283,7 @@ static void x86_run_case(void)
     status("wow-run", x86_create(path, 0, &child), SUCCESS);
     status("wow-run-end", NtWaitForSingleObject(child.process, 0, &timeout), SUCCESS);
     status("wow-run-result", NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0), SUCCESS);
-    eq("wow-run-result", "found", (uint32_t)basic.ExitStatus, 0x32b1701f);
+    eq("wow-run-result", "found", (uint32_t)basic.ExitStatus, 0x32b177ff);
     (void)NtClose(child.thread); (void)NtClose(child.process);
     ++completed;
 }

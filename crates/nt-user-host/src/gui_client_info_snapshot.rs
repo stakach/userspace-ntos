@@ -50,6 +50,33 @@ pub struct GuiClientInfoValues {
     pub keyboard_layout: Option<KeyboardLayoutClientInfo>,
 }
 
+impl GuiClientInfoValues {
+    /// The same values for the 32-bit TEB of a WOW64 thread: offset and value of each field, and
+    /// those of the code page. Its `user32` compares and subtracts the low halves of server
+    /// addresses.
+    #[allow(clippy::type_complexity)]
+    pub fn teb32_fields(&self) -> (impl Iterator<Item = (u64, u32)>, Option<(u64, u16)>) {
+        use core::mem::offset_of;
+        use nt_wow64::{ClientInfo32, Teb32};
+        const INFO: usize = offset_of!(Teb32, win32_client_info);
+        let layout = self.keyboard_layout.map(|keyboard| {
+            (INFO + offset_of!(ClientInfo32, keyboard_layout), keyboard.hkl)
+        });
+        let fields = [
+            (offset_of!(Teb32, win32_thread_info), self.win32_thread_info),
+            (INFO + offset_of!(ClientInfo32, desktop_info), self.client_deskinfo),
+            (INFO + offset_of!(ClientInfo32, client_delta), self.desktop_delta),
+            (INFO + offset_of!(ClientInfo32, client_thread_info), self.client_thread_info),
+        ];
+        (
+            fields.into_iter().chain(layout).map(|(offset, value)| (offset as u64, value as u32)),
+            self.keyboard_layout.map(|keyboard| {
+                ((INFO + offset_of!(ClientInfo32, code_page)) as u64, keyboard.codepage)
+            }),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuiClientInfoError {
     InvalidOwner,
@@ -212,6 +239,27 @@ mod tests {
                 keyboard_layout: None,
             }
         );
+    }
+
+    #[test]
+    fn a_32_bit_teb_gets_the_same_values_in_its_own_layout() {
+        let values = GuiClientInfoValues {
+            win32_thread_info: 0x100_6000_1230,
+            client_deskinfo: 0x9800_0100,
+            desktop_delta: 0xff_c800_0000,
+            client_thread_info: 0x9800_0300,
+            keyboard_layout: None,
+        };
+        let (fields, code_page) = values.teb32_fields();
+        let plain = [(0x40, 0x6000_1230), (0x6e4, 0x9800_0100), (0x6e8, 0xc800_0000), (0x708, 0x9800_0300)];
+        assert!(fields.eq(plain) && code_page.is_none());
+        // The 32-bit code finds an object of the heap by its server address.
+        assert_eq!((0x100_6000_0100u64 as u32).wrapping_sub(0xc800_0000), 0x9800_0100);
+        let keyboard_layout = Some(KeyboardLayoutClientInfo { hkl: 0x0409_0409, codepage: 1252 });
+        let values = GuiClientInfoValues { keyboard_layout, ..values };
+        let (fields, code_page) = values.teb32_fields();
+        assert!(fields.eq(plain.into_iter().chain([(0x730, 0x0409_0409)])));
+        assert_eq!(code_page, Some((0x734, 1252)));
     }
 
     #[test]

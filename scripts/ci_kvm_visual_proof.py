@@ -199,6 +199,20 @@ def contains_program_text(text, program, line):
     return command is not None and re.search(words, text[command.end():]) is not None
 
 
+def contains_wow64_shell(text):
+    """Require the answer of a 32-bit cmd.exe to `echo %processor_architecture% program`."""
+    command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('cmd.exe')}", text)
+    return command is not None and re.search(r"(?i)\bx86\s+program\b", text[command.end():]) is not None
+
+
+def contains_wow64_registry(text):
+    """Require that a 32-bit reg.exe listed the values of the user's `Environment` key."""
+    command = re.search(rf"(?i)syswow64\W{{1,3}}{_file_name('reg.exe')}", text)
+    # The gaps between the columns and the underscores can be read as each other or as a dash.
+    value = r"(?i)\bTEMP[\W_]+REG[\W_]{1,3}(EXPAND[\W_]{1,3})?SZ\b"
+    return command is not None and re.search(value, text[command.end():]) is not None
+
+
 def contains_listed_file(text, drive, name, size):
     """Require the file `name` with its size in the listing of `drive`'s root directory."""
     # The pointer can cover letters of "Directory". Only the heading has "of" before the drive.
@@ -238,6 +252,12 @@ def contains_run_dialog(text):
 def contains_new_notepad(text):
     """Require the title of a Notepad window without a file."""
     return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
+
+
+def contains_notepad_text(text, line):
+    """Require `line` in a Notepad window without a file, and not behind a console prompt."""
+    words = r"(?im)^\W{0,3}" + r"\s+".join(map(re.escape, line.split()))
+    return contains_new_notepad(text) and re.search(words, text) is not None
 
 
 def contains_ver_input(text):
@@ -1800,6 +1820,18 @@ def prove_program_text(image, program, line):
                                "program text", f"line of {program} not visible: {line}")
 
 
+def prove_wow64_registry(image):
+    """Require the visible values of `HKEY_CURRENT_USER\\Environment` from a 32-bit program."""
+    return _prove_console_text(image, contains_wow64_registry, "32-bit registry query",
+                               "values from the 32-bit reg.exe not visible")
+
+
+def prove_wow64_shell(image):
+    """Require that a 32-bit cmd.exe runs in the console and answers."""
+    return _prove_console_text(image, contains_wow64_shell, "32-bit shell",
+                               "no answer of a 32-bit cmd.exe visible")
+
+
 def prove_closed_programs(image, names):
     """Require that every program showed a window that taskkill could ask to close."""
     return _prove_console_text(image, lambda text: contains_closed_programs(text, names),
@@ -1820,6 +1852,12 @@ def prove_run_dialog(image):
 def prove_new_notepad(image):
     """Require that a new Notepad window is on the screen."""
     return _prove_image(image, contains_new_notepad, "Notepad window not visible")
+
+
+def prove_notepad_text(image, line):
+    """Require that a new Notepad window shows the typed `line`."""
+    return _prove_image(image, lambda text: contains_notepad_text(text, line),
+                        f"typed text not visible in Notepad: {line}")
 
 
 def prove_readonly_attribute(image, name, *, readonly):

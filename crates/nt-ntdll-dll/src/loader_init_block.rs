@@ -32,7 +32,7 @@ impl SystemDllInitBlock {
             (4, entries.exception_dispatcher),
             (5, entries.apc_dispatcher),
             (6, entries.callback_dispatcher),
-            (7, entries.thread_start),
+            (THREAD_START, entries.thread_start),
             (8, entries.query_debug_information),
             (10, entries.init_block),
             (11, entries.freeze_time_bias),
@@ -65,7 +65,6 @@ impl SystemDllInitBlock {
         self.set(10, self as *const Self as usize);
     }
 
-    #[cfg(test)]
     fn get(&self, index: usize) -> u64 {
         if index == 0 {
             self.version.load(Ordering::Acquire)
@@ -89,6 +88,9 @@ pub struct GuestEntries {
 }
 
 const _: () = assert!(core::mem::size_of::<SystemDllInitBlock>() == 0xf0);
+
+/// `pRtlUserThreadStart`.
+const THREAD_START: usize = 7;
 
 /// The words with a meaning. The 32-bit `ntdll` has room for these only, although its block also
 /// says it has 0xf0 bytes; its other data follows directly.
@@ -123,6 +125,12 @@ pub unsafe fn install_guest(module: u64, entries: GuestEntries) {
     LdrSystemDllInitBlock.populate_guest(module, entries);
     // SAFETY: the export is a writable object with the same layout; no thread uses it yet.
     unsafe { LdrSystemDllInitBlock.copy_defined_words(entries.init_block as *mut u64) };
+}
+
+/// Where a thread of a WOW64 process starts to run 32-bit code.
+#[cfg(not(test))]
+pub fn guest_thread_start() -> u32 {
+    LdrSystemDllInitBlock.get(THREAD_START) as u32
 }
 
 #[cfg(test)]

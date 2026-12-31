@@ -337,8 +337,8 @@ fn registered_fixture() -> (ThreadMemoryResources<2>, ClientFrameRegistry) {
     resources.stack_target[1] = 31;
     resources.teb2_owner = 40;
     resources.teb2_target = 41;
-    resources.acs_owner = 50;
-    resources.acs_target = 51;
+    resources.teb3_owner = 50;
+    resources.teb3_target = 51;
     resources.ipc_owner = 60;
     resources.tramp_owner = 70;
     resources.tramp_target = 71;
@@ -384,8 +384,8 @@ fn registered_capture_requires_complete_physical_ownership_and_exact_coverage() 
             .is_err());
         assert!(!state.is_prepared());
     }
-    resources.acs_owner = 0;
-    resources.acs_target = 0;
+    resources.teb3_owner = 0;
+    resources.teb3_target = 0;
     let state = ThreadRegistryReconciliation::empty();
     assert!(matches!(
         state.reconcile_registered(id, &resources, &[0x1000, 0x5000], &registry),
@@ -394,8 +394,8 @@ fn registered_capture_requires_complete_physical_ownership_and_exact_coverage() 
         ))
     ));
     assert!(!state.is_prepared());
-    resources.acs_owner = 50;
-    resources.acs_target = 51;
+    resources.teb3_owner = 50;
+    resources.teb3_target = 51;
     state
         .reconcile_registered(id, &resources, &[0x1000, 0x5000], &registry)
         .unwrap();

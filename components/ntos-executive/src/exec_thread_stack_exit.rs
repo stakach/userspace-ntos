@@ -10,7 +10,7 @@ impl ExecNtHandler {
         &mut self,
         tid: u64,
         tcb: u64,
-    ) -> Result<Option<ThreadStackReleaseRequest>, u32> {
+    ) -> Result<[Option<ThreadStackReleaseRequest>; 2], u32> {
         let runtime = self
             .thread_runtime
             .executable_by_tid(tid)
@@ -28,21 +28,27 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_HANDLE);
         }
         let teb = self.pm.thread_teb(thread_id).filter(|teb| *teb != 0);
-        match ThreadStackReleaseRequest::capture(
-            runtime.process,
-            thread,
-            teb,
-            ThreadStackExitKind::RegisteredThread,
-            |address, output| self.process_memory_read_status(runtime.pi, address, output),
-        ) {
-            Ok(request) => Ok(request),
-            Err(status) => {
+        let mut read = |address, output: &mut [u8]| {
+            self.process_memory_read_status(runtime.pi, address, output)
+        };
+        let native = ThreadStackReleaseRequest::capture(
+            runtime.process, thread, teb, ThreadStackExitKind::RegisteredThread, &mut read,
+        );
+        // A WOW64 thread also has the stack that its 32-bit code used.
+        let wow64 = match teb {
+            Some(teb) if ClientEnvironment::of_process(runtime.pi).peb32.is_some() => {
+                ThreadStackReleaseRequest::capture_32_bit(runtime.process, thread, teb, &mut read)
+            }
+            _ => Ok(None),
+        };
+        Ok([native, wow64].map(|captured| {
+            captured.unwrap_or_else(|status| {
                 // PspExitThread catches TEB-access exceptions and still deletes the TEB. Without
                 // a captured request the VAD stays process-owned; never substitute recorded bounds.
                 self.trace_thread_stack_release_failure(runtime, status, b"capture");
-                Ok(None)
-            }
-        }
+                None
+            })
+        }))
     }
 
     pub(crate) unsafe fn release_requested_thread_user_stack(

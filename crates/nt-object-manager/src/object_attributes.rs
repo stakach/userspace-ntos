@@ -6,11 +6,17 @@ pub const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 pub const OBJECT_ATTRIBUTES_LENGTH: u32 = 0x30;
 
 const VALID_ATTRIBUTES: u32 = 0x7f2;
+const KERNEL_HANDLE: u32 = 0x200;
 /// A ReactOS extension.
 pub(crate) const KERNEL_EXCLUSIVE: u32 = 0x10000;
 
 pub(crate) const fn attributes_are_known(attributes: u32) -> bool {
     attributes & !(VALID_ATTRIBUTES | KERNEL_EXCLUSIVE) == 0
+}
+
+/// A program cannot get a kernel handle. Asking for one is no error: the attribute is ignored.
+pub const fn user_mode_attributes(attributes: u32) -> u32 {
+    attributes & !(KERNEL_HANDLE | KERNEL_EXCLUSIVE)
 }
 
 /// Anything else is `STATUS_INVALID_PARAMETER`, whatever the service or the object's type.
@@ -50,6 +56,12 @@ mod tests {
         for attributes in [1, 4, 8, 0x800, 0x1000, 0x8000_0000] {
             assert!(!object_attributes_are_valid(0x30, attributes), "{attributes:#x}");
         }
+    }
+
+    #[test]
+    fn a_user_mode_request_loses_the_kernel_attributes() {
+        assert_eq!(user_mode_attributes(0x1_0242), 0x42);
+        assert_eq!(user_mode_attributes(0x1f2), 0x1f2);
     }
 
     #[test]

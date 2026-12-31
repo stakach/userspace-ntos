@@ -281,6 +281,7 @@ dependencies = [
  "nt-stack-diagnostics",
  "nt-status",
  "nt-syscall",
+ "nt-syscall-abi",
  "nt-types",
  "nt-unwind",
  "nt-user-callback",
@@ -957,6 +958,7 @@ dependencies = [
  "nt-time",
  "nt-types",
  "nt-user-callback",
+ "nt-wow64",
 ]
 
 [[package]]

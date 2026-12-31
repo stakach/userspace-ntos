@@ -11,7 +11,7 @@ impl ExecNtHandler {
     /// `STATUS_NOT_FOUND`.
     pub(super) unsafe fn nt_cancel_io_file_ex_service(&mut self, args: &[u64]) -> u32 {
         let file_handle = args[0];
-        let request = (args[1] != 0).then_some(args[1]);
+        let request = (args[1] != 0).then(|| self.asynchronous_status_block_word(args[1]));
         let iosb = args[2];
         if iosb == 0 || !self.probe_user_output(iosb, 16) {
             return STATUS_ACCESS_VIOLATION;

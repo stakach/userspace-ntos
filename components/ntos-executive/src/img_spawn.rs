@@ -4,7 +4,7 @@
 use crate::*;
 
 #[path = "wow64_spawn.rs"]
-mod wow64_spawn;
+pub(crate) mod wow64_spawn;
 
 static NEXT_UNPUBLISHED_IMAGE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -915,8 +915,8 @@ pub(crate) fn validate_hosted_main_image_layout(
             .any(|region| overlaps(region.base, region.len)))
         || ntdll.is_some_and(|(base, size)| overlaps(base, size))
         || (setup_env && overlaps(KUSER_VA, 0x1000))
-        || environment.low_pages().is_some_and(|(base, size)|
-            overlaps(base, size) || layout.end() > environment.automatic_limit)
+        || environment.low_ranges().any(|(base, end)| overlaps(base, end - base))
+        || (environment.peb32.is_some() && layout.end() > environment.automatic_limit)
     {
         return Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES);
     }

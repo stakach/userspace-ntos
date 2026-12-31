@@ -43,7 +43,10 @@ pub struct Teb32 {
     pub win32_thread_info: u32,
     _rsvd_44: [u8; 0x6B4 - 0x44],
     pub real_client_id: [u32; 2],
-    _rsvd_6bc: [u8; 0xBF8 - 0x6BC],
+    _rsvd_6bc: [u8; 0x6CC - 0x6BC],
+    /// See [`crate::ClientInfo32`].
+    pub win32_client_info: [u32; 62],
+    _rsvd_7c4: [u8; 0xBF8 - 0x7C4],
     pub static_unicode_string: UnicodeString32,
     pub static_unicode_buffer: [u16; STATIC_BUFFER_UNITS],
     _rsvd_e0a: u16,
@@ -52,7 +55,10 @@ pub struct Teb32 {
     _rsvd_f10: [u8; 0xF70 - 0xF10],
     /// `GdiBatchCount`: in a WOW64 thread the address of the 64-bit TEB.
     pub gdi_batch_count: u32,
-    _rsvd_f74: [u8; 0xFDC - 0xF74],
+    _rsvd_f74: u8,
+    /// Set by a thread that ends itself: the kernel is to free its 32-bit stack.
+    pub free_stack_on_termination: u8,
+    _rsvd_f76: [u8; 0xFDC - 0xF76],
     pub wow_teb_offset: i32,
     _rsvd_fe0: [u8; 0x1000 - 0xFE0],
 }
@@ -63,11 +69,14 @@ const _: () = assert!(offset_of!(Teb32, process_environment_block) == 0x30);
 const _: () = assert!(offset_of!(Teb32, last_error_value) == 0x34);
 const _: () = assert!(offset_of!(Teb32, win32_thread_info) == 0x40);
 const _: () = assert!(offset_of!(Teb32, real_client_id) == 0x6B4);
+const _: () = assert!(offset_of!(Teb32, win32_client_info) == 0x6CC);
+const _: () = assert!(size_of::<[u32; 62]>() == size_of::<crate::ClientInfo32>());
 const _: () = assert!(offset_of!(Teb32, static_unicode_string) == 0xBF8);
 const _: () = assert!(offset_of!(Teb32, static_unicode_buffer) == 0xC00);
 const _: () = assert!(offset_of!(Teb32, deallocation_stack) == 0xE0C);
 const _: () = assert!(offset_of!(Teb32, tls_slots) == 0xE10);
 const _: () = assert!(offset_of!(Teb32, gdi_batch_count) == 0xF70);
+const _: () = assert!(offset_of!(Teb32, free_stack_on_termination) == 0xF75);
 const _: () = assert!(offset_of!(Teb32, wow_teb_offset) == 0xFDC);
 const _: () = assert!(size_of::<Teb32>() == 0x1000);
 const _: () = assert!(size_of::<Teb>() <= TEB32_OFFSET as usize);

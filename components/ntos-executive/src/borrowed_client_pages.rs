@@ -78,9 +78,7 @@ pub(crate) unsafe fn first_overlap(pi: usize, base: u64, end: u64) -> Option<(u6
     let system = nt_executive_layout::client::SYSTEM_RESERVED
         .iter()
         .map(|region| (region.base, region.end()));
-    let environment = ClientEnvironment::of_process(pi)
-        .low_pages()
-        .map(|(base, size)| (base, base + size));
+    let environment = ClientEnvironment::of_process(pi).low_ranges();
     shared.into_iter().chain([SESSION]).chain(system).chain(environment).filter(|range| range.0 < end && base < range.1).min()
 }
 

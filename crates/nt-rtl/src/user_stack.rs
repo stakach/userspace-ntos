@@ -4,7 +4,7 @@
 //! `NtProtectVirtualMemory` calls. This module keeps the Windows-compatible
 //! alignment/defaulting rules host-testable.
 
-use crate::{NtStatus, STATUS_INVALID_PARAMETER};
+use crate::compression::{NtStatus, STATUS_INVALID_PARAMETER};
 
 /// `STATUS_CONFLICTING_ADDRESSES`.
 pub const STATUS_CONFLICTING_ADDRESSES: NtStatus = 0xC000_0018;

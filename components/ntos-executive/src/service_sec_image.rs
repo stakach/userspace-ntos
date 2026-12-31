@@ -142,6 +142,7 @@ pub(crate) mod root_service_gap_census;
 pub(crate) mod inline_file_retirement;
 #[path = "hosted_gui_client_info.rs"]
 mod hosted_gui_client_info;
+pub(crate) use hosted_gui_client_info::set_teb32_last_error;
 #[path = "provider_file_objects.rs"]
 mod provider_file_objects;
 pub(crate) use provider_file_objects::service_win32k_file_object_request;
@@ -154,6 +155,7 @@ pub(crate) use provider_file_objects::{
 #[path = "process_information_native.rs"]
 mod process_information_native;
 pub(crate) use process_information_native::{
+    image_stack_sizes,
     ProcessQuerySubmit, service_win32k_process_query_request,
     redrive as redrive_win32k_process_query,
     next_deadline as win32k_process_query_next_deadline,
@@ -2713,6 +2715,8 @@ unsafe fn service_wait_admit_with_transfer(
             && win32k_glue::in_callback_nested_wait_token_is_current(
                 pending.snapshot.client, captured, token,
             ),
+        // The wait's own token is above the callback's. The lane checks that order below.
+        NestedWaitTransfer::DeadClient { token } => token != 0,
         _ => transfer.admits(pending.snapshot.client, lane),
     };
     if pending.snapshot.callback_token != transfer.token() {
@@ -13578,7 +13582,7 @@ unsafe fn spawn_requested_local_thread(
     procs: &[ProcExec],
     fault_ep: u64,
 ) -> Result<(), u32> {
-    if let ThreadStackOrigin::Caller(initial_teb) = request.stack_origin {
+    if let Some(initial_teb) = request.stack_origin.allocated_stack() {
         if let Err(status) = nt_handler.validate_hosted_caller_stack(
             request.publication.owner_pi, request.start, initial_teb,
         ) {
@@ -13738,7 +13742,7 @@ pub(crate) unsafe fn spawn_requested_remote_thread(
     }
     let badge = tp_worker_badge(request.target_pi, request.slot);
     let role = HostedThreadRole::TpWorker { slot: request.slot };
-    if let ThreadStackOrigin::Caller(initial_teb) = request.stack_origin {
+    if let Some(initial_teb) = request.stack_origin.allocated_stack() {
         if let Err(status) = nt_handler.validate_hosted_caller_stack(
             request.target_pi, request.start, initial_teb,
         ) {

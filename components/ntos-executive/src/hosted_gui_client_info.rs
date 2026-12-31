@@ -65,6 +65,43 @@ unsafe fn rejected(
     status as i32
 }
 
+/// Give the 32-bit code of a WOW64 thread the same values in its own TEB.
+unsafe fn write_teb32(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    thread_id: nt_process::ThreadId,
+    values: &nt_user_host::gui_client_info_snapshot::GuiClientInfoValues,
+) -> Result<(), u32> {
+    if ClientEnvironment::of_process(pi).peb32.is_none() {
+        return Ok(());
+    }
+    let teb = handler.pm.thread_teb(thread_id).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let teb32 = teb + u64::from(nt_wow64::teb::TEB32_OFFSET);
+    let (fields, code_page) = values.teb32_fields();
+    for (offset, value) in fields {
+        handler.process_memory_write_status(pi, teb32 + offset, &value.to_le_bytes())?;
+    }
+    if let Some((offset, value)) = code_page {
+        handler.process_memory_write_status(pi, teb32 + offset, &value.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Set the last error that the 32-bit code of a WOW64 thread reads. Other threads have only one.
+pub(crate) unsafe fn set_teb32_last_error(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    thread_id: nt_process::ThreadId,
+    error: u32,
+) -> Result<(), u32> {
+    if ClientEnvironment::of_process(pi).peb32.is_none() {
+        return Ok(());
+    }
+    let teb = handler.pm.thread_teb(thread_id).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    let (slot, _) = nt_user_host::win32k_teb::last_error_slots(teb, true);
+    handler.process_memory_write_status(pi, slot, &error.to_le_bytes())
+}
+
 pub(super) unsafe fn service(
     channel: &spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -317,6 +354,9 @@ pub(super) unsafe fn service(
     if let Some(keyboard) = values.keyboard_layout {
         core::ptr::write_volatile((teb_alias + 0x890) as *mut u64, keyboard.hkl);
         core::ptr::write_volatile((teb_alias + 0x898) as *mut u16, keyboard.codepage);
+    }
+    if let Err(status) = write_teb32(handler, pi, thread.thread_id(), &values) {
+        return Ok(reject(b"teb32", status as i32));
     }
     log_refreshed_gui_thread_client_info(
         handler.live_execution_role(pi) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon),

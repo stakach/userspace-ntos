@@ -22673,25 +22673,24 @@ pub unsafe extern "C" fn ki_user_callback_dispatcher() -> ! {
     );
 }
 
-/// `RtlRestoreContext(PCONTEXT ContextRecord, PEXCEPTION_RECORD)` — resume at a captured context.
-/// BATCH 42: real — resumes the context via `NtContinue` (does not return). The unwind path also
-/// resumes internally; this export is the standalone entry.
+/// `RtlRestoreContext(PCONTEXT ContextRecord, PEXCEPTION_RECORD)` — resume at a captured context,
+/// or at the `setjmp` that a `STATUS_LONGJUMP` record names. Does not return.
 ///
 /// # Safety
-/// `context` a valid CONTEXT to resume.
+/// `context` a valid CONTEXT to resume; the record null or valid.
 #[export_name = "RtlRestoreContext"]
 pub unsafe extern "system" fn rtl_restore_context(
     context: *mut c_void,
-    _exception_record: *mut c_void,
+    exception_record: *mut c_void,
 ) {
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: resume the captured context (NtContinue).
+    // SAFETY: the caller's context and record, as documented.
     unsafe {
-        crate::seh::seh_nt_continue(context as *mut u8);
+        crate::seh::restore_with_record(context as *mut u8, exception_record);
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = context;
+        let _ = (context, exception_record);
     }
 }
 

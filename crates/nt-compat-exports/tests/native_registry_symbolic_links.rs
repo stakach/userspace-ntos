@@ -116,3 +116,16 @@ fn hardware_runtime_keys_create_and_follow_links_through_the_cm() {
     assert!(!ADMISSION.contains("if link && is_cm_runtime_registry_path"),
         "no hive refuses CREATE_LINK");
 }
+
+/// 32-bit `ntdll` opens `HKEY_CURRENT_USER` with `OBJ_KERNEL_HANDLE`.
+#[test]
+fn a_program_that_asks_for_a_kernel_handle_gets_an_ordinary_one() {
+    let source = include_str!("../../../components/ntos-executive/src/exec_registry_admission.rs");
+    let capture = source
+        .split_once("unsafe fn capture_hosted_registry_publication")
+        .and_then(|(_, rest)| rest.split_once("steps.mark(4"))
+        .unwrap()
+        .0;
+    let (_, reserve) = capture.split_once(".reserve_native_registry_key_handle(").unwrap();
+    assert!(reserve.starts_with("caller, user_mode_attributes(flags) & "));
+}

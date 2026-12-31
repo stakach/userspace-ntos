@@ -57,6 +57,10 @@ pub struct ThreadConstructionInventory {
     slots: [SlotState; 4],
 }
 
+/// Pages of a thread's TEB range. Copies to and from the process reach the third only if it is a
+/// 32-bit TEB; the constructor of a 64-bit thread does not register it.
+pub const TEB_PAGES: usize = 3;
+
 /// Constructor publication coverage must survive failure even if registry rows subsequently
 /// disappear. Stop on the first failed allocation/copy, retaining its empty root slot separately
 /// from live frame caps. This state moves with the memory bundle, never independently.
@@ -64,7 +68,7 @@ pub struct ThreadConstructionInventory {
 pub struct MemoryConstructionProgress<const STACK: usize> {
     empty_slot: Option<FailedMemorySlot>,
     stack_registered: [bool; STACK],
-    teb_registered: [bool; 2],
+    teb_registered: [bool; TEB_PAGES],
 }
 
 /// Exclusive allocated-empty slot from a failed memory retype or copy. No object was created.
@@ -86,7 +90,7 @@ impl FailedMemorySlot {
 pub struct MemoryConstructionCoverage<const STACK: usize> {
     empty_slot: Option<u64>,
     stack_registered: [bool; STACK],
-    teb_registered: [bool; 2],
+    teb_registered: [bool; TEB_PAGES],
 }
 
 /// Complete registration observed by the successful constructor. This is immutable geometry,
@@ -95,6 +99,7 @@ pub struct MemoryConstructionCoverage<const STACK: usize> {
 pub struct RegisteredThreadMemory {
     client_pi: usize,
     layout: crate::thread_resources::ThreadMemoryLayout,
+    teb_pages: u64,
 }
 
 impl RegisteredThreadMemory {
@@ -108,7 +113,7 @@ impl RegisteredThreadMemory {
     pub fn pages(&self) -> impl Iterator<Item = u64> + '_ {
         let stack = self.layout.stack();
         (0..stack.size / 4096).map(move |index| stack.base + index * 4096)
-            .chain((0..2).map(|index| self.layout.teb().base + index * 4096))
+            .chain((0..self.teb_pages).map(|index| self.layout.teb().base + index * 4096))
     }
 }
 
@@ -117,7 +122,7 @@ impl<const STACK: usize> MemoryConstructionCoverage<STACK> {
         Self {
             empty_slot: None,
             stack_registered: [false; STACK],
-            teb_registered: [false; 2],
+            teb_registered: [false; TEB_PAGES],
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -142,7 +147,7 @@ impl<const STACK: usize> MemoryConstructionProgress<STACK> {
         Self {
             empty_slot: None,
             stack_registered: [false; STACK],
-            teb_registered: [false; 2],
+            teb_registered: [false; TEB_PAGES],
         }
     }
 
@@ -179,12 +184,16 @@ impl<const STACK: usize> MemoryConstructionProgress<STACK> {
             .map_err(|_| crate::thread_registry::ThreadRegistryError::InvalidCoverage)?;
         if self.empty_slot.is_some() || count > STACK
             || self.stack_registered.iter().enumerate().any(|(index, value)| *value != (index < count))
-            || self.teb_registered != [true; 2]
+            || self.teb_registered[..2] != [true; 2]
             || resources.has_unlocated_capabilities()
         {
             return Err(crate::thread_registry::ThreadRegistryError::InvalidCoverage);
         }
-        Ok(RegisteredThreadMemory { client_pi: resources.client_pi, layout })
+        Ok(RegisteredThreadMemory {
+            client_pi: resources.client_pi,
+            layout,
+            teb_pages: 2 + u64::from(self.teb_registered[2]),
+        })
     }
 
     /// Allocation-free separation of immutable provenance from sole recycling authority.

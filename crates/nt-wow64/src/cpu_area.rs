@@ -38,6 +38,13 @@ impl CpuArea {
         }
     }
 
+    /// Name the first instruction of a thread whose creator left it out.
+    pub fn enter_at(&mut self, thread_start: u32) {
+        if self.context.eip == 0 {
+            self.context.eip = thread_start;
+        }
+    }
+
     /// Where the area goes on a stack that ends at `stack_base`. This is also the thread's
     /// `StackBase`: the 64-bit code runs below the area.
     pub const fn address(stack_base: u64) -> Option<u64> {
@@ -113,6 +120,22 @@ mod tests {
         );
         assert_eq!(info.context_flags_location, info.context);
         assert_eq!(info.context_flag, crate::context::CONTEXT_I386);
+    }
+
+    #[test]
+    fn a_thread_for_a_routine_starts_where_user_mode_says() {
+        let mut area = CpuArea::new(I386Context::calling(0x40_1000, 0x1234, 0x15_0000));
+        assert_eq!((area.context.eax, area.context.ebx), (0x40_1000, 0x1234));
+        assert_eq!(area.context.esp, 0x14_FFF0);
+        assert_eq!((area.context.eip, area.context.seg_cs), (0, 0x23));
+        assert_ne!(area.context.eflags & 0x200, 0);
+        area.enter_at(0x7C93_0000);
+        assert_eq!(area.context.eip, 0x7C93_0000);
+        area.enter_at(0x7C94_0000);
+        assert_eq!(
+            area.context.eip, 0x7C93_0000,
+            "a creator's own address stays"
+        );
     }
 
     #[test]

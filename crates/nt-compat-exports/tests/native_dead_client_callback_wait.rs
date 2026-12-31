@@ -48,6 +48,28 @@ fn each_wait_admission_accepts_a_client_without_a_reply() {
     assert!(target.contains("Self::DeadClient { .. } => Ok(HostedReturnTarget::abandoned())"));
 }
 
+/// A parked service wait has a token of its own, above the one of the callback. win32k held the
+/// user lock forever when the callback's token had to be the top one.
+#[test]
+fn the_service_wait_of_a_dead_client_lies_above_its_callback() {
+    let admission = item(SERVICE, "unsafe fn service_wait_admit_with_transfer(");
+    let (origin, rest) = admission.split_once("if pending.snapshot.callback_token").unwrap();
+    assert!(origin.contains("NestedWaitTransfer::DeadClient { token } => token != 0,"));
+    assert!(rest.contains("lanes.transfer_callback_to_service_wait_external_owned("));
+}
+
+/// The service can end before the next pass of the loop, and its end looks for the frame.
+#[test]
+fn the_service_wait_of_a_dead_client_is_admitted_at_once() {
+    const RETENTION: &str =
+        include_str!("../../../components/ntos-executive/src/service_callback_wait_retention.rs");
+    let retain = item(RETENTION, "pub(crate) unsafe fn retain_dead_client_wait(");
+    let (_, admission) = retain.split_once("let outcome = match wait.wait {").unwrap();
+    let service = admission.find("CallbackWait::Service(pending) => service_wait_admit_with_transfer(");
+    assert!(service.unwrap() < admission.find("_ => RetainedWaitAdmission::RefusedNoEffect").unwrap());
+    assert!(admission.contains(".retain_reserved(wait, outcome);"));
+}
+
 const SUPPORT: &str = r##"
 #![allow(static_mut_refs)]
 use core::sync::atomic::{AtomicU64, Ordering};

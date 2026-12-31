@@ -79,7 +79,7 @@ pub mod timezone;
 pub mod token_information;
 pub mod token_membership;
 pub mod trace_database;
-pub mod user_stack;
+pub use nt_rtl::user_stack;
 pub mod section_lock;
 pub mod srw_lock;
 pub mod vectored_handler;

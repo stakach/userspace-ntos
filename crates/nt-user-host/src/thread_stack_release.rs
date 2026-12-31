@@ -43,42 +43,47 @@ impl ThreadStackReleaseRequest {
             return Err(nt_address_space::STATUS_INVALID_PARAMETER);
         }
         let teb = teb.expect("present TEB checked above");
-        let address = |offset: usize, len: usize| {
-            if teb == 0 {
-                return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
-            }
-            let address = teb
-                .checked_add(offset as u64)
-                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
-            address
-                .checked_add(len as u64)
-                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
-            Ok(address)
-        };
-        let mut flag = [0u8; 1];
-        read(
-            address(
-                core::mem::offset_of!(nt_ntdll_layout::Teb, free_stack_on_termination),
-                1,
-            )?,
-            &mut flag,
-        )?;
-        if flag[0] == 0 {
-            return Ok(None);
-        }
         let mut base = [0u8; 8];
-        read(
-            address(
-                core::mem::offset_of!(nt_ntdll_layout::Teb, deallocation_stack),
-                8,
-            )?,
+        let requested = requested_stack(
+            teb,
+            core::mem::offset_of!(nt_ntdll_layout::Teb, free_stack_on_termination),
+            core::mem::offset_of!(nt_ntdll_layout::Teb, deallocation_stack),
             &mut base,
+            &mut read,
         )?;
-        Ok(Some(Self {
+        Ok(requested.then(|| Self {
             process,
             thread,
             teb,
             deallocation_stack: u64::from_le_bytes(base),
+        }))
+    }
+
+    /// What the 32-bit TEB behind the 64-bit one at `teb` asks for: the release of the stack that
+    /// the thread's 32-bit code ran on.
+    pub fn capture_32_bit(
+        process: ProcessIdentity,
+        thread: ThreadLifetime,
+        teb: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), u32>,
+    ) -> Result<Option<Self>, u32> {
+        if !process.is_valid() || thread.process_id() != process.pid {
+            return Err(nt_address_space::STATUS_INVALID_PARAMETER);
+        }
+        let mut base = [0u8; 4];
+        let requested = requested_stack(
+            teb.checked_add(u64::from(nt_wow64::teb::TEB32_OFFSET))
+                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?,
+            core::mem::offset_of!(nt_wow64::teb::Teb32, free_stack_on_termination),
+            core::mem::offset_of!(nt_wow64::teb::Teb32, deallocation_stack),
+            &mut base,
+            &mut read,
+        )?;
+        Ok(requested.then(|| Self {
+            process,
+            thread,
+            teb,
+            deallocation_stack: u64::from(u32::from_le_bytes(base)),
         }))
     }
 
@@ -96,6 +101,35 @@ impl ThreadStackReleaseRequest {
     pub(crate) fn matches_thread(&self, process: ProcessIdentity, thread: ThreadLifetime) -> bool {
         self.process == process && self.thread == thread
     }
+}
+
+/// Whether the TEB's flag is set; then `base` is the value of its `DeallocationStack`.
+fn requested_stack(
+    teb: u64,
+    flag_offset: usize,
+    base_offset: usize,
+    base: &mut [u8],
+    read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), u32>,
+) -> Result<bool, u32> {
+    let address = |offset: usize, len: usize| {
+        if teb == 0 {
+            return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+        }
+        let address = teb
+            .checked_add(offset as u64)
+            .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
+        address
+            .checked_add(len as u64)
+            .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
+        Ok(address)
+    };
+    let mut flag = [0u8; 1];
+    read(address(flag_offset, 1)?, &mut flag)?;
+    if flag[0] == 0 {
+        return Ok(false);
+    }
+    read(address(base_offset, base.len())?, base)?;
+    Ok(true)
 }
 
 #[cfg(test)]

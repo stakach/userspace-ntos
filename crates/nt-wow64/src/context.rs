@@ -244,6 +244,17 @@ impl I386Context {
         answer
     }
 
+    /// The registers for a thread that is to call `routine` with `argument`, on a stack that ends
+    /// at `stack_base`. `RtlUserThreadStart` takes both in registers. Only user mode knows where
+    /// that is, so `eip` stays 0 until [`crate::CpuArea::enter_at`].
+    pub fn calling(routine: u32, argument: u32, stack_base: u32) -> Self {
+        let mut context = <Self as Plain>::zeroed();
+        context.eax = routine;
+        context.ebx = argument;
+        context.esp = stack_base - 16;
+        context.thread_start()
+    }
+
     /// The context a new thread gets for the one its creator supplied: flat segments, a clean
     /// floating-point state and no privileged flags.
     pub fn thread_start(mut self) -> Self {

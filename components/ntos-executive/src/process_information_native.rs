@@ -301,6 +301,16 @@ pub(crate) unsafe fn redrive(handler: &ExecNtHandler) -> bool {
     progressed
 }
 
+/// The stack sizes, committed and reserved, in the headers of a process's image.
+pub(crate) unsafe fn image_stack_sizes(
+    handler: &ExecNtHandler,
+    pid: nt_process::ProcessId,
+) -> Option<(u64, u64)> {
+    let information = image_evidence_for_process(handler, pid)?.image_information;
+    let size = |offset| u64::from_le_bytes(information[offset..offset + 8].try_into().unwrap());
+    Some((size(0x18), size(0x10)))
+}
+
 unsafe fn image_evidence_for_process<'a>(
     handler: &'a ExecNtHandler,
     target_pid: nt_process::ProcessId,

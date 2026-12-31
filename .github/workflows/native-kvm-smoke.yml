@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, fat-volume, ext2-volume, btrfs-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, fat-volume, ext2-volume, btrfs-volume, disc-volume, disc-change, firewall, driver-start, programs, wow64-shell, restart, power-off]
       second_card:
         description: The network card that the second-card profile adds
         type: choice
@@ -472,6 +472,7 @@ jobs:
               exfat-volume|fat-volume|ext2-volume|btrfs-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
               driver-start) interact_args=(--interact scripts/kvm_driver_start_interaction_steps.json) ;;
               programs) interact_args=(--interact scripts/kvm_programs_interaction_steps.json) ;;
+              wow64-shell) interact_args=(--interact scripts/kvm_wow64_shell_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
               power-off) interact_args=(--interact scripts/kvm_power_off_interaction_steps.json) ;;
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
