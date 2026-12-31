@@ -73,5 +73,6 @@ nt-wdf-runtime
 nt-wdf-types
 nt-win32k-job
 nt-wmi
+nt-wow64
 ntdll-dll-verify
 seh-linkage-verify
