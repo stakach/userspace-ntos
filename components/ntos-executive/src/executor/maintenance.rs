@@ -9,6 +9,7 @@
 //! `Break(Turn::Exit)`, the end of a turn a `Break(Turn::Next)`, and the flow macros are
 //! direct calls.
 
+use crate::turn_phase_census::{maintenance, step};
 use super::loop_flow::*;
 use super::loop_receive::receive;
 use super::*;
@@ -998,6 +999,7 @@ pub(super) unsafe fn maintain(
     // CM retries run only between hosted events, never inside a timer callback or nested pump.
     crate::cm_key_ownership::retry_cleanup(|| monotonic_time_100ns());
     crate::cm_snapshot_ownership::retry_cleanup(|| monotonic_time_100ns());
+    step(maintenance::PROVIDER_REDRIVES);
     let alpc_reply_committed;
     // An unsettled owner leaves this block, and so ends its message guard, before the pass parks
     // and receives (#783).
@@ -1174,6 +1176,7 @@ pub(super) unsafe fn maintain(
     // Hardware IRQs share the root TCB's bound notification with the HPET timer. Component
     // pumps only latch these bits; the root loop is the sole dispatcher and therefore the sole
     // owner of ISR ordering and handler acknowledgement.
+    step(maintenance::INTERRUPTS);
     let current_irq_lines = driver_launch::latch_hosted_irq_badge(lp.msg.badge);
     let serviced_irq_lines = driver_launch::drain_pending_hosted_irqs();
     if current_irq_lines != 0 || serviced_irq_lines != 0 {
@@ -1240,6 +1243,7 @@ pub(super) unsafe fn maintain(
             Ordering::Relaxed,
         );
     }
+    step(maintenance::OVERDUE_WAKES);
     let overdue_timed_wakes = {
         let started = crate::disk_census_ticks();
         let drained = if lp.msg.badge == DELAY_TIMER_BADGE {
@@ -1406,6 +1410,7 @@ pub(super) unsafe fn maintain(
     // runs the same `delay_timer_interrupt` the badge arm below would have, one dispatch later.
     // Multiple pump receives can absorb ticks before this loop top; service the coalesced timer
     // state once, but account for every delivery the pump deferred.
+    step(maintenance::TIMER_TICK);
     let pump_ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::Relaxed);
     if pump_ticks != 0 {
         PUMP_TIMER_TICKS_DRAINED.fetch_add(pump_ticks, Ordering::Relaxed);
@@ -1473,6 +1478,7 @@ pub(super) unsafe fn maintain(
     // Complete durable publications and filesystem checkpoints before accepting the next
     // dispatch. Ordinary temporary ownership is reclaimed by Drop/free-list reuse, while
     // explicitly scoped scratch uses the allocator's independent transient lane.
+    step(maintenance::FINALIZE);
     let durability_status = finalize_service_loop_state(&mut nt_handler);
     if durability_status != nt_fs::STATUS_SUCCESS {
         print_str(b"[service-loop] durability publication failed status=0x");

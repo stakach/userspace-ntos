@@ -47,6 +47,7 @@ mod token;
 mod token_compare;
 mod token_filter;
 pub mod token_filter_block;
+pub mod privilege_set;
 mod token_info;
 mod token_low_box;
 #[cfg(test)]
