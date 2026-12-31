@@ -45,26 +45,66 @@ pub struct PhaseTime {
     pub blocked: u64,
 }
 
+/// One stay in a phase, from its beginning to its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseStay {
+    pub running: u64,
+    pub blocked: u64,
+    pub began: u64,
+    /// What the phase was entered for: the number of a service, or of a step.
+    pub detail: u64,
+}
+
 pub struct TurnPhaseClock {
     phase: TurnPhase,
     since: u64,
     times: [PhaseTime; TurnPhase::ALL.len()],
+    stay: PhaseStay,
+    longest_run: [PhaseStay; TurnPhase::ALL.len()],
+    longest_block: [PhaseStay; TurnPhase::ALL.len()],
 }
 
 impl TurnPhaseClock {
     pub const fn new() -> Self {
         const NONE: PhaseTime = PhaseTime { entries: 0, running: 0, blocked: 0 };
-        Self { phase: TurnPhase::Other, since: 0, times: [NONE; TurnPhase::ALL.len()] }
+        const NO_STAY: PhaseStay = PhaseStay { running: 0, blocked: 0, began: 0, detail: 0 };
+        Self {
+            phase: TurnPhase::Other,
+            since: 0,
+            times: [NONE; TurnPhase::ALL.len()],
+            stay: NO_STAY,
+            longest_run: [NO_STAY; TurnPhase::ALL.len()],
+            longest_block: [NO_STAY; TurnPhase::ALL.len()],
+        }
     }
 
-    /// `phase` begins at `now`. The first call only starts the clock.
-    pub fn enter(&mut self, phase: TurnPhase, now: u64) {
-        if self.since != 0 {
-            self.times[self.phase as usize].running += now.saturating_sub(self.since);
-        }
+    /// `phase` begins at `now`, for `detail`. The first call only starts the clock.
+    pub fn enter(&mut self, phase: TurnPhase, detail: u64, now: u64) {
         self.times[phase as usize].entries += 1;
+        self.stay_in(phase, detail, now);
+    }
+
+    /// The current phase goes on with its part `detail`, whose stay is measured by itself.
+    pub fn step(&mut self, detail: u64, now: u64) {
+        self.stay_in(self.phase, detail, now);
+    }
+
+    fn stay_in(&mut self, phase: TurnPhase, detail: u64, now: u64) {
+        if self.since != 0 {
+            let ended = self.phase as usize;
+            let ran = now.saturating_sub(self.since);
+            self.times[ended].running += ran;
+            self.stay.running += ran;
+            if self.stay.running > self.longest_run[ended].running {
+                self.longest_run[ended] = self.stay;
+            }
+            if self.stay.blocked > self.longest_block[ended].blocked {
+                self.longest_block[ended] = self.stay;
+            }
+        }
         self.phase = phase;
         self.since = now;
+        self.stay = PhaseStay { running: 0, blocked: 0, began: now, detail };
     }
 
     /// A receive of the current phase was blocked for `ticks` and ended at `now`.
@@ -73,10 +113,23 @@ impl TurnPhaseClock {
             return;
         }
         let elapsed = now.saturating_sub(self.since);
+        let (blocked, ran) = (ticks.min(elapsed), elapsed.saturating_sub(ticks));
         let time = &mut self.times[self.phase as usize];
-        time.blocked += ticks.min(elapsed);
-        time.running += elapsed.saturating_sub(ticks);
+        time.blocked += blocked;
+        time.running += ran;
+        self.stay.blocked += blocked;
+        self.stay.running += ran;
         self.since = now;
+    }
+
+    /// The finished stay in `phase` that ran longest.
+    pub fn longest_run(&self, phase: TurnPhase) -> PhaseStay {
+        self.longest_run[phase as usize]
+    }
+
+    /// The finished stay in `phase` that was blocked longest.
+    pub fn longest_block(&self, phase: TurnPhase) -> PhaseStay {
+        self.longest_block[phase as usize]
     }
 
     pub fn time(&self, phase: TurnPhase) -> PhaseTime {
@@ -91,11 +144,11 @@ mod tests {
     #[test]
     fn the_phases_add_up_to_the_whole() {
         let mut clock = TurnPhaseClock::new();
-        clock.enter(TurnPhase::Maintenance, 100);
-        clock.enter(TurnPhase::NativeService, 130);
+        clock.enter(TurnPhase::Maintenance, 0, 100);
+        clock.enter(TurnPhase::NativeService, 0, 130);
         clock.blocked(50, 200);
-        clock.enter(TurnPhase::ServiceTail, 210);
-        clock.enter(TurnPhase::Maintenance, 215);
+        clock.enter(TurnPhase::ServiceTail, 0, 210);
+        clock.enter(TurnPhase::Maintenance, 0, 215);
         assert_eq!(
             clock.time(TurnPhase::Maintenance),
             PhaseTime { entries: 2, running: 30, blocked: 0 }
@@ -116,12 +169,49 @@ mod tests {
     fn nothing_is_charged_before_the_first_phase_or_twice() {
         let mut clock = TurnPhaseClock::new();
         clock.blocked(10, 50);
-        clock.enter(TurnPhase::PageFault, 100);
+        clock.enter(TurnPhase::PageFault, 0, 100);
         // A wait that began before the phase counts only from its beginning.
         clock.blocked(80, 120);
         assert_eq!(
             clock.time(TurnPhase::PageFault),
             PhaseTime { entries: 1, running: 0, blocked: 20 }
+        );
+    }
+
+    #[test]
+    fn the_longest_stays_keep_their_beginning_and_their_service() {
+        let mut clock = TurnPhaseClock::new();
+        let native = TurnPhase::NativeService;
+        clock.enter(native, 7, 100);
+        clock.enter(TurnPhase::ServiceTail, 0, 140);
+        clock.enter(native, 8, 200);
+        clock.blocked(50, 260);
+        clock.blocked(20, 290);
+        assert_eq!(clock.longest_run(native).detail, 7, "a stay counts once it has ended");
+        clock.enter(TurnPhase::ServiceTail, 0, 291);
+        assert_eq!(
+            clock.longest_run(native),
+            PhaseStay { running: 40, blocked: 0, began: 100, detail: 7 }
+        );
+        assert_eq!(
+            clock.longest_block(native),
+            PhaseStay { running: 21, blocked: 70, began: 200, detail: 8 }
+        );
+        assert_eq!(clock.longest_run(TurnPhase::ServiceTail).running, 60);
+    }
+
+    #[test]
+    fn a_step_is_a_stay_of_its_own_in_the_same_entry() {
+        let mut clock = TurnPhaseClock::new();
+        let phase = TurnPhase::Maintenance;
+        clock.enter(phase, 0, 100);
+        clock.step(1, 110);
+        clock.step(2, 140);
+        clock.enter(TurnPhase::Admission, 0, 145);
+        assert_eq!(clock.time(phase), PhaseTime { entries: 1, running: 45, blocked: 0 });
+        assert_eq!(
+            clock.longest_run(phase),
+            PhaseStay { running: 30, blocked: 0, began: 110, detail: 1 }
         );
     }
 

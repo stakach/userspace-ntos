@@ -1,4 +1,4 @@
-use crate::MemoryLifetime;
+use crate::{MemoryLifetime, WORKING_SET_PAGE_SIZE};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -145,7 +145,7 @@ pub struct ClientFrameRegistry {
     records: RecordStorage<ClientFrameRecord>,
     index: PageKeyIndex,
     #[cfg(test)]
-    lookup_steps: core::cell::Cell<usize>,
+    pub(crate) lookup_steps: core::cell::Cell<usize>,
     #[cfg(test)]
     availability_scans: core::cell::Cell<usize>,
     reclaiming: usize,
@@ -499,6 +499,23 @@ impl ClientFrameRegistry {
         self.records
             .iter()
             .filter(|record| record.pi == pi && record.page > page)
+            .map(|record| record.page)
+            .min()
+    }
+
+    /// The lowest resident page of `pi` in the aligned range `[base, end)`: found page by page
+    /// when the range has fewer pages than there are records, else by a walk of the records.
+    pub(crate) fn first_page_in_range(&self, pi: u64, base: u64, end: u64) -> Option<u64> {
+        if end.saturating_sub(base) / WORKING_SET_PAGE_SIZE <= self.records.len() as u64 {
+            return (base..end)
+                .step_by(WORKING_SET_PAGE_SIZE as usize)
+                .find(|page| self.index_for(pi, *page).is_some());
+        }
+        #[cfg(test)]
+        self.lookup_steps.set(self.lookup_steps.get() + self.records.len());
+        self.records
+            .iter()
+            .filter(|record| record.pi == pi && record.page >= base && record.page < end)
             .map(|record| record.page)
             .min()
     }

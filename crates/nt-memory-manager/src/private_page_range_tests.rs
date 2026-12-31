@@ -249,3 +249,35 @@ fn highest_aligned_end_allows_page_cursor_advance_without_overflow() {
         Ok(None)
     );
 }
+
+/// Taking a view down page by page may not cost all records of all processes for each page.
+#[test]
+fn taking_down_a_view_does_not_walk_the_other_processes_for_each_page() {
+    const VIEW: u64 = 512;
+    let (base, end) = (0x1000_0000, 0x1000_0000 + VIEW * WORKING_SET_PAGE_SIZE);
+    let mut frames = ClientFrameRegistry::new();
+    let mut pagefile = PagefileStore::new();
+    for page in 0..8_000 {
+        resident(&mut frames, 9, base + page * WORKING_SET_PAGE_SIZE, 1, true);
+    }
+    let mut expected = Vec::new();
+    for page in (0..VIEW).filter(|page| page % 3 != 1) {
+        let address = base + page * WORKING_SET_PAGE_SIZE;
+        if page % 7 == 0 {
+            transition(&mut pagefile, 7, address, 1);
+        } else {
+            resident(&mut frames, 7, address, 1, true);
+        }
+        expected.push(address);
+    }
+    frames.lookup_steps.set(0);
+    let (mut cursor, mut taken) = (base, Vec::new());
+    while let Some(page) = next_private_page_in_range(7, cursor, end, &frames, &pagefile).unwrap() {
+        taken.push(page);
+        cursor = page + WORKING_SET_PAGE_SIZE;
+    }
+    assert_eq!(taken, expected);
+    // Each page of the view is looked up about once; a lookup takes a few steps.
+    let steps = frames.lookup_steps.get();
+    assert!(steps <= 8 * VIEW as usize, "{steps} steps");
+}
