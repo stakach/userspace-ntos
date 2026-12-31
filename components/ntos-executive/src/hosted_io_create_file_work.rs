@@ -357,14 +357,15 @@ unsafe fn submit_exact(
     retained_token: Option<u64>,
 ) -> SubmitResult {
     let _durable = crate::allocator::enter_durable();
-    // The non-ordinary extras need their own typed object/security transactions. Reject them
-    // before CREATE, rather than silently discarding requested NT semantics.
+    // The non-ordinary extras need their own typed object transactions. Reject them before
+    // CREATE, rather than silently discarding requested NT semantics.
     if captured.request.policy.major != major::IRP_MJ_CREATE
-        || captured.request.security_descriptor.is_some()
-        || captured.request.security_qos.is_some()
         || captured.request.extra_create_parameters.is_some()
     {
         return rejected(STATUS_NOT_SUPPORTED_LOCAL);
+    }
+    if let Err(status) = captured.request.create_security() {
+        return rejected(status);
     }
     let actor = match with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(captured.caller)?;
@@ -561,14 +562,8 @@ impl Work {
         if Some(registered_file_target(self.captured.device_id, request.policy.major)?) != self.target {
             return Err(STATUS_INVALID_HANDLE as u32);
         }
-        let name = &self.captured.relative_name;
-        let length = name.len().checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(request.ea.len()))
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES_LOCAL)?;
-        let mut input = Vec::new();
-        input.try_reserve_exact(length).map_err(|_| STATUS_INSUFFICIENT_RESOURCES_LOCAL)?;
-        for unit in name { input.extend_from_slice(&unit.to_le_bytes()); }
-        input.extend_from_slice(&request.ea);
+        let security = request.create_security()?;
+        let input = request.create_irp_input(&self.captured.relative_name)?;
         let file_id = self.file_id.expect("prepared provider CREATE File");
         self.delivery.as_mut().expect("prepared provider CREATE delivery")
             .enter_dispatch().expect("one provider CREATE dispatch");
@@ -583,8 +578,8 @@ impl Work {
                 create_disposition: request.disposition,
                 file_attributes: request.file_attributes,
                 ea_length: request.ea.len() as u32,
-                security_length: 0,
-                client_qos: 0,
+                security_length: security.descriptor.len() as u32,
+                client_qos: security.client_qos,
                 related_file: self.captured.related_file_id.map(FileId),
                 endpoint: Default::default(),
             },

@@ -1095,6 +1095,8 @@ mod hosted_dependency_initialize;
 mod hosted_private_images;
 #[path = "hosted_framework_library.rs"]
 mod hosted_framework_library;
+#[path = "hosted_joined_service.rs"]
+pub(crate) mod hosted_joined_service;
 #[path = "hosted_video_port_registry.rs"]
 mod hosted_video_port_registry;
 #[path = "hosted_driver_object_image.rs"]
@@ -2226,6 +2228,8 @@ pub const FSD_DISPATCH_PNP_NOTIFICATION: u64 = u64::MAX - 0x786;
 pub const FSD_DISPATCH_FS_CHANGE: u64 = u64::MAX - 0x789;
 pub const FSD_DISPATCH_VOLUME_MOUNT: u64 = u64::MAX - 0x78A;
 pub const FSD_DISPATCH_CALLBACK_OBJECT: u64 = u64::MAX - 0x78B;
+/// `DriverEntry` of a service whose image is in this driver's address space.
+pub const FSD_DISPATCH_JOINED_ENTRY: u64 = u64::MAX - 0x78C;
 pub const FSD_DISPATCH_CLASS_LOWER_ALIAS: u64 = u64::MAX - 0x783;
 pub const FSD_DISPATCH_REVERSE_CLASS_ALIAS: u64 = u64::MAX - 0x784;
 
@@ -40113,6 +40117,9 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
     if major == FSD_DISPATCH_DRIVER_REINIT {
         return hosted_driver_reinitialization::component_dispatch();
     }
+    if major == FSD_DISPATCH_JOINED_ENTRY {
+        return hosted_joined_service::component_dispatch();
+    }
     if major == FSD_DISPATCH_BOOT_DRIVER_REINIT {
         return hosted_boot_driver_reinitialization::component_dispatch();
     }
@@ -43949,7 +43956,7 @@ unsafe fn load_hosted_dependency_images(
             dll_initialize: lookup_loaded_dependency_export(provider, "DllInitialize").unwrap_or(0),
             path: hosted_private_images::module_path(&dep_path[..dep_path_len])?,
             service: planned.library.unwrap_or_else(HostedAscii::empty),
-            library: planned.library.is_some(),
+            guest: AtomicBool::new(planned.library.is_some()),
             object_name,
             driver_object: AtomicU64::new(0),
         })?;
@@ -44137,6 +44144,13 @@ unsafe fn begin_load_driver_checked(
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     rest_path.push_str(driver_object_path);
 
+    if let Some(host) = hosted_joined_service::host(path, service_name) {
+        let progress =
+            hosted_joined_service::begin(host, service_name, driver_object_path, caller);
+        let entered = EnteredLoadProgress { progress, parent: None };
+        return Ok(PendingLoadRest::settle(entered, None, rest_path));
+    }
+
     let Some(instance) = reserve_instance_slot() else {
         print_str(b"[driver-launch] instance reservation failed\n");
         return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
@@ -44148,7 +44162,7 @@ unsafe fn begin_load_driver_checked(
             progress: LoadProgress::Done(Err(status)), parent: None,
         },
     };
-    Ok(PendingLoadRest::settle(entered, instance, rest_path))
+    Ok(PendingLoadRest::settle(entered, Some(instance), rest_path))
 }
 
 /// How a driver load ended for its caller.
@@ -44180,12 +44194,14 @@ pub(crate) enum DriverOperationProgress {
 }
 
 impl PendingDriverOperation {
-    pub(crate) fn try_load(
+    pub(crate) unsafe fn try_load(
         load: DriverLoad,
     ) -> Result<Self, Result<DriverComponent, nt_status::NtStatus>> {
         match load {
             DriverLoad::Done(result) => Err(result),
-            pending => Ok(Self::Load(pending)),
+            DriverLoad::TerminalWithParent(finished) => Err(finished.give_lane_back()),
+            pending @ (DriverLoad::Kept(_) | DriverLoad::Pending(_) | DriverLoad::RootTurn(_)) =>
+                Ok(Self::Load(pending)),
         }
     }
 
@@ -44204,8 +44220,7 @@ impl PendingDriverOperation {
             Self::Load(DriverLoad::Pending(pending)) => Self::settle_load(pending.resume()),
             Self::Unload(DriverUnload::RootTurn(pending)) => Self::settle_unload(pending.resume()),
             Self::Unload(DriverUnload::Stopping(finish)) => Self::settle_unload(finish.stop()),
-            Self::Load(DriverLoad::Kept(pending)) if !pending.kept.is_wall() =>
-                Self::settle_load(pending.fence_once()),
+            Self::Load(load) => Self::settle_load(load),
             Self::Unload(DriverUnload::Kept(pending)) if !pending.kept.is_wall() =>
                 Self::settle_unload(pending.fence_once()),
             pending => DriverOperationProgress::Pending(pending),
@@ -44216,9 +44231,12 @@ impl PendingDriverOperation {
         loop {
             match load {
                 DriverLoad::Done(result) => return DriverOperationProgress::LoadDone(result),
+                DriverLoad::TerminalWithParent(finished) =>
+                    return DriverOperationProgress::LoadDone(finished.give_lane_back()),
                 DriverLoad::Kept(pending) if !pending.kept.is_wall() =>
                     load = pending.fence_once(),
-                pending => return DriverOperationProgress::Pending(Self::Load(pending)),
+                pending @ (DriverLoad::Kept(_) | DriverLoad::Pending(_) | DriverLoad::RootTurn(_)) =>
+                    return DriverOperationProgress::Pending(Self::Load(pending)),
             }
         }
     }
@@ -44250,6 +44268,14 @@ impl PendingDriverLoadTerminal {
         Result<DriverComponent, nt_status::NtStatus>,
         crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
     ) { (self.result, self.parent) }
+
+    /// For an owner that does not answer the parked lane itself. The root retries a refused
+    /// restore once the handle is dropped.
+    unsafe fn give_lane_back(self) -> Result<DriverComponent, nt_status::NtStatus> {
+        let (result, parent) = self.into_parts();
+        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::restore(&mut Some(parent));
+        result
+    }
 }
 
 impl PendingDriverLoadRoot {
@@ -44267,7 +44293,7 @@ impl PendingDriverLoadRoot {
 pub(crate) struct PendingDriverLoadReinit {
     component: DriverComponent,
     pending: hosted_driver_reinitialization::PendingLoadReinit,
-    instance: usize,
+    instance: Option<usize>,
     driver_object_path: alloc::string::String,
     parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
 }
@@ -44302,21 +44328,22 @@ impl PendingDriverLoad {
 /// The rest of a load after a kept pump, including its rollback.
 pub(crate) struct PendingLoadRest {
     stage: LoadStage,
-    instance: usize,
+    /// The instance that this load made, and takes down when it fails.
+    instance: Option<usize>,
     driver_object_path: alloc::string::String,
     parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
 }
 
 impl PendingLoadRest {
     unsafe fn settle(
-        entered: EnteredLoadProgress, instance: usize,
+        entered: EnteredLoadProgress, instance: Option<usize>,
         driver_object_path: alloc::string::String,
     ) -> DriverLoad {
         Self::settle_with_parent(entered.progress, instance, driver_object_path, entered.parent)
     }
 
     unsafe fn settle_with_parent(
-        progress: LoadProgress, instance: usize, driver_object_path: alloc::string::String,
+        progress: LoadProgress, instance: Option<usize>, driver_object_path: alloc::string::String,
         parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
     ) -> DriverLoad {
         match progress {
@@ -44362,10 +44389,10 @@ impl PendingLoadRest {
 }
 
 unsafe fn rollback_failed_load(
-    instance: usize, driver_object_path: &str,
+    instance: Option<usize>, driver_object_path: &str,
     loaded: Result<DriverComponent, nt_status::NtStatus>,
 ) -> Result<DriverComponent, nt_status::NtStatus> {
-    if let Err(load_status) = loaded.as_ref() {
+    if let (Some(instance), Err(load_status)) = (instance, loaded.as_ref()) {
         if let Err(status) = clear_instance(instance) {
             // The loader has already entered native effects. A refused rollback leaves an
             // instance that is neither live nor free: retain it with its identity, report the
@@ -44732,7 +44759,7 @@ unsafe fn load_driver_reserved(
         path: hosted_private_images::module_path(path).ok_or(STATUS_NAME_TOO_LONG)?,
         service,
         object_name,
-        library: false,
+        guest: AtomicBool::new(false),
         driver_object: AtomicU64::new(0),
     }).ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
     print_str(b"[driver-launch] DriverEntry rva=0x");
@@ -45155,6 +45182,8 @@ pub(crate) enum LoadStage {
     DriverEntry(LoadTail),
     /// DriverEntry returned and the driver is published; a reinitialization callback is kept.
     Reinit(DriverComponent, hosted_driver_reinitialization::ReinitKept),
+    /// The DriverEntry of a service whose image is in another driver's address space.
+    Joined(hosted_joined_service::JoinedEntry, ProjectionFinish),
 }
 
 impl LoadStage {
@@ -45163,6 +45192,7 @@ impl LoadStage {
         match self {
             Self::DriverEntry(tail) => tail.finish(pr),
             Self::Reinit(dc, kept) => continue_reinit(dc, kept.finish(pr)),
+            Self::Joined(entry, finish) => LoadProgress::Done(entry.end(finish.after(pr))),
         }
     }
 }
@@ -76103,6 +76133,10 @@ enum PendingProjectionPump {
 }
 
 impl PendingProjectionControl {
+    fn into_parts(self) -> (PendingProjectionPump, ProjectionFinish) {
+        let Self { pump, index, sh } = self;
+        (pump, ProjectionFinish { index, sh })
+    }
     /// A load kept its caller parked while a root reinitialization turn was entered. Move
     /// that parent into the callback's service continuation before the caller can reply.
     pub(crate) fn attach_parent(

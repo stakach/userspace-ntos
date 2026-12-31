@@ -1,0 +1,26 @@
+.text
+.macro IMPORT_ANCHOR name
+.globl \name
+\name:
+    ud2
+    ret
+.endm
+IMPORT_ANCHOR GetStdHandle
+IMPORT_ANCHOR WriteFile
+IMPORT_ANCHOR ExitProcess
+IMPORT_ANCHOR WSAStartup
+IMPORT_ANCHOR socket
+IMPORT_ANCHOR closesocket
+IMPORT_ANCHOR bind
+IMPORT_ANCHOR listen
+IMPORT_ANCHOR accept
+IMPORT_ANCHOR connect
+IMPORT_ANCHOR send
+IMPORT_ANCHOR sendto
+IMPORT_ANCHOR recv
+IMPORT_ANCHOR select
+IMPORT_ANCHOR htons
+IMPORT_ANCHOR FwpmEngineOpen0
+IMPORT_ANCHOR FwpmEngineClose0
+IMPORT_ANCHOR FwpmFilterAdd0
+IMPORT_ANCHOR FwpmFilterDeleteById0

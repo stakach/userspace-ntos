@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Make a second disk or a disc for the guest: it holds one text file."""
+"""Make a second disk or a disc for the guest: it holds one text file, a disc also a program."""
 
 import argparse
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -28,6 +29,9 @@ DRIVE_EVENTS = ("ide_atapi_cmd_packet", "ide_atapi_cmd_error", "ahci_reset_port"
 SECOND_DISC_FILE = "changed.txt"
 SECOND_DISC_TEXT = "This line was read after the disc was changed"
 SECOND_DISC_FILE_SIZE = len(SECOND_DISC_TEXT) + len("\r\n")
+# The program of tests/native/filter_probe and what it prints when all is well.
+FILTER_PROBE = "filter_probe.exe"
+FILTER_PROBE_TEXT = "The filter stopped datagrams and streams"
 # What the guest writes with `echo`.
 WRITTEN_FILE = "written.txt"
 WRITTEN_TEXT = "This line was written by the guest"
@@ -97,10 +101,12 @@ def make_disk(path, file_system):
             disk.write(volume.read_bytes())
 
 
-def make_disc(path, label="PROOF", name=PROOF_FILE, text=PROOF_TEXT):
+def make_disc(path, label="PROOF", name=PROOF_FILE, text=PROOF_TEXT, program=None):
     """An ISO 9660 disc with Joliet names, which keep their case."""
     with tempfile.TemporaryDirectory() as directory:
         (Path(directory) / name).write_bytes(f"{text}\r\n".encode("ascii"))
+        if program is not None:
+            shutil.copyfile(program, Path(directory) / program.name)
         path.unlink(missing_ok=True)
         subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-J", "-V", label,
                         "-o", str(path), directory], check=True)
@@ -163,12 +169,13 @@ def main():
     parser.add_argument("--file-system", choices=[*FORMATS, "disc", "second-disc"], default="ntfs")
     parser.add_argument("--check-written", action="store_true",
                         help="check the files on the disk instead of making it")
+    parser.add_argument("--program", type=Path, help="put this file on the disc too")
     parser.add_argument("path", type=Path)
     args = parser.parse_args()
     if args.check_written:
         check_written(args.path)
     elif args.file_system == "disc":
-        make_disc(args.path)
+        make_disc(args.path, program=args.program)
     elif args.file_system == "second-disc":
         make_disc(args.path, "CHANGED", SECOND_DISC_FILE, SECOND_DISC_TEXT)
     else:
