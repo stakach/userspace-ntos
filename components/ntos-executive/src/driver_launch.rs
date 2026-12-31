@@ -7137,6 +7137,8 @@ const HOSTED_DEVICE_OP_CLAIM_DRIVER_OBJECT: u64 = 42;
 const HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE: u64 = 47;
 /// Accept the driver's own copy of such a device.
 const HOSTED_DEVICE_OP_BIND_STACK_DEVICE: u64 = 48;
+/// The mount manager's name of the volume on a device.
+const HOSTED_DEVICE_OP_VOLUME_GUID: u64 = 49;
 /// CREATE with the new device's security staged on the argument page.
 const HOSTED_DEVICE_OP_CREATE_SECURE: u64 = 43;
 const HOSTED_DEVICE_OP_REGISTER_BOOT_DRIVER_REINIT: u64 = 39;
@@ -63966,6 +63968,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE
             | HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE
             | HOSTED_DEVICE_OP_BIND_STACK_DEVICE
+            | HOSTED_DEVICE_OP_VOLUME_GUID
             | HOSTED_DEVICE_OP_ATTACH_SAFE
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
@@ -64108,6 +64111,9 @@ pub(crate) fn service_hosted_device(
             hosted_stack_device_copy::service(ch, op, pdo_object, arg2, arg3, active_reply_cap)
         };
         return (status, 0, 0, 0);
+    }
+    if op == HOSTED_DEVICE_OP_VOLUME_GUID {
+        return hosted_driver_volume_guid::service(ch, pdo_object, active_reply_cap);
     }
     if op == HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE {
         let position = nt_io_manager::HostedStackPosition::from_raw(arg2);

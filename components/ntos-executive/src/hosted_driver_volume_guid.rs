@@ -1,111 +1,94 @@
-//! `IoVolumeDeviceToGuid` and `IoVolumeDeviceToGuidPath`: ask the volume for its device name and
-//! the mount manager for the volume name that it gave this device.
+//! `IoVolumeDeviceToGuid` and `IoVolumeDeviceToGuidPath`: the name that the mount manager gave the
+//! volume on a device. The root knows it from the link; `nt_io_manager::volume_names` says why the
+//! mount manager is not asked.
 
 use super::*;
-use nt_io_manager::mount_points::{
-    answer_size, links_of_device, volume_name, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME,
-    IOCTL_MOUNTMGR_QUERY_POINTS, VOLUME_NAME_GUID,
-};
+use nt_compat_exports::rtl::classpnp::format_guid_utf16;
+use nt_compat_exports::rtl::guid::guid_from_string;
 use nt_ntdll_layout::UnicodeString;
 use nt_status::NtStatus;
 
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
-const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
-/// A device name, or the links of a volume with a few drive letters and folders.
-const USUAL_ANSWER: usize = 1024;
-/// More than any volume can need. The mount manager is not trusted with the driver's pool.
-const LONGEST_ANSWER: usize = 0x1_0000;
+// ---- Driver side ----
 
-/// The answer of a device to a control request. The pool holds it, because a driver's stack is
-/// for the driver.
-unsafe fn ask(device: u64, code: u32, request: &[u8]) -> Result<Vec<u8>, i32> {
-    let mut size = USUAL_ANSWER;
-    loop {
-        let mut answer = Vec::new();
-        answer.try_reserve_exact(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        answer.resize(size, 0u8);
-        let status = hosted_driver_removable_media::control_device(
-            device, code, request, answer.as_mut_ptr() as u64, size as u32);
-        if status == STATUS_SUCCESS {
-            return Ok(answer);
+fn guid_of(volume: u64) -> Result<[u8; 16], i32> {
+    let (words, status, low, high, reserved) = unsafe {
+        call_on4_raw((FSD_SERVICE_DEVICE_LABEL << 12) | 4, HOSTED_DEVICE_OP_VOLUME_GUID, volume, 0, 0)
+    };
+    if words != 4 || reserved != 0 {
+        unsafe {
+            crate::provider_bugcheck::report(
+                0xc4, [FSD_SERVICE_DEVICE_LABEL, HOSTED_DEVICE_OP_VOLUME_GUID, words, status]);
         }
-        let whole = answer_size(&answer).map_or(0, |whole| whole as usize);
-        if status != STATUS_BUFFER_OVERFLOW || whole <= size || whole > LONGEST_ANSWER {
-            return Err(status);
-        }
-        size = whole;
+    }
+    match status as u32 as i32 {
+        STATUS_SUCCESS => Ok((u128::from(low) | u128::from(high) << 64).to_le_bytes()),
+        status => Err(status),
     }
 }
 
-unsafe fn name_of(volume: u64) -> Result<Vec<u16>, i32> {
-    let device_name = ask(volume, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[])?;
-    let request = links_of_device(&device_name).ok_or(NtStatus::OBJECT_NAME_INVALID.raw())?;
-    let mut manager_name = UnicodeString::default();
-    let units = MOUNT_MANAGER.as_ptr() as u64;
-    manager_name.length = (MOUNT_MANAGER.len() * 2) as u16;
-    manager_name.maximum_length = manager_name.length;
-    manager_name.buffer = units;
-    let (mut file, mut manager) = (0u64, 0u64);
-    let status = hosted_device_object_pointer::s_io_get_device_object_pointer(
-        &raw const manager_name as u64, FILE_READ_ATTRIBUTES,
-        &raw mut file as u64, &raw mut manager as u64,
-    );
-    if status != STATUS_SUCCESS {
-        return Err(status);
+/// `NTSTATUS IoVolumeDeviceToGuid(PVOID VolumeDeviceObject, GUID *Guid)`.
+unsafe extern "win64" fn to_guid(volume: u64, guid: *mut [u8; 16]) -> i32 {
+    match guid_of(volume) {
+        Ok(value) => {
+            guid.write_unaligned(value);
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
     }
-    let links = ask(manager, IOCTL_MOUNTMGR_QUERY_POINTS, &request);
-    s_obf_dereference_object(file);
-    // The mount manager may not know the volume yet.
-    volume_name(&links?).ok_or(NtStatus::OBJECT_NAME_NOT_FOUND.raw())
 }
-
-const MOUNT_MANAGER: [u16; nt_io_manager::mount_points::MOUNT_MANAGER_DEVICE.len()] = {
-    let name = nt_io_manager::mount_points::MOUNT_MANAGER_DEVICE.as_bytes();
-    let mut units = [0; nt_io_manager::mount_points::MOUNT_MANAGER_DEVICE.len()];
-    let mut at = 0;
-    while at < units.len() {
-        units[at] = name[at] as u16;
-        at += 1;
-    }
-    units
-};
 
 /// `NTSTATUS IoVolumeDeviceToGuidPath(PVOID VolumeDeviceObject, PUNICODE_STRING GuidPath)`. The
 /// caller frees the name, which ends with a null.
 unsafe extern "win64" fn to_guid_path(volume: u64, path: *mut UnicodeString) -> i32 {
-    let name = match name_of(volume) {
-        Ok(name) => name,
+    const PREFIX: &[u8] = br"\??\Volume";
+    let guid = match guid_of(volume) {
+        Ok(guid) => format_guid_utf16(&guid),
         Err(status) => return status,
     };
-    let length = name.len() * 2;
-    let buffer = pool_alloc(length as u64 + 2);
+    // The GUID's text brings the null.
+    let units = PREFIX.len() + guid.len();
+    let buffer = pool_alloc(units as u64 * 2);
     if buffer == 0 {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    core::ptr::copy_nonoverlapping(name.as_ptr(), buffer as *mut u16, name.len());
-    (buffer as *mut u16).add(name.len()).write(0);
+    let name = core::slice::from_raw_parts_mut(buffer as *mut u16, units);
+    let (prefix, text) = name.split_at_mut(PREFIX.len());
+    for (unit, byte) in prefix.iter_mut().zip(PREFIX) {
+        *unit = u16::from(*byte);
+    }
+    text.copy_from_slice(&guid);
     let mut value = UnicodeString::default();
-    (value.length, value.maximum_length) = (length as u16, length as u16 + 2);
+    (value.length, value.maximum_length) = (units as u16 * 2 - 2, units as u16 * 2);
     value.buffer = buffer;
     path.write_unaligned(value);
     STATUS_SUCCESS
 }
 
-/// `NTSTATUS IoVolumeDeviceToGuid(PVOID VolumeDeviceObject, GUID *Guid)`.
-unsafe extern "win64" fn to_guid(volume: u64, guid: *mut [u8; 16]) -> i32 {
-    match name_of(volume) {
-        Ok(name) => match nt_compat_exports::rtl::guid::guid_from_string(&name[VOLUME_NAME_GUID..]) {
-            Some(value) => {
-                guid.write_unaligned(value);
-                STATUS_SUCCESS
-            }
-            None => NtStatus::OBJECT_NAME_INVALID.raw(),
-        },
-        Err(status) => status,
-    }
-}
-
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("IoVolumeDeviceToGuid", to_guid as *const () as usize as u64);
     reg.bind("IoVolumeDeviceToGuidPath", to_guid_path as *const () as usize as u64);
+}
+
+// ---- Root side ----
+
+pub(super) fn service(
+    channel: &crate::spawn_hosts::PumpChannel,
+    volume: u64,
+    active_reply_cap: u64,
+) -> (i32, u64, u64, u64) {
+    let guid = authenticated_hosted_device(channel, volume, active_reply_cap)
+        .and_then(|(_, _, device)| {
+            let io = io_manager_mut();
+            io.device(device)
+                .and_then(|device| io.volume_guid(device.name.as_ref()?))
+                .and_then(|text| guid_from_string(&text))
+                .ok_or(NtStatus::NOT_FOUND)
+        });
+    match guid {
+        Ok(guid) => {
+            let value = u128::from_le_bytes(guid);
+            (STATUS_SUCCESS, value as u64, (value >> 64) as u64, 0)
+        }
+        Err(status) => (status.raw(), 0, 0, 0),
+    }
 }
