@@ -154,6 +154,7 @@ pub(crate) use provider_file_objects::{
 #[path = "process_information_native.rs"]
 mod process_information_native;
 pub(crate) use process_information_native::{
+    image_stack_sizes,
     ProcessQuerySubmit, service_win32k_process_query_request,
     redrive as redrive_win32k_process_query,
     next_deadline as win32k_process_query_next_deadline,

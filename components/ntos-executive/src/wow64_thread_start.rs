@@ -1,7 +1,8 @@
 //! What the kernel adds to a new WOW64 thread. The creator passes the 32-bit registers and the
-//! 32-bit stack. The thread starts in 64-bit code, so it also gets a 64-bit stack, and the
+//! 32-bit stack, or only a routine, and then the kernel makes these too. The thread starts in 64-bit code, so it also gets a 64-bit stack, and the
 //! registers wait at the top of it until `wow64cpu.dll` loads them.
 
+use super::created_thread_stack::StackRequest;
 use super::initial_thread_creation::Binding;
 use super::*;
 use nt_address_space::placeholder::PlaceholderUse;
@@ -22,8 +23,15 @@ pub(super) struct ThreadStart {
     pub(super) origin: ThreadStackOrigin,
     /// The stack the thread starts on.
     pub(super) stack: InitialTeb64,
-    /// The 64-bit stack of a WOW64 thread. Whoever gives up on the thread frees it.
-    pub(super) native_stack: Option<u64>,
+    /// Whoever gives up on the thread frees them.
+    pub(super) made_stacks: MadeStacks,
+}
+
+/// The stacks that the kernel made for a WOW64 thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MadeStacks {
+    pub(super) native: Option<u64>,
+    pub(super) guest: Option<u64>,
 }
 
 impl ExecNtHandler {
@@ -55,22 +63,63 @@ impl ExecNtHandler {
                 context,
                 origin: ThreadStackOrigin::Caller(stack),
                 stack,
-                native_stack: None,
+                made_stacks: MadeStacks::default(),
             });
         }
+        let start = context.startup_projection().rip;
+        self.start_32_bit_code(pi, creator_registers(&context), start, stack)
+    }
+
+    /// Prepare a thread that is to call `routine` in 32-bit code, on a stack of its own.
+    pub(super) unsafe fn prepare_wow64_routine(
+        &mut self,
+        pi: usize,
+        routine: u64,
+        argument: u64,
+        request: StackRequest,
+    ) -> Result<ThreadStart, u32> {
+        let low = |value| low_address(value).map_err(|_| nt_process::STATUS_INVALID_PARAMETER);
+        let (routine32, argument32) = (low(routine)?, low(argument)?);
+        let stack = self.allocate_thread_stack(pi, request, STACK_ADDRESS_LIMIT)?;
+        let registers = I386Context::calling(routine32, argument32, stack.stack_base as u32);
+        match self.start_32_bit_code(pi, registers, routine, stack) {
+            Ok(mut thread) => {
+                thread.made_stacks.guest = Some(stack.allocated_stack_base);
+                Ok(thread)
+            }
+            Err(status) => {
+                self.free_thread_stack(pi, stack.allocated_stack_base);
+                Err(status)
+            }
+        }
+    }
+
+    unsafe fn start_32_bit_code(
+        &mut self,
+        pi: usize,
+        registers: I386Context,
+        start: u64,
+        stack: InitialTeb64,
+    ) -> Result<ThreadStart, u32> {
         let stack32 = low_stack(stack)?;
         let native_stack = self.allocate_native_stack(pi)?;
-        match self.save_32_bit_registers(pi, &context, native_stack) {
+        match self.save_32_bit_registers(pi, registers, start, native_stack) {
             Ok((context, stack, cpu_area)) => Ok(ThreadStart {
                 context,
                 origin: ThreadStackOrigin::Wow64(Wow64Thread { native: stack, cpu_area, stack32 }),
                 stack,
-                native_stack: Some(native_stack),
+                made_stacks: MadeStacks { native: Some(native_stack), guest: None },
             }),
             Err(status) => {
-                self.free_native_stack(pi, native_stack);
+                self.free_thread_stack(pi, native_stack);
                 Err(status)
             }
+        }
+    }
+
+    pub(super) unsafe fn free_made_stacks(&mut self, pi: usize, stacks: MadeStacks) {
+        for base in [stacks.native, stacks.guest].into_iter().flatten() {
+            self.free_thread_stack(pi, base);
         }
     }
 
@@ -93,13 +142,18 @@ impl ExecNtHandler {
             None => self.allocate_native_stack(binding.pi)?,
         };
         let prepared = self
-            .save_32_bit_registers(binding.pi, context, native_stack)
+            .save_32_bit_registers(
+                binding.pi,
+                creator_registers(context),
+                context.startup_projection().rip,
+                native_stack,
+            )
             .and_then(|(context, stack, area)| {
                 self.fill_first_thread_tebs(binding.pi, teb, area, stack32)?;
                 Ok((context, stack, area))
             });
         if prepared.is_err() && left.is_none() {
-            self.free_native_stack(binding.pi, native_stack);
+            self.free_thread_stack(binding.pi, native_stack);
         }
         prepared
     }
@@ -119,27 +173,18 @@ impl ExecNtHandler {
         .map(|(plan, _)| plan.base)
     }
 
-    /// Only for a thread that never ran. One that did frees its stack when it ends.
-    pub(super) unsafe fn free_native_stack(&mut self, pi: usize, base: u64) {
-        if let Some(pid) = self.pm_pid_for_pi(pi) {
-            let _ = self.free_private_virtual_memory(
-                pid, pi, base, 0, nt_address_space::MEM_RELEASE,
-            );
-        }
-    }
-
     unsafe fn save_32_bit_registers(
         &mut self,
         pi: usize,
-        context: &InitialAmd64Context,
+        registers: I386Context,
+        start: u64,
         native_stack: u64,
     ) -> Result<(InitialAmd64Context, InitialTeb64, u64), u32> {
-        let registers = I386Context::from_amd64(context.as_bytes()).thread_start();
         let native_top = native_stack + NATIVE_STACK_BYTES;
         let area = CpuArea::address(native_top).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         self.process_memory_write_status(pi, area, CpuArea::new(registers).as_bytes())?;
         let start = Amd64ThreadContext {
-            rip: u64::from(registers.eip),
+            rip: start,
             rsp: (area - 16) & !15,
             rcx: 0,
             rdx: 0,
@@ -169,6 +214,10 @@ impl ExecNtHandler {
         }
         Ok(())
     }
+}
+
+fn creator_registers(context: &InitialAmd64Context) -> I386Context {
+    I386Context::from_amd64(context.as_bytes()).thread_start()
 }
 
 fn low_stack(stack: InitialTeb64) -> Result<Stack32, u32> {

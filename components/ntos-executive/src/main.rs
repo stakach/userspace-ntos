@@ -24386,8 +24386,8 @@ pub(crate) struct PreparedHostedThreadPublication {
     client_id_out: u64,
     kind: HostedThreadPublicationKind,
     fresh: nt_process::FreshHostedThreadPreparation,
-    /// The 64-bit stack made for a WOW64 thread, to be freed if the thread is given up.
-    native_stack: Option<u64>,
+    /// To be freed if the thread is given up.
+    made_stacks: exec_handler::MadeStacks,
 }
 
 impl PreparedHostedThreadPublication {

@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use nt_ntdll_layout::UnicodeString;
 use nt_pe_loader::{Headers, IMAGE_FILE_MACHINE_I386};
+use nt_wow64::teb::CPU_AREA_SLOT;
+use nt_wow64::CpuArea;
 
 use crate::exports::{isolation_system_root, ldr_load_dll};
 use crate::find_exported_routine::rtl_find_exported_routine_by_name;
@@ -87,10 +89,28 @@ pub unsafe fn initialize() -> Result<(), u32> {
 pub unsafe fn enter(context: *mut c_void) {
     let enter = ENTER_GUEST.load(Ordering::Acquire);
     if !enter.is_null() {
+        // SAFETY: the kernel put the address of the thread's CPU area, or 0, in its TEB.
+        if let Some(area) = unsafe { cpu_area().as_mut() } {
+            area.enter_at(loader_init_block::guest_thread_start());
+        }
         // SAFETY: `wow64.dll` stays loaded; the export has this signature.
         let enter: unsafe extern "system" fn(*mut c_void) = unsafe { core::mem::transmute(enter) };
         unsafe { enter(context) };
     }
+}
+
+fn cpu_area() -> *mut CpuArea {
+    let area: *mut CpuArea;
+    // SAFETY: GS holds the current TEB.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) area,
+            const CPU_AREA_SLOT,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    area
 }
 
 unsafe fn map_guest_ntdll() -> Result<u64, u32> {

@@ -68,7 +68,8 @@ static int grows_stack(void)
 static uint32_t __stdcall thread(void *argument)
 {
     uint32_t found = 0;
-    if (teb(0x18) >= 0x10000 && teb(4) > (uint32_t)&found && teb(8) <= (uint32_t)&found) found |= 1;
+    if (teb(0x18) >= 0x10000 && teb(4) > (uint32_t)&found && teb(8) <= (uint32_t)&found
+        && teb(4) - teb(0xe0c) == 0x40000) found |= 1;
     thread_id = teb(0x24);
     stack32 = teb(0xe0c);
     stack64 = *(volatile uint32_t *)(teb(0xf70) + 0x1478); /* the 64-bit TEB's DeallocationStack */

@@ -153,8 +153,11 @@ mod first_thread_context;
 mod wow64_thread_context;
 #[path = "wow64_status_block.rs"]
 mod wow64_status_block;
+#[path = "created_thread_stack.rs"]
+mod created_thread_stack;
 #[path = "wow64_thread_start.rs"]
 mod wow64_thread_start;
+pub(crate) use wow64_thread_start::MadeStacks;
 #[path = "initial_thread_creation.rs"]
 pub(crate) mod initial_thread_creation;
 
@@ -13922,7 +13925,7 @@ impl ExecNtHandler {
                 return status;
             }
         };
-        publication.native_stack = thread.native_stack;
+        publication.made_stacks = thread.made_stacks;
         let start = thread.context.startup_projection();
         if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
@@ -13999,9 +14002,9 @@ impl ExecNtHandler {
         Ok((worker_slot, publication))
     }
 
-    /// Prepare a thread whose stack the kernel builds in its bounded worker window: the shared
-    /// admission for NtCreateThreadEx and kernel-mode RtlCreateUserThread. Nothing is published
-    /// until the service loop (or the provider spawn) commits the returned request.
+    /// Prepare a thread whose stack the kernel builds, for a 64-bit thread in its bounded worker
+    /// window: the shared admission for NtCreateThreadEx and kernel-mode RtlCreateUserThread.
+    /// Nothing is published until the service loop (or the provider spawn) commits the returned request.
     fn prepare_constructor_stack_thread(
         &mut self,
         target_pi: usize,
@@ -14011,12 +14014,14 @@ impl ExecNtHandler {
         create_suspended: bool,
         hide_from_debugger: bool,
         handle_out: u64,
+        stack: created_thread_stack::StackRequest,
     ) -> Result<HostedThreadSpawnRequest, u32> {
-        // The kernel would also have to make the stack of the 32-bit code.
-        if unsafe { ClientEnvironment::of_process(target_pi) }.peb32.is_some() {
+        let wow64 = unsafe { ClientEnvironment::of_process(target_pi) }.peb32.is_some();
+        // The stack in the worker window has a fixed size.
+        if !wow64 && stack != Default::default() {
             return Err(STATUS_NOT_SUPPORTED);
         }
-        let (slot, publication) = self.create_hosted_worker_thread_from_start(
+        let (slot, mut publication) = self.create_hosted_worker_thread_from_start(
             target_pi,
             caller_pid,
             desired_access,
@@ -14026,6 +14031,30 @@ impl ExecNtHandler {
             handle_out,
             0,
         )?;
+        if wow64 {
+            let thread = match unsafe {
+                self.prepare_wow64_routine(target_pi, start.rip, start.rcx, stack)
+            } {
+                Ok(thread) => thread,
+                Err(status) => {
+                    self.abort_unbuilt_hosted_thread_request(publication);
+                    return Err(status);
+                }
+            };
+            publication.made_stacks = thread.made_stacks;
+            if !self.remember_hosted_thread_user_stack(publication.tid(), thread.stack) {
+                self.abort_unbuilt_hosted_thread_request(publication);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            return Ok(HostedThreadSpawnRequest {
+                pi: target_pi,
+                slot,
+                start: thread.context.startup_projection(),
+                initial_context: thread.context,
+                stack_origin: thread.origin,
+                publication,
+            });
+        }
         let start = nt_thread_start::Amd64ThreadContext { rsp: self.thread_window(target_pi, slot).context_rsp(), ..start };
         let initial_context = match nt_thread_start::amd64_context::InitialAmd64Context::constructor(
             start, HIGHEST_USER_ADDRESS,
@@ -14090,7 +14119,7 @@ impl ExecNtHandler {
         let out_writes = self.out_writes_n;
         let request = self.prepare_constructor_stack_thread(
             target_pi, caller.effective_process(), THREAD_ALL_ACCESS, start,
-            create_suspended, false, 0,
+            create_suspended, false, 0, Default::default(),
         )?;
         let publication = &request.publication;
         let (handle, tid) = (publication.handle(), publication.tid());
@@ -14135,9 +14164,8 @@ impl ExecNtHandler {
             self.queue_write(thread_handle_out, 0);
             return STATUS_NOT_SUPPORTED;
         }
-        // The hosted worker-window stack is fixed and owned by the kernel thread mechanism. Do not
-        // accept caller stack geometry until NtCreateThreadEx can honor it exactly.
-        if args[7] != 0 || args[8] != 0 || args[9] != 0 || args[10] != 0 {
+        // No attribute of the list is honoured yet.
+        if args[10] != 0 {
             self.queue_write(thread_handle_out, 0);
             return STATUS_NOT_SUPPORTED;
         }
@@ -14186,6 +14214,11 @@ impl ExecNtHandler {
             create_suspended,
             hide_from_debugger,
             thread_handle_out,
+            created_thread_stack::StackRequest {
+                zero_bits: args[7],
+                commit: args[8],
+                reserve: args[9],
+            },
         ) {
             Ok(request) => request,
             Err(status) => {
@@ -14328,7 +14361,7 @@ impl ExecNtHandler {
             client_id_out,
             kind,
             fresh,
-            native_stack: None,
+            made_stacks: Default::default(),
         })
     }
 
@@ -14398,9 +14431,7 @@ impl ExecNtHandler {
         publication: PreparedHostedThreadPublication,
     ) {
         let _ = self.pm.cancel_bound_handle(publication.handle);
-        if let Some(native_stack) = publication.native_stack {
-            unsafe { self.free_native_stack(publication.owner_pi, native_stack) };
-        }
+        unsafe { self.free_made_stacks(publication.owner_pi, publication.made_stacks) };
         if publication.handle_out != 0 {
             self.queue_write(publication.handle_out, 0);
         }
@@ -14605,7 +14636,7 @@ impl ExecNtHandler {
                 return status;
             }
         };
-        publication.native_stack = thread.native_stack;
+        publication.made_stacks = thread.made_stacks;
         let start = thread.context.startup_projection();
         if !self.remember_hosted_thread_user_stack(tid, thread.stack) {
             self.abort_unbuilt_hosted_thread_request(publication);
