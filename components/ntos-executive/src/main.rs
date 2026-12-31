@@ -24694,6 +24694,7 @@ struct ExecNtHandler {
     /// vector grows beyond its boot reserve when required.
     obj_ns: ObjectNamespace,
     directory_security: alloc::vec::Vec<exec_handler::directory_security::DirectorySecurityRecord>,
+    private_namespaces: nt_object_manager::private_namespace::PrivateNamespaces,
     /// Exact Object Manager backing for each native directory generation and its open leases.
     canonical_directories: nt_user_host::canonical_directory_backing::CanonicalDirectoryBackings<
         u64,
@@ -26824,6 +26825,9 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtAlertResumeThread, 0x404),
             (NativeService::NtAlertThread, 0x405),
             (NativeService::NtAllocateReserveObject, 0x407),
+            (NativeService::NtCreatePrivateNamespace, 0x303),
+            (NativeService::NtDeletePrivateNamespace, 0x305),
+            (NativeService::NtOpenPrivateNamespace, 0x307),
             (NativeService::NtContinueEx, 0x427),
             (NativeService::NtQueueApcThreadEx, 0x47a),
             (NativeService::NtQueueApcThreadEx2, 0x47b),

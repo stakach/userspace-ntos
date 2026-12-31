@@ -50,6 +50,7 @@ mod token_info;
 mod token_low_box;
 #[cfg(test)]
 mod token_low_box_tests;
+mod boundary_membership;
 mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
