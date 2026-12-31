@@ -200,12 +200,17 @@ impl ExecNtHandler {
                 if self.pm.debug_object_count() != 0 {
                     let dbg_file = reg.file_handle(self.pi, i);
                     let dbg_info = cpe.debug_info();
+                    let name_pointer = self
+                        .pm
+                        .thread_teb(self.current_tid as nt_process::ThreadId)
+                        .filter(|teb| *teb != 0)
+                        .map_or(0, |teb| teb + 0x28);
                     self.dbgk_module_load(
                         self.pi,
                         dbase,
                         dbg_file,
                         dbg_info,
-                        SMSS_TEB_VA + 0x28,
+                        name_pointer,
                     );
                 }
                 0

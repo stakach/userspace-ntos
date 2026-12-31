@@ -4581,6 +4581,14 @@ impl ProcessManager {
         }
     }
 
+    /// The PEB of one exact process, once it has one.
+    pub fn peb_base(&self, pid: ProcessId) -> Option<u64> {
+        self.processes
+            .get(&pid)
+            .map(|process| process.peb_base_address)
+            .filter(|peb| *peb != 0)
+    }
+
     /// Record the user-mode PEB base for `pid` (reported by
     /// `NtQueryInformationProcess(ProcessBasicInformation)`). Returns `false` for an unknown process.
     pub fn set_peb_base(&mut self, pid: ProcessId, base: u64) -> bool {

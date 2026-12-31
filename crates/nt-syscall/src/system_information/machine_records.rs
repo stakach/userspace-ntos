@@ -2,7 +2,7 @@
 //! NT 5.2.
 
 use super::{
-    put_u16, put_u32, put_u64, SystemInformationKind, SystemModuleEntry,
+    put_u16, put_u32, put_u64, SystemBasicInformation, SystemInformationKind, SystemModuleEntry,
     SystemProcessorInformation, SYSTEM_BASIC_INFORMATION_SIZE, SYSTEM_PROCESSOR_INFORMATION_SIZE,
 };
 use alloc::vec;
@@ -40,8 +40,10 @@ pub(super) fn record(class: u32) -> Option<(SystemInformationKind, usize, bool)>
         SYSTEM_FILE_CACHE_INFORMATION_CLASS =>
             (Kind::FileCache, SYSTEM_FILE_CACHE_INFORMATION_SIZE, false),
         SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS => (Kind::SharedDataAlignment, 4, false),
-        SYSTEM_EMULATION_BASIC_INFORMATION_CLASS | SYSTEM_NATIVE_BASIC_INFORMATION_CLASS =>
+        SYSTEM_NATIVE_BASIC_INFORMATION_CLASS =>
             (Kind::Basic, SYSTEM_BASIC_INFORMATION_SIZE, true),
+        SYSTEM_EMULATION_BASIC_INFORMATION_CLASS =>
+            (Kind::EmulationBasic, SYSTEM_BASIC_INFORMATION_SIZE, true),
         SYSTEM_EMULATION_PROCESSOR_INFORMATION_CLASS =>
             (Kind::EmulationProcessor, SYSTEM_PROCESSOR_INFORMATION_SIZE, false),
         SYSTEM_DYNAMIC_TIME_ZONE_INFORMATION_CLASS =>
@@ -68,6 +70,18 @@ pub fn file_cache(pages: u64) -> [u8; SYSTEM_FILE_CACHE_INFORMATION_SIZE] {
         put_u64(&mut output, offset, pages);
     }
     output
+}
+
+/// The system as a program sees it that only has the addresses below `address_limit`.
+pub fn emulation_basic(
+    native: SystemBasicInformation,
+    address_limit: u64,
+) -> SystemBasicInformation {
+    let highest = address_limit.saturating_sub(1);
+    SystemBasicInformation {
+        maximum_user_mode_address: native.maximum_user_mode_address.min(highest),
+        ..native
+    }
 }
 
 /// The processor as a 32-bit program sees it.
@@ -169,6 +183,21 @@ mod tests {
         assert_eq!(emulation_processor(native).encode()[..6], [0, 0, 25, 0, 1, 1]);
         assert_eq!(processor_features(native, false, false)[..8], 0xa01b_3dfeu64.to_le_bytes());
         assert_eq!(processor_features(native, true, true)[..8], 0x5_a01b_3dfeu64.to_le_bytes());
+    }
+
+    #[test]
+    fn a_32_bit_program_is_told_its_own_highest_address() {
+        let native = SystemBasicInformation {
+            timer_resolution_100ns: 1, page_size: 0x1000, number_of_physical_pages: 2,
+            lowest_physical_page_number: 1, highest_physical_page_number: 2,
+            allocation_granularity: 0x1_0000, minimum_user_mode_address: 0x1_0000,
+            maximum_user_mode_address: 0x7ff_fffe_ffff, active_processors_affinity_mask: 1,
+            number_of_processors: 1,
+        };
+        let highest = |limit| emulation_basic(native, limit).maximum_user_mode_address;
+        assert_eq!(highest(0x7fff_0000), 0x7ffe_ffff);
+        assert_eq!(highest(0x7ff_ffff_0000), 0x7ff_fffe_ffff);
+        assert_eq!(emulation_basic(native, 0x7fff_0000).page_size, 0x1000);
     }
 
     #[test]

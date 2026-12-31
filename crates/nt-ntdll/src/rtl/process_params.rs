@@ -379,6 +379,29 @@ pub fn environment_pointer(block: &[u8]) -> u64 {
     read_u64(block, OFF_ENVIRONMENT)
 }
 
+/// Give the strings of a copied header absolute addresses, if the block at `base` it came from
+/// has offsets.
+pub fn normalize_strings(parameters: &mut RtlUserProcessParameters, base: u64) {
+    if parameters.flags & RTL_USER_PROC_PARAMS_NORMALIZED != 0 {
+        return;
+    }
+    for string in [
+        &mut parameters.current_directory_dospath,
+        &mut parameters.dll_path,
+        &mut parameters.image_path_name,
+        &mut parameters.command_line,
+        &mut parameters.window_title,
+        &mut parameters.desktop_info,
+        &mut parameters.shell_info,
+        &mut parameters.runtime_data,
+    ] {
+        if string.buffer != 0 {
+            string.buffer += base;
+        }
+    }
+    parameters.flags |= RTL_USER_PROC_PARAMS_NORMALIZED;
+}
+
 /// `RtlNormalizeProcessParams` — rebase each non-null string `Buffer` offset to `base + offset`,
 /// setting the `NORMALIZED` flag. Idempotent (no-op if already normalized). Operates on the flat
 /// block in place.

@@ -1,6 +1,6 @@
-use nt_ntdll_layout::{ClientId, Peb, RtlUserProcessParameters, Teb, UnicodeString};
+use nt_ntdll_layout::{ClientId, Peb, RtlUserProcessParameters, UnicodeString};
 use nt_wow64::peb::{fill_page, Wow64Info};
-use nt_wow64::teb::{link_teb64, Stack32};
+use nt_wow64::teb::{teb64_links, Stack32, CPU_AREA_SLOT};
 use nt_wow64::{parameters, AboveFourGigabytes, Parameters32, Peb32, Plain, Teb32};
 
 const TEB64: u64 = 0x7FFD_B000;
@@ -42,11 +42,17 @@ fn both_tebs_point_at_each_other() {
     assert_eq!(teb32.gdi_batch_count, TEB64 as u32);
     assert_eq!(teb32.wow_teb_offset, -0x2000);
 
-    let mut teb: Teb = zeroed();
-    link_teb64(&mut teb, TEB64, 0x0008_FD20);
-    assert_eq!(teb.nt_tib.exception_list, u64::from(address));
-    assert_eq!(teb.wow_teb_offset, 0x2000);
-    assert_eq!(teb.tls_slots[1], 0x0008_FD20);
+    assert_eq!(
+        teb64_links(TEB64),
+        ((0, u64::from(address)), (0x180C, 0x2000))
+    );
+    assert_eq!(CPU_AREA_SLOT, 0x1488);
+    let stack = Stack32 {
+        base: 3,
+        limit: 2,
+        allocation: 1,
+    };
+    assert_eq!(stack.teb_fields(), [(4, 3), (8, 2), (0xE0C, 1)]);
 }
 
 #[test]

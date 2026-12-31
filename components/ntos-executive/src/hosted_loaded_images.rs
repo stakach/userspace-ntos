@@ -206,7 +206,7 @@ impl HostedLoadedImageTable {
         // The cache owns this Vec and never mutates its allocation. Parsed references are used
         // only while the durable table remains live, exactly as its existing resident PE cache.
         let resident = unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-        let pe = nt_pe_loader::PeFile::parse(resident)
+        let pe = nt_pe_loader::PeFile::parse_program(resident)
             .map_err(|_| HostedLoadedImageRegistrationError::InvalidPoolVa)?;
         let mut leaf = [0; nt_exe_image::MAX_EXE_LEAF];
         leaf[..image.leaf.len()].copy_from_slice(image.leaf);

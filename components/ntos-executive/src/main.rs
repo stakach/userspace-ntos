@@ -114,7 +114,9 @@ mod provider_section_cleanup;
 mod provider_section_receipts;
 mod registry_query_diagnostics;
 mod process_terminal_receipt;
+mod client_environment;
 mod process_start;
+pub(crate) use client_environment::ClientEnvironment;
 mod provider_mm_section_objects;
 mod borrowed_client_pages;
 mod win32k_session_views;
@@ -513,13 +515,13 @@ pub const EXPLORER_HEAP_MIRROR_VA: u64 = EXPLORER_STACK_MIRROR_VA + 0x20_0000;
 const _: () = {
     assert!(USERINIT_STACK_MIRROR_VA & 0x1f_ffff == 0);
     assert!(USERINIT_ENV_SCRATCH_VA >= USERINIT_STACK_MIRROR_VA + STACK_FRAMES * 0x1000);
-    assert!(USERINIT_ENV_SCRATCH_VA + 0x9000 <= USERINIT_HEAP_MIRROR_VA);
+    assert!(USERINIT_ENV_SCRATCH_VA + 0xa000 <= USERINIT_HEAP_MIRROR_VA);
     assert!(USERINIT_HEAP_MIRROR_VA + 0x20_0000 <= fs_loader::POOL_VADDR);
     assert!(EXPLORER_SCRATCH_BASE == USERINIT_SCRATCH_BASE + DEMAND_SCRATCH_WINDOW);
     assert!(EXPLORER_SCRATCH_BASE + DEMAND_SCRATCH_WINDOW <= EXPLORER_STACK_MIRROR_VA);
     assert!(EXPLORER_STACK_MIRROR_VA & 0x1f_ffff == 0);
     assert!(EXPLORER_ENV_SCRATCH_VA >= EXPLORER_STACK_MIRROR_VA + STACK_FRAMES * 0x1000);
-    assert!(EXPLORER_ENV_SCRATCH_VA + 0x9000 <= EXPLORER_HEAP_MIRROR_VA);
+    assert!(EXPLORER_ENV_SCRATCH_VA + 0xa000 <= EXPLORER_HEAP_MIRROR_VA);
     assert!(EXPLORER_HEAP_MIRROR_VA + 0x20_0000 <= nt_executive_layout::root::SHELL_MIRRORS.end());
 };
 /// Scratch identity attached to executive-originated win32k probes, which have no hosted caller.
@@ -2075,11 +2077,6 @@ pub const SWHIVEBUF_FRAMES: u64 = 480; // installed SOFTWARE hive is 1961984 B
 const _: () = assert!(SWHIVEBUF_FRAMES * 0x1000 >= 1_961_984);
 const _: () = assert!(SWHIVEBUF_VADDR & 0x1F_FFFF == 0); // 2 MiB aligned -> exactly one PT window
 const _: () = assert!(SWHIVEBUF_FRAMES * 0x1000 <= 0x20_0000);
-/// The same NLS frames shared into every process, in one page table. The PEB's
-/// AnsiCodePageData(@0x58)/OemCodePageData(@0x60)/UnicodeCaseTableData(@0x68) point here.
-pub const NLS_SMSS_ANSI_VA: u64 = nt_executive_layout::client::NLS_TABLES.base;
-pub const NLS_SMSS_OEM_VA: u64 = NLS_SMSS_ANSI_VA + 0x2_0000;
-pub const NLS_SMSS_CASE_VA: u64 = NLS_SMSS_OEM_VA + 0x2_0000;
 /// The IOVA we grant the AHCI for its boot DMA page run. Once VT-d confinement is on, the HBA
 /// sees only those pages and separately admitted native DMA windows.
 pub const AHCI_IOVA: u64 = 0x1000;
@@ -10061,7 +10058,7 @@ pub(crate) unsafe fn observe_gdi_batch_before_dispatch(
     }
     // Main hosted processes use the historical env-scratch layout: page 1 at `alias + 0`, page 2 at
     // `alias + 0x5000`. Real worker TEB mirrors are contiguous.
-    let tail_bias = if client.teb == SMSS_TEB_VA { 0x4000 } else { 0 };
+    let tail_bias = if client.role == Some(HostedThreadRole::Main) { 0x4000 } else { 0 };
     let count_field = (teb_alias + tail_bias + TEB_GDI_BATCH_COUNT) as *const u32;
     let count = core::ptr::read_volatile(count_field);
     if count == 0 {
@@ -10126,7 +10123,8 @@ pub(crate) unsafe fn observe_client_teb_tail(pi: usize) {
     TEB_TAIL_OBSERVATIONS.fetch_add(1, Ordering::Relaxed);
     let max = core::ptr::read_volatile((tail + 2) as *const u16);
     let buffer = core::ptr::read_volatile((tail + 8) as *const u64);
-    if max == MAXIMUM_LENGTH && buffer == SMSS_TEB_VA + 0x1268 {
+    let teb = core::ptr::read_volatile((env_scratch + 0x30) as *const u64); // NtTib.Self
+    if max == MAXIMUM_LENGTH && buffer == teb + 0x1268 {
         return;
     }
     let _ = TEB_TAIL_FIRST_BAD.compare_exchange(
@@ -10432,7 +10430,8 @@ pub(crate) unsafe fn teb_tail_watch(pi: usize, tag: u64, aux: u64, aux2: u64) {
     let tail = env_scratch + 0x5000 + 0x258;
     let max = core::ptr::read_volatile((tail + 2) as *const u16);
     let buffer = core::ptr::read_volatile((tail + 8) as *const u64);
-    let good = max == 522 && buffer == SMSS_TEB_VA + 0x1268;
+    let teb = core::ptr::read_volatile((env_scratch + 0x30) as *const u64); // NtTib.Self
+    let good = max == 522 && buffer == teb + 0x1268;
     let was_good = watch_row.swap(good as u64, Ordering::Relaxed) != 0;
     if good || !was_good {
         TEB_WATCH_LAST_TAG.store(tag, Ordering::Relaxed);
@@ -12861,6 +12860,15 @@ unsafe fn tcb_set_priority_r(target: u64, prio: u64) -> u64 {
 }
 
 unsafe fn tcb_set_gs_base_r(target: u64, base: u64) -> u64 {
+    tcb_set_tls_base_r(target, base, 1)
+}
+
+/// The base of FS: what `mov fs, 0x53` gives 32-bit code, its TEB.
+unsafe fn tcb_set_fs_base_r(target: u64, base: u64) -> u64 {
+    tcb_set_tls_base_r(target, base, 0)
+}
+
+unsafe fn tcb_set_tls_base_r(target: u64, base: u64, segment: u64) -> u64 {
     let reply: u64;
     core::arch::asm!(
         "syscall",
@@ -12868,7 +12876,7 @@ unsafe fn tcb_set_gs_base_r(target: u64, base: u64) -> u64 {
         inout("rdi") target => _,
         inout("rsi") LBL_TCB_SET_TLS_BASE << 12 => reply,
         inout("r10") base => _,
-        inout("r8") 1u64 => _,
+        inout("r8") segment => _,
         inout("r9") 0u64 => _,
         in("r12") 0u64,
         in("r13") 0u64,

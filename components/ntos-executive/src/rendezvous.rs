@@ -105,6 +105,12 @@ pub(crate) unsafe fn spawn_slot_thread(
     if target_pi >= MAX_PI || slot >= TP_WORKER_SLOT_COUNT || pml4 == 0 || !fault_ep.is_valid() {
         return Err(HostedThreadSpawnFailure::Unstarted);
     }
+    let Some(peb_va) = handler
+        .pm_pid_for_pi(target_pi)
+        .and_then(|pid| handler.pm.peb_base(pid))
+    else {
+        return Err(HostedThreadSpawnFailure::Unstarted);
+    };
     let (loader_va, nt_continue_va) = if use_loader {
         let loader_rva = img_spawn::OUR_LDR_INITIALIZE_THUNK_RVA.load(Ordering::Relaxed);
         let continue_rva = img_spawn::OUR_NT_CONTINUE_RVA.load(Ordering::Relaxed);
@@ -155,7 +161,7 @@ pub(crate) unsafe fn spawn_slot_thread(
             stack_frames: TP_WORKER_STACK_FRAMES,
             ipcbuf_va: tp_worker_ipcbuf_va(slot),
             tramp_va: tp_worker_tramp_va(slot),
-            peb_va: SMSS_PEB_VA,
+            peb_va,
             stack_mirror_va: tp_worker_stack_mirror_va(target_pi, slot),
             fault_ep,
             cid_proc,

@@ -521,6 +521,7 @@ pub enum SystemInformationKind {
     KernelDebugger,
     RangeStart,
     SharedDataAlignment,
+    EmulationBasic,
     EmulationProcessor,
     DynamicTimeZone,
     CodeIntegrity,

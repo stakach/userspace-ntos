@@ -80,6 +80,12 @@ impl ExecNtHandler {
     pub(super) fn machine_record(&self, kind: Kind) -> Result<alloc::vec::Vec<u8>, u32> {
         Ok(match kind {
             Kind::SharedDataAlignment => records::SHARED_DATA_ALIGNMENT.to_le_bytes().to_vec(),
+            Kind::EmulationBasic => {
+                let map = unsafe { process_vm_region_map(self.pi) }
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+                let native = native_basic_system_information();
+                records::emulation_basic(native, map.automatic_limit()).encode().to_vec()
+            }
             Kind::EmulationProcessor =>
                 records::emulation_processor(native_processor_information()).encode().to_vec(),
             Kind::DynamicTimeZone => dynamic_time_zone(self.time_zone_information)?,

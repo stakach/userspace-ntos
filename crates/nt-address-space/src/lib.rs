@@ -1981,6 +1981,8 @@ struct VmProtectionOverride {
 pub struct VmRegionMap<const N: usize> {
     lower_bound: u64,
     upper_bound: u64,
+    /// Exclusive end of the addresses the system chooses by itself.
+    automatic_limit: u64,
     extents: [Option<VmExtent>; N],
     protection_overrides: [Option<VmProtectionOverride>; VM_PROTECTION_OVERRIDE_CAPACITY],
 }
@@ -1995,9 +1997,26 @@ impl<const N: usize> VmRegionMap<N> {
         Self {
             lower_bound,
             upper_bound,
+            automatic_limit: upper_bound,
             extents: [None; N],
             protection_overrides: [None; VM_PROTECTION_OVERRIDE_CAPACITY],
         }
+    }
+
+    /// A 32-bit process also has the whole user address space, but memory without a requested
+    /// address must be where its own code can reach it.
+    pub fn limit_automatic_placement(&mut self, limit: u64) {
+        self.automatic_limit = limit;
+    }
+
+    /// Exclusive end of the addresses the system chooses.
+    pub fn automatic_limit(&self) -> u64 {
+        self.automatic_limit
+    }
+
+    /// The part of `placement` from which the system may choose an address.
+    pub fn automatic_placement(&self, placement: VmPlacement) -> VmPlacement {
+        placement.within(self.lower_bound, self.automatic_limit)
     }
 
     pub fn extent_count(&self) -> usize {

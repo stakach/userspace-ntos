@@ -11,6 +11,8 @@ use crate::{
     CONTEXT_RIP_OFFSET, CONTEXT_RSI_OFFSET, CONTEXT_RSP_OFFSET,
 };
 
+/// `KGDT64_R3_CMCODE | RPL_MASK`.
+pub const WOW64_CODE_SELECTOR: u16 = 0x23;
 pub const INITIAL_THREAD_FCW: u16 = 0x023f;
 pub const INITIAL_THREAD_MXCSR: u32 = 0x1f80;
 const INTEGER_OFFSETS: [u64; 15] = [
@@ -44,6 +46,7 @@ const INTEGER_OFFSETS: [u64; 15] = [
 #[derive(Debug)]
 pub struct InitialAmd64Context {
     context: CapturedAmd64Context,
+    for_32_bit_code: bool,
 }
 
 impl CapturedAmd64Context {
@@ -58,6 +61,7 @@ impl CapturedAmd64Context {
     ) -> Result<InitialAmd64Context, CodecError> {
         self.validate_legacy_state()?;
         let original_flags = self.flags();
+        let code_selector = u16::from_le_bytes([self.bytes[0x38], self.bytes[0x39]]);
         if original_flags & 2 == 0 {
             for offset in INTEGER_OFFSETS {
                 crate::put_u64(&mut self.bytes, offset as usize, 0);
@@ -83,11 +87,12 @@ impl CapturedAmd64Context {
         self.bytes[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
         self.bytes[0x38..0x3a].copy_from_slice(&NT_NATIVE_CODE_SELECTOR.to_le_bytes());
         self.bytes[0x42..0x44].copy_from_slice(&0x2bu16.to_le_bytes());
+        let for_32_bit_code = original_flags & 1 != 0 && code_selector == WOW64_CODE_SELECTOR;
         let eflags = super::read_u32(&self.bytes, 0x44) & !(1 << 18);
         self.bytes[0x44..0x48].copy_from_slice(&eflags.to_le_bytes());
         let validated = self.prepare_continue(0, 0, 0, highest_user_address)?;
         self.bytes[0x44..0x48].copy_from_slice(&(validated.registers[2] as u32).to_le_bytes());
-        Ok(InitialAmd64Context { context: self })
+        Ok(InitialAmd64Context { context: self, for_32_bit_code })
     }
 }
 
@@ -113,6 +118,12 @@ impl InitialAmd64Context {
 
     pub fn startup_projection(&self) -> Amd64ThreadContext {
         self.context.startup_projection()
+    }
+
+    /// The creator named the WOW64 code selector: these are the registers of 32-bit code, and the
+    /// thread needs a 64-bit context of its own.
+    pub fn is_for_32_bit_code(&self) -> bool {
+        self.for_32_bit_code
     }
 
     /// Initial frame installation, without creator continuation values or a restart decision.

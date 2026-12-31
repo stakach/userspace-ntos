@@ -279,7 +279,7 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
     }
     for &pid in &pids {
         pm.reserve_process_threads(pid, 1 + PM_RUNTIME_THREAD_SLOTS);
-        assert!(pm.set_peb_base(pid, SMSS_PEB_VA));
+        assert!(pm.set_peb_base(pid, ClientEnvironment::NATIVE.peb));
     }
     for (pi, &pid) in pids.iter().enumerate() {
         // PspCreateThread's subject is the creating (System) process.

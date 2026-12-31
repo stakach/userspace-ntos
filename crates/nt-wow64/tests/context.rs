@@ -1,3 +1,4 @@
+use nt_thread_start::AMD64_CONTEXT_SIZE;
 use nt_wow64::context::*;
 use nt_wow64::{CpuArea, I386Context, Plain};
 
@@ -19,9 +20,16 @@ fn fx_with_two_values() -> [u8; 512] {
     fx
 }
 
+fn process_start(entry: u32, peb: u32, stack_base: u32) -> I386Context {
+    let mut context = [0xEE; AMD64_CONTEXT_SIZE];
+    write_first_thread_context(&mut context, entry, peb, stack_base);
+    assert_eq!(context[0x38..0x3A], [0x23, 0]);
+    I386Context::from_amd64(&context).thread_start()
+}
+
 #[test]
 fn a_process_starts_at_its_entry_with_flat_segments() {
-    let context = I386Context::process_start(0x0040_12A0, 0x7FFD_E000, 0x0013_0000);
+    let context = process_start(0x0040_12A0, 0x7FFD_E000, 0x0013_0000);
     assert_eq!((context.eip, context.eax), (0x0040_12A0, 0x0040_12A0));
     assert_eq!((context.ebx, context.esp), (0x7FFD_E000, 0x0013_0000));
     assert_eq!(context.context_flags, 0x0001_002F);
@@ -59,7 +67,7 @@ fn a_new_thread_keeps_its_registers_but_not_privileged_flags() {
 
 #[test]
 fn only_the_named_groups_are_copied() {
-    let mut source = I386Context::process_start(1, 2, 3);
+    let mut source = process_start(1, 2, 3);
     source.edi = 4;
     source.debug_registers = [5; 6];
     source.ebp = 6;
@@ -137,11 +145,7 @@ fn both_floating_point_forms_stay_one_state() {
 
 #[test]
 fn the_cpu_area_is_aligned_at_the_top_of_the_stack() {
-    let area = CpuArea::new(I386Context::process_start(
-        0x40_1000,
-        0x7FFD_E000,
-        0x13_0000,
-    ));
+    let area = CpuArea::new(process_start(0x40_1000, 0x7FFD_E000, 0x13_0000));
     let bytes = area.as_bytes();
     assert_eq!(bytes[..4], [0, 0, 0x4C, 0x01]);
     assert_eq!(bytes[4 + 0xB8..4 + 0xBC], 0x40_1000u32.to_le_bytes());

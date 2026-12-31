@@ -5,10 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::headers::{Headers, Section, DIRECTORY_ENTRY_IAT, DIRECTORY_ENTRY_IMPORT};
-use crate::rva::{cstr_at_rva, u16_at_rva, u32_at_rva, u64_at_rva};
+use crate::rva::{address_at_rva, cstr_at_rva, u16_at_rva, u32_at_rva};
 use crate::PeError;
 
-const IMAGE_ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
 const MAX_DLLS: usize = 256;
 const MAX_FUNCS: u32 = 8192;
 
@@ -52,6 +51,8 @@ pub fn parse_imports(
     if dir.virtual_address == 0 || dir.size == 0 {
         return Ok(Vec::new());
     }
+    let width = headers.address_bytes();
+    let ordinal_flag = 1u64 << (width * 8 - 1);
 
     let mut out = Vec::new();
     let mut desc_rva = dir.virtual_address;
@@ -87,13 +88,13 @@ pub fn parse_imports(
         let mut functions = Vec::new();
         let mut i: u32 = 0;
         loop {
-            let thunk_rva = thunk_table + i * 8;
-            let iat_slot_rva = first_thunk + i * 8;
-            let thunk = u64_at_rva(b, sections, thunk_rva)?;
+            let thunk_rva = thunk_table + i * width;
+            let iat_slot_rva = first_thunk + i * width;
+            let thunk = address_at_rva(b, sections, thunk_rva, width)?;
             if thunk == 0 {
                 break;
             }
-            if thunk & IMAGE_ORDINAL_FLAG64 != 0 {
+            if thunk & ordinal_flag != 0 {
                 functions.push(ImportRef::ByOrdinal {
                     ordinal: (thunk & 0xffff) as u16,
                     iat_slot_rva,
@@ -160,6 +161,7 @@ pub fn page_has_iat_slot(
     if dir.virtual_address == 0 || dir.size == 0 {
         return Ok(false);
     }
+    let width = headers.address_bytes();
 
     let mut desc_rva = dir.virtual_address;
     let mut dlls = 0usize;
@@ -191,16 +193,16 @@ pub fn page_has_iat_slot(
         let mut i: u32 = 0;
         loop {
             let thunk_rva = thunk_table
-                .checked_add(i.checked_mul(8).ok_or(PeError::ImportTableInvalid)?)
+                .checked_add(i.checked_mul(width).ok_or(PeError::ImportTableInvalid)?)
                 .ok_or(PeError::ImportTableInvalid)?;
             let iat_slot_rva = first_thunk
-                .checked_add(i.checked_mul(8).ok_or(PeError::ImportTableInvalid)?)
+                .checked_add(i.checked_mul(width).ok_or(PeError::ImportTableInvalid)?)
                 .ok_or(PeError::ImportTableInvalid)?;
-            let thunk = u64_at_rva(b, sections, thunk_rva)?;
+            let thunk = address_at_rva(b, sections, thunk_rva, width)?;
             if thunk == 0 {
                 break;
             }
-            if rva_range_intersects_page(iat_slot_rva, 8, page_start) {
+            if rva_range_intersects_page(iat_slot_rva, width, page_start) {
                 return Ok(true);
             }
             i += 1;

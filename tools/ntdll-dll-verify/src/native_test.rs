@@ -32,6 +32,8 @@ const FILE_IMPORTS: &[&str] = &[
     "RtlAddSIDToBoundaryDescriptor",
     "RtlDeleteBoundaryDescriptor",
     "NtFlushBuffersFile",
+    "NtCreateUserProcess",
+    "RtlWow64GetProcessMachines",
     "NtCreateSection",
     "NtMapViewOfSection",
     "NtQuerySection",

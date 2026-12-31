@@ -148,6 +148,8 @@ pub(crate) mod lpc_connection_views;
 mod exec_thread_context;
 #[path = "first_thread_context.rs"]
 mod first_thread_context;
+#[path = "wow64_thread_start.rs"]
+mod wow64_thread_start;
 #[path = "initial_thread_creation.rs"]
 pub(crate) mod initial_thread_creation;
 
@@ -2244,6 +2246,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
     }
 
     const MM_LOWEST_USER_ADDRESS: u64 = 0x1_0000;
+    let placement = before.automatic_placement(placement);
     if placement.limit > SMSS_ALLOC_VA {
         match unsafe {
             allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
@@ -11231,7 +11234,7 @@ impl ExecNtHandler {
     /// The write uses the SAME general cross-process client-memory path `NtWriteVirtualMemory` uses
     /// (`client_copyout_mapped` against the target's registered frames / demand-fill scratch); every
     /// hosted process's PEB frame is registered with a permanent executive alias at spawn
-    /// (`csrss_frame_put_at(pi, SMSS_PEB_VA, peb, scr + 0x1000)`), so no new mechanism is invented
+    /// (`csrss_frame_put_at(pi, environment.peb, peb, scr + 0x1000)`), so no new mechanism is invented
     /// and the write works with or without the loop context.
     ///
     /// ★ SAFETY: only ever reached from the five dbgk service arms, none of which runs on a boot
@@ -11252,10 +11255,16 @@ impl ExecNtHandler {
             // its registered permanent alias, which `client_copyout_mapped` consults first.
             None => 0,
         };
+        let Some(peb) = self
+            .pm_pid_for_pi(pi)
+            .and_then(|pid| self.pm.peb_base(pid))
+        else {
+            return false;
+        };
         let written = unsafe {
             img_spawn::client_copyout_mapped(
                 pi as u64,
-                SMSS_PEB_VA + PEB_BEING_DEBUGGED_OFFSET,
+                peb + PEB_BEING_DEBUGGED_OFFSET,
                 &[u8::from(being_debugged)],
                 scratch_base,
             )
@@ -13871,6 +13880,9 @@ impl ExecNtHandler {
         if start.rip == 0 {
             reject!(b"null-start-address", STATUS_INVALID_PARAMETER);
         }
+        if let Err(status) = self.admit_additional_thread(target_pi, initial_context.is_for_32_bit_code()) {
+            reject!(b"start-mode", status);
+        }
         if let Err(status) = self.validate_hosted_caller_stack(target_pi, start, initial_teb) {
             reject!(b"caller-stack", status);
         }
@@ -13984,6 +13996,7 @@ impl ExecNtHandler {
         hide_from_debugger: bool,
         handle_out: u64,
     ) -> Result<HostedThreadSpawnRequest, u32> {
+        self.admit_additional_thread(target_pi, false)?;
         let (slot, publication) = self.create_hosted_worker_thread_from_start(
             target_pi,
             caller_pid,
@@ -14522,6 +14535,11 @@ impl ExecNtHandler {
         let Some(pid) = self.pm_pid_for_pi(self.pi) else {
             return STATUS_INVALID_HANDLE;
         };
+        if let Err(status) = self.admit_additional_thread(
+            self.pi, initial_context.is_for_32_bit_code(),
+        ) {
+            return status;
+        }
         let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
         let Some(slot) = self.first_free_hosted_tp_worker_slot(self.pi) else {
             print_str(b"[tp-worker] no free local worker slot pi=");
@@ -34319,6 +34337,7 @@ impl ExecNtHandler {
                         self.xas_try_write_buf(buf, &SYSTEM_RANGE_START.to_le_bytes())
                     }
                     SystemInformationKind::SharedDataAlignment
+                    | SystemInformationKind::EmulationBasic
                     | SystemInformationKind::EmulationProcessor
                     | SystemInformationKind::DynamicTimeZone
                     | SystemInformationKind::CodeIntegrity | SystemInformationKind::FileCache

@@ -115,6 +115,9 @@ IMPORT NTSTATUS NtUnmapViewOfSection(HANDLE, void *);
 IMPORT NTSTATUS NtQuerySection(HANDLE, uint32_t, void *, size_t, size_t *);
 IMPORT NTSTATUS NtFlushBuffersFile(HANDLE, IO_STATUS_BLOCK *);
 IMPORT NTSTATUS NtSuspendProcess(HANDLE);
+IMPORT NTSTATUS NtCreateUserProcess(HANDLE *, HANDLE *, uint32_t, uint32_t, OBJECT_ATTRIBUTES *,
+                                    OBJECT_ATTRIBUTES *, uint32_t, uint32_t, void *, void *, void *);
+IMPORT NTSTATUS RtlWow64GetProcessMachines(HANDLE, uint16_t *, uint16_t *);
 IMPORT NTSTATUS NtResumeProcess(HANDLE);
 IMPORT NTSTATUS NtSuspendThread(HANDLE, uint32_t *);
 IMPORT NTSTATUS RtlCreateProcessParameters(void **, UNICODE_STRING *, UNICODE_STRING *,
@@ -2142,6 +2145,75 @@ static void x86_image_case(void)
     ++completed;
 }
 
+static uint32_t x86_dword(HANDLE process, uint64_t address)
+{
+    uint32_t value = 0;
+    if (NtReadVirtualMemory(process, (void *)(uintptr_t)address, &value, sizeof(value), 0)) fail();
+    return value;
+}
+
+/* A 32-bit program gets a process with both forms of each block. Its thread never runs here. */
+static void x86_process_case(void)
+{
+    uint16_t units[64], found[64]; void *parameters = 0; HANDLE process = 0, thread = 0;
+    CLIENT_ID client = {0}; uint64_t peb32 = 0; THREAD_BASIC_INFORMATION basic;
+    uint64_t create[11] = { sizeof(create) }, attributes[9] = {0};
+    UNICODE_STRING image = string("\\SystemRoot\\SysWOW64\\reg.exe", units);
+    NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
+    if (created == SUCCESS) {
+        attributes[0] = sizeof(attributes);
+        attributes[1] = 0x20005; attributes[2] = image.Length; attributes[3] = (uintptr_t)units;
+        attributes[5] = 0x10003; attributes[6] = sizeof(client); attributes[7] = (uintptr_t)&client;
+        created = NtCreateUserProcess(&process, &thread, 0x1fffff, 0x1fffff, 0, 0, 0, 1, parameters,
+                                      create, attributes);
+        (void)RtlDestroyProcessParameters(parameters);
+    }
+    status("wow-create", created, SUCCESS);
+    status("wow-peb", NtQueryInformationProcess(process, 26, &peb32, sizeof(peb32), 0), SUCCESS);
+    eq("wow-peb", "created", peb32 != 0 && peb32 == (uint32_t)create[8], 1);
+    eq("wow-peb", "low", peb32 < 0x7fff0000u, 1);
+    uint32_t base = x86_dword(process, peb32 + 8);
+    eq("wow-peb", "image", x86_dword(process, base + x86_dword(process, base + 0x3c) + 4) & 0xffff, 0x14c);
+    eq("wow-peb", "machines", x86_dword(process, peb32 + 0x480 + 0x20), 0x014c8664);
+    uint16_t running = 0xffff, native = 0;
+    status("wow-machines", RtlWow64GetProcessMachines(process, &running, &native), SUCCESS);
+    eq("wow-machines", "running", running, 0x14c);
+    eq("wow-machines", "native", native, 0x8664);
+    status("wow-own-machines", RtlWow64GetProcessMachines(CURRENT_PROCESS, &running, &native), SUCCESS);
+    eq("wow-own-machines", "running", running, 0);
+
+    /* The 32-bit parameters: ImagePathName is a UNICODE_STRING32 at 0x38. */
+    uint32_t block = x86_dword(process, peb32 + 0x10);
+    eq("wow-parameters", "created", block != 0 && block == (uint32_t)create[6], 1);
+    eq("wow-parameters", "length", x86_dword(process, block + 0x38) & 0xffff, image.Length);
+    status("wow-parameters", NtReadVirtualMemory(process, (void *)(uintptr_t)x86_dword(process, block + 0x3c),
+           found, image.Length, 0), SUCCESS);
+    eq("wow-parameters", "image", same(found, units, image.Length), 1);
+
+    /* Both TEBs. The saved registers are at the top of the 64-bit stack. */
+    status("wow-thread", NtQueryInformationThread(thread, 0, &basic, sizeof(basic), 0), SUCCESS);
+    uint64_t teb = (uintptr_t)basic.TebBaseAddress, teb32 = teb + 0x2000;
+    eq("wow-teb", "low", teb32 < 0x7fff0000u, 1);
+    eq("wow-teb", "link", x86_dword(process, teb) == teb32 && x86_dword(process, teb + 0x180c) == 0x2000, 1);
+    eq("wow-teb", "self", x86_dword(process, teb32 + 0x18) == teb32, 1);
+    eq("wow-teb", "peb", x86_dword(process, teb32 + 0x30) == peb32, 1);
+    eq("wow-teb", "thread", x86_dword(process, teb32 + 0x24) == (uintptr_t)client.UniqueThread, 1);
+    uint32_t area = x86_dword(process, teb + 0x1488), stack = x86_dword(process, teb32 + 4);
+    eq("wow-registers", "place", area != 0 && area == x86_dword(process, teb + 8), 1);
+    eq("wow-registers", "machine", x86_dword(process, area) >> 16, 0x14c);
+    eq("wow-registers", "code", x86_dword(process, area + 4 + 0xbc), 0x23);
+    eq("wow-registers", "stack", x86_dword(process, area + 4 + 0xc4) == stack && stack < 0x7fff0000u, 1);
+    eq("wow-registers", "peb", x86_dword(process, area + 4 + 0xa4) == peb32, 1);
+
+    void *memory = 0; size_t size = 0x1000;
+    status("wow-allocate", NtAllocateVirtualMemory(process, &memory, 0, &size, 0x3000, PAGE_RW), SUCCESS);
+    eq("wow-allocate", "low", (uintptr_t)memory < 0x7fff0000u, 1);
+    status("wow-end", NtTerminateProcess(process, SUCCESS), SUCCESS);
+    status("wow-wait", NtWaitForSingleObject(process, 0, 0), SUCCESS);
+    (void)NtClose(thread); (void)NtClose(process);
+    ++completed;
+}
+
 /* Which pages of an allocation were written, by this program or by the system for it. */
 static unsigned char *written_base;
 static NTSTATUS written_query(uint32_t flags, void *base, size_t size, uintptr_t capacity, uint64_t *mask)
@@ -2638,7 +2710,8 @@ void NtProcessStartup(void *peb)
     private_namespace_case();
     restore_key_case();
     x86_image_case();
-    eq("PASS", "cases", completed, 52);
+    x86_process_case();
+    eq("PASS", "cases", completed, 53);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

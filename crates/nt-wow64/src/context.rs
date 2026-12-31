@@ -2,6 +2,12 @@
 
 use core::mem::{offset_of, size_of};
 
+use nt_thread_start::{
+    initialize_amd64_user_context, AMD64_CONTEXT_SIZE, CONTEXT_RAX_OFFSET, CONTEXT_RBP_OFFSET,
+    CONTEXT_RBX_OFFSET, CONTEXT_RCX_OFFSET, CONTEXT_RDI_OFFSET, CONTEXT_RDX_OFFSET,
+    CONTEXT_RIP_OFFSET, CONTEXT_RSI_OFFSET, CONTEXT_RSP_OFFSET,
+};
+
 use crate::Plain;
 
 pub const CONTEXT_I386: u32 = 0x0001_0000;
@@ -18,6 +24,10 @@ pub const CONTEXT_I386_FULL: u32 =
 pub const CODE_SELECTOR: u32 = 0x23;
 pub const DATA_SELECTOR: u32 = 0x2B;
 pub const TEB_SELECTOR: u32 = 0x53;
+
+/// Offsets of `CONTEXT.SegCs` and `CONTEXT.EFlags`.
+const AMD64_CODE_SELECTOR: usize = 0x38;
+const AMD64_EFLAGS: usize = 0x44;
 
 const INITIAL_CONTROL_WORD: u16 = 0x027F;
 const INITIAL_MXCSR: u32 = 0x1F80;
@@ -95,18 +105,40 @@ const _: () = assert!(size_of::<I386Context>() == 0x2CC);
 // SAFETY: `repr(C)`, u32 fields and byte arrays whose sizes are multiples of 4: no padding.
 unsafe impl Plain for I386Context {}
 
+/// The `CONTEXT` with which `NtCreateThread` makes the first thread of a WOW64 process: `Eax` and
+/// `Eip` hold the image's entry point and `Ebx` the PEB, as the 32-bit `LdrInitializeThunk`
+/// expects.
+pub fn write_first_thread_context(
+    context: &mut [u8; AMD64_CONTEXT_SIZE],
+    entry: u32,
+    peb32: u32,
+    stack_base: u32,
+) {
+    initialize_amd64_user_context(context, u64::from(entry), 0, u64::from(stack_base));
+    put_u16(context, AMD64_CODE_SELECTOR, CODE_SELECTOR as u16);
+    put_u32(context, CONTEXT_RAX_OFFSET as usize, entry);
+    put_u32(context, CONTEXT_RBX_OFFSET as usize, peb32);
+    put_u32(context, CONTEXT_RSP_OFFSET as usize, stack_base);
+}
+
 impl I386Context {
-    /// The context of a process's first 32-bit thread: `Eax` and `Eip` hold the image's entry
-    /// point and `Ebx` the PEB, as the 32-bit `LdrInitializeThunk` expects.
-    pub fn process_start(entry: u32, peb: u32, stack_base: u32) -> Self {
+    /// The 32-bit registers in the AMD64 `CONTEXT` of a thread to create. Its code selector says
+    /// that they belong to 32-bit code; nothing else of the 64-bit form has a meaning there.
+    pub fn from_amd64(context: &[u8; AMD64_CONTEXT_SIZE]) -> Self {
+        let register = |offset: u64| get_u32(context, offset as usize);
         Self {
-            eip: entry,
-            eax: entry,
-            ebx: peb,
-            esp: stack_base,
+            edi: register(CONTEXT_RDI_OFFSET),
+            esi: register(CONTEXT_RSI_OFFSET),
+            ebx: register(CONTEXT_RBX_OFFSET),
+            edx: register(CONTEXT_RDX_OFFSET),
+            ecx: register(CONTEXT_RCX_OFFSET),
+            eax: register(CONTEXT_RAX_OFFSET),
+            ebp: register(CONTEXT_RBP_OFFSET),
+            eip: register(CONTEXT_RIP_OFFSET),
+            esp: register(CONTEXT_RSP_OFFSET),
+            eflags: get_u32(context, AMD64_EFLAGS),
             ..Self::zeroed()
         }
-        .thread_start()
     }
 
     /// The context a new thread gets for the one its creator supplied: flat segments, a clean

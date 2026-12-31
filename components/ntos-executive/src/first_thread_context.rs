@@ -21,16 +21,36 @@ impl ExecNtHandler {
         stack: InitialTeb64,
     ) -> Result<(), u32> {
         self.validate_hosted_caller_stack(binding.pi, start, stack)?;
-        let entry = context
-            .prepare_loader_entry(SMSS_TRAMP_VA, start.rsp & !15, HIGHEST_USER_ADDRESS)
-            .map_err(|error| error.status())?;
         let teb = nt_process::ThreadId::try_from(binding.tid)
             .ok()
             .and_then(|tid| self.pm.thread_teb(tid))
             .filter(|teb| *teb != 0)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        // A WOW64 thread starts in 64-bit code, on a stack that its creator knows nothing about.
+        if self.admit_start_mode(binding.pi, context)? {
+            let native = self.prepare_wow64_thread(binding, teb, context, stack)?;
+            return self.install_native_start(
+                binding, teb, &native.context, native.stack, native.stack_base,
+            );
+        }
+        self.install_native_start(binding, teb, context, stack, stack.stack_base)
+    }
+
+    /// `stack_base` is what the TEB says; `stack` is the whole reservation.
+    unsafe fn install_native_start(
+        &mut self,
+        binding: Binding,
+        teb: u64,
+        context: &InitialAmd64Context,
+        stack: InitialTeb64,
+        stack_base: u64,
+    ) -> Result<(), u32> {
+        let start = context.startup_projection();
+        let entry = context
+            .prepare_loader_entry(SMSS_TRAMP_VA, start.rsp & !15, HIGHEST_USER_ADDRESS)
+            .map_err(|error| error.status())?;
         for (offset, value) in [
-            (TEB_STACK_BASE, stack.stack_base),
+            (TEB_STACK_BASE, stack_base),
             (TEB_STACK_LIMIT, stack.stack_limit),
             (TEB_DEALLOCATION_STACK, stack.allocated_stack_base),
         ] {

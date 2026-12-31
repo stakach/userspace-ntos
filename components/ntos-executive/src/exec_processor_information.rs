@@ -264,11 +264,15 @@ impl ExecNtHandler {
         };
         let process_machine = if handle == 0 {
             None
-        } else if self.resolve_process_handle(handle).is_some() {
-            // Every process this kernel runs is an AMD64 image.
-            Some(architectures::IMAGE_FILE_MACHINE_AMD64)
         } else {
-            return nt_process::STATUS_INVALID_HANDLE;
+            let machine = self
+                .resolve_process_handle(handle)
+                .ok_or(nt_process::STATUS_INVALID_HANDLE)
+                .and_then(|pid| self.pm.process_machine(pid));
+            match machine {
+                Ok(machine) => Some(machine),
+                Err(status) => return status,
+            }
         };
         let (status, bytes, length) =
             match architectures::encode(input_length, output.length, process_machine) {

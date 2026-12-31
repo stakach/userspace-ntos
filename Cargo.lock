@@ -650,6 +650,7 @@ dependencies = [
  "nt-syscall-abi",
  "nt-thread-start",
  "nt-unwind",
+ "nt-wow64",
 ]
 
 [[package]]
@@ -1032,6 +1033,7 @@ name = "nt-wow64"
 version = "0.1.0"
 dependencies = [
  "nt-ntdll-layout",
+ "nt-thread-start",
 ]
 
 [[package]]

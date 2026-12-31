@@ -12,7 +12,9 @@
 
 use alloc::vec::Vec;
 use core::fmt::Write;
+use nt_ntdll_layout::RtlUserProcessParameters;
 use nt_printf::record::RecordBuffer;
+use nt_wow64::IMAGE_FILE_MACHINE_I386;
 
 /// `STATUS_INVALID_PARAMETER`.
 pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
@@ -179,6 +181,9 @@ impl ImageInformation {
     pub fn subsystem_type(&self) -> u32 {
         read_u32(&self.bytes, 0x20)
     }
+    pub fn machine(&self) -> u16 {
+        read_u16(&self.bytes, 0x30)
+    }
     pub fn image_characteristics(&self) -> u16 {
         read_u16(&self.bytes, 0x2c)
     }
@@ -217,6 +222,7 @@ pub enum Step {
     QueryProcess,
     AssignToken,
     WriteParameters,
+    WriteWow64Parameters,
     CreateThread,
 }
 
@@ -232,6 +238,7 @@ impl Step {
             Self::QueryProcess => "query-process",
             Self::AssignToken => "assign-token",
             Self::WriteParameters => "write-parameters",
+            Self::WriteWow64Parameters => "write-wow64-parameters",
             Self::CreateThread => "create-thread",
         }
     }
@@ -250,6 +257,15 @@ pub struct Created {
     /// Address of the parameter block in the new process (0 when none was supplied).
     pub parameters: u64,
     pub peb: u64,
+    pub wow64: Option<Wow64Created>,
+}
+
+/// The 32-bit half of a new WOW64 process: its PEB, and its parameter block (0 when none was
+/// supplied).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Wow64Created {
+    pub peb: u32,
+    pub parameters: u32,
 }
 
 /// A failed creation. No handle survives it except `file`, which the caller owns.
@@ -299,8 +315,18 @@ pub trait UserProcessOps {
         image: &ImageInformation,
         parameters: u64,
     ) -> Result<u64, u32>;
+    /// `NtQueryInformationProcess(ProcessWow64Information)`: the address of the 32-bit PEB.
+    fn query_peb32(&mut self, process: u64) -> Result<u32, u32>;
+    /// Build the 32-bit parameter block, with its own copy of the environment, and point the
+    /// 32-bit PEB at it. Returns its address in the new process.
+    fn write_wow64_parameters(
+        &mut self,
+        process: u64,
+        peb32: u32,
+        parameters: u64,
+    ) -> Result<u32, u32>;
     /// Build the initial stack and `NtCreateThread` at the image's transfer address with the PEB
-    /// as its argument.
+    /// as its argument. The thread of a WOW64 process, which has a `peb32`, starts in 32-bit code.
     fn create_initial_thread(
         &mut self,
         process: u64,
@@ -308,6 +334,7 @@ pub trait UserProcessOps {
         object_attributes: u64,
         image: &ImageInformation,
         peb: u64,
+        peb32: Option<u32>,
         suspended: bool,
     ) -> Result<(u64, [u64; 2]), u32>;
     /// `NtTerminateProcess`.
@@ -382,6 +409,11 @@ pub fn create_user_process<O: UserProcessOps>(
             });
         }
         let peb = ops.query_peb(process).map_err(|status| fail(status, Step::QueryProcess))?;
+        let peb32 = if image.machine() == IMAGE_FILE_MACHINE_I386 {
+            Some(ops.query_peb32(process).map_err(|status| fail(status, Step::QueryProcess))?)
+        } else {
+            None
+        };
         // The token is in place before any thread of the process exists.
         if let Some(token) = request.attributes.token {
             ops.assign_primary_token(process, token)
@@ -393,6 +425,16 @@ pub fn create_user_process<O: UserProcessOps>(
         } else {
             0
         };
+        let wow64 = match peb32 {
+            Some(peb) if request.process_parameters != 0 => Some(Wow64Created {
+                peb,
+                parameters: ops
+                    .write_wow64_parameters(process, peb, request.process_parameters)
+                    .map_err(|status| fail(status, Step::WriteWow64Parameters))?,
+            }),
+            Some(peb) => Some(Wow64Created { peb, parameters: 0 }),
+            None => None,
+        };
         let (thread, client_id) = ops
             .create_initial_thread(
                 process,
@@ -400,14 +442,15 @@ pub fn create_user_process<O: UserProcessOps>(
                 request.thread_object_attributes,
                 &image,
                 peb,
+                peb32,
                 request.thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED != 0,
             )
             .map_err(|status| fail(status, Step::CreateThread))?;
-        Ok((image, peb, parameters, thread, client_id))
+        Ok((image, peb, parameters, wow64, thread, client_id))
     })();
 
     match result {
-        Ok((image, peb, parameters, thread, client_id)) => {
+        Ok((image, peb, parameters, wow64, thread, client_id)) => {
             if !return_handles {
                 ops.close(section);
                 ops.close(file);
@@ -421,6 +464,7 @@ pub fn create_user_process<O: UserProcessOps>(
                 section: if return_handles { section } else { 0 },
                 parameters,
                 peb,
+                wow64,
             })
         }
         Err(failure) => {
@@ -443,6 +487,10 @@ pub fn encode_success(create_info: &mut [u8], created: &Created) {
     write_u64(create_info, 0x20, created.section);
     write_u64(create_info, 0x28, created.parameters);
     write_u64(create_info, 0x38, created.peb);
+    if let Some(wow64) = created.wow64 {
+        write_u32(create_info, 0x30, wow64.parameters);
+        write_u32(create_info, 0x40, wow64.peb);
+    }
 }
 
 /// Write a failure into the caller's `PS_CREATE_INFO` image. A failure without a creation state
@@ -489,6 +537,27 @@ pub fn child_parameter_block(
     crate::rtl::process_params::set_environment(&mut block, environment, environment_size);
     crate::rtl::process_params::denormalize(&mut block, caller_address);
     block
+}
+
+/// The 32-bit parameter block for `target`, where `region` bytes are allocated, from the
+/// caller's 64-bit one.
+///
+/// # Safety
+/// The strings of `native` are readable in the calling process.
+pub unsafe fn wow64_parameter_block(
+    native: &RtlUserProcessParameters,
+    environment: &[u8],
+    target: u32,
+    region: u32,
+) -> Result<Vec<u8>, u32> {
+    nt_wow64::parameters::build(native, environment, target, region, |address, bytes| {
+        // SAFETY: the caller vouches for each string; `bytes` is a fresh buffer of its length.
+        unsafe {
+            core::ptr::copy_nonoverlapping(address as *const u8, bytes.as_mut_ptr(), bytes.len())
+        };
+        Ok::<(), u32>(())
+    })?
+    .ok_or(STATUS_INVALID_PARAMETER)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {

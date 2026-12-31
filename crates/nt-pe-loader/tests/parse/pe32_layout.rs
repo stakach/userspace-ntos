@@ -152,3 +152,82 @@ fn directory_lookup_reads_both_kinds_of_image() {
         Ok(Some((raw + 0x100, 0x40)))
     );
 }
+
+/// A program with one DLL imported by name and by ordinal, a stack cookie and a TLS index.
+fn program() -> Vec<u8> {
+    const BASE32: u32 = 0x0040_0000;
+    let mut data = vec![0; 0x400];
+    // Import descriptor, then the lookup table at 0x40, the hint/name at 0x60, the DLL at 0x80.
+    put_u32(&mut data, 0x00, 0x2040);
+    put_u32(&mut data, 0x0c, 0x2080);
+    put_u32(&mut data, 0x10, 0x3000);
+    put_u32(&mut data, 0x40, 0x2060);
+    put_u32(&mut data, 0x44, 0x8000_0007);
+    data[0x62..0x6d].copy_from_slice(b"ExitProcess");
+    data[0x80..0x8c].copy_from_slice(b"KERNEL32.dll");
+    // IMAGE_LOAD_CONFIG_DIRECTORY32 at 0x100, IMAGE_TLS_DIRECTORY32 at 0x200.
+    put_u32(&mut data, 0x100 + 60, BASE32 + 0x4010);
+    put_u32(&mut data, 0x200 + 8, BASE32 + 0x5020);
+    into_pe32(
+        build_pe(
+            0,
+            0x1000,
+            0x6000,
+            &[
+                text_section(0x1000, vec![0xcc; 0x10]),
+                Sec {
+                    name: *b".rdata\0\0",
+                    va: 0x2000,
+                    chars: 0x4000_0040,
+                    data,
+                },
+            ],
+            &[(1, 0x2000, 0x28), (9, 0x2200, 0x18), (10, 0x2100, 0x40)],
+        ),
+        BASE32,
+    )
+}
+
+#[test]
+fn a_program_image_may_be_i386() {
+    let bytes = program();
+    let pe = PeFile::parse_program(&bytes).unwrap();
+    assert_eq!(pe.headers().machine, 0x014c);
+    let imports = pe.imports().unwrap();
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].name, "KERNEL32.dll");
+    assert_eq!(
+        imports[0].functions,
+        [
+            ImportRef::ByName {
+                name: "ExitProcess".into(),
+                hint: 0,
+                iat_slot_rva: 0x3000
+            },
+            ImportRef::ByOrdinal {
+                ordinal: 7,
+                iat_slot_rva: 0x3004
+            },
+        ]
+    );
+}
+
+#[test]
+fn the_pages_an_i386_loader_writes_are_found() {
+    let bytes = program();
+    let pe = PeFile::parse_program(&bytes).unwrap();
+    assert_eq!(pe.security_cookie_rva(), Some(0x4010));
+    assert_eq!(pe.tls_index_rva(), Ok(Some(0x5020)));
+    for (page, state) in [
+        (0x1000, LoaderWritablePageState::Clean),
+        (0x3000, LoaderWritablePageState::Iat),
+        (0x4000, LoaderWritablePageState::SecurityCookie),
+        (0x5000, LoaderWritablePageState::TlsIndex),
+    ] {
+        assert_eq!(
+            pe.loader_writable_page_state(page),
+            Ok(state),
+            "page {page:#x}"
+        );
+    }
+}

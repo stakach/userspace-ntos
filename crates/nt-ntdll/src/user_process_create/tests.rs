@@ -110,6 +110,7 @@ struct Recorder {
     fail: Option<(&'static str, u32)>,
     open_denied_with: Option<u32>,
     image_characteristics: u16,
+    machine: u16,
 }
 
 impl Recorder {
@@ -162,6 +163,7 @@ impl UserProcessOps for Recorder {
         bytes[..8].copy_from_slice(&0x1_4000_1000u64.to_le_bytes());
         bytes[0x20..0x24].copy_from_slice(&2u32.to_le_bytes());
         bytes[0x2c..0x2e].copy_from_slice(&self.image_characteristics.to_le_bytes());
+        bytes[0x30..0x32].copy_from_slice(&self.machine.to_le_bytes());
         bytes[0x2e..0x30].copy_from_slice(&0x8160u16.to_le_bytes());
         Ok(ImageInformation { bytes })
     }
@@ -182,6 +184,19 @@ impl UserProcessOps for Recorder {
         self.step("parameters", alloc::format!("({process:#x},{peb:#x},{parameters:#x})"))?;
         Ok(0x2_0000)
     }
+    fn query_peb32(&mut self, process: u64) -> Result<u32, u32> {
+        self.step("wow64-peb", alloc::format!("({process:#x})"))?;
+        Ok(0x7ffd_f000)
+    }
+    fn write_wow64_parameters(
+        &mut self,
+        process: u64,
+        peb32: u32,
+        parameters: u64,
+    ) -> Result<u32, u32> {
+        self.step("wow64-parameters", alloc::format!("({process:#x},{peb32:#x},{parameters:#x})"))?;
+        Ok(0x3_0000)
+    }
     fn create_initial_thread(
         &mut self,
         process: u64,
@@ -189,13 +204,15 @@ impl UserProcessOps for Recorder {
         object_attributes: u64,
         image: &ImageInformation,
         peb: u64,
+        peb32: Option<u32>,
         suspended: bool,
     ) -> Result<(u64, [u64; 2]), u32> {
         self.step(
             "thread",
             alloc::format!(
-                "({process:#x},{access:#x},{object_attributes:#x},{:#x},{peb:#x},{suspended})",
-                image.transfer_address()
+                "({process:#x},{access:#x},{object_attributes:#x},{:#x},{peb:#x},{suspended}{})",
+                image.transfer_address(),
+                peb32.map_or(alloc::string::String::new(), |peb| alloc::format!(",wow64={peb:#x}"))
             ),
         )?;
         Ok((0x40, [0x148, 0x14c]))
@@ -256,6 +273,79 @@ fn a_process_under_a_user_token_is_built_in_kernel_order_with_the_token_before_a
     assert_eq!(read_u32(&info, 8), PS_CREATE_SUCCESS);
     assert_eq!(read_u64(&info, 0x28), 0x2_0000);
     assert_eq!(read_u64(&info, 0x38), 0x7ff_d000);
+}
+
+#[test]
+fn an_i386_image_also_gets_the_32_bit_half() {
+    let i386 = || Recorder { machine: 0x014c, ..Recorder::default() };
+    let mut ops = i386();
+    let created = create_user_process(&mut ops, &request(None)).unwrap();
+    assert_eq!(
+        ops.calls[4..8],
+        [
+            "peb(0x30)",
+            "wow64-peb(0x30)",
+            "parameters(0x30,0x7ffd000,0x7000)",
+            "wow64-parameters(0x30,0x7ffdf000,0x7000)",
+        ]
+    );
+    assert_eq!(
+        ops.calls[8],
+        "thread(0x30,0x1f03ff,0x600,0x140001000,0x7ffd000,true,wow64=0x7ffdf000)"
+    );
+    let mut info = create_info(0, 0);
+    encode_success(&mut info, &created);
+    assert_eq!((read_u32(&info, 0x30), read_u32(&info, 0x40)), (0x3_0000, 0x7ffd_f000));
+    assert_eq!((read_u64(&info, 0x28), read_u64(&info, 0x38)), (0x2_0000, 0x7ff_d000));
+
+    let mut ops = i386();
+    let mut without = request(None);
+    without.process_parameters = 0;
+    let created = create_user_process(&mut ops, &without).unwrap();
+    assert_eq!(created.wow64, Some(Wow64Created { peb: 0x7ffd_f000, parameters: 0 }));
+    assert!(!ops.calls.iter().any(|call| call.starts_with("wow64-parameters")));
+
+    for (step, expected) in
+        [("wow64-peb", Step::QueryProcess), ("wow64-parameters", Step::WriteWow64Parameters)]
+    {
+        let mut ops = Recorder { fail: Some((step, STATUS_NOT_SUPPORTED)), ..i386() };
+        assert_eq!(create_user_process(&mut ops, &request(None)).unwrap_err().step, expected);
+        assert!(ops.calls.iter().any(|call| call.starts_with("terminate(0x30")));
+    }
+}
+
+/// A block whose strings are still offsets gives the same 32-bit block as a normalized one.
+#[test]
+fn the_32_bit_block_follows_the_callers_strings() {
+    use crate::rtl::process_params::{self, ParamString, ParamsInput};
+    let image: Vec<u16> = "C:\\Windows\\SysWOW64\\reg.exe".encode_utf16().collect();
+    let built = process_params::create_process_parameters(&ParamsInput {
+        image_path_name: ParamString::new(&image),
+        command_line: ParamString::new(&image),
+        ..ParamsInput::default()
+    });
+    let relative = built.block;
+    let address = relative.as_ptr() as u64;
+    let mut absolute = relative.clone();
+    process_params::normalize(&mut absolute, address);
+    let environment = [b'A', 0, b'=', 0, 0, 0, 0, 0];
+    let [first, second] = [&relative, &absolute].map(|block| {
+        // SAFETY: the block starts with the structure.
+        let mut native = unsafe {
+            block.as_ptr().cast::<RtlUserProcessParameters>().read_unaligned()
+        };
+        process_params::normalize_strings(&mut native, address);
+        // SAFETY: the strings are in `relative`, which is alive.
+        unsafe { wow64_parameter_block(&native, &environment, 0x3_0000, 0x1000) }.unwrap()
+    });
+    assert_eq!(first, second);
+    // CommandLine: length, maximum length, address in the new process.
+    let command_line = read_u32(&first, 0x44) as usize - 0x3_0000;
+    assert_eq!(usize::from(read_u16(&first, 0x40)), image.len() * 2);
+    let expected: Vec<u8> = image.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    assert_eq!(first[command_line..command_line + expected.len()], expected);
+    let copied = read_u32(&first, 0x48) as usize - 0x3_0000;
+    assert_eq!(first[copied..], environment);
 }
 
 #[test]
