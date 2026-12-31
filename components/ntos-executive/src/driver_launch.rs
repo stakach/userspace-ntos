@@ -44169,12 +44169,14 @@ pub(crate) enum DriverOperationProgress {
 }
 
 impl PendingDriverOperation {
-    pub(crate) fn try_load(
+    pub(crate) unsafe fn try_load(
         load: DriverLoad,
     ) -> Result<Self, Result<DriverComponent, nt_status::NtStatus>> {
         match load {
             DriverLoad::Done(result) => Err(result),
-            pending => Ok(Self::Load(pending)),
+            DriverLoad::TerminalWithParent(finished) => Err(finished.give_lane_back()),
+            pending @ (DriverLoad::Kept(_) | DriverLoad::Pending(_) | DriverLoad::RootTurn(_)) =>
+                Ok(Self::Load(pending)),
         }
     }
 
@@ -44193,8 +44195,7 @@ impl PendingDriverOperation {
             Self::Load(DriverLoad::Pending(pending)) => Self::settle_load(pending.resume()),
             Self::Unload(DriverUnload::RootTurn(pending)) => Self::settle_unload(pending.resume()),
             Self::Unload(DriverUnload::Stopping(finish)) => Self::settle_unload(finish.stop()),
-            Self::Load(DriverLoad::Kept(pending)) if !pending.kept.is_wall() =>
-                Self::settle_load(pending.fence_once()),
+            Self::Load(load) => Self::settle_load(load),
             Self::Unload(DriverUnload::Kept(pending)) if !pending.kept.is_wall() =>
                 Self::settle_unload(pending.fence_once()),
             pending => DriverOperationProgress::Pending(pending),
@@ -44205,9 +44206,12 @@ impl PendingDriverOperation {
         loop {
             match load {
                 DriverLoad::Done(result) => return DriverOperationProgress::LoadDone(result),
+                DriverLoad::TerminalWithParent(finished) =>
+                    return DriverOperationProgress::LoadDone(finished.give_lane_back()),
                 DriverLoad::Kept(pending) if !pending.kept.is_wall() =>
                     load = pending.fence_once(),
-                pending => return DriverOperationProgress::Pending(Self::Load(pending)),
+                pending @ (DriverLoad::Kept(_) | DriverLoad::Pending(_) | DriverLoad::RootTurn(_)) =>
+                    return DriverOperationProgress::Pending(Self::Load(pending)),
             }
         }
     }
@@ -44239,6 +44243,14 @@ impl PendingDriverLoadTerminal {
         Result<DriverComponent, nt_status::NtStatus>,
         crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
     ) { (self.result, self.parent) }
+
+    /// For an owner that does not answer the parked lane itself. The root retries a refused
+    /// restore once the handle is dropped.
+    unsafe fn give_lane_back(self) -> Result<DriverComponent, nt_status::NtStatus> {
+        let (result, parent) = self.into_parts();
+        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::nested::restore(&mut Some(parent));
+        result
+    }
 }
 
 impl PendingDriverLoadRoot {
