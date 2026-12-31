@@ -6869,11 +6869,10 @@ unsafe fn component_pump_loop(
         {
             let status = if msg.mi
                 == ((crate::driver_launch::FSD_SERVICE_ZW_FS_CONTROL_FILE_LABEL << 12) | 4)
-                && msg.m3 == 0
             {
                 unsafe {
                     crate::driver_launch::service_hosted_driver_zw_fs_control_file(
-                        ch, msg.m0, msg.m1, msg.m2, *reply_cap,
+                        ch, msg.m0, msg.m1, msg.m2, msg.m3, *reply_cap,
                     )
                 }
             } else {
