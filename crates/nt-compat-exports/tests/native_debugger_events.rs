@@ -72,7 +72,9 @@ fn each_loader_stops_for_the_debugger_before_the_program_starts() {
     assert!(stop < native.position("run_process_attach"));
     assert!(native.position("is_wow64") < stop, "a WOW64 process stops after wow64.dll is ready");
     let wow64 = names(include_str!("../../nt-ntdll-dll/src/wow64_process.rs"), "initialize");
-    assert!(wow64.position("ENTER_GUEST") < wow64.position("stop_for_debugger"));
+    assert!(wow64.position("load_wow64_dll") < wow64.position("stop_for_debugger"));
+    // The hook uses wow64cpu.dll, which is loaded when the thread enters 32-bit code.
+    assert!(wow64.position("stop_for_debugger") < wow64.position("PREPARE_FOR_EXCEPTION"));
 }
 
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");

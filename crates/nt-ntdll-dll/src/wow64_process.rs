@@ -76,9 +76,11 @@ pub unsafe fn initialize() -> Result<(), u32> {
         if enter.is_null() || prepare.is_null() {
             return Err(STATUS_ENTRYPOINT_NOT_FOUND);
         }
+        // The breakpoint can come back to this process as an exception. `wow64.dll` can take part
+        // in one only after `Wow64LdrpInitialize`.
+        crate::debugger_stop::stop_for_debugger();
         PREPARE_FOR_EXCEPTION.store(prepare, Ordering::Release);
         ENTER_GUEST.store(enter, Ordering::Release);
-        crate::debugger_stop::stop_for_debugger();
     }
     Ok(())
 }
