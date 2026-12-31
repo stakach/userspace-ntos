@@ -12,6 +12,10 @@ const MODULES: &[(&str, &str)] = &[
     ("hosted_driver_fsrtl_ecp", ECP),
     ("hosted_driver_fsrtl_context", CONTEXT),
     (
+        "hosted_driver_volume_guid",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_volume_guid.rs"),
+    ),
+    (
         "hosted_driver_disk_accounting",
         include_str!("../../../components/ntos-executive/src/hosted_driver_disk_accounting.rs"),
     ),
@@ -124,6 +128,9 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "IoVolumeDeviceToGuid",
+    "IoVolumeDeviceToGuidPath",
+    "SeFilterToken",
     "FsRtlAllocatePoolWithQuotaTag",
     "FsRtlAreVolumeStartupApplicationsComplete",
     "FsRtlBalanceReads",

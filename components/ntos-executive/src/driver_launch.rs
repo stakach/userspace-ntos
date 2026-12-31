@@ -42,6 +42,8 @@ mod hosted_driver_oem_exports;
 mod hosted_driver_disk_accounting;
 #[path = "hosted_driver_stack_overflow.rs"]
 mod hosted_driver_stack_overflow;
+#[path = "hosted_driver_volume_guid.rs"]
+mod hosted_driver_volume_guid;
 #[path = "hosted_driver_rtl_bitmap.rs"]
 mod hosted_driver_rtl_bitmap;
 #[path = "hosted_driver_rtl_strings.rs"]
@@ -37655,6 +37657,7 @@ fn register_fsd_trampolines() -> bool {
     hosted_driver_oem_exports::bind(reg);
     hosted_driver_disk_accounting::bind(reg);
     hosted_driver_stack_overflow::bind(reg);
+    hosted_driver_volume_guid::bind(reg);
     hosted_driver_rtl_bitmap::bind(reg);
     hosted_driver_rtl_strings::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);
@@ -38981,6 +38984,7 @@ fn register_fsd_trampolines() -> bool {
         "SeCreateClientSecurity",
         hosted_driver_client_security::se_create_client_security as *const () as usize as u64,
     );
+    reg.bind("SeFilterToken", hosted_driver_client_security::se_filter_token as *const () as usize as u64);
     reg.bind(
         "SeImpersonateClientEx",
         hosted_driver_client_security::se_impersonate_client_ex as *const () as usize as u64,

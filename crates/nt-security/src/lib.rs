@@ -46,6 +46,7 @@ pub mod hosted_token_projection;
 mod token;
 mod token_compare;
 mod token_filter;
+pub mod token_filter_block;
 mod token_info;
 mod token_low_box;
 #[cfg(test)]

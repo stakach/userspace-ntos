@@ -82,8 +82,8 @@ unsafe fn verify_locked(device: u64, flags: u8) -> i32 {
 }
 
 /// Send a device control request and wait for its end.
-unsafe fn control_device(
-    device: u64, code: u32, input: &[u32], output: u64, output_bytes: u32,
+pub(super) unsafe fn control_device<T>(
+    device: u64, code: u32, input: &[T], output: u64, output_bytes: u32,
 ) -> i32 {
     let mut event = [0u64; 3];
     let mut iosb = [0u64; 2];
@@ -108,7 +108,7 @@ unsafe fn control_device(
 /// `NTSTATUS FsRtlBalanceReads(PDEVICE_OBJECT)`: a mirrored volume may read from either copy now.
 /// Any other volume refuses the request.
 unsafe extern "win64" fn balance_reads(device: u64) -> i32 {
-    control_device(device, FT_BALANCED_READ_MODE, &[], 0, 0)
+    control_device(device, FT_BALANCED_READ_MODE, &[0u8; 0], 0, 0)
 }
 
 /// `BOOLEAN IoRaiseInformationalHardError(NTSTATUS, PUNICODE_STRING, PKTHREAD)`. False: no

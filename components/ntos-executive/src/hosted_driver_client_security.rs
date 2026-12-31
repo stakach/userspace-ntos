@@ -1,12 +1,14 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
 //! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token,
-//! `Se{Capture,Release}SubjectContext`, and `SeSinglePrivilegeCheck` of the calling thread.
+//! `Se{Capture,Release}SubjectContext`, `SeSinglePrivilegeCheck` of the calling thread, and
+//! `SeFilterToken`.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
 
 use super::*;
 use nt_kernel_abi::security_create_x64::SecuritySubjectContext;
+use nt_security::token_filter_block::{CapturedTokenFilter, Counts, Writer, HEADER_LEN};
 use nt_security::{
     client_qos_word, ClientSecurityContext, EffectiveClientTokenSource, SecurityContextTrackingMode,
     SecurityImpersonationLevel, SecurityQualityOfService, TokenType,
@@ -19,6 +21,7 @@ const TOKEN_TYPE: u64 = 3;
 const PRIVILEGE: u64 = 4;
 const SUBJECT_CLIENT: u64 = 5;
 const SUBJECT_PRIMARY: u64 = 6;
+const FILTER: u64 = 7;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -131,6 +134,58 @@ pub(super) extern "win64" fn se_single_privilege_check(privilege: u64, mode: u8)
     u8::from(status == STATUS_SUCCESS && held == 1)
 }
 
+/// `NTSTATUS SeFilterToken(PACCESS_TOKEN, ULONG Flags, PTOKEN_GROUPS SidsToDisable,
+/// PTOKEN_PRIVILEGES PrivilegesToDelete, PTOKEN_GROUPS RestrictedSids, PACCESS_TOKEN *)`. The
+/// caller releases the new token with `ObDereferenceObject`.
+pub(super) unsafe extern "win64" fn se_filter_token(
+    token: u64, flags: u32, disabled: u64, privileges: u64, restricted: u64, filtered: *mut u64,
+) -> i32 {
+    // TOKEN_GROUPS and TOKEN_PRIVILEGES begin with their count.
+    let count = |list: u64| if list == 0 { 0 } else { read_unaligned(list as *const u32) };
+    let counts = Counts {
+        disabled: count(disabled),
+        privileges: count(privileges),
+        restricted: count(restricted),
+    };
+    let length = match counts.block_len() {
+        Ok(length) => length,
+        Err(status) => return status as i32,
+    };
+    let block = pool_alloc(length as u64);
+    if block == 0 {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let bytes = core::slice::from_raw_parts_mut(block as *mut u8, length);
+    let mut writer = Writer::new(bytes, flags, counts);
+    write_groups(&mut writer, disabled, counts.disabled);
+    for index in 0..u64::from(counts.privileges) {
+        writer.privilege(&read_unaligned((privileges + 4 + index * 12) as *const [u8; 12]));
+    }
+    write_groups(&mut writer, restricted, counts.restricted);
+    let (status, result, _) = ask(FILTER, token, block);
+    s_ex_free_pool(block);
+    if status == STATUS_SUCCESS {
+        filtered.write_unaligned(result);
+    }
+    status
+}
+
+/// The `SID_AND_ATTRIBUTES` of a `TOKEN_GROUPS`. A SID that is none is sent as an empty one, which
+/// root refuses.
+unsafe fn write_groups(writer: &mut Writer, groups: u64, count: u32) {
+    for index in 0..u64::from(count) {
+        let entry = groups + 8 + index * 16;
+        let sid = read_unaligned(entry as *const u64);
+        let length = sid_len_from_ptr(sid).unwrap_or(0);
+        let bytes = if length == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(sid as *const u8, length)
+        };
+        writer.sid(bytes, read_unaligned((entry + 8) as *const u32));
+    }
+}
+
 /// `ObDereferenceObject` of a token. The marker only picks the service: root releases a reference
 /// it recorded for this address and refuses anything else.
 pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
@@ -189,7 +244,7 @@ pub(super) fn service(
     options: u64,
 ) -> (i32, u64, u64) {
     let answer = (|| {
-        let (_, provider) = instance_for_pump_channel(channel, reply_cap)
+        let (index, provider) = instance_for_pump_channel(channel, reply_cap)
             .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
         hosted_driver_pump_caller_tcb(channel, reply_cap, caller_badge)
             .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
@@ -199,6 +254,7 @@ pub(super) fn service(
             CREATE => create(provider, caller, value, options),
             IMPERSONATE => impersonate(provider, caller, value, options).map(|()| (0, 0)),
             TOKEN_TYPE if options == 0 => token_type(provider, value).map(|kind| (kind, 0)),
+            FILTER => filter(index, provider, caller, value, options).map(|token| (token, 0)),
             SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
             SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
             PRIVILEGE if options == 0 => holds_privilege(caller, value).map(|held| (held, 0)),
@@ -255,6 +311,42 @@ fn create(
             .map_err(|status| status as i32)?;
     }
     projected.map(|address| (address, u64::from(effective_only)))
+}
+
+/// A new token with less than `token`, as `block` in the driver's pool says.
+fn filter(
+    index: usize,
+    provider: DriverInstance,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    token: u64,
+    block: u64,
+) -> Result<u64, i32> {
+    let copied = |bytes: usize| {
+        component_to_exec_va_for_instance(index, provider, block, bytes as u64)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    };
+    let header = unsafe { read_unaligned(copied(HEADER_LEN)? as *const [u8; HEADER_LEN]) };
+    let length = Counts::of_header(&header).block_len().map_err(|status| status as i32)?;
+    let source = copied(length)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    // Copied first, because the driver can still write to its block.
+    bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(source as *const u8, length) });
+    let captured = CapturedTokenFilter::parse(&bytes).map_err(|status| status as i32)?;
+    let mut filtered = None;
+    let projected = hosted_primary_token::project(provider, |pm, tokens| {
+        pm.validate_native_handle_caller(caller)?;
+        let source = unsafe { driver_hosted_token_projection::token_id(provider, token, tokens) }
+            .map_err(|status| status as u32)?;
+        let filtered = *filtered.insert(tokens.filter(source, captured.request())?);
+        token_of_process(pm, caller.original_thread().process_id(), filtered)
+    });
+    if let Some(filtered) = filtered {
+        // The projection holds its own reference.
+        unsafe { crate::with_provider_security_managers(|_, tokens| tokens.release(filtered)) }
+            .map_err(|status| status as i32)?;
+    }
+    projected
 }
 
 fn token_of_process(
