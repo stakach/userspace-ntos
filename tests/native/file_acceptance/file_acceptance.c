@@ -2419,16 +2419,42 @@ static void x86_run_case(void)
     ++completed;
 }
 
+typedef struct {
+    uint32_t state, pad; CLIENT_ID client; EXCEPTION_RECORD record; uint64_t chance;
+} DEBUG_EVENT;
+_Static_assert(sizeof(DEBUG_EVENT) == 0xb8, "DBGUI_WAIT_STATE_CHANGE");
+static const char x86_child_path[] = "\\SystemRoot\\System32\\x86_child.exe";
+
+/* Leave the program when it has stopped for its debugger. Returns its exit status. */
+static uint32_t x86_debugger_leaves(uint32_t object_flags)
+{
+    PROCESS_BASIC_INFORMATION basic = {0}; X86_PROCESS child; HANDLE debug = 0; DEBUG_EVENT event;
+    int64_t timeout = -600000000ll;
+    if (x86_create(x86_child_path, 1, &child) != SUCCESS) return 1;
+    if (NtCreateDebugObject(&debug, 0x1f000f, 0, object_flags) != SUCCESS) return 2;
+    if (NtDebugActiveProcess(child.process, debug) != SUCCESS) return 3;
+    (void)NtResumeThread(child.thread, 0);
+    for (;;) {
+        if (NtWaitForDebugEvent(debug, 0, &timeout, &event) != SUCCESS) return 4;
+        if (event.state == 7) break;
+        if (NtDebugContinue(debug, &event.client, 0x00010002) != SUCCESS) return 5;
+    }
+    if (NtClose(debug) != SUCCESS) return 6;
+    if (NtWaitForSingleObject(child.process, 0, &timeout) != SUCCESS) return 7;
+    (void)NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0);
+    (void)NtClose(child.thread); (void)NtClose(child.process);
+    return (uint32_t)basic.ExitStatus;
+}
+
 /* The same program under a debugger. The 64-bit loader stops once and then the 32-bit one, whose
-   breakpoint has a code of its own. The program's two faults go back to its own handler. */
+   breakpoint has a code of its own. The 32-bit loader's messages come as exceptions too. The
+   program's faults go back to its own handler. */
 static void x86_debug_case(void)
 {
-    static const char path[] = "\\SystemRoot\\System32\\x86_child.exe";
-    struct { uint32_t state, pad; CLIENT_ID client; EXCEPTION_RECORD record; uint64_t chance; } event;
-    _Static_assert(sizeof(event) == 0xb8, "DBGUI_WAIT_STATE_CHANGE");
+    DEBUG_EVENT event;
     PROCESS_BASIC_INFORMATION basic = {0}; X86_PROCESS child; HANDLE debug = 0;
-    uint64_t peb32 = 0; uint32_t states[2] = {0}, codes[2] = {0}, stops = 0, faults = 0, waited;
-    status("wow-debug", x86_create(path, 1, &child), SUCCESS);
+    uint64_t peb32 = 0; uint32_t states[2] = {0}, codes[2] = {0}, stops = 0, faults = 0, prints = 0, waited;
+    status("wow-debug", x86_create(x86_child_path, 1, &child), SUCCESS);
     status("wow-debug-object", NtCreateDebugObject(&debug, 0x1f000f, 0, 0), SUCCESS);
     status("wow-debug-attach", NtDebugActiveProcess(child.process, debug), SUCCESS);
     (void)NtQueryInformationProcess(child.process, 26, &peb32, sizeof(peb32), 0);
@@ -2441,6 +2467,7 @@ static void x86_debug_case(void)
         if (event.state >= 6 && event.state <= 8) {
             uint32_t code = event.record.Code;
             if (code == 0xc000001du || code == 0xc0000005u) { ++faults; answer = (NTSTATUS)0x80010001; }
+            else if (code == 0x40010006u) ++prints; /* DBG_PRINTEXCEPTION_C */
             else { if (stops < 2) { states[stops] = event.state; codes[stops] = code; } ++stops; }
         }
         if (NtDebugContinue(debug, &event.client, answer) != SUCCESS) break;
@@ -2451,11 +2478,15 @@ static void x86_debug_case(void)
     eq("wow-debug-native", "code", codes[0], 0x80000003u);
     eq("wow-debug-guest", "state", states[1], 6);
     eq("wow-debug-guest", "code", codes[1], 0x4000001fu);
+    eq("wow-debug-print", "seen", prints != 0, 1);
     eq("wow-debug-faults", "count", faults >= 4 && faults % 2 == 0, 1);
     status("wow-debug-end", NtWaitForSingleObject(child.process, 0, 0), SUCCESS);
     (void)NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0);
     eq("wow-debug-end", "found", (uint32_t)basic.ExitStatus, 0x32b177ff);
     (void)NtClose(debug); (void)NtClose(child.thread); (void)NtClose(child.process);
+    /* Without its debugger the program handles the breakpoint and goes on, or it ends as well. */
+    eq("wow-debug-left", "found", x86_debugger_leaves(0), 0x32b177ff);
+    eq("wow-debug-left-killed", "found", x86_debugger_leaves(1), 0xc0000354u);
     ++completed;
 }
 

@@ -28471,11 +28471,9 @@ static DBGK_DEBUG_EXCEPTION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 /// then applies the continue status to it. With no debugger attached (every boot today) nothing is
 /// ever parked, so all five stay **0** and every fault site behaves byte-identically.
 static DBGK_REPORTERS_BLOCKED: AtomicU64 = AtomicU64::new(0);
-/// `DBG_CONTINUE` / `DBG_EXCEPTION_HANDLED` (and a syscall reporter's `DBG_EXCEPTION_NOT_HANDLED`):
-/// the reporter was RESUMED with its fault-flavoured reply and continues execution.
+/// The reporter runs again: resumed where it was, or in its own handlers after a declined exception.
 static DBGK_REPORTERS_RESUMED: AtomicU64 = AtomicU64::new(0);
-/// `DBG_EXCEPTION_NOT_HANDLED` at a FAULT: the debugger declined it, so the fault site's own
-/// unrecoverable handling stands and the reporter is left blocked (its Reply object recycled).
+/// A declined exception that could not be delivered: the reporter stays blocked or its process ends.
 static DBGK_REPORTERS_LEFT_BLOCKED: AtomicU64 = AtomicU64::new(0);
 /// `DBG_TERMINATE_THREAD` / `DBG_TERMINATE_PROCESS` ENFORCED: the reporting thread (or its whole
 /// process) is really terminated in the process manager and never resumed.
