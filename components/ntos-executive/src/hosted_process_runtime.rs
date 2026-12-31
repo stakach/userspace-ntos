@@ -159,7 +159,7 @@ const HOSTED_DYNAMIC_RUNTIME_BASE: u64 = nt_executive_layout::root::DYNAMIC_RUNT
 const HOSTED_DYNAMIC_RUNTIME_STRIDE: u64 = nt_executive_layout::DYNAMIC_RUNTIME_STRIDE;
 const HOSTED_DYNAMIC_RUNTIME_LIMIT: u64 = HOSTED_DYNAMIC_RUNTIME_BASE
     + (MAX_PI - HOSTED_DYNAMIC_FIRST_PI) as u64 * HOSTED_DYNAMIC_RUNTIME_STRIDE;
-const HOSTED_ENV_SCRATCH_WINDOW: u64 = 0x9000;
+const HOSTED_ENV_SCRATCH_WINDOW: u64 = 0xa000;
 const HOSTED_MIRROR_WINDOW: u64 = 0x20_0000;
 const HOSTED_DYNAMIC_RUNTIME_ARENA: DynamicRuntimeArena = DynamicRuntimeArena {
     first_pi: HOSTED_DYNAMIC_FIRST_PI,
@@ -407,7 +407,7 @@ pub(crate) unsafe fn spawn_hosted_sec_image_for_image(
         fault_ep_c,
         ntdll,
         setup_env,
-        ClientEnvironment::NATIVE,
+        ClientEnvironment::for_image(pe.headers()),
         u64::from(initial_priority),
         runtime.env_scratch_va,
         runtime.stack_mirror_va,

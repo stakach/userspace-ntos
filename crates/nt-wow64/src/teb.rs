@@ -12,7 +12,7 @@ pub const TEB32_OFFSET: u32 = 0x2000;
 pub const TEB_PAIR_BYTES: u64 = TEB32_OFFSET as u64 + size_of::<Teb32>() as u64;
 
 /// `WOW64_TLS_CPURESERVED`: the 64-bit TLS slot that holds the CPU area's address.
-pub const TLS_CPU_AREA: usize = 1;
+const TLS_CPU_AREA: usize = 1;
 
 const STATIC_BUFFER_UNITS: usize = 261;
 /// The end of the exception handler list.
@@ -117,9 +117,28 @@ impl Teb32 {
     }
 }
 
-/// Link a 64-bit TEB at `address` to the 32-bit TEB behind it and to the thread's CPU area.
-pub fn link_teb64(teb: &mut Teb, address: u64, cpu_area: u64) {
-    teb.nt_tib.exception_list = address + u64::from(TEB32_OFFSET);
-    teb.wow_teb_offset = TEB32_OFFSET as i32;
-    teb.tls_slots[TLS_CPU_AREA] = cpu_area;
+impl Stack32 {
+    /// The fields of the 32-bit TEB that say where the stack is, with their offsets.
+    pub fn teb_fields(self) -> [(usize, u32); 3] {
+        [
+            (offset_of!(Teb32, stack_base), self.base),
+            (offset_of!(Teb32, stack_limit), self.limit),
+            (offset_of!(Teb32, deallocation_stack), self.allocation),
+        ]
+    }
+}
+
+/// Offset in the 64-bit TEB of the slot with the CPU area's address.
+pub const CPU_AREA_SLOT: usize = offset_of!(Teb, tls_slots) + TLS_CPU_AREA * size_of::<u64>();
+
+/// The two fields that lead from the 64-bit TEB at `address` to the 32-bit one behind it: each
+/// with its offset, `NtTib.ExceptionList` and `WowTebOffset`.
+pub fn teb64_links(address: u64) -> ((usize, u64), (usize, i32)) {
+    (
+        (
+            offset_of!(Teb, nt_tib.exception_list),
+            address + u64::from(TEB32_OFFSET),
+        ),
+        (offset_of!(Teb, wow_teb_offset), TEB32_OFFSET as i32),
+    )
 }

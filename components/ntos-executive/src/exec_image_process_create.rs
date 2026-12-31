@@ -115,7 +115,7 @@ impl ExecNtHandler {
         if bytes.len() as u64 != source.backing.file_extent { return Err(INVALID_IMAGE); }
         // Preserve the canonical preferred transfer address through main-image placement.
         let headers = source.layout.headers();
-        if headers.machine != 0x8664 || !headers.is_executable() { return Err(INVALID_IMAGE); }
+        if !headers.is_executable() { return Err(INVALID_IMAGE); }
         let role = nt_exe_image::HostedProcessRole::for_image_subsystem(headers.subsystem)
             .ok_or_else(|| {
                 trace_image_admission_not_supported(b"subsystem-unaccepted", None);
@@ -135,7 +135,9 @@ impl ExecNtHandler {
         ).map_err(|_| INVALID_IMAGE)?;
         let ntdll_extent = (!ctx.ntdll_pe.is_null())
             .then(|| (ctx.nt_base, image_extent(&*ctx.ntdll_pe)));
-        img_spawn::validate_hosted_main_image_layout(layout, ntdll_extent, true)?;
+        img_spawn::validate_hosted_main_image_layout(
+            layout, ntdll_extent, true, ClientEnvironment::for_image(headers),
+        )?;
         self.process_image_owners.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         let catalog = &mut *ctx.exe_image_catalog;
         let pi = match catalog.admit_dynamic_executable_observed(

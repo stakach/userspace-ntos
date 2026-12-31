@@ -453,12 +453,15 @@ fn malformed_pe_never_becomes_a_leaf_catalog() {
 
 #[test]
 fn machine_and_executable_characteristics_are_checked() {
-    let mut bytes = mapped_pe();
-    put16(&mut bytes, 0x84, 0x14c);
-    assert_eq!(
-        catalog(bytes).unwrap_err(),
-        ImageAdmissionError::Pe(PeError::UnsupportedMachine(0x14c))
-    );
+    // ARM64 is no machine of ours, and an i386 header cannot be a PE32+ one.
+    for (machine, error) in [
+        (0xaa64, PeError::UnsupportedMachine(0xaa64)),
+        (0x14c, PeError::NotPe32(0x20b)),
+    ] {
+        let mut bytes = mapped_pe();
+        put16(&mut bytes, 0x84, machine);
+        assert_eq!(catalog(bytes).unwrap_err(), ImageAdmissionError::Pe(error));
+    }
     let mut bytes = mapped_pe();
     put16(&mut bytes, 0x96, 0);
     assert_eq!(

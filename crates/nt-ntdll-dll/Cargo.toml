@@ -41,6 +41,7 @@ nt-rtl-work-item = { path = "../nt-rtl-work-item" }
 nt-rtl-timer-wait = { path = "../nt-rtl-timer-wait" }
 nt-security = { path = "../nt-security" }
 nt-thread-start = { path = "../nt-thread-start" }
+nt-wow64 = { path = "../nt-wow64" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

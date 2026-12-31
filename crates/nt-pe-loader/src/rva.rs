@@ -33,6 +33,18 @@ pub fn u32_at_rva(b: &[u8], sections: &[Section], rva: u32) -> Result<u32, PeErr
 pub fn u64_at_rva(b: &[u8], sections: &[Section], rva: u32) -> Result<u64, PeError> {
     u64_at(b, rva_to_file_offset(sections, rva)?)
 }
+/// An address the image stores in its own width of `bytes`.
+pub fn address_at_rva(
+    b: &[u8],
+    sections: &[Section],
+    rva: u32,
+    bytes: u32,
+) -> Result<u64, PeError> {
+    match bytes {
+        4 => u32_at_rva(b, sections, rva).map(u64::from),
+        _ => u64_at_rva(b, sections, rva),
+    }
+}
 
 /// Read a NUL-terminated ASCII string at `rva` (bounded).
 pub fn cstr_at_rva<'a>(b: &'a [u8], sections: &[Section], rva: u32) -> Result<&'a [u8], PeError> {

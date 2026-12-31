@@ -3,6 +3,9 @@
 #![allow(clippy::all)]
 use crate::*;
 
+#[path = "wow64_spawn.rs"]
+mod wow64_spawn;
+
 static NEXT_UNPUBLISHED_IMAGE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn allocate_unpublished_image_lifetime() -> nt_memory_manager::MemoryLifetime {
@@ -898,6 +901,7 @@ pub(crate) fn validate_hosted_main_image_layout(
     layout: nt_exe_image::ProcessImageLayout,
     ntdll: Option<(u64, u64)>,
     setup_env: bool,
+    environment: ClientEnvironment,
 ) -> Result<(), u32> {
     if layout.base() & 0xffff != 0 || layout.size() & 0xfff != 0
         || layout.end() > USER_ADDRESS_LIMIT {
@@ -911,10 +915,24 @@ pub(crate) fn validate_hosted_main_image_layout(
             .any(|region| overlaps(region.base, region.len)))
         || ntdll.is_some_and(|(base, size)| overlaps(base, size))
         || (setup_env && overlaps(KUSER_VA, 0x1000))
+        || environment.low_pages().is_some_and(|(base, size)|
+            overlaps(base, size) || layout.end() > environment.automatic_limit)
     {
         return Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES);
     }
     Ok(())
+}
+
+/// The heap and lock defaults of the memory manager, as `MmCreatePeb` copies them to each PEB.
+fn fill_peb_defaults(peb: &mut nt_ntdll_layout::Peb) {
+    // 30 days, relative.
+    peb.critical_section_timeout = -30 * 24 * 60 * 60 * 10_000_000;
+    peb.heap_segment_reserve = 0x10_0000;
+    peb.heap_segment_commit = 0x2000;
+    peb.heap_decommit_total_free_threshold = 0x1_0000;
+    peb.heap_decommit_free_block_threshold = 0x1000;
+    let processors = SYSTEM_PROCESSOR_COUNT.load(Ordering::Relaxed).clamp(1, 64);
+    peb.active_process_affinity_mask = u64::MAX >> (64 - processors);
 }
 
 unsafe fn reserve_sec_image_layout_page_tables(
@@ -965,7 +983,7 @@ pub(crate) unsafe fn spawn_sec_image(
     assert_eq!(layout.size(), u64::from(pe.size_of_image()));
     assert_eq!(layout.entry_rva(), pe.entry_point_rva());
     validate_hosted_main_image_layout(
-        layout, ntdll.map(|(base, pe)| (base, image_extent(pe))), setup_env,
+        layout, ntdll.map(|(base, pe)| (base, image_extent(pe))), setup_env, environment,
     ).expect("SEC_IMAGE layout must be admitted before native construction");
     if let nt_memory_manager::MemoryLifetime::Process(process) = lifetime {
         assert_eq!(u64::from(process.pid), client_process_id, "SEC_IMAGE PID differs from owner");
@@ -1030,6 +1048,9 @@ pub(crate) unsafe fn spawn_sec_image(
     // this process's pages silently leaves the leaf PTE live — which surfaces much later as a
     // `seL4_DeleteFirst` phantom out-of-memory on the next commit at that VA. See `vspace_assign_asid`.
     checked_spawn_asid(pml4);
+    process_vm_region_map_mut(pi as usize)
+        .expect("SEC_IMAGE spawn checked its empty region map")
+        .limit_automatic_placement(environment.automatic_limit);
     trace_spawn_phase(pi, b"vspace");
     let main_image_size = layout.size();
     let pdpt = alloc_slot();
@@ -1368,6 +1389,7 @@ pub(crate) unsafe fn spawn_sec_image(
         core::ptr::write_volatile((scr + 0x1000 + 0x11c) as *mut u32, HOSTED_OS.os_minor);
         core::ptr::write_volatile((scr + 0x1000 + 0x120) as *mut u16, HOSTED_OS.os_build);
         core::ptr::write_volatile((scr + 0x1000 + 0x124) as *mut u32, HOSTED_OS.platform_id);
+        fill_peb_defaults(&mut *((scr + 0x1000) as *mut nt_ntdll_layout::Peb));
         // The genuine win32k process-create callout maps its canonical GDI Section into this
         // suspended process and writes PEB->GdiSharedHandleTable before its loader runs.
         let peb_client = checked_spawn_copy_cap(peb, b"peb-target");
@@ -1417,6 +1439,9 @@ pub(crate) unsafe fn spawn_sec_image(
                 b"nls",
             );
         }
+        wow64_spawn::install(
+            pi, lifetime, pml4, scr, environment, client_process_id, client_thread_id,
+        );
         // Process parameters: a real RTL_USER_PROCESS_PARAMETERS. LdrpInitializeProcess reads
         // DllPath (@0x50) and requires DllPath.Length > 0 (else "Error while retrieving buffer for
         // %wZ" → STATUS_INVALID_PARAMETER → APP_INIT_FAILURE). Build it in executive scratch
@@ -1666,6 +1691,9 @@ pub(crate) unsafe fn spawn_sec_image(
     );
     if setup_env {
         checked_spawn_tcb_op(tcb_set_gs_base_r(tcb, environment.main_teb), tcb, b"secimage-set-gs");
+        if let Some(teb32) = environment.main_teb32() {
+            checked_spawn_tcb_op(tcb_set_fs_base_r(tcb, teb32), tcb, b"secimage-set-fs");
+        }
     }
     checked_spawn_tcb_op(tcb_set_priority_r(tcb, prio), tcb, b"secimage-set-priority");
     // Transport selection (ntdll_plan Step 6.A): every hosted Windows thread gets the rust-micro

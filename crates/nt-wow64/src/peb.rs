@@ -76,6 +76,9 @@ const _: () = assert!(size_of::<Peb32>() == 0x480);
 // SAFETY: `repr(C)` and integers only; each gap between named fields is an explicit array.
 unsafe impl Plain for Peb32 {}
 
+/// Offset of `ProcessParameters`.
+pub const PROCESS_PARAMETERS: usize = offset_of!(Peb32, process_parameters);
+
 /// `WOW64INFO`, which `wow64.dll` expects directly behind the 32-bit PEB.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,7 +101,8 @@ const _: () = assert!(size_of::<Wow64Info>() == 0x28);
 // SAFETY: `repr(C)` and integers only; the tail is explicit.
 unsafe impl Plain for Wow64Info {}
 
-const INFO_OFFSET: usize = size_of::<Peb32>();
+/// Where `WOW64INFO` follows the 32-bit PEB.
+pub const INFO_OFFSET: usize = size_of::<Peb32>();
 const HEAPS_OFFSET: usize = INFO_OFFSET + size_of::<Wow64Info>();
 const MAXIMUM_HEAPS: usize = (PEB32_PAGE_BYTES - HEAPS_OFFSET) / size_of::<u32>();
 

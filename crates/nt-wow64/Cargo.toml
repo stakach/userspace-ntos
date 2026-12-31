@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 nt-ntdll-layout = { workspace = true }
+nt-thread-start = { workspace = true }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

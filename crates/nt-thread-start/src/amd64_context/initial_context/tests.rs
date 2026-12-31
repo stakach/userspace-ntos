@@ -12,6 +12,22 @@ fn captured(flags: u32) -> CapturedAmd64Context {
 }
 
 #[test]
+fn only_a_requested_wow64_selector_makes_it_a_32_bit_start() {
+    for (flags, selector, expected) in [
+        (CONTEXT_AMD64 | 0xb, 0x23u16, true),
+        (CONTEXT_AMD64 | 0xb, 0x33, false),
+        // Without CONTROL the selector is not part of the request.
+        (CONTEXT_AMD64 | 0xa, 0x23, false),
+    ] {
+        let mut captured = captured(flags);
+        captured.bytes[0x38..0x3a].copy_from_slice(&selector.to_le_bytes());
+        let initial = captured.normalize_initial(0xffff).unwrap();
+        assert_eq!(initial.is_for_32_bit_code(), expected);
+        assert_eq!(&initial.as_bytes()[0x38..0x3a], &0x33u16.to_le_bytes());
+    }
+}
+
+#[test]
 fn normalization_retains_requested_gprs_and_exact_rsp_but_installs_native_control() {
     let captured = captured(CONTEXT_AMD64 | 0x1f);
     let original = captured.bytes;

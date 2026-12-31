@@ -10,6 +10,7 @@ pub const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010b;
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020b;
 
 pub const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
 
 /// Data-directory indices.
 pub const DIRECTORY_ENTRY_EXPORT: usize = 0;
@@ -236,6 +237,15 @@ impl Headers {
             .unwrap_or_default()
     }
 
+    /// How wide the image's own addresses are: thunks, load configuration, TLS directory.
+    pub(crate) fn address_bytes(&self) -> u32 {
+        if self.machine == IMAGE_FILE_MACHINE_I386 {
+            4
+        } else {
+            8
+        }
+    }
+
     /// File offset of the section table (after the optional header).
     pub fn section_table_offset(&self) -> usize {
         self.nt_offset + 24 + self.size_of_optional_header as usize
@@ -244,6 +254,11 @@ impl Headers {
     /// `SECTION_IMAGE_INFORMATION.ImageContainsCode`, as Wine's `server/mapping.c` decides it.
     pub fn contains_code(&self) -> bool {
         self.size_of_code != 0 || self.entry_point_rva != 0 || self.section_alignment & 0xfff != 0
+    }
+
+    /// True if the program can use addresses above 2 GB. Only an i386 image can say no.
+    pub fn is_large_address_aware(&self) -> bool {
+        self.characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE != 0
     }
 
     /// True if the file is marked executable.

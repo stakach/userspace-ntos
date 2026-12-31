@@ -9,11 +9,12 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use nt_wow64::peb::{Wow64Info, INFO_OFFSET};
+
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 const PROCESS_WOW64_INFORMATION: u64 = 26;
 const FLUSH: u32 = 0x8000_0000;
 
@@ -57,46 +58,25 @@ fn entry_offset(
     Some(displacement as u32)
 }
 
-fn query_process_machine(
-    handle: usize,
-    query: impl FnOnce(usize, &mut usize) -> u32,
-) -> Result<(u16, u16), u32> {
-    // NtCurrentProcess needs no syscall to identify its own architecture.
-    if handle == usize::MAX {
-        return Ok((IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_AMD64));
-    }
-    let mut wow64_peb = 0usize;
-    let status = query(handle, &mut wow64_peb);
-    if status & 0x8000_0000 != 0 {
-        return Err(status);
-    }
-    Ok((
-        if wow64_peb == 0 {
-            IMAGE_FILE_MACHINE_AMD64
-        } else {
-            IMAGE_FILE_MACHINE_I386
-        },
-        IMAGE_FILE_MACHINE_AMD64,
-    ))
-}
-
-#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-fn native_wow64_peb(handle: usize, output: &mut usize) -> u32 {
-    // SAFETY: the trap copies one pointer-sized result into our local output.
-    unsafe {
-        nt_ntdll::trap_stubs::nt_query_information_process(
-            handle as u64,
-            PROCESS_WOW64_INFORMATION,
-            output as *mut usize as u64,
+/// The kernel's list of machines for `process` (0 for the system), zero-terminated.
+fn supported_machines(process: usize) -> Result<[u32; 8], u32> {
+    let mut entries = [0u32; 8];
+    // SAFETY: the trap reads one handle and writes at most the given length, all local.
+    let status = unsafe {
+        nt_ntdll::trap_stubs::nt_query_system_information_ex(
+            0xb5, // SystemSupportedProcessorArchitectures
+            (&process as *const usize) as u64,
             core::mem::size_of::<usize>() as u64,
+            entries.as_mut_ptr() as u64,
+            core::mem::size_of_val(&entries) as u64,
             0,
-        ) as u32
+        )
+    } as u32;
+    if status == STATUS_SUCCESS {
+        Ok(entries)
+    } else {
+        Err(status)
     }
-}
-
-#[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
-fn native_wow64_peb(_handle: usize, _output: &mut usize) -> u32 {
-    STATUS_NOT_SUPPORTED
 }
 
 /// `RtlWow64GetCurrentMachine() -> USHORT`.
@@ -105,7 +85,8 @@ pub extern "system" fn rtl_wow64_get_current_machine() -> u16 {
     IMAGE_FILE_MACHINE_AMD64
 }
 
-/// `RtlWow64GetProcessMachines(HANDLE, PUSHORT, PUSHORT) -> NTSTATUS`.
+/// `RtlWow64GetProcessMachines(HANDLE, PUSHORT, PUSHORT) -> NTSTATUS`: the WOW64 machine of the
+/// process, `IMAGE_FILE_MACHINE_UNKNOWN` for a native one, and the native machine.
 ///
 /// # Safety
 /// Output pointers, when non-null, must be writable.
@@ -115,16 +96,16 @@ pub unsafe extern "system" fn rtl_wow64_get_process_machines(
     process_machine: *mut u16,
     native_machine: *mut u16,
 ) -> u32 {
-    if process_machine.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (current, native) = match query_process_machine(process as usize, native_wow64_peb) {
-        Ok(value) => value,
+    let entries = match supported_machines(process as usize) {
+        Ok(entries) => entries,
         Err(status) => return status,
     };
+    let (current, native) = nt_ntdll::rtl::wow64_machines::process_machines(&entries);
     // SAFETY: caller owns these output pointers.
     unsafe {
-        ptr::write(process_machine, current);
+        if !process_machine.is_null() {
+            ptr::write(process_machine, current);
+        }
         if !native_machine.is_null() {
             ptr::write(native_machine, native);
         }
@@ -132,29 +113,49 @@ pub unsafe extern "system" fn rtl_wow64_get_process_machines(
     STATUS_SUCCESS
 }
 
-/// `RtlWow64GetSharedInfoProcess(HANDLE, BOOLEAN*, WOW64INFO*) -> NTSTATUS`.
-/// A native process has no WOW64 shared info. A guest needs an emulator-backed
-/// cross-process read, so leave both outputs untouched when it is unsupported.
+/// `RtlWow64GetSharedInfoProcess(HANDLE, BOOLEAN*, WOW64INFO*) -> NTSTATUS`: whether the process
+/// is a WOW64 one, and the `WOW64INFO` behind its 32-bit PEB if it is.
 ///
 /// # Safety
-/// `is_wow64` must be writable.
+/// `is_wow64` must be writable, and so must `info` for a WOW64 process.
 #[export_name = "RtlWow64GetSharedInfoProcess"]
 pub unsafe extern "system" fn rtl_wow64_get_shared_info_process(
     process: *mut c_void,
     is_wow64: *mut u8,
-    _info: *mut c_void,
+    info: *mut Wow64Info,
 ) -> u32 {
     if is_wow64.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    match query_process_machine(process as usize, native_wow64_peb) {
-        Ok((IMAGE_FILE_MACHINE_AMD64, _)) => (),
-        Ok(_) => return STATUS_NOT_SUPPORTED,
-        Err(status) => return status,
+    let mut peb32 = 0usize;
+    // SAFETY: the trap copies one pointer-sized result into our local output.
+    let mut status = unsafe {
+        nt_ntdll::trap_stubs::nt_query_information_process(
+            process as u64,
+            PROCESS_WOW64_INFORMATION,
+            &mut peb32 as *mut usize as u64,
+            core::mem::size_of::<usize>() as u64,
+            0,
+        )
+    } as u32;
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    if peb32 != 0 {
+        // SAFETY: the trap checks the caller's `info` as it writes to it.
+        status = unsafe {
+            nt_ntdll::trap_stubs::nt_read_virtual_memory(
+                process as u64,
+                (peb32 + INFO_OFFSET) as u64,
+                info as u64,
+                core::mem::size_of::<Wow64Info>() as u64,
+                0,
+            )
+        } as u32;
     }
     // SAFETY: the caller provided a writable one-byte BOOLEAN.
-    unsafe { ptr::write(is_wow64, 0) };
-    STATUS_SUCCESS
+    unsafe { ptr::write(is_wow64, u8::from(peb32 != 0)) };
+    status
 }
 
 /// `RtlWow64IsWowGuestMachineSupported(USHORT, BOOLEAN*) -> NTSTATUS`: whether the kernel
@@ -171,21 +172,10 @@ pub unsafe extern "system" fn rtl_wow64_is_wow_guest_machine_supported(
     if supported.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let process = 0u64;
-    let mut entries = [0u32; 8];
-    let status = unsafe {
-        nt_ntdll::trap_stubs::nt_query_system_information_ex(
-            0xb5, // SystemSupportedProcessorArchitectures
-            (&process as *const u64) as u64,
-            core::mem::size_of::<u64>() as u64,
-            entries.as_mut_ptr() as u64,
-            core::mem::size_of_val(&entries) as u64,
-            0,
-        )
-    } as u32;
-    if status != 0 {
-        return status;
-    }
+    let entries = match supported_machines(0) {
+        Ok(entries) => entries,
+        Err(status) => return status,
+    };
     let found = nt_ntdll::rtl::wow64_machines::guest_machine_supported(&entries, machine);
     // SAFETY: the caller provided a writable one-byte BOOLEAN.
     unsafe { ptr::write(supported, u8::from(found)) };
@@ -474,25 +464,6 @@ pub unsafe extern "C" fn wow64_export_anchor() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn process_machine_does_not_write_success_on_query_failure() {
-        assert_eq!(
-            query_process_machine(usize::MAX, |_, _| panic!("pseudo queried")),
-            Ok((IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_AMD64))
-        );
-        assert_eq!(
-            query_process_machine(123, |_, output| {
-                *output = 0x1000;
-                0
-            }),
-            Ok((IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_AMD64))
-        );
-        assert_eq!(
-            query_process_machine(123, |_, _| 0xC000_0008),
-            Err(0xC000_0008)
-        );
-    }
 
     #[repr(C)]
     struct List {

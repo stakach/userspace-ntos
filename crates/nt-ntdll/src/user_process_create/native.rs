@@ -19,6 +19,9 @@ const FILE_SYNCHRONOUS_NON_DIRECTORY: u64 = 0x20 | 0x40;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const PROCESS_BASIC_INFORMATION: u64 = 0;
 const PROCESS_ACCESS_TOKEN: u64 = 9;
+const PROCESS_WOW64_INFORMATION: u64 = 26;
+/// `ZeroBits` as a mask: an address below 2 GB.
+const WOW64_ZERO_BITS: u32 = 0x7fff_ffff;
 const SECTION_IMAGE_INFORMATION: u64 = 1;
 /// `FIELD_OFFSET(PEB, ProcessParameters)`.
 const PEB_PROCESS_PARAMETERS: u64 = 0x20;
@@ -57,6 +60,42 @@ fn user_thread_start() -> u64 {
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "native_transport")))]
 fn user_thread_start() -> u64 {
     unreachable!("only the DLL creates processes")
+}
+
+/// The caller's `RTL_USER_PROCESS_PARAMETERS`: its `MaximumLength`, and the `Length` bytes that
+/// are initialized.
+///
+/// # Safety
+/// `parameters` is such a block in the calling process.
+unsafe fn caller_parameters<'a>(parameters: u64) -> Result<(usize, &'a [u8]), u32> {
+    // SAFETY: the header carries both lengths, and Length bytes of the block are initialized.
+    let (maximum_length, block) = unsafe {
+        let header = parameters as *const u32;
+        let maximum_length = header.read_unaligned() as usize;
+        let length = header.add(1).read_unaligned() as usize;
+        (maximum_length, core::slice::from_raw_parts(parameters as *const u8, length))
+    };
+    if block.len() < crate::rtl::process_params::PARAMS_HEADER_SIZE
+        || maximum_length < block.len()
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok((maximum_length, block))
+}
+
+/// The environment that a parameter block names, empty when it names none.
+///
+/// # Safety
+/// A process environment is a readable block of NUL-terminated UTF-16 strings ended by an empty
+/// string; `block` names one of the calling process.
+unsafe fn caller_environment<'a>(block: &[u8]) -> &'a [u8] {
+    use crate::rtl::process_params;
+    // SAFETY: by this function's contract; the walk stops at the empty string.
+    unsafe {
+        let environment = process_params::environment_pointer(block) as *const u16;
+        let units = process_params::environment_units(environment);
+        core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2)
+    }
 }
 
 struct NativeUserProcessOps;
@@ -305,19 +344,8 @@ impl UserProcessOps for NativeUserProcessOps {
         parameters: u64,
     ) -> Result<u64, u32> {
         use crate::rtl::process_params;
-        // SAFETY: `parameters` is the caller's RTL_USER_PROCESS_PARAMETERS; its header carries
-        // MaximumLength and Length, and Length bytes of it are initialized.
-        let (maximum_length, caller_block) = unsafe {
-            let header = parameters as *const u32;
-            let maximum_length = header.read_unaligned() as usize;
-            let length = header.add(1).read_unaligned() as usize;
-            (maximum_length, core::slice::from_raw_parts(parameters as *const u8, length))
-        };
-        if caller_block.len() < process_params::PARAMS_HEADER_SIZE
-            || maximum_length < caller_block.len()
-        {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
+        // SAFETY: `parameters` is the caller's own block.
+        let (maximum_length, caller_block) = unsafe { caller_parameters(parameters) }?;
         let flags = u32::from_le_bytes([
             caller_block[process_params::OFF_FLAGS],
             caller_block[process_params::OFF_FLAGS + 1],
@@ -340,16 +368,11 @@ impl UserProcessOps for NativeUserProcessOps {
             }?;
         }
 
-        let caller_environment = process_params::environment_pointer(caller_block);
         let mut environment = 0;
         let mut environment_size = 0;
-        if caller_environment != 0 {
-            // SAFETY: a process environment is a readable block of NUL-terminated UTF-16 strings
-            // ended by an empty string.
-            let block = unsafe {
-                let units = process_params::environment_units(caller_environment as *const u16);
-                core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2)
-            };
+        // SAFETY: the caller's block names the caller's environment.
+        let block = unsafe { caller_environment(caller_block) };
+        if !block.is_empty() {
             // SAFETY: the process handle grants VM operation and write access to its creator.
             unsafe {
                 let (base, _) = Self::allocate(
@@ -384,6 +407,61 @@ impl UserProcessOps for NativeUserProcessOps {
         }
     }
 
+    fn query_peb32(&mut self, process: u64) -> Result<u32, u32> {
+        let mut peb32 = 0u64;
+        // SAFETY: the buffer is a live local of the stated size.
+        checked(unsafe {
+            trap_stubs::nt_query_information_process(
+                process,
+                PROCESS_WOW64_INFORMATION,
+                (&mut peb32 as *mut u64) as u64,
+                core::mem::size_of_val(&peb32) as u64,
+                0,
+            )
+        })?;
+        match u32::try_from(peb32) {
+            Ok(peb32) if peb32 != 0 => Ok(peb32),
+            _ => Err(STATUS_INVALID_IMAGE_FORMAT),
+        }
+    }
+
+    fn write_wow64_parameters(
+        &mut self,
+        process: u64,
+        peb32: u32,
+        parameters: u64,
+    ) -> Result<u32, u32> {
+        // SAFETY: `parameters` is the caller's own block, at least as long as its structure.
+        let (block, mut native) = unsafe {
+            let (_, block) = caller_parameters(parameters)?;
+            (block, block.as_ptr().cast::<RtlUserProcessParameters>().read_unaligned())
+        };
+        crate::rtl::process_params::normalize_strings(&mut native, parameters);
+        // SAFETY: the caller's block names the caller's environment.
+        let environment = unsafe { caller_environment(block) };
+        let size = nt_wow64::parameters::block_bytes(&native, environment.len())
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        // SAFETY: the strings and the process handle are the caller's; the handle grants VM
+        // operation and write access to the creator of the process.
+        unsafe {
+            let (base, region) = Self::allocate(
+                process,
+                0,
+                size as usize,
+                WOW64_ZERO_BITS,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )?;
+            let target = u32::try_from(base).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let region = u32::try_from(region).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let block = wow64_parameter_block(&native, environment, target, region)?;
+            Self::write(process, base, &block)?;
+            let link = u64::from(peb32) + nt_wow64::peb::PROCESS_PARAMETERS as u64;
+            Self::write(process, link, &target.to_le_bytes())?;
+            Ok(target)
+        }
+    }
+
     fn create_initial_thread(
         &mut self,
         process: u64,
@@ -391,6 +469,7 @@ impl UserProcessOps for NativeUserProcessOps {
         object_attributes: u64,
         image: &ImageInformation,
         peb: u64,
+        peb32: Option<u32>,
         suspended: bool,
     ) -> Result<(u64, [u64; 2]), u32> {
         // SAFETY: the process handle grants VM operation access to its creator.
@@ -403,13 +482,30 @@ impl UserProcessOps for NativeUserProcessOps {
             stack.allocated_stack_base,
         ];
         let mut context = nt_thread_start::AlignedAmd64Context::zeroed();
-        if !nt_thread_start::initialize_amd64_process_context(
-            context.as_bytes_mut(),
-            user_thread_start(),
-            image.transfer_address(),
-            peb,
-            stack.stack_base,
-        ) {
+        let initialized = match peb32 {
+            Some(peb32) => {
+                let entry = u32::try_from(image.transfer_address());
+                let stack_base = u32::try_from(stack.stack_base);
+                if let (Ok(entry), Ok(stack_base)) = (entry, stack_base) {
+                    nt_wow64::context::write_first_thread_context(
+                        context.as_bytes_mut(), entry, peb32, stack_base,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            None => nt_thread_start::initialize_amd64_process_context(
+                context.as_bytes_mut(),
+                user_thread_start(),
+                image.transfer_address(),
+                peb,
+                stack.stack_base,
+            ),
+        };
+        if !initialized {
+            // SAFETY: no thread was created on the stack.
+            unsafe { Self::release(process, stack.allocated_stack_base) };
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut thread = 0u64;

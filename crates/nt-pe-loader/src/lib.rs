@@ -294,11 +294,19 @@ impl core::fmt::Debug for PeFile<'_> {
 impl<'a> PeFile<'a> {
     /// Parse + validate the headers and section table of the AMD64 image `bytes`.
     pub fn parse(bytes: &'a [u8]) -> Result<PeFile<'a>, PeError> {
-        let layout = PeLayout::parse(bytes)?;
-        if layout.headers.machine != IMAGE_FILE_MACHINE_AMD64 {
-            return Err(PeError::UnsupportedMachine(layout.headers.machine));
+        let pe = Self::parse_program(bytes)?;
+        if pe.layout.headers.machine != IMAGE_FILE_MACHINE_AMD64 {
+            return Err(PeError::UnsupportedMachine(pe.layout.headers.machine));
         }
-        Ok(PeFile { bytes, layout })
+        Ok(pe)
+    }
+
+    /// Parse an image a process can be created from: AMD64, or i386 for WOW64.
+    pub fn parse_program(bytes: &'a [u8]) -> Result<PeFile<'a>, PeError> {
+        Ok(PeFile {
+            bytes,
+            layout: PeLayout::parse(bytes)?,
+        })
     }
 
     pub fn layout(&self) -> &PeLayout {
@@ -436,21 +444,24 @@ impl<'a> PeFile<'a> {
     }
 
     /// The RVA of the image's `__security_cookie` (`/GS`), read from the load-config
-    /// data directory's `SecurityCookie` VA (offset 88). `None` if the image has no
+    /// data directory's `SecurityCookie` VA. `None` if the image has no
     /// load config / cookie. The MSVC `GsDriverEntry` wrapper fastfails if this word
     /// is left 0, so a loader must seed it before calling `DriverEntry`.
     fn security_cookie_rva_checked_at_base(&self, image_base: u64) -> Result<Option<u32>, PeError> {
         let dir = self
             .headers()
             .data_directory(headers::DIRECTORY_ENTRY_LOAD_CONFIG);
-        if dir.virtual_address == 0 || dir.size < 96 {
+        // `SecurityCookie` in `IMAGE_LOAD_CONFIG_DIRECTORY32` and `IMAGE_LOAD_CONFIG_DIRECTORY64`.
+        let width = self.headers().address_bytes();
+        let cookie_offset = if width == 4 { 60 } else { 88 };
+        if dir.virtual_address == 0 || dir.size < cookie_offset + width {
             return Ok(None);
         }
         let cookie_field_rva = dir
             .virtual_address
-            .checked_add(88)
+            .checked_add(cookie_offset)
             .ok_or(PeError::Truncated)?;
-        let cookie_va = rva::u64_at_rva(self.bytes, self.sections(), cookie_field_rva)?;
+        let cookie_va = rva::address_at_rva(self.bytes, self.sections(), cookie_field_rva, width)?;
         if cookie_va == 0 {
             return Ok(None);
         }
@@ -465,7 +476,7 @@ impl<'a> PeFile<'a> {
         self.security_cookie_rva_checked().ok().flatten()
     }
 
-    /// The RVA of the TLS index word (`IMAGE_TLS_DIRECTORY64.AddressOfIndex`) the user-mode loader
+    /// The RVA of the TLS index word (`IMAGE_TLS_DIRECTORY.AddressOfIndex`) the user-mode loader
     /// writes while attaching this image. `Ok(None)` means there is no TLS directory or no index word.
     pub fn tls_index_rva(&self) -> Result<Option<u32>, PeError> {
         self.tls_index_rva_at_base(self.layout.headers.image_base)
@@ -487,16 +498,18 @@ impl<'a> PeFile<'a> {
         if dir.virtual_address == 0 || dir.size == 0 {
             return Ok(None);
         }
-        // IMAGE_TLS_DIRECTORY64.AddressOfIndex is the third VA-sized field, at offset 16.
-        if dir.size < 24 {
+        // IMAGE_TLS_DIRECTORY.AddressOfIndex is the third VA-sized field.
+        let width = self.headers().address_bytes();
+        if dir.size < 3 * width {
             return Err(PeError::Truncated);
         }
-        let index_va = rva::u64_at_rva(
+        let index_va = rva::address_at_rva(
             self.bytes,
             self.sections(),
             dir.virtual_address
-                .checked_add(16)
+                .checked_add(2 * width)
                 .ok_or(PeError::Truncated)?,
+            width,
         )?;
         if index_va == 0 {
             return Ok(None);

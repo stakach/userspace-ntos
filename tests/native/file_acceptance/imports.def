@@ -40,6 +40,8 @@ EXPORTS
     NtClose
     NtDisplayString
     NtTerminateProcess
+    NtCreateUserProcess
+    RtlWow64GetProcessMachines
     NtTerminateThread
     RtlCreateUserThread
     NtOpenKey

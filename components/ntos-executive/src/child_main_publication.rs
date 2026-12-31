@@ -124,10 +124,14 @@ impl ChildMainPublication {
                     ).expect("exact journal observation settles one attempt");
                 }
                 PublicationPhase::VspacePublished => {
-                    let peb = self.owner.mechanism()
+                    let environment = self.owner.mechanism()
                         .expect("the published VSpace keeps its constructed thread")
-                        .environment.peb;
-                    if !handler.pm.set_peb_base(self.identity.process.pid, peb) {
+                        .environment;
+                    let pid = self.identity.process.pid;
+                    if !handler.pm.set_peb_base(pid, environment.peb)
+                        || environment.peb32.is_some_and(|peb32|
+                            !handler.pm.set_wow64_peb(pid, peb32))
+                    {
                         self.fatal_status = Some(nt_process::STATUS_INVALID_HANDLE);
                         return Err(nt_process::STATUS_INVALID_HANDLE);
                     }
