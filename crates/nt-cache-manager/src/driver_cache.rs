@@ -1,6 +1,6 @@
 //! The file cache of one driver domain: what `CcInitializeCacheMap`, `CcCopyRead`, `CcCopyWrite`,
-//! `CcZeroData`, `CcMdlRead`, `CcPrepareMdlWrite`, `CcMapData`, `CcFlushCache`, `CcPurgeCacheSection`,
-//! `CcSetFileSizes` and `CcUninitializeCacheMap` do.
+//! `CcZeroData`, `CcMdlRead`, `CcPrepareMdlWrite`, `CcMapData`, `CcPinRead`, `CcFlushCache`,
+//! `CcPurgeCacheSection`, `CcSetFileSizes` and `CcUninitializeCacheMap` do.
 //!
 //! A stream is keyed by its `SECTION_OBJECT_POINTERS`, which every file object of the stream
 //! shares. Its data is held in views of [`VIEW_BYTES`]. Several threads of the driver use the
@@ -10,7 +10,8 @@
 //!
 //! Memory is bounded. A write that leaves more than half of the views with unwritten data writes
 //! its stream out before it returns, so there is always a view that can be given to another range
-//! or is about to be free. Data handed out in place holds at most a quarter of the views.
+//! or is about to be free. Data handed out in place holds at most a quarter of the views, and
+//! together with pinned data at most three eighths.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -43,6 +44,15 @@ pub struct CcFileSizes {
 pub struct LazyWriteOwner {
     pub callbacks: u64,
     pub context: u64,
+}
+
+/// What [`DriverCache::purge`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Purged {
+    /// Nothing of the range is cached any more. Data in somebody's hands stays.
+    pub complete: bool,
+    /// The file objects that lost their private cache map.
+    pub files: Vec<u64>,
 }
 
 /// What the cache needs from the system around it.
@@ -690,6 +700,82 @@ impl<H: CacheHost> DriverCache<H> {
     /// `CcMapData`: one unbroken range to look at, until [`Self::release`]. It may reach to the
     /// end of the file's last page.
     pub fn map(&self, stream: u64, offset: u64, length: u32, wait: bool) -> Result<Mapping, i32> {
+        self.in_place(stream, offset, length, wait, self.maximum_views / 4)
+    }
+
+    /// `CcPinRead`: one unbroken range to change in place, until [`Self::unpin`]. `None` when
+    /// that needs a wait and `wait` is false. It must lie inside one view: a copy would not be
+    /// what the others see.
+    pub fn pin(
+        &self,
+        stream: u64,
+        offset: u64,
+        length: u32,
+        wait: bool,
+    ) -> Result<Option<Piece>, i32> {
+        match self.in_place(stream, offset, length, wait, self.maximum_views * 3 / 8)? {
+            Mapping::InPlace(piece) => Ok(Some(piece)),
+            Mapping::WouldBlock => Ok(None),
+            Mapping::Copy => Err(STATUS_INSUFFICIENT_RESOURCES),
+        }
+    }
+
+    /// `CcSetDirtyPinnedData`: the user of a piece changes it, now or before it is given back.
+    pub fn set_dirty(&self, stream: u64, piece: Piece) {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held.
+            unsafe {
+                let (start, end) = self.place(stream, piece);
+                self.changed(stream, start, end);
+            }
+            self.host.schedule(false);
+        });
+    }
+
+    /// `CcUnpinData`, and with `through` `CcUnpinRepinnedBcb`: a pinned piece is given back. A
+    /// `dirty` one counts as changed until now, whatever was written of it before.
+    pub fn unpin(&self, stream: u64, piece: Piece, dirty: bool, through: bool) -> Result<(), i32> {
+        self.with_stream(stream, || {
+            // SAFETY: the lock is held at every use.
+            unsafe {
+                let (start, end) = self.place(stream, piece);
+                self.give_back(stream, start / VIEW_BYTES);
+                if !dirty {
+                    return Ok(());
+                }
+                self.changed(stream, start, end);
+                if through {
+                    return self.flush_range(stream, start, end).0;
+                }
+                // The caller may own what a write of other data needs, so the lazy writer does it.
+                let many = self.state().dirty_views > self.maximum_views / 2;
+                self.host.schedule(many);
+                Ok(())
+            }
+        })
+        .unwrap_or(Err(STATUS_INVALID_PARAMETER))
+    }
+
+    /// `CcIsThereDirtyData`: whether a file that `of` picks has data to write.
+    pub fn has_unwritten(&self, of: impl Fn(u64) -> bool) -> bool {
+        self.host.lock();
+        // SAFETY: the lock is held.
+        let streams = &unsafe { self.state() }.streams;
+        let found = streams
+            .values()
+            .any(|known| known.views.iter().any(|view| view.dirty != 0) && of(known.file));
+        self.host.unlock();
+        found
+    }
+
+    fn in_place(
+        &self,
+        stream: u64,
+        offset: u64,
+        length: u32,
+        wait: bool,
+        limit: usize,
+    ) -> Result<Mapping, i32> {
         self.with_stream(stream, || {
             // SAFETY: the lock is held at every use.
             unsafe {
@@ -700,7 +786,6 @@ impl<H: CacheHost> DriverCache<H> {
                     .ok_or(STATUS_INVALID_PARAMETER)?;
                 let index = offset / VIEW_BYTES;
                 loop {
-                    let limit = self.maximum_views / 4;
                     let fits = self.state().may_hold(stream, index..=index, limit);
                     if !fits || index != (end - 1) / VIEW_BYTES {
                         return Ok(Mapping::Copy);
@@ -789,25 +874,34 @@ impl<H: CacheHost> DriverCache<H> {
         self.with_stream(stream, || self.resize(stream, sizes));
     }
 
-    /// `CcPurgeCacheSection`: forget a range, or everything, without writing it. Returns the
-    /// file objects that lost their private cache map when `uninitialize` asks for that.
-    pub fn purge(&self, stream: u64, range: Option<(u64, u64)>, uninitialize: bool) -> Vec<u64> {
+    /// `CcPurgeCacheSection`: forget a range, or everything, without writing it. `uninitialize`
+    /// also takes the private cache maps away.
+    pub fn purge(&self, stream: u64, range: Option<(u64, u64)>, uninitialize: bool) -> Purged {
         let (start, end) = match range {
             Some((offset, length)) if length != 0 => (offset, offset.saturating_add(length)),
             Some((offset, _)) => (offset, u64::MAX),
             None => (0, u64::MAX),
         };
         self.with_stream(stream, || {
-            self.drop_pages(stream, start, end);
             // SAFETY: the lock is held.
             let known = unsafe { self.state() }.stream(stream);
-            if uninitialize {
-                core::mem::take(&mut known.openers)
+            let held = |view: &View| view.pieces != 0 && pages_in_view(view.index, start, end) != 0;
+            let complete = !known.views.iter().any(held);
+            if complete {
+                self.drop_pages(stream, start, end);
+            }
+            let files = if uninitialize {
+                // SAFETY: the lock is held again.
+                core::mem::take(&mut unsafe { self.state() }.stream(stream).openers)
             } else {
                 Vec::new()
-            }
+            };
+            Purged { complete, files }
         })
-        .unwrap_or_default()
+        .unwrap_or(Purged {
+            complete: true,
+            files: Vec::new(),
+        })
     }
 
     /// Write everything that waits, under each stream's lazy write callbacks, and let go of the
@@ -963,7 +1057,8 @@ impl<H: CacheHost> DriverCache<H> {
             .state()
             .view(key, index)
             .expect("a view just used stays");
-        let dirty = view.dirty | pages_in_view(index, start, end);
+        // A page that was dropped meanwhile no longer holds data of the file.
+        let dirty = view.dirty | (pages_in_view(index, start, end) & view.valid);
         self.state().set_dirty(key, index, dirty);
         let known = self.state().stream(key);
         known.written_to = known.written_to.max(end as i64);
