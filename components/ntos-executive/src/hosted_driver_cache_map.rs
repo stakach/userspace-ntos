@@ -3,10 +3,11 @@
 
 use super::hosted_driver_cache::{complete, existing, offset_at, stream_of};
 use super::*;
-use nt_cache_manager::driver_cache::{Mapping, Piece, STATUS_END_OF_FILE};
+use nt_cache_manager::driver_cache::{Mapping, Piece, PinClaim, STATUS_END_OF_FILE};
 
 const MAP_WAIT: u32 = 1;
 const PIN_WAIT: u32 = 0x01;
+const PIN_EXCLUSIVE: u32 = 0x02;
 const PIN_HIGH_PRIORITY: u32 = 0x40;
 const PIN_VERIFY_REQUIRED: u32 = 0x80;
 const FILE_VPB: u64 = 0x10;
@@ -111,22 +112,40 @@ pub(super) unsafe fn pin_read(
     let wait = pin_wait(flags)?;
     let cache = existing().ok_or(STATUS_INVALID_PARAMETER)?;
     let (stream, offset) = (stream_of(file), offset_at(offset)?);
-    let Some(piece) = cache.pin(stream, offset, length, wait)? else { return Ok(false) };
     let record = pool_alloc_zeroed(HEADER);
     if record == 0 {
-        cache.unpin(stream, piece, false, false)?;
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
+    let pinned = match cache.claim(claim_of(record, stream, offset, length, flags), wait) {
+        Ok(true) => {
+            let pinned = cache.pin(stream, offset, length, wait);
+            if !matches!(pinned, Ok(Some(_))) {
+                cache.end_claim(record);
+            }
+            pinned
+        }
+        refused => refused.map(|_| None),
+    };
+    let Ok(Some(piece)) = pinned else {
+        pool_free(record);
+        return pinned.map(|_| false);
+    };
     (record as *mut Bcb).write(Bcb::new(stream, offset, length, piece.data, true));
     write_unaligned(bcb as *mut u64, record);
     write_unaligned(buffer as *mut u64, piece.data as u64);
     Ok(true)
 }
 
-/// Whether a pin may wait. Nobody pins against others here, so the kinds that promise that, or
-/// that ask what is pinned already, are refused.
+/// The claim of the pin whose record is at `record`.
+fn claim_of(record: u64, stream: u64, offset: u64, length: u32, flags: u32) -> PinClaim {
+    let (owner, exclusive) = (hosted_thread_correlation(), flags & PIN_EXCLUSIVE != 0);
+    PinClaim { ticket: record, stream, offset, length, owner, exclusive }
+}
+
+/// Whether a pin may wait. The kinds that skip the read, or that ask what is pinned already, are
+/// refused.
 fn pin_wait(flags: u32) -> Result<bool, i32> {
-    if flags & !(PIN_WAIT | PIN_HIGH_PRIORITY | PIN_VERIFY_REQUIRED) != 0 {
+    if flags & !(PIN_WAIT | PIN_EXCLUSIVE | PIN_HIGH_PRIORITY | PIN_VERIFY_REQUIRED) != 0 {
         return Err(STATUS_NOT_IMPLEMENTED);
     }
     Ok(flags & PIN_WAIT != 0)
@@ -150,8 +169,9 @@ pub(super) unsafe fn prepare_pin_write(
 /// `BOOLEAN CcPinMappedData(PFILE_OBJECT, PLARGE_INTEGER, ULONG Length, ULONG Flags, PVOID *Bcb)`:
 /// data that was mapped will be changed. Its address stays.
 pub(super) unsafe fn pin_mapped(offset: u64, length: u32, flags: u32, bcb: u64) -> Result<bool, i32> {
-    pin_wait(flags)?;
-    let (start, record) = (offset_at(offset)?, record_at(read_unaligned(bcb as *const u64)));
+    let wait = pin_wait(flags)?;
+    let bcb = read_unaligned(bcb as *const u64);
+    let (start, record) = (offset_at(offset)?, record_at(bcb));
     let mapped_end = record.mapped_offset + u64::from(record.mapped_length);
     if start < record.mapped_offset || start.saturating_add(u64::from(length)) > mapped_end {
         return Err(STATUS_INVALID_PARAMETER);
@@ -160,8 +180,15 @@ pub(super) unsafe fn pin_mapped(offset: u64, length: u32, flags: u32, bcb: u64) 
         // The driver has a copy, and a change of that would reach nobody.
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    record.pinned.store(true, Ordering::Release);
-    Ok(true)
+    if record.pinned.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let cache = existing().ok_or(STATUS_INVALID_PARAMETER)?;
+    let claimed = cache.claim(claim_of(bcb, record.stream, start, length, flags), wait)?;
+    if claimed {
+        record.pinned.store(true, Ordering::Release);
+    }
+    Ok(claimed)
 }
 
 /// `VOID CcSetDirtyPinnedData(PVOID Bcb, PLARGE_INTEGER Lsn)`. No log waits for a sequence number.
@@ -208,6 +235,9 @@ unsafe fn give_back(bcb: u64, through: bool) -> Result<(), i32> {
 
 /// `VOID CcUnpinData(PVOID Bcb)`.
 unsafe extern "win64" fn unpin(bcb: u64) {
+    if let (true, Some(cache)) = (record_at(bcb).pinned.load(Ordering::Acquire), existing()) {
+        cache.end_claim(bcb);
+    }
     // Only a write can fail, and this leaves that to the lazy writer.
     let _ = give_back(bcb, false);
 }
@@ -219,9 +249,12 @@ unsafe extern "win64" fn unpin_repinned(bcb: u64, through: u8, iosb: u64) {
 }
 
 /// `VOID CcSetBcbOwnerPointer(PVOID Bcb, PVOID OwnerPointer)`: another thread will give the data
-/// back. No thread owns it here, so every one may.
-unsafe extern "win64" fn set_owner(bcb: u64, _owner: u64) {
+/// back. The record names the pin, so every one may.
+unsafe extern "win64" fn set_owner(bcb: u64, owner: u64) {
     record_at(bcb);
+    if let Some(cache) = existing() {
+        cache.set_claim_owner(bcb, owner);
+    }
 }
 
 /// `VOID CcUnpinDataForThread(PVOID Bcb, ERESOURCE_THREAD)`.

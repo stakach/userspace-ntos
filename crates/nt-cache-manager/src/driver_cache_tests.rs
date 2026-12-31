@@ -1064,3 +1064,67 @@ fn an_aborted_write_leaves_what_the_file_holds() {
     assert!(read(&cache, 0, 2 * PAGE) == file[..2 * PAGE]);
     assert_eq!(read(&cache, 2 * PAGE, 3), b"new");
 }
+
+fn claim(ticket: u64, offset: u64, owner: u64, exclusive: bool) -> PinClaim {
+    PinClaim {
+        ticket,
+        stream: STREAM,
+        offset,
+        length: 32,
+        owner,
+        exclusive,
+    }
+}
+
+#[test]
+fn an_exclusive_pin_keeps_other_owners_away() {
+    let cache = DriverCache::new(Host::default(), 8);
+    assert_eq!(cache.claim(claim(1, 0, 10, false), false), Ok(true));
+    assert_eq!(cache.claim(claim(2, 16, 11, false), false), Ok(true));
+    // Two others share the bytes, then one of them, then nobody.
+    assert_eq!(cache.claim(claim(3, 0, 12, true), false), Ok(false));
+    cache.end_claim(1);
+    assert_eq!(cache.claim(claim(3, 0, 12, true), false), Ok(false));
+    cache.end_claim(2);
+    assert_eq!(cache.claim(claim(3, 0, 12, true), false), Ok(true));
+    assert_eq!(cache.claim(claim(4, 31, 10, false), false), Ok(false));
+    // Bytes beside them, another stream and the owner itself are free.
+    assert_eq!(cache.claim(claim(5, 32, 10, true), false), Ok(true));
+    let elsewhere = PinClaim {
+        stream: STREAM + 1,
+        ..claim(6, 0, 10, true)
+    };
+    assert_eq!(cache.claim(elsewhere, false), Ok(true));
+    assert_eq!(cache.claim(claim(7, 0, 12, false), false), Ok(true));
+}
+
+#[test]
+fn a_claim_may_change_its_owner() {
+    let cache = DriverCache::new(Host::default(), 8);
+    assert_eq!(cache.claim(claim(1, 0, 10, false), false), Ok(true));
+    cache.set_claim_owner(1, 3);
+    // The thread that pinned is one of the others now.
+    assert_eq!(cache.claim(claim(2, 0, 10, true), false), Ok(false));
+    assert_eq!(cache.claim(claim(3, 0, 3, true), false), Ok(true));
+}
+
+#[test]
+fn a_thread_waits_for_an_exclusive_pin() {
+    let host = Host {
+        threads: true,
+        ..Host::default()
+    };
+    let cache = DriverCache::new(host, 8);
+    let given_back = std::sync::atomic::AtomicBool::new(false);
+    let order = std::sync::atomic::Ordering::SeqCst;
+    cache.claim(claim(1, 0, 10, true), false).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(cache.claim(claim(2, 0, 11, true), true), Ok(true));
+            assert!(given_back.load(order));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        given_back.store(true, order);
+        cache.end_claim(1);
+    });
+}

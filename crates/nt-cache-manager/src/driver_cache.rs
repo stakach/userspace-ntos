@@ -18,6 +18,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
+mod claims;
+pub use claims::PinClaim;
+
 pub const PAGE_BYTES: u64 = 4096;
 pub const VIEW_PAGES: u32 = 16;
 pub const VIEW_BYTES: u64 = PAGE_BYTES * VIEW_PAGES as u64;
@@ -175,6 +178,7 @@ impl Stream {
 
 struct State {
     streams: BTreeMap<u64, Box<Stream>>,
+    claims: Vec<PinClaim>,
     deferred: VecDeque<DeferredWrite>,
     views: usize,
     /// Views with pieces in their users' hands.
@@ -281,6 +285,7 @@ impl<H: CacheHost> DriverCache<H> {
         assert!(maximum_views >= 4);
         let state = State {
             streams: BTreeMap::new(),
+            claims: Vec::new(),
             deferred: VecDeque::new(),
             views: 0,
             held_views: 0,
