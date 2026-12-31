@@ -15583,16 +15583,7 @@ impl ExecNtHandler {
         let length = match information_class {
             0 => {
                 let basic = self.pm.query_process_basic(caller_pid, handle)?;
-                put_u32(&mut output, 0, basic.exit_status);
-                put_u64(&mut output, 8, basic.peb_base_address);
-                put_u64(&mut output, 0x10, basic.affinity_mask);
-                put_i32(&mut output, 0x18, basic.base_priority);
-                put_u64(&mut output, 0x20, basic.unique_process_id as u64);
-                put_u64(
-                    &mut output,
-                    0x28,
-                    basic.inherited_from_unique_process_id as u64,
-                );
+                output[..0x30].copy_from_slice(&basic.encode());
                 0x30
             }
             1 => {
@@ -37673,79 +37664,10 @@ impl ExecNtHandler {
                 {
                     WINLOGON_LOGON_TOKEN_QUERIES.fetch_add(1, Ordering::Relaxed);
                 }
-                let token = match self.token_store.get(token_id) {
-                    Some(token) => token,
-                    None => return 0xC000_0008,
-                };
-                let needed = match class {
-                    1 => {
-                        // TOKEN_USER: aligned SID_AND_ATTRIBUTES followed by the user SID.
-                        16 + match token.user.native_len() {
-                            Some(length) => length,
-                            None => return 0xC000_0078,
-                        }
-                    }
-                    2 => {
-                        // TOKEN_GROUPS. `userenv!CheckForGuestsAndAdmins` (profile.c:365) and
-                        // `winlogon!AllowAccessOnSession` (security.c:1400) both size this buffer
-                        // with a NULL/zero-length query and REQUIRE the `STATUS_BUFFER_TOO_SMALL`
-                        // (⇒ ERROR_INSUFFICIENT_BUFFER) answer; returning INVALID_INFO_CLASS made
-                        // them report `Error 87` and give up. Encoding lives in `nt-security`.
-                        match nt_security::encode_token_groups(token, buf, &mut []) {
-                            Ok(encoded) => encoded.required_length,
-                            Err(_) => return 0xC000_0078, // STATUS_INVALID_SID
-                        }
-                    }
-                    3 => 4 + token.privileges.len() * 12,
-                    4 => {
-                        // TOKEN_OWNER: pointer followed immediately by the current owner SID.
-                        match nt_security::encode_token_owner(token, buf, &mut []) {
-                            Ok(encoded) => encoded.required_length,
-                            Err(_) => return 0xC000_0078, // STATUS_INVALID_SID
-                        }
-                    }
-                    5 => {
-                        // TOKEN_PRIMARY_GROUP: pointer followed immediately by the SID.
-                        8 + match token.primary_group.native_len() {
-                            Some(length) => length,
-                            None => return 0xC000_0078,
-                        }
-                    }
-                    6 => {
-                        // TOKEN_DEFAULT_DACL: null pointer or in-buffer lossless native ACL.
-                        nt_security::encode_token_default_dacl(token, buf, &mut []).required_length
-                    }
-                    7 => 16,
-                    8 => 4,
-                    9 => {
-                        if token.token_type != nt_security::TokenType::Impersonation {
-                            return STATUS_INVALID_INFO_CLASS;
-                        }
-                        4
-                    }
-                    10 => nt_security::TOKEN_STATISTICS_LENGTH,
-                    11 => match nt_security::encode_token_restricted_sids(token, buf, &mut []) {
-                        Ok(encoded) => encoded.required_length,
-                        Err(_) => return 0xC000_0078,
-                    },
-                    30 => match nt_security::encode_token_capabilities(token, buf, &mut []) {
-                        Ok(encoded) => encoded.required_length,
-                        Err(_) => return 0xC000_0078,
-                    },
-                    31 => match nt_security::encode_token_app_container_sid(token, buf, &mut []) {
-                        Ok(encoded) => encoded.required_length,
-                        Err(_) => return 0xC000_0078,
-                    },
-                    12 | 29 | 32 => 4,
-                    13 => {
-                        match nt_security::encode_token_groups_and_privileges(token, buf, &mut []) {
-                            Ok(encoded) => encoded.required_length,
-                            Err(_) => return 0xC000_0078,
-                        }
-                    }
-                    15 => 4,
-                    17 => 8,
-                    _ => return STATUS_INVALID_INFO_CLASS,
+                let needed = match self.token_store.encode_information(token_id, class, buf, &mut [])
+                {
+                    Ok(encoded) => encoded.required_length,
+                    Err(status) => return status,
                 };
                 if needed > u32::MAX as usize {
                     return STATUS_INSUFFICIENT_RESOURCES;
@@ -37763,102 +37685,10 @@ impl ExecNtHandler {
                     Ok(output) => output,
                     Err(status) => return status,
                 };
-                let token = match self.token_store.get(token_id) {
-                    Some(token) => token,
-                    None => return STATUS_INVALID_HANDLE,
-                };
-                let encoded = match class {
-                    1 => {
-                        output[..8].copy_from_slice(&buf.wrapping_add(16).to_le_bytes());
-                        output[8..12].copy_from_slice(&token.user_attributes.to_le_bytes());
-                        token.user.write_native(&mut output[16..]).is_some()
-                    }
-                    2 => nt_security::encode_token_groups(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    3 => {
-                        output[..4].copy_from_slice(&(token.privileges.len() as u32).to_le_bytes());
-                        for (index, privilege) in token.privileges.iter().enumerate() {
-                            let offset = 4 + index * 12;
-                            output[offset..offset + 4]
-                                .copy_from_slice(&privilege.luid.low.to_le_bytes());
-                            output[offset + 4..offset + 8]
-                                .copy_from_slice(&privilege.luid.high.to_le_bytes());
-                            output[offset + 8..offset + 12].copy_from_slice(
-                                &nt_security::AccessToken::privilege_attributes(privilege)
-                                    .to_le_bytes(),
-                            );
-                        }
-                        true
-                    }
-                    4 => nt_security::encode_token_owner(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    5 => {
-                        output[..8].copy_from_slice(&buf.wrapping_add(8).to_le_bytes());
-                        token.primary_group.write_native(&mut output[8..]).is_some()
-                    }
-                    6 => nt_security::encode_token_default_dacl(token, buf, &mut output).written,
-                    7 => {
-                        let source = match self.token_store.source(token_id) {
-                            Some(source) => source,
-                            None => return 0xC000_0008,
-                        };
-                        output[..8].copy_from_slice(&source.name);
-                        output[8..12].copy_from_slice(&source.identifier.low.to_le_bytes());
-                        output[12..16].copy_from_slice(&source.identifier.high.to_le_bytes());
-                        true
-                    }
-                    8 => {
-                        output[..4].copy_from_slice(&(token.token_type as u32).to_le_bytes());
-                        true
-                    }
-                    9 => {
-                        output[..4]
-                            .copy_from_slice(&(token.impersonation_level as u32).to_le_bytes());
-                        true
-                    }
-                    10 => match self.token_store.statistics(token_id) {
-                        Some(statistics) => {
-                            nt_security::encode_token_statistics(statistics, &mut output).written
-                        }
-                        None => return 0xC000_0008,
-                    },
-                    11 => nt_security::encode_token_restricted_sids(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    29 => {
-                        output[..4]
-                            .copy_from_slice(&u32::from(token.low_box.is_some()).to_le_bytes());
-                        true
-                    }
-                    30 => nt_security::encode_token_capabilities(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    31 => nt_security::encode_token_app_container_sid(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    32 => {
-                        let number = token.low_box.as_ref().map_or(0, |low_box| low_box.number);
-                        output[..4].copy_from_slice(&number.to_le_bytes());
-                        true
-                    }
-                    12 => {
-                        output[..4].copy_from_slice(&token.session_id.to_le_bytes());
-                        true
-                    }
-                    13 => nt_security::encode_token_groups_and_privileges(token, buf, &mut output)
-                        .is_ok_and(|encoded| encoded.written),
-                    15 => {
-                        output[..4].copy_from_slice(&u32::from(token.sandbox_inert).to_le_bytes());
-                        true
-                    }
-                    17 => {
-                        output[..4]
-                            .copy_from_slice(&token.originating_logon_session.low.to_le_bytes());
-                        output[4..8]
-                            .copy_from_slice(&token.originating_logon_session.high.to_le_bytes());
-                        true
-                    }
-                    _ => false,
-                };
-                if !encoded {
-                    return 0xC000_0078;
+                if let Err(status) =
+                    self.token_store.encode_information(token_id, class, buf, &mut output)
+                {
+                    return status;
                 }
                 if self.xas_try_write_buf(buf, &output) {
                     0

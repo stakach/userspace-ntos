@@ -103,6 +103,11 @@ extern "win64" fn find_next_forward_run_clear(bm: u64, from: u32, start: *mut u3
     unsafe { rtl_bitmap::find_next_forward_run_clear(bm as *const u8, from, start) }
 }
 
+/// `ULONG RtlFindFirstRunClear(PRTL_BITMAP, PULONG StartingIndex)`.
+extern "win64" fn find_first_run_clear(bm: u64, start: *mut u32) -> u32 {
+    unsafe { rtl_bitmap::find_first_run_clear(bm as *const u8, start) }
+}
+
 /// `ULONG RtlFindLongestRunClear(PRTL_BITMAP, PULONG StartingIndex)`.
 extern "win64" fn find_longest_run_clear(bm: u64, start: *mut u32) -> u32 {
     unsafe { rtl_bitmap::find_longest_run_clear(bm as *const u8, start) }
@@ -123,5 +128,6 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("RtlAreBitsClear", are_bits_clear as *const () as usize as u64);
     reg.bind("RtlAreBitsSet", are_bits_set as *const () as usize as u64);
     reg.bind("RtlFindNextForwardRunClear", find_next_forward_run_clear as *const () as usize as u64);
+    reg.bind("RtlFindFirstRunClear", find_first_run_clear as *const () as usize as u64);
     reg.bind("RtlFindLongestRunClear", find_longest_run_clear as *const () as usize as u64);
 }

@@ -31,6 +31,7 @@ fn a_refused_affinity_stops_the_driver() {
 fn the_services_are_bound_and_routed() {
     for (source, exports) in [
         (AFFINITY, ["KeSetSystemAffinityThreadEx", "KeRevertToUserAffinityThreadEx"]),
+        (AFFINITY, ["KeSetSystemAffinityThread", "KeRevertToUserAffinityThread"]),
         (POWER, ["ZwPowerInformation", "HalProcessorIdle"]),
     ] {
         for export in exports {

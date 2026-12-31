@@ -1,4 +1,4 @@
-//! Small routines file system drivers use on their own data: descriptor readers, short names,
+//! Small routines file system drivers use on their own data: descriptors, short names, numbers,
 //! decompression, bit counts, local and Unix time, zones, request checks and the VPB lock.
 
 use super::*;
@@ -105,6 +105,42 @@ unsafe extern "win64" fn get_sacl(
 
 unsafe extern "win64" fn descriptor_length(sd: *const u8) -> u32 {
     if sd.is_null() { 0 } else { descriptor::length(sd) }
+}
+
+unsafe extern "win64" fn equal_sid(first: *const u8, second: *const u8) -> u8 {
+    u8::from(descriptor::equal_sid(first, second))
+}
+
+/// `BOOLEAN RtlValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR, ULONG, SECURITY_INFORMATION)`.
+unsafe extern "win64" fn valid_relative(sd: *const u8, length: u32, required: u32) -> u8 {
+    u8::from(descriptor::valid_relative(sd, length, required))
+}
+
+/// `NTSTATUS RtlSelfRelativeToAbsoluteSD(...)`: every component's memory comes with its size.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn to_absolute(
+    relative: *const u8,
+    absolute: *mut u8, absolute_size: *mut u32,
+    dacl: *mut u8, dacl_size: *mut u32,
+    sacl: *mut u8, sacl_size: *mut u32,
+    owner: *mut u8, owner_size: *mut u32,
+    group: *mut u8, group_size: *mut u32,
+) -> u32 {
+    let buffer = |address, size| descriptor::PartBuffer { address, size };
+    let parts = [
+        buffer(owner, owner_size),
+        buffer(group, group_size),
+        buffer(sacl, sacl_size),
+        buffer(dacl, dacl_size),
+    ];
+    descriptor::make_absolute(relative, buffer(absolute, absolute_size), parts)
+}
+
+unsafe extern "win64" fn random(seed: *mut u32) -> u32 {
+    let mut value = seed.read_unaligned();
+    let number = nt_rtl::random::random_ex(&mut value);
+    seed.write_unaligned(value);
+    number
 }
 
 unsafe extern "win64" fn number_of_clear_bits(bitmap: *const u8) -> u32 {
@@ -234,6 +270,10 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("RtlGetDaclSecurityDescriptor", get_dacl as *const () as usize as u64);
     reg.bind("RtlGetSaclSecurityDescriptor", get_sacl as *const () as usize as u64);
     reg.bind("RtlLengthSecurityDescriptor", descriptor_length as *const () as usize as u64);
+    reg.bind("RtlEqualSid", equal_sid as *const () as usize as u64);
+    reg.bind("RtlValidRelativeSecurityDescriptor", valid_relative as *const () as usize as u64);
+    reg.bind("RtlSelfRelativeToAbsoluteSD", to_absolute as *const () as usize as u64);
+    reg.bind("RtlRandomEx", random as *const () as usize as u64);
     reg.bind("RtlNumberOfClearBits", number_of_clear_bits as *const () as usize as u64);
     reg.bind("RtlGenerate8dot3Name", generate_short_name as *const () as usize as u64);
     reg.bind("RtlDecompressBuffer", decompress_buffer as *const () as usize as u64);

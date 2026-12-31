@@ -1,4 +1,4 @@
-//! `KeSetSystemAffinityThreadEx` for hosted driver threads.
+//! `KeSetSystemAffinityThread` and its Ex form for hosted driver threads.
 //!
 //! The caller waits for its Reply while the root moves its scheduling context, so it resumes on
 //! the processor it asked for.
@@ -106,7 +106,25 @@ extern "win64" fn revert_to_user_affinity_thread_ex(mask: u64) {
     request(mask);
 }
 
+/// `VOID KeSetSystemAffinityThread(KAFFINITY)`.
+extern "win64" fn set_system_affinity_thread(mask: u64) {
+    set_system_affinity_thread_ex(mask);
+}
+
+/// `VOID KeRevertToUserAffinityThread(VOID)`.
+extern "win64" fn revert_to_user_affinity_thread() {
+    request(0);
+}
+
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind(
+        "KeSetSystemAffinityThread",
+        set_system_affinity_thread as *const () as usize as u64,
+    );
+    reg.bind(
+        "KeRevertToUserAffinityThread",
+        revert_to_user_affinity_thread as *const () as usize as u64,
+    );
     reg.bind(
         "KeSetSystemAffinityThreadEx",
         set_system_affinity_thread_ex as *const () as usize as u64,
