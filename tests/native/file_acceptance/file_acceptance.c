@@ -127,6 +127,10 @@ IMPORT NTSTATUS NtTerminateThread(HANDLE, NTSTATUS);
 IMPORT NTSTATUS RtlCreateUserThread(HANDLE, void *, uint8_t, uint32_t, size_t, size_t,
                                   THREAD_START, void *, HANDLE *, CLIENT_ID *);
 IMPORT NTSTATUS NtOpenKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtCreateKey(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, UNICODE_STRING *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtSetValueKey(HANDLE, UNICODE_STRING *, uint32_t, uint32_t, const void *, uint32_t);
+IMPORT NTSTATUS NtSaveKey(HANDLE, HANDLE);
+IMPORT NTSTATUS NtRestoreKey(HANDLE, HANDLE, uint32_t);
 IMPORT NTSTATUS NtQueryValueKey(HANDLE, UNICODE_STRING *, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQueryKey(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtQuerySystemInformation(uint32_t, void *, uint32_t, uint32_t *);
@@ -2391,6 +2395,99 @@ static void private_namespace_case(void)
     ++completed;
 }
 
+static NTSTATUS subkey(HANDLE root, const char *name, HANDLE *key, uint32_t options)
+{
+    uint16_t units[64]; UNICODE_STRING path = string(name, units);
+    OBJECT_ATTRIBUTES oa = attributes(root, &path);
+    return NtCreateKey(key, 0xf003f, &oa, 0, 0, options, 0);
+}
+static NTSTATUS open_subkey(HANDLE root, const char *name, HANDLE *key)
+{
+    uint16_t units[16]; UNICODE_STRING path = string(name, units);
+    OBJECT_ATTRIBUTES oa = attributes(root, &path);
+    return NtOpenKey(key, 1, &oa);
+}
+static NTSTATUS set_number(HANDLE key, uint32_t number)
+{
+    uint16_t units[16]; UNICODE_STRING name = string("number", units);
+    return NtSetValueKey(key, &name, 0, 4, &number, 4);
+}
+static NTSTATUS number_of(HANDLE key, uint32_t *number)
+{
+    uint16_t units[16]; UNICODE_STRING name = string("number", units); uint32_t length = 0;
+    _Alignas(8) unsigned char value[16];
+    NTSTATUS result = NtQueryValueKey(key, &name, 2, value, 16, &length);
+    if (result == SUCCESS) *number = u32(value + 12);
+    return result;
+}
+/* The number the key's subkey holds now, or 0. */
+static uint32_t stored_number(HANDLE key)
+{
+    HANDLE leaf = 0; uint32_t number = 0;
+    if (open_subkey(key, "Leaf", &leaf) != SUCCESS) return 0;
+    (void)number_of(leaf, &number); (void)NtClose(leaf);
+    return number;
+}
+
+/* The key is left behind restored, so the second boot finds the number 1 in it. */
+static void restore_key(const char *path)
+{
+    HANDLE key = 0, leaf = 0, added = 0, file = 0, writer = 0, other = 0; IO_STATUS_BLOCK iosb;
+    uint8_t was = 0; uint32_t number = 0; int64_t start = 0;
+    const char *name = "\\SystemRoot\\ntos-restore.hiv", *text = "\\SystemRoot\\ntos-restore.txt";
+    status("restore-key", subkey(0, path, &key, 0), SUCCESS);
+    number = stored_number(key);
+    emit("restore-key", "earlier-boot", number, number);
+    eq("restore-key", "kept", number <= 1, 1);
+
+    status("restore-leaf", subkey(key, "Leaf", &leaf, 0), SUCCESS);
+    status("restore-leaf-set", set_number(leaf, 1), SUCCESS);
+    status("restore-file", open_path(name, &file, 3, 5), SUCCESS);
+    status("restore-backup-privilege", RtlAdjustPrivilege(17, 1, 0, &was), SUCCESS);
+    status("restore-save", NtSaveKey(key, file), SUCCESS);
+    status("restore-drop-privilege", RtlAdjustPrivilege(18, 0, 0, &was), SUCCESS);
+    status("restore-unprivileged", NtRestoreKey(key, file, 0), (NTSTATUS)0xc0000061u);
+    status("restore-privilege", RtlAdjustPrivilege(18, 1, 0, &was), SUCCESS);
+
+    status("restore-change", set_number(leaf, 2), SUCCESS);
+    status("restore-added", subkey(key, "Added", &added, 0), SUCCESS);
+    (void)NtClose(added);
+    status("restore-volatile", subkey(key, "Volatile", &added, 1), SUCCESS);
+    (void)NtClose(added);
+    status("restore-open-below", NtRestoreKey(key, file, 0), ACCESS_DENIED);
+    eq("restore-open-below", "unchanged", stored_number(key), 2);
+    (void)NtClose(leaf);
+    status("restore", NtRestoreKey(key, file, 0), SUCCESS);
+    eq("restore", "number", stored_number(key), 1);
+    status("restore-added-gone", open_subkey(key, "Added", &added), (NTSTATUS)0xc0000034u);
+    status("restore-volatile-gone", open_subkey(key, "Volatile", &added), (NTSTATUS)0xc0000034u);
+
+    status("restore-reopen", subkey(key, "Leaf", &leaf, 0), SUCCESS);
+    status("restore-change-again", set_number(leaf, 3), SUCCESS);
+    status("restore-forced", NtRestoreKey(key, file, 8), SUCCESS);
+    eq("restore-forced", "number", stored_number(key), 1);
+    NTSTATUS stale = number_of(leaf, &number);
+    emit("restore-stale-handle", "status", (uint32_t)stale, (uint32_t)stale);
+    eq("restore-stale-handle", "refused", stale != SUCCESS, 1);
+    (void)NtClose(leaf);
+
+    status("restore-text", open_path(text, &other, 3, 5), SUCCESS);
+    status("restore-text-write", NtWriteFile(other, 0, 0, 0, &iosb, (void *)payload, sizeof(payload), &start, 0), SUCCESS);
+    status("restore-not-a-hive", NtRestoreKey(key, other, 0), (NTSTATUS)0xc000015cu);
+    status("restore-write-only", open_path(name, &writer, 2, 1), SUCCESS);
+    status("restore-unreadable", NtRestoreKey(key, writer, 0), ACCESS_DENIED);
+    status("restore-bad-flag", NtRestoreKey(key, file, 0x10), BAD_PARAMETER);
+    status("restore-refresh", NtRestoreKey(key, file, 2), (NTSTATUS)0xc00000bbu);
+    eq("restore-refused", "unchanged", stored_number(key), 1);
+    (void)NtClose(writer); (void)NtClose(file); (void)NtClose(other); (void)NtClose(key);
+}
+static void restore_key_case(void)
+{
+    restore_key("\\Registry\\Machine\\System\\ntos-restore");
+    restore_key("\\Registry\\Machine\\Software\\ntos-restore");
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -2502,7 +2599,8 @@ void NtProcessStartup(void *peb)
     machine_record_case();
     io_object_case();
     private_namespace_case();
-    eq("PASS", "cases", completed, 50);
+    restore_key_case();
+    eq("PASS", "cases", completed, 51);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

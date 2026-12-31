@@ -138,7 +138,7 @@ pub const KERNEL_EXPORTS: [&str; 12] = [
 
 /// The kernel exports that raise a failure of the component's step, which gets the place in this
 /// list. The image has them in the same order, each as `Seh` and the name.
-pub const RAISING_CALLS: [&str; 13] = [
+pub const RAISING_CALLS: [&str; 16] = [
     "CcCopyRead",
     "CcCopyWrite",
     "CcInitializeCacheMap",
@@ -152,6 +152,9 @@ pub const RAISING_CALLS: [&str; 13] = [
     "FsRtlAllocatePoolWithTag",
     "FsRtlAddLargeMcbEntry",
     "FsRtlRemoveLargeMcbEntry",
+    "CcPinRead",
+    "CcPinMappedData",
+    "CcPreparePinWrite",
 ];
 
 /// The place in [`RAISING_CALLS`] of an export of the image.

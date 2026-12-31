@@ -214,6 +214,13 @@ pub enum SystemHiveMutation<'a> {
     DeleteSubtree {
         path: &'a str,
     },
+    /// Replace the content of the key at `path` by the root of a hive image; `force` also when
+    /// keys below it are open.
+    RestoreSubtree {
+        path: &'a str,
+        image: &'a [u8],
+        force: bool,
+    },
     SetKeyClass {
         path: &'a str,
         class_name: Option<&'a str>,
@@ -1310,6 +1317,15 @@ fn encode_hive_mutation_journal(
                 path,
                 "",
                 &[],
+            )?,
+            SystemHiveMutation::RestoreSubtree { path, image, force } => append_hive_mutation_record(
+                &mut journal,
+                hive_mutation_kind::RESTORE_SUBTREE,
+                if force { hive_mutation_flags::FORCE } else { 0 },
+                0,
+                path,
+                "",
+                image,
             )?,
             SystemHiveMutation::SetKeyClass { path, class_name } => {
                 let class_data = class_name

@@ -138,6 +138,7 @@ impl ExecNtHandler {
     fn registry_key_values_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 1)); }
     fn registry_key_security_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 2)); }
     fn registry_key_renamed(&mut self, _: &str, _: &str) { panic!("no rename here") }
+    fn registry_key_restored(&mut self, _: &str) { panic!("no restore here") }
     fn registry_key_deleted(&mut self, path: &str) { self.changes.push((path.to_owned(), 3)); }
     fn registry_subkey_created(&mut self, path: &str) { self.changes.push((path.to_owned(), 4)); }
     fn registry_subtree_deleted(&mut self, path: &str) { self.changes.push((path.to_owned(), 5)); }

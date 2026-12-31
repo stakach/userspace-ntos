@@ -699,3 +699,34 @@ fn sessions_at_and_below_a_renamed_key_watch_its_new_name() {
     let done = notifier.report_key_changed(r"\M\Older", REG_NOTIFY_CHANGE_LAST_SET);
     assert_eq!(statuses(&done), [(2, STATUS_NOTIFY_ENUM_DIR)]);
 }
+
+#[test]
+fn a_restored_key_reports_names_and_values_and_ends_the_sessions_below_it() {
+    let mut notifier = ChangeNotifier::new();
+    let body = |handle| KeyBody { process: 8, handle };
+    let below = format!(r"{SOFTWARE}\Leaf");
+    let sibling = format!("{SOFTWARE}2");
+    for (request, handle, key, filter) in [
+        (1, 0x10, SOFTWARE, REG_NOTIFY_CHANGE_LAST_SET),
+        (2, 0x14, SOFTWARE, REG_NOTIFY_CHANGE_NAME),
+        (3, 0x18, &*below, REG_NOTIFY_CHANGE_LAST_SET),
+        (4, 0x1c, &*sibling, REG_NOTIFY_CHANGE_LAST_SET),
+    ] {
+        pending(
+            notifier
+                .arm(body(handle), key, filter, false, THREAD, request)
+                .unwrap(),
+        );
+    }
+    let mut done = statuses(&notifier.subtree_replaced(SOFTWARE));
+    done.sort();
+    assert_eq!(
+        done,
+        [
+            (1, STATUS_NOTIFY_ENUM_DIR),
+            (2, STATUS_NOTIFY_ENUM_DIR),
+            (3, STATUS_NOTIFY_CLEANUP)
+        ]
+    );
+    assert_eq!(notifier.posted_requests(), 1);
+}

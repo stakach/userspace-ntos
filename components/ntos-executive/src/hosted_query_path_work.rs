@@ -797,6 +797,10 @@ impl Work {
         if self.terminal.is_none() && self.graph.is_some() {
             return false;
         }
+        // The source's memory is written under its pool lock: wait until no thread holds it.
+        if self.terminal.is_some() && !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) {
+            return false;
+        }
         if self.terminal.is_some() {
             self.publish_source();
         }

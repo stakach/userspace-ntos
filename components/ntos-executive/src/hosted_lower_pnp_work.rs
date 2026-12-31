@@ -967,6 +967,10 @@ impl Work {
             }
             return false;
         }
+        // The source's memory is written under its pool lock: wait until no thread holds it.
+        if !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) {
+            return false;
+        }
         self.publish_source();
         self.reply_entered = true;
         let _ = runtime::wake_query_path_service(

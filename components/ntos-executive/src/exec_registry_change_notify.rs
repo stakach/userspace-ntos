@@ -289,6 +289,15 @@ impl ExecNtHandler {
         self.deliver_registry_notifications(completions);
     }
 
+    /// The values and subkeys of the key at `root` were replaced.
+    pub(super) unsafe fn registry_subtree_replaced(&mut self, root: &str) {
+        if self.registry_change_notifications.notifier.is_idle() {
+            return;
+        }
+        let completions = self.registry_change_notifications.notifier.subtree_replaced(root);
+        self.deliver_registry_notifications(completions);
+    }
+
     /// The hive mounted at `root` was unloaded.
     pub(crate) unsafe fn registry_hive_unloaded(&mut self, root: &str) {
         if self.registry_change_notifications.notifier.is_idle() {

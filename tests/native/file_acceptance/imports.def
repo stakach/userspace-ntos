@@ -102,3 +102,7 @@ EXPORTS
     RtlCreateBoundaryDescriptor
     RtlAddSIDToBoundaryDescriptor
     RtlDeleteBoundaryDescriptor
+    NtCreateKey
+    NtSetValueKey
+    NtSaveKey
+    NtRestoreKey

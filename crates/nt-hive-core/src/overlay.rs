@@ -18,6 +18,11 @@
 //! instance for the mounted hive's lifetime.
 
 extern crate alloc;
+/// Whether canonical `path` names a key below canonical `ancestor`.
+fn is_below(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor).is_some_and(|rest| rest.starts_with('\\'))
+}
+
 #[cfg(test)]
 extern crate std;
 
@@ -361,21 +366,28 @@ impl RegistryOverlay {
     /// the same path, so the "unloaded" key would keep answering opens. Values are kept hidden until
     /// an explicit new create reuses the slot and starts empty.
     pub fn detach_subtree(&mut self, canon: &str) -> usize {
+        self.detach(|path| path == canon || is_below(path, canon))
+    }
+
+    /// DETACH every key below `canon`, but not `canon` itself: what a restore of that key replaces.
+    pub fn detach_below(&mut self, canon: &str) -> usize {
+        self.detach(|path| is_below(path, canon))
+    }
+
+    fn detach(&mut self, goes: impl Fn(&str) -> bool) -> usize {
         let mut detached = 0;
-        for key in self.keys.iter_mut() {
-            if key.detached {
-                continue;
-            }
-            let under = key.path == canon
-                || (key.path.len() > canon.len()
-                    && key.path.starts_with(canon)
-                    && key.path.as_bytes()[canon.len()] == b'\\');
-            if under {
-                key.detached = true;
-                detached += 1;
-            }
+        for key in self.keys.iter_mut().filter(|key| !key.detached && goes(&key.path)) {
+            key.detached = true;
+            detached += 1;
         }
         detached
+    }
+
+    /// The live keys below `canon`.
+    pub fn keys_below<'a>(&'a self, canon: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.keys.iter().enumerate()
+            .filter(move |(_, key)| !key.detached && is_below(&key.path, canon))
+            .map(|(index, _)| index)
     }
 
     /// Move every live key at or below canonical `old` to the same place below `new`, keeping its
@@ -688,6 +700,22 @@ mod tests {
         let second = overlay.create_secured_owned(path.into(), true, None, b"replacement".to_vec()).unwrap();
         assert_ne!(first, second);
         assert!(overlay.path(first).is_none());
+    }
+
+    #[test]
+    fn a_restored_key_loses_only_what_is_below_it() {
+        let mut overlay = RegistryOverlay::with_capacity(4);
+        let (key, _) = overlay.create(r"\registry\user\s\app");
+        let (child, _) = overlay.create(r"\registry\user\s\app\a");
+        let (grandchild, _) = overlay.create(r"\registry\user\s\app\a\b");
+        let (sibling, _) = overlay.create(r"\registry\user\s\apple");
+        let below: Vec<_> = overlay.keys_below(r"\registry\user\s\app").collect();
+        assert_eq!(below, [child, grandchild]);
+        assert_eq!(overlay.detach_below(r"\registry\user\s\app"), 2);
+        assert_eq!(overlay.keys_below(r"\registry\user\s\app").count(), 0);
+        assert_eq!(overlay.find(r"\registry\user\s\app"), Some(key));
+        assert_eq!(overlay.find(r"\registry\user\s\apple"), Some(sibling));
+        assert_eq!(overlay.find(r"\registry\user\s\app\a"), None);
     }
 
     #[test]

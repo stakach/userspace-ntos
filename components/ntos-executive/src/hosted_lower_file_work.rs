@@ -918,6 +918,10 @@ impl Work {
             }) {
                 return false;
             }
+            // The source's memory is written under its pool lock: wait until no thread holds it.
+            if !self.source_published && !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) {
+                return false;
+            }
             if !self.source_published {
                 self.publish_source();
             }
@@ -1011,7 +1015,7 @@ impl Work {
         } else if self.forward.as_ref().is_some_and(|forward| {
             matches!(forward.phase(), FileLifecycleForwardPhase::Terminal { .. },)
         }) {
-            if !self.origin.release_prepared() {
+            if !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) || !self.origin.release_prepared() {
                 return false;
             }
             self.publish_source();

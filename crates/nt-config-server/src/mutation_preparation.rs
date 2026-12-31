@@ -45,6 +45,9 @@ fn copy_mutation(mutation: &HiveMutation) -> Result<HiveMutation, i32> {
             path: string(path)?, name: string(name)?,
         },
         HiveMutation::DeleteSubtree { path } => HiveMutation::DeleteSubtree { path: string(path)? },
+        HiveMutation::RestoreSubtree { path, image, force } => HiveMutation::RestoreSubtree {
+            path: string(path)?, image: bytes(image)?, force: *force,
+        },
         HiveMutation::SetKeyClass { path, class_name } => HiveMutation::SetKeyClass {
             path: string(path)?, class_name: class_name.as_deref().map(string).transpose()?,
         },

@@ -70,7 +70,7 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(stdout.contains("test result: ok. 19 passed"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 20 passed"), "{stdout}");
 }
 const SUPPORT: &str = r#"
 use std::num::NonZeroU64;
@@ -110,6 +110,9 @@ impl Caller {
     fn thread_id(self)->u32{11}
 }
 struct Actor;
+#[derive(Clone,Copy)]struct DriverInstance{exec_pool_va:u64}
+thread_local!{static POOL_HELD:Cell<bool>=Cell::new(false);}
+unsafe fn hosted_instance_pool_quiescent(pool:u64)->bool{assert_eq!(pool,2);!POOL_HELD.with(Cell::get)}
 impl Actor {
     fn validate(&self,_:&())->Result<(),u32>{Ok(())}
     fn is_held(&self)->bool{ACTOR_HELD.with(Cell::get)}
@@ -252,8 +255,8 @@ impl Graph {
 }
 mod hosted_create_security_graph{
     use super::*;
-    pub fn materialize(source:u64,security:u64,provider:Provider)->Result<Graph,i32>{
-        assert_eq!((source,security,provider.pml4,provider.tcb),(2,7,53,73));bump(&MATERIALIZED);
+    pub fn materialize(source:DriverInstance,security:u64,provider:Provider)->Result<Graph,i32>{
+        assert_eq!((source.exec_pool_va,security,provider.pml4,provider.tcb),(2,7,53,73));bump(&MATERIALIZED);
         Ok(Graph(100+count(&MATERIALIZED)))
     }
 }
@@ -291,7 +294,7 @@ mod completion_retry{pub fn retried(result:Result<(),()>)->Result<(),()>{result}
 #[derive(Clone,Copy)]struct Ack{reply_entered:bool}
 #[derive(Clone,Copy)]struct BusyRetry{route:Option<u64>,epoch:Option<u64>,ready:bool}
 struct Work{
-    ack:Option<Ack>,kept_pump:Option<u64>,source:Source, source_instance:u64,security:u64,provider_instance:Provider,
+    ack:Option<Ack>,kept_pump:Option<u64>,source:Source, source_instance:DriverInstance,security:u64,provider_instance:Provider,
     caller:Caller,actor:Actor,route:u64,dispatch:u64,reply:u64,token:u64,
     graph:Option<Graph>,retained:Option<u64>,terminal:Option<u64>,canonical_irp:Option<IrpId>,
     had_canonical_irp:bool,source_released:bool,initial_status:Option<i32>,response:[u8;4],
@@ -349,7 +352,7 @@ fn work()->Work{
     for counter in [&MATERIALIZED,&GRAPH_ABORTS,&ATTEMPTS,&SOURCE_PUBLISH,&WAKE_ACCEPTED,&WAKE_REJECTED,&CANCEL_ACK,&RELEASES]{
         counter.with(|v|v.set(0));
     }
-    Work{ack:None,kept_pump:None,source:Source,source_instance:2,security:7,provider_instance:PROVIDER,
+    Work{ack:None,kept_pump:None,source:Source,source_instance:DriverInstance{exec_pool_va:2},security:7,provider_instance:PROVIDER,
         caller:Caller,actor:Actor,route:1,dispatch:2,reply:3,token:4,
         graph:None,retained:None,terminal:None,canonical_irp:None,had_canonical_irp:false,
         source_released:false,initial_status:None,response:[0;4],abort_pending:false,reply_entered:false,
@@ -377,6 +380,13 @@ fn assert_retained(w:&Work){
     assert_eq!(count(&ATTEMPTS),2);assert_eq!(count(&MATERIALIZED),2);
     assert_eq!(count(&WAKE_ACCEPTED),1);assert_eq!(count(&SOURCE_PUBLISH),1);
     assert_eq!(count(&WAKE_REJECTED),0);assert!(w.reply_entered);
+}
+#[test]fn an_answer_waits_while_a_source_thread_holds_the_pool(){
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Terminal));POOL_HELD.with(|v|v.set(true));
+    for _ in 0..3 {assert!(!advance(&mut w));assert_retained(&w);assert!(ready(&w));}
+    assert_eq!(count(&ATTEMPTS),1);
+    POOL_HELD.with(|v|v.set(false));assert!(!advance(&mut w));
+    assert_eq!((count(&SOURCE_PUBLISH),count(&WAKE_ACCEPTED),count(&ATTEMPTS)),(1,1,1));
 }
 #[test]fn locally_ready_native_refusal_requires_new_exact_provider_epoch(){
     let mut w=work();TARGET_READY.with(|v|v.set(true));
