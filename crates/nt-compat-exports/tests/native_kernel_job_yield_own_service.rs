@@ -19,7 +19,7 @@ fn a_yield_that_awaits_its_own_service_goes_to_the_runner_before_any_receive() {
     assert!(!yields.contains("activations.validate("),
         "RED: a scheduler yield is refused unless the lane runs, which loses the callout");
     let begin = yields.find(".begin_receive_after_yield(caller)").unwrap();
-    let retain = yields.find("if awaits_service {").expect("RED: the suspended job has no owner");
+    let retain = yields.find("if awaits_service ||").expect("RED: the suspended job has no owner");
     let receive = yields.find("component_pump_continue_receive_after_scheduler_service(").unwrap();
     assert!(begin < retain && retain < receive);
 }
@@ -56,4 +56,28 @@ fn a_retained_yield_that_does_not_move_is_reported_without_its_owner() {
     for effect in ["recipient_mut", "take_scheduler_yield", "WAKE.publish", "resume("] {
         assert!(!report.contains(effect), "a report changes nothing: {effect}");
     }
+}
+
+/// A receive can also stop because its lane is lent to a nested provider whose parent could not
+/// be restored at once. That was classified as a wall: the exit callout of a win32k thread was
+/// abandoned with the GUI lock held, and the desktop never came.
+#[test]
+fn a_stop_that_owes_a_nested_restore_goes_to_the_retry_owner() {
+    let observe = body(ACTIVATION, "unsafe fn observe_driver_entry_pump(");
+    assert!(observe.contains(
+        "scheduler_yielded: result.scheduler_yielded || result.nested_restore_yield.is_some(),"),
+        "RED: the stop is observed as a wall");
+    let yields = body(ACTIVATION, "unsafe fn receive_driver_entry_yields(");
+    let owed = yields.find("driver_launch::owed_nested_restore(&result)").expect("RED: no owed step");
+    let admitted = yields.find("validate_restore_owed(").expect("RED: a lent lane is refused");
+    let retain = yields.find("if awaits_service || owed.is_some() {").expect("RED: not retained");
+    let receive = yields.find("component_pump_continue_nested_restore_receive(")
+        .expect("RED: the deferred Reply behind the restore is never sent");
+    assert!(owed < admitted && admitted < retain && retain < receive);
+
+    // The receive after the restore needs its exception slot, so that is checked before the lane
+    // runs again.
+    let resume = body(RETRY, "pub(super) unsafe fn resume(");
+    let slot = resume.find("nested_restore_receive_ready(&retained.previous)").expect("RED: slot");
+    assert!(slot < resume.find("retry_scheduler_yield_restore(retained.step)").unwrap());
 }
