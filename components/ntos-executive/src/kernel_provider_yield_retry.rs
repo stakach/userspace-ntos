@@ -1,5 +1,6 @@
 //! A kernel job whose scheduler service could not hand its lane back (#333), or that yielded
-//! while its own service Call still suspends its lane (#1063).
+//! while its own service Call still suspends its lane (#1063), or that stopped while its lane
+//! was lent to a nested provider.
 //!
 //! The job's recipient row keeps the receive attempt, the yielded pump and the owed step, so
 //! the same receive continues once the exact parent is restored; the job is never entered
@@ -117,6 +118,14 @@ pub(super) unsafe fn resume(caller: KernelProviderCaller) -> Result<Option<Resum
     }
     let recipient = (&mut *core::ptr::addr_of_mut!(ACTIVATIONS)).recipient_mut(caller)?;
     let Some(mut retained) = recipient.take_scheduler_yield(caller) else { return Ok(None) };
+    if matches!(retained.step, driver_launch::SchedulerYieldStep::Restore(_))
+        && !spawn_hosts::nested_restore_receive_ready(&retained.previous)
+    {
+        (&mut *core::ptr::addr_of_mut!(ACTIVATIONS)).recipient_mut(caller)?
+            .return_scheduler_yield(retained);
+        WAKE.publish(crate::monotonic_time_100ns().saturating_add(RETRY_100NS));
+        return Ok(None);
+    }
     let _message = crate::ipc_message::SavedMessageBuffer::capture();
     let _durable = allocator::enter_durable();
     retained.step = driver_launch::retry_scheduler_yield_restore(retained.step);
