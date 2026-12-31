@@ -376,6 +376,7 @@ pub enum NativeService {
     NtCancelSynchronousIoFile,
     /// Give an open registry key a new name.
     NtRenameKey,
+    NtRestoreKey,
     NtSetInformationKey,
     /// Reserve a range of UUID timestamps.
     NtAllocateUuids,
@@ -666,6 +667,7 @@ impl NativeService {
             NtSetInformationVirtualMemory => "NtSetInformationVirtualMemory",
             NtAllocateVirtualMemoryEx => "NtAllocateVirtualMemoryEx",
             NtRenameKey => "NtRenameKey",
+            NtRestoreKey => "NtRestoreKey",
             NtSetInformationKey => "NtSetInformationKey",
             NtAllocateUuids => "NtAllocateUuids",
             NtRemoveIoCompletionEx => "NtRemoveIoCompletionEx",
@@ -950,6 +952,7 @@ impl NativeService {
         NativeService::NtSetInformationVirtualMemory,
         NativeService::NtAllocateVirtualMemoryEx,
         NativeService::NtRenameKey,
+        NativeService::NtRestoreKey,
         NativeService::NtSetInformationKey,
         NativeService::NtAllocateUuids,
         NativeService::NtRemoveIoCompletionEx,

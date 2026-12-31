@@ -260,6 +260,21 @@ impl<R> ChangeNotifier<R> {
         completions
     }
 
+    /// The values and subkeys of `root` were replaced by a restore. Its watchers see both change;
+    /// a session below it ends with `STATUS_NOTIFY_CLEANUP`, as the key it watched is gone.
+    pub fn subtree_replaced(&mut self, root: &str) -> Vec<Completion<R>> {
+        let mut completions = Vec::new();
+        if let Some(root) = canonical(root) {
+            let filter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET;
+            self.report(&root, filter, &mut completions);
+            self.flush(
+                |block| block.key != root && covers(&root, &block.key),
+                &mut completions,
+            );
+        }
+        completions
+    }
+
     /// The handle was closed: its session ends with `STATUS_NOTIFY_CLEANUP`.
     pub fn close_key_body(&mut self, body: KeyBody) -> Vec<Completion<R>> {
         let mut completions = Vec::new();

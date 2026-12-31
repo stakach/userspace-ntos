@@ -478,8 +478,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Hive, HiveDecodeError> {
     if crc32c(&bytes[..IMAGE_HEADER_LEN - 4]) != header_crc {
         return Err(HiveDecodeError::BadChecksum);
     }
-    let payload = bytes
-        .get(IMAGE_HEADER_LEN..IMAGE_HEADER_LEN + payload_len)
+    let payload = bytes[IMAGE_HEADER_LEN..]
+        .get(..payload_len)
         .ok_or(HiveDecodeError::Truncated)?;
     if crc32c(payload) != payload_crc {
         return Err(HiveDecodeError::BadChecksum);

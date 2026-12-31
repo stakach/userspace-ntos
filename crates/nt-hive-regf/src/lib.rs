@@ -30,6 +30,9 @@ use alloc::vec::Vec;
 use nt_config_manager::RegistryValueType;
 use nt_hive_core::{CellId, Hive, HiveKind};
 
+mod saved_hive;
+pub use saved_hive::{saved_hive_image, SavedHiveError};
+
 const HBIN_BASE: usize = 0x1000;
 const CONFIG_IMPORT_MAX_DEPTH: usize = 256;
 const HCELL_NIL: u32 = u32::MAX;
@@ -1239,6 +1242,41 @@ fn fold(s: &str) -> String {
 mod tests {
     use super::*;
     use nt_config_manager::ConfigManager;
+
+    #[test]
+    fn a_key_is_restored_from_a_regf_file_or_our_own_image() {
+        let mut file = alloc::vec![0u8; HBIN_BASE + 0x400];
+        file[..4].copy_from_slice(b"regf");
+        write_u32(&mut file, 0x24, 0x20);
+        write_nk(&mut file, 0x20, HCELL_NIL, b"ROOT");
+        write_nk(&mut file, 0xa0, 0x20, b"Child");
+        write_subkey_list(&mut file, 0x120, &[0xa0]);
+        set_nk_subkeys(&mut file, 0x20, 0x120);
+        let image = saved_hive_image(file.clone()).unwrap();
+        let hive = nt_hive_core::decode_image(&image).unwrap();
+        assert!(hive.open_key("Child").is_some());
+        assert_eq!(saved_hive_image(image.clone()), Ok(image.clone()));
+
+        write_u32(&mut file, 0x24, 0x120); // the root is a subkey list
+        assert_eq!(saved_hive_image(file), Err(SavedHiveError::Corrupt));
+        let mut damaged = image.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(saved_hive_image(damaged), Err(SavedHiveError::Corrupt));
+        assert_eq!(
+            saved_hive_image(image[..20].to_vec()),
+            Err(SavedHiveError::Corrupt)
+        );
+        assert_eq!(
+            saved_hive_image(b"regf".to_vec()),
+            Err(SavedHiveError::Corrupt)
+        );
+        for text in [&b""[..], b"re", b"[Version]\r\nSignature=\"$CHICAGO$\""] {
+            assert_eq!(
+                saved_hive_image(text.to_vec()),
+                Err(SavedHiveError::NotRegistryFile)
+            );
+        }
+    }
 
     fn write_u16(data: &mut [u8], offset: usize, value: u16) {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());

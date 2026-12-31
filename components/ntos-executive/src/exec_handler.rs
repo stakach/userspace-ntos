@@ -357,6 +357,8 @@ pub(crate) mod registry_durability;
 mod registry_value_mutation;
 #[path = "exec_registry_rename.rs"]
 mod registry_rename;
+#[path = "exec_registry_restore.rs"]
+mod registry_restore;
 #[path = "exec_registry_set_information.rs"]
 mod exec_registry_set_information;
 #[path = "exec_registry_set_value.rs"]
@@ -5656,7 +5658,9 @@ impl ExecNtHandler {
             return STATUS_PRIVILEGE_NOT_HELD;
         }
 
-        let file = match self.save_key_file_for(file_handle) {
+        const FILE_WRITE_DATA: u32 = 0x0000_0002;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        let file = match self.registry_file_for(file_handle, FILE_WRITE_DATA | GENERIC_WRITE) {
             Ok(file) => file,
             Err(status) => {
                 if status == nt_fs::STATUS_INVALID_DEVICE_REQUEST {
@@ -33106,6 +33110,7 @@ impl ExecNtHandler {
             NativeService::NtUnloadDriver => unsafe { self.nt_unload_driver(args[0]) },
             NativeService::NtDeleteKey => unsafe { self.nt_delete_key_admitted(args) },
             NativeService::NtRenameKey => unsafe { self.nt_rename_key(args) },
+            NativeService::NtRestoreKey => unsafe { self.nt_restore_key(args) },
             NativeService::NtSetInformationKey => unsafe { self.nt_set_information_key(args) },
             NativeService::NtDeleteValueKey => unsafe { self.nt_delete_value_key_admitted(args) },
             // NtEnumerateValueKey(KeyHandle[0], Index[1], InfoClass[2], KeyValueInfo[3], Length[4],
