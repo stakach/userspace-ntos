@@ -24,6 +24,7 @@ struct Disk {
     attached: Vec<u64>,
     closed: Vec<(u64, Vec<u64>)>,
     lost: Vec<i32>,
+    posted: Vec<DeferredWrite>,
     views: usize,
     most_views: usize,
     lazy: i32,
@@ -157,6 +158,10 @@ impl CacheHost for Host {
     }
     fn lost_write(&self, _: u64, status: i32) {
         self.disk().lost.push(status);
+    }
+    fn post(&self, write: DeferredWrite) {
+        self.assert_free();
+        self.disk().posted.push(write);
     }
     fn closed(&self, file: u64, events: Vec<u64>) {
         self.assert_free();
@@ -450,13 +455,13 @@ fn memory_stays_bounded_and_unwritten_data_is_never_dropped_for_it() {
 fn a_writer_is_held_back_until_data_is_written() {
     let cache = cache(vec![0; VIEW * 4], 4);
     assert!(
-        cache.can_write(VIEW_BYTES * 100, false),
+        cache.can_write(VIEW_BYTES * 100, false, false),
         "an empty cache takes any write"
     );
     write(&cache, 0, &[1]).unwrap();
     write(&cache, VIEW, &[1]).unwrap();
-    assert!(!cache.can_write(1, false));
-    assert!(cache.can_write(1, true));
+    assert!(!cache.can_write(1, false, false));
+    assert!(cache.can_write(1, true, false));
     assert_eq!(cache.host.disk().writes.len(), 2);
 }
 
@@ -939,4 +944,123 @@ fn unwritten_data_is_known_by_its_file() {
     assert!(!cache.has_unwritten(|file| file != FILE));
     cache.flush(STREAM, None).0.unwrap();
     assert!(!cache.has_unwritten(|_| true));
+}
+
+fn deferred(name: u64, bytes: usize) -> DeferredWrite {
+    DeferredWrite {
+        routine: 1,
+        contexts: [name, 0],
+        bytes: bytes as u64,
+    }
+}
+
+fn posted(cache: &DriverCache<Host>) -> Vec<u64> {
+    let posted = core::mem::take(&mut cache.host.disk().posted);
+    posted.iter().map(|write| write.contexts[0]).collect()
+}
+
+#[test]
+fn deferred_writes_are_called_in_order_when_they_fit() {
+    let cache = cache(contents(8 * VIEW), 8);
+    write(&cache, 0, &vec![1; 4 * VIEW]).unwrap();
+    cache.host.disk().fail_writes = true;
+    assert!(!cache.can_write(1, false, false));
+    cache.defer(deferred(1, 2 * VIEW - 1), false);
+    cache.defer(deferred(2, 2 * VIEW - 1), false);
+    cache.defer(deferred(3, 1), false);
+    // It was called and did not fit after all.
+    cache.defer(deferred(4, 1), true);
+    assert!(cache.host.disk().urgent);
+    assert!(cache.lazy_write());
+    assert_eq!(posted(&cache), []);
+    cache.host.disk().fail_writes = false;
+    // Four views may wait: one, two, and not two more.
+    assert!(cache.lazy_write(), "there are more to call");
+    assert_eq!(posted(&cache), [4, 1]);
+    // A new write does not overtake them.
+    assert!(!cache.can_write(1, false, false));
+    assert!(cache.can_write(1, false, true));
+    assert!(!cache.lazy_write());
+    assert_eq!(posted(&cache), [2, 3]);
+    assert!(cache.can_write(1, false, false));
+}
+
+#[test]
+fn a_deferred_write_of_any_size_is_called_when_nothing_waits() {
+    let cache = cache(contents(PAGE), 8);
+    cache.defer(deferred(1, 100 * VIEW), false);
+    cache.defer(deferred(2, 1), false);
+    assert!(cache.lazy_write());
+    assert_eq!(posted(&cache), [1]);
+    assert!(!cache.lazy_write());
+    assert_eq!(posted(&cache), [2]);
+}
+
+#[test]
+fn data_without_write_behind_waits_for_a_flush_or_the_close() {
+    let cache = cache(contents(PAGE), 8);
+    cache.set_attributes(
+        STREAM,
+        CacheAttributes {
+            no_write_behind: true,
+            ..Default::default()
+        },
+    );
+    write(&cache, 0, b"new").unwrap();
+    assert!(!cache.lazy_write());
+    assert_eq!(cache.host.disk().writes, []);
+    cache.flush(STREAM, None).0.unwrap();
+    write(&cache, 0, b"two").unwrap();
+    assert!(cache.close(STREAM, FILE, None, None));
+    cache.lazy_write();
+    assert_eq!(cache.host.disk().writes.len(), 2);
+    assert_eq!(cache.host.disk().closed.len(), 1);
+}
+
+#[test]
+fn without_read_ahead_only_the_wanted_pages_are_read() {
+    let file = contents(VIEW);
+    let cache = cache(file.clone(), 8);
+    cache.set_attributes(
+        STREAM,
+        CacheAttributes {
+            no_read_ahead: true,
+            ..Default::default()
+        },
+    );
+    assert!(read(&cache, 2 * PAGE + 9, PAGE) == file[2 * PAGE + 9..3 * PAGE + 9]);
+    let expected = [(2 * PAGE as u64, 2 * PAGE as u32)];
+    assert_eq!(cache.host.disk().reads, expected);
+}
+
+#[test]
+fn pages_read_ahead_need_no_wait_and_take_nobodys_place() {
+    let cache = cache(contents(10 * VIEW), 8);
+    assert_eq!(cache.prefetch(STREAM + 8, 0, 1), None);
+    let page = PAGE as u64;
+    assert_eq!(cache.prefetch(STREAM, page, VIEW as u64), Some(Ok(())));
+    let mut byte = 0;
+    let read = |at: u64, byte: &mut u8| unsafe { cache.read(STREAM, at, byte, 1, false) };
+    assert_eq!(read(page, &mut byte), Ok(Some(1)));
+    assert_eq!(read(VIEW as u64, &mut byte), Ok(Some(1)));
+    // More than the cache holds, and more than the file has.
+    assert_eq!(cache.prefetch(STREAM, 0, 99 * VIEW as u64), Some(Ok(())));
+    assert_eq!(read(page, &mut byte), Ok(Some(1)));
+    assert_eq!(read(7 * VIEW as u64, &mut byte), Ok(Some(1)));
+    assert_eq!(read(8 * VIEW as u64, &mut byte), Ok(None));
+    cache.purge(STREAM, None, false);
+    cache.host.disk().fail_reads = true;
+    assert_eq!(cache.prefetch(STREAM, 0, 1), Some(Err(FAILED)));
+}
+
+#[test]
+fn an_aborted_write_leaves_what_the_file_holds() {
+    let file = contents(3 * PAGE);
+    let cache = cache(file.clone(), 8);
+    write(&cache, 2 * PAGE, b"new").unwrap();
+    let pieces = cache.pieces_to_write(STREAM, 0, 2 * PAGE as u32).unwrap();
+    unsafe { pieces[0].data.write_bytes(0x5A, PAGE) };
+    cache.abort(STREAM, pieces);
+    assert!(read(&cache, 0, 2 * PAGE) == file[..2 * PAGE]);
+    assert_eq!(read(&cache, 2 * PAGE, 3), b"new");
 }
