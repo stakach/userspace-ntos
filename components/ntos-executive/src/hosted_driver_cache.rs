@@ -353,6 +353,20 @@ pub(super) unsafe extern "win64" fn raising_call_step(
             argument(5),
         )
         .map(u64::from),
+        Some(&"CcPinRead") => hosted_driver_cache_map::pin_read(
+            argument(0), argument(1), argument(2) as u32, argument(3) as u32, argument(4),
+            argument(5),
+        )
+        .map(u64::from),
+        Some(&"CcPinMappedData") => hosted_driver_cache_map::pin_mapped(
+            argument(1), argument(2) as u32, argument(3) as u32, argument(4),
+        )
+        .map(u64::from),
+        Some(&"CcPreparePinWrite") => hosted_driver_cache_map::prepare_pin_write(
+            argument(0), argument(1), argument(2) as u32, argument(3) as u8 != 0,
+            argument(4) as u32, argument(5), argument(6),
+        )
+        .map(u64::from),
         Some(&"CcMdlRead") => {
             mdl::read(argument(0), argument(1), argument(2) as u32, argument(3), argument(4))
                 .map(|()| 0)
@@ -484,10 +498,11 @@ unsafe extern "win64" fn purge_cache_section(
         let Ok(at) = offset_at(offset) else { return 0 };
         Some((at, u64::from(length)))
     };
-    for file in cache.purge(stream, range, uninitialize & 1 != 0) {
+    let purged = cache.purge(stream, range, uninitialize & 1 != 0);
+    for file in purged.files {
         write_unaligned((file + FILE_PRIVATE_CACHE_MAP) as *mut u64, 0);
     }
-    1
+    purged.complete.into()
 }
 
 /// `VOID CcSetFileSizes(PFILE_OBJECT, PCC_FILE_SIZES)`.

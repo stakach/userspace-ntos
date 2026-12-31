@@ -722,6 +722,9 @@ SehRaisingCall:
     RAISING_CALL FsRtlAllocatePoolWithTag
     RAISING_CALL FsRtlAddLargeMcbEntry
     RAISING_CALL FsRtlRemoveLargeMcbEntry
+    RAISING_CALL CcPinRead
+    RAISING_CALL CcPinMappedData
+    RAISING_CALL CcPreparePinWrite
 
     .section .rdata,"dr"
     .p2align 3

@@ -929,6 +929,10 @@ fn a_closed_file_stays_until_its_pins_are_given_back() {
 #[test]
 fn unwritten_data_is_known_by_its_file() {
     let cache = cache(contents(PAGE), 8);
+    assert_eq!(
+        (cache.file_of(STREAM), cache.file_of(STREAM + 8)),
+        (Some(FILE), None)
+    );
     assert!(!cache.has_unwritten(|_| true));
     write(&cache, 0, b"new").unwrap();
     assert!(cache.has_unwritten(|file| file == FILE));

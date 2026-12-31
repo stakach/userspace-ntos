@@ -756,6 +756,16 @@ impl<H: CacheHost> DriverCache<H> {
         .unwrap_or(Err(STATUS_INVALID_PARAMETER))
     }
 
+    /// The file object a cached stream is paged through.
+    pub fn file_of(&self, stream: u64) -> Option<u64> {
+        self.host.lock();
+        // SAFETY: the lock is held.
+        let known = unsafe { self.state() }.streams.get(&stream);
+        let file = known.map(|known| known.file);
+        self.host.unlock();
+        file
+    }
+
     /// `CcIsThereDirtyData`: whether a file that `of` picks has data to write.
     pub fn has_unwritten(&self, of: impl Fn(u64) -> bool) -> bool {
         self.host.lock();
