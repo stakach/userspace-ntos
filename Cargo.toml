@@ -71,6 +71,7 @@ members = [
     "crates/nt-fs",
     "crates/nt-boot-volume",
     "crates/nt-fsrtl",
+    "crates/nt-wow64",
     "crates/nt-rtl",
     "crates/nt-cache-manager",
     "crates/nt-memory-manager",

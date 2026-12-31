@@ -1,0 +1,267 @@
+//! The i386 `CONTEXT`.
+
+use core::mem::{offset_of, size_of};
+
+use crate::Plain;
+
+pub const CONTEXT_I386: u32 = 0x0001_0000;
+pub const CONTEXT_I386_CONTROL: u32 = CONTEXT_I386 | 0x01;
+pub const CONTEXT_I386_INTEGER: u32 = CONTEXT_I386 | 0x02;
+pub const CONTEXT_I386_SEGMENTS: u32 = CONTEXT_I386 | 0x04;
+pub const CONTEXT_I386_FLOATING_POINT: u32 = CONTEXT_I386 | 0x08;
+pub const CONTEXT_I386_DEBUG_REGISTERS: u32 = CONTEXT_I386 | 0x10;
+pub const CONTEXT_I386_EXTENDED_REGISTERS: u32 = CONTEXT_I386 | 0x20;
+pub const CONTEXT_I386_FULL: u32 =
+    CONTEXT_I386_CONTROL | CONTEXT_I386_INTEGER | CONTEXT_I386_SEGMENTS;
+
+/// The selectors of 32-bit user mode. `wow64cpu.dll` has them built in.
+pub const CODE_SELECTOR: u32 = 0x23;
+pub const DATA_SELECTOR: u32 = 0x2B;
+pub const TEB_SELECTOR: u32 = 0x53;
+
+const INITIAL_CONTROL_WORD: u16 = 0x027F;
+const INITIAL_MXCSR: u32 = 0x1F80;
+const EFLAGS_INTERRUPT: u32 = 0x0200;
+/// The I/O privilege level, which a new thread keeps from its creator's CONTEXT.
+const EFLAGS_IOPL: u32 = 0x3000;
+
+const FX_CONTROL_WORD: usize = 0;
+const FX_STATUS_WORD: usize = 2;
+const FX_TAG_WORD: usize = 4;
+const FX_OPCODE: usize = 6;
+const FX_INSTRUCTION_POINTER: usize = 8;
+const FX_CODE_SELECTOR: usize = 12;
+const FX_DATA_POINTER: usize = 16;
+const FX_DATA_SELECTOR: usize = 20;
+const FX_MXCSR: usize = 24;
+const FX_REGISTERS: usize = 32;
+const FX_REGISTER_STRIDE: usize = 16;
+const X87_REGISTER_BYTES: usize = 10;
+
+/// `FLOATING_SAVE_AREA`: the x87 state in `FNSAVE` form.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FloatingSaveArea {
+    pub control_word: u32,
+    pub status_word: u32,
+    pub tag_word: u32,
+    pub error_offset: u32,
+    pub error_selector: u32,
+    pub data_offset: u32,
+    pub data_selector: u32,
+    pub register_area: [u8; 80],
+    pub cr0_npx_state: u32,
+}
+
+/// The i386 `CONTEXT`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct I386Context {
+    pub context_flags: u32,
+    /// `Dr0`–`Dr3`, `Dr6`, `Dr7`.
+    pub debug_registers: [u32; 6],
+    pub float_save: FloatingSaveArea,
+    pub seg_gs: u32,
+    pub seg_fs: u32,
+    pub seg_es: u32,
+    pub seg_ds: u32,
+    pub edi: u32,
+    pub esi: u32,
+    pub ebx: u32,
+    pub edx: u32,
+    pub ecx: u32,
+    pub eax: u32,
+    pub ebp: u32,
+    pub eip: u32,
+    pub seg_cs: u32,
+    pub eflags: u32,
+    pub esp: u32,
+    pub seg_ss: u32,
+    /// The x87 and SSE state in `FXSAVE` form.
+    pub extended_registers: [u8; 512],
+}
+
+const _: () = assert!(size_of::<FloatingSaveArea>() == 0x70);
+const _: () = assert!(offset_of!(I386Context, debug_registers) == 0x04);
+const _: () = assert!(offset_of!(I386Context, float_save) == 0x1C);
+const _: () = assert!(offset_of!(I386Context, seg_gs) == 0x8C);
+const _: () = assert!(offset_of!(I386Context, edi) == 0x9C);
+const _: () = assert!(offset_of!(I386Context, eax) == 0xB0);
+const _: () = assert!(offset_of!(I386Context, eip) == 0xB8);
+const _: () = assert!(offset_of!(I386Context, seg_ss) == 0xC8);
+const _: () = assert!(offset_of!(I386Context, extended_registers) == 0xCC);
+const _: () = assert!(size_of::<I386Context>() == 0x2CC);
+
+// SAFETY: `repr(C)`, u32 fields and byte arrays whose sizes are multiples of 4: no padding.
+unsafe impl Plain for I386Context {}
+
+impl I386Context {
+    /// The context of a process's first 32-bit thread: `Eax` and `Eip` hold the image's entry
+    /// point and `Ebx` the PEB, as the 32-bit `LdrInitializeThunk` expects.
+    pub fn process_start(entry: u32, peb: u32, stack_base: u32) -> Self {
+        Self {
+            eip: entry,
+            eax: entry,
+            ebx: peb,
+            esp: stack_base,
+            ..Self::zeroed()
+        }
+        .thread_start()
+    }
+
+    /// The context a new thread gets for the one its creator supplied: flat segments, a clean
+    /// floating-point state and no privileged flags.
+    pub fn thread_start(mut self) -> Self {
+        self.context_flags =
+            CONTEXT_I386_FULL | CONTEXT_I386_FLOATING_POINT | CONTEXT_I386_EXTENDED_REGISTERS;
+        self.debug_registers = [0; 6];
+        self.seg_cs = CODE_SELECTOR;
+        self.seg_ds = DATA_SELECTOR;
+        self.seg_es = DATA_SELECTOR;
+        self.seg_ss = DATA_SELECTOR;
+        self.seg_gs = DATA_SELECTOR;
+        self.seg_fs = TEB_SELECTOR;
+        self.eflags = (self.eflags & EFLAGS_IOPL) | EFLAGS_INTERRUPT;
+        self.extended_registers = [0; 512];
+        put_u16(
+            &mut self.extended_registers,
+            FX_CONTROL_WORD,
+            INITIAL_CONTROL_WORD,
+        );
+        put_u32(&mut self.extended_registers, FX_MXCSR, INITIAL_MXCSR);
+        self.float_save = float_save_of(&self.extended_registers);
+        self
+    }
+
+    /// Copy the register groups that `flags` names from `source`.
+    ///
+    /// The two floating-point groups describe one state. Setting either changes both forms, so a
+    /// later reader of the other form sees it.
+    pub fn copy_groups(&mut self, source: &Self, flags: u32) {
+        let wants = |group: u32| flags & group == group;
+        if wants(CONTEXT_I386_CONTROL) {
+            self.ebp = source.ebp;
+            self.eip = source.eip;
+            self.esp = source.esp;
+            self.seg_cs = source.seg_cs;
+            self.seg_ss = source.seg_ss;
+            self.eflags = source.eflags;
+        }
+        if wants(CONTEXT_I386_INTEGER) {
+            self.edi = source.edi;
+            self.esi = source.esi;
+            self.ebx = source.ebx;
+            self.edx = source.edx;
+            self.ecx = source.ecx;
+            self.eax = source.eax;
+        }
+        if wants(CONTEXT_I386_SEGMENTS) {
+            self.seg_gs = source.seg_gs;
+            self.seg_fs = source.seg_fs;
+            self.seg_es = source.seg_es;
+            self.seg_ds = source.seg_ds;
+        }
+        if wants(CONTEXT_I386_DEBUG_REGISTERS) {
+            self.debug_registers = source.debug_registers;
+        }
+        if wants(CONTEXT_I386_EXTENDED_REGISTERS) {
+            self.extended_registers = source.extended_registers;
+            self.float_save = float_save_of(&self.extended_registers);
+        } else if wants(CONTEXT_I386_FLOATING_POINT) {
+            self.float_save = source.float_save;
+            store_float_save(&mut self.extended_registers, &self.float_save);
+        }
+    }
+}
+
+/// The `FNSAVE` form of the x87 part of an `FXSAVE` image.
+pub fn float_save_of(fx: &[u8; 512]) -> FloatingSaveArea {
+    let status = get_u16(fx, FX_STATUS_WORD);
+    let mut register_area = [0; 80];
+    for (index, register) in register_area
+        .as_chunks_mut::<X87_REGISTER_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let start = FX_REGISTERS + index * FX_REGISTER_STRIDE;
+        register.copy_from_slice(&fx[start..start + X87_REGISTER_BYTES]);
+    }
+    FloatingSaveArea {
+        // FNSAVE stores the words with their upper halves set.
+        control_word: 0xFFFF_0000 | u32::from(get_u16(fx, FX_CONTROL_WORD)),
+        status_word: 0xFFFF_0000 | u32::from(status),
+        tag_word: 0xFFFF_0000 | u32::from(full_tag_word(fx[FX_TAG_WORD], status, &register_area)),
+        error_offset: get_u32(fx, FX_INSTRUCTION_POINTER),
+        error_selector: u32::from(get_u16(fx, FX_CODE_SELECTOR))
+            | u32::from(get_u16(fx, FX_OPCODE)) << 16,
+        data_offset: get_u32(fx, FX_DATA_POINTER),
+        data_selector: 0xFFFF_0000 | u32::from(get_u16(fx, FX_DATA_SELECTOR)),
+        register_area,
+        cr0_npx_state: 0,
+    }
+}
+
+/// Replace the x87 part of an `FXSAVE` image. The SSE state and `MXCSR` stay.
+pub fn store_float_save(fx: &mut [u8; 512], save: &FloatingSaveArea) {
+    put_u16(fx, FX_CONTROL_WORD, save.control_word as u16);
+    put_u16(fx, FX_STATUS_WORD, save.status_word as u16);
+    // One bit per register instead of two; both tag words are in physical register order.
+    fx[FX_TAG_WORD] = (0..8)
+        .filter(|register| save.tag_word >> (register * 2) & 3 != 3)
+        .fold(0, |tags, register| tags | 1 << register);
+    put_u16(fx, FX_OPCODE, (save.error_selector >> 16) as u16 & 0x07FF);
+    put_u32(fx, FX_INSTRUCTION_POINTER, save.error_offset);
+    put_u16(fx, FX_CODE_SELECTOR, save.error_selector as u16);
+    put_u32(fx, FX_DATA_POINTER, save.data_offset);
+    put_u16(fx, FX_DATA_SELECTOR, save.data_selector as u16);
+    for (index, register) in save
+        .register_area
+        .as_chunks::<X87_REGISTER_BYTES>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let start = FX_REGISTERS + index * FX_REGISTER_STRIDE;
+        fx[start..start + X87_REGISTER_BYTES].copy_from_slice(register);
+    }
+}
+
+/// Classify the registers an `FXSAVE` tag byte marks in use: valid 0, zero 1, special 2, empty 3.
+/// The tags are in physical order and the registers in stack order, from the top in `status`.
+fn full_tag_word(in_use: u8, status: u16, registers: &[u8; 80]) -> u16 {
+    let top = usize::from(status >> 11 & 7);
+    (0..8usize).fold(0, |tags, physical| {
+        let tag = if in_use & 1 << physical == 0 {
+            3
+        } else {
+            let start = (physical + 8 - top) % 8 * X87_REGISTER_BYTES;
+            let register = &registers[start..start + X87_REGISTER_BYTES];
+            let exponent = u16::from_le_bytes([register[8], register[9]]) & 0x7FFF;
+            let integer_bit = register[7] & 0x80 != 0;
+            match exponent {
+                0 if register[..8] == [0; 8] => 1,
+                0 | 0x7FFF => 2,
+                _ if integer_bit => 0,
+                _ => 2,
+            }
+        };
+        tags | tag << (physical * 2)
+    })
+}
+
+fn get_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn get_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from(get_u16(bytes, offset)) | u32::from(get_u16(bytes, offset + 2)) << 16
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
