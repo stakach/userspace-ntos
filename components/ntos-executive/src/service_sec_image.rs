@@ -20236,6 +20236,12 @@ unsafe fn pending_file_io_redrive_pass(
                     finished.route.hosted_file_id().unwrap_or(0), None,
                     terminal_status as u32, create.handle_value,
                 );
+                if (terminal_status as i32) < 0 {
+                    crate::create_refusal_trace::report(
+                        finished.pi as usize, finished.route.hosted_file_id().unwrap_or(0),
+                        finished.major, terminal_status as u32,
+                    );
+                }
                 if create.handle_value == 0 {
                     nt_handler.release_unpublished_hosted_create(finished);
                 }

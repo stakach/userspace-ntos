@@ -73,6 +73,7 @@ fn a_drivers_open_follows_its_own_name_to_the_new_volume() {
 
 const SUPPORT: &str = r##"
 mod nt_io_manager { pub mod create_remount { POLICY } }
+mod create_refusal_trace { pub fn report(_: usize, _: u64, _: u8, _: u32) {} }
 mod nt_fs { pub const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xc000_0010; }
 mod driver_launch {
     pub fn cancel_hosted_file_lifecycle_reservation(_: u64) -> bool { true }
@@ -91,7 +92,7 @@ pub struct HostedCreatePublication {
     pub status: u32, pub information: u64, pub handle: u64, pub wake_server_fid: u64,
 }
 #[derive(Default)]
-pub struct Handler { published: Vec<u64>, released: Vec<u64> }
+pub struct Handler { pi: usize, published: Vec<u64>, released: Vec<u64> }
 impl Handler {
     unsafe fn publish_registered_create(
         &mut self, _: u8, file: u64, _: u64, reservation: Reservation, _: u32, _: u64,
