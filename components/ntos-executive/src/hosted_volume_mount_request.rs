@@ -85,6 +85,8 @@ unsafe fn mount(file_system: u64, volume: u64) -> (i32, u64) {
     }
     let status = send(file_system, IRP_MN_MOUNT_VOLUME, Some((vpb, volume)), 0);
     let mounted = if status >= 0 {
+        // The file system may have put another block into the device.
+        let vpb = read_unaligned((volume + DEVICE_VPB) as *const u64);
         *((vpb + VPB_FLAGS) as *mut u16) |= VPB_MOUNTED;
         *((vpb + VPB_REFERENCE_COUNT) as *mut u32) += 1;
         read_unaligned((vpb + VPB_MOUNTED_DEVICE) as *const u64)

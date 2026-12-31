@@ -1034,6 +1034,27 @@ fn projection_protector(
     }).then_some(b"video-pin")
 }
 
+/// The block in `DEVICE_OBJECT.Vpb` is the device's. A file system that gives up a volume puts its
+/// spare block there and owns the first one from then on (`FatSwapVpb`, `CdSwapVpb`).
+/// The caller holds the pool lock.
+unsafe fn follow_replaced_vpb_unlocked(inst: DriverInstance, domain: HostedDomainIdentity, index: usize) {
+    const DEVICE_VPB: u64 = 0x38;
+    let row = &rows()[index];
+    let Some(owned) = row.owned_vpb else { return };
+    let device = inst.exec_pool_va + (row.allocation.component_address - FSD_POOL_VADDR);
+    let current = read_unaligned((device + DEVICE_VPB) as *const u64);
+    if current == 0 || current == owned.component_address
+        || projection_protects_address(inst, domain, current, None)
+    {
+        return;
+    }
+    if let Ok(vpb) = allocation(inst, current) {
+        if vpb.capacity >= nt_io_manager::WDM_X64_VPB_SIZE as u64 {
+            rows()[index].owned_vpb = Some(vpb);
+        }
+    }
+}
+
 fn create_name_row(
     inst: DriverInstance,
     domain: HostedDomainIdentity,
@@ -1073,6 +1094,17 @@ pub(super) fn source_create_name_free_admission(
     let guard = lock();
     let domain = validate_arena(inst)?;
     let selected = owner.and_then(|owner| create_name_row(inst, domain, owner, address));
+    if let Some(index) = rows().iter().position(|row| {
+        same_pool(row.instance, inst) && !row.retirement_pending
+            && row.owned_vpb.is_some_and(|vpb| vpb.component_address == address)
+    }) {
+        // SAFETY: the pool lock is held for the look at the device and its new block.
+        unsafe {
+            let _pool = hosted_instance_pool_lock(inst.exec_pool_va)
+                .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+            follow_replaced_vpb_unlocked(inst, domain, index);
+        }
+    }
     if let Some(protector) = projection_protector(inst, domain, address, selected) {
         trace_pool_free_refusal(address, protector);
         return Err(nt_status::NtStatus::DEVICE_BUSY);
@@ -1818,6 +1850,7 @@ pub(super) unsafe fn admit_retirement_checked<T>(
     if rows()[index].accepted != registration {
         return Err(nt_status::NtStatus::INVALID_HANDLE);
     }
+    follow_replaced_vpb_unlocked(inst, domain, index);
     let checked = check(&RetirementPreflight {
         domain,
         accepted_driver_object: rows()[index].accepted_driver_object,
