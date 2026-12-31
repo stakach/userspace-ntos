@@ -602,6 +602,10 @@ impl<S: FileForwardSource> Work<S> {
         if self.terminal.is_none() {
             return false;
         }
+        // The source's memory is written under its pool lock: wait until no thread holds it.
+        if !self.source_published && !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) {
+            return false;
+        }
         if !self.source_published {
             self.publish_source();
         }
@@ -691,6 +695,9 @@ impl<S: FileForwardSource> Work<S> {
         let disposition = if status as u32 == STATUS_PENDING || finished_early {
             HostedForwardDispatchReply::Pending
         } else {
+            if self.terminal.is_some() && !hosted_instance_pool_quiescent(self.source_instance.exec_pool_va) {
+                return false;
+            }
             if !self.origin.release_prepared() {
                 return false;
             }
