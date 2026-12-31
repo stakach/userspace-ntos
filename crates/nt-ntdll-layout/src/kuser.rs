@@ -49,6 +49,15 @@ pub unsafe fn mapped_processor_feature_present(page: *const u8, feature: u32) ->
     unsafe { core::ptr::read_volatile(page.add(PROCESSOR_FEATURES + feature as usize)) != 0 }
 }
 
+/// Whether the shared data names a server: any `NT_PRODUCT_TYPE` but `NtProductWinNt`.
+///
+/// # Safety
+/// `page` must point to one readable, aligned `KUSER_SHARED_DATA` page.
+pub unsafe fn mapped_product_is_server(page: *const u8) -> bool {
+    const NT_PRODUCT_WIN_NT: u32 = 1;
+    unsafe { core::ptr::read_volatile(page.add(NT_PRODUCT_TYPE).cast::<u32>()) != NT_PRODUCT_WIN_NT }
+}
+
 /// `KUSER_SHARED_DATA.TimeZoneBias`: system time minus local time, in 100 ns.
 ///
 /// # Safety
@@ -432,6 +441,17 @@ mod tests {
         assert_eq!(read_u32(&page.0, TIME_ZONE_BIAS + 4), 0xffff_fff7);
         assert_eq!(read_u32(&page.0, TIME_ZONE_BIAS + 8), 0xffff_fff7);
         assert_eq!(read_u32(&page.0, TIME_ZONE_ID), 2);
+    }
+
+    #[test]
+    fn every_product_but_the_workstation_is_a_server() {
+        #[repr(align(8))]
+        struct AlignedPage([u8; PAGE_SIZE]);
+        let mut page = AlignedPage([0u8; PAGE_SIZE]);
+        for (product, server) in [(1, false), (2, true), (3, true)] {
+            put_u32(&mut page.0, NT_PRODUCT_TYPE, product);
+            assert_eq!(unsafe { mapped_product_is_server(page.0.as_ptr()) }, server);
+        }
     }
 
     #[test]

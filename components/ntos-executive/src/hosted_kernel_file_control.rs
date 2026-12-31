@@ -1,4 +1,4 @@
-//! Hosted ZwFsControlFile and typed File/Thread waits over canonical retained objects.
+//! Hosted ZwFsControlFile, ZwDeviceIoControlFile and typed File/Thread waits over canonical retained objects.
 
 use nt_hosted_runtime::CompletionStep;
 use super::*;
@@ -13,6 +13,10 @@ const STATUS_CANCELLED_LOCAL: u32 = 0xc000_0120;
 const STATUS_TIMEOUT_LOCAL: u32 = 0x0000_0102;
 const STATUS_NOT_SUPPORTED_LOCAL: u32 = 0xc000_00bb;
 const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+
+/// What the fourth word of a request says it is.
+const FILE_SYSTEM_REQUEST: u64 = 0;
+const DEVICE_REQUEST: u64 = 1;
 
 const CODE_OFF: u64 = 0;
 const INPUT_LEN_OFF: u64 = 4;
@@ -35,6 +39,7 @@ struct FileWork {
     channel: crate::spawn_hosts::PumpChannel,
     component_packet: u64,
     packet_length: u64,
+    major: u8,
     control_code: u32,
     input: Vec<u8>,
     output: Vec<u8>,
@@ -122,9 +127,15 @@ pub(crate) unsafe fn submit(
     component_packet: u64,
     packet_length: u64,
     handle: u64,
+    request: u64,
     active_reply_cap: u64,
 ) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
+    let major = match request {
+        FILE_SYSTEM_REQUEST => major::IRP_MJ_FILE_SYSTEM_CONTROL,
+        DEVICE_REQUEST => major::IRP_MJ_DEVICE_CONTROL,
+        _ => return Some(STATUS_INVALID_PARAMETER),
+    };
     let (_instance_index, instance) = match instance_for_pump_channel(channel, active_reply_cap) {
         Some(instance) => instance,
         None => return Some(STATUS_ACCESS_DENIED),
@@ -191,7 +202,7 @@ pub(crate) unsafe fn submit(
             endpoint: channel.fault_ep, vspace: channel.pml4, shared: channel.shared_va,
         },
         channel: *channel,
-        component_packet, packet_length, control_code: code, input, output,
+        component_packet, packet_length, major, control_code: code, input, output,
         entered: false, pending_irp: None, terminal: None, copied: 0,
         cancelled_after_entry: false, reply_entered: false,
         #[cfg(feature = "mup-provider-kernel-only")]
@@ -325,7 +336,7 @@ impl FileWork {
                     .expect("live hosted FSCTL File signal");
                 self.entered = true;
                 match dispatch_hosted_file_irp_result_exact(
-                    self.file.file_id(), major::IRP_MJ_FILE_SYSTEM_CONTROL as u64,
+                    self.file.file_id(), self.major as u64,
                     self.control_code as u64, self.caller, &self.input, &mut self.output, 0,
                 ) {
                     Ok((_, _, Some(irp), _)) => self.pending_irp = Some(irp),
@@ -349,7 +360,7 @@ impl FileWork {
             let Some(completion) = completed_irp_exact(irp.raw()) else { return false; };
             if completion.file_id != self.file.file_id()
                 || completion.requestor_tid != u64::from(self.caller.original_thread().thread_id())
-                || completion.major != major::IRP_MJ_FILE_SYSTEM_CONTROL
+                || completion.major != self.major
             {
                 panic!("hosted FSCTL terminal identity mismatch");
             }
@@ -452,6 +463,45 @@ pub(super) extern "win64" fn s_zw_fs_control_file(
     output_buffer: u64,
     output_length: u32,
 ) -> i32 {
+    control_file(FILE_SYSTEM_REQUEST, file_handle, event, apc_routine, apc_context,
+        io_status_block, control_code, input_buffer, input_length, output_buffer, output_length)
+}
+
+pub(super) extern "win64" fn s_zw_device_io_control_file(
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_block: u64,
+    control_code: u32,
+    input_buffer: u64,
+    input_length: u32,
+    output_buffer: u64,
+    output_length: u32,
+) -> i32 {
+    if output_length != 0
+        && nt_io_abi::ioctl::method(control_code) == nt_io_abi::ioctl::METHOD_IN_DIRECT
+    {
+        // The device would read the output buffer, and only the input is sent.
+        return STATUS_NOT_SUPPORTED_LOCAL as i32;
+    }
+    control_file(DEVICE_REQUEST, file_handle, event, apc_routine, apc_context,
+        io_status_block, control_code, input_buffer, input_length, output_buffer, output_length)
+}
+
+fn control_file(
+    request: u64,
+    file_handle: u64,
+    event: u64,
+    apc_routine: u64,
+    apc_context: u64,
+    io_status_block: u64,
+    control_code: u32,
+    input_buffer: u64,
+    input_length: u32,
+    output_buffer: u64,
+    output_length: u32,
+) -> i32 {
     if io_status_block == 0 || event != 0 || apc_routine != 0 || apc_context != 0 {
         return STATUS_NOT_SUPPORTED_LOCAL as i32;
     }
@@ -480,7 +530,7 @@ pub(super) extern "win64" fn s_zw_fs_control_file(
     }
     let (label, status, _, _, _) = unsafe { call_on4(
         (FSD_SERVICE_ZW_FS_CONTROL_FILE_LABEL << 12) | 4,
-        packet, total as u64, file_handle, 0,
+        packet, total as u64, file_handle, request,
     ) };
     let final_status = if label == 0 {
         let complete = unsafe { read_unaligned((packet + COMPLETED_OFF) as *const u32) };

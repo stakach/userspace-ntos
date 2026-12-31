@@ -18,6 +18,8 @@ const VPB_REFERENCE_COUNT: u64 = 0x1C;
 const STATUS_VOLUME_DISMOUNTED: i32 = 0xC000_026E_u32 as i32;
 
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
+    reg.bind("IoGetAttachedDevice", attached as *const () as usize as u64);
+    reg.bind("IoAttachDeviceByPointer", attach_by_pointer as *const () as usize as u64);
     reg.bind("IoGetLowerDeviceObject", lower as *const () as usize as u64);
     reg.bind("IoGetDeviceAttachmentBaseRef", base as *const () as usize as u64);
     reg.bind("IoGetBaseFileSystemDeviceObject", base_file_system as *const () as usize as u64);
@@ -74,6 +76,24 @@ fn find(device: u64, position: HostedStackPosition) -> (u64, u64) {
 /// `PDEVICE_OBJECT IoGetAttachedDeviceReference(PDEVICE_OBJECT)`.
 pub(super) extern "win64" fn s_io_get_attached_device_reference(device: u64) -> u64 {
     reference(device, HostedStackPosition::Top)
+}
+
+/// `PDEVICE_OBJECT IoGetAttachedDevice(PDEVICE_OBJECT)`: takes no reference. The caller keeps the
+/// stack as it is, for one by holding a volume mounted.
+extern "win64" fn attached(device: u64) -> u64 {
+    let top = reference(device, HostedStackPosition::Top);
+    if top != 0 {
+        s_obf_dereference_object(top);
+    }
+    top
+}
+
+/// `NTSTATUS IoAttachDeviceByPointer(PDEVICE_OBJECT SourceDevice, PDEVICE_OBJECT TargetDevice)`.
+extern "win64" fn attach_by_pointer(source: u64, target: u64) -> i32 {
+    match s_io_attach_device_to_device_stack(source, target) {
+        0 => nt_status::NtStatus::NO_SUCH_DEVICE.raw(),
+        _ => STATUS_SUCCESS,
+    }
 }
 
 /// `PDEVICE_OBJECT IoGetLowerDeviceObject(PDEVICE_OBJECT)`.

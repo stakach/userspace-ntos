@@ -37,6 +37,7 @@ mod provider_bugcheck {
 }
 
 thread_local! {
+    pub static THREAD: Cell<u64> = const { Cell::new(1) };
     pub static BLOCKS: Cell<i64> = const { Cell::new(0) };
     pub static MEMORY: Cell<bool> = const { Cell::new(true) };
     pub static POSTED: RefCell<Vec<(u64, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
@@ -55,6 +56,7 @@ unsafe fn call_hosted_pe(routine: u64, arguments: &[u64]) -> u64 {
     POSTED.with_borrow_mut(|posted| posted.push((routine, arguments.to_vec())));
     0
 }
+pub fn hosted_thread_correlation() -> u64 { THREAD.get() }
 fn pool_free(_: u64) { BLOCKS.set(BLOCKS.get() - 1); }
 
 pub struct Host;
@@ -196,6 +198,7 @@ const CASES: &str = r##"
 fn module_post(_: DeferredWrite) {}
 
 const WAIT: u32 = 1;
+const EXCLUSIVE: u32 = 2;
 const PAGE: u64 = 0x1000;
 const VPB: u64 = 0x7000;
 
@@ -322,14 +325,49 @@ fn a_pin_that_cannot_be_honoured_is_refused_and_holds_nothing() { unsafe {
     let mut out = [0u64; 2];
     let (bcb, buffer) = (out.as_mut_ptr() as u64, out.as_mut_ptr().add(1) as u64);
     assert_eq!(module::pin_read(file, at(&0), 32, 0, bcb, buffer), Ok(false));
-    for flags in [WAIT | 2, WAIT | 4, WAIT | 8, WAIT | 0x20] {
+    for flags in [WAIT | 4, WAIT | 8, WAIT | 0x20] {
         assert_eq!(module::pin_read(file, at(&0), 32, flags, bcb, buffer), Err(STATUS_NOT_IMPLEMENTED));
     }
     MEMORY.set(false);
     assert_eq!(module::pin_read(file, at(&0), 32, WAIT, bcb, buffer), Err(STATUS_INSUFFICIENT_RESOURCES));
     MEMORY.set(true);
     assert_eq!(out, [0, 0]);
+    // Another thread can have the bytes for itself.
+    THREAD.set(2);
+    assert_eq!(module::pin_read(file, at(&0), 32, WAIT | EXCLUSIVE, bcb, buffer), Ok(true));
+    module::unpin(out[0]);
     assert!(hosted_driver_cache::existing().unwrap().purge(0x5000, None, false).complete);
+} }
+
+/// ext2fs.sys saves an inode under an exclusive pin.
+#[test]
+fn an_exclusive_pin_waits_for_the_pins_of_others() { unsafe {
+    let file = open();
+    let mut out = [0u64; 2];
+    let (bcb, buffer) = (out.as_mut_ptr() as u64, out.as_mut_ptr().add(1) as u64);
+    let (shared, _) = pin(file, 0, 32);
+    let blocks = BLOCKS.get();
+    THREAD.set(2);
+    assert_eq!(module::pin_read(file, at(&0), 32, EXCLUSIVE, bcb, buffer), Ok(false));
+    assert_eq!((BLOCKS.get(), out), (blocks, [0, 0]));
+    // Its owner may be named, and gives it back from any thread.
+    module::set_owner(shared, 2);
+    assert_eq!(module::prepare_pin_write(file, at(&0), 32, false, WAIT | EXCLUSIVE, bcb, buffer), Ok(true));
+    THREAD.set(1);
+    module::unpin_for_thread(shared, 2);
+    let mut other = [0u64; 2];
+    let (bcb, buffer) = (other.as_mut_ptr() as u64, other.as_mut_ptr().add(1) as u64);
+    assert_eq!(module::pin_read(file, at(&0), 32, 0, bcb, buffer), Ok(false));
+    // Data that is only looked at is not kept away, but changing it is.
+    assert_eq!(module::map(file, at(&0), 32, WAIT, bcb, buffer), Ok(true));
+    assert_eq!(module::pin_mapped(at(&0), 32, 0, bcb), Ok(false));
+    module::unpin(out[0]);
+    assert_eq!(module::pin_mapped(at(&0), 32, 0, bcb), Ok(true));
+    assert_eq!(module::pin_mapped(at(&0), 32, 0, bcb), Ok(true));
+    module::unpin(other[0]);
+    THREAD.set(3);
+    assert_eq!(module::pin_read(file, at(&0), 32, EXCLUSIVE, bcb, buffer), Ok(true));
+    module::unpin(other[0]);
 } }
 
 #[test]

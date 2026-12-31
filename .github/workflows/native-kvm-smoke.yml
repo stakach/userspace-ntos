@@ -42,7 +42,7 @@ on:
         description: Select the desktop command, processor route, FileBasic, class output, or loopback ping proof
         type: choice
         default: desktop
-        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, fat-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
+        options: [desktop, processor-route, filebasic, class-output, loopback-ping, gateway-ping, second-card, tcp-exchange, ntfs-volume, exfat-volume, fat-volume, ext2-volume, disc-volume, disc-change, firewall, driver-start, programs, restart, power-off]
       second_card:
         description: The network card that the second-card profile adds
         type: choice
@@ -242,7 +242,7 @@ jobs:
           sudo install -d -m 0755 -o _apt -g root "$archive_dir"
           sudo apt-get update
           # The headless QMP/PPM runner does not need QEMU's GUI and multimedia recommends.
-          sudo apt-get -o Dir::Cache::archives="$archive_dir" -o APT::Keep-Downloaded-Packages=true install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools ntfs-3g exfatprogs xorriso tesseract-ocr tesseract-ocr-eng
+          sudo apt-get -o Dir::Cache::archives="$archive_dir" -o APT::Keep-Downloaded-Packages=true install -y --no-install-recommends build-essential clang curl libarchive-tools ovmf qemu-system-x86 7zip mtools dosfstools ntfs-3g exfatprogs e2fsprogs xorriso tesseract-ocr tesseract-ocr-eng
           # Only complete package archives belong in the cross-run cache.
           sudo rm -rf -- "$archive_dir/partial"
           sudo rm -f -- "$archive_dir/lock"
@@ -469,7 +469,7 @@ jobs:
               ntfs-volume|disc-volume) interact_args=(--interact scripts/kvm_ntfs_volume_interaction_steps.json) ;;
               disc-change) interact_args=(--interact scripts/kvm_disc_change_interaction_steps.json) ;;
               firewall) interact_args=(--interact scripts/kvm_firewall_interaction_steps.json) ;;
-              exfat-volume|fat-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
+              exfat-volume|fat-volume|ext2-volume) interact_args=(--interact scripts/kvm_exfat_volume_interaction_steps.json) ;;
               driver-start) interact_args=(--interact scripts/kvm_driver_start_interaction_steps.json) ;;
               programs) interact_args=(--interact scripts/kvm_programs_interaction_steps.json) ;;
               restart) interact_args=(--interact scripts/kvm_restart_interaction_steps.json) ;;
@@ -479,7 +479,7 @@ jobs:
           fi
           data_disk_args=()
           case "$INTERACTION_PROFILE" in
-            ntfs-volume|exfat-volume|fat-volume)
+            ntfs-volume|exfat-volume|fat-volume|ext2-volume)
               python3 scripts/ci_kvm_data_disk.py --file-system "${INTERACTION_PROFILE%-volume}" native-kvm-data-disk.img
               data_disk_args=(--data-disk native-kvm-data-disk.img)
               ;;
@@ -570,7 +570,7 @@ jobs:
             exit "$boot_status"
           fi
           case "$INTERACTION_PROFILE" in
-            exfat-volume|fat-volume)
+            exfat-volume|fat-volume|ext2-volume)
               python3 scripts/ci_kvm_data_disk.py --file-system "${INTERACTION_PROFILE%-volume}" --check-written native-kvm-data-disk.img
               ;;
           esac

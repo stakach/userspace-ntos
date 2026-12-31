@@ -64,8 +64,8 @@ class FatProfileTests(unittest.TestCase):
                     / ".github/workflows/native-kvm-smoke.yml").read_text()
         options = re.search(r"options: \[(desktop,[^\]]*)\]", workflow)[1].split(", ")
         self.assertIn("fat-volume", options)
-        self.assertIn("ntfs-volume|exfat-volume|fat-volume)", workflow)
-        self.assertIn("exfat-volume|fat-volume) interact_args=", workflow)
+        self.assertIn("ntfs-volume|exfat-volume|fat-volume|", workflow)
+        self.assertIn("exfat-volume|fat-volume|", workflow)
         for tools in ("dosfstools", "mtools"):
             self.assertIn(tools, workflow)
         self.assertGreater(workflow.index("--check-written native-kvm-data-disk.img"),
