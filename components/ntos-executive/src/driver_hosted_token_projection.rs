@@ -424,6 +424,33 @@ pub(super) unsafe fn query(
     })
 }
 
+/// The projection that `inst` already has of a token of its own CREATE.
+pub(super) fn bound_for_create(
+    inst: DriverInstance,
+    ticket: SourceCreateSecurityTicket,
+    key: SourceCreateSecurityKey,
+    role: SubjectTokenRole,
+) -> Option<u64> {
+    unsafe { &*core::ptr::addr_of!(ROWS) }
+        .iter()
+        .find(|row| {
+            row.source_ticket == ticket
+                && row.source_key == key
+                && row.role == role
+                && row.projection.is_some()
+                && !row.retiring
+                && provider_matches(row, inst)
+        })
+        .map(|row| row.address)
+}
+
+/// Whether `address` is a CREATE's token. It ends with the CREATE, not with a dereference.
+pub(super) fn holds_for_create(inst: DriverInstance, address: u64) -> bool {
+    unsafe { &*core::ptr::addr_of!(ROWS) }
+        .iter()
+        .any(|row| row.address == address && row.projection.is_some() && provider_matches(row, inst))
+}
+
 pub(super) unsafe fn next_bound_for_source(
     source_inst: DriverInstance,
     ticket: SourceCreateSecurityTicket,

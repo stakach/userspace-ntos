@@ -603,12 +603,14 @@ unsafe fn decide(
     subject_context: u64,
     request: &DriverSecurityRequest<'_>,
 ) -> Result<(u32, Vec<u8>), i32> {
-    let source = hosted_source_create_security::lookup_subject_context(provider, subject_context);
-    // A forwarded CREATE names token projections instead of a CREATE of this driver's own.
-    let projected = match source {
+    // A driver may put another token into the context of its CREATE. Root's record of the subject
+    // counts only while the context names no token.
+    let projected = hosted_source_create_security::read_subject_context(provider, subject_context)
+        .filter(SecuritySubjectContext::names_token);
+    let source = match projected {
         Some(_) => None,
         None => Some(
-            hosted_source_create_security::read_subject_context(provider, subject_context)
+            hosted_source_create_security::lookup_subject_context(provider, subject_context)
                 .ok_or(STATUS_INVALID_HANDLE_LOCAL)?,
         ),
     };

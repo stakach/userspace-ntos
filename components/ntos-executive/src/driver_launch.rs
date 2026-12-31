@@ -1131,6 +1131,10 @@ mod hosted_secure_device;
 mod hosted_driver_object_security;
 #[path = "hosted_driver_client_security.rs"]
 mod hosted_driver_client_security;
+#[path = "hosted_driver_subject_context.rs"]
+mod hosted_driver_subject_context;
+#[path = "hosted_create_subject_tokens.rs"]
+mod hosted_create_subject_tokens;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
@@ -19339,7 +19343,21 @@ extern "win64" fn s_rtl_absolute_to_self_relative_sd(
     STATUS_SUCCESS
 }
 
-extern "win64" fn s_se_lock_subject_context(_subject_context: u64) {}
+/// `VOID SeCaptureSubjectContext(PSECURITY_SUBJECT_CONTEXT)`.
+unsafe extern "win64" fn s_se_capture_subject_context(subject_context: u64) {
+    hosted_driver_subject_context::capture(subject_context);
+}
+
+/// `VOID SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT)`.
+unsafe extern "win64" fn s_se_release_subject_context(subject_context: u64) {
+    hosted_driver_subject_context::release(subject_context);
+}
+
+/// `VOID SeLockSubjectContext(PSECURITY_SUBJECT_CONTEXT)`. A projected token does not change, so
+/// there is nothing to keep others from.
+unsafe extern "win64" fn s_se_lock_subject_context(subject_context: u64) {
+    hosted_driver_subject_context::fill_if_empty(subject_context);
+}
 
 extern "win64" fn s_se_unlock_subject_context(_subject_context: u64) {}
 
@@ -38945,11 +38963,11 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "SeCaptureSubjectContext",
-        hosted_driver_client_security::se_capture_subject_context as *const () as usize as u64,
+        s_se_capture_subject_context as *const () as usize as u64,
     );
     reg.bind(
         "SeReleaseSubjectContext",
-        hosted_driver_client_security::se_release_subject_context as *const () as usize as u64,
+        s_se_release_subject_context as *const () as usize as u64,
     );
     reg.bind(
         "SeAccessCheck",

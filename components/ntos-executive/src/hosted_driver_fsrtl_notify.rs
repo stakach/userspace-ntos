@@ -215,7 +215,7 @@ unsafe fn admit(list: List, registration: Registration, irp: u64) -> Admission {
 /// Release the subject context of a watch. One without a name only names a value to match.
 unsafe fn release_subject(registration: &Registration) {
     if registration.subject != 0 && !registration.directory.is_null() {
-        hosted_driver_client_security::se_release_subject_context(registration.subject);
+        hosted_driver_subject_context::release(registration.subject);
         s_ex_free_pool(registration.subject);
     }
 }
