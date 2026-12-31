@@ -64,7 +64,7 @@ class Ext2ProfileTests(unittest.TestCase):
                     / ".github/workflows/native-kvm-smoke.yml").read_text()
         options = re.search(r"options: \[(desktop,[^\]]*)\]", workflow)[1].split(", ")
         self.assertIn("ext2-volume", options)
-        self.assertEqual(workflow.count("fat-volume|ext2-volume)"), 3)
+        self.assertEqual(workflow.count("fat-volume|ext2-volume|"), 3)
         self.assertIn("e2fsprogs", workflow)
 
 
