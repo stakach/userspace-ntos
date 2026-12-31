@@ -806,7 +806,8 @@ unsafe fn validate_yielded_execution(
 /// The lane usually keeps executing across a scheduler yield and still holds the running token,
 /// so root has no owner to hand it to and receives on it again. The exception is a job whose own
 /// service Call is parked: root work must finish that Call, so the job goes to its retry owner
-/// with the scheduler service still owed (#1063). A provider that needs another
+/// with the scheduler service still owed (#1063). A receive that stopped while its lane was lent
+/// to a nested provider goes there too, with that restore owed. A provider that needs another
 /// lane or a hosted call must therefore leave through a captured wait; one that yields here
 /// without sending anything is reported, because nothing else can see it.
 unsafe fn receive_driver_entry_yields(
@@ -823,7 +824,9 @@ unsafe fn receive_driver_entry_yields(
             // A retried yield already owns its receive attempt and reservation.
             Some(retained) => (retained.channel, retained.attempt, retained.previous, retained.step),
             None => {
-                if !result.scheduler_yielded { break; }
+                let owed = driver_launch::owed_nested_restore(&result)
+                    .filter(|step| step.retryable());
+                if !result.scheduler_yielded && owed.is_none() { break; }
                 if let Some(report) = watch.observe(monotonic_time_100ns(), result.provider_messages) {
                     ps_callout::trace_silent_yields(caller, capture, report);
                 }
@@ -832,19 +835,19 @@ unsafe fn receive_driver_entry_yields(
                 let awaits_service = own_service.is_some();
                 let (receiving, receive_attempt, previous) = with_provider_process_manager(|pm| {
                     let activations = &mut *core::ptr::addr_of_mut!(ACTIVATIONS);
-                    activations.validate_yielded(
-                        caller,
-                        pm,
-                        &*core::ptr::addr_of!(PROVIDER_WAIT_DOMAINS),
-                        &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS),
-                        own_service,
-                    )?;
+                    let catalog = &*core::ptr::addr_of!(PROVIDER_WAIT_DOMAINS);
+                    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+                    if owed.is_some() {
+                        activations.validate_restore_owed(caller, pm, catalog, lanes)?;
+                    } else {
+                        activations.validate_yielded(caller, pm, catalog, lanes, own_service)?;
+                    }
                     activations
                         .recipient_mut(caller)?
                         .begin_receive_after_yield(caller)
                 })?;
-                let step = driver_launch::SchedulerYieldStep::Service;
-                if awaits_service {
+                let step = owed.unwrap_or(driver_launch::SchedulerYieldStep::Service);
+                if awaits_service || owed.is_some() {
                     return yield_retry::retain(
                         caller, receive_attempt, receiving, previous, step, capture);
                 }
@@ -903,9 +906,13 @@ unsafe fn receive_driver_entry_yields(
                 status,
             ));
         }
-        result = match spawn_hosts::component_pump_continue_receive_after_scheduler_service(
-            &receiving, &previous)
-        {
+        let received = if previous.nested_restore_yield.is_some() {
+            spawn_hosts::component_pump_continue_nested_restore_receive(&receiving, &previous)
+        } else {
+            spawn_hosts::component_pump_continue_receive_after_scheduler_service(
+                &receiving, &previous)
+        };
+        result = match received {
             Ok(result) => result,
             Err(status) => return Err(retain_driver_entry_uncertain(
                 caller, receive_attempt, receiving, None,
@@ -1181,7 +1188,8 @@ unsafe fn observe_driver_entry_pump(
         callback_suspended: result.callback_suspended,
         provider_wait_suspended: result.provider_wait_suspended(),
         lpc_wait_suspended: result.lpc_wait_suspended,
-        scheduler_yielded: result.scheduler_yielded,
+        // Both leave the receive half to be continued by its retry owner.
+        scheduler_yielded: result.scheduler_yielded || result.nested_restore_yield.is_some(),
         source_work_yielded: result.service_wait_yield.is_some(),
     };
     let status = facts.is_return(current.reply_cap).then(|| {

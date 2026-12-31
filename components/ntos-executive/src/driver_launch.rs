@@ -265,6 +265,7 @@ pub(crate) use hosted_dpc_scheduler::{
 };
 pub(crate) use component_scheduler::{
     ComponentSchedulerScope, SchedulerServiceRefusal, SchedulerYieldStep, scheduler_yield_step,
+    owed_nested_restore,
     retry_scheduler_yield_restore, drive_kept_pumps, intercept_service_reply, take_service_reply,
 };
 pub(crate) use component_scheduler::DeferredRunningLane;

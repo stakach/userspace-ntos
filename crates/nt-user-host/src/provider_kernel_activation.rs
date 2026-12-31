@@ -341,6 +341,33 @@ impl<D> KernelProviderActivations<D> {
         catalog: &ProviderDomainCatalog,
         lanes: &ComponentSuspensionLanes<C, R, T>,
     ) -> Result<(), u32> {
+        self.validate_held(caller, pm, catalog, lanes, |phase| {
+            matches!(phase, LanePhase::Running | LanePhase::Suspended)
+        })
+    }
+
+    /// The receive half of a job stopped while its lane is lent to a nested provider. Only the
+    /// restore of that lane may follow; [`Self::validate_yielded`] admits the receive after it.
+    pub fn validate_restore_owed<C, R, T>(
+        &self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+    ) -> Result<(), u32> {
+        self.validate_held(caller, pm, catalog, lanes, |phase| {
+            matches!(phase, LanePhase::NestedExecution(_))
+        })
+    }
+
+    fn validate_held<C, R, T>(
+        &self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        admitted: impl FnOnce(LanePhase) -> bool,
+    ) -> Result<(), u32> {
         let row = self
             .rows
             .iter()
@@ -351,10 +378,7 @@ impl<D> KernelProviderActivations<D> {
         if row.completion.is_some()
             || catalog.identity() != Some(caller.catalog)
             || !catalog.contains(caller.provider)
-            || !matches!(
-                lanes.phase(lane),
-                Ok(LanePhase::Running | LanePhase::Suspended)
-            )
+            || !lanes.phase(lane).is_ok_and(admitted)
             || lanes.active_dispatch_identity(lane) != Ok(Some(caller.dispatch))
             || caller.current_binding(lanes).is_err()
         {
