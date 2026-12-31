@@ -48,6 +48,9 @@ fn a_mapped_data_file_keeps_its_mapped_size() {
     table.tell_file_systems(uses);
     let backing = GenericSectionBacking::disk(3, 0x1800, file);
     let index = table.create(1, 0x40, 0x1800, 4, 0x0800_0000, backing).unwrap();
+    let reader = table.create(1, 0x48, 0x1800, 2, 0x0800_0000, backing).unwrap();
+    assert_eq!((uses.writers(file), uses.writers(other)), (1, 0));
+    assert!(table.release_handle(reader));
     assert!(!uses.can_be_truncated(file, 0));
     assert!(!uses.can_be_truncated(file, 0x17ff));
     assert!(uses.can_be_truncated(file, 0x1800));
@@ -63,7 +66,9 @@ fn a_mapped_data_file_keeps_its_mapped_size() {
     assert_eq!(table.drain_retired(&mut Retire), Ok(()));
     assert!(!uses.can_be_truncated(file, 0x1800));
     // Only users count. The pages may still have to be written to the file.
+    assert_eq!(uses.writers(file), 1);
     assert!(table.release_handle(index));
+    assert_eq!(uses.writers(file), 0);
     assert!(uses.can_be_truncated(file, 0));
     assert!(uses.flush_image(file, FlushFor::Delete));
     assert_eq!(table.drain_retired(&mut Retire), Ok(()));

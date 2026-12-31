@@ -38,6 +38,10 @@ pub(crate) mod hosted_driver_frame_capture;
 mod hosted_source_retirement;
 #[path = "hosted_driver_oem_exports.rs"]
 mod hosted_driver_oem_exports;
+#[path = "hosted_driver_disk_accounting.rs"]
+mod hosted_driver_disk_accounting;
+#[path = "hosted_driver_stack_overflow.rs"]
+mod hosted_driver_stack_overflow;
 #[path = "hosted_driver_rtl_bitmap.rs"]
 mod hosted_driver_rtl_bitmap;
 #[path = "hosted_driver_rtl_strings.rs"]
@@ -37649,6 +37653,8 @@ fn register_fsd_trampolines() -> bool {
     crate::rtl_avl_exports::bind_rtl_avl_exports(reg);
     crate::rtl_generic_table_exports::bind(reg);
     hosted_driver_oem_exports::bind(reg);
+    hosted_driver_disk_accounting::bind(reg);
+    hosted_driver_stack_overflow::bind(reg);
     hosted_driver_rtl_bitmap::bind(reg);
     hosted_driver_rtl_strings::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);

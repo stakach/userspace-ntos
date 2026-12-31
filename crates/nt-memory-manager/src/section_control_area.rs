@@ -186,6 +186,8 @@ impl GenericSectionTable {
         let (Some(file_use), Some(file)) = (self.file_use, file) else {
             return;
         };
+        // PAGE_READWRITE and PAGE_EXECUTE_READWRITE. A copy-on-write section never changes the file.
+        const WRITABLE: u32 = 0x04 | 0x40;
         let areas = || {
             self.control_areas.iter().filter(|area| area.id != 0 && area.file == Some(file))
         };
@@ -193,6 +195,11 @@ impl GenericSectionTable {
             file,
             areas().filter(|area| self.control_area_live(area.id)).map(|area| area.segment_extent)
                 .max(),
+            self.sections
+                .iter()
+                .filter(|section| section.live && section.backing.file == Some(file))
+                .filter(|section| section.protection & WRITABLE != 0)
+                .count() as u32,
             areas().next().is_some(),
         );
     }

@@ -339,11 +339,16 @@ pub(super) unsafe extern "win64" fn raising_call_step(
         Some(&"IoCreateStreamFileObjectLite") => {
             hosted_driver_stream_file::create(argument(0), argument(1), false)
         }
-        Some(&"FsRtlAllocatePoolWithTag") => {
+        Some(&"FsRtlAllocatePoolWithTag" | &"FsRtlAllocatePoolWithQuotaTag") => {
             match s_ex_alloc_pool_tag(argument(0), argument(1), argument(2)) {
                 0 => Err(STATUS_INSUFFICIENT_RESOURCES),
                 block => Ok(block),
             }
+        }
+        Some(&"FsRtlPostStackOverflow" | &"FsRtlPostPagingFileStackOverflow") => {
+            hosted_driver_stack_overflow::post(argument(0), argument(1), argument(2))
+                .then_some(0)
+                .ok_or(STATUS_INSUFFICIENT_RESOURCES)
         }
         Some(&"FsRtlAddLargeMcbEntry") => hosted_driver_extent_map::add(
             argument(0), argument(1) as i64, argument(2) as i64, argument(3) as i64,

@@ -160,6 +160,11 @@ unsafe extern "win64" fn stack_limits(low: *mut u64, high: *mut u64) {
 /// `MM_SYSTEMSIZE MmQuerySystemSize(VOID)`: `MmLargeSystem`, which is any workstation with 32 MB.
 extern "win64" fn system_size() -> u32 { 2 }
 
+/// `BOOLEAN FsRtlAreVolumeStartupApplicationsComplete(VOID)`.
+extern "win64" fn boot_programs_ended() -> u8 {
+    crate::exec_handler::registry_boot::boot_programs_ended().into()
+}
+
 static VPB_SPIN_LOCK: AtomicU64 = AtomicU64::new(0);
 
 /// `VOID IoAcquireVpbSpinLock(PKIRQL)`.
@@ -191,6 +196,7 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("RtlDecompressBuffer", decompress_buffer as *const () as usize as u64);
     reg.bind("IoCheckEaBufferValidity", check_ea_buffer as *const () as usize as u64);
     reg.bind("IoGetStackLimits", stack_limits as *const () as usize as u64);
+    reg.bind("FsRtlAreVolumeStartupApplicationsComplete", boot_programs_ended as *const () as usize as u64);
     reg.bind("MmQuerySystemSize", system_size as *const () as usize as u64);
     reg.bind("IoIsOperationSynchronous", is_synchronous as *const () as usize as u64);
     reg.bind("IoAcquireVpbSpinLock", acquire_vpb_lock as *const () as usize as u64);

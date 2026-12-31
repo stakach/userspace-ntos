@@ -28,6 +28,8 @@ struct Row {
     file: SectionFileIdentity,
     /// Size of the data segment while a user section of it lives.
     data_extent: Option<u64>,
+    /// How many user sections can write to the file.
+    writers: u32,
     /// The table still holds pages of the file, perhaps only to write them.
     data_kept: bool,
     /// The file was cut to this size, and the table has not dropped the pages past it yet.
@@ -63,6 +65,7 @@ impl FileSectionUse {
             rows.push(Row {
                 file,
                 data_extent: None,
+                writers: 0,
                 data_kept: false,
                 cut: None,
                 image: ImageUse::None,
@@ -76,9 +79,16 @@ impl FileSectionUse {
         }
     }
 
-    pub(crate) fn set_data(&self, file: SectionFileIdentity, extent: Option<u64>, kept: bool) {
+    pub(crate) fn set_data(
+        &self,
+        file: SectionFileIdentity,
+        extent: Option<u64>,
+        writers: u32,
+        kept: bool,
+    ) {
         self.update(file, |row| {
             row.data_extent = extent;
+            row.writers = writers;
             row.data_kept = kept;
             row.cut = row.cut.filter(|_| kept);
         });
@@ -99,6 +109,11 @@ impl FileSectionUse {
     /// Whether a table holds a section or kept pages of `file`.
     pub fn has_sections(&self, file: SectionFileIdentity) -> bool {
         self.rows.borrow().iter().any(|row| row.file == file)
+    }
+
+    /// `MmDoesFileHaveUserWritableReferences`.
+    pub fn writers(&self, file: SectionFileIdentity) -> u32 {
+        self.rows.borrow().iter().find(|row| row.file == file).map_or(0, |row| row.writers)
     }
 
     /// `MmFlushImageSection`: false while somebody uses the image or, for a delete, maps the

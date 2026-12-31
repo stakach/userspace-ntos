@@ -304,7 +304,7 @@ mod access_check;
 #[path = "exec_audit_alarm.rs"]
 mod audit_alarm;
 #[path = "exec_registry_boot.rs"]
-mod registry_boot;
+pub(crate) mod registry_boot;
 #[path = "exec_license_value.rs"]
 mod license_value;
 #[path = "exec_system_hive_value_store.rs"]

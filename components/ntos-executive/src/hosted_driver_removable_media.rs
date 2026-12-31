@@ -14,6 +14,7 @@ const VPB_FILE_SYSTEM: u64 = 0x08;
 const SL_ALLOW_RAW_MOUNT: u8 = 1;
 const IO_DISK_INCREMENT: u64 = 1;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d_1400;
+const FT_BALANCED_READ_MODE: u32 = 0x0066_001b;
 
 unsafe fn source_service(operation: u64, thread: u64, device: u64) -> u64 {
     let (label, status, value, _, _) =
@@ -80,27 +81,49 @@ unsafe fn verify_locked(device: u64, flags: u8) -> i32 {
     if forgotten == STATUS_SUCCESS { status } else { forgotten }
 }
 
-/// `NTSTATUS FsRtlGetSectorSizeInformation(PDEVICE_OBJECT, PFILE_FS_SECTOR_SIZE_INFORMATION)`.
-unsafe extern "win64" fn sector_size(device: u64, out: *mut SectorSizeInformation) -> i32 {
-    let mut answer = AlignmentDescriptor::default();
+/// Send a device control request and wait for its end.
+unsafe fn control_device(
+    device: u64, code: u32, input: &[u32], output: u64, output_bytes: u32,
+) -> i32 {
     let mut event = [0u64; 3];
     let mut iosb = [0u64; 2];
     let event = event.as_mut_ptr() as u64;
     s_ke_initialize_event(event, 0, 0);
+    let input_va = if input.is_empty() { 0 } else { input.as_ptr() as u64 };
     let irp = s_io_build_device_io_control_request(
-        IOCTL_STORAGE_QUERY_PROPERTY, device,
-        ALIGNMENT_QUERY.as_ptr() as u64, core::mem::size_of_val(&ALIGNMENT_QUERY) as u32,
-        &raw mut answer as u64, core::mem::size_of::<AlignmentDescriptor>() as u32,
+        code, device, input_va, core::mem::size_of_val(input) as u32, output, output_bytes,
         0, event, iosb.as_mut_ptr() as u64,
     );
     if irp == 0 {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    let mut status = s_iof_call_driver(device, irp);
-    if status == NtStatus::PENDING.raw() {
-        s_ke_wait_for_single_object(event, 0, 0, 0, 0);
-        status = core::ptr::read_volatile(iosb.as_ptr() as *const i32);
+    let status = s_iof_call_driver(device, irp);
+    if status != NtStatus::PENDING.raw() {
+        return status;
     }
+    s_ke_wait_for_single_object(event, 0, 0, 0, 0);
+    core::ptr::read_volatile(iosb.as_ptr() as *const i32)
+}
+
+/// `NTSTATUS FsRtlBalanceReads(PDEVICE_OBJECT)`: a mirrored volume may read from either copy now.
+/// Any other volume refuses the request.
+unsafe extern "win64" fn balance_reads(device: u64) -> i32 {
+    control_device(device, FT_BALANCED_READ_MODE, &[], 0, 0)
+}
+
+/// `BOOLEAN IoRaiseInformationalHardError(NTSTATUS, PUNICODE_STRING, PKTHREAD)`. False: no
+/// message is shown, as in a thread that has hard error messages switched off.
+extern "win64" fn raise_informational_hard_error(_status: i32, _text: u64, _thread: u64) -> u8 {
+    0
+}
+
+/// `NTSTATUS FsRtlGetSectorSizeInformation(PDEVICE_OBJECT, PFILE_FS_SECTOR_SIZE_INFORMATION)`.
+unsafe extern "win64" fn sector_size(device: u64, out: *mut SectorSizeInformation) -> i32 {
+    let mut answer = AlignmentDescriptor::default();
+    let status = control_device(
+        device, IOCTL_STORAGE_QUERY_PROPERTY, &ALIGNMENT_QUERY,
+        &raw mut answer as u64, core::mem::size_of::<AlignmentDescriptor>() as u32,
+    );
     let answer = (status == STATUS_SUCCESS).then(|| core::ptr::read_volatile(&raw const answer));
     let sector = u32::from(read_unaligned((device + DEVICE_SECTOR_SIZE) as *const u16));
     if answer.is_none() && sector == 0 {
@@ -127,6 +150,8 @@ pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("IoGetDeviceToVerify", device_to_verify as *const () as usize as u64);
     reg.bind("IoSetDeviceToVerify", set_device_to_verify as *const () as usize as u64);
     reg.bind("IoRaiseHardError", raise_hard_error as *const () as usize as u64);
+    reg.bind("IoRaiseInformationalHardError", raise_informational_hard_error as *const () as usize as u64);
+    reg.bind("FsRtlBalanceReads", balance_reads as *const () as usize as u64);
     reg.bind("IoVerifyVolume", verify_volume as *const () as usize as u64);
     reg.bind("FsRtlGetSectorSizeInformation", sector_size as *const () as usize as u64);
     reg.bind("FsRtlDismountComplete", dismount_complete as *const () as usize as u64);
