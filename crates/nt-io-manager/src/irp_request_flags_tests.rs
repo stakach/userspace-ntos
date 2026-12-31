@@ -213,6 +213,8 @@ fn illegal_driver_words_are_refused() {
 #[test]
 fn an_associated_irp_is_the_drivers_own_affair() {
     assert_eq!(split(major::IRP_MJ_READ, IRP_ASSOCIATED_IRP), split(major::IRP_MJ_READ, 0));
+    assert_eq!(system_buffer_of(IRP_ASSOCIATED_IRP | IRP_NOCACHE, 0x3000), 0);
+    assert_eq!(system_buffer_of(IRP_NOCACHE, 0x3000), 0x3000);
 }
 
 #[test]
