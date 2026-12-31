@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(prepared.frame_va % 16, 0);
         assert_eq!(prepared.install.registers[0], 0x7ffb_7000_4000);
         assert_eq!(prepared.install.registers[1], prepared.frame_va);
-        assert_eq!(prepared.install.registers[5], prepared.frame_va + 0x4d0);
+        assert_eq!(prepared.install.registers[5], prepared.frame_va + 0x4f0);
         assert_eq!(prepared.install.registers[6], prepared.frame_va);
         // Other registers keep their fault-time values (they are not selected).
         assert_eq!(prepared.install.registers[3], 0xaaaa);
@@ -127,7 +127,7 @@ mod tests {
         let u64_at = |offset: usize| u64::from_le_bytes(context[offset..offset + 8].try_into().unwrap());
         assert_eq!(u32::from_le_bytes(context[0x30..0x34].try_into().unwrap()), CONTEXT_ALL);
         assert_eq!((u64_at(0xf8), u64_at(0x98), u64_at(0x78)), (0x1_4000_2000, 0x100_1000_8f48, 0xaaaa));
-        assert_eq!(u32::from_le_bytes(prepared.frame[0x4d0..0x4d4].try_into().unwrap()), STATUS_ACCESS_VIOLATION);
+        assert_eq!(u32::from_le_bytes(prepared.frame[0x4f0..0x4f4].try_into().unwrap()), STATUS_ACCESS_VIOLATION);
     }
 
     #[test]

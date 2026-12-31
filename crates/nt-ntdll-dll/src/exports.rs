@@ -22553,8 +22553,10 @@ pub unsafe extern "system" fn ki_raise_user_exception_dispatcher() {
 }
 
 /// `KiUserExceptionDispatcher` — AMD64 stacked hardware-exception entry. ReactOS enters with a
-/// `KUSER_EXCEPTION_STACK` at RSP: CONTEXT at +0 and EXCEPTION_RECORD at +0x4D0. The naked shim
-/// constructs the normal RCX/RDX arguments and transfers to the shared dispatcher.
+/// `KUSER_EXCEPTION_STACK` at RSP: CONTEXT at +0 and EXCEPTION_RECORD at +0x4F0. The naked shim
+/// constructs the normal RCX/RDX arguments and transfers to the shared dispatcher. In a WOW64
+/// process `wow64.dll` goes first: for a fault in 32-bit code it moves this frame to the 64-bit
+/// stack, so RSP differs when it returns.
 ///
 /// # Safety
 /// RSP points to a valid `KUSER_EXCEPTION_STACK`.
@@ -22564,10 +22566,18 @@ pub unsafe extern "system" fn ki_raise_user_exception_dispatcher() {
 pub unsafe extern "C" fn ki_user_exception_dispatcher() -> ! {
     core::arch::naked_asm!(
         "cld",
-        "lea rcx, [rsp + 0x4d0]",
+        "mov rax, [rip + {prepare}]",
+        "test rax, rax",
+        "jz 2f",
+        "lea rcx, [rsp + 0x4f0]",
+        "mov rdx, rsp",
+        "call rax",
+        "2:",
+        "lea rcx, [rsp + 0x4f0]",
         "mov rdx, rsp",
         "call {dispatch}",
         "ud2",
+        prepare = sym crate::wow64_process::PREPARE_FOR_EXCEPTION,
         dispatch = sym crate::seh::ki_user_exception_dispatcher,
     );
 }

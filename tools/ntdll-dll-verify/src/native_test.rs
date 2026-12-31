@@ -35,6 +35,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtCreateUserProcess",
     "RtlWow64GetProcessMachines",
     "RtlWow64GetThreadContext",
+    "RtlAddVectoredExceptionHandler",
+    "RtlRemoveVectoredExceptionHandler",
     "RtlWow64SetThreadContext",
     "NtCreateSection",
     "NtMapViewOfSection",

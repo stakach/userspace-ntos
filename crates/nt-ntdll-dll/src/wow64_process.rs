@@ -28,6 +28,9 @@ const ADDRESS_MASK: u64 = 0x7FFF_FFFF;
 /// `wow64!Wow64LdrpInitialize`, once `wow64.dll` is loaded.
 static ENTER_GUEST: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
+/// `wow64!Wow64PrepareForException`, which every exception of the process passes first.
+pub static PREPARE_FOR_EXCEPTION: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
 /// Whether the current thread belongs to a WOW64 process.
 pub fn is_wow64() -> bool {
     let offset: i32;
@@ -67,9 +70,11 @@ pub unsafe fn initialize() -> Result<(), u32> {
 
         let wow64 = load_wow64_dll()?;
         let enter = exported(wow64, c"Wow64LdrpInitialize");
-        if enter.is_null() {
+        let prepare = exported(wow64, c"Wow64PrepareForException");
+        if enter.is_null() || prepare.is_null() {
             return Err(STATUS_ENTRYPOINT_NOT_FOUND);
         }
+        PREPARE_FOR_EXCEPTION.store(prepare, Ordering::Release);
         ENTER_GUEST.store(enter, Ordering::Release);
     }
     Ok(())

@@ -101,6 +101,8 @@ IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t
 IMPORT void RtlCaptureContext(void *);
 IMPORT void RtlUserThreadStart(void *, void *);
 IMPORT void RtlExitUserThread(NTSTATUS);
+IMPORT void *RtlAddVectoredExceptionHandler(uint32_t, void *);
+IMPORT uint32_t RtlRemoveVectoredExceptionHandler(void *);
 IMPORT double sin(double);
 IMPORT double cos(double);
 IMPORT double floor(double);
@@ -1403,6 +1405,27 @@ static NTSTATUS get_context(HANDLE thread, CONTEXT *context)
     return NtGetContextThread(thread, context);
 }
 
+/* A handler that continues gives back everything the fault interrupted: also the flags and the
+   registers that a call would not keep. */
+static int32_t skip_fault(void **pointers)
+{
+    const uint32_t *record = pointers[0]; CONTEXT *context = pointers[1];
+    if (record[0] != 0xc000001du) return 0; /* EXCEPTION_CONTINUE_SEARCH */
+    *reg(context, CONTEXT_RIP) += 2;
+    return -1; /* EXCEPTION_CONTINUE_EXECUTION */
+}
+static void continued_fault(void)
+{
+    uint64_t value = 0x1122334455667788ull, kept = 0; uint8_t carry = 0;
+    void *handler = RtlAddVectoredExceptionHandler(1, (void *)skip_fault);
+    eq("continued-fault", "handler", handler != 0, 1);
+    __asm__ volatile("movq %2, %%xmm1\n\tstc\n\tud2\n\tsetc %1\n\tmovq %%xmm1, %0"
+                     : "=r"(kept), "=q"(carry) : "r"(value) : "xmm1", "cc", "memory");
+    eq("continued-fault", "carry", carry, 1);
+    eq("continued-fault", "xmm1", kept == value, 1);
+    eq("continued-fault", "removed", RtlRemoveVectoredExceptionHandler(handler) != 0, 1);
+}
+
 /* The first thread of a child starts where, and on the stack, its creator said. */
 static void child_context(void)
 {
@@ -1519,6 +1542,7 @@ static void thread_context_case(void)
     }
     eq("context-self", "passes", passes, 2);
     (void)NtClose(worker); (void)NtClose(never); (void)NtClose(context_gate);
+    continued_fault();
     ++completed;
 }
 
@@ -2259,7 +2283,7 @@ static void x86_run_case(void)
     status("wow-run", x86_create(path, 0, &child), SUCCESS);
     status("wow-run-end", NtWaitForSingleObject(child.process, 0, &timeout), SUCCESS);
     status("wow-run-result", NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0), SUCCESS);
-    eq("wow-run-result", "found", (uint32_t)basic.ExitStatus, 0x32b1700f);
+    eq("wow-run-result", "found", (uint32_t)basic.ExitStatus, 0x32b1701f);
     (void)NtClose(child.thread); (void)NtClose(child.process);
     ++completed;
 }

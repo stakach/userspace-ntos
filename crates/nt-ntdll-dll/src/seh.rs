@@ -1291,49 +1291,47 @@ pub unsafe fn seh_nt_continue(context: *mut u8) {
     unsafe { nt_continue(context) }
 }
 
-/// Resume a captured/target `CONTEXT` (does not return) — an IN-PROCESS register restore + jump.
+/// Resume a captured/target `CONTEXT` (does not return), within the process.
 ///
-/// For the SOFTWARE raise/unwind path the thread never left user mode, so resuming is a pure
-/// user-mode operation: reload the GPRs + XMM nonvols from the CONTEXT and `jmp` to `context->Rip`
-/// with `context->Rsp` installed. No kernel round-trip (an `NtContinue` syscall would be needed only
-/// to resume a context the KERNEL delivered — the hardware-fault path, scoped-deferred). This is
-/// exactly what real ntdll's `RtlRestoreContext` does for an in-process unwind.
+/// The thread is in user mode already, so no system call is needed: `iretq` gives back Rip, Rsp,
+/// the flags and the code selector together. That also covers a context of 32-bit code.
 ///
 /// # Safety
 /// `context` a valid CONTEXT to resume; control transfers to `context->Rip` (never returns).
 unsafe fn nt_continue(context: *mut u8) -> ! {
     // SAFETY: `context` is a valid CONTEXT; restore_context installs it and jumps (no return).
-    unsafe {
-        restore_context(context);
-        core::hint::unreachable_unchecked()
-    }
+    unsafe { restore_context(context) }
 }
 
-/// The naked register-restore + jump: load RSP/RBP/nonvols/volatiles + XMM from the CONTEXT (RCX),
-/// push `context->Rip` on the target stack, and `ret` into it. Does not return.
+/// Load the register groups of the CONTEXT in RCX and continue it. The floating point registers
+/// are loaded if its flags name them. Does not return.
 ///
 /// # Safety
-/// RCX = a valid CONTEXT; the target Rsp/Rip describe a resumable frame.
+/// RCX = a valid, 16-byte aligned CONTEXT; the target Rsp/Rip describe a resumable frame.
 #[unsafe(naked)]
 unsafe extern "C" fn restore_context(_context: *mut u8) -> ! {
     core::arch::naked_asm!(
-        // RCX = CONTEXT*. Restore XMM nonvols first (before we clobber RCX-relative reads is fine —
-        // RCX is preserved until the end).
-        "movaps xmm6,  [rcx + 0x200]",
-        "movaps xmm7,  [rcx + 0x210]",
-        "movaps xmm8,  [rcx + 0x220]",
-        "movaps xmm9,  [rcx + 0x230]",
-        "movaps xmm10, [rcx + 0x240]",
-        "movaps xmm11, [rcx + 0x250]",
-        "movaps xmm12, [rcx + 0x260]",
-        "movaps xmm13, [rcx + 0x270]",
-        "movaps xmm14, [rcx + 0x280]",
-        "movaps xmm15, [rcx + 0x290]",
-        // Load the target RSP, then push the target Rip so a final `ret` transfers to it.
-        "mov rsp, [rcx + 0x98]", // target Rsp
-        "mov rax, [rcx + 0xF8]", // target Rip
-        "push rax",              // return address = target Rip
-        // Restore the GPRs (RAX/RCX restored last since we still need RCX as the CONTEXT ptr).
+        "test byte ptr [rcx + 0x30], 8", // CONTEXT_FLOATING_POINT
+        "jz 2f",
+        "fxrstor [rcx + 0x100]",
+        "2:",
+        // The interrupt frame: Rip, SegCs, EFlags, Rsp, SegSs.
+        "sub rsp, 40",
+        "mov rax, [rcx + 0xF8]",
+        "mov [rsp], rax",
+        "mov eax, 0x33",
+        "mov edx, 0x23",
+        "cmp word ptr [rcx + 0x38], dx",
+        "cmove eax, edx",
+        "mov [rsp + 8], rax",
+        // Only the flags user mode may set; interrupts are always on.
+        "mov eax, [rcx + 0x44]",
+        "and eax, 0x250DD5",
+        "or eax, 0x202",
+        "mov [rsp + 16], rax",
+        "mov rax, [rcx + 0x98]",
+        "mov [rsp + 24], rax",
+        "mov qword ptr [rsp + 32], 0x2B",
         "mov rbx, [rcx + 0x90]",
         "mov rbp, [rcx + 0xA0]",
         "mov rsi, [rcx + 0xA8]",
@@ -1347,9 +1345,9 @@ unsafe extern "C" fn restore_context(_context: *mut u8) -> ! {
         "mov r14, [rcx + 0xE8]",
         "mov r15, [rcx + 0xF0]",
         "mov rdx, [rcx + 0x88]",
-        "mov rax, [rcx + 0x78]", // target Rax (the unwind return value)
-        "mov rcx, [rcx + 0x80]", // target Rcx (restored last)
-        "ret",                   // jump to the pushed target Rip
+        "mov rax, [rcx + 0x78]",
+        "mov rcx, [rcx + 0x80]",
+        "iretq",
     );
 }
 
