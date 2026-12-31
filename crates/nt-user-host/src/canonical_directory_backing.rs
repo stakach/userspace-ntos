@@ -175,7 +175,10 @@ impl<O: Copy + Eq, L: Copy + Eq, H: Copy + Eq, P> CanonicalDirectoryBackings<O, 
 
     pub fn reserve(&mut self, owner: O, action: DirectoryAction, path: &[u16],
         desired_access: u32, attributes: u32) -> Result<(), BackingError> {
-        if path.is_empty() || path.iter().any(|&unit| unit == 0 || unit > 0x7f) {
+        // Only a new directory can be without a name.
+        if path.is_empty() && action == DirectoryAction::Open
+            || path.iter().any(|&unit| unit == 0 || unit > 0x7f)
+        {
             return Err(BackingError::InvalidPath);
         }
         if self.rows.iter().any(|row| row.owner == owner) {
@@ -183,6 +186,7 @@ impl<O: Copy + Eq, L: Copy + Eq, H: Copy + Eq, P> CanonicalDirectoryBackings<O, 
         }
         if self.rows.iter().any(|row| {
             !matches!(row.phase, Phase::Closed | Phase::Aborted)
+                && !path.is_empty()
                 && row.path.len() == path.len()
                 && row.path.iter().zip(path).all(|(&left, &right)| {
                     (left as u8).to_ascii_lowercase() == (right as u8).to_ascii_lowercase()

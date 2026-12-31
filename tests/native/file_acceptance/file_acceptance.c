@@ -137,6 +137,13 @@ IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtInitializeRegistry(uint16_t);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtOpenEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtCreatePrivateNamespace(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, void *);
+IMPORT NTSTATUS NtOpenPrivateNamespace(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, void *);
+IMPORT NTSTATUS NtDeletePrivateNamespace(HANDLE);
+IMPORT void *RtlCreateBoundaryDescriptor(UNICODE_STRING *, uint32_t);
+IMPORT NTSTATUS RtlAddSIDToBoundaryDescriptor(void **, void *);
+IMPORT void RtlDeleteBoundaryDescriptor(void *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
 IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtQuerySymbolicLinkObject(HANDLE, UNICODE_STRING *, uint32_t *);
@@ -2325,6 +2332,65 @@ static void library_case(void)
     ++completed;
 }
 
+/* A private namespace is found by its boundary alone, by callers inside that boundary, until it is
+   deleted or its last handle closes. */
+static uint32_t *boundary(const char *text, unsigned char *sid)
+{
+    uint16_t units[32]; UNICODE_STRING name = string(text, units);
+    void *made = RtlCreateBoundaryDescriptor(&name, 0);
+    if (!made || RtlAddSIDToBoundaryDescriptor(&made, sid) != SUCCESS) fail();
+    return made;
+}
+static void private_namespace_case(void)
+{
+    unsigned char administrators[16] = {1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0};
+    unsigned char local_service[12] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
+    uint32_t *mine = boundary("ntos-private", administrators);
+    uint32_t *others = boundary("ntos-other", administrators);
+    uint32_t *outside = boundary("ntos-private", local_service);
+    OBJECT_ATTRIBUTES none = attributes(0, 0);
+    HANDLE first = 0, second = 0, other = 0, reader = 0, again = 0, refused = 0, event = 0, opened = 0;
+    const uint32_t all = 0x000f000f;
+
+    status("namespace-absent", NtOpenPrivateNamespace(&refused, all, &none, mine), (NTSTATUS)0xc000003au);
+    status("namespace-create", NtCreatePrivateNamespace(&first, 0x02000000, &none, mine), SUCCESS);
+    status("namespace-collision", NtCreatePrivateNamespace(&refused, all, &none, mine), (NTSTATUS)0xc0000035u);
+    status("namespace-outsider", NtCreatePrivateNamespace(&refused, all, &none, outside), ACCESS_DENIED);
+    mine[0] = 2;
+    status("namespace-damaged", NtOpenPrivateNamespace(&refused, all, &none, mine), (NTSTATUS)0xc000000du);
+    mine[0] = 1;
+
+    uint16_t units[16]; UNICODE_STRING name = string("Inside", units);
+    OBJECT_ATTRIBUTES inside = attributes(first, &name);
+    status("namespace-event", NtCreateEvent(&event, 0x001f0003, &inside, 0, 0), SUCCESS);
+    status("namespace-second-open", NtOpenPrivateNamespace(&second, all, &none, mine), SUCCESS);
+    inside.RootDirectory = second;
+    status("namespace-seen", NtOpenEvent(&opened, 0x00100002, &inside), SUCCESS);
+    close_handle(opened);
+    status("namespace-other", NtCreatePrivateNamespace(&other, all, &none, others), SUCCESS);
+    inside.RootDirectory = other;
+    status("namespace-not-seen", NtOpenEvent(&opened, 0x00100002, &inside), (NTSTATUS)0xc0000034u);
+
+    status("namespace-read-only-open", NtOpenPrivateNamespace(&reader, 3, &none, mine), SUCCESS);
+    status("namespace-delete-refused", NtDeletePrivateNamespace(reader), ACCESS_DENIED);
+    status("namespace-delete", NtDeletePrivateNamespace(first), SUCCESS);
+    status("namespace-delete-again", NtDeletePrivateNamespace(second), (NTSTATUS)0xc0000034u);
+    status("namespace-deleted-open", NtOpenPrivateNamespace(&refused, all, &none, mine), (NTSTATUS)0xc000003au);
+    inside.RootDirectory = second;
+    status("namespace-still-seen", NtOpenEvent(&opened, 0x00100002, &inside), SUCCESS);
+    close_handle(opened);
+
+    status("namespace-reuse", NtCreatePrivateNamespace(&again, all, &none, mine), SUCCESS);
+    inside.RootDirectory = again;
+    status("namespace-reuse-empty", NtOpenEvent(&opened, 0x00100002, &inside), (NTSTATUS)0xc0000034u);
+    close_handle(again);
+    status("namespace-freed", NtOpenPrivateNamespace(&refused, all, &none, mine), (NTSTATUS)0xc000003au);
+    if (refused || opened == 0) fail();
+    close_handle(event); close_handle(first); close_handle(second); close_handle(reader); close_handle(other);
+    RtlDeleteBoundaryDescriptor(mine); RtlDeleteBoundaryDescriptor(others); RtlDeleteBoundaryDescriptor(outside);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -2435,7 +2501,8 @@ void NtProcessStartup(void *peb)
     handle_list_case();
     machine_record_case();
     io_object_case();
-    eq("PASS", "cases", completed, 49);
+    private_namespace_case();
+    eq("PASS", "cases", completed, 50);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -664,3 +664,22 @@ fn incoherent_promotion_quarantines_exact_handle_and_path() {
     assert_eq!(port.promote_calls, 1);
     assert_eq!(port.close_calls, 0);
 }
+
+#[test]
+fn directories_without_a_name_do_not_occupy_each_others_place() {
+    let mut server = Server::new().unwrap();
+    let cid = server.connect(ClientKind::ExecutiveService, AccessMode::KernelMode);
+    let mut client = ObjectClient::new(Direct { server: &mut server, client: cid });
+    let mut backing = CanonicalDirectoryBackings::<u64, u64, HandleValue, ()>::new();
+    for owner in [31, 32] {
+        backing.reserve(owner, DirectoryAction::Create, &[], AccessMask::GENERIC_ALL.bits(),
+            ObjAttrFlags::CASE_INSENSITIVE.bits()).unwrap();
+        assert_eq!(backing.publish(owner, &mut client), Ok(Publication::Ready));
+        backing.bind_local(owner, owner + 100).unwrap();
+    }
+    assert_eq!(backing.release_local(131, &mut client), Ok(Publication::Ready));
+    assert!(backing.handle_for(131).is_none());
+    assert!(backing.handle_for(132).is_some());
+    assert_eq!(backing.reserve(33, DirectoryAction::Open, &[], AccessMask::GENERIC_ALL.bits(),
+        ObjAttrFlags::CASE_INSENSITIVE.bits()), Err(BackingError::InvalidPath));
+}

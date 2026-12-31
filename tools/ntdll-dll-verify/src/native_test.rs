@@ -20,6 +20,13 @@ const IMPORTS: [&str; 12] = [
 ];
 
 const FILE_IMPORTS: &[&str] = &[
+    "NtOpenEvent",
+    "NtCreatePrivateNamespace",
+    "NtOpenPrivateNamespace",
+    "NtDeletePrivateNamespace",
+    "RtlCreateBoundaryDescriptor",
+    "RtlAddSIDToBoundaryDescriptor",
+    "RtlDeleteBoundaryDescriptor",
     "NtFlushBuffersFile",
     "NtCreateSection",
     "NtMapViewOfSection",

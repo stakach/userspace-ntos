@@ -591,7 +591,26 @@ REQUIRED = {
     ("machine-modules-older", "status"): 0,
     ("machine-modules", "status"): 0,
     ("machine-modules", "headers"): 1,
-    ("PASS", "cases"): 49,
+    ("namespace-absent", "status"): 0xC000003A,
+    ("namespace-create", "status"): 0,
+    ("namespace-collision", "status"): 0xC0000035,
+    ("namespace-outsider", "status"): 0xC0000022,
+    ("namespace-damaged", "status"): 0xC000000D,
+    ("namespace-event", "status"): 0,
+    ("namespace-second-open", "status"): 0,
+    ("namespace-seen", "status"): 0,
+    ("namespace-other", "status"): 0,
+    ("namespace-not-seen", "status"): 0xC0000034,
+    ("namespace-read-only-open", "status"): 0,
+    ("namespace-delete-refused", "status"): 0xC0000022,
+    ("namespace-delete", "status"): 0,
+    ("namespace-delete-again", "status"): 0xC0000034,
+    ("namespace-deleted-open", "status"): 0xC000003A,
+    ("namespace-still-seen", "status"): 0,
+    ("namespace-reuse", "status"): 0,
+    ("namespace-reuse-empty", "status"): 0xC0000034,
+    ("namespace-freed", "status"): 0xC000003A,
+    ("PASS", "cases"): 50,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -803,7 +822,7 @@ REPEATED = {
     ("position", "status"): (8, 0),
     ("position", "information"): (8, 8),
     ("position", "offset"): (8, 16),
-    ("close", "status"): (14, 0),
+    ("close", "status"): (22, 0),
 }
 
 TOKEN_REQUIRED = {

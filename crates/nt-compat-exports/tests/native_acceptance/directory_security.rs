@@ -123,7 +123,7 @@ fn directory_creation_grant_uses_shared_policy_and_audits_before_error_propagati
                 assert_eq!(
                     arguments,
                     [
-                        "tokens",
+                        "subject",
                         "desired_access",
                         "DIRECTORY_GENERIC_MAPPING",
                         "mode",
@@ -161,7 +161,16 @@ fn directory_creation_grant_uses_shared_policy_and_audits_before_error_propagati
         }
     }
     let mut binding = Binding(false);
-    binding.visit_block(&method(&file, "prepare_directory_object_security").block);
+    let shared = file.items.iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == "secure_new_directory" => Some(function),
+        _ => None,
+    });
+    binding.visit_block(&shared.expect("one owner of new-directory security").block);
+    for creator in ["prepare_directory_object_security", "prepare_private_namespace_security"] {
+        let mut calls = Calls::default();
+        calls.visit_block(&method(&file, creator).block);
+        assert!(calls.0.iter().any(|call| call == "secure_new_directory"), "{creator}");
+    }
     assert!(
         binding.0,
         "Directory must consume the shared creation-grant policy"
@@ -513,7 +522,7 @@ fn directory_body_retirement_converges_at_service_cleanup_after_exact_owner_fenc
     let mut calls = Calls::default();
     calls.visit_block(&method(&file, "retire_directory_security_body").block);
     let withdrawal = calls.0.iter().position(|name| name == "retain").unwrap();
-    for fence in ["handle_object_count", "find", "any"] {
+    for fence in ["handle_object_reference_count", "find", "any"] {
         assert!(calls.0.iter().position(|name| name == fence).unwrap() < withdrawal);
     }
     let sweep = method(&file, "sweep_directory_security_bodies");
