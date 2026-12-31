@@ -15,6 +15,7 @@ pub mod context;
 pub mod cpu_area;
 pub mod parameters;
 pub mod peb;
+pub mod selector;
 pub mod teb;
 
 pub use context::I386Context;

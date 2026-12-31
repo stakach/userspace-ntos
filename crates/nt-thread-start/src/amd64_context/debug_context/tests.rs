@@ -125,13 +125,13 @@ fn partial_set_does_not_validate_or_select_unrequested_control_or_debug() {
 }
 
 #[test]
-fn partial_set_still_obeys_nt5_native_cs_selection_and_extended_state_rejection() {
-    for cs in [0u16, 0x23, 0x10, 0xffff] {
+fn partial_set_still_obeys_nt5_cs_selection_and_extended_state_rejection() {
+    for cs in [0u16, 0x2b, 0x10, 0xffff] {
         let mut input = context(0x10);
         input.bytes[0x38..0x3a].copy_from_slice(&cs.to_le_bytes());
         assert_eq!(
             input.prepare_set(HIGHEST),
-            Err(CodecError::UnsupportedCompatibilityMode)
+            Err(CodecError::UnsupportedCodeSelector)
         );
     }
     for groups in [0x40, 0x80, 0x50, 0x90] {

@@ -9,11 +9,23 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use nt_wow64::context::{
+    CONTEXT_I386_CONTROL, CONTEXT_I386_SEGMENTS, CODE_SELECTOR, DATA_SELECTOR, TEB_SELECTOR,
+};
+use nt_wow64::cpu_area::CpuAreaInfo;
 use nt_wow64::peb::{Wow64Info, INFO_OFFSET};
+use nt_wow64::selector::{descriptor, ThreadSelectors};
+use nt_wow64::teb::{CPU_AREA_SLOT, TEB32_OFFSET};
+use nt_wow64::{I386Context, Plain};
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+#[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
 const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
+const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+const THREAD_BASIC_INFORMATION: u64 = 0;
+const THREAD_WOW64_CONTEXT: u64 = 29;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const PROCESS_WOW64_INFORMATION: u64 = 26;
 const FLUSH: u32 = 0x8000_0000;
@@ -79,10 +91,17 @@ fn supported_machines(process: usize) -> Result<[u32; 8], u32> {
     }
 }
 
-/// `RtlWow64GetCurrentMachine() -> USHORT`.
+/// `RtlWow64GetCurrentMachine() -> USHORT`: the machine whose code the current thread runs, which
+/// is the guest's in a WOW64 process.
 #[export_name = "RtlWow64GetCurrentMachine"]
 pub extern "system" fn rtl_wow64_get_current_machine() -> u16 {
-    IMAGE_FILE_MACHINE_AMD64
+    let mut machine = IMAGE_FILE_MACHINE_AMD64;
+    #[cfg(target_arch = "x86_64")]
+    if crate::wow64_process::is_wow64() {
+        // SAFETY: the output is a local; a failure leaves it as it is.
+        unsafe { rtl_wow64_get_current_cpu_area(&mut machine, ptr::null_mut(), ptr::null_mut()) };
+    }
+    machine
 }
 
 /// `RtlWow64GetProcessMachines(HANDLE, PUSHORT, PUSHORT) -> NTSTATUS`: the WOW64 machine of the
@@ -182,53 +201,177 @@ pub unsafe extern "system" fn rtl_wow64_is_wow_guest_machine_supported(
     0
 }
 
-/// `RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED*, ULONG, WOW64_CPU_AREA_INFO*)`.
+/// `RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED*, ULONG, WOW64_CPU_AREA_INFO*)`: where the parts of
+/// the CPU area are.
+///
+/// # Safety
+/// `cpu` is a CPU area and `info` is writable, unless null.
 #[export_name = "RtlWow64GetCpuAreaInfo"]
-pub extern "system" fn rtl_wow64_get_cpu_area_info(
-    _cpu: *mut c_void,
+pub unsafe extern "system" fn rtl_wow64_get_cpu_area_info(
+    cpu: *mut c_void,
     _reserved: u32,
-    _info: *mut c_void,
+    info: *mut CpuAreaInfo,
 ) -> u32 {
-    STATUS_NOT_SUPPORTED
+    if cpu.is_null() || info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `WOW64_CPURESERVED` is { USHORT Flags; USHORT Machine; }.
+    let machine = unsafe { ptr::read(cpu.cast::<u16>().add(1)) };
+    match CpuAreaInfo::locate(cpu as u64, machine) {
+        Some(located) => {
+            // SAFETY: the caller owns the output.
+            unsafe { ptr::write(info, located) };
+            STATUS_SUCCESS
+        }
+        None => STATUS_INVALID_PARAMETER,
+    }
 }
 
-/// `RtlWow64GetCurrentCpuArea(USHORT*, void**, void**)`.
+/// `RtlWow64GetCurrentCpuArea(USHORT*, void**, void**)`: the machine, CONTEXT and CONTEXT_EX of
+/// the current thread's guest.
+///
+/// # Safety
+/// Output pointers, when non-null, must be writable.
 #[export_name = "RtlWow64GetCurrentCpuArea"]
-pub extern "system" fn rtl_wow64_get_current_cpu_area(
-    _machine: *mut u16,
-    _context: *mut *mut c_void,
-    _context_ex: *mut *mut c_void,
+pub unsafe extern "system" fn rtl_wow64_get_current_cpu_area(
+    machine: *mut u16,
+    context: *mut *mut c_void,
+    context_ex: *mut *mut c_void,
 ) -> u32 {
-    STATUS_NOT_SUPPORTED
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: GS holds the current TEB; a non-null slot is the thread's CPU area.
+    unsafe {
+        let area: *mut c_void;
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) area,
+            const CPU_AREA_SLOT,
+            options(nostack, preserves_flags, readonly)
+        );
+        let mut info = CpuAreaInfo::default();
+        let status = rtl_wow64_get_cpu_area_info(area, 0, &mut info);
+        if status == STATUS_SUCCESS {
+            if !machine.is_null() {
+                ptr::write(machine, info.machine);
+            }
+            if !context.is_null() {
+                ptr::write(context, info.context as *mut c_void);
+            }
+            if !context_ex.is_null() {
+                ptr::write(context_ex, ptr::read(info.context_ex as *const *mut c_void));
+            }
+        }
+        status
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (machine, context, context_ex, CPU_AREA_SLOT);
+        STATUS_INVALID_PARAMETER
+    }
 }
 
 /// `RtlWow64GetThreadContext(HANDLE, WOW64_CONTEXT*)`.
+///
+/// # Safety
+/// The kernel checks both arguments.
 #[export_name = "RtlWow64GetThreadContext"]
-pub extern "system" fn rtl_wow64_get_thread_context(
-    _thread: *mut c_void,
-    _context: *mut c_void,
+pub unsafe extern "system" fn rtl_wow64_get_thread_context(
+    thread: *mut c_void,
+    context: *mut I386Context,
 ) -> u32 {
-    STATUS_NOT_SUPPORTED
+    // SAFETY: the kernel validates the handle and the buffer.
+    unsafe {
+        nt_ntdll::trap_stubs::nt_query_information_thread(
+            thread as u64,
+            THREAD_WOW64_CONTEXT,
+            context as u64,
+            core::mem::size_of::<I386Context>() as u64,
+            0,
+        ) as u32
+    }
 }
 
 /// `RtlWow64SetThreadContext(HANDLE, const WOW64_CONTEXT*)`.
+///
+/// # Safety
+/// The kernel checks both arguments.
 #[export_name = "RtlWow64SetThreadContext"]
-pub extern "system" fn rtl_wow64_set_thread_context(
-    _thread: *mut c_void,
-    _context: *const c_void,
+pub unsafe extern "system" fn rtl_wow64_set_thread_context(
+    thread: *mut c_void,
+    context: *const I386Context,
 ) -> u32 {
-    STATUS_NOT_SUPPORTED
+    // SAFETY: the kernel validates the handle and the buffer.
+    unsafe {
+        nt_ntdll::trap_stubs::nt_set_information_thread(
+            thread as u64,
+            THREAD_WOW64_CONTEXT,
+            context as u64,
+            core::mem::size_of::<I386Context>() as u64,
+        ) as u32
+    }
 }
 
+/// `THREAD_DESCRIPTOR_INFORMATION`.
+#[repr(C)]
+pub struct ThreadDescriptorInformation {
+    selector: u32,
+    /// `LDT_ENTRY`.
+    entry: [u32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<ThreadDescriptorInformation>() == 12);
+
 /// `RtlWow64GetThreadSelectorEntry(HANDLE, THREAD_DESCRIPTOR_INFORMATION*, ULONG, ULONG*)`.
+///
+/// # Safety
+/// `info` must be writable, and so must `return_length` when non-null.
 #[export_name = "RtlWow64GetThreadSelectorEntry"]
-pub extern "system" fn rtl_wow64_get_thread_selector_entry(
-    _thread: *mut c_void,
-    _info: *mut c_void,
-    _size: u32,
-    _return_length: *mut u32,
+pub unsafe extern "system" fn rtl_wow64_get_thread_selector_entry(
+    thread: *mut c_void,
+    info: *mut ThreadDescriptorInformation,
+    size: u32,
+    return_length: *mut u32,
 ) -> u32 {
-    STATUS_NOT_SUPPORTED
+    if size as usize != core::mem::size_of::<ThreadDescriptorInformation>() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut context = I386Context::zeroed();
+    context.context_flags = CONTEXT_I386_CONTROL | CONTEXT_I386_SEGMENTS;
+    // THREAD_BASIC_INFORMATION: TebBaseAddress is the second word.
+    let mut basic = [0u64; 6];
+    // SAFETY: the kernel writes to local buffers of the given sizes.
+    let (registers, teb) = unsafe {
+        (
+            rtl_wow64_get_thread_context(thread, &mut context),
+            nt_ntdll::trap_stubs::nt_query_information_thread(
+                thread as u64,
+                THREAD_BASIC_INFORMATION,
+                basic.as_mut_ptr() as u64,
+                core::mem::size_of_val(&basic) as u64,
+                0,
+            ) as u32,
+        )
+    };
+    let selectors = if registers == STATUS_SUCCESS {
+        ThreadSelectors { code: context.seg_cs, data: context.seg_ss, teb: context.seg_fs }
+    } else {
+        ThreadSelectors { code: CODE_SELECTOR, data: DATA_SELECTOR, teb: TEB_SELECTOR }
+    };
+    let teb32 = if teb == STATUS_SUCCESS { basic[1] as u32 + TEB32_OFFSET } else { 0 };
+    // SAFETY: the caller owns the structure and the length.
+    unsafe {
+        let Some(entry) = descriptor((*info).selector, selectors, teb32) else {
+            return STATUS_UNSUCCESSFUL;
+        };
+        (*info).entry = [entry as u32, (entry >> 32) as u32];
+        if !return_length.is_null() {
+            ptr::write(return_length, 8);
+        }
+    }
+    STATUS_SUCCESS
 }
 
 /// `RtlWow64SuspendThread(HANDLE, PULONG) -> NTSTATUS`.

@@ -148,6 +148,8 @@ pub(crate) mod lpc_connection_views;
 mod exec_thread_context;
 #[path = "first_thread_context.rs"]
 mod first_thread_context;
+#[path = "wow64_thread_context.rs"]
+mod wow64_thread_context;
 #[path = "wow64_thread_start.rs"]
 mod wow64_thread_start;
 #[path = "initial_thread_creation.rs"]
@@ -13898,7 +13900,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             false,
-            tp_worker_teb_va(slot),
+            self.thread_window(target_pi, slot).teb(),
             nt_ulong_arg(args[1]),
             args[0],
             cid_ptr,
@@ -13947,6 +13949,10 @@ impl ExecNtHandler {
         0
     }
 
+    fn thread_window(&self, pi: usize, slot: usize) -> ThreadWindow {
+        ThreadWindow::new(unsafe { ClientEnvironment::of_process(pi) }.thread_windows, slot)
+    }
+
     fn create_hosted_worker_thread_from_start(
         &mut self,
         owner_pi: usize,
@@ -13970,7 +13976,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             hide_from_debugger,
-            tp_worker_teb_va(worker_slot),
+            self.thread_window(owner_pi, worker_slot).teb(),
             desired_access,
             handle_out,
             client_id_out,
@@ -14007,7 +14013,7 @@ impl ExecNtHandler {
             handle_out,
             0,
         )?;
-        let start = nt_thread_start::Amd64ThreadContext { rsp: tp_worker_context_rsp(slot), ..start };
+        let start = nt_thread_start::Amd64ThreadContext { rsp: self.thread_window(target_pi, slot).context_rsp(), ..start };
         let initial_context = match nt_thread_start::amd64_context::InitialAmd64Context::constructor(
             start, HIGHEST_USER_ADDRESS,
         ) {
@@ -14563,7 +14569,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             false,
-            tp_worker_teb_va(slot),
+            self.thread_window(self.pi, slot).teb(),
             nt_ulong_arg(args[1]),
             args[0],
             args[NT_CREATE_THREAD_CLIENT_ID_ARG],
@@ -15365,6 +15371,14 @@ impl ExecNtHandler {
     ) -> u32 {
         if information_class == 38 {
             return self.nt_query_thread_name(
+                handle,
+                information,
+                information_length,
+                return_length,
+            );
+        }
+        if information_class == 29 {
+            return self.query_thread_wow64_context(
                 handle,
                 information,
                 information_length,
@@ -36742,6 +36756,13 @@ impl ExecNtHandler {
                 }
                 if information_class == 38 {
                     return self.nt_set_thread_name(args[0], args[2], nt_ulong_arg(args[3]));
+                }
+                if information_class == 29 {
+                    return self.set_thread_wow64_context(
+                        args[0],
+                        args[2],
+                        nt_ulong_arg(args[3]),
+                    );
                 }
                 let expected = match nt_process::thread_set_information_length(information_class) {
                     Ok(length) => length,

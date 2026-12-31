@@ -25,12 +25,12 @@ fn start_code_va(role: Option<HostedThreadRole>, teb: u64) -> u64 {
     if role == Some(HostedThreadRole::Main) {
         SMSS_TRAMP_VA
     } else {
-        teb + (TP_WORKER_TRAMP_VA - TP_WORKER_TEB_VA)
+        ThreadWindow::start_code_of(teb)
     }
 }
 
 impl ExecNtHandler {
-    fn resolve_user_thread_for_context(
+    pub(super) fn resolve_user_thread_for_context(
         &self,
         handle: u64,
         required_access: u32,
@@ -219,7 +219,7 @@ impl ExecNtHandler {
         .ok_or(STATUS_NOT_SUPPORTED)
     }
 
-    unsafe fn change_thread(
+    pub(super) unsafe fn change_thread(
         &mut self,
         tid: nt_process::ThreadId,
         tcb: u64,
@@ -275,7 +275,7 @@ impl ExecNtHandler {
     }
 
     /// A debugger that holds the thread at an event sees where it goes on.
-    fn report_changed_context(&mut self, tid: nt_process::ThreadId, change: &LegacyContextRestore) {
+    pub(super) fn report_changed_context(&mut self, tid: nt_process::ThreadId, change: &LegacyContextRestore) {
         let changed = |index: usize| {
             (change.register_mask & (1 << index) != 0).then_some(change.registers[index])
         };

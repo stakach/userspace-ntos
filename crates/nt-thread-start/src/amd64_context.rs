@@ -38,7 +38,7 @@ pub use user_apc::{
     UserApcContinuation, UserApcOptions, UserApcPayload, USER_APC_FRAME_SIZE,
 };
 pub use continue_context::{
-    LegacyContextRestore, NT_NATIVE_CODE_SELECTOR, PLATFORM_NATIVE_CODE_SELECTOR,
+    LegacyContextRestore, CODE32_FLAG, NT_COMPATIBILITY_CODE_SELECTOR, NT_NATIVE_CODE_SELECTOR,
 };
 mod initial_trampoline;
 pub use initial_trampoline::{
@@ -55,7 +55,7 @@ pub enum CodecError {
     InvalidContextAddress,
     InvalidStackPointer,
     InvalidDebugRegisters,
-    UnsupportedCompatibilityMode,
+    UnsupportedCodeSelector,
     UnsupportedDebugRegisters,
     UnsupportedAlignmentCheck,
 }
@@ -69,7 +69,7 @@ impl CodecError {
             | Self::InvalidStackPointer
             | Self::InvalidDebugRegisters => 0xc000_000d,
             Self::UnsupportedExtendedState
-            | Self::UnsupportedCompatibilityMode
+            | Self::UnsupportedCodeSelector
             | Self::UnsupportedDebugRegisters
             | Self::UnsupportedAlignmentCheck => 0xc000_00bb,
         }
@@ -91,6 +91,18 @@ impl CapturedAmd64Context {
         Ok(Self {
             bytes: capture_bytes(read, address, AMD64_CONTEXT_ALIGNMENT)?,
         })
+    }
+
+    /// An empty CONTEXT that asks for the groups in `flags`.
+    pub fn requesting(flags: u32) -> Self {
+        let mut bytes = [0; AMD64_CONTEXT_SIZE];
+        bytes[CONTEXT_FLAGS_OFFSET..CONTEXT_FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
+        Self { bytes }
+    }
+
+    /// The bytes, for another architecture's form of the same registers to change.
+    pub fn as_bytes_mut(&mut self) -> &mut [u8; AMD64_CONTEXT_SIZE] {
+        &mut self.bytes
     }
 
     pub fn as_bytes(&self) -> &[u8; AMD64_CONTEXT_SIZE] {

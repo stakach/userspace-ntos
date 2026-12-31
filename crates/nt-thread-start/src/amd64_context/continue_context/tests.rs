@@ -129,7 +129,7 @@ fn user_eflags_are_sanitized_without_rewriting_stack_pointer() {
     assert_eq!(restore.registers[1], 0x5679);
     let context = context_without_control();
     let restore = context
-        .prepare_continue(1, 3, u64::MAX & !EFLAGS_AC, HIGHEST)
+        .prepare_continue(1, 3, u64::from(u32::MAX) & !EFLAGS_AC, HIGHEST)
         .unwrap();
     assert_eq!(restore.registers[2], (0x40dd5 & !EFLAGS_AC) | 0x202);
     assert_eq!(restore.registers[1], 3);
@@ -184,25 +184,47 @@ fn architecture_and_extended_state_rejections_are_explicit() {
 }
 
 #[test]
-fn nt_logical_and_platform_physical_native_selectors_are_both_explicitly_admitted() {
-    assert_eq!(NT_NATIVE_CODE_SELECTOR, 0x33);
-    assert_eq!(PLATFORM_NATIVE_CODE_SELECTOR, 0x2b);
-    for cs in [NT_NATIVE_CODE_SELECTOR, PLATFORM_NATIVE_CODE_SELECTOR] {
+fn control_with_the_compatibility_selector_goes_to_32_bit_code() {
+    let mut context = context(CONTROL);
+    context.bytes[CS_OFFSET..CS_OFFSET + 2].copy_from_slice(&0x23u16.to_le_bytes());
+    crate::put_u64(&mut context.bytes, CONTEXT_RIP_OFFSET as usize, 0x40_1000);
+    crate::put_u64(&mut context.bytes, CONTEXT_RSP_OFFSET as usize, 0x19_ff00);
+    assert_ne!(prepare(&context).unwrap().registers[2] & CODE32_FLAG, 0);
+    context.bytes[CS_OFFSET] = 0x33;
+    assert_eq!(prepare(&context).unwrap().registers[2] & CODE32_FLAG, 0);
+}
+
+#[test]
+fn thirty_two_bit_code_has_only_32_bit_addresses() {
+    for (offset, error) in [
+        (CONTEXT_RIP_OFFSET, CodecError::InvalidInstructionPointer),
+        (CONTEXT_RSP_OFFSET, CodecError::InvalidStackPointer),
+    ] {
         let mut context = context(CONTROL);
-        context.bytes[CS_OFFSET..CS_OFFSET + 2].copy_from_slice(&cs.to_le_bytes());
-        assert!(prepare(&context).is_ok());
+        context.bytes[CS_OFFSET] = 0x23;
+        crate::put_u64(&mut context.bytes, CONTEXT_RIP_OFFSET as usize, 0x40_1000);
+        crate::put_u64(&mut context.bytes, CONTEXT_RSP_OFFSET as usize, 0x19_ff00);
+        crate::put_u64(&mut context.bytes, offset as usize, 1 << 32);
+        assert_eq!(prepare(&context), Err(error));
     }
 }
 
 #[test]
-fn compatibility_cs_is_rejected_even_when_control_is_not_requested() {
+fn a_continue_without_control_stays_in_the_code_it_came_from() {
+    let partial = context_without_control();
+    let plan = partial.prepare_continue(0x1000, 0x2000, CODE32_FLAG, HIGHEST).unwrap();
+    assert_ne!(plan.registers[2] & CODE32_FLAG, 0);
+}
+
+#[test]
+fn an_unknown_cs_is_rejected_even_when_control_is_not_requested() {
     for flags in [CONTEXT_AMD64, CONTROL] {
-        for cs in [0u16, 0x23, 0x10, 0xffff] {
+        for cs in [0u16, 0x2b, 0x10, 0xffff] {
             let mut context = context(flags);
             context.bytes[CS_OFFSET..CS_OFFSET + 2].copy_from_slice(&cs.to_le_bytes());
             assert_eq!(
                 prepare(&context),
-                Err(CodecError::UnsupportedCompatibilityMode)
+                Err(CodecError::UnsupportedCodeSelector)
             );
         }
     }
@@ -241,7 +263,7 @@ fn rejection_statuses_and_input_bytes_are_preserved() {
         assert_eq!(error.status(), 0xc000_000d);
     }
     for error in [
-        CodecError::UnsupportedCompatibilityMode,
+        CodecError::UnsupportedCodeSelector,
         CodecError::UnsupportedDebugRegisters,
         CodecError::UnsupportedAlignmentCheck,
     ] {

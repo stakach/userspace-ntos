@@ -46,7 +46,7 @@ impl RtlBitmapHeader {
 }
 
 /// Initialize both PEB TLS bitmaps over their inline PEB bits, reserve [`RESERVED_TLS_INDICES`]
-/// and publish the headers in the PEB.
+/// and, in a WOW64 process, the slots of its DLLs, and publish the headers in the PEB.
 ///
 /// # Safety
 /// `peb` is the writable PEB of the process being initialized and no thread has allocated a TLS
@@ -55,6 +55,7 @@ pub unsafe fn publish_process_tls_bitmaps(
     peb: *mut u8,
     tls: *mut RtlBitmapHeader,
     expansion: *mut RtlBitmapHeader,
+    wow64: bool,
 ) {
     // SAFETY: caller contract; the offsets are the x64 PEB layout.
     unsafe {
@@ -70,6 +71,11 @@ pub unsafe fn publish_process_tls_bitmaps(
         crate::rtl::bitmap::clear_all(expansion.cast());
         for index in RESERVED_TLS_INDICES {
             crate::rtl::bitmap::set_bit(tls.cast(), index);
+        }
+        if wow64 {
+            for index in 0..nt_wow64::teb::RESERVED_TLS_SLOTS {
+                crate::rtl::bitmap::set_bit(tls.cast(), index);
+            }
         }
         peb.add(PEB_TLS_BITMAP_OFFSET)
             .cast::<u64>()
@@ -102,6 +108,10 @@ mod tests {
     }
 
     fn start_process() -> Process {
+        start_process_as(false)
+    }
+
+    fn start_process_as(wow64: bool) -> Process {
         let mut process = Process {
             // Dirty PEB bits must not leak into the initialized bitmaps.
             peb: std::vec![0xa5; 0x2c0],
@@ -113,9 +123,15 @@ mod tests {
                 process.peb.as_mut_ptr(),
                 &mut *process.tls,
                 &mut *process.expansion,
+                wow64,
             )
         };
         process
+    }
+
+    #[test]
+    fn a_wow64_process_keeps_the_slots_of_its_dlls() {
+        assert_eq!(tls_alloc(&mut start_process_as(true)), Some(19));
     }
 
     /// `kernel32!TlsAlloc`: the inline bitmap first, then the expansion bitmap.

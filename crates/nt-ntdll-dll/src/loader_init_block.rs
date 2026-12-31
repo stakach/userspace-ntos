@@ -25,6 +25,38 @@ impl SystemDllInitBlock {
         self.rest[index - 1].store(value as u64, Ordering::Release);
     }
 
+    /// What `wow64.dll` and the kernel need of the 32-bit `ntdll`.
+    fn populate_guest(&self, module: u64, entries: GuestEntries) {
+        for (index, value) in [
+            (3, entries.initialize_thunk),
+            (4, entries.exception_dispatcher),
+            (5, entries.apc_dispatcher),
+            (6, entries.callback_dispatcher),
+            (7, entries.thread_start),
+            (8, entries.query_debug_information),
+            (10, entries.init_block),
+            (11, entries.freeze_time_bias),
+        ] {
+            self.set(index, value as usize);
+        }
+        self.set(9, module as usize);
+    }
+
+    /// Write the block to the 32-bit `ntdll`.
+    ///
+    /// # Safety
+    /// `target` is that image's block, and no thread uses it yet.
+    unsafe fn copy_defined_words(&self, target: *mut u64) {
+        // SAFETY: the target has `DEFINED_WORDS` words, and this block has more.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(self).cast::<u64>(),
+                target,
+                DEFINED_WORDS,
+            );
+        }
+    }
+
     fn populate(&self, module: usize, entries: [usize; 5]) {
         for (index, entry) in entries.into_iter().enumerate() {
             self.set(index + 3, entry);
@@ -43,7 +75,24 @@ impl SystemDllInitBlock {
     }
 }
 
+/// Addresses of exports of the 32-bit `ntdll`, 0 for one it does not have.
+#[derive(Clone, Copy)]
+pub struct GuestEntries {
+    pub initialize_thunk: u32,
+    pub exception_dispatcher: u32,
+    pub apc_dispatcher: u32,
+    pub callback_dispatcher: u32,
+    pub thread_start: u32,
+    pub query_debug_information: u32,
+    pub init_block: u32,
+    pub freeze_time_bias: u32,
+}
+
 const _: () = assert!(core::mem::size_of::<SystemDllInitBlock>() == 0xf0);
+
+/// The words with a meaning. The 32-bit `ntdll` has room for these only, although its block also
+/// says it has 0xf0 bytes; its other data follows directly.
+const DEFINED_WORDS: usize = 12;
 
 /// Data export, not a function. The object is initialized on DLL process attach.
 #[unsafe(no_mangle)]
@@ -65,9 +114,43 @@ pub fn install(module: usize) {
     );
 }
 
+/// In a WOW64 process the block describes the 32-bit `ntdll`, and that one has a copy.
+///
+/// # Safety
+/// `entries` are addresses in the 32-bit `ntdll` mapped at `module`.
+#[cfg(not(test))]
+pub unsafe fn install_guest(module: u64, entries: GuestEntries) {
+    LdrSystemDllInitBlock.populate_guest(module, entries);
+    // SAFETY: the export is a writable object with the same layout; no thread uses it yet.
+    unsafe { LdrSystemDllInitBlock.copy_defined_words(entries.init_block as *mut u64) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_32_bit_copy_leaves_the_data_behind_the_block() {
+        let block = SystemDllInitBlock::new();
+        block.populate_guest(
+            0x7c92_0000,
+            GuestEntries {
+                initialize_thunk: 1,
+                exception_dispatcher: 2,
+                apc_dispatcher: 3,
+                callback_dispatcher: 4,
+                thread_start: 5,
+                query_debug_information: 6,
+                init_block: 7,
+                freeze_time_bias: 8,
+            },
+        );
+        let mut guest = [u64::MAX; 30];
+        // SAFETY: the array is longer than the block.
+        unsafe { block.copy_defined_words(guest.as_mut_ptr()) };
+        assert_eq!(guest[..12], [0xf0, 0, 0, 1, 2, 3, 4, 5, 6, 0x7c92_0000, 7, 8]);
+        assert_eq!(guest[12..], [u64::MAX; 18]);
+    }
 
     #[test]
     fn block_has_released_size_and_reserved_words() {

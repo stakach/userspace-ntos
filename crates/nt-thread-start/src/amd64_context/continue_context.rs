@@ -33,10 +33,23 @@ const EFLAGS_OFFSET: usize = 0x44;
 const EFLAGS_AC: u64 = 1 << 18;
 const NT5_USER_EFLAGS_MASK: u64 = 0x40dd5;
 
-/// NT's logical native selector and this platform's actual native64 GDT selector are separate
-/// ABI namespaces. Neither selector denotes NT compatibility mode (0x23).
+/// The code selectors of user mode.
 pub const NT_NATIVE_CODE_SELECTOR: u16 = 0x33;
-pub const PLATFORM_NATIVE_CODE_SELECTOR: u16 = 0x2b;
+pub const NT_COMPATIBILITY_CODE_SELECTOR: u16 = 0x23;
+
+/// In the RFLAGS word of a UserContext: the thread runs 32-bit code. The microkernel exchanges
+/// no selectors, only this bit.
+pub const CODE32_FLAG: u64 = 1 << 32;
+const HIGHEST_32_BIT_ADDRESS: u64 = 0xffff_ffff;
+
+/// The selector of the code that a UserContext flags word belongs to.
+pub(super) const fn code_selector(flags: u64) -> u16 {
+    if flags & CODE32_FLAG != 0 {
+        NT_COMPATIBILITY_CODE_SELECTOR
+    } else {
+        NT_NATIVE_CODE_SELECTOR
+    }
+}
 
 /// Validated native legacy CONTEXT restore payload, with seL4 UserContext register ordering.
 ///
@@ -58,7 +71,7 @@ impl CapturedAmd64Context {
     /// The resume tuple must be the caller's canonical syscall-return continuation, not the
     /// raw faulting SYSCALL instruction reported by a fault transport. It is used whenever
     /// CONTROL is absent, so a partial-group continue cannot accidentally reissue that syscall.
-    /// Segment bases are preserved, as NT5 does; compatibility CS, TestAlert,
+    /// Segment bases are preserved, as NT5 does; TestAlert,
     /// alignment-check exceptions and extended state require implementations beyond this codec.
     pub fn prepare_continue(
         &self,
@@ -67,7 +80,7 @@ impl CapturedAmd64Context {
         resume_flags: u64,
         highest_user_address: u64,
     ) -> Result<LegacyContextRestore, CodecError> {
-        self.validate_native_restore()?;
+        self.validate_restore()?;
         self.prepare_selected(
             highest_user_address,
             Some((resume_ip, resume_sp, resume_flags)),
@@ -76,13 +89,13 @@ impl CapturedAmd64Context {
 
     /// Prepare NtSetContextThread without reading or merging the target's live context.
     /// Absent CONTROL selects no control registers. Segment bases are never selected.
-    /// NT5 selects user CS independently of CONTROL, so even partial requests must supply a
-    /// supported native CS; compatibility mode is not silently inferred from missing bytes.
+    /// NT5 checks user CS independently of CONTROL, so even partial requests must supply one of
+    /// the two code selectors. Only CONTROL changes the size of the code.
     pub fn prepare_set(
         &self,
         highest_user_address: u64,
     ) -> Result<LegacyContextRestore, CodecError> {
-        self.validate_native_restore()?;
+        self.validate_restore()?;
         self.prepare_selected(highest_user_address, None)
     }
 
@@ -97,7 +110,7 @@ impl CapturedAmd64Context {
         resume_flags: u64,
         highest_user_address: u64,
     ) -> Result<LegacyContextRestore, CodecError> {
-        self.validate_native_restore()?;
+        self.validate_restore()?;
         let mut plan = self.prepare_selected(
             highest_user_address,
             Some((resume_ip, resume_sp, resume_flags)),
@@ -107,17 +120,16 @@ impl CapturedAmd64Context {
         Ok(plan)
     }
 
-    fn validate_native_restore(&self) -> Result<(), CodecError> {
+    fn code_selector(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[CS_OFFSET], self.bytes[CS_OFFSET + 1]])
+    }
+
+    fn validate_restore(&self) -> Result<(), CodecError> {
         self.validate_native_groups()?;
-        // NT5 KeContextToKframes chooses native versus compatibility CS independently of the
-        // CONTROL group. This native-only path must not silently choose a compatibility frame.
-        if !matches!(
-            u16::from_le_bytes(self.bytes[CS_OFFSET..CS_OFFSET + 2].try_into().unwrap()),
-            NT_NATIVE_CODE_SELECTOR | PLATFORM_NATIVE_CODE_SELECTOR
-        ) {
-            return Err(CodecError::UnsupportedCompatibilityMode);
+        match self.code_selector() {
+            NT_NATIVE_CODE_SELECTOR | NT_COMPATIBILITY_CODE_SELECTOR => Ok(()),
+            _ => Err(CodecError::UnsupportedCodeSelector),
         }
-        Ok(())
     }
 
     fn prepare_selected(
@@ -129,7 +141,12 @@ impl CapturedAmd64Context {
             Some((
                 captured_u64(&self.bytes, CONTEXT_RIP_OFFSET),
                 captured_u64(&self.bytes, CONTEXT_RSP_OFFSET),
-                read_u32(&self.bytes, EFLAGS_OFFSET) as u64,
+                read_u32(&self.bytes, EFLAGS_OFFSET) as u64
+                    | if self.code_selector() == NT_COMPATIBILITY_CODE_SELECTOR {
+                        CODE32_FLAG
+                    } else {
+                        0
+                    },
             ))
         } else {
             continuation
@@ -137,6 +154,11 @@ impl CapturedAmd64Context {
         let mut registers = [0; 20];
         let mut register_mask = 0;
         if let Some((ip, sp, flags)) = control {
+            let highest_user_address = if flags & CODE32_FLAG != 0 {
+                highest_user_address.min(HIGHEST_32_BIT_ADDRESS)
+            } else {
+                highest_user_address
+            };
             if ip == 0 || ip > highest_user_address {
                 return Err(CodecError::InvalidInstructionPointer);
             }
@@ -148,7 +170,7 @@ impl CapturedAmd64Context {
             }
             registers[0] = ip;
             registers[1] = sp;
-            registers[2] = (flags & NT5_USER_EFLAGS_MASK) | 0x202;
+            registers[2] = (flags & (NT5_USER_EFLAGS_MASK | CODE32_FLAG)) | 0x202;
             register_mask = 0x7;
         }
         if self.flags() & INTEGER == INTEGER {

@@ -554,9 +554,10 @@ unsafe fn data_directory(base: u64, idx: u64) -> (u32, u32) {
     unsafe {
         let e_lfanew = rd32(base, 0x3c) as u64;
         // NT headers: Signature(4) + FileHeader(20) = 24; OptionalHeader starts at e_lfanew+24.
-        // OptionalHeader is PE32+ (Magic 0x20b): DataDirectory begins at OptionalHeader+112.
+        // The program of a WOW64 process and its 32-bit DLLs are PE32; all other images are PE32+.
         let opt = base + e_lfanew + 24;
-        let dd = opt + 112 + idx * 8;
+        let directories = if rd16(opt, 0) == 0x10b { 96 } else { 112 };
+        let dd = opt + directories + idx * 8;
         let va = core::ptr::read_unaligned(dd as *const u32);
         let sz = core::ptr::read_unaligned((dd + 4) as *const u32);
         (va, sz)
@@ -1104,24 +1105,18 @@ pub unsafe fn ldr_initialize_thread() -> u32 {
         } else {
             0
         };
-        let (tls_rva, tls_size) = unsafe { data_directory(base, 9) };
         modules[count] = nt_ntdll::loader::thread::ThreadModuleState {
             base,
             entry_point_rva: unsafe { entry_point_rva(base) },
             flags,
-            has_tls: tls_rva != 0 && tls_size >= 0x28,
+            has_tls: unsafe { has_static_tls(base) },
             is_ntdll: is_ntdll_base(table, base),
         };
         count += 1;
     }
     let executable_tls_base = {
         let base = unsafe { EXE_BASE };
-        let (tls_rva, tls_size) = if base != 0 {
-            unsafe { data_directory(base, 9) }
-        } else {
-            (0, 0)
-        };
-        if tls_rva != 0 && tls_size >= 0x28 {
+        if base != 0 && unsafe { has_static_tls(base) } {
             base
         } else {
             0
@@ -1245,12 +1240,11 @@ pub unsafe fn ldr_shutdown_thread(teb: u64, process_shutdown: bool) -> u32 {
             } else {
                 0
             };
-            let (tls_rva, tls_size) = unsafe { data_directory(base, 9) };
             modules[count] = nt_ntdll::loader::thread::ThreadModuleState {
                 base,
                 entry_point_rva: unsafe { entry_point_rva(base) },
                 flags,
-                has_tls: tls_rva != 0 && tls_size >= 0x28,
+                has_tls: unsafe { has_static_tls(base) },
                 is_ntdll: is_ntdll_base(table, base),
             };
             count += 1;
@@ -1258,12 +1252,7 @@ pub unsafe fn ldr_shutdown_thread(teb: u64, process_shutdown: bool) -> u32 {
     }
     let executable_tls_base = if committed {
         let base = unsafe { EXE_BASE };
-        let (tls_rva, tls_size) = if base != 0 {
-            unsafe { data_directory(base, 9) }
-        } else {
-            (0, 0)
-        };
-        if tls_rva != 0 && tls_size >= 0x28 {
+        if base != 0 && unsafe { has_static_tls(base) } {
             base
         } else {
             0
@@ -1694,10 +1683,10 @@ unsafe fn current_teb() -> *mut Teb {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn image_tls_directory(base: u64) -> Option<nt_ntdll::loader::tls::ImageTlsDirectory> {
-    let (rva, size) = unsafe { data_directory(base, 9) };
-    if rva == 0 || size < 0x28 {
+    if !unsafe { has_static_tls(base) } {
         return None;
     }
+    let (rva, _) = unsafe { data_directory(base, 9) };
     let directory = base + rva as u64;
     Some(nt_ntdll::loader::tls::ImageTlsDirectory {
         start_address_of_raw_data: unsafe { core::ptr::read_unaligned(directory as *const u64) },
@@ -1710,6 +1699,19 @@ unsafe fn image_tls_directory(base: u64) -> Option<nt_ntdll::loader::tls::ImageT
         },
         size_of_zero_fill: unsafe { core::ptr::read_unaligned((directory + 0x20) as *const u32) },
     })
+}
+
+/// Whether this loader makes TLS blocks for the image. The 32-bit `ntdll` does it for a PE32 one.
+///
+/// # Safety
+/// `base` must be a mapped PE image.
+#[cfg(target_arch = "x86_64")]
+unsafe fn has_static_tls(base: u64) -> bool {
+    // SAFETY: reading the mapped PE headers per the contract.
+    unsafe {
+        let (rva, size) = data_directory(base, 9);
+        rva != 0 && size >= 0x28 && rd16(base, u64::from(rd32(base, 0x3c)) + 24) == 0x20b
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2718,7 +2720,46 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
         }
     };
 
-    // NtMapViewOfSection(Section, NtCurrentProcess(), &BaseAddress, ZeroBits=0, CommitSize=0,
+    let Ok(base_address) = (unsafe { map_section(section, load, 0) }) else {
+        return 0;
+    };
+    unsafe { (&mut *table).push(name.key(), &module_path[..module_path_len], base_address) };
+    base_address
+}
+
+/// Map the image `nt_path` for data and code access, relocated to where it is. `zero_bits` limits
+/// that address. The image does not become a loaded module; `key` names its view.
+///
+/// # Safety
+/// On-target hosted process under the loader lock or before a second thread exists.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn map_image(nt_path: &[u16], key: &[u8], zero_bits: u64) -> Result<u64, u32> {
+    let mut name = UnicodeString::default();
+    name.length = (nt_path.len() * 2) as u16;
+    name.maximum_length = name.length;
+    name.buffer = nt_path.as_ptr() as u64;
+    let section = unsafe { rtlp_map_file(core::ptr::addr_of!(name) as *const u8, 0x40) }
+        .map_err(|error| error.status)?;
+    match unsafe { dll_relocation::DllLoad::reserve(key) } {
+        Ok(load) => unsafe { map_section(section, load, zero_bits) },
+        Err(status) => {
+            unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
+            Err(status)
+        }
+    }
+}
+
+/// Map an image section, close it and relocate the view.
+///
+/// # Safety
+/// `section` is an image section handle this call consumes.
+#[cfg(target_arch = "x86_64")]
+unsafe fn map_section(
+    section: u64,
+    load: dll_relocation::DllLoad,
+    zero_bits: u64,
+) -> Result<u64, u32> {
+    // NtMapViewOfSection(Section, NtCurrentProcess(), &BaseAddress, ZeroBits, CommitSize=0,
     //                    &SectionOffset=NULL, &ViewSize, InheritDisposition=1, AllocationType=0,
     //                    Protect=PAGE_EXECUTE_READ). The canonical image mapper supplies the base
     // and extent; the in-process loader, not the kernel, applies any required relocation.
@@ -2730,7 +2771,7 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
             section,
             NT_CURRENT_PROCESS,
             core::ptr::addr_of_mut!(base_address) as u64,
-            0,
+            zero_bits,
             0,
             0,
             core::ptr::addr_of_mut!(view_size) as u64,
@@ -2745,14 +2786,9 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
             nt_ntdll::loader::file_map_failure::FileMapFailureStage::MapView,
             st as u32,
         );
-        let _ = unsafe { load.finish(base_address, view_size, st as u32) };
-        return 0;
     }
-    if unsafe { load.finish(base_address, view_size, st as u32) }.is_err() {
-        return 0;
-    }
-    unsafe { (&mut *table).push(name.key(), &module_path[..module_path_len], base_address) };
-    base_address
+    unsafe { load.finish(base_address, view_size, st as u32) }?;
+    Ok(base_address)
 }
 
 /// Return an existing dependency or complete one retained failed import transaction in place.
@@ -3173,9 +3209,14 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
             core::hint::unreachable_unchecked()
         }
     }
-    // Snap the executable's imports and recursively load its dependencies.
+    // Snap the executable's imports and recursively load its dependencies. Those of a 32-bit
+    // executable are the 32-bit loader's work.
     // SAFETY: on-target mapped-image walk + IAT write + dependent-DLL load syscalls.
-    let out = unsafe { snap_all_imports(image_base, ntdll_base) };
+    let out = if crate::wow64_process::is_wow64() {
+        SnapResult::default()
+    } else {
+        unsafe { snap_all_imports(image_base, ntdll_base) }
+    };
     if out.status != 0 {
         drop(_loader_lock);
         unsafe {

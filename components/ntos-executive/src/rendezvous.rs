@@ -105,6 +105,7 @@ pub(crate) unsafe fn spawn_slot_thread(
     if target_pi >= MAX_PI || slot >= TP_WORKER_SLOT_COUNT || pml4 == 0 || !fault_ep.is_valid() {
         return Err(HostedThreadSpawnFailure::Unstarted);
     }
+    let window = ThreadWindow::new(ClientEnvironment::of_process(target_pi).thread_windows, slot);
     let Some(peb_va) = handler
         .pm_pid_for_pi(target_pi)
         .and_then(|pid| handler.pm.peb_base(pid))
@@ -125,13 +126,13 @@ pub(crate) unsafe fn spawn_slot_thread(
         let initial_teb = match stack_origin {
             ThreadStackOrigin::Caller(initial_teb) => initial_teb,
             ThreadStackOrigin::ConstructorStack => {
-                if start.rsp != tp_worker_context_rsp(slot) {
+                if start.rsp != window.context_rsp() {
                     return Err(HostedThreadSpawnFailure::Unstarted);
                 }
                 nt_thread_start::InitialTeb64 {
-                    stack_base: tp_worker_stack_top(slot),
-                    stack_limit: tp_worker_stack_base(slot),
-                    allocated_stack_base: tp_worker_stack_base(slot),
+                    stack_base: window.stack_top(),
+                    stack_limit: window.stack_base(),
+                    allocated_stack_base: window.stack_base(),
                 }
             }
         };
@@ -156,11 +157,11 @@ pub(crate) unsafe fn spawn_slot_thread(
             arg1: start.rdx,
             user_context,
             scr: tp_worker_env_scratch_va(target_pi, slot),
-            teb_va: tp_worker_teb_va(slot),
-            stack_base: tp_worker_stack_base(slot),
+            teb_va: window.teb(),
+            stack_base: window.stack_base(),
             stack_frames: TP_WORKER_STACK_FRAMES,
-            ipcbuf_va: tp_worker_ipcbuf_va(slot),
-            tramp_va: tp_worker_tramp_va(slot),
+            ipcbuf_va: window.ipc_buffer(),
+            tramp_va: window.start_code(),
             peb_va,
             stack_mirror_va: tp_worker_stack_mirror_va(target_pi, slot),
             fault_ep,

@@ -14,6 +14,7 @@ use borrowed_client_pages::{basic_information, first_overlap, is_resident, next_
 const KUSER_VA: u64 = 0x7ffe_0000;
 const GUI: usize = 4;
 const CONSOLE: usize = 5;
+const WOW64: usize = 6;
 const VIEW: u64 = win32k_session_views::CLIENT_BASE;
 
 thread_local! {
@@ -27,6 +28,20 @@ unsafe fn kuser_page_alias_get(pi: usize) -> u64 {
 unsafe fn kuser_page_source(_: usize) -> u64 {
     77
 }
+
+/// Stand-in for the addresses that processes are created with.
+struct ClientEnvironment(Option<(u64, u64)>);
+
+impl ClientEnvironment {
+    unsafe fn of_process(pi: usize) -> Self {
+        Self((pi == WOW64).then_some((LOW_PAGES, KUSER_VA - LOW_PAGES)))
+    }
+    fn low_pages(self) -> Option<(u64, u64)> {
+        self.0
+    }
+}
+
+const LOW_PAGES: u64 = 0x7f60_0000;
 
 mod win32k_session_views {
     use nt_memory_manager::session_view_band::{ClientRegion, CommittedPage, SessionViewBand};
@@ -138,6 +153,19 @@ fn nothing_is_placed_over_a_borrowed_page() {
             assert_eq!(first_overlap(pi, VIEW + win32k_session_views::BYTES, SYSTEM.0), None);
         }
         assert_eq!(first_overlap(CONSOLE, KUSER_VA, KUSER_VA + 0x1000), None);
+    }
+}
+
+/// #1480: the TEBs of a WOW64 process's later threads go there.
+#[test]
+fn a_wow64_process_places_nothing_among_its_system_pages() {
+    world();
+    unsafe {
+        let low = Some((LOW_PAGES, KUSER_VA));
+        assert_eq!(first_overlap(WOW64, LOW_PAGES, LOW_PAGES + 0x1000), low);
+        assert_eq!(first_overlap(WOW64, 0x1_0000, KUSER_VA), low);
+        assert_eq!(first_overlap(WOW64, 0x1_0000, LOW_PAGES), None);
+        assert_eq!(first_overlap(CONSOLE, LOW_PAGES, KUSER_VA), None, "a 64-bit process");
     }
 }
 

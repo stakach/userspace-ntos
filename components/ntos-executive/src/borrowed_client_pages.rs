@@ -67,7 +67,8 @@ pub(crate) unsafe fn next_base_after(pi: usize, page: u64) -> Option<u64> {
 
 /// The first range in `[base, end)` that no allocation or view may take. The session window is
 /// kept for every process: one that becomes a GUI process later must find it empty. So are the
-/// addresses of a driver's own memory, where no driver could reach the caller's (#1180).
+/// addresses of a driver's own memory, where no driver could reach the caller's (#1180), and what
+/// a WOW64 process needs below 2 GB for itself and its threads.
 pub(crate) unsafe fn first_overlap(pi: usize, base: u64, end: u64) -> Option<(u64, u64)> {
     const SESSION: (u64, u64) = (
         win32k_session_views::CLIENT_BASE,
@@ -77,7 +78,10 @@ pub(crate) unsafe fn first_overlap(pi: usize, base: u64, end: u64) -> Option<(u6
     let system = nt_executive_layout::client::SYSTEM_RESERVED
         .iter()
         .map(|region| (region.base, region.end()));
-    shared.into_iter().chain([SESSION]).chain(system).filter(|range| range.0 < end && base < range.1).min()
+    let environment = ClientEnvironment::of_process(pi)
+        .low_pages()
+        .map(|(base, size)| (base, base + size));
+    shared.into_iter().chain([SESSION]).chain(system).chain(environment).filter(|range| range.0 < end && base < range.1).min()
 }
 
 /// Copy page-contained bytes, or refuse when `address` is not in a borrowed page.

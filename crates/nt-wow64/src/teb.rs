@@ -13,6 +13,8 @@ pub const TEB_PAIR_BYTES: u64 = TEB32_OFFSET as u64 + size_of::<Teb32>() as u64;
 
 /// `WOW64_TLS_CPURESERVED`: the 64-bit TLS slot that holds the CPU area's address.
 const TLS_CPU_AREA: usize = 1;
+/// `WOW64_TLS_MAX_NUMBER`: the 64-bit TLS slots from 0 that belong to the WOW64 DLLs.
+pub const RESERVED_TLS_SLOTS: u32 = 19;
 
 const STATIC_BUFFER_UNITS: usize = 261;
 /// The end of the exception handler list.

@@ -3426,7 +3426,7 @@ pub(super) unsafe fn report(
             require_vspace_asid(target_pml4, b"dbgk-breakin-target");
             map_image_skeleton(target_pml4, 1);
             map_hosted_client_env_pt(target_pml4);
-            map_tp_worker_target_lane_pts(target_pml4);
+            map_thread_window_pts(target_pml4);
             let target = nt_handler.pm.create_process("dbgk-breakin.exe", None, None);
             nt_handler.pm.set_image_base(target, 0x0000_0001_A000_0000);
             let brk_test_claim = nt_handler

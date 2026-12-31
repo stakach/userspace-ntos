@@ -121,3 +121,12 @@ fn a_general_protection_fault_is_decoded_from_its_instruction() {
     assert!(calls(delivery, "cpu_fault", "process_memory_read_status"));
     assert!(calls(delivery, "cpu_fault", "general_protection"));
 }
+
+/// A WOW64 thread has a 32-bit and a 64-bit stack, and the frame goes on the one the faulting
+/// code uses. Judged by the bounds of the other, a frame that fits ends the process (#1480).
+#[test]
+fn the_frame_is_checked_against_the_stack_the_thread_faulted_on() {
+    let delivery = include_str!("../../../components/ntos-executive/src/user_exception_delivery.rs");
+    assert!(calls(delivery, "deliver_user_exception", "exception_stack_bottom"));
+    assert!(calls(delivery, "exception_stack_bottom", "extent_at"));
+}

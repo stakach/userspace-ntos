@@ -8,10 +8,13 @@
 //!
 //! ```text
 //!   new RSP -> CONTEXT          (0x4d0, 16-byte aligned)
-//!              EXCEPTION_RECORD (0x98)
-//!              ULONG64 Alignment
+//!              CONTEXT_EX       (0x18), 8 bytes of padding
+//!              EXCEPTION_RECORD (0x98), 8 bytes of padding
 //!              MACHINE_FRAME    (Rip, SegCs, EFlags, Rsp, SegSs: 5 qwords)
 //! ```
+//!
+//! WOW64 depends on these places: `wow64!Wow64PrepareForException` moves the frame to the 64-bit
+//! stack by them, and `wow64cpu!BTCpuResetToConsistentState` rewrites the machine frame.
 
 use crate::{AMD64_CONTEXT_SIZE, CONTEXT_RIP_OFFSET, CONTEXT_RSP_OFFSET};
 
@@ -26,12 +29,16 @@ pub use privileged_instruction::{is_privileged_instruction, PRIVILEGED_INSTRUCTI
 
 pub const EXCEPTION_RECORD_SIZE: usize = 0x98;
 pub const MACHINE_FRAME_SIZE: usize = 0x28;
+const CONTEXT_EX_SIZE: usize = 0x18;
 /// `sizeof(KUSER_EXCEPTION_STACK)`: its members, padded to the CONTEXT's 16-byte alignment.
-pub const KUSER_EXCEPTION_STACK_SIZE: usize =
-    (AMD64_CONTEXT_SIZE + EXCEPTION_RECORD_SIZE + 8 + MACHINE_FRAME_SIZE + 15) & !15;
-const _: () = assert!(KUSER_EXCEPTION_STACK_SIZE == 0x5a0);
-const RECORD_OFFSET: usize = AMD64_CONTEXT_SIZE;
+pub const KUSER_EXCEPTION_STACK_SIZE: usize = (MACHINE_FRAME_OFFSET + MACHINE_FRAME_SIZE + 15) & !15;
+const _: () = assert!(KUSER_EXCEPTION_STACK_SIZE == 0x5c0);
+const CONTEXT_EX_OFFSET: usize = AMD64_CONTEXT_SIZE;
+const RECORD_OFFSET: usize = CONTEXT_EX_OFFSET + CONTEXT_EX_SIZE + 8;
 const MACHINE_FRAME_OFFSET: usize = RECORD_OFFSET + EXCEPTION_RECORD_SIZE + 8;
+const _: () = assert!(RECORD_OFFSET == 0x4F0 && MACHINE_FRAME_OFFSET == 0x590);
+/// The offset Windows gives the extended state of a context without any.
+const ABSENT_XSTATE_OFFSET: u32 = 25;
 pub const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
 
 pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
@@ -280,6 +287,17 @@ pub fn plan_user_exception_stack(
         .ok_or(FramePlanError::OutsideStack)?;
     let mut bytes = [0u8; KUSER_EXCEPTION_STACK_SIZE];
     bytes[..AMD64_CONTEXT_SIZE].copy_from_slice(context);
+    // CONTEXT_EX { All, Legacy, XState }: an offset from here and a length each.
+    let to_context = (CONTEXT_EX_OFFSET as u32).wrapping_neg();
+    let context_ex = [
+        to_context, (CONTEXT_EX_OFFSET + CONTEXT_EX_SIZE) as u32,
+        to_context, AMD64_CONTEXT_SIZE as u32,
+        ABSENT_XSTATE_OFFSET, 0,
+    ];
+    for (index, value) in context_ex.into_iter().enumerate() {
+        let offset = CONTEXT_EX_OFFSET + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
     bytes[RECORD_OFFSET..RECORD_OFFSET + EXCEPTION_RECORD_SIZE].copy_from_slice(&record.encode());
     // MACHINE_FRAME { Rip, SegCs, EFlags, Rsp, SegSs } from the delivered CONTEXT.
     let rip = read_u64(context, CONTEXT_RIP_OFFSET as usize);
@@ -404,20 +422,24 @@ mod tests {
         let mut delivered = context(rsp, rip);
         delivered[0x78..0x80].copy_from_slice(&0x1111u64.to_le_bytes()); // Rax
         let frame = plan_user_exception_stack(&delivered, &record, 0x7_0000_0000).unwrap();
-        assert_eq!(frame.rsp, (rsp - 0x5a0) & !15);
+        assert_eq!(frame.rsp, (rsp - 0x5c0) & !15);
         assert_eq!(frame.rsp % 16, 0);
         assert_eq!(frame.rdx, frame.rsp);
-        assert_eq!(frame.rcx, frame.rsp + 0x4d0);
+        assert_eq!(frame.rcx, frame.rsp + 0x4f0);
         // The CONTEXT is the first 0x4d0 bytes, unchanged.
         assert_eq!(&frame.bytes[..AMD64_CONTEXT_SIZE], &delivered[..]);
+        // Its CONTEXT_EX says that there is no extended state.
+        let context_ex: [i32; 6] = core::array::from_fn(|index|
+            i32::from_le_bytes(frame.bytes[0x4d0 + index * 4..][..4].try_into().unwrap()));
+        assert_eq!(context_ex, [-0x4d0, 0x4e8, -0x4d0, 0x4d0, 25, 0]);
         // The EXCEPTION_RECORD follows it.
-        let record_bytes = &frame.bytes[0x4d0..0x4d0 + 0x98];
+        let record_bytes = &frame.bytes[0x4f0..0x4f0 + 0x98];
         assert_eq!(u32::from_le_bytes(record_bytes[0..4].try_into().unwrap()), STATUS_ACCESS_VIOLATION);
         assert_eq!(read_u64(record_bytes, 0x10), 0x1_4000_1234);
         assert_eq!(u32::from_le_bytes(record_bytes[0x18..0x1c].try_into().unwrap()), 2);
         assert_eq!((read_u64(record_bytes, 0x20), read_u64(record_bytes, 0x28)), (1, 0x10));
         // Then 8 bytes of alignment and the MACHINE_FRAME.
-        let machine = &frame.bytes[0x570..0x598];
+        let machine = &frame.bytes[0x590..0x5b8];
         assert_eq!(
             [0, 8, 16, 24, 32].map(|offset| read_u64(machine, offset)),
             [0x1_4000_1234, 0x33, 0x246, rsp, 0x2b]

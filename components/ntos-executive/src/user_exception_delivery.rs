@@ -112,6 +112,22 @@ pub(crate) fn debug_record(fault: HardwareFault, ip: u64) -> nt_process::dbgk::E
         .with_parameters(&record.parameters[..record.parameter_count as usize])
 }
 
+/// The lowest address of the stack the frame goes on. A WOW64 thread has two stacks: its 32-bit
+/// code faults on the one its creator allocated, not on the 64-bit one the kernel recorded.
+unsafe fn exception_stack_bottom(
+    pi: usize,
+    runtime: &crate::hosted_thread_runtime::HostedThreadRuntime,
+    stack_pointer: u64,
+    flags: u64,
+) -> Option<u64> {
+    if flags & nt_thread_start::amd64_context::CODE32_FLAG == 0 {
+        return Some(runtime.user_stack_allocation_base);
+    }
+    process_vm_region_map(pi)?
+        .extent_at(stack_pointer.checked_sub(1)?)
+        .map(|extent| extent.allocation_base)
+}
+
 /// Deliver `fault` raised at `ip` by the thread behind `badge` in process `pi`.
 /// On success the thread has been restarted at the dispatcher and its fault Call retired.
 pub(crate) unsafe fn deliver_user_exception(
@@ -130,6 +146,8 @@ pub(crate) unsafe fn deliver_user_exception(
     // The fault saved the thread's full user state; only the reported RIP can differ.
     let mut live = snapshot.registers;
     live[0] = delivered_ip;
+    let stack_bottom = exception_stack_bottom(pi, &runtime, live[1], live[2])
+        .ok_or(NotDelivered::Unwritable(Unwritable { tid: runtime.tid, code: record.code }))?;
     let (ntdll_base, ntdll_pe) = ntdll;
     let dispatcher = ntdll_pe
         .export_rva_by_name("KiUserExceptionDispatcher")
@@ -143,7 +161,7 @@ pub(crate) unsafe fn deliver_user_exception(
         &snapshot.debug,
         &record,
         dispatcher,
-        runtime.user_stack_allocation_base,
+        stack_bottom,
         crate::exec_handler::HIGHEST_USER_ADDRESS,
     )
     .map_err(|_| NotDelivered::Unwritable(Unwritable { tid: runtime.tid, code: record.code }))?;

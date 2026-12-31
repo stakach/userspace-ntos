@@ -2,11 +2,10 @@
 //! `KUSER_EXCEPTION_STACK` below its stack pointer and the register install that resumes it at
 //! `ntdll!KiUserExceptionDispatcher`. Pure: nothing is written and no thread is changed.
 
-use super::{CapturedAmd64Context, CodecError, LegacyContextRestore, CONTEXT_AMD64, LEGACY_FLOATING_POINT_BYTES};
+use super::{CapturedAmd64Context, CodecError, LegacyContextRestore, CODE32_FLAG, CONTEXT_AMD64, LEGACY_FLOATING_POINT_BYTES};
 use crate::user_exception::{
     plan_user_exception_stack, ExceptionRecord, FramePlanError, KUSER_EXCEPTION_STACK_SIZE,
 };
-use crate::AMD64_CONTEXT_SIZE;
 
 /// `CONTEXT_ALL`: control, integer, segments, floating point and debug registers.
 const CONTEXT_ALL: u32 = CONTEXT_AMD64 | 0x1f;
@@ -40,8 +39,7 @@ pub fn prepare_user_exception(
     if dispatcher == 0 || dispatcher > highest_user_address {
         return Err(UserExceptionError::InvalidDispatcher);
     }
-    let mut context = CapturedAmd64Context { bytes: [0; AMD64_CONTEXT_SIZE] };
-    context.bytes[0x30..0x34].copy_from_slice(&CONTEXT_ALL.to_le_bytes());
+    let mut context = CapturedAmd64Context::requesting(CONTEXT_ALL);
     context.publish_legacy_registers(live).map_err(UserExceptionError::Codec)?;
     context.publish_legacy_floating_point(floating_point).map_err(UserExceptionError::Codec)?;
     context.publish_legacy_debug_registers(debug).map_err(UserExceptionError::Codec)?;
@@ -59,12 +57,15 @@ pub fn prepare_user_exception(
     registers[1] = planned.rsp;
     registers[5] = planned.rcx;
     registers[6] = planned.rdx;
+    // The dispatcher is 64-bit code, also for a fault in 32-bit code.
+    registers[2] &= !CODE32_FLAG;
+    let leaves_32_bit_code = u64::from(live[2] & CODE32_FLAG != 0) << 2;
     Ok(PreparedUserException {
         frame_va: planned.rsp,
         frame: planned.bytes,
         install: LegacyContextRestore {
             registers,
-            register_mask: (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6),
+            register_mask: (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6) | leaves_32_bit_code,
             floating_point: None,
             debug: None,
         },
@@ -117,7 +118,7 @@ mod tests {
         assert_eq!(prepared.frame_va % 16, 0);
         assert_eq!(prepared.install.registers[0], 0x7ffb_7000_4000);
         assert_eq!(prepared.install.registers[1], prepared.frame_va);
-        assert_eq!(prepared.install.registers[5], prepared.frame_va + 0x4d0);
+        assert_eq!(prepared.install.registers[5], prepared.frame_va + 0x4f0);
         assert_eq!(prepared.install.registers[6], prepared.frame_va);
         // Other registers keep their fault-time values (they are not selected).
         assert_eq!(prepared.install.registers[3], 0xaaaa);
@@ -126,7 +127,23 @@ mod tests {
         let u64_at = |offset: usize| u64::from_le_bytes(context[offset..offset + 8].try_into().unwrap());
         assert_eq!(u32::from_le_bytes(context[0x30..0x34].try_into().unwrap()), CONTEXT_ALL);
         assert_eq!((u64_at(0xf8), u64_at(0x98), u64_at(0x78)), (0x1_4000_2000, 0x100_1000_8f48, 0xaaaa));
-        assert_eq!(u32::from_le_bytes(prepared.frame[0x4d0..0x4d4].try_into().unwrap()), STATUS_ACCESS_VIOLATION);
+        assert_eq!(u32::from_le_bytes(prepared.frame[0x4f0..0x4f4].try_into().unwrap()), STATUS_ACCESS_VIOLATION);
+    }
+
+    #[test]
+    fn a_fault_in_32_bit_code_is_dispatched_by_64_bit_code() {
+        let mut registers = live();
+        registers[0] = 0x40_2000;
+        registers[1] = 0x19_ff00;
+        registers[2] = 0x246 | CODE32_FLAG;
+        let (record, _) = classify(HardwareFault::DivideError, registers[0]);
+        let prepared = prepare_user_exception(
+            &registers, &fpu(), &[0; 6], &record, 0x7ffb_7000_4000, 0x18_0000, HIGHEST_USER,
+        )
+        .unwrap();
+        assert_eq!(prepared.frame[0x38..0x3a], [0x23, 0]);
+        assert_eq!(prepared.install.registers[2], 0x246);
+        assert_ne!(prepared.install.register_mask & 1 << 2, 0);
     }
 
     #[test]
