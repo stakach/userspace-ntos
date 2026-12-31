@@ -1095,7 +1095,7 @@ pub(crate) unsafe fn spawn_sec_image(
     trace_spawn_phase(pi, b"image-vad");
     // The stack + IPC buffer live in the relocated cluster region (out of the ELF reserve).
     map_initial_process_cluster_pt(pi, pml4);
-    map_initial_process_tp_worker_target_lane_pts(pi, pml4);
+    map_initial_process_thread_window_pts(pi, pml4, environment);
     if setup_env {
         map_initial_process_hosted_client_env_pt(pi, pml4);
     }

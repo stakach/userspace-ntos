@@ -13900,7 +13900,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             false,
-            tp_worker_teb_va(slot),
+            self.thread_window(target_pi, slot).teb(),
             nt_ulong_arg(args[1]),
             args[0],
             cid_ptr,
@@ -13949,6 +13949,10 @@ impl ExecNtHandler {
         0
     }
 
+    fn thread_window(&self, pi: usize, slot: usize) -> ThreadWindow {
+        ThreadWindow::new(unsafe { ClientEnvironment::of_process(pi) }.thread_windows, slot)
+    }
+
     fn create_hosted_worker_thread_from_start(
         &mut self,
         owner_pi: usize,
@@ -13972,7 +13976,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             hide_from_debugger,
-            tp_worker_teb_va(worker_slot),
+            self.thread_window(owner_pi, worker_slot).teb(),
             desired_access,
             handle_out,
             client_id_out,
@@ -14009,7 +14013,7 @@ impl ExecNtHandler {
             handle_out,
             0,
         )?;
-        let start = nt_thread_start::Amd64ThreadContext { rsp: tp_worker_context_rsp(slot), ..start };
+        let start = nt_thread_start::Amd64ThreadContext { rsp: self.thread_window(target_pi, slot).context_rsp(), ..start };
         let initial_context = match nt_thread_start::amd64_context::InitialAmd64Context::constructor(
             start, HIGHEST_USER_ADDRESS,
         ) {
@@ -14565,7 +14569,7 @@ impl ExecNtHandler {
             start,
             create_suspended,
             false,
-            tp_worker_teb_va(slot),
+            self.thread_window(self.pi, slot).teb(),
             nt_ulong_arg(args[1]),
             args[0],
             args[NT_CREATE_THREAD_CLIENT_ID_ARG],

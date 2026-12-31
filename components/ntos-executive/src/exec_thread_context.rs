@@ -25,7 +25,7 @@ fn start_code_va(role: Option<HostedThreadRole>, teb: u64) -> u64 {
     if role == Some(HostedThreadRole::Main) {
         SMSS_TRAMP_VA
     } else {
-        teb + (TP_WORKER_TRAMP_VA - TP_WORKER_TEB_VA)
+        ThreadWindow::start_code_of(teb)
     }
 }
 

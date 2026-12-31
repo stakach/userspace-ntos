@@ -117,6 +117,8 @@ mod process_terminal_receipt;
 mod client_environment;
 mod process_start;
 pub(crate) use client_environment::ClientEnvironment;
+mod thread_window;
+pub(crate) use thread_window::ThreadWindow;
 mod provider_mm_section_objects;
 mod borrowed_client_pages;
 mod win32k_session_views;
@@ -539,24 +541,12 @@ pub const TP_WORKER_AUX_BADGE_BASE: u64 = 0x200;
 pub const TP_WORKER_EXEC_BASE: u64 = 0x0000_0100_13A0_0000;
 pub const TP_WORKER_EXEC_STRIDE: u64 = TP_WORKER_LAYOUT.stride();
 pub const TP_WORKER_ENV_SCRATCH_OFFSET: u64 = 0x0002_0000;
-pub const TP_WORKER_SLOT0_REGION_BASE: u64 = nt_executive_layout::client::WORKER_LANES.base;
-pub const TP_WORKER_SLOT1_REGION_BASE: u64 = TP_WORKER_SLOT0_REGION_BASE + TP_WORKER_EXEC_STRIDE;
 const _: () = assert!(TP_WORKER_EXEC_STRIDE == nt_executive_layout::client::WORKER_LANE_STRIDE);
 const _: () = assert!(TP_WORKER_SLOT_COUNT == nt_executive_layout::WORKER_LANES_PER_PROCESS);
 const _: () = assert!(
     HOSTED_CLIENT_ENV_BASE == nt_syscall_abi::NT_NATIVE_SEC_IMAGE_MAIN_TEB_VA
 );
-pub const TP_WORKER_STACK_BASE: u64 = TP_WORKER_SLOT0_REGION_BASE;
 pub const TP_WORKER_STACK_FRAMES: u64 = 16;
-pub const TP_WORKER_STACK_TOP: u64 = TP_WORKER_STACK_BASE + TP_WORKER_STACK_FRAMES * 0x1000;
-pub const TP_WORKER_CONTEXT_RSP: u64 = ((TP_WORKER_STACK_TOP - 6 * 8) & !15) - 8;
-pub const TP_WORKER_IPCBUF_VA: u64 = TP_WORKER_SLOT0_REGION_BASE + 0x1_0000;
-pub const TP_WORKER_TEB_VA: u64 = TP_WORKER_SLOT0_REGION_BASE + 0x2_0000;
-pub const TP_WORKER_TRAMP_VA: u64 = TP_WORKER_SLOT0_REGION_BASE + 0x3_0000;
-pub const TP_WORKER_SLOT1_STACK_BASE: u64 = TP_WORKER_SLOT1_REGION_BASE;
-pub const TP_WORKER_SLOT1_IPCBUF_VA: u64 = TP_WORKER_SLOT1_REGION_BASE + 0x1_0000;
-pub const TP_WORKER_SLOT1_TEB_VA: u64 = TP_WORKER_SLOT1_REGION_BASE + 0x2_0000;
-pub const TP_WORKER_SLOT1_TRAMP_VA: u64 = TP_WORKER_SLOT1_REGION_BASE + 0x3_0000;
 pub const TP_WORKER_SLOT1_EXEC_BASE: u64 = 0x0000_0100_13C0_0000;
 /// Executive-side windows for worker identities outside the legacy slot-0/slot-1, first-five-pi
 /// layout. The two legacy `TP_WORKER_*_EXEC_BASE` regions are laid out as `base + pi * STRIDE` and
@@ -599,41 +589,6 @@ pub const fn tp_worker_identity_from_badge(badge: u64) -> Option<(usize, usize)>
             None
         }
     }
-}
-
-#[inline]
-pub const fn tp_worker_high_region_base(slot: usize) -> u64 {
-    TP_WORKER_SLOT0_REGION_BASE + slot as u64 * TP_WORKER_EXEC_STRIDE
-}
-
-#[inline]
-pub const fn tp_worker_stack_base(slot: usize) -> u64 {
-    tp_worker_high_region_base(slot)
-}
-
-#[inline]
-pub const fn tp_worker_stack_top(slot: usize) -> u64 {
-    tp_worker_stack_base(slot) + TP_WORKER_STACK_FRAMES * 0x1000
-}
-
-#[inline]
-pub const fn tp_worker_context_rsp(slot: usize) -> u64 {
-    ((tp_worker_stack_top(slot) - 6 * 8) & !15) - 8
-}
-
-#[inline]
-pub const fn tp_worker_ipcbuf_va(slot: usize) -> u64 {
-    tp_worker_high_region_base(slot) + 0x1_0000
-}
-
-#[inline]
-pub const fn tp_worker_teb_va(slot: usize) -> u64 {
-    tp_worker_high_region_base(slot) + 0x2_0000
-}
-
-#[inline]
-pub const fn tp_worker_tramp_va(slot: usize) -> u64 {
-    tp_worker_high_region_base(slot) + 0x3_0000
 }
 
 #[inline]
@@ -766,31 +721,8 @@ const fn ranges_are_disjoint(a_base: u64, a_size: u64, b_base: u64, b_size: u64)
 const _: () = {
     assert!(nt_syscall_abi::native_ipc_buffer_va(SMSS_TEB_VA) == IPCBUF_VADDR);
     assert!(nt_syscall_abi::native_ipc_buffer_va(TEB_VA) == IPCBUF_VADDR);
-    assert!(nt_syscall_abi::native_ipc_buffer_va(TP_WORKER_TEB_VA) == TP_WORKER_IPCBUF_VA);
-    assert!(
-        nt_syscall_abi::native_ipc_buffer_va(TP_WORKER_SLOT1_TEB_VA) == TP_WORKER_SLOT1_IPCBUF_VA
-    );
-    assert!(nt_syscall_abi::native_ipc_buffer_va(tp_worker_teb_va(4)) == tp_worker_ipcbuf_va(4));
-    assert!(ThreadMemoryLayout::new(
-        TP_WORKER_STACK_BASE,
-        TP_WORKER_STACK_FRAMES,
-        TP_WORKER_IPCBUF_VA,
-        TP_WORKER_TEB_VA,
-        TP_WORKER_TRAMP_VA,
-    ).is_some());
-    assert!(ThreadMemoryLayout::new(
-        TP_WORKER_SLOT1_STACK_BASE,
-        TP_WORKER_STACK_FRAMES,
-        TP_WORKER_SLOT1_IPCBUF_VA,
-        TP_WORKER_SLOT1_TEB_VA,
-        TP_WORKER_SLOT1_TRAMP_VA,
-    ).is_some());
-    assert!(TP_WORKER_SLOT0_REGION_BASE + TP_WORKER_EXEC_STRIDE == TP_WORKER_SLOT1_REGION_BASE);
-    assert!(TP_WORKER_SLOT0_REGION_BASE & 0xffff == 0);
-    assert!(tp_worker_high_region_base(0) == TP_WORKER_SLOT0_REGION_BASE);
-    assert!(tp_worker_high_region_base(1) == TP_WORKER_SLOT1_REGION_BASE);
     assert!(ranges_are_disjoint(
-        TP_WORKER_SLOT0_REGION_BASE,
+        ClientEnvironment::NATIVE.thread_windows,
         TP_WORKER_EXEC_STRIDE,
         HOSTED_MAIN_STACK_ALLOCATION_BASE,
         STACK_BASE + STACK_FRAMES * 0x1000 - HOSTED_MAIN_STACK_ALLOCATION_BASE,
@@ -818,18 +750,14 @@ const _: () = {
         }
         None => assert!(false),
     }
-    assert!(TP_WORKER_CONTEXT_RSP >= TP_WORKER_STACK_BASE);
-    assert!(TP_WORKER_CONTEXT_RSP < TP_WORKER_STACK_TOP);
-    assert!(TP_WORKER_CONTEXT_RSP & 15 == 8);
     // 5 scratch pages: TEB p1, TEB p2, trampoline, verify, the private ACS page.
     assert!(TP_WORKER_EXEC_STRIDE >= TP_WORKER_ENV_SCRATCH_OFFSET + 0x5000);
     assert!(
         tp_worker_env_scratch_va(TP_WORKER_PI_COUNT - 1, 0) + 0x5000
             <= TP_WORKER_EXEC_BASE + 0x20_0000
     );
-    assert!(TP_WORKER_SLOT1_REGION_BASE & 0x1f_ffff == 0);
     assert!(
-        tp_worker_high_region_base(TP_WORKER_SLOT_COUNT - 1) + 0x20_0000 <= TP_WORKER_AUX_EXEC_BASE
+        ClientEnvironment::NATIVE.thread_windows + ThreadWindow::ALL_BYTES <= TP_WORKER_AUX_EXEC_BASE
     );
     assert!(
         tp_worker_env_scratch_va(TP_WORKER_PI_COUNT - 1, 1) + 0x4000
@@ -14342,25 +14270,26 @@ pub(crate) unsafe fn map_initial_process_cluster_pt(pi: u64, pml4: u64) {
     map_initial_process_page_table(pi, pml4, WORK_CLUSTER_BASE, b"cluster-pt");
 }
 
-pub(crate) unsafe fn map_tp_worker_target_lane_pts(pml4: u64) {
-    let mut base = TP_WORKER_SLOT0_REGION_BASE & !0x1f_ffff;
-    let end =
-        (tp_worker_high_region_base(TP_WORKER_SLOT_COUNT - 1) + TP_WORKER_EXEC_STRIDE + 0x1f_ffff)
-            & !0x1f_ffff;
-    while base < end {
-        map_required_page_table(pml4, base, b"tp-worker-lane-pt");
-        base += 0x20_0000;
+/// The address in each 2 MiB that the thread windows at `windows` touch.
+fn thread_window_page_tables(windows: u64) -> impl Iterator<Item = u64> {
+    let first = windows & !0x1f_ffff;
+    (first..windows + ThreadWindow::ALL_BYTES).step_by(0x20_0000)
+}
+
+/// Page tables for the thread windows of a diagnostic address space.
+pub(crate) unsafe fn map_thread_window_pts(pml4: u64) {
+    for base in thread_window_page_tables(ClientEnvironment::NATIVE.thread_windows) {
+        map_required_page_table(pml4, base, b"thread-window-pt");
     }
 }
 
-pub(crate) unsafe fn map_initial_process_tp_worker_target_lane_pts(pi: u64, pml4: u64) {
-    let mut base = TP_WORKER_SLOT0_REGION_BASE & !0x1f_ffff;
-    let end =
-        (tp_worker_high_region_base(TP_WORKER_SLOT_COUNT - 1) + TP_WORKER_EXEC_STRIDE + 0x1f_ffff)
-            & !0x1f_ffff;
-    while base < end {
-        map_initial_process_page_table(pi, pml4, base, b"tp-worker-lane-pt");
-        base += 0x20_0000;
+pub(crate) unsafe fn map_initial_process_thread_window_pts(
+    pi: u64,
+    pml4: u64,
+    environment: ClientEnvironment,
+) {
+    for base in thread_window_page_tables(environment.thread_windows) {
+        map_initial_process_page_table(pi, pml4, base, b"thread-window-pt");
     }
 }
 

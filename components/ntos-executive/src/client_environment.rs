@@ -14,6 +14,8 @@ pub(crate) struct ClientEnvironment {
     nls_tables: u64,
     /// The 32-bit PEB of a WOW64 process.
     pub(crate) peb32: Option<u32>,
+    /// The [`ThreadWindow`]s of the threads after the first one.
+    pub(crate) thread_windows: u64,
     /// Exclusive end of the addresses the system chooses for the process.
     pub(crate) automatic_limit: u64,
 }
@@ -27,16 +29,19 @@ impl ClientEnvironment {
         peb: SMSS_PEB_VA,
         nls_tables: nt_executive_layout::client::NLS_TABLES.base,
         peb32: None,
+        thread_windows: nt_executive_layout::client::WORKER_LANES.base,
         automatic_limit: USER_ADDRESS_LIMIT,
     };
 
-    /// A WOW64 process: whatever its 32-bit code reads is below 2 GB. These pages share the last
-    /// 2 MiB with KUSER_SHARED_DATA, above everything a 32-bit program asks for by address.
+    /// A WOW64 process: whatever its 32-bit code reads is below 2 GB. The pages share the last
+    /// 2 MiB with KUSER_SHARED_DATA, above everything a 32-bit program asks for by address. The
+    /// windows of further threads end where these 2 MiB begin.
     const WOW64: Self = Self {
         main_teb: 0x7ffd_b000,
         peb: 0x7ffd_e000,
         nls_tables: 0x7ff5_0000,
         peb32: Some(0x7ffd_f000),
+        thread_windows: 0x7f60_0000,
         automatic_limit: 0x7fff_0000,
     };
 
@@ -50,6 +55,14 @@ impl ClientEnvironment {
         }
     }
 
+    /// The environment process `pi` was created with.
+    pub(crate) unsafe fn of_process(pi: usize) -> Self {
+        match process_vm_region_map(pi).map(|map| map.automatic_limit()) {
+            None | Some(USER_ADDRESS_LIMIT) => Self::NATIVE,
+            Some(automatic_limit) => Self { automatic_limit, ..Self::WOW64 },
+        }
+    }
+
     pub(crate) const fn main_teb32(self) -> Option<u64> {
         match self.peb32 {
             Some(_) => Some(self.main_teb + TEB32_OFFSET as u64),
@@ -57,10 +70,10 @@ impl ClientEnvironment {
         }
     }
 
-    /// The addresses, besides KUSER_SHARED_DATA, that the program itself cannot have.
+    /// The addresses, up to KUSER_SHARED_DATA, that the program itself cannot have.
     pub(crate) const fn low_pages(self) -> Option<(u64, u64)> {
         match self.peb32 {
-            Some(_) => Some((self.nls_tables, KUSER_VA - self.nls_tables)),
+            Some(_) => Some((self.thread_windows, KUSER_VA - self.thread_windows)),
             None => None,
         }
     }
@@ -94,6 +107,8 @@ const _: () = {
     assert!(NLS_OEM_FRAMES * 0x1000 <= NLS_TABLE_STRIDE);
     assert!(NLS_CASE_FRAMES * 0x1000 <= NLS_TABLE_STRIDE);
     let wow64 = ClientEnvironment::WOW64;
+    assert!(wow64.thread_windows % 0x20_0000 == 0);
+    assert!(wow64.thread_windows + ThreadWindow::ALL_BYTES == KUSER_VA & !0x1f_ffff);
     assert!(wow64.nls_tables / 0x20_0000 == KUSER_VA / 0x20_0000);
     assert!(wow64.case_table() + NLS_TABLE_STRIDE <= wow64.ipc_buffer());
     assert!(wow64.ipc_buffer() + 0x1000 <= wow64.main_teb);
