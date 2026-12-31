@@ -151,3 +151,43 @@ fn completed_leaf_pop_publishes_stack_and_pc_without_changing_nonvolatiles() {
     publish_completed_frame(&mut raw_restoration, &unwound);
     assert_eq!(raw_restoration, unwound);
 }
+
+#[test]
+fn a_long_jump_takes_its_registers_from_the_jump_buffer() {
+    let mut jump_buffer = [0u8; JUMP_BUFFER_SIZE];
+    let slots = [(0x08, 3), (0x10, 4), (0x18, 5), (0x20, 6), (0x28, 7)]
+        .into_iter()
+        .chain((12..16).map(|register| (0x30 + (register - 12) * 8, register)));
+    for (offset, register) in slots.clone() {
+        jump_buffer[offset..offset + 8].copy_from_slice(&(0x7000 + register as u64).to_le_bytes());
+    }
+    jump_buffer[0x50..0x58].copy_from_slice(&0x1234_5678_9abcu64.to_le_bytes());
+    jump_buffer[0x58..0x5c].copy_from_slice(&0x1f80u32.to_le_bytes());
+    jump_buffer[0x5c..0x5e].copy_from_slice(&0x027fu16.to_le_bytes());
+    for index in 0..10u64 {
+        let offset = 0x60 + index as usize * 16;
+        jump_buffer[offset..offset + 8].copy_from_slice(&(index + 1).to_le_bytes());
+        jump_buffer[offset + 8..offset + 16].copy_from_slice(&(index + 101).to_le_bytes());
+    }
+
+    let before = RawContext::from_bytes([0xa5; RAW_CONTEXT_SIZE]);
+    let mut context = before.clone();
+    restore_from_jump_buffer(&mut context, &jump_buffer);
+
+    for (_, register) in slots {
+        assert_eq!(context.gpr(register), Some(0x7000 + register as u64), "{register}");
+    }
+    // The return value and the other volatile registers stay.
+    for register in [0, 1, 2, 8, 9, 10, 11] {
+        assert_eq!(context.gpr(register), before.gpr(register), "{register}");
+    }
+    assert_eq!(context.rip(), 0x1234_5678_9abc);
+    assert_eq!(context.mxcsr(), 0x1f80);
+    assert_eq!(context.as_bytes()[0x118..0x11c], 0x1f80u32.to_le_bytes());
+    assert_eq!(context.as_bytes()[0x100..0x102], 0x027fu16.to_le_bytes());
+    assert_eq!(context.xmm(5), before.xmm(5));
+    for index in 0..10 {
+        assert_eq!(context.xmm(6 + index), Some([index as u64 + 1, index as u64 + 101]));
+    }
+    assert_eq!(context.context_flags(), before.context_flags());
+}

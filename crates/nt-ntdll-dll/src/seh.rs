@@ -1039,7 +1039,7 @@ unsafe fn rtl_unwind_ex_from_context(
         }
         core::ptr::write_unaligned(context_record.add(CTX_RAX) as *mut u64, return_value);
         core::ptr::write_unaligned(context_record.add(CTX_FLAGS) as *mut u32, CONTEXT_FULL);
-        nt_continue(context_record);
+        restore_with_record(context_record, record);
     }
 }
 
@@ -1282,13 +1282,31 @@ pub unsafe extern "C" fn capture_context(_ctx: *mut u8) {
     );
 }
 
-/// Public `RtlRestoreContext` entry — resume a captured context (does not return).
+/// `RtlRestoreContext(ContextRecord, ExceptionRecord)`. The record of a long jump names the
+/// `jmp_buf` that has the registers to continue with. Does not return.
 ///
 /// # Safety
-/// `context` a valid CONTEXT to resume.
-pub unsafe fn seh_nt_continue(context: *mut u8) {
-    // SAFETY: resume the captured context.
-    unsafe { nt_continue(context) }
+/// `context` a valid CONTEXT to resume; `record` null or a valid EXCEPTION_RECORD.
+pub unsafe fn restore_with_record(context: *mut u8, record: *mut c_void) -> ! {
+    use nt_ntdll::rtl::unwind_context::{
+        restore_from_jump_buffer, JUMP_BUFFER_SIZE, STATUS_LONGJUMP,
+    };
+    let raw = record.cast::<RawExceptionRecord>();
+    // SAFETY: the record of a long jump carries the address of a live jmp_buf.
+    unsafe {
+        if !raw.is_null()
+            && core::ptr::read_unaligned(core::ptr::addr_of!((*raw).code)) == STATUS_LONGJUMP
+            && core::ptr::read_unaligned(core::ptr::addr_of!((*raw).parameter_count)) >= 1
+        {
+            let buffer = core::ptr::read_unaligned(core::ptr::addr_of!((*raw).information[0]))
+                as *const [u8; JUMP_BUFFER_SIZE];
+            let context = context.cast::<ex::raw_context::RawContext>();
+            let mut target = core::ptr::read_unaligned(context);
+            restore_from_jump_buffer(&mut target, &core::ptr::read_unaligned(buffer));
+            core::ptr::write_unaligned(context, target);
+        }
+        nt_continue(context)
+    }
 }
 
 /// Resume a captured/target `CONTEXT` (does not return), within the process.
