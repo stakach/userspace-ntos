@@ -74,23 +74,10 @@ pub(in crate::driver_launch) unsafe fn service_set_timings_callback(
     expected_request.copy_from_slice(core::slice::from_raw_parts(
         marshal_window.exec_base as *const u8, DxgSetTimingsRequest::BYTES));
 
-    pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight {
-        request: request_guard,
-        vidpn: vidpn_guard,
-        provider_vidpn: request.vidpn(),
-        timing_results: Some(results_guard),
-        timing_paths: paths_guard,
-        dependent_instance: record.dependent_instance,
-        dependent_domain: record.dependent_domain,
-        topology_handle: None,
-        topology_allocation: None,
-        mode_sets: Vec::new(),
-        mode_objects: Vec::new(),
-        paths: Vec::new(),
-        terminal: false,
-        nested_uncertain: false,
-        interfaces: Vec::new(),
-    });
+    let mut held = VidPnInFlight::new(record, request_guard, vidpn_guard, request.vidpn());
+    held.timing_results = Some(results_guard);
+    held.timing_paths = paths_guard;
+    pdo_aliases_mut()[alias_index].vidpn = Some(held);
     pdo_aliases_mut()[alias_index].blocked = true;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch, record, dependent_inst, exec_code_va,

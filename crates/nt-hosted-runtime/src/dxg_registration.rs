@@ -238,6 +238,7 @@ pub enum DxgDdiSignature {
     RecommendFunctionalVidPn,
     EnumVidPnCofuncModality,
     RecommendVidPnTopology,
+    RecommendMonitorModes,
 }
 
 impl DxgDdiSignature {
@@ -262,6 +263,7 @@ impl DxgDdiSignature {
             0x130 => Some(Self::RecommendFunctionalVidPn),
             0x138 => Some(Self::EnumVidPnCofuncModality),
             0x148 => Some(Self::SetVidPnSourceVisibility),
+            0x160 => Some(Self::RecommendMonitorModes),
             0x168 => Some(Self::RecommendVidPnTopology),
             0x190 => Some(Self::DestroyDevice),
             0x1d0 => Some(Self::CreateContext),
@@ -289,7 +291,8 @@ impl DxgDdiSignature {
             | Self::SetVidPnSourceVisibility
             | Self::RecommendFunctionalVidPn
             | Self::EnumVidPnCofuncModality
-            | Self::RecommendVidPnTopology => 2,
+            | Self::RecommendVidPnTopology
+            | Self::RecommendMonitorModes => 2,
             Self::StopDevice | Self::RemoveDevice => 1,
         }
     }
@@ -459,6 +462,23 @@ pub enum DxgVidPnTableKind {
     Topology,
     SourceModeSet,
     TargetModeSet,
+    MonitorModeSet,
+}
+
+/// What a slot of a mode-set table does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DxgModeSetMethod {
+    Count,
+    /// Hands out the first, pinned or preferred mode.
+    Acquire,
+    /// Hands out the mode after the given one.
+    AcquireNext,
+    Release,
+    Create,
+    /// Takes over a created mode.
+    Add,
+    /// Names a mode by its identifier.
+    Pin,
 }
 
 /// One nested VidPN method candidate. A shared provider function RVA is not
@@ -502,11 +522,24 @@ impl DxgVidPnMethodRouteKey {
 }
 
 impl DxgVidPnTableKind {
+    pub const fn mode_set_method(self, slot: usize) -> Option<DxgModeSetMethod> {
+        use DxgModeSetMethod::*;
+        let methods: &[DxgModeSetMethod] = match self {
+            Self::VidPn | Self::Topology => return None,
+            Self::SourceModeSet | Self::TargetModeSet =>
+                &[Count, Acquire, AcquireNext, Acquire, Release, Create, Add, Pin],
+            Self::MonitorModeSet =>
+                &[Count, Acquire, Acquire, AcquireNext, Create, Add, Release],
+        };
+        if slot < methods.len() { Some(methods[slot]) } else { None }
+    }
+
     pub const fn object_bytes(self) -> usize {
         match self {
             Self::VidPn | Self::Topology => 0,
             Self::SourceModeSet => 40,
             Self::TargetModeSet => 80,
+            Self::MonitorModeSet => 0x60,
         }
     }
 
@@ -515,6 +548,7 @@ impl DxgVidPnTableKind {
             Self::VidPn => 10,
             Self::Topology => 12,
             Self::SourceModeSet | Self::TargetModeSet => 8,
+            Self::MonitorModeSet => 7,
         }
     }
 
@@ -534,6 +568,7 @@ impl DxgVidPnTableKind {
             Self::Topology => [2, 3, 4, 3, 4, 2, 3, 2, 2, 2, 2, 3][index],
             Self::SourceModeSet | Self::TargetModeSet =>
                 [2, 2, 3, 2, 2, 2, 2, 2][index],
+            Self::MonitorModeSet => [2, 2, 2, 3, 2, 2, 2][index],
         })
     }
 }
@@ -575,6 +610,39 @@ impl<'a> DxgVidPnInterfaceLayout<'a> {
     pub fn callback_at(self, index: usize) -> Option<u64> {
         let offset = self.kind.slot_offset(index)?;
         Some(u64::from_le_bytes(self.bytes[offset..offset + 8].try_into().ok()?))
+    }
+}
+
+/// The x64 DXGKARG_RECOMMENDMONITORMODES: a target, its monitor's mode set, and the table of
+/// functions that change the set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DxgRecommendMonitorModesRequest {
+    target: u32,
+    mode_set: u64,
+    interface: u64,
+}
+
+impl DxgRecommendMonitorModesRequest {
+    pub const BYTES: usize = 24;
+
+    pub fn parse(bytes: &[u8; Self::BYTES]) -> Option<Self> {
+        let target = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        let mode_set = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let interface = u64::from_le_bytes(bytes[16..].try_into().ok()?);
+        (mode_set != 0 && interface != 0).then_some(Self { target, mode_set, interface })
+    }
+
+    pub const fn target(self) -> u32 { self.target }
+    pub const fn mode_set(self) -> u64 { self.mode_set }
+    pub const fn interface(self) -> u64 { self.interface }
+
+    /// The request as the miniport is to see it, with a table of its own.
+    pub fn projected(self, interface: u64) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        bytes[..4].copy_from_slice(&self.target.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.mode_set.to_le_bytes());
+        bytes[16..].copy_from_slice(&interface.to_le_bytes());
+        bytes
     }
 }
 

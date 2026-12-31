@@ -11,6 +11,8 @@ use nt_hosted_runtime::{DxgEnumVidPnRequest, DxgIsSupportedVidPnRequest,
 
 #[path = "vidpn_modes.rs"]
 pub(in crate::driver_launch) mod modes;
+#[path = "vidpn_monitor.rs"]
+pub(in crate::driver_launch) mod monitor;
 #[path = "vidpn_timing.rs"]
 pub(in crate::driver_launch) mod timing;
 #[path = "vidpn_visibility.rs"]
@@ -102,6 +104,31 @@ pub(super) struct VidPnInFlight {
 }
 
 impl VidPnInFlight {
+    fn new(
+        record: HostedProviderCallbackRecord,
+        request: DxgQueryOutputGuard,
+        vidpn: Option<StartOutputGuard>,
+        provider_vidpn: u64,
+    ) -> Self {
+        Self {
+            request,
+            vidpn,
+            provider_vidpn,
+            timing_results: None,
+            timing_paths: None,
+            dependent_instance: record.dependent_instance,
+            dependent_domain: record.dependent_domain,
+            topology_handle: None,
+            topology_allocation: None,
+            mode_sets: Vec::new(),
+            mode_objects: Vec::new(),
+            paths: Vec::new(),
+            terminal: false,
+            nested_uncertain: false,
+            interfaces: Vec::new(),
+        }
+    }
+
     pub(super) fn may_settle(&self) -> bool { self.terminal && !self.nested_uncertain }
     pub(super) fn handle(&self) -> u64 { self.provider_vidpn }
 
@@ -260,7 +287,8 @@ pub(in crate::driver_launch) unsafe fn prepare_method(
                     held.vidpn.as_ref().map(|guard| guard.allocation.pool_generation),
                 DxgVidPnTableKind::Topology if held.topology_handle == Some(args[0]) =>
                     held.topology_allocation.map(|allocation| allocation.pool_generation),
-                DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet =>
+                DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet
+                | DxgVidPnTableKind::MonitorModeSet =>
                     modes::route_generation(held, provider_inst, table.kind, args[0]),
                 _ => None,
             };
@@ -782,23 +810,8 @@ pub(in crate::driver_launch) unsafe fn service_enum_cofunc_callback(
     let mut expected = [0u8; DxgEnumVidPnRequest::BYTES];
     expected.copy_from_slice(core::slice::from_raw_parts(
         marshal_window.exec_base as *const u8, DxgEnumVidPnRequest::BYTES));
-    pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight {
-        request: request_guard,
-        vidpn: Some(vidpn_guard),
-        provider_vidpn: request.vidpn(),
-        timing_results: None,
-        timing_paths: None,
-        dependent_instance: record.dependent_instance,
-        dependent_domain: record.dependent_domain,
-        topology_handle: None,
-        topology_allocation: None,
-        mode_sets: Vec::new(),
-        mode_objects: Vec::new(),
-        paths: Vec::new(),
-        terminal: false,
-        nested_uncertain: false,
-        interfaces: Vec::new(),
-    });
+    pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight::new(
+        record, request_guard, Some(vidpn_guard), request.vidpn()));
     pdo_aliases_mut()[alias_index].blocked = true;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch, record, dependent_inst, exec_code_va,
@@ -860,23 +873,8 @@ pub(in crate::driver_launch) unsafe fn service_is_supported_callback(
             record.provider_domain, request.vidpn(), 8)?)
     };
     copy_bytes(marshal_window.exec_base, request_exec, request_len);
-    pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight {
-        request: request_guard,
-        vidpn: vidpn_guard,
-        provider_vidpn: request.vidpn(),
-        timing_results: None,
-        timing_paths: None,
-        dependent_instance: record.dependent_instance,
-        dependent_domain: record.dependent_domain,
-        topology_handle: None,
-        topology_allocation: None,
-        mode_sets: Vec::new(),
-        mode_objects: Vec::new(),
-        paths: Vec::new(),
-        terminal: false,
-        nested_uncertain: false,
-        interfaces: Vec::new(),
-    });
+    pdo_aliases_mut()[alias_index].vidpn = Some(VidPnInFlight::new(
+        record, request_guard, vidpn_guard, request.vidpn()));
     pdo_aliases_mut()[alias_index].blocked = true;
     with_tail(dispatch, |dispatch| dispatch_dependent_provider_callback(
         dispatch, record, dependent_inst, exec_code_va,

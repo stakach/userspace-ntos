@@ -37654,6 +37654,10 @@ unsafe fn service_hosted_provider_callback_service(
                             hosted_dxg_registration::vidpn::service_is_supported_callback(
                                 dispatch, marshal_window, provider_inst, record,
                                 dependent_inst, exec_code_va, arg0, arg1),
+                        Some(nt_hosted_runtime::DxgDdiSignature::RecommendMonitorModes) =>
+                            hosted_dxg_registration::vidpn::monitor::service_recommend_monitor_modes_callback(
+                                dispatch, marshal_window, provider_inst, record,
+                                dependent_inst, exec_code_va, arg0, arg1),
                         Some(nt_hosted_runtime::DxgDdiSignature::SetTimingsFromVidPn) =>
                             hosted_dxg_registration::vidpn::timing::service_set_timings_callback(
                                 dispatch, marshal_window, provider_inst, record,

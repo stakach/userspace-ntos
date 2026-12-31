@@ -7,6 +7,7 @@
 //! provider object immediately before AddMode, whose success consumes it.
 
 use super::*;
+use nt_hosted_runtime::DxgModeSetMethod;
 
 type Allocation = nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity;
 
@@ -50,7 +51,27 @@ impl ModeMethodFrame {
 }
 
 fn is_mode_set(kind: DxgVidPnTableKind) -> bool {
-    matches!(kind, DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet)
+    matches!(kind, DxgVidPnTableKind::SourceModeSet | DxgVidPnTableKind::TargetModeSet
+        | DxgVidPnTableKind::MonitorModeSet)
+}
+
+impl VidPnInFlight {
+    /// The mode set that a RecommendMonitorModes call is about. The miniport neither acquired it
+    /// nor has to release it, so it counts as assigned.
+    pub(super) fn hold_monitor_modes(&mut self, handle: u64, target: u32) -> Result<(), i32> {
+        let provider_allocation = self.vidpn.as_ref()
+            .ok_or(STATUS_DEVICE_NOT_READY)?.allocation;
+        self.mode_sets.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        self.mode_sets.push(ModeSetReceipt { kind: DxgVidPnTableKind::MonitorModeSet,
+            provider_handle: handle, provider_allocation, source_or_target_id: target,
+            references: 1, assigned: true });
+        Ok(())
+    }
+}
+
+fn hands_out_mode(method: DxgModeSetMethod) -> bool {
+    matches!(method, DxgModeSetMethod::Acquire | DxgModeSetMethod::AcquireNext
+        | DxgModeSetMethod::Create)
 }
 
 fn mode_kind(top_slot: usize) -> Option<DxgVidPnTableKind> {
@@ -192,14 +213,14 @@ pub(super) unsafe fn prepare(
         let set_index = exact_set(held, provider_inst, kind, args[0])
             .ok_or(STATUS_INVALID_PARAMETER)?;
         frame.set_index = Some(set_index);
-        match slot {
-            0 | 1 | 3 | 5 => {
+        match kind.mode_set_method(slot).ok_or(STATUS_NOT_SUPPORTED)? {
+            DxgModeSetMethod::Count | DxgModeSetMethod::Acquire | DxgModeSetMethod::Create => {
                 let (provider, dependent) = output_cell(dependent_instance,
                     dependent_inst, window, state, &mut args[1])?;
                 frame.provider_out[0] = provider;
                 frame.dependent_out[0] = dependent;
             }
-            2 => {
+            DxgModeSetMethod::AcquireNext => {
                 let object_index = exact_object(held, provider_inst, dependent_inst,
                     kind, args[0], args[1]).ok_or(STATUS_INVALID_PARAMETER)?;
                 frame.object_index = Some(object_index);
@@ -209,12 +230,13 @@ pub(super) unsafe fn prepare(
                 frame.provider_out[0] = provider;
                 frame.dependent_out[0] = dependent;
             }
-            4 | 6 => {
+            method @ (DxgModeSetMethod::Release | DxgModeSetMethod::Add) => {
+                let add = method == DxgModeSetMethod::Add;
                 let object_index = exact_object(held, provider_inst, dependent_inst,
                     kind, args[0], args[1]).ok_or(STATUS_INVALID_PARAMETER)?;
                 let object = &held.mode_objects[object_index];
-                if slot == 6 && !object.pending { return Err(STATUS_INVALID_PARAMETER); }
-                if slot == 6 {
+                if add && !object.pending { return Err(STATUS_INVALID_PARAMETER); }
+                if add {
                     let dependent_exec = component_to_exec_va_for_instance(dependent_instance,
                         dependent_inst, args[1], kind.object_bytes() as u64)
                         .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -227,10 +249,9 @@ pub(super) unsafe fn prepare(
                 frame.object_index = Some(object_index);
                 args[1] = object.provider_pointer;
             }
-            7 => {
+            DxgModeSetMethod::Pin => {
                 let _ = u32::try_from(args[1]).map_err(|_| STATUS_INVALID_PARAMETER)?;
             }
-            _ => return Err(STATUS_NOT_SUPPORTED),
         }
     } else {
         return Err(STATUS_NOT_SUPPORTED);
@@ -241,7 +262,7 @@ pub(super) unsafe fn prepare(
     if kind == DxgVidPnTableKind::VidPn && matches!(slot, 1 | 3 | 6 | 8) {
         pdo_aliases_mut()[alias_index].vidpn.as_mut().unwrap()
             .mode_sets.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    } else if is_mode_set(kind) && matches!(slot, 1 | 2 | 3 | 5) {
+    } else if kind.mode_set_method(slot).is_some_and(hands_out_mode) {
         pdo_aliases_mut()[alias_index].vidpn.as_mut().unwrap()
             .mode_objects.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     }
@@ -431,18 +452,16 @@ pub(super) unsafe fn complete(
                 set.references = 0; // Assignment transfers ownership to VidPN.
             }
         }
-    } else if is_mode_set(frame.kind) {
+    } else if let Some(method) = frame.kind.mode_set_method(frame.slot) {
         let set_handle = {
             let held = pdo_aliases_mut()[frame.alias_index].vidpn.as_ref().unwrap();
             held.mode_sets.get(frame.set_index.ok_or(STATUS_INVALID_PARAMETER)?)
                 .ok_or(STATUS_DEVICE_NOT_READY)?.provider_handle
         };
-        if matches!(frame.slot, 0 | 1 | 2 | 3 | 5) {
-            if frame.slot == 0 {
-                let count = read_unaligned(frame.provider_out[0] as *const u64);
-                if success { write_unaligned(frame.dependent_out[0] as *mut u64, count); }
-                return Ok(());
-            }
+        if method == DxgModeSetMethod::Count {
+            let count = read_unaligned(frame.provider_out[0] as *const u64);
+            if success { write_unaligned(frame.dependent_out[0] as *mut u64, count); }
+        } else if hands_out_mode(method) {
             let pointer = read_unaligned(frame.provider_out[0] as *const u64);
             if !success {
                 // Includes STATUS_GRAPHICS_MODE_NOT_PINNED, which carries a
@@ -453,9 +472,9 @@ pub(super) unsafe fn complete(
             }
             let dependent_pointer = project_object(provider_instance,
                 dependent_instance, frame.alias_index, frame.kind, set_handle,
-                pointer, frame.slot == 5)?;
+                pointer, method == DxgModeSetMethod::Create)?;
             write_unaligned(frame.dependent_out[0] as *mut u64, dependent_pointer);
-        } else if success && matches!(frame.slot, 4 | 6) {
+        } else if success && matches!(method, DxgModeSetMethod::Release | DxgModeSetMethod::Add) {
             let dependent_inst = instance(dependent_instance).ok_or(STATUS_DEVICE_NOT_READY)?;
             let held = pdo_aliases_mut()[frame.alias_index].vidpn.as_mut().unwrap();
             let index = frame.object_index.ok_or(STATUS_INVALID_PARAMETER)?;
