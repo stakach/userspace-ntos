@@ -11,6 +11,11 @@ const REG_DWORD: u32 = 4;
 
 static REGISTRY_BOOT: RegistryBoot = RegistryBoot::new();
 
+/// Whether the programs that need volumes to themselves have run. Drivers share this static.
+pub(crate) fn boot_programs_ended() -> bool {
+    REGISTRY_BOOT.is_initialized()
+}
+
 /// The policy's `Enabled`. A key that cannot be opened leaves Last Known Good off.
 unsafe fn last_known_good_enabled() -> Option<u32> {
     let _transient = allocator::enter_transient();

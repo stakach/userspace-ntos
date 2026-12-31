@@ -80,6 +80,8 @@ pub struct DeviceRecord {
     pub alignment_requirement: u32,
     pub extension_size: u32,
     pub attached_to: Option<DeviceId>,
+    /// The device it was detached from. Requests sent before that are still on their way.
+    pub(crate) detached_from: Option<DeviceId>,
     pub top_of_stack: DeviceId,
     pub delete_pending: bool,
     /// The file system device mounted on this volume, as its VPB names it.
@@ -92,6 +94,11 @@ pub struct DeviceRecord {
 }
 
 impl DeviceRecord {
+    /// Whether requests of this device went to `lower`, which it was or still is attached to.
+    pub fn sent_requests_to(&self, lower: DeviceId) -> bool {
+        self.attached_to == Some(lower) || self.detached_from == Some(lower)
+    }
+
     /// A newly-created device (id/top_of_stack filled in by the caller once the
     /// store assigns the id).
     pub fn new(
@@ -116,6 +123,7 @@ impl DeviceRecord {
             alignment_requirement: 0,
             extension_size,
             attached_to: None,
+            detached_from: None,
             top_of_stack: DeviceId::NULL,
             delete_pending: false,
             mounted_file_system: None,

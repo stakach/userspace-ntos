@@ -4,7 +4,7 @@ extern crate std;
 
 use super::*;
 use std::collections::BTreeMap as Map;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::vec;
 
 const STREAM: u64 = 0x1000;
@@ -28,6 +28,7 @@ struct Disk {
     views: usize,
     most_views: usize,
     lazy: i32,
+    second_writers: u32,
     urgent: bool,
     refuse_lazy: bool,
 }
@@ -38,6 +39,8 @@ struct Host {
     changed: Condvar,
     disk: Mutex<Disk>,
     threads: bool,
+    /// The next write meets it twice: when it begins and before it reaches the disk.
+    slow_write: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Host {
@@ -126,6 +129,11 @@ impl CacheHost for Host {
     fn write(&self, file: u64, offset: u64, buffer: *const u8, length: u32) -> Result<(), i32> {
         self.assert_free();
         assert!(offset.is_multiple_of(PAGE_BYTES) && u64::from(length).is_multiple_of(PAGE_BYTES));
+        let slow = self.slow_write.lock().unwrap().take();
+        if let Some(meeting) = slow {
+            meeting.wait();
+            meeting.wait();
+        }
         let mut disk = self.disk();
         disk.writes.push((offset, length));
         if disk.fail_writes {
@@ -149,6 +157,8 @@ impl CacheHost for Host {
         self.assert_free();
         assert_eq!(owner.callbacks, 7);
         let mut disk = self.disk();
+        // File systems keep the lazy writer's thread, of which there is one for a file.
+        disk.second_writers += u32::from(disk.lazy != 0);
         disk.lazy += i32::from(!disk.refuse_lazy);
         !disk.refuse_lazy
     }
@@ -1063,4 +1073,66 @@ fn an_aborted_write_leaves_what_the_file_holds() {
     cache.abort(STREAM, pieces);
     assert!(read(&cache, 0, 2 * PAGE) == file[..2 * PAGE]);
     assert_eq!(read(&cache, 2 * PAGE, 3), b"new");
+}
+
+#[test]
+fn one_thread_at_a_time_writes_a_stream_lazily() {
+    const ROUNDS: usize = 200;
+    let host = Host {
+        threads: true,
+        ..Host::default()
+    };
+    let cache = DriverCache::new(host, 4);
+    cache.host.disk().files.insert(FILE, vec![0; VIEW]);
+    let owner = LazyWriteOwner {
+        callbacks: 7,
+        context: 8,
+    };
+    let sizes = CcFileSizes {
+        allocation_size: VIEW as i64,
+        file_size: VIEW as i64,
+        valid_data_length: 0,
+    };
+    assert_eq!(cache.open(STREAM, FILE, sizes, owner), Ok(true));
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            let cache = &cache;
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    let byte = [round as u8];
+                    assert_eq!(write(cache, thread * PAGE, &byte), Ok(true));
+                    cache.lazy_write();
+                    // Whoever wrote it, it is written when this returns.
+                    let disk = cache.host.disk();
+                    assert_eq!(disk.files[&FILE][thread * PAGE], byte[0]);
+                }
+            });
+        }
+    });
+    assert!(!cache.has_unwritten(|_| true));
+    assert_eq!(cache.host.disk().second_writers, 0);
+}
+
+#[test]
+fn data_on_its_way_to_the_disk_is_not_written_yet() {
+    let mut cache = cache(vec![0; PAGE], 4);
+    cache.host.threads = true;
+    write(&cache, 0, b"new").unwrap();
+    let meeting = Arc::new(Barrier::new(2));
+    *cache.host.slow_write.lock().unwrap() = Some(meeting.clone());
+    let (unwritten, seen) = std::thread::scope(|scope| {
+        scope.spawn(|| cache.lazy_write());
+        meeting.wait();
+        let unwritten = cache.has_unwritten(|_| true);
+        let second = scope.spawn(|| {
+            cache.lazy_write();
+            cache.host.disk().files[&FILE][..3].to_vec()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        meeting.wait();
+        (unwritten, second.join().unwrap())
+    });
+    assert!(unwritten);
+    assert_eq!(seen, b"new");
+    assert!(!cache.has_unwritten(|_| true));
 }

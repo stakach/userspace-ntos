@@ -688,6 +688,18 @@ pub unsafe fn all_apcs_disabled(thread: *const u8, irql: u8) -> Result<bool, Exe
     Ok(special != 0 || irql >= APC_LEVEL)
 }
 
+/// `KeAreApcsDisabled`: also inside a critical region, which holds back only normal APCs.
+///
+/// # Safety
+/// `thread` must point to a readable native x64 `KTHREAD` projection.
+pub unsafe fn normal_apcs_disabled(thread: *const u8, irql: u8) -> Result<bool, ExecutiveSyncError> {
+    let all = all_apcs_disabled(thread, irql)?;
+    let normal = core::ptr::read_unaligned(
+        thread.add(kthread_layout::KERNEL_APC_DISABLE) as *const i16
+    );
+    Ok(all || normal != 0)
+}
+
 /// Initializes inline `FAST_MUTEX` storage, including its synchronization event.
 ///
 /// # Safety
@@ -1072,10 +1084,15 @@ mod tests {
         let pointer = thread.0.as_mut_ptr();
         unsafe {
             assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
+            assert_eq!(normal_apcs_disabled(pointer, 0), Ok(false));
             enter_critical_region(pointer).unwrap();
             assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
+            assert_eq!(normal_apcs_disabled(pointer, 0), Ok(true));
             enter_guarded_region(pointer).unwrap();
             assert_eq!(all_apcs_disabled(pointer, 0), Ok(true));
+            leave_critical_region(pointer).unwrap();
+            assert_eq!(normal_apcs_disabled(pointer, 0), Ok(true));
+            enter_critical_region(pointer).unwrap();
             leave_guarded_region(pointer).unwrap();
             assert_eq!(all_apcs_disabled(pointer, 0), Ok(false));
             assert_eq!(all_apcs_disabled(pointer, 1), Ok(true));

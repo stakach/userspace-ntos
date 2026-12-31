@@ -58,6 +58,12 @@ impl RegistryBoot {
         Ok(step)
     }
 
+    /// Whether the session manager initialized the registry, which it does once the programs that
+    /// run at boot, such as a disk check, have ended.
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+
     /// The accepted boot could not be saved: the caller may accept it again.
     pub fn withdraw_acceptance(&self) {
         self.accepted.store(false, Ordering::Release);

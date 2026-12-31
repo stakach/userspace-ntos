@@ -38,6 +38,12 @@ pub(crate) mod hosted_driver_frame_capture;
 mod hosted_source_retirement;
 #[path = "hosted_driver_oem_exports.rs"]
 mod hosted_driver_oem_exports;
+#[path = "hosted_driver_disk_accounting.rs"]
+mod hosted_driver_disk_accounting;
+#[path = "hosted_driver_stack_overflow.rs"]
+mod hosted_driver_stack_overflow;
+#[path = "hosted_driver_volume_guid.rs"]
+mod hosted_driver_volume_guid;
 #[path = "hosted_driver_rtl_bitmap.rs"]
 mod hosted_driver_rtl_bitmap;
 #[path = "hosted_driver_rtl_strings.rs"]
@@ -866,6 +872,8 @@ mod hosted_driver_fs_support;
 mod hosted_driver_cache;
 #[path = "hosted_driver_cache_map.rs"]
 mod hosted_driver_cache_map;
+#[path = "hosted_driver_cache_lock.rs"]
+mod hosted_driver_cache_lock;
 #[path = "hosted_driver_cache_mdl.rs"]
 mod hosted_driver_cache_mdl;
 #[path = "hosted_driver_cache_control.rs"]
@@ -7131,6 +7139,8 @@ const HOSTED_DEVICE_OP_CLAIM_DRIVER_OBJECT: u64 = 42;
 const HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE: u64 = 47;
 /// Accept the driver's own copy of such a device.
 const HOSTED_DEVICE_OP_BIND_STACK_DEVICE: u64 = 48;
+/// The mount manager's name of the volume on a device.
+const HOSTED_DEVICE_OP_VOLUME_GUID: u64 = 49;
 /// CREATE with the new device's security staged on the argument page.
 const HOSTED_DEVICE_OP_CREATE_SECURE: u64 = 43;
 const HOSTED_DEVICE_OP_REGISTER_BOOT_DRIVER_REINIT: u64 = 39;
@@ -9732,7 +9742,10 @@ extern "win64" fn s_io_detach_device(lower: u64) {
             panic!("IoDetachDevice target has no upper attachment");
         }
         let status = hosted_device_detach(lower, upper);
-        assert_eq!(status, STATUS_SUCCESS, "hosted IoDetachDevice failed");
+        if status != STATUS_SUCCESS {
+            trace_hosted_device_api_refusal(b"detach", 1, lower, upper, 0, status);
+            panic!("hosted IoDetachDevice failed");
+        }
         crate::hosted_driver_projection::detach_hosted_device_projection(lower);
     }
 }
@@ -19969,6 +19982,7 @@ extern "win64" fn s_current_thread() -> u64 {
     projected_current_thread_from_kpcr().unwrap_or_else(|| current_ps_value(3))
 }
 
+/// Also `PsGetThreadProcess`.
 extern "win64" fn s_io_thread_to_process(thread: u64) -> u64 {
     unsafe {
         read_unaligned(
@@ -37649,6 +37663,9 @@ fn register_fsd_trampolines() -> bool {
     crate::rtl_avl_exports::bind_rtl_avl_exports(reg);
     crate::rtl_generic_table_exports::bind(reg);
     hosted_driver_oem_exports::bind(reg);
+    hosted_driver_disk_accounting::bind(reg);
+    hosted_driver_stack_overflow::bind(reg);
+    hosted_driver_volume_guid::bind(reg);
     hosted_driver_rtl_bitmap::bind(reg);
     hosted_driver_rtl_strings::bind(reg);
     crate::hosted_driver_nls_exports::bind(reg);
@@ -38975,6 +38992,9 @@ fn register_fsd_trampolines() -> bool {
         "SeCreateClientSecurity",
         hosted_driver_client_security::se_create_client_security as *const () as usize as u64,
     );
+    reg.bind("SePrivilegeCheck", hosted_driver_client_security::se_privilege_check as *const () as usize as u64);
+    reg.bind("PsGetThreadProcess", s_io_thread_to_process as *const () as usize as u64);
+    reg.bind("SeFilterToken", hosted_driver_client_security::se_filter_token as *const () as usize as u64);
     reg.bind(
         "SeImpersonateClientEx",
         hosted_driver_client_security::se_impersonate_client_ex as *const () as usize as u64,
@@ -63953,6 +63973,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE
             | HOSTED_DEVICE_OP_DESCRIBE_STACK_DEVICE
             | HOSTED_DEVICE_OP_BIND_STACK_DEVICE
+            | HOSTED_DEVICE_OP_VOLUME_GUID
             | HOSTED_DEVICE_OP_ATTACH_SAFE
             | HOSTED_DEVICE_OP_ROLLBACK_ATTACH_SAFE
             | HOSTED_DEVICE_OP_REGISTER_FILE_SYSTEM
@@ -64095,6 +64116,9 @@ pub(crate) fn service_hosted_device(
             hosted_stack_device_copy::service(ch, op, pdo_object, arg2, arg3, active_reply_cap)
         };
         return (status, 0, 0, 0);
+    }
+    if op == HOSTED_DEVICE_OP_VOLUME_GUID {
+        return hosted_driver_volume_guid::service(ch, pdo_object, active_reply_cap);
     }
     if op == HOSTED_DEVICE_OP_REFERENCE_STACK_DEVICE {
         let position = nt_io_manager::HostedStackPosition::from_raw(arg2);

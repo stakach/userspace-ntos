@@ -109,7 +109,7 @@ impl CapturedLowerFileLifecycle {
                 self.allocation.domain, self.lower_device.address(),
             ) != Some(self.lower_device)
             || io.device(self.source_device.device_id())
-                .is_none_or(|device| device.attached_to != Some(self.lower_device.device_id()))
+                .is_none_or(|device| !device.sent_requests_to(self.lower_device.device_id()))
         {
             return Err(CaptureError::InvalidFile);
         }

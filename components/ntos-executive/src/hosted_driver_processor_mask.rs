@@ -18,6 +18,14 @@ pub(super) extern "win64" fn query_active_processor_count_ex(group: u16) -> u32 
     )
 }
 
+/// `ULONG KeQueryActiveProcessorCount(PKAFFINITY ActiveProcessors)`.
+pub(super) unsafe extern "win64" fn query_active_processor_count(mask: *mut u64) -> u32 {
+    if !mask.is_null() {
+        mask.write_unaligned(query_active_processors());
+    }
+    query_active_processor_count_ex(0)
+}
+
 /// No hot-add capacity is advertised by the current boot topology.
 pub(super) extern "win64" fn query_maximum_processor_count_ex(group: u16) -> u32 {
     query_active_processor_count_ex(group)

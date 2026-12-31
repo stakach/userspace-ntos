@@ -9,7 +9,9 @@ const INVALID: u32 = 0xC000_000D;
 fn the_registry_is_initialized_once_by_smss_or_setup() {
     for flag in [0, 1] {
         let boot = RegistryBoot::new();
+        assert!(!boot.is_initialized());
         assert_eq!(boot.enter(flag), Ok(Step::ReadPolicy));
+        assert!(boot.is_initialized());
         assert_eq!(boot.enter(0), Err(DENIED));
         assert_eq!(boot.enter(1), Err(DENIED));
     }

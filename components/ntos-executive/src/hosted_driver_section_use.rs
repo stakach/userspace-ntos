@@ -1,4 +1,5 @@
-//! `MmFlushImageSection` and `MmCanFileBeTruncated` for a driver's files. The driver names a file by
+//! `MmFlushImageSection`, `MmCanFileBeTruncated` and `MmDoesFileHaveUserWritableReferences` for a
+//! driver's files. The driver names a file by
 //! its `SECTION_OBJECT_POINTERS`; root, which has the sections, knows which file that is from the
 //! moment one is made.
 
@@ -10,6 +11,7 @@ use nt_status::NtStatus;
 
 const OP_FLUSH_IMAGE: u64 = 1;
 const OP_CAN_TRUNCATE: u64 = 2;
+const OP_WRITERS: u64 = 3;
 
 const FILE_SECTION_OBJECT_POINTER: u64 = 0x28;
 const MM_FLUSH_FOR_DELETE: u64 = 0;
@@ -17,27 +19,38 @@ const MM_FLUSH_FOR_WRITE: u64 = 1;
 
 // --- in the driver ---
 
-/// Without a well-formed answer nobody may change the file.
-unsafe fn ask(operation: u64, pointers: u64, argument: u64) -> u8 {
-    let (info, status, allowed, _, _) = call_on4_raw(
+unsafe fn ask(operation: u64, pointers: u64, argument: u64) -> Option<u64> {
+    let (info, status, answer, _, _) = call_on4_raw(
         (FSD_SERVICE_SECTION_USE_LABEL << 12) | 4, operation, pointers, argument, 0);
-    (info == 2 && status as u32 as i32 == STATUS_SUCCESS && allowed == 1).into()
+    (info == 2 && status as u32 as i32 == STATUS_SUCCESS).then_some(answer)
+}
+
+/// Without a well-formed answer nobody may change the file.
+unsafe fn may(operation: u64, pointers: u64, argument: u64) -> u8 {
+    (ask(operation, pointers, argument) == Some(1)).into()
 }
 
 /// `BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS, MMFLUSH_TYPE)`.
 unsafe extern "win64" fn flush_image_section(pointers: u64, flush_type: u32) -> u8 {
-    ask(OP_FLUSH_IMAGE, pointers, u64::from(flush_type))
+    may(OP_FLUSH_IMAGE, pointers, u64::from(flush_type))
 }
 
 /// `BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS, PLARGE_INTEGER NewFileSize)`. Without a
 /// size the file is about to be deleted.
 unsafe extern "win64" fn can_file_be_truncated(pointers: u64, new_size: u64) -> u8 {
     let size = if new_size == 0 { 0 } else { read_unaligned(new_size as *const u64) };
-    ask(OP_CAN_TRUNCATE, pointers, size)
+    may(OP_CAN_TRUNCATE, pointers, size)
+}
+
+/// `ULONG MmDoesFileHaveUserWritableReferences(PSECTION_OBJECT_POINTERS)`. Without an answer
+/// somebody may be writing.
+unsafe extern "win64" fn writable_references(pointers: u64) -> u32 {
+    ask(OP_WRITERS, pointers, 0).map_or(1, |writers| writers as u32)
 }
 
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
     reg.bind("MmFlushImageSection", flush_image_section as *const () as usize as u64);
+    reg.bind("MmDoesFileHaveUserWritableReferences", writable_references as *const () as usize as u64);
     reg.bind("MmCanFileBeTruncated", can_file_be_truncated as *const () as usize as u64);
 }
 
@@ -90,7 +103,7 @@ pub(crate) unsafe fn service(
     words: [u64; 4],
 ) -> (i32, u64) {
     match serve(channel, reply_cap, badge, words) {
-        Ok(allowed) => (STATUS_SUCCESS, allowed.into()),
+        Ok(answer) => (STATUS_SUCCESS, answer),
         Err(status) => (status.raw(), 0),
     }
 }
@@ -100,7 +113,7 @@ unsafe fn serve(
     reply_cap: u64,
     badge: u64,
     [operation, pointers, argument, reserved]: [u64; 4],
-) -> Result<bool, NtStatus> {
+) -> Result<u64, NtStatus> {
     let (index, inst) = instance_for_pump_channel(channel, reply_cap)
         .ok_or(NtStatus::ACCESS_DENIED)?;
     let domain = instance_domain_identity(inst).ok_or(NtStatus::ACCESS_DENIED)?;
@@ -108,18 +121,16 @@ unsafe fn serve(
     if reserved != 0 {
         return Err(NtStatus::INVALID_PARAMETER);
     }
-    let purpose = match (operation, argument) {
-        (OP_FLUSH_IMAGE, MM_FLUSH_FOR_DELETE) => Some(FlushFor::Delete),
-        (OP_FLUSH_IMAGE, MM_FLUSH_FOR_WRITE) => Some(FlushFor::Write),
-        (OP_CAN_TRUNCATE, size) if i64::try_from(size).is_ok() => None,
-        _ => return Err(NtStatus::INVALID_PARAMETER),
-    };
-    let Some(file) = (*core::ptr::addr_of!(FILES)).file(domain, pointers) else {
-        return Ok(true);
-    };
+    let file = (*core::ptr::addr_of!(FILES)).file(domain, pointers);
     let sections = crate::mapped_file_checks::file_use();
-    Ok(match purpose {
-        Some(purpose) => sections.flush_image(file, purpose),
-        None => sections.can_be_truncated(file, argument),
+    let flush = |purpose| file.is_none_or(|file| sections.flush_image(file, purpose)).into();
+    Ok(match (operation, argument) {
+        (OP_FLUSH_IMAGE, MM_FLUSH_FOR_DELETE) => flush(FlushFor::Delete),
+        (OP_FLUSH_IMAGE, MM_FLUSH_FOR_WRITE) => flush(FlushFor::Write),
+        (OP_CAN_TRUNCATE, size) if i64::try_from(size).is_ok() => {
+            file.is_none_or(|file| sections.can_be_truncated(file, size)).into()
+        }
+        (OP_WRITERS, 0) => file.map_or(0, |file| sections.writers(file)).into(),
+        _ => return Err(NtStatus::INVALID_PARAMETER),
     })
 }

@@ -528,7 +528,7 @@ fn exact_control_rejects_noncontrol_admission_before_retaining_irp() {
 }
 
 #[test]
-fn pending_exact_controls_retain_topology_until_method_aware_copy_and_strict_ack() {
+fn pending_exact_controls_outlive_a_detach_until_method_aware_copy_and_strict_ack() {
     for method in 0..4 {
         for status in [
             NtStatus::SUCCESS,
@@ -544,10 +544,7 @@ fn pending_exact_controls_retain_topology_until_method_aware_copy_and_strict_ack
                 )
                 .unwrap();
             let id = prepared.irp_id();
-            assert_eq!(
-                f.io.detach_device_from_stack(f.device),
-                Err(NtStatus::DEVICE_BUSY)
-            );
+            assert_eq!(f.io.detach_device_from_stack(f.device), Ok(lower));
             let invocation = f.io.begin_prepared_external_file_irp(prepared).unwrap();
             let owner = match f
                 .io
@@ -575,10 +572,7 @@ fn pending_exact_controls_retain_topology_until_method_aware_copy_and_strict_ack
                 )
                 .unwrap();
             let ack = capture_and_ack(&mut f, completion);
-            assert_eq!(
-                f.io.detach_device_from_stack(f.device),
-                Err(NtStatus::DEVICE_BUSY)
-            );
+            assert_eq!(f.io.can_delete_device(lower), Err(NtStatus::DELETE_PENDING));
             let (_, output) =
                 f.io.finish_external_file_irp_completion(
                     ack.acknowledged(ExternalFileIrpAcknowledgement::Acknowledged),
@@ -595,7 +589,7 @@ fn pending_exact_controls_retain_topology_until_method_aware_copy_and_strict_ack
             assert!(f.io.irp(id).is_none());
             assert_eq!(f.io.file_count(), 1);
             assert_eq!(f.io.file(f.file).unwrap().outstanding_irp_refs, 0);
-            assert_eq!(f.io.detach_device_from_stack(f.device), Ok(lower));
+            assert_eq!(f.io.can_delete_device(lower), Ok(()));
         }
     }
 }

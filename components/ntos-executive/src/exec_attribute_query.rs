@@ -368,8 +368,7 @@ impl ExecNtHandler {
             return STATUS_ACCESS_VIOLATION;
         }
         if !self.reserve_pending_file_io_owner()
-            || REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
-            || !wait_reply_pool_has_free()
+            || !self.caller_can_wait()
         {
             report_failure(b"owner-capacity", STATUS_INSUFFICIENT_RESOURCES, 0);
             return STATUS_INSUFFICIENT_RESOURCES;

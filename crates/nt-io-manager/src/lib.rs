@@ -103,6 +103,7 @@ mod hosted_file_system_registry;
 use hosted_file_system_registry::FileSystemClass;
 pub mod mount_points;
 pub mod volume_mount;
+mod volume_names;
 pub mod volume_mount_search;
 pub mod shutdown_notification;
 pub mod hosted_pool_arena;
@@ -457,6 +458,7 @@ pub struct IoManager<P> {
     disconnected_client_retries: Vec<ClientId>,
     /// Driver-made link changes that the user-mode name table has not applied yet.
     link_changes: Vec<link_changes::LinkChange>,
+    volume_names: volume_names::VolumeNames,
     port: P,
     backends: Vec<Box<dyn DriverDispatchBackend>>,
     #[cfg(test)]
@@ -492,6 +494,7 @@ impl<P> IoManager<P> {
             owned_peer_file_lifecycle: false,
             disconnected_client_retries: Vec::new(),
             link_changes: Vec::new(),
+            volume_names: volume_names::VolumeNames::default(),
             port,
             backends: Vec::new(),
             #[cfg(test)]
@@ -1057,25 +1060,23 @@ impl<P> IoManager<P> {
             return Err(NtStatus::INVALID_PARAMETER);
         }
 
-        self.device_mut(source)
-            .expect("validated source")
-            .attached_to = Some(lower);
+        let device = self.device_mut(source).expect("validated source");
+        device.attached_to = Some(lower);
+        device.detached_from = None;
         self.recompute_device_stacks();
         Ok(lower)
     }
 
     /// Detach `source` from the lower device it is attached to, returning that lower device.
+    /// Requests do not hold it up: each keeps the stack it was sent on, and its devices live on.
     pub fn detach_device_from_stack(&mut self, source: DeviceId) -> Result<DeviceId, NtStatus> {
         let lower = match self.device(source) {
             Some(device) => device.attached_to.ok_or(NtStatus::INVALID_PARAMETER)?,
             None => return Err(NtStatus::INVALID_PARAMETER),
         };
-        if self.device_has_live_irps(source) || self.device_has_live_irps(lower) {
-            return Err(NtStatus::DEVICE_BUSY);
-        }
-        self.device_mut(source)
-            .expect("validated source")
-            .attached_to = None;
+        let device = self.device_mut(source).expect("validated source");
+        device.attached_to = None;
+        device.detached_from = Some(lower);
         self.recompute_device_stacks();
         Ok(lower)
     }
@@ -1136,6 +1137,7 @@ impl<P> IoManager<P> {
             if let Some(device) = self.devices.get_mut(id) {
                 if device.attached_to == Some(removed) {
                     device.attached_to = None;
+                    device.detached_from = None;
                     device.stack_size = 1;
                     device.top_of_stack = id;
                 }
@@ -4707,8 +4709,6 @@ mod tests {
             [(top_driver, top), (middle_driver, middle), (lower_driver, lower)]
         );
         assert!(filter_state.borrow().seen.is_empty());
-        assert_eq!(om.detach_device_from_stack(top), Err(NtStatus::DEVICE_BUSY));
-        assert_eq!(om.detach_device_from_stack(late_filter), Err(NtStatus::DEVICE_BUSY));
         assert_eq!(om.can_delete_device(lower), Err(NtStatus::DELETE_PENDING));
 
         let mut new_buffer = [0u8; 4];
@@ -4740,6 +4740,13 @@ mod tests {
             &[(filter_driver, late_filter, 0, 4, new_irp)]
         );
         assert_eq!(top_state.borrow().seen.as_slice(), &[(top_driver, top, 0, 3, irp)]);
+
+        // IoDetachDevice never waits for requests: each keeps the route it was sent on.
+        assert_eq!(om.detach_device_from_stack(top), Ok(middle));
+        assert_eq!(om.top_of_device_stack(lower), Ok(middle));
+        assert!(om.device(top).unwrap().sent_requests_to(middle));
+        assert_eq!(om.attach_device_to_stack(top, lower), Err(NtStatus::DEVICE_BUSY));
+        assert_eq!(om.can_delete_device(middle), Err(NtStatus::DELETE_PENDING));
 
         let middle_frame =
             IoStackLocation::new(middle_driver, major::IRP_MJ_DEVICE_CONTROL, middle, None);
@@ -4818,6 +4825,10 @@ mod tests {
         om.acknowledge_completed_irp(new_irp).unwrap();
         assert_eq!(filter_state.borrow().acknowledged, [new_irp]);
         assert_eq!(om.detach_device_from_stack(late_filter), Ok(top));
+        assert_eq!(om.attach_device_to_stack(top, lower), Ok(middle));
+        assert_eq!(om.detach_device_from_stack(top), Ok(middle));
+        assert_eq!(om.attach_device_to_stack(top, late_filter), Ok(late_filter));
+        assert!(!om.device(top).unwrap().sent_requests_to(middle));
     }
 
     #[test]

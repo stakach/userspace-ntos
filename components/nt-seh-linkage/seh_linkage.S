@@ -727,6 +727,9 @@ SehRaisingCall:
     RAISING_CALL CcPreparePinWrite
     RAISING_CALL CcCopyReadEx
     RAISING_CALL CcCopyWriteEx
+    RAISING_CALL FsRtlAllocatePoolWithQuotaTag
+    RAISING_CALL FsRtlPostStackOverflow
+    RAISING_CALL FsRtlPostPagingFileStackOverflow
 
     .section .rdata,"dr"
     .p2align 3

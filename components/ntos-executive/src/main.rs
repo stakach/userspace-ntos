@@ -94,6 +94,7 @@ mod provider_directory_broker;
 mod provider_user_object_broker;
 mod canonical_directory_port;
 mod native_directory_open_work;
+mod caller_reply_room;
 mod native_file_target_open_work;
 mod answer_retry_gate;
 mod native_directory_effect_work;
@@ -24782,6 +24783,8 @@ struct ExecNtHandler {
     current_service_number: u32,
     /// Whether the current service arrived as our ntdll's native seL4-Call request.
     current_native_call_transport: bool,
+    /// The thread whose kept call goes on now. See `caller_reply_room.rs`.
+    retained_reply_badge: Option<u64>,
     /// The previous mode of the service call being answered; kernel mode outside one. Driver IRPs
     /// built for the call carry it as their RequestorMode.
     current_previous_mode: nt_syscall::ProcessorMode,

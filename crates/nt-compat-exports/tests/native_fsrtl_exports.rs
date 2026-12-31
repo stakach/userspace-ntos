@@ -11,6 +11,30 @@ const CONTEXT: &str =
 const MODULES: &[(&str, &str)] = &[
     ("hosted_driver_fsrtl_ecp", ECP),
     ("hosted_driver_fsrtl_context", CONTEXT),
+    (
+        "hosted_driver_volume_guid",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_volume_guid.rs"),
+    ),
+    (
+        "hosted_driver_disk_accounting",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_disk_accounting.rs"),
+    ),
+    (
+        "hosted_driver_stack_overflow",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_stack_overflow.rs"),
+    ),
+    (
+        "hosted_driver_rtl_bitmap",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_rtl_bitmap.rs"),
+    ),
+    (
+        "hosted_driver_rtl_strings",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_rtl_strings.rs"),
+    ),
+    (
+        "hosted_driver_oem_exports",
+        include_str!("../../../components/ntos-executive/src/hosted_driver_oem_exports.rs"),
+    ),
     ("hosted_driver_device_stack", STACK),
     (
         "hosted_driver_file_lock",
@@ -104,6 +128,33 @@ const MODULES: &[(&str, &str)] = &[
 
 /// What the shipped `fltmgr.sys` imports from these groups, and what file systems do.
 const IMPORTED: &[&str] = &[
+    "IoVolumeDeviceToGuid",
+    "IoVolumeDeviceToGuidPath",
+    "SeFilterToken",
+    "SePrivilegeCheck",
+    "PsGetThreadProcess",
+    "FsRtlAllocatePoolWithQuotaTag",
+    "FsRtlAreVolumeStartupApplicationsComplete",
+    "FsRtlBalanceReads",
+    "FsRtlPostPagingFileStackOverflow",
+    "FsRtlPostStackOverflow",
+    "FsRtlUpdateDiskCounters",
+    "IoIsSystemThread",
+    "IoRaiseInformationalHardError",
+    "IoRetrievePriorityInfo",
+    "KeExpandKernelStackAndCalloutEx",
+    "PsIsDiskCountersEnabled",
+    "PsUpdateDiskCounters",
+    "RtlAreBitsSet",
+    "RtlDowncaseUnicodeString",
+    "RtlEqualString",
+    "RtlFindLongestRunClear",
+    "RtlFindNextForwardRunClear",
+    "RtlOemStringToUnicodeString",
+    "RtlUpcaseUnicodeStringToCountedOemString",
+    "RtlUpperString",
+    "RtlxOemStringToUnicodeSize",
+    "RtlxUnicodeStringToOemSize",
     "FsRtlDismountComplete",
     "FsRtlGetSectorSizeInformation",
     "IoGetDeviceToVerify",
