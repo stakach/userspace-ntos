@@ -58,6 +58,12 @@ class NtfsVolumeTests(unittest.TestCase):
         text = "C:\\Users\\User>dir d:\\\n\nDireckory of d:\\\n\nSAM\n\n41 proof.txt\n"
         self.assertTrue(contains_listed_file(text, "d", "proof.txt", 41))
 
+    def test_the_pointer_can_spoil_the_word_of_the_heading(self):
+        # As read from the listing in run 52935035434.
+        text = "C:\\Users\\User>dir d:\\\n\npidtctory of d:\\\n\n09:01 AM\n\n41 proof.txt\n"
+        self.assertTrue(contains_listed_file(text, "d", "proof.txt", 41))
+        self.assertFalse(contains_listed_file(text.replace(" of d:", " of c:"), "d", "proof.txt", 41))
+
     def test_a_listing_must_name_the_file_with_its_size(self):
         heading = "C:\\Users\\User>dir d:\\\n Volume in drive D is PROOF\n Directory of d:\\\n"
         line = f"12/28/2026  02:01 AM                {PROOF_FILE_SIZE} {PROOF_FILE}\n"
