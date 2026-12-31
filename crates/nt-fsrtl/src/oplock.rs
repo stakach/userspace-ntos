@@ -177,6 +177,37 @@ impl Request {
     }
 }
 
+/// `REQUEST_OPLOCK_INPUT_BUFFER`, the newer way to ask, by what the holder may cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachingRequest {
+    level: u32,
+    flags: u32,
+}
+
+impl CachingRequest {
+    pub const BYTES: u32 = 12;
+    const CACHE_WRITE: u32 = 4;
+    const FLAG_REQUEST: u32 = 1;
+
+    pub unsafe fn at(buffer: *const u8) -> Self {
+        let long = |offset| buffer.add(offset).cast::<u32>().read_unaligned();
+        Self {
+            level: long(4),
+            flags: long(8),
+        }
+    }
+
+    /// Whether this asks for a lock, not answers a break.
+    pub const fn asks(self) -> bool {
+        self.flags & Self::FLAG_REQUEST != 0
+    }
+
+    /// Whether others could hold the same lock.
+    pub const fn is_shared(self) -> bool {
+        self.asks() && self.level != 0 && self.level & Self::CACHE_WRITE == 0
+    }
+}
+
 const fn replaces(disposition: u32) -> bool {
     matches!(
         disposition,

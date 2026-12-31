@@ -95,6 +95,14 @@ fn pinned_classpnp_native_imports_are_all_bound() {
             include_str!("../../../components/ntos-executive/src/hosted_irp_lifecycle_exports.rs"),
         ),
         (
+            "hosted_driver_rtl_bitmap::bind(reg)",
+            include_str!("../../../components/ntos-executive/src/hosted_driver_rtl_bitmap.rs"),
+        ),
+        (
+            "hosted_driver_rtl_strings::bind(reg)",
+            include_str!("../../../components/ntos-executive/src/hosted_driver_rtl_strings.rs"),
+        ),
+        (
             "crate::rtl_avl_exports::bind_rtl_avl_exports(reg);",
             include_str!("../../../components/ntos-executive/src/rtl_avl_exports.rs"),
         ),

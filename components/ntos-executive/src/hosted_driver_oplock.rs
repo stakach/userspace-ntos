@@ -4,7 +4,7 @@
 //! routine of the driver called, only while nobody has it.
 
 use super::*;
-use nt_fsrtl::oplock::{self, Acknowledged, Check, Entry, Kind, Left, Request, State};
+use nt_fsrtl::oplock::{self, Acknowledged, CachingRequest, Check, Entry, Kind, Left, Request, State};
 use nt_status::NtStatus;
 
 const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
@@ -15,6 +15,11 @@ const FSCTL_OPBATCH_ACK_CLOSE_PENDING: u32 = 0x0009_0010;
 const FSCTL_OPLOCK_BREAK_NOTIFY: u32 = 0x0009_0014;
 const FSCTL_OPLOCK_BREAK_ACK_NO_2: u32 = 0x0009_0050;
 const FSCTL_REQUEST_FILTER_OPLOCK: u32 = 0x0009_005c;
+const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
+
+const OPLOCK_FLAG_COMPLETE_IF_OPLOCKED: u32 = 1;
+const OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY: u32 = 2;
+const OPLOCK_FLAG_BACK_OUT_ATOMIC_OPLOCK: u32 = 4;
 
 const SL_PENDING_RETURNED: u8 = 1;
 const IRP_PAGING_IO: u32 = 2;
@@ -24,6 +29,8 @@ const IRP_FLAGS: u64 = 0x10;
 const IRP_CURRENT_STACK_LOCATION: u64 = 0xB8;
 const STACK_FILE_OBJECT: u64 = 0x30;
 const STACK_FS_CONTROL_CODE: u64 = 0x18;
+const STACK_FS_INPUT_LENGTH: u64 = 0x10;
+const IRP_SYSTEM_BUFFER: u64 = 0x18;
 const PENDING: i32 = NtStatus::PENDING.raw();
 
 unsafe fn slot<'a>(oplock: u64) -> &'a AtomicU64 {
@@ -292,6 +299,18 @@ unsafe fn cleanup(oplock: u64, file: u64) {
 unsafe extern "win64" fn check_oplock(
     oplock: u64, irp: u64, context: u64, completion: u64, post: u64,
 ) -> i32 {
+    check_oplock_ex(oplock, irp, 0, context, completion, post)
+}
+
+/// `NTSTATUS FsRtlCheckOplockEx(POPLOCK, PIRP, ULONG Flags, PVOID Context, CompletionRoutine,
+/// PostIrpRoutine)`. No lock has a key or is granted together with an open, so there is neither a
+/// key to compare nor such a lock to take back. A directory never has a lock.
+unsafe extern "win64" fn check_oplock_ex(
+    oplock: u64, irp: u64, flags: u32, context: u64, completion: u64, post: u64,
+) -> i32 {
+    if flags & (OPLOCK_FLAG_OPLOCK_KEY_CHECK_ONLY | OPLOCK_FLAG_BACK_OUT_ATOMIC_OPLOCK) != 0 {
+        return STATUS_SUCCESS;
+    }
     if slot(oplock).load(Ordering::Acquire) == 0
         || read_unaligned((irp + IRP_FLAGS) as *const u32) & IRP_PAGING_IO != 0
     {
@@ -302,7 +321,8 @@ unsafe extern "win64" fn check_oplock(
         cleanup(oplock, file);
         return STATUS_SUCCESS;
     }
-    let Some(request) = Request::at(location as *const u8) else { return STATUS_SUCCESS; };
+    let Some(mut request) = Request::at(location as *const u8) else { return STATUS_SUCCESS; };
+    request.may_go_on |= flags & OPLOCK_FLAG_COMPLETE_IF_OPLOCKED != 0;
     // Usually nothing has to wait, but the pool cannot be asked while the state is held.
     let entry = if request.may_go_on { core::ptr::null_mut() } else { new_entry(irp, file) };
     if entry.is_null() && !request.may_go_on { return STATUS_INSUFFICIENT_RESOURCES; }
@@ -373,8 +393,46 @@ unsafe extern "win64" fn oplock_fsctrl(oplock: u64, irp: u64, open_count: u32) -
         FSCTL_OPLOCK_BREAK_ACK_NO_2 => acknowledge(oplock, irp, false),
         FSCTL_OPBATCH_ACK_CLOSE_PENDING => acknowledge_closing(oplock, irp),
         FSCTL_OPLOCK_BREAK_NOTIFY => notify(oplock, irp),
+        FSCTL_REQUEST_OPLOCK => match caching_request(irp) {
+            None => complete(irp, STATUS_INVALID_PARAMETER, 0),
+            Some(request) if request.asks() =>
+                complete(irp, oplock::STATUS_OPLOCK_NOT_GRANTED, 0),
+            Some(_) => complete(irp, oplock::STATUS_INVALID_OPLOCK_PROTOCOL, 0),
+        },
         _ => complete(irp, STATUS_INVALID_PARAMETER, 0),
     }
+}
+
+unsafe fn caching_request(irp: u64) -> Option<CachingRequest> {
+    let buffer = read_unaligned((irp + IRP_SYSTEM_BUFFER) as *const u64);
+    let length = read_unaligned((stack(irp) + STACK_FS_INPUT_LENGTH) as *const u32);
+    (buffer != 0 && length >= CachingRequest::BYTES)
+        .then(|| CachingRequest::at(buffer as *const u8))
+}
+
+/// `BOOLEAN FsRtlOplockIsSharedRequest(PIRP)`.
+unsafe extern "win64" fn is_shared_request(irp: u64) -> u8 {
+    let location = stack(irp);
+    if read_unaligned(location as *const u8) != major::IRP_MJ_FILE_SYSTEM_CONTROL { return 0; }
+    match read_unaligned((location + STACK_FS_CONTROL_CODE) as *const u32) {
+        FSCTL_REQUEST_OPLOCK_LEVEL_2 => 1,
+        FSCTL_REQUEST_OPLOCK => caching_request(irp).is_some_and(CachingRequest::is_shared).into(),
+        _ => 0,
+    }
+}
+
+/// `NTSTATUS FsRtlOplockBreakH(POPLOCK, PIRP, ULONG Flags, PVOID Context, CompletionRoutine,
+/// PostIrpRoutine)`. Locks that let the holder keep its handle are never granted, so there is
+/// nothing to wait for.
+unsafe extern "win64" fn break_handle_caching(
+    _oplock: u64, _irp: u64, _flags: u32, _context: u64, _completion: u64, _post: u64,
+) -> i32 {
+    STATUS_SUCCESS
+}
+
+/// `BOOLEAN FsRtlCurrentOplockH(POPLOCK)`: as above.
+unsafe extern "win64" fn has_handle_caching(_oplock: u64) -> u8 {
+    0
 }
 
 unsafe extern "win64" fn initialize_oplock(oplock: u64) {
@@ -404,11 +462,15 @@ unsafe extern "win64" fn current_batch_oplock(oplock: u64) -> u8 {
 }
 
 pub(super) fn bind(reg: &mut DriverExportRegistry) {
-    let exports: [(&'static str, u64); 6] = [
+    let exports: [(&'static str, u64); 10] = [
         ("FsRtlInitializeOplock", initialize_oplock as *const () as u64),
         ("FsRtlUninitializeOplock", uninitialize_oplock as *const () as u64),
         ("FsRtlOplockFsctrl", oplock_fsctrl as *const () as u64),
         ("FsRtlCheckOplock", check_oplock as *const () as u64),
+        ("FsRtlCheckOplockEx", check_oplock_ex as *const () as u64),
+        ("FsRtlOplockBreakH", break_handle_caching as *const () as u64),
+        ("FsRtlCurrentOplockH", has_handle_caching as *const () as u64),
+        ("FsRtlOplockIsSharedRequest", is_shared_request as *const () as u64),
         ("FsRtlOplockIsFastIoPossible", is_fast_io_possible as *const () as u64),
         ("FsRtlCurrentBatchOplock", current_batch_oplock as *const () as u64),
     ];

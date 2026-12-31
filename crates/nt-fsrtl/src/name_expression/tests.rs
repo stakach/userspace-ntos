@@ -243,3 +243,13 @@ fn only_the_five_special_characters_are_wildcards() {
     }
     assert!(!has_wildcards(&units("plain name.txt")));
 }
+
+#[test]
+fn names_in_bytes_match_the_same_way() {
+    let matches =
+        |expression: &[u8], name: &[u8]| is_name_in_expression(expression, name, |a, b| a == b);
+    assert!(matches(b"*.TXT", b"A.B.TXT"));
+    assert!(matches(b"<.TXT", b"\x9aA.TXT"));
+    assert!(!matches(b"?.TXT", b"AB.TXT"));
+    assert!(!matches(b"*.txt", b"A.TXT"));
+}

@@ -63,6 +63,11 @@ fn a_character_that_the_page_lacks_is_reported() {
     };
     assert_eq!(narrow("Zürich?"), (b"Z\x81rich?".to_vec(), true));
     assert_eq!(narrow("\u{4e00}x"), (b"?x".to_vec(), false));
+    let mut out = [0u8; 2];
+    let upcase = |unit| if unit == 0x41 { 0xfc } else { unit };
+    // SAFETY: both buffers have two elements.
+    assert!(unsafe { oem.from_unicode_with(out.as_mut_ptr(), [0x41, 0x42].as_ptr(), 2, upcase) });
+    assert_eq!(out, *b"\x81B");
 }
 
 #[test]
@@ -87,4 +92,9 @@ fn a_counted_string_has_no_terminator() {
     assert_eq!(Destination::Allocated.oem(6), room(3, 4));
     assert_eq!(Destination::Given(3).oem(6), Err(STATUS_BUFFER_OVERFLOW));
     assert_eq!(Destination::Allocated.oem(0), room(0, 1));
+    assert_eq!(Destination::Allocated.unicode(3), room(6, 8));
+    assert_eq!(
+        Destination::Given(6).unicode(3),
+        Err(STATUS_BUFFER_OVERFLOW)
+    );
 }

@@ -167,6 +167,7 @@ fn released_network_unicode_prefix_import_has_a_counted_kernel_binding() {
         assert!(imports.contains("RtlPrefixUnicodeString"));
     }
     let launch = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
-    assert!(launch.contains("reg.bind(\n        \"RtlPrefixUnicodeString\""));
-    assert!(launch.contains("fn s_rtl_prefix_unicode_string("));
+    let strings = include_str!("../../../components/ntos-executive/src/hosted_driver_rtl_strings.rs");
+    assert!(launch.contains("hosted_driver_rtl_strings::bind(reg);"));
+    assert!(strings.contains("reg.bind(\"RtlPrefixUnicodeString\", is_prefix as"));
 }

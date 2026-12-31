@@ -44,9 +44,9 @@ impl Positions {
 
 /// `equal(expression unit, name unit)` decides about ordinary characters. An empty name matches
 /// only an empty expression.
-pub fn is_name_in_expression(
-    expression: &[u16],
-    name: &[u16],
+pub fn is_name_in_expression<C: Copy + Into<u16>>(
+    expression: &[C],
+    name: &[C],
     equal: impl Fn(u16, u16) -> bool,
 ) -> bool {
     if expression.is_empty() || name.is_empty() {
@@ -55,10 +55,11 @@ pub fn is_name_in_expression(
     if expression.len() > MAX_UNITS {
         return false;
     }
-    let last_dot = name.iter().rposition(|unit| *unit == DOT);
+    let last_dot = name.iter().rposition(|unit| (*unit).into() == DOT);
     let mut positions = Positions([0; MAX_UNITS / 64 + 1]);
     positions.insert(0);
     for (index, &unit) in name.iter().enumerate() {
+        let unit = unit.into();
         skip_what_takes_nothing(&mut positions, expression, Some(unit));
         // The end of the expression reads nothing more.
         positions.remove(expression.len());
@@ -68,7 +69,7 @@ pub fn is_name_in_expression(
             if !positions.remove(position) {
                 continue;
             }
-            let next = match expected {
+            let next = match expected.into() {
                 STAR => position,
                 DOS_STAR if last_dot != Some(index) => position,
                 DOS_STAR | QUESTION => position + 1,
@@ -90,10 +91,14 @@ pub fn is_name_in_expression(
 }
 
 /// Go past each wildcard that may match nothing before `unit`, or at the end of the name.
-fn skip_what_takes_nothing(positions: &mut Positions, expression: &[u16], unit: Option<u16>) {
+fn skip_what_takes_nothing<C: Copy + Into<u16>>(
+    positions: &mut Positions,
+    expression: &[C],
+    unit: Option<u16>,
+) {
     for (position, expected) in expression.iter().enumerate() {
         if positions.contains(position)
-            && match *expected {
+            && match (*expected).into() {
                 STAR | DOS_STAR => true,
                 DOS_QUESTION => matches!(unit, None | Some(DOT)),
                 DOS_DOT => unit.is_none(),

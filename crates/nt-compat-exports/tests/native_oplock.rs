@@ -23,7 +23,7 @@ pub const WDM_X64_IRP_IO_STATUS_INFORMATION_OFFSET: u64 = 0x38;
 pub const WDM_X64_IRP_CANCEL_OFFSET: u64 = 0x44;
 pub const WDM_X64_IRP_CANCEL_IRQL_OFFSET: u64 = 0x45;
 pub const WDM_X64_IO_STACK_CONTROL_OFFSET: usize = 3;
-mod major { pub const IRP_MJ_CREATE: u8 = 0; pub const IRP_MJ_CLEANUP: u8 = 0x12; }
+mod major { pub const IRP_MJ_CREATE: u8 = 0; pub const IRP_MJ_FILE_SYSTEM_CONTROL: u8 = 0xd; pub const IRP_MJ_CLEANUP: u8 = 0x12; }
 mod nt_status {
     pub struct NtStatus(i32);
     impl NtStatus {
@@ -229,6 +229,51 @@ fn cancelled_requests_end_and_free_the_others() {
         unsafe { *((early + 0x44) as *mut u8) = 1 };
         assert_eq!(lock.ask(early, opens), PENDING);
         assert_eq!(done(), [(early, CANCELLED, 0)]);
+    }
+}
+
+#[test]
+fn a_file_system_says_how_a_lock_is_to_be_checked() {
+    let holder = file(0);
+    let (lock, request) = Oplock::held(BATCH, holder);
+    let check = |irp, flags| unsafe {
+        check_oplock_ex(lock.0, irp, flags, 0x77, resumed as *const () as u64, posted as *const () as u64)
+    };
+    let write = irp(4, file(0), &[]);
+    // Only keys, and only a lock that an open brought: neither breaks this one.
+    assert_eq!((check(write, 2), check(write, 4)), (0, 0));
+    assert_eq!(unsafe { break_handle_caching(lock.0, write, 0, 0, 0, 0) }, 0);
+    assert_eq!((calls(), done()), (vec![], vec![]));
+    assert_eq!(check(write, 1), 0x108);
+    assert_eq!((calls(), done()), (vec![], vec![(request, 0, 8)]));
+    assert_eq!(check(write, 0), PENDING);
+    assert_eq!(calls(), [("posted", write, 0)]);
+    // The holder closes a file that is deleted then.
+    assert_eq!(check(irp(0x12, holder, &[]), 0x20), 0);
+    assert_eq!(calls(), [("resumed", write, 0)]);
+}
+
+fn caching(level: u32, flags: u32, length: u32) -> u64 {
+    let request = irp(0xd, file(0), &[(0x18, 0x90240), (0x10, length)]);
+    let buffer = Box::leak(Box::new([0x000c_0001u32, level, flags])).as_ptr() as u64;
+    unsafe { *((request + 0x18) as *mut u64) = buffer };
+    request
+}
+
+#[test]
+fn the_newer_request_is_read_and_not_granted() {
+    let lock = Oplock::new();
+    let shared = |irp| unsafe { is_shared_request(irp) };
+    assert_eq!((shared(control(file(0), LEVEL_2)), shared(control(file(0), BATCH))), (1, 0));
+    assert_eq!((shared(caching(3, 1, 12)), shared(caching(7, 1, 12))), (1, 0));
+    assert_eq!((shared(caching(3, 1, 8)), shared(irp(3, file(0), &[]))), (0, 0));
+    for (request, status) in [
+        (caching(3, 1, 12), NOT_GRANTED),
+        (caching(3, 2, 12), PROTOCOL),
+        (caching(3, 1, 8), STATUS_INVALID_PARAMETER),
+    ] {
+        assert_eq!(lock.ask(request, 0), status);
+        assert_eq!(done(), [(request, status, 0)]);
     }
 }
 
