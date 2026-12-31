@@ -154,3 +154,51 @@ fn the_cpu_area_is_aligned_at_the_top_of_the_stack() {
     assert_eq!(CpuArea::from_bytes(bytes), Some(area));
     assert_eq!(CpuArea::from_bytes(&bytes[1..]), None);
 }
+
+fn running() -> [u8; AMD64_CONTEXT_SIZE] {
+    let mut native = [0u8; AMD64_CONTEXT_SIZE];
+    for (index, byte) in native.iter_mut().enumerate() {
+        *byte = index as u8 | 1;
+    }
+    native[0x38..0x3A].copy_from_slice(&0x23u16.to_le_bytes());
+    native
+}
+
+#[test]
+fn the_registers_of_a_running_thread_survive_a_round_trip() {
+    let before = I386Context::of_running_thread(&running());
+    assert_eq!(before.seg_cs, 0x23);
+    let mut native = running();
+    before.store_in(&mut native, CONTEXT_I386_FULL);
+    assert_eq!(I386Context::of_running_thread(&native), before);
+    // R8 to R15 are live in 32-bit code: wow64cpu.dll keeps its own state there.
+    assert_eq!(native[0xB8..0xF8], running()[0xB8..0xF8]);
+}
+
+#[test]
+fn a_change_asks_for_the_native_groups_that_hold_the_changed_registers() {
+    let native_groups = |flags| {
+        let mut native = running();
+        I386Context::zeroed().store_in(&mut native, flags);
+        u32::from_le_bytes(native[0x30..0x34].try_into().unwrap())
+    };
+    // EBP is an integer register in the AMD64 form.
+    assert_eq!(native_groups(CONTEXT_I386_CONTROL), 0x10_0003);
+    assert_eq!(native_groups(CONTEXT_I386_SEGMENTS), 0x10_0000);
+    assert_eq!(native_groups(CONTEXT_I386_FLOATING_POINT), 0x10_0008);
+    assert_eq!(native_groups(CONTEXT_I386_EXTENDED_REGISTERS), 0x10_0008);
+    assert_eq!(native_groups(CONTEXT_I386_DEBUG_REGISTERS), 0x10_0010);
+}
+
+#[test]
+fn a_query_returns_only_the_groups_it_asked_for() {
+    let context = I386Context::of_running_thread(&running());
+    let answer = context.requested(CONTEXT_I386_CONTROL);
+    assert_eq!(answer.context_flags, CONTEXT_I386_CONTROL);
+    assert_eq!((answer.eip, answer.ebp), (context.eip, context.ebp));
+    assert_eq!((answer.eax, answer.seg_fs), (0, 0));
+    assert_eq!(answer.extended_registers, [0; 512]);
+    let answer = context.requested(CONTEXT_I386_FLOATING_POINT);
+    assert_eq!(answer.float_save, context.float_save);
+    assert_eq!(answer.extended_registers, [0; 512]);
+}

@@ -23,6 +23,16 @@ mkdir -p "$OUT"
 "$CLANG" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin \
     -fno-stack-protector -mno-stack-arg-probe -fno-ident -std=c11 \
     -Wall -Wextra -Werror -O2 -c "$HERE/file_acceptance.c" -o "$OUT/file_acceptance.obj"
+# The 32-bit program it runs is part of it.
+"$RUST_LLD" -flavor link /lib /machine:x86 "/def:$HERE/x86_child.def" "/out:$OUT/ntdll-x86.lib"
+"$CLANG" --target=i386-pc-windows-msvc -ffreestanding -fno-builtin \
+    -fno-stack-protector -mno-stack-arg-probe -fno-ident -std=c11 \
+    -Wall -Wextra -Werror -O2 -c "$HERE/x86_child.c" -o "$OUT/x86_child.obj"
+"$RUST_LLD" -flavor link /machine:x86 /subsystem:native,5.2 /osversion:5.2 /entry:NtProcessStartup \
+    /nodefaultlib /dynamicbase /nxcompat /timestamp:0 /fixed:no /safeseh:no \
+    "/out:$OUT/x86_child.exe" "$OUT/x86_child.obj" "$OUT/ntdll-x86.lib"
+"$CLANG" --target=x86_64-pc-windows-msvc "-DX86_CHILD=\"$OUT/x86_child.exe\"" \
+    -c "$HERE/x86_child_file.S" -o "$OUT/x86_child_file.obj"
 if command -v "${LLVM_DLLTOOL:-llvm-dlltool}" >/dev/null 2>&1; then
     "${LLVM_DLLTOOL:-llvm-dlltool}" -m i386:x86-64 -d "$HERE/imports.def" -l "$OUT/ntdll.lib"
 else
@@ -43,7 +53,7 @@ else
 fi
 "$RUST_LLD" -flavor link /machine:x64 /subsystem:native,5.2 /osversion:5.2 /entry:NtProcessStartup \
     /nodefaultlib /dynamicbase /nxcompat /timestamp:0 /fixed:no \
-    "/out:$OUT/file_acceptance.exe" "$OUT/file_acceptance.obj" "$OUT/ntdll.lib"
+    "/out:$OUT/file_acceptance.exe" "$OUT/file_acceptance.obj" "$OUT/x86_child_file.obj" "$OUT/ntdll.lib"
 cargo run --manifest-path "$ROOT/Cargo.toml" -p ntdll-dll-verify \
     --bin nt-native-test-verify -- "$OUT/file_acceptance.exe" "$NTDLL" file-acceptance
 printf 'Prepared native file fixture (not executed): %s\n' "$OUT/file_acceptance.exe"

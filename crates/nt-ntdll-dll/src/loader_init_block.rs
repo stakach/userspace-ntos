@@ -25,6 +25,23 @@ impl SystemDllInitBlock {
         self.rest[index - 1].store(value as u64, Ordering::Release);
     }
 
+    /// What `wow64.dll` and the kernel need of the 32-bit `ntdll`.
+    fn populate_guest(&self, module: u64, entries: GuestEntries) {
+        for (index, value) in [
+            (3, entries.initialize_thunk),
+            (4, entries.exception_dispatcher),
+            (5, entries.apc_dispatcher),
+            (6, entries.callback_dispatcher),
+            (7, entries.thread_start),
+            (8, entries.query_debug_information),
+            (10, entries.init_block),
+            (11, entries.freeze_time_bias),
+        ] {
+            self.set(index, value as usize);
+        }
+        self.set(9, module as usize);
+    }
+
     fn populate(&self, module: usize, entries: [usize; 5]) {
         for (index, entry) in entries.into_iter().enumerate() {
             self.set(index + 3, entry);
@@ -41,6 +58,19 @@ impl SystemDllInitBlock {
             self.rest[index - 1].load(Ordering::Acquire)
         }
     }
+}
+
+/// Addresses of exports of the 32-bit `ntdll`, 0 for one it does not have.
+#[derive(Clone, Copy)]
+pub struct GuestEntries {
+    pub initialize_thunk: u32,
+    pub exception_dispatcher: u32,
+    pub apc_dispatcher: u32,
+    pub callback_dispatcher: u32,
+    pub thread_start: u32,
+    pub query_debug_information: u32,
+    pub init_block: u32,
+    pub freeze_time_bias: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<SystemDllInitBlock>() == 0xf0);
@@ -63,6 +93,23 @@ pub fn install(module: usize) {
             crate::user_thread_start::rtl_user_thread_start as *const () as usize,
         ],
     );
+}
+
+/// In a WOW64 process the block describes the 32-bit `ntdll`, and that one has a copy.
+///
+/// # Safety
+/// `entries` are addresses in the 32-bit `ntdll` mapped at `module`.
+#[cfg(not(test))]
+pub unsafe fn install_guest(module: u64, entries: GuestEntries) {
+    LdrSystemDllInitBlock.populate_guest(module, entries);
+    // SAFETY: the export is a writable object with the same layout; no thread uses it yet.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(LdrSystemDllInitBlock).cast::<u8>(),
+            entries.init_block as *mut u8,
+            core::mem::size_of::<SystemDllInitBlock>(),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -34,6 +34,8 @@ const FILE_IMPORTS: &[&str] = &[
     "NtFlushBuffersFile",
     "NtCreateUserProcess",
     "RtlWow64GetProcessMachines",
+    "RtlWow64GetThreadContext",
+    "RtlWow64SetThreadContext",
     "NtCreateSection",
     "NtMapViewOfSection",
     "NtQuerySection",

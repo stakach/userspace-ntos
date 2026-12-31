@@ -148,6 +148,8 @@ pub(crate) mod lpc_connection_views;
 mod exec_thread_context;
 #[path = "first_thread_context.rs"]
 mod first_thread_context;
+#[path = "wow64_thread_context.rs"]
+mod wow64_thread_context;
 #[path = "wow64_thread_start.rs"]
 mod wow64_thread_start;
 #[path = "initial_thread_creation.rs"]
@@ -15365,6 +15367,14 @@ impl ExecNtHandler {
     ) -> u32 {
         if information_class == 38 {
             return self.nt_query_thread_name(
+                handle,
+                information,
+                information_length,
+                return_length,
+            );
+        }
+        if information_class == 29 {
+            return self.query_thread_wow64_context(
                 handle,
                 information,
                 information_length,
@@ -36742,6 +36752,13 @@ impl ExecNtHandler {
                 }
                 if information_class == 38 {
                     return self.nt_set_thread_name(args[0], args[2], nt_ulong_arg(args[3]));
+                }
+                if information_class == 29 {
+                    return self.set_thread_wow64_context(
+                        args[0],
+                        args[2],
+                        nt_ulong_arg(args[3]),
+                    );
                 }
                 let expected = match nt_process::thread_set_information_length(information_class) {
                     Ok(length) => length,

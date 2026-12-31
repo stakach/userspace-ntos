@@ -8659,6 +8659,7 @@ pub(crate) unsafe fn ldr_publish_process_locks(peb: u64) -> NtStatus {
                 peb as *mut u8,
                 core::ptr::addr_of_mut!(TLS_BITMAP_HEADER),
                 core::ptr::addr_of_mut!(TLS_EXPANSION_BITMAP_HEADER),
+                crate::wow64_process::is_wow64(),
             );
         }
     }

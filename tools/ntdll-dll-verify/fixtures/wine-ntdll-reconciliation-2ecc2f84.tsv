@@ -187,20 +187,20 @@ RtlVirtualUnwind2	stdcall	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,lon
 RtlWaitOnAddress	stdcall	ptr,ptr,long,ptr	-	-	U2-sync	ntdll	wine-spec	ptr,ptr,long,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::validates_size_and_skips_native_wait_when_bytes_differ;test:crates/nt-ntdll/src/rtl/wait_address.rs::equal_bytes_park_and_timeout_removes_waiter;test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_selects_oldest_and_alert_maps_to_success
 RtlWakeAddressAll	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_all_does_not_include_later_waiters
 RtlWakeAddressSingle	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_is_fifo_per_address;test:crates/nt-ntdll/src/rtl/wait_address.rs::wake_single_selects_oldest_and_alert_maps_to_success
-RtlWow64GetCpuAreaInfo	stdcall	ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
-RtlWow64GetCurrentCpuArea	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64GetCpuAreaInfo	stdcall	ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,long,ptr	ntstatus	implemented	test:crates/nt-wow64/src/cpu_area.rs::the_located_parts_are_those_of_an_i386_area
+RtlWow64GetCurrentCpuArea	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64GetCurrentMachine	stdcall	-	-	-	U11-wow64	ntdll	wine-spec	-	u32	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64GetProcessMachines	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/wow64_machines.rs::a_native_process_has_no_wow64_machine
 RtlWow64GetSharedInfoProcess	stdcall	long,ptr,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
-RtlWow64GetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
-RtlWow64GetThreadSelectorEntry	stdcall	long,ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64GetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
+RtlWow64GetThreadSelectorEntry	stdcall	long,ptr,long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr,long,ptr	ntstatus	implemented	test:crates/nt-wow64/src/selector.rs::each_selector_has_its_descriptor
 RtlWow64IsWowGuestMachineSupported	stdcall	long,ptr	-	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/wow64_machines.rs::only_a_non_native_listed_machine_is_a_guest
 RtlWow64PopAllCrossProcessWorkFromWorkList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64PopCrossProcessWorkFromFreeList	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64PushCrossProcessWorkOntoFreeList	stdcall	ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64PushCrossProcessWorkOntoWorkList	stdcall	ptr,ptr,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr,ptr,ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64RequestCrossProcessHeavyFlush	stdcall	ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
-RtlWow64SetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-unsupported	stub-body:no WOW64 emulator; STATUS_NOT_SUPPORTED
+RtlWow64SetThreadContext	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 RtlWow64SuspendThread	stdcall	long,ptr	arch=win64	-	U11-wow64	ntdll	wine-spec	long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/wow64.rs
 TpAllocCleanupGroup	stdcall	ptr	-	-	T2-cleanup	ntdll	wine-spec	ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/threadpool/tests.rs::group_release_waits_for_members_and_runs_one_cancel_callback_per_object;test:crates/nt-ntdll/src/rtl/threadpool/tests.rs::a_released_group_is_freed_after_its_last_member
 TpAllocIoCompletion	stdcall	ptr,ptr,ptr,ptr,ptr	-	-	T6-io	ntdll	wine-spec	ptr,ptr,ptr,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/threadpool/tests_queues.rs::io_objects_bind_to_the_pool_port_and_count_pending_operations;test:crates/nt-ntdll/src/rtl/threadpool/tests_queues.rs::released_io_objects_outlive_their_pending_and_skipped_completions;test:crates/nt-ntdll/src/rtl/threadpool/tests_queues.rs::queue_objects_join_after_their_pool_and_leave_nothing_on_failure

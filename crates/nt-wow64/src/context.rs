@@ -17,8 +17,18 @@ pub const CONTEXT_I386_SEGMENTS: u32 = CONTEXT_I386 | 0x04;
 pub const CONTEXT_I386_FLOATING_POINT: u32 = CONTEXT_I386 | 0x08;
 pub const CONTEXT_I386_DEBUG_REGISTERS: u32 = CONTEXT_I386 | 0x10;
 pub const CONTEXT_I386_EXTENDED_REGISTERS: u32 = CONTEXT_I386 | 0x20;
+const CONTEXT_I386_ALL: u32 = CONTEXT_I386 | 0x3F;
 pub const CONTEXT_I386_FULL: u32 =
     CONTEXT_I386_CONTROL | CONTEXT_I386_INTEGER | CONTEXT_I386_SEGMENTS;
+
+/// The groups of the AMD64 `CONTEXT`. EBP is a control register in the i386 form and an integer
+/// register in this one.
+const NATIVE_CONTEXT_AMD64: u32 = 0x0010_0000;
+const NATIVE_CONTEXT_CONTROL: u32 = 0x0010_0001;
+const NATIVE_CONTEXT_INTEGER: u32 = 0x0010_0002;
+const NATIVE_CONTEXT_FLOATING_POINT: u32 = 0x0010_0008;
+pub const NATIVE_CONTEXT_DEBUG_REGISTERS: u32 = 0x0010_0010;
+pub const NATIVE_CONTEXT_ALL: u32 = 0x0010_001F;
 
 /// The selectors of 32-bit user mode. `wow64cpu.dll` has them built in.
 pub const CODE_SELECTOR: u32 = 0x23;
@@ -28,6 +38,13 @@ pub const TEB_SELECTOR: u32 = 0x53;
 /// Offsets of `CONTEXT.SegCs` and `CONTEXT.EFlags`.
 const AMD64_CODE_SELECTOR: usize = 0x38;
 const AMD64_EFLAGS: usize = 0x44;
+/// Offsets of `CONTEXT.ContextFlags`, `MxCsr`, `SegDs`, `SegSs`, `Dr0` and `FltSave`.
+const AMD64_CONTEXT_FLAGS: usize = 0x30;
+const AMD64_MXCSR: usize = 0x34;
+const AMD64_DATA_SELECTORS: usize = 0x3A;
+const AMD64_STACK_SELECTOR: usize = 0x42;
+const AMD64_DEBUG_REGISTERS: usize = 0x48;
+const AMD64_FLOAT_SAVE: usize = 0x100;
 
 const INITIAL_CONTROL_WORD: u16 = 0x027F;
 const INITIAL_MXCSR: u32 = 0x1F80;
@@ -104,6 +121,8 @@ const _: () = assert!(size_of::<I386Context>() == 0x2CC);
 
 // SAFETY: `repr(C)`, u32 fields and byte arrays whose sizes are multiples of 4: no padding.
 unsafe impl Plain for I386Context {}
+// SAFETY: the same.
+unsafe impl Plain for FloatingSaveArea {}
 
 /// The `CONTEXT` with which `NtCreateThread` makes the first thread of a WOW64 process: `Eax` and
 /// `Eip` hold the image's entry point and `Ebx` the PEB, as the 32-bit `LdrInitializeThunk`
@@ -139,6 +158,90 @@ impl I386Context {
             eflags: get_u32(context, AMD64_EFLAGS),
             ..Self::zeroed()
         }
+    }
+
+    /// The registers of a thread that runs 32-bit code, from its complete AMD64 `CONTEXT`.
+    pub fn of_running_thread(context: &[u8; AMD64_CONTEXT_SIZE]) -> Self {
+        let selector = |offset: usize| u32::from(get_u16(context, offset));
+        let mut own = Self {
+            seg_cs: selector(AMD64_CODE_SELECTOR),
+            seg_ss: selector(AMD64_STACK_SELECTOR),
+            seg_ds: selector(AMD64_DATA_SELECTORS),
+            seg_es: selector(AMD64_DATA_SELECTORS + 2),
+            seg_fs: selector(AMD64_DATA_SELECTORS + 4),
+            seg_gs: selector(AMD64_DATA_SELECTORS + 6),
+            ..Self::from_amd64(context)
+        };
+        for (index, register) in own.debug_registers.iter_mut().enumerate() {
+            *register = get_u32(context, AMD64_DEBUG_REGISTERS + index * 8);
+        }
+        own.extended_registers
+            .copy_from_slice(&context[AMD64_FLOAT_SAVE..AMD64_FLOAT_SAVE + 512]);
+        own.float_save = float_save_of(&own.extended_registers);
+        own
+    }
+
+    /// Put the registers into the complete AMD64 `CONTEXT` of a thread that runs 32-bit code, and
+    /// ask there for the groups that contain those in `flags`. The selectors stay.
+    pub fn store_in(&self, context: &mut [u8; AMD64_CONTEXT_SIZE], flags: u32) {
+        let group = |own: u32, native: u32| {
+            if flags & own & !CONTEXT_I386 != 0 {
+                native
+            } else {
+                0
+            }
+        };
+        let native = group(
+            CONTEXT_I386_CONTROL | CONTEXT_I386_INTEGER,
+            NATIVE_CONTEXT_CONTROL | NATIVE_CONTEXT_INTEGER,
+        ) | group(
+            CONTEXT_I386_FLOATING_POINT | CONTEXT_I386_EXTENDED_REGISTERS,
+            NATIVE_CONTEXT_FLOATING_POINT,
+        ) | group(CONTEXT_I386_DEBUG_REGISTERS, NATIVE_CONTEXT_DEBUG_REGISTERS);
+        put_u32(context, AMD64_CONTEXT_FLAGS, NATIVE_CONTEXT_AMD64 | native);
+        if get_u16(context, AMD64_CODE_SELECTOR) == 0 {
+            put_u16(context, AMD64_CODE_SELECTOR, CODE_SELECTOR as u16);
+        }
+        put_u32(context, AMD64_EFLAGS, self.eflags);
+        for (offset, value) in [
+            (CONTEXT_RDI_OFFSET, self.edi),
+            (CONTEXT_RSI_OFFSET, self.esi),
+            (CONTEXT_RBX_OFFSET, self.ebx),
+            (CONTEXT_RDX_OFFSET, self.edx),
+            (CONTEXT_RCX_OFFSET, self.ecx),
+            (CONTEXT_RAX_OFFSET, self.eax),
+            (CONTEXT_RBP_OFFSET, self.ebp),
+            (CONTEXT_RIP_OFFSET, self.eip),
+            (CONTEXT_RSP_OFFSET, self.esp),
+        ] {
+            put_u32(context, offset as usize, value);
+            put_u32(context, offset as usize + 4, 0);
+        }
+        for (index, register) in self.debug_registers.iter().enumerate() {
+            put_u32(context, AMD64_DEBUG_REGISTERS + index * 8, *register);
+            put_u32(context, AMD64_DEBUG_REGISTERS + index * 8 + 4, 0);
+        }
+        put_u32(
+            context,
+            AMD64_MXCSR,
+            get_u32(&self.extended_registers, FX_MXCSR),
+        );
+        context[AMD64_FLOAT_SAVE..AMD64_FLOAT_SAVE + 512].copy_from_slice(&self.extended_registers);
+    }
+
+    /// Only the register groups in `flags`, as a query returns them.
+    pub fn requested(&self, flags: u32) -> Self {
+        let groups = CONTEXT_I386 | flags & (CONTEXT_I386_ALL & !CONTEXT_I386);
+        let mut answer = Self::zeroed();
+        answer.context_flags = groups;
+        answer.copy_groups(self, groups);
+        if groups & CONTEXT_I386_FLOATING_POINT != CONTEXT_I386_FLOATING_POINT {
+            answer.float_save = Plain::zeroed();
+        }
+        if groups & CONTEXT_I386_EXTENDED_REGISTERS != CONTEXT_I386_EXTENDED_REGISTERS {
+            answer.extended_registers = [0; 512];
+        }
+        answer
     }
 
     /// The context a new thread gets for the one its creator supplied: flat segments, a clean

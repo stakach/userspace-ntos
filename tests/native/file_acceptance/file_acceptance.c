@@ -118,6 +118,9 @@ IMPORT NTSTATUS NtSuspendProcess(HANDLE);
 IMPORT NTSTATUS NtCreateUserProcess(HANDLE *, HANDLE *, uint32_t, uint32_t, OBJECT_ATTRIBUTES *,
                                     OBJECT_ATTRIBUTES *, uint32_t, uint32_t, void *, void *, void *);
 IMPORT NTSTATUS RtlWow64GetProcessMachines(HANDLE, uint16_t *, uint16_t *);
+IMPORT NTSTATUS RtlWow64GetThreadContext(HANDLE, void *);
+IMPORT NTSTATUS RtlWow64SetThreadContext(HANDLE, const void *);
+extern const unsigned char x86_child_file[], x86_child_file_end[];
 IMPORT NTSTATUS NtResumeProcess(HANDLE);
 IMPORT NTSTATUS NtSuspendThread(HANDLE, uint32_t *);
 IMPORT NTSTATUS RtlCreateProcessParameters(void **, UNICODE_STRING *, UNICODE_STRING *,
@@ -2153,22 +2156,34 @@ static uint32_t x86_dword(HANDLE process, uint64_t address)
 }
 
 /* A 32-bit program gets a process with both forms of each block. Its thread never runs here. */
-static void x86_process_case(void)
+typedef struct { HANDLE process, thread; CLIENT_ID client; uint64_t info[11]; } X86_PROCESS;
+static NTSTATUS x86_create(const char *path, uint32_t thread_flags, X86_PROCESS *out)
 {
-    uint16_t units[64], found[64]; void *parameters = 0; HANDLE process = 0, thread = 0;
-    CLIENT_ID client = {0}; uint64_t peb32 = 0; THREAD_BASIC_INFORMATION basic;
-    uint64_t create[11] = { sizeof(create) }, attributes[9] = {0};
-    UNICODE_STRING image = string("\\SystemRoot\\SysWOW64\\reg.exe", units);
+    uint16_t units[64]; void *parameters = 0; uint64_t attributes[9] = {0};
+    UNICODE_STRING image = string(path, units);
+    fill(out, sizeof(*out), 0);
+    out->info[0] = sizeof(out->info);
     NTSTATUS created = RtlCreateProcessParameters(&parameters, &image, 0, 0, &image, 0, 0, 0, 0, 0);
     if (created == SUCCESS) {
         attributes[0] = sizeof(attributes);
         attributes[1] = 0x20005; attributes[2] = image.Length; attributes[3] = (uintptr_t)units;
-        attributes[5] = 0x10003; attributes[6] = sizeof(client); attributes[7] = (uintptr_t)&client;
-        created = NtCreateUserProcess(&process, &thread, 0x1fffff, 0x1fffff, 0, 0, 0, 1, parameters,
-                                      create, attributes);
+        attributes[5] = 0x10003; attributes[6] = sizeof(out->client);
+        attributes[7] = (uintptr_t)&out->client;
+        created = NtCreateUserProcess(&out->process, &out->thread, 0x1fffff, 0x1fffff, 0, 0, 0,
+                                      thread_flags, parameters, out->info, attributes);
         (void)RtlDestroyProcessParameters(parameters);
     }
-    status("wow-create", created, SUCCESS);
+    return created;
+}
+
+static void x86_process_case(void)
+{
+    static const char path[] = "\\SystemRoot\\SysWOW64\\reg.exe";
+    uint16_t units[64], found[64]; uint64_t peb32 = 0; THREAD_BASIC_INFORMATION basic; X86_PROCESS child;
+    UNICODE_STRING image = string(path, units);
+    status("wow-create", x86_create(path, 1, &child), SUCCESS);
+    HANDLE process = child.process, thread = child.thread;
+    const uint64_t *create = child.info; CLIENT_ID client = child.client;
     status("wow-peb", NtQueryInformationProcess(process, 26, &peb32, sizeof(peb32), 0), SUCCESS);
     eq("wow-peb", "created", peb32 != 0 && peb32 == (uint32_t)create[8], 1);
     eq("wow-peb", "low", peb32 < 0x7fff0000u, 1);
@@ -2205,12 +2220,47 @@ static void x86_process_case(void)
     eq("wow-registers", "stack", x86_dword(process, area + 4 + 0xc4) == stack && stack < 0x7fff0000u, 1);
     eq("wow-registers", "peb", x86_dword(process, area + 4 + 0xa4) == peb32, 1);
 
+    /* The same registers through the thread, before it has run: ContextFlags, then Ebx at 0xa4,
+       SegCs at 0xbc and Esp at 0xc4. */
+    uint32_t context[0x2cc / 4];
+    fill(context, sizeof(context), 0);
+    context[0] = 0x10007;
+    status("wow-context", RtlWow64GetThreadContext(thread, context), SUCCESS);
+    eq("wow-context", "code", context[0xbc / 4], 0x23);
+    eq("wow-context", "peb", context[0xa4 / 4] == peb32, 1);
+    eq("wow-context", "stack", context[0xc4 / 4] == stack, 1);
+    context[0] = 0x10002; context[0xa0 / 4] = 0x12345678;
+    status("wow-context-set", RtlWow64SetThreadContext(thread, context), SUCCESS);
+    context[0xa0 / 4] = 0;
+    status("wow-context-again", RtlWow64GetThreadContext(thread, context), SUCCESS);
+    eq("wow-context-again", "esi", context[0xa0 / 4], 0x12345678);
+
     void *memory = 0; size_t size = 0x1000;
     status("wow-allocate", NtAllocateVirtualMemory(process, &memory, 0, &size, 0x3000, PAGE_RW), SUCCESS);
     eq("wow-allocate", "low", (uintptr_t)memory < 0x7fff0000u, 1);
     status("wow-end", NtTerminateProcess(process, SUCCESS), SUCCESS);
     status("wow-wait", NtWaitForSingleObject(process, 0, 0), SUCCESS);
     (void)NtClose(thread); (void)NtClose(process);
+    ++completed;
+}
+
+/* A 32-bit program runs: its loader, its system calls and its end. */
+static void x86_run_case(void)
+{
+    static const char path[] = "\\SystemRoot\\System32\\x86_child.exe";
+    HANDLE file = 0; IO_STATUS_BLOCK iosb = untouched(); X86_PROCESS child; int64_t start = 0;
+    PROCESS_BASIC_INFORMATION basic = {0}; int64_t timeout = -600000000ll;
+    uint32_t size = (uint32_t)(x86_child_file_end - x86_child_file);
+    status("wow-run-file", open_path(path, &file, 2, 5), SUCCESS);
+    status("wow-run-write", NtWriteFile(file, 0, 0, 0, &iosb, (void *)x86_child_file, size, &start, 0),
+           SUCCESS);
+    eq("wow-run-write", "whole", iosb.Information == size, 1);
+    (void)NtClose(file);
+    status("wow-run", x86_create(path, 0, &child), SUCCESS);
+    status("wow-run-end", NtWaitForSingleObject(child.process, 0, &timeout), SUCCESS);
+    status("wow-run-result", NtQueryInformationProcess(child.process, 0, &basic, sizeof(basic), 0), SUCCESS);
+    eq("wow-run-result", "found", (uint32_t)basic.ExitStatus, 0x32b1700f);
+    (void)NtClose(child.thread); (void)NtClose(child.process);
     ++completed;
 }
 
@@ -2711,7 +2761,8 @@ void NtProcessStartup(void *peb)
     restore_key_case();
     x86_image_case();
     x86_process_case();
-    eq("PASS", "cases", completed, 53);
+    x86_run_case();
+    eq("PASS", "cases", completed, 54);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

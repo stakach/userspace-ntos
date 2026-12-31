@@ -130,6 +130,8 @@ pub mod rtl_rb_tree;
 
 /// Native architecture queries and WOW64 cross-process work-list ABI.
 pub mod wow64;
+#[cfg(target_arch = "x86_64")]
+pub mod wow64_process;
 
 /// The x64 ntdll thread entry used by the released kernel32.dll.
 pub mod user_thread_start;
@@ -1571,9 +1573,6 @@ pub unsafe extern "C" fn LdrpInitialize(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if !ntdll_base.is_null() {
-            loader_init_block::install(ntdll_base as usize);
-        }
         let peb: u64;
         unsafe {
             core::arch::asm!(
@@ -1616,10 +1615,12 @@ pub unsafe extern "C" fn LdrpInitialize(
                 if status != 0 {
                     unsafe { exports::rtl_raise_status(status) };
                 }
+                unsafe { wow64_process::enter(context) };
                 return;
             }
             nt_ntdll::loader::entry::LoaderEntry::InitializeProcess { image_base } => image_base,
         };
+        loader_init_block::install(ntdll_base as usize);
         unsafe {
             reset_process_heap_state_for_new_process();
             on_target::reset_process_runtime_state_for_new_process();
@@ -1701,6 +1702,15 @@ pub unsafe extern "C" fn LdrpInitialize(
             }
             // SAFETY: on-target, buf is a mapped stack buffer.
             unsafe { dbg_print_bytes(buf.as_ptr(), n) };
+        }
+        if wow64_process::is_wow64() {
+            // SAFETY: the first thread, after its 64-bit initialization and without a lock.
+            unsafe {
+                if let Err(status) = wow64_process::initialize() {
+                    exports::rtl_raise_status(status);
+                }
+                wow64_process::enter(context);
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]

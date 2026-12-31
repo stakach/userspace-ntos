@@ -105,6 +105,8 @@ EXPORTS
     RtlCreateBoundaryDescriptor
     RtlAddSIDToBoundaryDescriptor
     RtlDeleteBoundaryDescriptor
+    RtlWow64GetThreadContext
+    RtlWow64SetThreadContext
     NtCreateKey
     NtSetValueKey
     NtSaveKey

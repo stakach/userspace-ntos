@@ -2,7 +2,7 @@
 
 use core::mem::{offset_of, size_of};
 
-use crate::{I386Context, Plain, IMAGE_FILE_MACHINE_I386};
+use crate::{I386Context, Plain, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
 
 /// `WOW64_CPURESERVED_FLAG_RESET_STATE`: the saved registers were changed, so the return to
 /// 32-bit code must load all of them.
@@ -45,5 +45,79 @@ impl CpuArea {
             Some(address) => Some(address & !15),
             None => None,
         }
+    }
+}
+
+const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01C4;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+/// `sizeof(WOW64_CPURESERVED)`: the flags and the machine.
+const HEADER_BYTES: u64 = 4;
+
+/// `WOW64_CPU_AREA_INFO`: where the parts of a CPU area are, for any guest machine.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuAreaInfo {
+    pub context: u64,
+    /// The address of a pointer to the `CONTEXT_EX`.
+    pub context_ex: u64,
+    pub context_flags_location: u64,
+    pub cpu_reserved: u64,
+    /// The bit in `ContextFlags` that names the machine.
+    pub context_flag: u32,
+    pub machine: u16,
+    _padding: u16,
+}
+
+const _: () = assert!(offset_of!(CpuAreaInfo, context_flag) == 0x20);
+const _: () = assert!(offset_of!(CpuAreaInfo, machine) == 0x24);
+const _: () = assert!(size_of::<CpuAreaInfo>() == 0x28);
+
+impl CpuAreaInfo {
+    /// The parts of the area at `area` that holds the registers of `machine`.
+    pub fn locate(area: u64, machine: u16) -> Option<Self> {
+        // Alignment and size of the machine's CONTEXT, offset of ContextFlags, its machine bit.
+        let (align, size, flags, context_flag) = match machine {
+            IMAGE_FILE_MACHINE_I386 => (4, 0x2CC, 0, 0x0001_0000),
+            IMAGE_FILE_MACHINE_AMD64 => (16, 0x4D0, 0x30, 0x0010_0000),
+            IMAGE_FILE_MACHINE_ARMNT => (8, 0x1A0, 0, 0x0020_0000),
+            IMAGE_FILE_MACHINE_ARM64 => (16, 0x390, 0, 0x0040_0000),
+            _ => return None,
+        };
+        let context = area
+            .checked_add(HEADER_BYTES)?
+            .checked_next_multiple_of(align)?;
+        Some(Self {
+            context,
+            context_ex: context.checked_add(size)?.checked_next_multiple_of(8)?,
+            context_flags_location: context + flags,
+            cpu_reserved: area,
+            context_flag,
+            machine,
+            _padding: 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_located_parts_are_those_of_an_i386_area() {
+        let area = 0x0013_FD20;
+        let info = CpuAreaInfo::locate(area, IMAGE_FILE_MACHINE_I386).unwrap();
+        assert_eq!(info.context - area, offset_of!(CpuArea, context) as u64);
+        assert_eq!(
+            info.context_ex - area,
+            offset_of!(CpuArea, context_ex) as u64
+        );
+        assert_eq!(info.context_flags_location, info.context);
+        assert_eq!(info.context_flag, crate::context::CONTEXT_I386);
+    }
+
+    #[test]
+    fn an_unknown_machine_has_no_area() {
+        assert_eq!(CpuAreaInfo::locate(0x1000, 0), None);
+        assert_eq!(CpuAreaInfo::locate(u64::MAX, IMAGE_FILE_MACHINE_I386), None);
     }
 }

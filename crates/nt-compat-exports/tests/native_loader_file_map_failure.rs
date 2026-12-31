@@ -116,9 +116,9 @@ fn create_section_failure_reports_actual_stage_and_unchanged_status_without_more
 fn map_view_failure_reports_actual_status_after_section_close_without_replay() {
     let file = syn::parse_file(include_str!("../../nt-ntdll-dll/src/on_target.rs")).unwrap();
     let function = file.items.iter().find_map(|item| match item {
-        syn::Item::Fn(function) if function.sig.ident == "load_dependent_dll" => Some(function),
+        syn::Item::Fn(function) if function.sig.ident == "map_section" => Some(function),
         _ => None,
-    }).expect("actual dependency loader");
+    }).expect("actual image mapper");
     let mut map_index = None;
     let mut close_index = None;
     let mut report_index = None;
@@ -131,8 +131,7 @@ fn map_view_failure_reports_actual_status_after_section_close_without_replay() {
         if !calls.0.iter().any(|name| name == "report_file_map_failure") { continue; }
         let mut body = Calls::default();
         body.visit_block(&branch.then_branch);
-        assert_eq!(body.0, ["report_file_map_failure", "finish"],
-            "failure reporting is followed only by exact load-owner settlement, not NT replay");
+        assert_eq!(body.0, ["report_file_map_failure"], "reporting has no effect, so no NT replay");
         assert!(matches!(&*branch.cond, syn::Expr::Binary(binary)
             if matches!(binary.op, syn::BinOp::Lt(_))
             && matches!(&*binary.left, syn::Expr::Paren(paren)
@@ -161,12 +160,12 @@ fn map_view_failure_reports_actual_status_after_section_close_without_replay() {
             }
         }
         let mut settlement = ExactSettlement(false);
-        settlement.visit_stmt(&branch.then_branch.stmts[1]);
+        let syn::Stmt::Expr(syn::Expr::Try(settled), _) = &function.block.stmts[index + 1] else {
+            panic!("the load owner's failure ends the mapping");
+        };
+        settlement.visit_expr(&settled.expr);
         assert!(settlement.0, "retain the exact failed Map observation in its original load owner");
-        assert!(matches!(&branch.then_branch.stmts[2], syn::Stmt::Expr(syn::Expr::Return(ret), _)
-            if matches!(ret.expr.as_deref(), Some(syn::Expr::Lit(lit))
-                if matches!(&lit.lit, syn::Lit::Int(value) if value.base10_parse::<u64>().unwrap() == 0))),
-            "preserve the loader's existing failed-map return value");
+        assert_eq!(function.block.stmts.len(), index + 3, "then only the mapped address is returned");
         report_index = Some(index);
     }
     assert!(map_index.zip(close_index).zip(report_index)
