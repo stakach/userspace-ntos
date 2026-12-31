@@ -79,17 +79,17 @@ fn dynamic_growth_prepares_canonical_commit_before_mapping_and_publishes_after_a
         mapping < publication && mapping < charged,
         "publish canonical metadata and charge only after acknowledged backing mapping"
     );
-    let teb = position(&effects, "hosted_thread_teb_for_badge");
     assert!(
-        teb < mapping,
-        "authenticate the current thread's actual TEB before mapping effects"
+        position(&effects, "stack_with") < mapping,
+        "find the current thread's actual TEB before mapping effects"
     );
     assert!(
-        position(&effects, "process_memory_read_status") < commit,
+        position(&effects, "read_tib") < commit
+            && position(&effects, "process_memory_read_status") < commit,
         "stack policy must capture TEB/PEB through canonical protection and residency admission"
     );
     assert!(
-        publication < position(&effects, "process_memory_write_checked"),
+        publication < position(&effects, "write_limit"),
         "publish acknowledged stack metadata before updating the exact TEB limit"
     );
 }

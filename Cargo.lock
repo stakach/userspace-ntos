@@ -285,6 +285,7 @@ dependencies = [
  "nt-unwind",
  "nt-user-callback",
  "nt-user-host",
+ "nt-wow64",
  "sha2",
  "syn",
 ]

@@ -118,6 +118,7 @@ mod client_environment;
 mod process_start;
 pub(crate) use client_environment::ClientEnvironment;
 mod thread_window;
+mod hosted_thread_stack;
 pub(crate) use thread_window::ThreadWindow;
 mod provider_mm_section_objects;
 mod borrowed_client_pages;

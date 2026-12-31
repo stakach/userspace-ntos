@@ -286,7 +286,7 @@ pub fn validate_existing<const N: usize>(
 /// reports overflow; it does not manufacture another guard or a fallback growth route.
 /// Known insufficient commitment likewise produces a zero-new-charge overflow plan that
 /// consumes the old guard. Initial reservation, in contrast, rejects insufficient commitment.
-/// This native geometry API does not implement WOW64's separate TEB32 stack selection.
+/// Which of a WOW64 thread's two stacks the fault is on is the caller's to find out.
 pub fn prepare_guard_growth_into<'a, const N: usize>(
     before: &'a VmRegionMap<N>,
     candidate: &'a mut VmRegionMap<N>,
