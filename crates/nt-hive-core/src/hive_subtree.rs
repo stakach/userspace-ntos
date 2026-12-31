@@ -70,7 +70,7 @@ impl Copies {
 
 impl Hive {
     /// Refuse a key that is absent or volatile, and any edit while a publication is retained.
-    fn admit_subtree_edit(&self, key: CellId) -> Result<&KeyCell, SubtreeEditError> {
+    pub(super) fn admit_subtree_edit(&self, key: CellId) -> Result<&KeyCell, SubtreeEditError> {
         if self.pending_value_journal.is_some() {
             return Err(SubtreeEditError::RetainedPublication);
         }
@@ -157,6 +157,11 @@ impl Hive {
         self.key_mut(parent).expect("the key's parent").subkeys.retain(|child| *child != key);
         self.mark_dirty(parent);
         Ok(())
+    }
+
+    /// Whether this hive can be the source of [`Self::replace_subtree`].
+    pub(super) fn admit_replacement(&self) -> Result<(), SubtreeEditError> {
+        Copies::new(&self.subtree_cells(self.root, false)?, CellId).map(|_| ())
     }
 
     /// Replace the content of durable `key` — values, class, security and everything below it —

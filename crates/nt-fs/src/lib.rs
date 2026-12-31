@@ -177,12 +177,12 @@ pub use system_wal_batch_payload::{
 pub use hive_wal_publication::{
     publish_anchored_hive_child, publish_anchored_hive_delete_key,
     publish_anchored_hive_delete_value, publish_anchored_hive_last_write_time,
-    publish_anchored_hive_rename_key,
+    publish_anchored_hive_rename_key, publish_anchored_hive_restore_key,
     publish_anchored_hive_security,
     publish_anchored_hive_value, HiveChildWalPublicationRefusal,
     HiveDeleteKeyWalPublicationRefusal, HiveDeleteValueWalPublicationRefusal,
     HiveLastWriteTimeWalPublicationRefusal,
-    HiveRenameKeyWalPublicationRefusal, HiveSecurityWalPublicationRefusal,
+    HiveRenameKeyWalPublicationRefusal, HiveRestoreKeyWalPublicationRefusal, HiveSecurityWalPublicationRefusal,
     HiveWalPublicationError, HiveWalPublicationRefusal,
 };
 pub use volume_wal_payload::{decode_volume_wal_payload, encode_hive_log_wal_payload, HiveLogWalPayload, HiveLogWalReplay, HiveLogWalReplayError, VolumeWalPayload, VolumeWalPayloadError};
