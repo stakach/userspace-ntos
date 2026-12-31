@@ -15,7 +15,8 @@ use nt_pe_loader::{
     DIRECTORY_ENTRY_EXPORT,
 };
 
-const NAMES: [&str; 34] = [
+/// The exports besides those of [`RAISING_CALLS`].
+const NAMES: [&str; 23] = [
     "SehCallFilter",
     "SehCallFinally",
     "SehExecuteHandlerForException",
@@ -37,25 +38,15 @@ const NAMES: [&str; 34] = [
     "SehProbeAndLockPages",
     "SehLockPagesStep",
     "SehRaiseException",
-    "SehCcCopyRead",
-    "SehCcCopyWrite",
-    "SehCcInitializeCacheMap",
-    "SehIoCreateStreamFileObject",
-    "SehCcMdlRead",
-    "SehCcPrepareMdlWrite",
-    "SehCcZeroData",
-    "SehCcMdlWriteComplete",
-    "SehCcMapData",
-    "SehIoCreateStreamFileObjectLite",
-    "SehFsRtlAllocatePoolWithTag",
     "SehRaisingCall",
     "SehRaisingCallStep",
 ];
 /// The entries of [`NAMES`] that are data: a zeroed pointer that the loader fills.
-const SLOTS: [usize; 6] = [6, 8, 12, 16, 19, 33];
+const SLOTS: [usize; 6] = [6, 8, 12, 16, 19, 22];
 const RAISE_LEN: u32 = 0x137;
 const ACCESS_VIOLATION_LEN: u32 = 10;
 const RESUME_LEN: u32 = 0xb4;
+const RAISING_CALL_LEN: u64 = 10;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SehLinkageImageError {
@@ -81,8 +72,8 @@ pub struct SehLinkageImage {
     pub probe_for_write_va: u64,
     pub probe_for_read_va: u64,
     pub probe_and_lock_pages_va: u64,
-    /// The entries of [`RAISING_CALLS`]. This record is copied often, and the image is small.
-    pub raising_call_rvas: [u16; RAISING_CALLS.len()],
+    /// The first entry of [`RAISING_CALLS`]; the others follow it closely.
+    pub raising_calls_rva: u32,
     pub unwind_entry_va: u64,
     pub legacy_unwind_va: u64,
     pub foreign_call2_va: u64,
@@ -145,9 +136,9 @@ pub const KERNEL_EXPORTS: [&str; 12] = [
     "RtlUnwindEx",
 ];
 
-/// The kernel exports that raise a failure of the component's step. The step gets the place in
-/// this list.
-pub const RAISING_CALLS: [&str; 11] = [
+/// The kernel exports that raise a failure of the component's step, which gets the place in this
+/// list. The image has them in the same order, each as `Seh` and the name.
+pub const RAISING_CALLS: [&str; 13] = [
     "CcCopyRead",
     "CcCopyWrite",
     "CcInitializeCacheMap",
@@ -159,13 +150,25 @@ pub const RAISING_CALLS: [&str; 11] = [
     "CcMapData",
     "IoCreateStreamFileObjectLite",
     "FsRtlAllocatePoolWithTag",
+    "FsRtlAddLargeMcbEntry",
+    "FsRtlRemoveLargeMcbEntry",
 ];
 
+/// The place in [`RAISING_CALLS`] of an export of the image.
+pub fn raising_call_number(export: &str) -> Option<usize> {
+    let name = export.strip_prefix("Seh")?;
+    RAISING_CALLS.iter().position(|call| *call == name)
+}
+
 impl SehLinkageImage {
+    fn raising_call_va(&self, number: usize) -> u64 {
+        self.image_base + u64::from(self.raising_calls_rva) + number as u64 * RAISING_CALL_LEN
+    }
+
     /// The address of one of [`KERNEL_EXPORTS`].
     pub fn kernel_export(&self, name: &str) -> Option<u64> {
         if let Some(number) = RAISING_CALLS.iter().position(|call| *call == name) {
-            return Some(self.image_base + u64::from(self.raising_call_rvas[number]));
+            return Some(self.raising_call_va(number));
         }
         Some(match name {
             "ExRaiseStatus" => self.raise_va,
@@ -260,9 +263,7 @@ impl SehLinkageImage {
         &self,
         catalog: &dyn ExceptionImageReader,
     ) -> Result<(), SehLinkageImageError> {
-        let raising_calls = self
-            .raising_call_rvas
-            .map(|rva| self.image_base + u64::from(rva));
+        let raising_calls = (0..RAISING_CALLS.len()).map(|number| self.raising_call_va(number));
         for pc in [
             self.filter_va,
             self.finally_va,
@@ -319,33 +320,36 @@ fn checked_export_rvas(
     exports: &[ExportedSymbol],
     sections: &[Section],
     export_directory: DataDirectory,
-) -> Result<[u32; NAMES.len()], SehLinkageImageError> {
-    if exports.len() != NAMES.len() {
+) -> Result<([u32; NAMES.len()], u32), SehLinkageImageError> {
+    // As many as there are names, none twice, so none is missing.
+    if exports.len() != NAMES.len() + RAISING_CALLS.len() {
         return Err(SehLinkageImageError::Exports);
     }
     let directory_end = export_directory
         .virtual_address
         .checked_add(export_directory.size)
         .ok_or(SehLinkageImageError::Exports)?;
-    let mut found = [None; NAMES.len()];
+    let mut rvas = [0; NAMES.len()];
+    let mut raising_calls = [0; RAISING_CALLS.len()];
     for export in exports {
         let index = NAMES
             .iter()
-            .position(|name| *name == export.name.as_str())
-            .ok_or(SehLinkageImageError::Exports)?;
-        if found[index].replace(export.rva).is_some() || export.rva == 0 {
+            .position(|name| *name == export.name.as_str());
+        let earlier = match (index, raising_call_number(&export.name)) {
+            (Some(index), _) => core::mem::replace(&mut rvas[index], export.rva),
+            (None, Some(number)) => core::mem::replace(&mut raising_calls[number], export.rva),
+            (None, None) => return Err(SehLinkageImageError::Exports),
+        };
+        if earlier != 0 || export.rva == 0 {
             return Err(SehLinkageImageError::Exports);
         }
         if export.rva >= export_directory.virtual_address && export.rva < directory_end {
             return Err(SehLinkageImageError::Forwarder);
         }
-        if !SLOTS.contains(&index) && !placed_in_section(sections, export.rva, 1, true) {
+        let is_slot = index.is_some_and(|index| SLOTS.contains(&index));
+        if !is_slot && !placed_in_section(sections, export.rva, 1, true) {
             return Err(SehLinkageImageError::SectionRights);
         }
-    }
-    let mut rvas = [0; NAMES.len()];
-    for (index, rva) in found.into_iter().enumerate() {
-        rvas[index] = rva.ok_or(SehLinkageImageError::Exports)?;
     }
     let slots = SLOTS.map(|index| rvas[index]);
     let slots_are_valid = slots.iter().enumerate().all(|(index, slot)| {
@@ -353,15 +357,19 @@ fn checked_export_rvas(
             && slot & 7 == 0
             && slots[..index].iter().all(|other| other.abs_diff(*slot) >= 8)
     });
+    let raising_calls_follow = raising_calls
+        .windows(2)
+        .all(|pair| u64::from(pair[0]) + RAISING_CALL_LEN == u64::from(pair[1]));
     // The other code entries were checked above; the length of these is known.
     if !slots_are_valid
+        || !raising_calls_follow
         || !placed_in_section(sections, rvas[4], RAISE_LEN, true)
         || !placed_in_section(sections, rvas[5], RESUME_LEN, true)
         || !placed_in_section(sections, rvas[13], ACCESS_VIOLATION_LEN, true)
     {
         return Err(SehLinkageImageError::SectionRights);
     }
-    Ok(rvas)
+    Ok((rvas, raising_calls[0]))
 }
 
 /// Admit the exact relocated instance. The dispatch slot must still be zero: the component
@@ -375,7 +383,7 @@ pub fn admit(
         return Err(SehLinkageImageError::InvalidImage);
     }
     let exports = pe.exports().map_err(|_| SehLinkageImageError::Exports)?;
-    let [filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception, cc_copy_read, cc_copy_write, cc_initialize_cache_map, io_create_stream_file_object, cc_mdl_read, cc_prepare_mdl_write, cc_zero_data, cc_mdl_write_complete, cc_map_data, io_create_stream_file_object_lite, fs_rtl_allocate_pool_with_tag, _raising_call, raising_call_step_slot] =
+    let ([filter, finally, search, unwind, raise, resume, slot, unwind_entry, unwind_slot, foreign_call2, foreign_call16, fault_entry, fault_slot, access_violation, legacy_unwind, probe_for_write, probe_paint_marker_slot, probe_for_read, probe_and_lock_pages, lock_pages_step_slot, raise_exception, _raising_call, raising_call_step_slot], raising_calls_rva) =
         checked_export_rvas(
             &exports,
             pe.sections(),
@@ -389,22 +397,6 @@ pub fn admit(
         lock_pages_step_slot,
         raising_call_step_slot,
     ];
-    let mut raising_call_rvas = [0; RAISING_CALLS.len()];
-    for (place, rva) in raising_call_rvas.iter_mut().zip([
-        cc_copy_read,
-        cc_copy_write,
-        cc_initialize_cache_map,
-        io_create_stream_file_object,
-        cc_mdl_read,
-        cc_prepare_mdl_write,
-        cc_zero_data,
-        cc_mdl_write_complete,
-        cc_map_data,
-        io_create_stream_file_object_lite,
-        fs_rtl_allocate_pool_with_tag,
-    ]) {
-        *place = u16::try_from(rva).map_err(|_| SehLinkageImageError::AddressOverflow)?;
-    }
     if !slots.into_iter().all(|slot| {
         slot_is_zero(
             pe.bytes_at_rva(slot, 8),
@@ -480,7 +472,7 @@ pub fn admit(
             .load_base
             .checked_add(u64::from(probe_and_lock_pages))
             .ok_or(SehLinkageImageError::AddressOverflow)?,
-        raising_call_rvas,
+        raising_calls_rva,
         unwind_entry_va,
         legacy_unwind_va,
         foreign_call2_va,
@@ -504,7 +496,7 @@ fn slot_is_zero(source: Option<&[u8]>, mapped: Option<&[u8]>) -> bool {
 mod tests {
     use super::*;
     use crate::{ImageReader, RuntimeFunction};
-    use alloc::vec::Vec;
+    use alloc::{string::String, vec::Vec};
     use core::cell::Cell;
     const EXECUTE: u32 = 0x2000_0000;
     const READ: u32 = 0x4000_0000;
@@ -515,13 +507,16 @@ mod tests {
             0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700,
             0x1800,
             0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00,
-            0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x1fc0, 0x3028,
+            0x1e00, 0x3020, 0x1f00, 0x1fc0, 0x3028,
         ];
+        let raising = RAISING_CALLS.iter().map(|name| alloc::format!("Seh{name}"));
         let exports = NAMES
             .iter()
+            .map(|name| String::from(*name))
             .zip(rvas)
+            .chain(raising.zip((0x1f10..).step_by(10)))
             .map(|(name, rva)| ExportedSymbol {
-                name: (*name).into(),
+                name,
                 rva,
                 ordinal: 1,
             })
@@ -555,7 +550,10 @@ mod tests {
         let (exports, sections, directory) = fixture();
         assert_eq!(
             checked_export_rvas(&exports, &sections, directory),
-            Ok([0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00, 0x1f10, 0x1f20, 0x1f30, 0x1f40, 0x1f50, 0x1f60, 0x1f70, 0x1f80, 0x1f90, 0x1fa0, 0x1fb0, 0x1fc0, 0x3028])
+            Ok((
+                [0x1200, 0x1300, 0x1400, 0x1500, 0x1000, 0x112a, 0x3000, 0x1600, 0x3008, 0x1700, 0x1800, 0x1900, 0x3010, 0x1a00, 0x1b00, 0x1c00, 0x3018, 0x1d00, 0x1e00, 0x3020, 0x1f00, 0x1fc0, 0x3028],
+                0x1f10,
+            ))
         );
         let mut missing = exports.clone();
         missing.pop();
@@ -912,9 +910,7 @@ mod tests {
             probe_for_write_va: 0x5c00,
             probe_for_read_va: 0x5d00,
             probe_and_lock_pages_va: 0x5e00,
-            raising_call_rvas: [
-                0x2000, 0x2010, 0x2020, 0x2030, 0x2040, 0x2050, 0x2060, 0x2070, 0x2080, 0x2090, 0x20a0,
-            ],
+            raising_calls_rva: 0x2000,
             unwind_entry_va: 0x5600,
             legacy_unwind_va: 0x5b00,
             foreign_call2_va: 0x5700,
@@ -945,9 +941,9 @@ mod tests {
             ("RtlUnwindEx", linkage.unwind_entry_va),
             ("RtlUnwind", linkage.legacy_unwind_va),
             ("CcCopyRead", 0x6000),
-            ("CcCopyWrite", 0x6010),
-            ("CcInitializeCacheMap", 0x6020),
-            ("IoCreateStreamFileObject", 0x6030),
+            ("CcCopyWrite", 0x600a),
+            ("CcInitializeCacheMap", 0x6014),
+            ("IoCreateStreamFileObject", 0x601e),
         ] {
             assert_eq!(linkage.kernel_export(name), Some(address), "{name}");
         }

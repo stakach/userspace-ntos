@@ -11,6 +11,9 @@ extern crate std;
 
 pub mod byte_range;
 pub mod ecp;
+pub mod extent_map;
+#[cfg(test)]
+mod extent_map_tests;
 pub mod fast_io;
 pub mod file_lock;
 pub mod file_name;

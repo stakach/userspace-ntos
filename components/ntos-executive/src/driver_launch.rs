@@ -914,6 +914,8 @@ mod hosted_dma_bounce;
 mod hosted_driver_removable_media;
 #[path = "hosted_driver_oplock.rs"]
 mod hosted_driver_oplock;
+#[path = "hosted_driver_extent_map.rs"]
+mod hosted_driver_extent_map;
 #[path = "hosted_driver_fsrtl_name.rs"]
 mod hosted_driver_fsrtl_name;
 #[path = "hosted_driver_fsrtl_notify.rs"]
@@ -38159,6 +38161,7 @@ fn register_fsd_trampolines() -> bool {
         "IoBuildAsynchronousFsdRequest",
         hosted_synchronous_fsd_request::build_asynchronous as *const () as usize as u64,
     );
+    hosted_driver_extent_map::bind(reg);
     hosted_driver_fsrtl_name::bind(reg);
     hosted_driver_fsrtl_notify::bind(reg);
     hosted_driver_fsrtl_tunnel::bind(reg);
