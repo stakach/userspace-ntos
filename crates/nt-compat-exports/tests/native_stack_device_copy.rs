@@ -109,6 +109,12 @@ pub mod hosted_device_publication {
         Ok(())
     }
 }
+/// Driver 3 reported the device 12, which is in no stack.
+pub mod hosted_reported_device {
+    pub fn is_reported_by(domain: crate::HostedDomainIdentity, device: crate::DeviceId) -> bool {
+        (domain.0, device.0) == (3, 12)
+    }
+}
 pub mod hosted_foreign_device {
     use crate::*;
     #[derive(Clone, Copy)] pub struct ForeignDevice { pub address: u64 }
@@ -151,6 +157,11 @@ fn own(device: u64) -> u64 { unsafe { module::own_pointer(device) } }
     assert_eq!(own(0), 0);
     CALLER.set(2);
     assert_ne!(own(11), 0);
+}
+#[test] fn a_reported_device_is_copied_for_its_driver_only() {
+    assert_eq!(own(12), 0);
+    CALLER.set(3);
+    assert_ne!(own(12), 0);
 }
 #[test] fn the_library_that_holds_the_devices_uses_its_own() {
     CALLER.set(3);

@@ -83,6 +83,7 @@ pub enum BatchError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DriverStartBatch {
     driver_id: u64,
+    devnode_count: usize,
     /// Devnode indices in dispatch order; those before `cursor` are finished.
     order: Vec<usize>,
     cursor: usize,
@@ -91,15 +92,28 @@ pub struct DriverStartBatch {
 
 impl DriverStartBatch {
     pub fn new(driver_id: u64, devnode_count: usize) -> Self {
+        Self::new_without(driver_id, devnode_count, |_| false)
+    }
+
+    /// A batch that leaves out the devnodes that run already. The others keep their indices.
+    pub fn new_without(
+        driver_id: u64,
+        devnode_count: usize,
+        running: impl Fn(usize) -> bool,
+    ) -> Self {
+        let order: Vec<usize> = (0..devnode_count)
+            .filter(|&index| !running(index))
+            .collect();
         Self {
             driver_id,
-            order: (0..devnode_count).collect(),
+            devnode_count,
             cursor: 0,
-            phase: if devnode_count == 0 {
+            phase: if order.is_empty() {
                 BatchPhase::Complete
             } else {
                 BatchPhase::Ready
             },
+            order,
         }
     }
 
@@ -108,7 +122,7 @@ impl DriverStartBatch {
     }
 
     pub fn devnode_count(&self) -> usize {
-        self.order.len()
+        self.devnode_count
     }
 
     /// The devnode at the cursor, or `devnode_count()` once every devnode is finished.
@@ -116,7 +130,7 @@ impl DriverStartBatch {
         self.order
             .get(self.cursor)
             .copied()
-            .unwrap_or(self.order.len())
+            .unwrap_or(self.devnode_count)
     }
 
     /// The first unentered devnode that may enter AddDevice now, or the one at the cursor with

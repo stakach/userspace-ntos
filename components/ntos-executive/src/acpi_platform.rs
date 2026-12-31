@@ -999,7 +999,7 @@ pub(crate) unsafe fn discover_acpi_platform_authority(
     }
 }
 
-fn encode_registry_sz(value: &str) -> Result<Vec<u8>, nt_status::NtStatus> {
+pub(crate) fn encode_registry_sz(value: &str) -> Result<Vec<u8>, nt_status::NtStatus> {
     let units = value
         .encode_utf16()
         .count()
@@ -1019,7 +1019,7 @@ fn encode_registry_sz(value: &str) -> Result<Vec<u8>, nt_status::NtStatus> {
     Ok(encoded)
 }
 
-fn encode_registry_multi_sz(values: &[&str]) -> Result<Vec<u8>, nt_status::NtStatus> {
+pub(crate) fn encode_registry_multi_sz(values: &[&str]) -> Result<Vec<u8>, nt_status::NtStatus> {
     let units = values.iter().try_fold(1usize, |total, value| {
         total
             .checked_add(value.encode_utf16().count())

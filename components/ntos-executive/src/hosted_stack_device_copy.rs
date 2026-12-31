@@ -42,14 +42,14 @@ pub(super) unsafe fn own_pointer(device: u64) -> u64 {
 const _: () = assert!(core::mem::size_of::<ForeignDevice>() as u64 <= FSD_ARG_BYTES);
 
 /// A driver may name the devices of a stack in which it has a device, or whose device it drives
-/// through a library that holds that device for it.
+/// through a library that holds that device for it, and a device that it reported.
 unsafe fn is_in_a_stack_of(
     index: usize,
     domain: HostedDomainIdentity,
     device: nt_io_manager::DeviceId,
 ) -> bool {
     let io = io_manager_mut();
-    io.any_device_in_stack(device, |member| {
+    hosted_reported_device::is_reported_by(domain, device) || io.any_device_in_stack(device, |member| {
         io.hosted_device_address_by_identity(domain, member).is_some()
             || hosted_device_binding_by_device_id(member.raw())
                 .is_some_and(|binding| binding.instance == index)

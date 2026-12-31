@@ -439,7 +439,12 @@ impl OwnedHostedPnpStartBatch {
             driver_ready_for_pnp,
             ..HostedPnpStartReport::default()
         };
-        let coordinator = nt_driver_start::DriverStartBatch::new(driver_id, spec.devnodes.len());
+        // A driver may have reported its device again when it was loaded for it.
+        let coordinator = nt_driver_start::DriverStartBatch::new_without(
+            driver_id, spec.devnodes.len(), |index| unsafe {
+                driver_launch::hosted_reported_device::is_running(&spec.devnodes[index].instance_id)
+            },
+        );
         Self {
             spec,
             options,
@@ -464,7 +469,8 @@ impl OwnedHostedPnpStartBatch {
     /// An earlier registry-selected enumerator is still starting. Its relation, rather than this
     /// batch's registry instance string, must supply the exact child PDO before dispatch.
     pub(crate) fn require_bootstrap_bus_pdos(&mut self, devnodes: Vec<usize>) {
-        assert!(self.coordinator.phase() == nt_driver_start::BatchPhase::Ready);
+        assert!(matches!(self.coordinator.phase(),
+            nt_driver_start::BatchPhase::Ready | nt_driver_start::BatchPhase::Complete));
         assert!(devnodes.iter().all(|index| *index < self.spec.devnodes.len()));
         self.required_bus_pdos = devnodes;
     }
@@ -502,7 +508,8 @@ impl OwnedHostedPnpStartBatch {
         &mut self,
         status: nt_status::NtStatus,
     ) -> OwnedHostedPnpStartProgress {
-        assert!(self.coordinator.phase() == nt_driver_start::BatchPhase::Ready);
+        assert!(matches!(self.coordinator.phase(),
+            nt_driver_start::BatchPhase::Ready | nt_driver_start::BatchPhase::Complete));
         self.coordinator.stop().expect("unentered boot START could not stop");
         if self.report.first_error == 0 {
             self.report.first_error = status.raw() as u32;
@@ -2837,22 +2844,7 @@ where
 
 
     Ok(PreparedHostedDevnode {
-        pdo_description: Some(driver_launch::HostedPdoDescription {
-            bus_information: nt_pnp_manager::PnpBusInformation {
-                bus_type_guid: nt_pnp_manager::GUID_BUS_TYPE_INTERNAL,
-                legacy_bus_type: nt_pnp_manager::INTERFACE_TYPE_PNP_BUS,
-                bus_number: 0,
-            },
-            capabilities: nt_pnp_manager::PdoCapabilities {
-                removable: false,
-                eject_supported: false,
-                surprise_removal_ok: false,
-                raw_device_ok: false,
-                address: nt_pnp_manager::DEVICE_ADDRESS_UNAVAILABLE,
-            },
-            resource_publication: nt_root_bus::PdoResourcePublication::none(),
-            translated_boot_resources: nt_pnp_manager::PropertyBlobState::KnownNone,
-        }),
+        pdo_description: Some(driver_launch::HostedPdoDescription::root_enumerated()),
         resource_plan: PreparedHostedResourcePlan::None,
     })
 }

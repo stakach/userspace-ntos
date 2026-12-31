@@ -2041,6 +2041,28 @@ impl PnpManager {
         Ok(id)
     }
 
+    /// The driver that found this device already runs it (`IoReportDetectedDevice`): it is
+    /// started, without `AddDevice` or START, and has no resources.
+    pub fn start_reported_device(
+        &mut self,
+        pdo_object_id: u64,
+    ) -> Result<DevnodeIdentity, PnpError> {
+        let id = self.devnode_for_pdo(pdo_object_id).ok_or(PnpError::StaleId)?;
+        let devnode = self.find_mut(id).ok_or(PnpError::StaleId)?;
+        match devnode.state {
+            DeviceState::Started => {}
+            DeviceState::Enumerated if devnode.pending_dispatch.is_none() => {
+                let properties = devnode.pdo_properties.as_mut().ok_or(PnpError::StaleId)?;
+                properties.filtered_resource_requirements = PropertyBlobState::KnownNone;
+                properties.allocated_resources_raw = PropertyBlobState::KnownNone;
+                properties.allocated_resources_translated = PropertyBlobState::KnownNone;
+                devnode.state = DeviceState::Started;
+            }
+            _ => return Err(PnpError::InvalidTransition),
+        }
+        self.devnode_identity_for_pdo(pdo_object_id).ok_or(PnpError::StaleId)
+    }
+
     pub fn devnode_for_pdo(&self, pdo_object_id: u64) -> Option<u64> {
         self.devnodes
             .iter()
@@ -3636,6 +3658,28 @@ mod tests {
             p.devnodes_for_service("KmdfInterfaceRegistryTest"),
             vec![id]
         );
+    }
+
+    #[test]
+    fn a_reported_device_is_started_without_resources() {
+        let mut p = PnpManager::new();
+        assert_eq!(p.start_reported_device(0x3000), Err(PnpError::StaleId));
+        let mut properties = pci_properties();
+        properties.boot_resources_raw = PropertyBlobState::KnownNone;
+        properties.boot_resources_translated = PropertyBlobState::KnownNone;
+        let id = p.register_enumerated_pdo(r"ROOT\btrfs\0000", 0x3000, properties.clone()).unwrap();
+        let identity = p.start_reported_device(0x3000).unwrap();
+        assert_eq!(identity.devnode_id(), id);
+        assert!(p.devnode_identity_is_started(identity));
+        assert!(p.devnode_has_started_empty_assignment(identity));
+        assert_eq!(p.started_pdos_children_first(), [0x3000]);
+        // Reported again after its driver was loaded again.
+        assert_eq!(p.register_enumerated_pdo(r"ROOT\btrfs\0000", 0x3000, properties), Ok(id));
+        assert_eq!(p.start_reported_device(0x3000), Ok(identity));
+
+        // A device that is about to be removed is not started again.
+        p.transition(id, QueryRemovePending).unwrap();
+        assert_eq!(p.start_reported_device(0x3000), Err(PnpError::InvalidTransition));
     }
 
     #[test]

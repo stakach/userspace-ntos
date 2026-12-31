@@ -513,30 +513,9 @@ where H: AsRef<str>, C: AsRef<str>,
 {
     let bus_information = pdo_description.bus_information.clone();
     let pdo_address = pdo_description.capabilities.address;
-    let setup = (|| -> Result<u64, nt_status::NtStatus> {
-        let pdo_device_id = ensure_hosted_root_pdo(
-            instance_path, hardware_ids, compatible_ids, pdo_description.resource_publication,
-        )?;
-        let pdo_device = nt_io_manager::DeviceId(pdo_device_id);
-        let raw_boot_resources = hosted_root_bus_mut()
-            .query_resources(pdo_device)
-            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
-            .and_then(pnp_property_blob_from_bus_query)?;
-        let resource_requirements = hosted_root_bus_mut()
-            .query_resource_requirements(pdo_device)
-            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
-            .and_then(pnp_property_blob_from_bus_query)?;
-        let pdo_properties = nt_pnp_manager::PdoProperties::enumerated(
-            pdo_description.bus_information, pdo_description.capabilities,
-            raw_boot_resources, pdo_description.translated_boot_resources,
-            resource_requirements,
-        );
-        hosted_pnp_manager_mut()
-            .register_enumerated_pdo(instance_path, pdo_device_id, pdo_properties)
-            .map_err(hosted_pnp_status)?;
-        Ok(pdo_device_id)
-    })();
-    let pdo_device_id = match setup {
+    let pdo_device_id = match publish_root_pdo(
+        instance_path, hardware_ids, compatible_ids, pdo_description,
+    ) {
         Ok(pdo) => pdo,
         Err(status) => return Ok(HostedAddDeviceProgress::Completed(Err(status))),
     };

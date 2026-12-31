@@ -22,3 +22,4 @@ pub(super) const HOSTED_REGISTRY_OP_ENUMERATE_VALUE: u64 = 18;
 pub(super) const HOSTED_REGISTRY_OP_QUERY_KEY: u64 = 19;
 pub(super) const HOSTED_REGISTRY_OP_DELETE_KEY: u64 = 20;
 pub(super) const HOSTED_REGISTRY_OP_NOTIFY_CHANGE: u64 = 21;
+pub(super) const HOSTED_REGISTRY_OP_REPORT_DEVICE: u64 = 22;

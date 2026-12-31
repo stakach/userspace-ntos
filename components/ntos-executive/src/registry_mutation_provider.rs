@@ -105,14 +105,42 @@ pub(super) enum ProviderAdmission {
     Create(DeferredRegistryCreate),
     Existing(DeferredRegistryExisting),
     InterfaceRegister(crate::driver_launch::hosted_driver_interface_registry::DeferredInterfaceRegistration),
+    ReportedDevice(crate::driver_launch::hosted_reported_device::DeferredReportedDevice),
 }
 
 impl ProviderAdmission {
+    /// The mount that a write for a device was made for. `None` for a write that names a Key.
+    pub(super) fn device_write_mount(&self) -> Option<SystemHiveMount> {
+        match self {
+            Self::InterfaceRegister(value) => Some(value.mount),
+            Self::ReportedDevice(value) => Some(value.mount),
+            Self::Create(_) | Self::Existing(_) => None,
+        }
+    }
+
+    /// Whether the live objects of a write for a device still allow it on top of another
+    /// writer's commit.
+    pub(super) unsafe fn revalidate_device_write(
+        &self,
+        mount: SystemHiveMount,
+        previous_generation: u64,
+        generation: u64,
+    ) -> Result<(), i32> {
+        match self {
+            Self::InterfaceRegister(value) =>
+                value.revalidate_for_revision_retry(mount, previous_generation, generation),
+            // Its key and values are the same on any revision of the hive.
+            Self::ReportedDevice(_) => Ok(()),
+            Self::Create(_) | Self::Existing(_) => unreachable!("a write that names a Key"),
+        }
+    }
+
     fn caller(&self) -> NativeHandleCaller {
         match self {
             Self::Create(value) => value.caller,
             Self::Existing(value) => value.caller,
             Self::InterfaceRegister(value) => value.caller,
+            Self::ReportedDevice(value) => value.caller,
         }
     }
 
@@ -121,6 +149,7 @@ impl ProviderAdmission {
             Self::Create(value) => value.dispatch,
             Self::Existing(value) => value.dispatch,
             Self::InterfaceRegister(value) => value.dispatch,
+            Self::ReportedDevice(value) => value.dispatch,
         }
     }
 
@@ -131,24 +160,24 @@ impl ProviderAdmission {
                 if !publish { value.abort_child()?; }
             }
             Self::Existing(value) => value.abort()?,
-            Self::InterfaceRegister(_) => {},
+            Self::InterfaceRegister(_) | Self::ReportedDevice(_) => {}
         }
         Ok(())
     }
 
     unsafe fn abort_child(&mut self) -> Result<(), i32> {
-        match self { Self::Create(value) => value.abort_child(), Self::Existing(_) | Self::InterfaceRegister(_) => Ok(()) }
+        match self { Self::Create(value) => value.abort_child(), Self::Existing(_) | Self::InterfaceRegister(_) | Self::ReportedDevice(_) => Ok(()) }
     }
 
     unsafe fn release_existing(&mut self) -> Result<(), i32> {
-        match self { Self::Create(_) | Self::InterfaceRegister(_) => Ok(()), Self::Existing(value) => value.abort() }
+        match self { Self::Create(_) | Self::InterfaceRegister(_) | Self::ReportedDevice(_) => Ok(()), Self::Existing(value) => value.abort() }
     }
 
     unsafe fn return_child_pending(&mut self) -> Result<Option<u64>, i32> {
         match self {
             Self::Create(value) => value.return_child_pending().map(Some),
             Self::Existing(_) => Ok(None),
-            Self::InterfaceRegister(_) => Ok(None),
+            Self::InterfaceRegister(_) | Self::ReportedDevice(_) => Ok(None),
         }
     }
 }
@@ -179,8 +208,10 @@ impl ProviderCaller {
                 })),
             // A created key is named by its publication OPEN. An interface registration
             // commits a group of keys and values, some of which may already exist; which of
-            // them changed is not known here, so nothing is reported for it.
-            ProviderAdmission::Create(_) | ProviderAdmission::InterfaceRegister(_) => None,
+            // them changed is not known here, so nothing is reported for it. A reported
+            // device is the same case.
+            ProviderAdmission::Create(_) | ProviderAdmission::InterfaceRegister(_)
+                | ProviderAdmission::ReportedDevice(_) => None,
         }
     }
 }
@@ -205,6 +236,13 @@ pub(crate) unsafe fn submit_provider_interface(
     admission: crate::driver_launch::hosted_driver_interface_registry::DeferredInterfaceRegistration,
 ) -> ProviderRegistryResult {
     submit_provider_inner(channel, ProviderAdmission::InterfaceRegister(admission), None)
+}
+
+pub(crate) unsafe fn submit_provider_reported_device(
+    channel: &spawn_hosts::PumpChannel,
+    admission: crate::driver_launch::hosted_reported_device::DeferredReportedDevice,
+) -> ProviderRegistryResult {
+    submit_provider_inner(channel, ProviderAdmission::ReportedDevice(admission), None)
 }
 
 unsafe fn submit_provider_inner(
@@ -287,6 +325,7 @@ impl ProviderCaller {
             ProviderAdmission::Create(value) => value.expected_generation = generation,
             ProviderAdmission::Existing(value) => value.expected_generation = generation,
             ProviderAdmission::InterfaceRegister(value) => value.expected_generation = generation,
+            ProviderAdmission::ReportedDevice(value) => value.expected_generation = generation,
         }
     }
 
@@ -311,6 +350,14 @@ impl ProviderCaller {
             if value.mount != mount {
                 return Err(0xC000_00A3u32 as i32);
             }
+        }
+        if let ProviderAdmission::ReportedDevice(value) = &self.admission {
+            if value.mount != mount {
+                return Err(0xC000_00A3u32 as i32);
+            }
+            return (&mut *core::ptr::addr_of_mut!(ATTEMPTS))
+                .reserve(mount, value.expected_generation, &value.mutations(), ())
+                .map_err(|(status, ())| status);
         }
         let (expected_generation, mutation) = match &self.admission {
             ProviderAdmission::Create(value) => (
@@ -340,6 +387,7 @@ impl ProviderCaller {
                 value.expected_generation,
                 SystemHiveMutation::CreateKey { path: &value.registry_parent },
             ),
+            ProviderAdmission::ReportedDevice(_) => unreachable!("reserved above"),
         };
         (&mut *core::ptr::addr_of_mut!(ATTEMPTS))
             .reserve(mount, expected_generation, &[mutation], ())
@@ -409,6 +457,10 @@ impl ProviderCaller {
         let status = if publish && status == 0 {
             match &mut self.admission {
                 ProviderAdmission::InterfaceRegister(value) => match value.publish() {
+                    Ok(()) => status,
+                    Err(error) => error as u32,
+                },
+                ProviderAdmission::ReportedDevice(value) => match value.publish() {
                     Ok(()) => status,
                     Err(error) => error as u32,
                 },

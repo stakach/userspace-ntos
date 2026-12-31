@@ -23,8 +23,11 @@ fn a_stale_begin_is_repeated_for_driver_creates_and_values() {
     assert!(rebase.contains("retry_acknowledged_revision_at_path("));
     assert!(advance.contains("work.caller.rebases_by_key()"));
     let rule = body(WORK, "fn rebases_by_key(");
-    assert!(rule.contains("ProviderAdmission::InterfaceRegister(_)"),
+    assert!(rule.contains("admission.device_write_mount().is_some()"));
+    let device = body(PROVIDER, "fn device_write_mount(");
+    assert!(device.contains("Self::InterfaceRegister(value) => Some("),
         "an interface registration has its own check of the live device");
+    assert!(device.contains("Self::Create(_) | Self::Existing(_) => None"));
     let check = body(RETRY, "unsafe fn revalidate_revision(");
     for admission in ["ProviderAdmission::Create(", "ProviderAdmission::Existing("] {
         assert!(check.contains(admission), "missing {admission}");
