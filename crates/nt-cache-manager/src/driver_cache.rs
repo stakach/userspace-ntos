@@ -88,8 +88,9 @@ struct View {
     filling: u16,
     /// Pages being written out. They stay readable and may become dirty again.
     writing: u16,
-    /// Copies and transfers that use `data`.
+    /// Copies and transfers that use `data`, and pieces of it in their users' hands.
     users: u32,
+    pieces: u32,
     used: u64,
 }
 
@@ -137,8 +138,8 @@ enum Source {
 struct State {
     streams: BTreeMap<u64, Box<Stream>>,
     views: usize,
-    /// Pieces in their users' hands. No two pieces of one request share a view.
-    pieces: usize,
+    /// Views with pieces in their users' hands.
+    held_views: usize,
     dirty_views: usize,
     /// Flushes under way, also those that wait for their turn.
     flushes: usize,
@@ -213,6 +214,22 @@ impl State {
         view.dirty = dirty;
         self.dirty_views = self.dirty_views + usize::from(after) - usize::from(before);
     }
+
+    /// Whether `views`, given by number, can all have pieces while no more than `limit` do.
+    fn may_hold(
+        &mut self,
+        key: u64,
+        mut views: core::ops::RangeInclusive<u64>,
+        limit: usize,
+    ) -> bool {
+        // The held ones cost nothing more.
+        let free = limit.saturating_sub(self.held_views);
+        let mut wanted = 0;
+        views.all(|index| {
+            wanted += usize::from(!self.view(key, index).is_some_and(|view| view.pieces != 0));
+            wanted <= free
+        })
+    }
 }
 
 impl<H: CacheHost> DriverCache<H> {
@@ -221,7 +238,7 @@ impl<H: CacheHost> DriverCache<H> {
         let state = State {
             streams: BTreeMap::new(),
             views: 0,
-            pieces: 0,
+            held_views: 0,
             dirty_views: 0,
             flushes: 0,
             tick: 0,
@@ -606,15 +623,14 @@ impl<H: CacheHost> DriverCache<H> {
                 if offset >= end {
                     return Ok(());
                 }
-                let wanted = ((end - 1) / VIEW_BYTES - offset / VIEW_BYTES + 1) as usize;
-                if self.state().pieces + wanted > self.maximum_views / 4 {
+                let (first, last) = (offset / VIEW_BYTES, (end - 1) / VIEW_BYTES);
+                let limit = self.maximum_views / 4;
+                if !self.state().may_hold(stream, first..=last, limit) {
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 pieces
-                    .try_reserve_exact(wanted)
+                    .try_reserve_exact((last - first + 1) as usize)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                // Counted now, so requests together never take more than their part.
-                self.state().pieces += wanted;
                 let mut at = offset;
                 while at < end {
                     let index = at / VIEW_BYTES;
@@ -631,12 +647,13 @@ impl<H: CacheHost> DriverCache<H> {
                     let fresh = match fresh {
                         Ok(WriteReady::Fresh(fresh)) => fresh,
                         Ok(_) => continue,
-                        Err(status) => {
-                            self.state().pieces -= wanted - pieces.len();
-                            return Err(status);
-                        }
+                        Err(status) => return Err(status),
                     };
-                    let data = self.enter(stream, index, fresh);
+                    // Others may have taken theirs while the lock was given up.
+                    if !self.state().may_hold(stream, index..=index, limit) {
+                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    }
+                    let data = self.hold(stream, index, fresh);
                     if fresh != 0 {
                         self.unlocked(|| {
                             for page in (0..VIEW_PAGES).filter(|page| fresh & (1 << page) != 0) {
@@ -683,8 +700,9 @@ impl<H: CacheHost> DriverCache<H> {
                     .ok_or(STATUS_INVALID_PARAMETER)?;
                 let index = offset / VIEW_BYTES;
                 loop {
-                    let enough = self.state().pieces >= self.maximum_views / 4;
-                    if enough || index != (end - 1) / VIEW_BYTES {
+                    let limit = self.maximum_views / 4;
+                    let fits = self.state().may_hold(stream, index..=index, limit);
+                    if !fits || index != (end - 1) / VIEW_BYTES {
                         return Ok(Mapping::Copy);
                     }
                     match self.ready(stream, index, pages_in_view(index, offset, end), wait)? {
@@ -693,8 +711,7 @@ impl<H: CacheHost> DriverCache<H> {
                         Ready::WouldBlock => return Ok(Mapping::WouldBlock),
                     }
                 }
-                self.state().pieces += 1;
-                let data = self.enter(stream, index, 0);
+                let data = self.hold(stream, index, 0);
                 Ok(Mapping::InPlace(Piece {
                     data: data.add((offset % VIEW_BYTES) as usize),
                     length,
@@ -718,17 +735,9 @@ impl<H: CacheHost> DriverCache<H> {
             unsafe {
                 let mut range = (u64::MAX, 0_u64);
                 for piece in pieces {
-                    let address = piece.data as u64;
-                    let holds = |view: &&View| {
-                        (view.data as u64..view.data as u64 + VIEW_BYTES).contains(&address)
-                    };
-                    let view = self.state().stream(stream).views.iter().find(holds);
-                    let view = view.expect("a view in use stays");
-                    let start = view.index * VIEW_BYTES + (address - view.data as u64);
-                    let end = start + u64::from(piece.length);
+                    let (start, end) = self.place(stream, piece);
                     range = (range.0.min(start), range.1.max(end));
-                    self.leave(stream, start / VIEW_BYTES);
-                    self.state().pieces -= 1;
+                    self.give_back(stream, start / VIEW_BYTES);
                     if written {
                         self.changed(stream, start, end);
                     }
@@ -990,6 +999,7 @@ impl<H: CacheHost> DriverCache<H> {
                         filling,
                         writing,
                         users: 0,
+                        pieces: 0,
                         used: 0,
                     };
                     known.views.push(view);
@@ -1070,6 +1080,35 @@ impl<H: CacheHost> DriverCache<H> {
             self.host.notify();
         }
         view
+    }
+
+    /// `enter` for a piece that stays with its user until `give_back`.
+    unsafe fn hold(&self, key: u64, index: u64, filling: u16) -> *mut u8 {
+        let data = self.enter(key, index, filling);
+        let state = self.state();
+        let view = state.view(key, index).expect("a view in use stays");
+        view.pieces += 1;
+        let first = view.pieces == 1;
+        state.held_views += usize::from(first);
+        data
+    }
+
+    unsafe fn give_back(&self, key: u64, index: u64) {
+        let view = self.leave(key, index);
+        view.pieces -= 1;
+        let last = view.pieces == 0;
+        self.state().held_views -= usize::from(last);
+    }
+
+    /// Where in the file a piece lies.
+    unsafe fn place(&self, key: u64, piece: Piece) -> (u64, u64) {
+        let address = piece.data as u64;
+        let holds =
+            |view: &&View| (view.data as u64..view.data as u64 + VIEW_BYTES).contains(&address);
+        let view = self.state().stream(key).views.iter().find(holds);
+        let view = view.expect("a view in use stays");
+        let start = view.index * VIEW_BYTES + (address - view.data as u64);
+        (start, start + u64::from(piece.length))
     }
 
     /// Write the unwritten pages of a range and wait for those others are writing.

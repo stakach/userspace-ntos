@@ -621,9 +621,11 @@ fn data_in_place_takes_at_most_a_quarter_of_the_views() {
     let too_much = cache.pieces_to_read(STREAM, 0, 2 * VIEW as u32 + 1);
     assert_eq!(too_much, Err(STATUS_INSUFFICIENT_RESOURCES));
     let first = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
-    let second = cache.pieces_to_read(STREAM, 0, VIEW as u32).unwrap();
+    let second = cache.pieces_to_read(STREAM, VIEW as u64, 1).unwrap();
+    // More of the same view costs nothing.
+    let again = cache.pieces_to_read(STREAM, VIEW as u64, 9).unwrap();
     assert_eq!(
-        cache.pieces_to_read(STREAM, 0, 1),
+        cache.pieces_to_read(STREAM, 2 * VIEW as u64, 1),
         Err(STATUS_INSUFFICIENT_RESOURCES)
     );
     cache
@@ -632,9 +634,17 @@ fn data_in_place_takes_at_most_a_quarter_of_the_views() {
     cache
         .release(STREAM, second.iter().copied(), false, false)
         .unwrap();
+    // One of the views is still in use, the other one is not.
+    assert_eq!(
+        cache.pieces_to_read(STREAM, 2 * VIEW as u64, VIEW as u32 + 1),
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    );
+    cache
+        .release(STREAM, again.iter().copied(), false, false)
+        .unwrap();
     assert_eq!(
         cache
-            .pieces_to_read(STREAM, 0, 1)
+            .pieces_to_read(STREAM, 2 * VIEW as u64, VIEW as u32)
             .map(|pieces| pieces.len()),
         Ok(1)
     );
@@ -709,8 +719,15 @@ fn a_mapped_range_is_one_piece_of_the_cache() {
         cache.map(STREAM, at, 1, false),
         Ok(Mapping::InPlace(Piece { length: 1, ..piece }))
     );
-    // Two pieces are a quarter of the views.
-    assert_eq!(cache.map(STREAM, at, 1, true), Ok(Mapping::Copy));
+    // Two views are a quarter of all.
+    let Ok(Mapping::InPlace(other)) = cache.map(STREAM, 0, 1, true) else {
+        panic!("one view is in use");
+    };
+    assert_eq!(
+        cache.map(STREAM, 2 * VIEW as u64, 1, true),
+        Ok(Mapping::Copy)
+    );
+    cache.release(STREAM, [other], false, false).unwrap();
     for _ in 0..2 {
         cache.release(STREAM, [piece], false, false).unwrap();
     }
