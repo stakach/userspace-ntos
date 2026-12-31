@@ -32,8 +32,6 @@ pub(super) unsafe fn query(
     let dependent_pdo = alias.dependent_alias.ok_or(STATUS_INVALID_PARAMETER)?;
     let context_allocation = alias.context_allocation.ok_or(STATUS_INVALID_PARAMETER)?;
     let provider_pdo = alias.provider_pdo;
-    let provider_fdo_allocation = alias.provider_fdo_allocation;
-    let provider_fdo = alias.provider_fdo;
     if instance_domain_identity(provider_inst) != Some(record.provider_domain)
         || instance_domain_identity(dependent_inst) != Some(record.dependent_domain)
         || hosted_device_allocations::capture_allocation(dependent_inst, provider_context).ok()
@@ -50,9 +48,8 @@ pub(super) unsafe fn query(
         node_ordinal, provider_output, marshal_window.capacity)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     provider_callback_marshal_window(marshal_window, layout.bytes(), 0)?;
-    let output_guard = DxgQueryOutputGuard::capture(provider_inst,
-        record.provider_domain, provider_output, layout.bytes(),
-        provider_fdo_allocation, provider_fdo)?;
+    let output_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst,
+        record.provider_domain, provider_output, layout.bytes())?;
     if !output_guard.live(provider_inst, record.provider_domain) {
         return Err(STATUS_INVALID_PARAMETER);
     }

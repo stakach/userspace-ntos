@@ -69,9 +69,9 @@ pub(super) unsafe fn query(
 
     // Pin before reading any provider-owned request bytes. The provider is parked
     // on its Reply, and pool-backed nested outputs retain exact allocation pins.
-    let request_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-        provider_request, 0x30, alias.provider_fdo_allocation, alias.provider_fdo)?;
-    let request_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let request_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+        provider_request, 0x30)?;
+    let request_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, provider_request, 0x30).ok_or(STATUS_INVALID_PARAMETER)?;
     let request_bytes = core::slice::from_raw_parts(request_exec as *const u8, 0x30);
     let layout = DxgStandardAllocationLayout::parse(record.callback_version,
@@ -89,19 +89,17 @@ pub(super) unsafe fn query(
         }
     }
     provider_callback_marshal_window(marshal_window, layout.marshal_bytes(), 0)?;
-    let surface_guard = DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-        surface_address, surface_len, alias.provider_fdo_allocation, alias.provider_fdo)?;
+    let surface_guard = DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+        surface_address, surface_len)?;
     let allocation_guard = if allocation_len != 0 {
-        Some(DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-            allocation_address, allocation_len as u64,
-            alias.provider_fdo_allocation, alias.provider_fdo)?)
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+            allocation_address, allocation_len as u64)?)
     } else { None };
     let resource_guard = if resource_len != 0 {
-        Some(DxgQueryOutputGuard::capture(provider_inst, record.provider_domain,
-            resource_address, resource_len as u64,
-            alias.provider_fdo_allocation, alias.provider_fdo)?)
+        Some(DxgQueryOutputGuard::capture(record.provider_instance, provider_inst, record.provider_domain,
+            resource_address, resource_len as u64)?)
     } else { None };
-    let surface_exec = component_to_exec_va_for_instance(record.provider_instance,
+    let surface_exec = hosted_driver_component_object_exec_va(record.provider_instance,
         provider_inst, surface_address, surface_len).ok_or(STATUS_INVALID_PARAMETER)?;
     let mut original_request = [0u8; 0x30];
     original_request.copy_from_slice(request_bytes);
