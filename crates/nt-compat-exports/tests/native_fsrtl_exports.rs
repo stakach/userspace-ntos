@@ -131,6 +131,8 @@ const IMPORTED: &[&str] = &[
     "IoVolumeDeviceToGuid",
     "IoVolumeDeviceToGuidPath",
     "SeFilterToken",
+    "SePrivilegeCheck",
+    "PsGetThreadProcess",
     "FsRtlAllocatePoolWithQuotaTag",
     "FsRtlAreVolumeStartupApplicationsComplete",
     "FsRtlBalanceReads",

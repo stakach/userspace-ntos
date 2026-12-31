@@ -1,7 +1,7 @@
 //! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
 //! `SeImpersonateClientEx`, `SeTokenType`, the release of a client token,
-//! `Se{Capture,Release}SubjectContext`, `SeSinglePrivilegeCheck` of the calling thread, and
-//! `SeFilterToken`.
+//! `Se{Capture,Release}SubjectContext`, `SeSinglePrivilegeCheck` of the calling thread,
+//! `SePrivilegeCheck` of a captured subject, and `SeFilterToken`.
 //!
 //! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
 //! projection of it, which is one counted reference and names nothing outside this domain.
@@ -22,6 +22,7 @@ const PRIVILEGE: u64 = 4;
 const SUBJECT_CLIENT: u64 = 5;
 const SUBJECT_PRIMARY: u64 = 6;
 const FILTER: u64 = 7;
+const TOKEN_PRIVILEGE: u64 = 8;
 
 const EFFECTIVE_ONLY: u64 = 0x100;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
@@ -132,6 +133,29 @@ pub(super) extern "win64" fn se_single_privilege_check(privilege: u64, mode: u8)
     }
     let (status, held, _) = ask(PRIVILEGE, privilege, 0);
     u8::from(status == STATUS_SUCCESS && held == 1)
+}
+
+/// `BOOLEAN SePrivilegeCheck(PPRIVILEGE_SET, PSECURITY_SUBJECT_CONTEXT, KPROCESSOR_MODE)`. The
+/// client counts if the subject has one, and it lends nothing below `SecurityImpersonation`.
+pub(super) unsafe extern "win64" fn se_privilege_check(
+    set: *mut u8, subject: *const SecuritySubjectContext, mode: u8,
+) -> u8 {
+    if mode == 0 {
+        return 1;
+    }
+    let subject = subject.read_unaligned();
+    let client = subject.client_token.0;
+    if client != 0
+        && subject.impersonation_level < SecurityImpersonationLevel::Impersonation as u32
+    {
+        return 0;
+    }
+    let token = if client != 0 { client } else { subject.primary_token.0 };
+    u8::from(nt_security::privilege_set::check(set, |luid| {
+        let luid = u64::from(luid.low) | u64::from(luid.high as u32) << 32;
+        let (status, held, _) = ask(TOKEN_PRIVILEGE, token, luid);
+        status == STATUS_SUCCESS && held == 1
+    }))
 }
 
 /// `NTSTATUS SeFilterToken(PACCESS_TOKEN, ULONG Flags, PTOKEN_GROUPS SidsToDisable,
@@ -254,6 +278,9 @@ pub(super) fn service(
             CREATE => create(provider, caller, value, options),
             IMPERSONATE => impersonate(provider, caller, value, options).map(|()| (0, 0)),
             TOKEN_TYPE if options == 0 => token_type(provider, value).map(|kind| (kind, 0)),
+            TOKEN_PRIVILEGE => {
+                token_holds_privilege(provider, value, options).map(|held| (held, 0))
+            }
             FILTER => filter(index, provider, caller, value, options).map(|token| (token, 0)),
             SUBJECT_CLIENT if value == 0 && options == 0 => subject_client(provider, caller),
             SUBJECT_PRIMARY if value == 0 && options == 0 => subject_primary(provider, caller),
@@ -451,6 +478,23 @@ fn holds_privilege(
             let token = pm.effective_token(thread).and_then(|token| tokens.get(token));
             let token = token.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
             Ok(u64::from(nt_security::holds_single_privilege(token, level, luid)))
+        })
+    }
+    .map_err(|status| status as i32)
+}
+
+/// Whether a token of this driver has the privilege enabled.
+fn token_holds_privilege(
+    provider: DriverInstance,
+    token: u64,
+    privilege: u64,
+) -> Result<u64, i32> {
+    let luid = nt_security::Luid { low: privilege as u32, high: (privilege >> 32) as i32 };
+    unsafe {
+        crate::with_provider_security_managers(|_, tokens| {
+            driver_hosted_token_projection::token(provider, token, tokens)
+                .map(|token| u64::from(nt_security::holds_single_privilege(token, None, luid)))
+                .map_err(|status| status as u32)
         })
     }
     .map_err(|status| status as i32)

@@ -19975,6 +19975,7 @@ extern "win64" fn s_current_thread() -> u64 {
     projected_current_thread_from_kpcr().unwrap_or_else(|| current_ps_value(3))
 }
 
+/// Also `PsGetThreadProcess`.
 extern "win64" fn s_io_thread_to_process(thread: u64) -> u64 {
     unsafe {
         read_unaligned(
@@ -38984,6 +38985,8 @@ fn register_fsd_trampolines() -> bool {
         "SeCreateClientSecurity",
         hosted_driver_client_security::se_create_client_security as *const () as usize as u64,
     );
+    reg.bind("SePrivilegeCheck", hosted_driver_client_security::se_privilege_check as *const () as usize as u64);
+    reg.bind("PsGetThreadProcess", s_io_thread_to_process as *const () as usize as u64);
     reg.bind("SeFilterToken", hosted_driver_client_security::se_filter_token as *const () as usize as u64);
     reg.bind(
         "SeImpersonateClientEx",
