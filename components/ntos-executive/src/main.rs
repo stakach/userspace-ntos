@@ -28221,9 +28221,6 @@ pub(crate) static LSA_CONNECT_DELIVERED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_CONNECT_COMPLETED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_REQUESTS_DELIVERED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_REPLIES_DELIVERED: AtomicU64 = AtomicU64::new(0);
-/// Bounded trace counter for native services executed while a worker owns an authentication-port
-/// request, and the first unsupported service observed in that state.
-pub(crate) static LSA_SRV_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
 /// Temporary boot diagnostic scoped to one real authentication-port logon request.
 /// Reset when API 2 is delivered, so earlier LSA traffic cannot exhaust its trace budget.
 pub(crate) static LSA_LOGON_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -28231,6 +28228,8 @@ pub(crate) static LSA_LOGON_LAST_SSN: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(crate) static LSA_LOGON_LAST_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(crate) static LSA_LOGON_LAST_TCB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_LOGON_SERVER_TID: AtomicU64 = AtomicU64::new(0);
+/// The first service without an implementation that a worker asked for while it owed an
+/// authentication-port client its reply.
 pub(crate) static LSA_SERVER_WALL_SSN: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The LSA `ApiNumber` of the last request the real server received (see `LSA_API_NUMBER`).
 pub(crate) static LSA_LAST_API_NUMBER: AtomicU64 = AtomicU64::new(u64::MAX);

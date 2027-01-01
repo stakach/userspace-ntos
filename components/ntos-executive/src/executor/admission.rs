@@ -34,7 +34,6 @@ fn retain_child_fault(exit: &mut LoopExit, stop: ChildFaultStop) -> Turn {
 pub(super) struct Event<'e> {
     pub(super) event_runtime: HostedThreadRuntime,
     pub(super) is_tp_worker: bool,
-    pub(super) is_lsa_auth_server: bool,
     pub(super) pi: usize,
     pub(super) native_ingress_request: Option<nt_syscall_abi::NativeSyscallRequest>,
     pub(super) scratch_base: u64,
@@ -260,13 +259,6 @@ pub(super) unsafe fn admit<'a>(
     let hosted_thread_role = Some(event_runtime.role);
     let tp_worker_identity = tp_worker_identity_from_badge(lp.msg.badge);
     let is_tp_worker = tp_worker_identity.is_some();
-    let is_lsa_auth_server = lpc_client()
-        .and_then(|client| {
-            client
-                .query_handle(nt_handler.hosted_thread_lpc_server_port(lp.msg.badge))
-                .ok()
-        })
-        .is_some_and(|port| lpc_name_is(&port.name, b"\\LsaAuthenticationPort"));
     if is_tp_worker {
         let n = CREATED_THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
         if DEBUG_TRACE && n < 64 {
@@ -389,7 +381,7 @@ pub(super) unsafe fn admit<'a>(
         ..memory_context
     });
     let ev = Event {
-        event_runtime, is_tp_worker, is_lsa_auth_server, pi, native_ingress_request, scratch_base,
+        event_runtime, is_tp_worker, pi, native_ingress_request, scratch_base,
         pml4, hosted_thread_role, pe, img_end, img_base, _event_image_reader,
     };
     ControlFlow::Continue(ev)

@@ -98,3 +98,13 @@ fn a_parked_receive_is_asked_again_only_after_another_request() {
     assert!(question < pass.find("channel.raw_owned(opcode,").unwrap());
     assert!(pass.contains("owner.probe.found_empty(&mut channel.traffic);"));
 }
+
+/// Every event of every thread passes the admission. A question to the port service there would
+/// cost each system call a round trip, and give each waiting receive a reason to ask again.
+#[test]
+fn admitting_an_event_asks_no_service() {
+    let source = include_str!("../../../components/ntos-executive/src/executor/admission.rs");
+    for question in ["lpc_client(", "query_handle(", ".raw_owned("] {
+        assert!(!source.contains(question), "{question}");
+    }
+}

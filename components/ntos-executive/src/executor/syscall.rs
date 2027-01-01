@@ -618,7 +618,7 @@ unsafe fn syscall_with_start_driver_transfer(
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
     let Event {
-        event_runtime, is_tp_worker, is_lsa_auth_server, pi, scratch_base, pml4, ..
+        event_runtime, is_tp_worker, pi, scratch_base, pml4, ..
     } = *ev;
     // A native `syscall` from the process (via ntdll's Nt* stub).
     let authoritative_syscall_context = if native_call_transport {
@@ -994,22 +994,6 @@ unsafe fn syscall_with_start_driver_transfer(
             == Some(nt_exe_image::HostedProcessRole::LocalSecurityAuthority)
     {
         LSA_LOGON_CLIENT_READS.fetch_add(1, Ordering::Relaxed);
-    }
-    // Bounded diagnostic for the real LSA server while its generic runtime provenance says
-    // it owns an authentication-port request.
-    if is_lsa_auth_server && nt_handler.hosted_thread_lpc_client_process(lp.msg.badge) != 0 {
-        let n = LSA_SRV_SSN_TRACE.fetch_add(1, Ordering::Relaxed);
-        if n < 96 {
-            print_str(b"[lsa-srv-ssn] #");
-            print_u64(n);
-            print_str(b" ssn=");
-            print_u64(lp.msg.m0);
-            print_str(b" arg1=0x");
-            print_hex(get_recv_mr(9) as u32);
-            print_str(b" arg2=0x");
-            print_hex(lp.msg.m3 as u32);
-            print_str(b"\n");
-        }
     }
     let trace_lsa_logon = native_call_transport
         && LSA_LOGON_IN_FLIGHT.load(Ordering::Relaxed) != 0
