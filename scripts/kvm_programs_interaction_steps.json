@@ -51,7 +51,7 @@
     {"name": "programs-2-view-15", "actions": [], "wait_seconds": 15},
     {"name": "programs-2-view-16", "actions": [], "wait_seconds": 15},
     {"name": "programs-2-closed", "actions": [], "wait_seconds": 240, "readiness_poll_seconds": 4},
-    {"name": "process-list", "actions": [{"type": "cls\n"}, {"type": "tasklist\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
+    {"name": "process-list", "actions": [{"move": [925, 600]}, {"type": "cls\n"}, {"type": "tasklist\n"}], "wait_seconds": 90, "readiness_poll_seconds": 4},
     {"name": "run-dialog", "actions": [{"key": ["meta_l", "r"]}], "wait_seconds": 60, "readiness_poll_seconds": 2},
     {"name": "run-dialog-program", "actions": [{"type": "notepad\n"}], "wait_seconds": 60, "readiness_poll_seconds": 4}
   ]
