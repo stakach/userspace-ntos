@@ -2255,6 +2255,7 @@ pub(crate) unsafe fn select_win32k_client_window_effect(
 ) -> nt_user_host::client_alias_window::WindowSelectionEffect {
     use nt_user_host::client_alias_window::WindowSelectionEffect;
     let Some(owner) = authenticated_client_window_owner(client) else {
+        trace_selection_failure(b"caller", None, 0);
         return WindowSelectionEffect::RefusedNoEffect;
     };
     match client.logical_caller {
