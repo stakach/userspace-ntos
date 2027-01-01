@@ -303,7 +303,8 @@ impl ExecNtHandler {
                 if !create {
                     return Err(0xC000_0034);
                 }
-                let parent_descriptor = match parent {
+                // Without a name there is no descriptor, whatever the caller gave.
+                let descriptor = match parent {
                     Some((index, _)) => {
                         let descriptor = self.directory_security_descriptor(index)?;
                         let access = nt_security::authorize_directory_open(
@@ -320,25 +321,26 @@ impl ExecNtHandler {
                                 access.status);
                             return Err(access.status);
                         }
-                        Some(descriptor)
+                        let mut audit = nt_security::SecurityAssignmentAudit::default();
+                        let assigned = nt_security::assign_section_security(
+                            &tokens,
+                            creator.as_deref(),
+                            Some(descriptor),
+                            mode,
+                            &mut audit,
+                        );
+                        for decision in [audit.security, audit.restore].into_iter().flatten() {
+                            let granted = decision
+                                == nt_security::SecurityAssignmentPrivilegeOutcome::Granted;
+                            SECTION_PRIVILEGES_USED
+                                .fetch_add(u64::from(granted), Ordering::Relaxed);
+                            SECTION_PRIVILEGE_DENIALS
+                                .fetch_add(u64::from(!granted), Ordering::Relaxed);
+                        }
+                        Some(assigned?)
                     }
                     None => None,
                 };
-                let mut audit = nt_security::SecurityAssignmentAudit::default();
-                let assigned = nt_security::assign_section_security(
-                    &tokens,
-                    creator.as_deref(),
-                    parent_descriptor,
-                    mode,
-                    &mut audit,
-                );
-                for decision in [audit.security, audit.restore].into_iter().flatten() {
-                    let granted =
-                        decision == nt_security::SecurityAssignmentPrivilegeOutcome::Granted;
-                    SECTION_PRIVILEGES_USED.fetch_add(u64::from(granted), Ordering::Relaxed);
-                    SECTION_PRIVILEGE_DENIALS.fetch_add(u64::from(!granted), Ordering::Relaxed);
-                }
-                let descriptor = assigned?;
                 let mut audit = None;
                 let grant = nt_security::prepare_object_creation_grant(
                     &tokens,
@@ -357,7 +359,7 @@ impl ExecNtHandler {
                     SECTION_PRIVILEGE_DENIALS
                         .fetch_add(u64::from(!audit.granted), Ordering::Relaxed);
                 }
-                (Some(descriptor), grant?, 0)
+                (descriptor, grant?, 0)
             };
             // All fallible preparation precedes either retained Section or Directory pin transfer.
             let references = match self.prepare_namespace_directory_references([
@@ -378,9 +380,8 @@ impl ExecNtHandler {
             };
             if descriptor.is_some() {
                 if self.data_section_security.try_reserve(1).is_err()
-                    || (parent.is_some()
-                        && (self.data_section_names.try_reserve(1).is_err()
-                            || self.obj_ns.try_reserve(1).is_err()))
+                    || self.data_section_names.try_reserve(1).is_err()
+                    || self.obj_ns.try_reserve(1).is_err()
                 {
                     return Err(0xC000_009A);
                 }
@@ -557,9 +558,11 @@ impl ExecNtHandler {
                 .try_reserve(1)
                 .map_err(|_| 0xC000_009Au32)?;
         }
-        self.data_section_security
-            .try_reserve(1)
-            .map_err(|_| 0xC000_009Au32)?;
+        if admission.descriptor.is_some() {
+            self.data_section_security
+                .try_reserve(1)
+                .map_err(|_| 0xC000_009Au32)?;
+        }
         let sections = self.loop_ctx.ok_or(0xC000_00A3u32)?.generic_sections;
         if unsafe { (&*sections).section_identity(identity.index()) } != Some(identity) {
             return Err(0xC000_0008);
@@ -584,13 +587,9 @@ impl ExecNtHandler {
                 reference,
             });
         }
-        self.data_section_security.push(DataSectionSecurity {
-            identity,
-            descriptor: admission
-                .descriptor
-                .take()
-                .expect("new DATA Section owns assigned descriptor"),
-        });
+        if let Some(descriptor) = admission.descriptor.take() {
+            self.data_section_security.push(DataSectionSecurity { identity, descriptor });
+        }
         Ok(())
     }
 
@@ -642,14 +641,14 @@ impl ExecNtHandler {
     }
 
     /// The owned descriptor record for a Section handle, after ObReferenceObjectByHandle-style
-    /// granted-access validation. Only DATA Sections created through the admitted path own a
-    /// descriptor record; other Section bodies have no descriptor to query or replace.
+    /// granted-access validation. A Section without a name has none: NT gives an object whose type
+    /// does not require security a descriptor only together with a name.
     fn data_section_security_record(
         &self,
         caller: nt_process::native_handle::NativeHandleCaller,
         handle: u64,
         required_access: u32,
-    ) -> Result<usize, u32> {
+    ) -> Result<Option<usize>, u32> {
         let section = self.pm.lookup_native_section_handle(caller, handle)?;
         if section.granted_access() & required_access != required_access {
             return Err(nt_security::STATUS_ACCESS_DENIED);
@@ -658,10 +657,9 @@ impl ExecNtHandler {
         let identity = unsafe { &*ctx.generic_sections }
             .section_identity(section.section() as usize)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.data_section_security
+        Ok(self.data_section_security
             .iter()
-            .position(|record| record.identity == identity)
-            .ok_or(0xC000_00BB) // STATUS_NOT_SUPPORTED
+            .position(|record| record.identity == identity))
     }
 
     /// The stored descriptor of a named data Section; an unnamed Section has none.
@@ -685,8 +683,8 @@ impl ExecNtHandler {
         security_information: u32,
     ) -> Result<Vec<u8>, u32> {
         let index = self.data_section_security_record(caller, handle, required_access)?;
-        nt_security::query_security_descriptor_bytes(
-            &self.data_section_security[index].descriptor,
+        nt_security::query_object_security(
+            index.map(|index| self.data_section_security[index].descriptor.as_slice()),
             security_information,
         )
     }
@@ -701,12 +699,15 @@ impl ExecNtHandler {
     ) -> Result<(), u32> {
         let _durable = allocator::enter_durable();
         let index = self.data_section_security_record(caller, handle, required_access)?;
-        let record = &mut self.data_section_security[index];
-        record.descriptor = nt_security::set_security_descriptor_bytes(
-            &record.descriptor,
+        let mut record = index.map(|index| &mut self.data_section_security[index]);
+        let updated = nt_security::set_object_security(
+            record.as_ref().map(|record| record.descriptor.as_slice()),
             security_information,
             modification,
         )?;
+        if let Some(record) = &mut record {
+            record.descriptor = updated;
+        }
         Ok(())
     }
 

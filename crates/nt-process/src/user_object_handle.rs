@@ -14,7 +14,7 @@ use nt_types::AccessMode;
 
 /// The exact provider body a USER handle names. `generation` prevents a recycled body address
 /// from inheriting an earlier object's handles; `object_type` is the registered type identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserObjectTarget {
     pub domain: u64,
     pub object_type: u64,

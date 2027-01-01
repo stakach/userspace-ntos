@@ -57,6 +57,8 @@ fn boot_reserved_root_cnode_covers_measured_libernt_cap_working_set() {
         root_slots >= 524_288 + 32_768 + 512,
         "root CSpace must admit the observed live caps and a bounded shell-start runway"
     );
+    // #1504: with 1 GiB in use there were 560,000 capabilities. 3 GiB need three times as many.
+    assert!(root_slots >= 3 * 560_000, "the slots must not run out before the memory");
     assert!(
         tracked_slots >= root_slots,
         "executive live/pinned/retype bookkeeping must cover every root slot"

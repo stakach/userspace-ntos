@@ -106,3 +106,45 @@ fn every_open_handle_is_listed_with_its_owner_and_access() {
         },
     ]);
 }
+
+#[test]
+fn an_object_has_the_handles_of_every_process() {
+    let mut pm = ProcessManager::new();
+    let one = pm.create_process("a.exe", None, None);
+    let two = pm.create_process("b.exe", None, None);
+    let first = pm.insert_handle(one, HandleObject::Section(7), 0x4).unwrap();
+    pm.insert_handle(one, HandleObject::Section(8), 0x4).unwrap();
+    pm.insert_handle(two, HandleObject::Section(7), 0x6).unwrap();
+    assert_eq!(pm.reported_handle_count(HandleObject::Section(7)), 2);
+    pm.close_handle(one, first).unwrap();
+    assert_eq!(pm.reported_handle_count(HandleObject::Section(7)), 1);
+    assert_eq!(pm.reported_handle_count(HandleObject::Process(one)), 0);
+}
+
+#[test]
+fn every_open_of_a_key_is_an_object_of_its_own() {
+    let mut pm = ProcessManager::new();
+    let one = pm.create_process("a.exe", None, None);
+    for _ in 0..3 {
+        pm.insert_handle(one, HandleObject::RegistryKey(5), 0x1).unwrap();
+    }
+    assert_eq!(pm.reported_handle_count(HandleObject::RegistryKey(5)), 1);
+    assert_eq!(pm.handle_totals(|object| matches!(object, HandleObject::RegistryKey(_))), (3, 3));
+}
+
+#[test]
+fn totals_count_each_open_object_once() {
+    let mut pm = ProcessManager::new();
+    let one = pm.create_process("a.exe", None, None);
+    let two = pm.create_process("b.exe", None, None);
+    for (process, object) in [
+        (one, HandleObject::Section(7)),
+        (one, HandleObject::Section(9)),
+        (two, HandleObject::Section(7)),
+        (two, HandleObject::Process(one)),
+    ] {
+        pm.insert_handle(process, object, 0x4).unwrap();
+    }
+    assert_eq!(pm.handle_totals(|object| matches!(object, HandleObject::Section(_))), (2, 3));
+    assert_eq!(pm.handle_totals(|object| matches!(object, HandleObject::Job(_))), (0, 0));
+}

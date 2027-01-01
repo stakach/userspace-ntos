@@ -17124,8 +17124,10 @@ impl ExecNtHandler {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
         const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
-        const OBJECT_BASIC_INFORMATION_SIZE: usize = 56;
         const OBJECT_HANDLE_FLAG_INFORMATION_SIZE: usize = 2;
+        use nt_object_manager::basic_information::{
+            ObjectBasicInformation, OBJECT_BASIC_INFORMATION_BYTES as OBJECT_BASIC_INFORMATION_SIZE,
+        };
         use nt_object_manager::name_query;
 
         let handle = args.first().copied().unwrap_or(0);
@@ -17146,7 +17148,8 @@ impl ExecNtHandler {
         }
         if class == 3 {
             let _transient = crate::allocator::enter_transient();
-            let types = nt_object_manager::type_catalog::all_types_information(information);
+            let types = nt_object_manager::type_catalog::all_types_information(
+                information, |object_type| self.type_totals(object_type));
             let needed = types.len();
             if self
                 .write_query_object_return_length(
@@ -17199,17 +17202,18 @@ impl ExecNtHandler {
                 {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
-                let mut output = [0u8; OBJECT_BASIC_INFORMATION_SIZE];
-                if let nt_process::HandleObject::TokenObject(token) = object {
-                    if self.token_store.is_permanent(token) == Some(true) {
-                        output[0..4].copy_from_slice(&OBJ_PERMANENT.to_le_bytes());
-                    }
-                }
-                output[4..8].copy_from_slice(&granted_access.to_le_bytes());
-                output[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
-                output[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
-                output[36..40].copy_from_slice(&name_info_len.to_le_bytes());
-                output[40..44].copy_from_slice(&type_info_len.to_le_bytes());
+                let flags = match self.query_object_handle_flags(handle) {
+                    Ok(flags) => flags,
+                    Err(status) => return status,
+                };
+                let output = ObjectBasicInformation {
+                    handle_attributes: flags.object_attributes(),
+                    permanent: self.query_object_is_permanent(object, namespace_index),
+                    granted_access,
+                    handle_count: self.pm.reported_handle_count(object),
+                    name_information_size: name_info_len,
+                    type_information_size: type_info_len,
+                }.encode();
                 if self.user_memory_write(memory, information, &output) {
                     0
                 } else {
@@ -17265,8 +17269,8 @@ impl ExecNtHandler {
                 }
             }
             2 => {
-                // One object and one handle: the totals are not counted by type.
-                let output = object_type.information(information, 1, 1);
+                let (objects, handles) = self.type_totals(object_type);
+                let output = object_type.information(information, objects, handles);
                 let needed = output.len();
                 if self
                     .write_query_object_return_length(

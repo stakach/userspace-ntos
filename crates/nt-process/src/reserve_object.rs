@@ -13,7 +13,7 @@ const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 pub const RESERVE_ALL_ACCESS: u32 = 0x000F_0003;
 
 /// `MEMORY_RESERVE_OBJECT_TYPE`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReserveKind {
     UserApc,
     IoCompletion,
