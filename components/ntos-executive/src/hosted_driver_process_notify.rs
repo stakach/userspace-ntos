@@ -355,10 +355,10 @@ unsafe fn dispatch_exit_notification(
             pm.release_kernel_object_pointer(body)?;
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        let mapped = if driver_ps_pool_alias::contains(
+        let mapped = if driver_win32k_pages::contains(
             body, nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES,
         ) {
-            driver_ps_pool_alias::grant(inst, body, nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES)
+            driver_win32k_pages::grant(inst, body, nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES)
         } else {
             crate::ps_object_backing::grant_referenced_body(
                 pm, body, target, crate::executor::local().scratch_base.load(Ordering::Relaxed),

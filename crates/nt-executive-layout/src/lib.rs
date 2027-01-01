@@ -307,6 +307,10 @@ pub mod root {
     /// Demand-mapped large allocations of the win32k provider.
     pub const PROVIDER_LARGE_POOL: Region =
         Region::new("provider large pool", PROVIDER_POOL.end(), 64 * MIB);
+    /// The stacks of win32k's lanes. They are mapped in win32k, which hands addresses on them to
+    /// other providers; the root keeps the same band clear.
+    pub const WIN32K_STACKS: Region =
+        Region::new("win32k stacks", PROVIDER_LARGE_POOL.end(), 16 * MIB);
     /// Leased spans for retained device and firmware memory.
     pub const DEVICE_MAPPINGS: Region =
         Region::new("device mappings", 0x0000_4000_0000_0000, 4 * GIB);
@@ -341,6 +345,7 @@ pub mod root {
         DISPLAY_WINDOW,
         PROVIDER_POOL,
         PROVIDER_LARGE_POOL,
+        WIN32K_STACKS,
         DEVICE_MAPPINGS,
         PS_OBJECTS,
     ];

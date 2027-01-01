@@ -124,7 +124,7 @@ unsafe fn primary() -> PeerRoute {
         map_heap_pt: false,
         stack_base: STACK_BASE,
         stack_frames: STACK_FRAMES,
-        stack_dedicated_pt: false,
+        stack_paging: crate::spawn_hosts::StackPaging::Image,
         regions: &[],
         granted: GrantedCaps::default(),
         prio: 100,

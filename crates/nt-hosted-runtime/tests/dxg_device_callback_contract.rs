@@ -95,6 +95,32 @@ fn live_gdi_device_request_retains_runtime_handle_and_driver_copyback() {
     assert!(DxgCreateDeviceLayout::parse(0x11007, &invalid, 2048).is_none());
 }
 
+/// `D3DKMTCreateDevice` of an application: neither the system's device nor GDI's.
+#[test]
+fn application_device_request_has_no_flags() {
+    let mut request = [0u8; 0x20];
+    request[..8].copy_from_slice(&0x0000_0100_0e8c_4000u64.to_le_bytes());
+    request[0x18..0x20].copy_from_slice(&0x0000_0100_0e80_18a0u64.to_le_bytes());
+    let original = request;
+    let layout = DxgCreateDeviceLayout::parse(0x11007, &request, 2048)
+        .expect("an application's device must be admitted");
+    assert_eq!(layout.kmd_process(), 0x0000_0100_0e80_18a0);
+    assert!(layout.copyback_device(&mut request, 0x0000_0100_0e8c_9000, 0));
+    assert_eq!(&request[..8], &0x0000_0100_0e8c_9000u64.to_le_bytes());
+    assert_eq!(&request[8..], &original[8..]);
+
+    let mut unexpected_info = original;
+    assert!(!layout.copyback_device(&mut unexpected_info, 0x0000_0100_0e8c_9000, 0x0000_0100_0e8c_a000));
+    assert_eq!(unexpected_info, original);
+
+    let mut invalid = original;
+    invalid[..8].fill(0);
+    assert!(DxgCreateDeviceLayout::parse(0x11007, &invalid, 2048).is_none());
+    invalid = original;
+    invalid[8] = 4; // a reserved flag
+    assert!(DxgCreateDeviceLayout::parse(0x11007, &invalid, 2048).is_none());
+}
+
 #[test]
 fn device_destroy_requires_exact_adapter_and_cookie_generation() {
     let owner = HostedProviderObjectOwner::new(1, 11, 2, 22).unwrap();
