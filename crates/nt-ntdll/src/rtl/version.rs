@@ -29,6 +29,22 @@ pub struct PebVersion {
     pub platform: u32,
 }
 
+impl PebVersion {
+    /// The system's side of `RtlVerifyVersionInfo`: what `RtlGetVersion` reports.
+    pub fn verifiable(self, product_type: u32, suite_mask: u32) -> super::status::OsVersionInfoEx {
+        super::status::OsVersionInfoEx {
+            major: self.major,
+            minor: self.minor,
+            build: u32::from(self.build),
+            platform_id: self.platform,
+            service_pack_major: self.csd_version >> 8,
+            service_pack_minor: self.csd_version & 0xff,
+            suite_mask: suite_mask as u16,
+            product_type: product_type as u8,
+        }
+    }
+}
+
 /// `Some(extended)` for the two structure sizes `RtlGetVersion` accepts.
 pub fn version_info_kind(size: u32) -> Option<bool> {
     match size {
@@ -226,5 +242,24 @@ mod tests {
         assert_eq!(product_info(10, 0, 2), (0x0a, true));
         assert_eq!(product_info(10, 0, 3), (0x07, true));
         assert_eq!(product_info(10, 0, 9), (0, false));
+    }
+
+    /// `IsWindows7OrGreater` and the like must agree with the version `RtlGetVersion` gives.
+    #[test]
+    fn the_verified_version_is_the_reported_one() {
+        use crate::rtl::status::*;
+        let version = PebVersion { major: 10, minor: 0, build: 26100, csd_version: 0x0203, platform: 2 };
+        let have = version.verifiable(1, 0x1_0100);
+        let mut want = have;
+        assert_eq!((have.build, have.service_pack_major, have.service_pack_minor), (26100, 2, 3));
+        assert_eq!((have.product_type, have.suite_mask, have.platform_id), (1, 0x100, 2));
+        let types = VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR;
+        let at_least = [VER_MAJORVERSION, VER_MINORVERSION, VER_SERVICEPACKMAJOR]
+            .into_iter()
+            .fold(0, |mask, kind| version_condition_set(mask, kind, VER_GREATER_EQUAL));
+        (want.major, want.minor, want.service_pack_major) = (6, 1, 0);
+        assert_eq!(verify_version_info(&have, &want, types, at_least), 0);
+        (want.major, want.minor) = (11, 0);
+        assert_ne!(verify_version_info(&have, &want, types, at_least), 0);
     }
 }

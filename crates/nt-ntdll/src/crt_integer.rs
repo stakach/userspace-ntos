@@ -1,5 +1,5 @@
-//! Bounded integer conversion exports from ntdll's CRT: the `_*toa_s` / `_*tow_s` family and the
-//! UTF-16 `_wcstoi64` / `_wcstoui64` parsers.
+//! Integer conversion exports from ntdll's CRT: the `_*toa_s` / `_*tow_s` family and the `strtol`
+//! family of parsers.
 //!
 //! The secure renderers return the exact units an export stores at the caller's `str[0..]`, so the
 //! DLL layer only validates its pointer and copies. Narrow and wide exports share the same ASCII
@@ -125,108 +125,138 @@ fn wide_digit_value(unit: u16) -> Option<u32> {
     }
 }
 
-/// The sign, effective base and digit run of a UTF-16 integer.
-struct WideNumber {
+/// An integer read by [`scan_number`].
+struct Number {
     negative: bool,
-    base: u32,
-    digits: Vec<u32>,
-    /// Offset just past the digit run.
+    /// The digits' value, or `u64::MAX` when it is larger.
+    magnitude: u64,
+    /// `endptr`: past the digits, or the start of the string when there is no digit.
     end: usize,
 }
 
-impl WideNumber {
-    /// `endptr`: past the digits, or the original string when no digit was consumed.
-    fn end(&self) -> Option<usize> {
-        Some(if self.digits.is_empty() { 0 } else { self.end })
+impl Number {
+    /// The value in the signed range `-limit - 1..=limit`; what lies outside takes the nearer end.
+    fn signed(&self, limit: i64) -> i64 {
+        if self.negative {
+            (-limit - 1).saturating_add_unsigned((limit as u64 + 1).saturating_sub(self.magnitude))
+        } else {
+            self.magnitude.min(limit as u64) as i64
+        }
+    }
+
+    /// The value in the unsigned range `0..=limit`, negated after it was cut to the range.
+    fn unsigned(&self, limit: u64) -> u64 {
+        let magnitude = self.magnitude.min(limit);
+        if self.negative {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        }
     }
 }
 
-/// Shared prefix scan of `_wcstoi64` / `_wcstoui64`; `None` for an invalid base.
-fn scan_wide_number(s: &[u16], base: i32) -> Option<WideNumber> {
+/// The grammar of the whole `strtol` family: white space, one sign, `0x` for base 16 or 0, a
+/// leading `0` for octal in base 0, then digits. `None` for an invalid base. `unit` gives the
+/// text, and zero from its terminator on.
+fn scan_number(
+    unit: impl Fn(usize) -> u16,
+    is_space: impl Fn(u16) -> bool,
+    base: i32,
+) -> Option<Number> {
     if base < 0 || base == 1 || base > 36 {
         return None;
     }
-    let s = &s[..crate::crt::wcslen(s)];
-    let unit = |i: usize| s.get(i).copied().unwrap_or(0);
-    let mut i = s
-        .iter()
-        .take_while(|&&c| crate::crt::wide_is_space(u32::from(c)) != 0)
-        .count();
+    let mut i = 0;
+    while is_space(unit(i)) {
+        i += 1;
+    }
     let negative = unit(i) == u16::from(b'-');
     if negative || unit(i) == u16::from(b'+') {
         i += 1;
     }
-    let mut base = base as u32;
-    if (base == 0 || base == 16)
-        && wide_digit_value(unit(i)) == Some(0)
-        && matches!(unit(i + 1), 0x58 | 0x78)
-    {
-        base = 16;
-        i += 2;
+    let leading_zero = wide_digit_value(unit(i)) == Some(0);
+    let base = match base as u32 {
+        0 | 16 if leading_zero && matches!(unit(i + 1), 0x58 | 0x78) => {
+            i += 2;
+            16
+        }
+        0 if leading_zero => 8,
+        0 => 10,
+        base => base,
+    };
+    let digits = i;
+    let mut magnitude = 0u64;
+    while let Some(digit) = wide_digit_value(unit(i)).filter(|&digit| digit < base) {
+        magnitude = magnitude
+            .saturating_mul(u64::from(base))
+            .saturating_add(u64::from(digit));
+        i += 1;
     }
-    if base == 0 {
-        base = if wide_digit_value(unit(i)) == Some(0) {
-            8
-        } else {
-            10
-        };
-    }
-    let digits: Vec<u32> = s[i.min(s.len())..]
-        .iter()
-        .map_while(|&c| wide_digit_value(c).filter(|&digit| digit < base))
-        .collect();
-    let end = i + digits.len();
-    Some(WideNumber {
+    Some(Number {
         negative,
-        base,
-        digits,
-        end,
+        magnitude,
+        end: if i == digits { 0 } else { i },
     })
 }
 
-/// `_wcstoi64`: the value and the `endptr` offset (`None` leaves `endptr` untouched). Overflow
-/// saturates toward the sign.
-pub fn wcstoi64(s: &[u16], base: i32) -> (i64, Option<usize>) {
-    let Some(number) = scan_wide_number(s, base) else {
-        return (0, None);
-    };
-    let base = i64::from(number.base);
-    let value = number.digits.iter().fold(0i64, |value, &digit| {
-        let digit = i64::from(digit);
-        if number.negative {
-            value
-                .checked_mul(base)
-                .and_then(|value| value.checked_sub(digit))
-                .unwrap_or(i64::MIN)
-        } else {
-            value
-                .checked_mul(base)
-                .and_then(|value| value.checked_add(digit))
-                .unwrap_or(i64::MAX)
-        }
-    });
-    (value, number.end())
+fn scan_wide(s: &[u16], base: i32) -> Option<Number> {
+    scan_number(
+        |i| s.get(i).copied().unwrap_or(0),
+        |unit| crate::crt::wide_is_space(u32::from(unit)) != 0,
+        base,
+    )
 }
 
-/// `_wcstoui64`: the value and the `endptr` offset (`None` leaves `endptr` untouched). The
-/// magnitude saturates at `u64::MAX` before a leading `-` negates it.
-pub fn wcstoui64(s: &[u16], base: i32) -> (u64, Option<usize>) {
-    let Some(number) = scan_wide_number(s, base) else {
-        return (0, None);
-    };
-    let base = u64::from(number.base);
-    let magnitude = number.digits.iter().fold(0u64, |value, &digit| {
-        value
-            .checked_mul(base)
-            .and_then(|value| value.checked_add(u64::from(digit)))
-            .unwrap_or(u64::MAX)
-    });
-    let value = if number.negative {
-        magnitude.wrapping_neg()
-    } else {
-        magnitude
-    };
-    (value, number.end())
+/// Bytes name only ASCII digits: the wide digit blocks start above 0xff.
+fn scan_narrow(s: &[u8], base: i32) -> Option<Number> {
+    scan_number(
+        |i| s.get(i).copied().map_or(0, u16::from),
+        |unit| crate::crt::ascii_is_space(i32::from(unit)),
+        base,
+    )
+}
+
+/// A parsed value and its `endptr` offset; `None` leaves `endptr` untouched.
+type Parsed<T> = (T, Option<usize>);
+
+/// Overflow saturates toward the sign. `long` is 32 bits on Win64.
+fn long(number: Option<Number>) -> Parsed<i32> {
+    number.map_or((0, None), |n| (n.signed(i64::from(i32::MAX)) as i32, Some(n.end)))
+}
+
+/// The magnitude saturates before a leading `-` negates it.
+fn unsigned_long(number: Option<Number>) -> Parsed<u32> {
+    number.map_or((0, None), |n| (n.unsigned(u64::from(u32::MAX)) as u32, Some(n.end)))
+}
+
+/// `strtol`.
+pub fn strtol(s: &[u8], base: i32) -> Parsed<i32> {
+    long(scan_narrow(s, base))
+}
+
+/// `strtoul`.
+pub fn strtoul(s: &[u8], base: i32) -> Parsed<u32> {
+    unsigned_long(scan_narrow(s, base))
+}
+
+/// `wcstol`.
+pub fn wcstol(s: &[u16], base: i32) -> Parsed<i32> {
+    long(scan_wide(s, base))
+}
+
+/// `wcstoul`.
+pub fn wcstoul(s: &[u16], base: i32) -> Parsed<u32> {
+    unsigned_long(scan_wide(s, base))
+}
+
+/// `_wcstoi64`.
+pub fn wcstoi64(s: &[u16], base: i32) -> Parsed<i64> {
+    scan_wide(s, base).map_or((0, None), |n| (n.signed(i64::MAX), Some(n.end)))
+}
+
+/// `_wcstoui64`.
+pub fn wcstoui64(s: &[u16], base: i32) -> Parsed<u64> {
+    scan_wide(s, base).map_or((0, None), |n| (n.unsigned(u64::MAX), Some(n.end)))
 }
 
 #[cfg(test)]
@@ -399,5 +429,61 @@ mod tests {
             (4, Some(3))
         );
         assert_eq!(wcstoi64(&w(&[0x2002, b'4' as u16]), 0), (0, Some(0)));
+    }
+
+    // Wine ntdll `test_wcstol`, verified against native Windows.
+    #[test]
+    fn wcstol_and_wcstoul_match_wine_rows() {
+        #[rustfmt::skip]
+        let rows: &[(Vec<u16>, i32, u32, i32)] = &[
+            (ws("9"), 9, 9, 10),
+            (ws(" "), 0, 0, 0),
+            (ws("-1234"), -1234, -1234i32 as u32, 0),
+            (ws("\t\n\x0b\x0c\r -123"), -123, -123i32 as u32, 0),
+            (ws("\u{a0} +44"), 44, 44, 0),
+            (ws("\u{2002}\u{2003} +55"), 0, 0, 0),
+            (ws("\u{3000} +66"), 0, 0, 0),
+            (w(&[0x3231]), 0, 0, 0),
+            (w(&[0x0bef]), 0, 0, 0),
+            (w(&[0x0e59]), 9, 9, 0),
+            (w(&[0x00b9]), 0, 0, 0),
+            (w(&[0x2d, 0x0e50, 0x78, 0xff19, 0x31]), -0x91, -0x91i32 as u32, 0),
+            (w(&[0x2b, 0x0e50, 0xff17, 0x31]), 0o71, 0o71, 0),
+            (w(&[0xff19, 0x66, 0x0e59, 0xff46]), 0x9f9, 0x9f9, 16),
+            (ws("2147483647"), i32::MAX, 2147483647, 0),
+            (ws("2147483648"), i32::MAX, 2147483648, 0),
+            (ws("4294967295"), i32::MAX, 4294967295, 0),
+            (ws("4294967296"), i32::MAX, u32::MAX, 0),
+            (ws("9223372036854775807"), i32::MAX, u32::MAX, 0),
+            (ws("-2147483647"), -2147483647, -2147483647i32 as u32, 0),
+            (ws("-2147483648"), i32::MIN, i32::MIN as u32, 0),
+            (ws("-4294967295"), i32::MIN, 1, 0),
+            (ws("-4294967296"), i32::MIN, 1, 0),
+            (ws("-9223372036854775807"), i32::MIN, 1, 0),
+        ];
+        for (text, signed, unsigned, base) in rows {
+            let (value, end) = wcstol(text, *base);
+            assert_eq!(value, *signed, "{text:x?}");
+            assert!(value != 0 || end == Some(0), "{text:x?}");
+            assert_eq!(wcstoul(text, *base).0, *unsigned, "{text:x?}");
+        }
+    }
+
+    #[test]
+    fn strtol_reads_one_number_and_says_where_it_ends() {
+        assert_eq!(strtol(b"80:443\0", 10), (80, Some(2)));
+        assert_eq!(strtol(b"abc\0", 10), (0, Some(0)));
+        assert_eq!(strtol(b"  -0x1F,\0", 16), (-31, Some(7)));
+        assert_eq!(strtoul(b"0X1F\0", 0), (31, Some(4)));
+        assert_eq!(strtol(b"010\0", 0), (8, Some(3)));
+        assert_eq!(strtoul(b"zz\0", 36), (1295, Some(2)));
+        assert_eq!(strtol(b"2147483648\0", 10).0, i32::MAX);
+        assert_eq!(strtoul(b"4294967296\0", 10).0, u32::MAX);
+        assert_eq!(strtoul(b"-1\0", 10).0, u32::MAX);
+        assert_eq!(strtol(b"12\0", 1), (0, None));
+        assert_eq!(strtol(b"12\x0034", 10), (12, Some(2)));
+        assert_eq!(strtol(b"12", 10), (12, Some(2)));
+        // 0xa0 is white space in wide text only.
+        assert_eq!(strtol(b"\xa012\0", 10), (0, Some(0)));
     }
 }
