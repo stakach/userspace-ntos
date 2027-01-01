@@ -2332,7 +2332,7 @@ fn registry_key_handles_have_independent_process_local_lifetimes() {
 }
 
 #[test]
-fn handle_flags_are_process_local_and_duplicated() {
+fn handle_flags_are_process_local_and_stay_with_their_handle() {
     let mut pm = ProcessManager::new();
     let first = pm.create_process("first.exe", None, None);
     let second = pm.create_process("second.exe", None, None);
@@ -2359,7 +2359,7 @@ fn handle_flags_are_process_local_and_duplicated() {
 
     let duplicate = pm.duplicate_handle(first, first_handle, second).unwrap();
     assert_eq!(pm.lookup_handle(second, duplicate), Some(target));
-    assert_eq!(pm.handle_flags(second, duplicate), Some(flags));
+    assert_eq!(pm.handle_flags(second, duplicate), Some(HandleFlags::default()));
 }
 
 #[test]

@@ -133,6 +133,7 @@ impl ExecNtHandler {
                             source,
                             target_pid,
                             desired_access,
+                            source.target_flags(nt_ulong_arg(args[5]), options),
                             previous_mode,
                         )
                     })
@@ -186,12 +187,13 @@ impl ExecNtHandler {
         source: nt_process::DuplicateSource,
         target_pid: nt_process::ProcessId,
         desired_access: Option<u32>,
+        target_flags: nt_process::HandleFlags,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<nt_process::Handle, u32> {
         let nt_process::DuplicateSource {
             object,
             granted_access: source_access,
-            flags: source_flags,
+            flags: _,
         } = source;
         let access = self.duplicate_target_access(
             object,
@@ -208,7 +210,7 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
-        if let Err(status) = self.pm.set_handle_flags(target_pid, handle, source_flags) {
+        if let Err(status) = self.pm.set_handle_flags(target_pid, handle, target_flags) {
             if let Ok(object) = self.pm.take_handle(target_pid, handle) {
                 self.release_handle_object(object);
             }
