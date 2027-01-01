@@ -4,7 +4,7 @@
 //! a conversion may be served at all. This type neither reads a clock nor claims a native
 //! effect.
 
-const HUNDRED_NS_PER_SECOND: u128 = 10_000_000;
+const HUNDRED_NS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TscClockError {
@@ -63,8 +63,17 @@ impl CalibratedTscEpoch {
         let cycles = tsc_now
             .checked_sub(self.epoch_tsc)
             .ok_or(TscClockError::CounterRegressed)?;
-        let elapsed = (u128::from(cycles) * HUNDRED_NS_PER_SECOND) / u128::from(self.frequency_hz);
-        let total = u128::from(self.epoch_time_100ns) + elapsed;
-        u64::try_from(total).map_err(|_| TscClockError::TimeOverflow)
+        // The epoch follows the reference closely, so the product nearly always fits one word.
+        let elapsed = match cycles.checked_mul(HUNDRED_NS_PER_SECOND) {
+            Some(scaled) => scaled / self.frequency_hz,
+            None => u64::try_from(
+                u128::from(cycles) * u128::from(HUNDRED_NS_PER_SECOND)
+                    / u128::from(self.frequency_hz),
+            )
+            .map_err(|_| TscClockError::TimeOverflow)?,
+        };
+        self.epoch_time_100ns
+            .checked_add(elapsed)
+            .ok_or(TscClockError::TimeOverflow)
     }
 }

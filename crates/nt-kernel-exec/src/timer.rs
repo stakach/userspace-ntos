@@ -12,6 +12,8 @@ use nt_time::{AdjustableClock, Deadline, TimeSnapshot};
 pub const PIT_INPUT_HZ: u64 = 1_193_182;
 const HUNDRED_NS_PER_SECOND: u64 = 10_000_000;
 const PIT_MAX_TICKS: u64 = 65_536;
+/// A delay that needs every tick of one shot. A longer one needs no more.
+const PIT_LONGEST_DELAY_100NS: u64 = PIT_MAX_TICKS * HUNDRED_NS_PER_SECOND / PIT_INPUT_HZ + 1;
 
 /// A timer owner being available is not proof that a newly published deadline was programmed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,16 +174,9 @@ pub fn pit_oneshot_for_deadline(
     let requested = deadline_100ns
         .saturating_sub(now_100ns)
         .max(minimum_delay_100ns)
-        .max(1);
-    let ticks = div_ceil_u128(
-        requested as u128 * PIT_INPUT_HZ as u128,
-        HUNDRED_NS_PER_SECOND as u128,
-    )
-    .clamp(1, PIT_MAX_TICKS as u128) as u64;
-    let represented_100ns = div_ceil_u128(
-        ticks as u128 * HUNDRED_NS_PER_SECOND as u128,
-        PIT_INPUT_HZ as u128,
-    ) as u64;
+        .clamp(1, PIT_LONGEST_DELAY_100NS);
+    let ticks = (requested * PIT_INPUT_HZ).div_ceil(HUNDRED_NS_PER_SECOND).min(PIT_MAX_TICKS);
+    let represented_100ns = (ticks * HUNDRED_NS_PER_SECOND).div_ceil(PIT_INPUT_HZ);
     let wake_deadline_100ns = now_100ns.saturating_add(represented_100ns);
     PitOneShot {
         reload: if ticks == PIT_MAX_TICKS {
@@ -262,10 +257,6 @@ impl PitOneShotAuthority {
 
 impl Default for PitOneShotAuthority {
     fn default() -> Self { Self::new() }
-}
-
-fn div_ceil_u128(numerator: u128, denominator: u128) -> u128 {
-    numerator / denominator + u128::from(numerator % denominator != 0)
 }
 
 /// A monotonic + system time source (spec §10). Host tests use [`FakeClock`].
@@ -576,6 +567,21 @@ mod tests {
 
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_pit_shot_is_the_exact_quotient_for_every_delay() {
+        let round_up = |n: u128, d: u128| n / d + u128::from(n % d != 0);
+        let near_limit = PIT_LONGEST_DELAY_100NS - 20..PIT_LONGEST_DELAY_100NS + 20;
+        let delays = (1..2_000).chain((2_000..600_000).step_by(37)).chain(near_limit)
+            .chain([u64::MAX / 2, u64::MAX]);
+        for delay in delays {
+            let shot = pit_oneshot_for_deadline(0, delay, 0);
+            let ticks = round_up(u128::from(delay) * u128::from(PIT_INPUT_HZ), 10_000_000).min(65_536);
+            assert_eq!(u128::from(shot.ticks), ticks, "{delay}");
+            let wake = round_up(ticks * 10_000_000, u128::from(PIT_INPUT_HZ));
+            assert_eq!(u128::from(shot.wake_deadline_100ns), wake, "{delay}");
+        }
+    }
 
     #[test]
     fn pit_one_shot_rounds_up_and_honours_the_service_guard() {

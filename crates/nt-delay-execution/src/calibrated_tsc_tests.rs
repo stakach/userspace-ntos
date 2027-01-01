@@ -30,3 +30,14 @@ fn tsc_conversion_refuses_overflow_instead_of_saturating() {
     let wide = CalibratedTscEpoch::admit(true, 1, 0, 0).unwrap();
     assert_eq!(wide.time_100ns(u64::MAX), Err(TscClockError::TimeOverflow));
 }
+
+#[test]
+fn tsc_conversion_is_exact_on_both_sides_of_the_one_word_product() {
+    let frequency = 2_703_000_000u64;
+    let epoch = CalibratedTscEpoch::admit(true, frequency, 0, 7).unwrap();
+    let limit = u64::MAX / 10_000_000;
+    for cycles in [1, limit - 1, limit, limit + 1, limit * 3, u64::MAX / 2] {
+        let exact = u128::from(cycles) * 10_000_000 / u128::from(frequency) + 7;
+        assert_eq!(epoch.time_100ns(cycles), Ok(exact as u64), "{cycles}");
+    }
+}

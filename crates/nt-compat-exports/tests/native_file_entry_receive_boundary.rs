@@ -33,12 +33,13 @@ fn actual_file_receipt_validates_once_and_fences_uncertain_ack(){
     fixture.push_str("\nmod gate {\n");
     fixture.push_str(&GATE[..GATE.find("#[cfg(test)]").unwrap()]);
     fixture.push_str("\n}\n");
-    for name in ["pub const PIT_INPUT_HZ:","const HUNDRED_NS_PER_SECOND:","const PIT_MAX_TICKS:"]{
+    for name in ["pub const PIT_INPUT_HZ:","const HUNDRED_NS_PER_SECOND:","const PIT_MAX_TICKS:",
+        "const PIT_LONGEST_DELAY_100NS:"]{
         fixture.push_str(constant(TIMER,name));fixture.push('\n');
     }
     for name in ["pub struct PitOneShot {","pub fn pit_oneshot_for_deadline(",
         "pub const fn pit_oneshot_covers_deadline(","pub struct PitOneShotAuthority {",
-        "impl PitOneShotAuthority {","fn div_ceil_u128("]{
+        "impl PitOneShotAuthority {"]{
         fixture.push_str(item(TIMER,name));fixture.push('\n');
     }
     fixture.push_str(constant(BADGE,"pub const TIMER_BADGE:"));fixture.push('\n');

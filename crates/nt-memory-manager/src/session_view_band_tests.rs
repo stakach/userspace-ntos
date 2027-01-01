@@ -215,6 +215,40 @@ fn commits_reach_every_admitted_client_and_late_clients_catch_up() {
 }
 
 #[test]
+fn a_client_with_every_page_is_not_looked_up_again_until_it_can_miss_one() {
+    let mut band = band();
+    let view = band.reserve(20 * MIB).unwrap();
+    commit(&mut band, view.base, PAGE_SIZE).unwrap();
+    for pi in [3, 5] {
+        band.admit_client(pi).unwrap();
+        // A walk that began above the page says nothing about the whole band.
+        assert_eq!(band.next_unmapped_for_client(pi, view.base + PAGE_SIZE), None);
+        assert_eq!(band.next_unmapped_for_client(pi, BASE).unwrap().address, view.base);
+        band.record_client_mapping(view.base, pi).unwrap();
+        assert_eq!(band.next_unmapped_for_client(pi, BASE), None);
+    }
+    assert_eq!(band.complete_clients, 1 << 3 | 1 << 5);
+    band.admit_client(3).unwrap();
+    assert_eq!(band.complete_clients, 1 << 3 | 1 << 5);
+
+    // One client's alias goes: only that client is looked up again.
+    band.clear_client_mapping(view.base, 5).unwrap();
+    assert_eq!(band.complete_clients, 1 << 3);
+    assert_eq!(band.next_unmapped_for_client(5, BASE).unwrap().address, view.base);
+
+    // A new page is missing from every client.
+    commit(&mut band, view.base + PAGE_SIZE, PAGE_SIZE).unwrap();
+    assert_eq!(band.next_unmapped_for_client(3, BASE).unwrap().address, view.base + PAGE_SIZE);
+
+    // The next process with a departed client's index starts without pages.
+    band.record_client_mapping(view.base + PAGE_SIZE, 3).unwrap();
+    assert_eq!(band.next_unmapped_for_client(3, BASE), None);
+    band.forget_client(3);
+    band.admit_client(3).unwrap();
+    assert_eq!(band.next_unmapped_for_client(3, BASE).unwrap().address, view.base);
+}
+
+#[test]
 fn a_page_retires_only_after_its_client_aliases_are_removed() {
     let mut band = band();
     let view = band.reserve(64 * 1024).unwrap();

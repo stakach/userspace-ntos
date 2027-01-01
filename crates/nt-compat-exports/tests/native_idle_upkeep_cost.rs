@@ -26,6 +26,15 @@ fn the_backing_census_is_counted_only_after_a_change() {
 }
 
 #[test]
+fn the_process_retirement_census_is_counted_only_after_a_change() {
+    let source = include_str!("../../../components/ntos-executive/src/ps_object_retirement.rs");
+    let print = &source[source.find("fn print_census_changes(").unwrap()..];
+    // The rows are reached for a change only through the accessor that makes the census due.
+    assert!(print.find("take_census_due()").unwrap() < print.find("self.rows.iter()").unwrap());
+    assert!(!source.contains("DerefMut"));
+}
+
+#[test]
 fn a_message_does_not_take_a_census_of_every_thread() {
     assert!(!STATE.contains("wait_parked"), "a stored mask has to be refreshed by every message");
     for census in ["wait_parked_owner_mask", "live_top_badges", "hosted_process_wait_snapshot"] {
