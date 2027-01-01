@@ -101,7 +101,7 @@ pub fn guid_to_string(g: &Guid) -> Vec<u16> {
     out
 }
 
-/// `RtlGUIDFromString`: parse the exact native `{8-4-4-4-12}` syntax.
+/// `RtlGUIDFromString`: parse `{8-4-4-4-12}` at the start of `s`.
 pub fn guid_from_string(s: &[u16]) -> Option<Guid> {
     nt_compat_exports::rtl::guid::guid_from_string(s).map(Guid::from_windows_bytes)
 }
@@ -157,7 +157,7 @@ mod tests {
             "{6ba7b810}",
             "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
             "{6ba7b8109-dad-11d1-80b4-00c04fd430c8}",
-            "{6ba7b810-9dad-11d1-80b4-00c04fd430c8}x",
+            "{6ba7b810-9dad-11d1-80b4-00c04fd430c8x}",
             "{6ba7b810-9dad-11d1-80b4-00c04fd430cg}",
         ] {
             assert!(

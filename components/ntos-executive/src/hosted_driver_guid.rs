@@ -17,12 +17,12 @@ pub(super) extern "win64" fn guid_from_string(source: u64, guid: u64) -> i32 {
             read_unaligned((source + 8) as *const u64),
         )
     };
-    if length != 76 || maximum_length < length || buffer == 0
+    if maximum_length < length || buffer == 0
         || buffer.checked_add(length as u64).is_none()
     {
         return STATUS_INVALID_PARAMETER;
     }
-    let units = unsafe { core::slice::from_raw_parts(buffer as *const u16, 38) };
+    let units = unsafe { core::slice::from_raw_parts(buffer as *const u16, usize::from(length / 2)) };
     let Some(bytes) = nt_compat_exports::rtl::guid::guid_from_string(units) else {
         return STATUS_INVALID_PARAMETER;
     };
