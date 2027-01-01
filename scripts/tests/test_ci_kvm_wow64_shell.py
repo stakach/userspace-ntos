@@ -83,4 +83,4 @@ class Wow64ShellTests(unittest.TestCase):
     def test_the_workflow_offers_the_profile(self):
         workflow = (ROOT / ".github/workflows/native-kvm-smoke.yml").read_text()
         self.assertIn(f"wow64-shell) interact_args=(--interact scripts/{SCRIPT.name})", workflow)
-        self.assertIn("programs, wow64-shell, restart", workflow)
+        self.assertIn("programs, wow64-shell, shell-windows", workflow)
