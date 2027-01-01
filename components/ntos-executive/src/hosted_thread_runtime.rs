@@ -55,8 +55,12 @@ impl HostedThreadRuntimeOwner {
     }
 
     fn construction_is_empty(&self) -> bool {
-        self.suspension.is_empty()
-            && self.physical_placement.as_ref().is_none_or(
+        self.suspension.is_empty() && self.retains_only_suspension()
+    }
+
+    /// Whether the suspension, which ends with the TCB, is all that is left to release.
+    fn retains_only_suspension(&self) -> bool {
+        self.physical_placement.as_ref().is_none_or(
                 nt_user_host::thread_physical_placement::PlacementReadOwner::may_retire,
             )
             && !self.priority_transition_pending.get()
@@ -1226,6 +1230,15 @@ impl HostedThreadRuntimeTable {
             .filter(|&tcb| tcb > 1)
     }
 
+    /// Whether deleting `tcb` lets `release_tid` take the row of `tid` right away.
+    pub(crate) fn may_release_without_tcb(&self, tid: u64, tcb: u64) -> bool {
+        self.entries.iter().filter_map(RuntimeSlot::owner)
+            .find(|entry| tid != 0 && entry.tid == tid)
+            .is_some_and(|entry| entry.tcb == tcb
+                && !entry.suspension.is_pending()
+                && entry.retains_only_suspension())
+    }
+
     pub(crate) fn release_tid(&mut self, tid: u64) -> Option<HostedThreadRuntime> {
         (tid != 0).then_some(())?;
         let slot = self.entries
@@ -1745,6 +1758,10 @@ impl HostedThreadRuntimes {
     pub(crate) fn tcb_for_role(&self, pi: usize, role: HostedThreadRole) -> Option<u64> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).tcb_for_role(pi, role) }
+    }
+
+    pub(crate) fn may_release_without_tcb(&self, tid: u64, tcb: u64) -> bool {
+        unsafe { (&*self.table).may_release_without_tcb(tid, tcb) }
     }
 
     pub(crate) fn release_tid(&mut self, tid: u64) -> Option<HostedThreadRuntime> {

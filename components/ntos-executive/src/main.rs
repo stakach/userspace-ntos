@@ -192,6 +192,7 @@ mod object_wait_reply;
 mod dispatcher_signal;
 mod file_reference_retirement;
 mod hosted_termination;
+mod hosted_thread_dependents;
 mod parked_reply;
 mod root_reply_park;
 mod root_stack_room;
@@ -19540,6 +19541,8 @@ unsafe fn terminate_hosted_thread_mechanism(
         trace_hosted_thread_retire_gate(tid, b"stop-or-cancel", tcb);
         return false;
     }
+    // CmNotifyRunDown. A synchronous request's parked row still needs the thread and comes back.
+    handler.registry_notify_thread_exited(tid);
     crate::service_sec_image::synchronous_file_cancellation::request_thread(handler, tid);
     object_wait_apc::request_thread(handler, tid);
     object_wait_reply::request_thread(handler, tid);
@@ -19550,27 +19553,7 @@ unsafe fn terminate_hosted_thread_mechanism(
     object_wait_reply::redrive(handler);
     pending_file_apc::redrive(handler);
     current_apc::redrive(handler);
-    if (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_runtime_dependency_for_thread(tid)
-        || object_wait_apc::has_thread(tid)
-        || object_wait_reply::has_thread(tid)
-        || pending_file_apc::has_thread(tid)
-        || current_apc::has_thread(tid)
-        || registry_mutation_work::has_thread(tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
-        || section_metadata_work::has_thread(tid)
-        || process_image_snapshot_work::has_thread(tid)
-        || hosted_spawn_uncertainty::has_thread(tid)
-        || section_pagein_work::has_thread(tid)
-        || native_image_pagein_work::has_thread(tid)
-        || vm_lock_pagein_work::has_thread(tid)
-        || vm_copy_work::has_thread(tid)
-        || service_sec_image::section_writeback_work::has_thread(tid)
-        || service_sec_image::section_extend_work::has_thread(tid)
-        || service_sec_image::pagefile_work::has_thread(tid)
-        || service_sec_image::pagefile_create_work::has_thread(tid)
-        || driver_launch::hosted_driver_image_fetch::has_thread(tid)
-    {
+    if hosted_thread_dependents::of_thread(tid) {
         trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
         return false;
     }
@@ -19620,28 +19603,13 @@ unsafe fn terminate_hosted_thread_mechanism(
     }
     if handler.hosted_thread_tcb(tid) != Some(tcb)
         || handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId)
-        || (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_runtime_dependency_for_thread(tid)
-        || object_wait_apc::has_thread(tid)
-        || object_wait_reply::has_thread(tid)
-        || pending_file_apc::has_thread(tid)
-        || current_apc::has_thread(tid)
-        || registry_mutation_work::has_thread(tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
-        || section_metadata_work::has_thread(tid)
-        || process_image_snapshot_work::has_thread(tid)
-        || hosted_spawn_uncertainty::has_thread(tid)
-        || section_pagein_work::has_thread(tid)
-        || native_image_pagein_work::has_thread(tid)
-        || vm_lock_pagein_work::has_thread(tid)
-        || vm_copy_work::has_thread(tid)
-        || service_sec_image::section_writeback_work::has_thread(tid)
-        || service_sec_image::section_extend_work::has_thread(tid)
-        || service_sec_image::pagefile_work::has_thread(tid)
-        || service_sec_image::pagefile_create_work::has_thread(tid)
-        || driver_launch::hosted_driver_image_fetch::has_thread(tid)
+        || hosted_thread_dependents::of_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
+        return false;
+    }
+    if !handler.thread_runtime.may_release_without_tcb(tid, tcb) {
+        trace_hosted_thread_retire_gate(tid, b"runtime-retained", tcb);
         return false;
     }
     // The stop above already acknowledged; no second Suspend after cancellation erased its owner.
@@ -19677,24 +19645,26 @@ unsafe fn terminate_hosted_thread_mechanism(
     print_u64(delete);
     print_str(b"\n");
     if suspend == 0 && delete == 0 {
-        if !crate::thread_suspend::tcb_deleted(handler, tid, tcb) {
-            return false;
-        }
-        let runtime = handler.release_hosted_thread_runtime(tid);
-        if let Some(runtime) = runtime {
-            for request in stack_releases.into_iter().flatten() {
-                if let Err(status) = handler.release_requested_thread_user_stack(runtime, request) {
-                    handler.trace_thread_stack_release_failure(runtime, status, b"release");
-                }
+        // The slot is recycled: a runtime that kept its number would delete it again.
+        assert!(
+            crate::thread_suspend::tcb_deleted(handler, tid, tcb),
+            "a deleted TCB ends its suspension",
+        );
+        let runtime = handler
+            .release_hosted_thread_runtime(tid)
+            .expect("a deleted TCB releases its runtime");
+        for request in stack_releases.into_iter().flatten() {
+            if let Err(status) = handler.release_requested_thread_user_stack(runtime, request) {
+                handler.trace_thread_stack_release_failure(runtime, status, b"release");
             }
-            release_hosted_thread_resources(runtime.resources);
-            handler.release_hosted_thread_commitment(runtime.resources);
-            release_hosted_thread_mechanism_cnodes(runtime);
-            if let Some(holds) = runtime.reservations {
-                let _ = handler.release_pool_usage_slot(runtime.pi, holds.pool_slot);
-                if let Some(slot) = holds.window_slot {
-                    handler.clear_hosted_tp_worker_window_slot(runtime.pi, slot);
-                }
+        }
+        release_hosted_thread_resources(runtime.resources);
+        handler.release_hosted_thread_commitment(runtime.resources);
+        release_hosted_thread_mechanism_cnodes(runtime);
+        if let Some(holds) = runtime.reservations {
+            let _ = handler.release_pool_usage_slot(runtime.pi, holds.pool_slot);
+            if let Some(slot) = holds.window_slot {
+                handler.clear_hosted_tp_worker_window_slot(runtime.pi, slot);
             }
         }
         PM_TERMINATE_THREAD_TCB_RECLAIMED.fetch_add(1, Ordering::Relaxed);
@@ -19748,6 +19718,7 @@ unsafe fn terminate_hosted_process_mechanisms(
         {
             return 0;
         }
+        handler.registry_notify_thread_exited(tid);
     }
     if spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
         process_index as usize, preserve_tid,
@@ -19774,34 +19745,7 @@ unsafe fn terminate_hosted_process_mechanisms(
     object_wait_reply::redrive(handler);
     pending_file_apc::redrive(handler);
     current_apc::redrive(handler);
-    if (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS))
-        .has_runtime_dependency_matching(|waiter| {
-            waiter.pi == u32::from(process_index) && preserve_tid != Some(waiter.tid)
-        })
-        || object_wait_apc::has_process(process_index as usize, preserve_tid)
-        || object_wait_reply::has_process(process_index as usize, preserve_tid)
-        || pending_file_apc::has_process(process_index as usize, preserve_tid)
-        || current_apc::has_process(process_index as usize, preserve_tid)
-        || registry_mutation_work::has_process(process_index as usize, preserve_tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
-            process_index as usize, preserve_tid)
-        || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_process(
-            process_index as usize, preserve_tid)
-        || section_metadata_work::has_process(process_index as usize, preserve_tid)
-        || process_image_snapshot_work::has_process(process_index as usize, preserve_tid)
-        || hosted_spawn_uncertainty::has_process(process_index as usize, preserve_tid)
-        || section_pagein_work::has_process(process_index as usize, preserve_tid)
-        || native_image_pagein_work::has_process(process_index as usize, preserve_tid)
-        || vm_lock_pagein_work::has_process(process_index as usize, preserve_tid)
-        || vm_copy_work::has_process(process_index as usize, preserve_tid)
-        || service_sec_image::section_writeback_work::has_process(process_index as usize, preserve_tid)
-        || service_sec_image::section_extend_work::has_process(process_index as usize, preserve_tid)
-        || service_sec_image::pagefile_work::has_process(process_index as usize, preserve_tid)
-        || service_sec_image::pagefile_create_work::has_process(
-            process_index as usize, preserve_tid)
-        || driver_launch::hosted_driver_image_fetch::has_process(
-            process_index as usize, preserve_tid)
-    {
+    if hosted_thread_dependents::of_process(process_index as usize, preserve_tid) {
         return 0;
     }
     // Cancel the complete process generation first. This drains nested waits in component LIFO

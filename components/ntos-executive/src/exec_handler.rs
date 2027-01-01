@@ -9225,23 +9225,8 @@ impl ExecNtHandler {
         &mut self,
         tid: u64,
     ) -> Option<HostedThreadRuntime> {
-        // CmNotifyRunDown: a thread's posted registry notify requests end with it.
-        unsafe { self.registry_notify_thread_exited(tid) };
-        if unsafe {
-            let waiters = &*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS);
-            // Converted teardown retains references and pool ownership independently. Active
-            // retry/ingress and APC context effects still require the original target thread.
-            waiters.has_runtime_dependency_for_thread(tid) || crate::object_wait_apc::has_thread(tid)
-                || crate::object_wait_reply::has_thread(tid)
-                || crate::pending_file_apc::has_thread(tid)
-                || crate::current_apc::has_thread(tid)
-                || crate::registry_mutation_work::has_thread(tid)
-                || crate::mutable_hive_mutation_work::has_thread(tid)
-                || crate::section_metadata_work::has_thread(tid)
-                || crate::process_image_snapshot_work::has_thread(tid)
-                || crate::hosted_spawn_uncertainty::has_thread(tid)
-        }
-        {
+        // Checked before the TCB goes too: see `hosted_thread_dependents`.
+        if unsafe { crate::hosted_thread_dependents::of_thread(tid) } {
             return None;
         }
         self.thread_runtime.release_tid(tid)

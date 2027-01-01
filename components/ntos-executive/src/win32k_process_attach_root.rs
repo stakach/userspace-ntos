@@ -55,6 +55,7 @@ pub(super) unsafe fn select_effective_client_effect(
         return w32_client_attach_effect(original);
     };
     if record.state.original().owner != Some(original) {
+        trace_selection_failure(b"attach-record", Some(original), 0);
         return WindowSelectionEffect::RefusedNoEffect;
     }
     let current = record.state.current();
@@ -63,7 +64,10 @@ pub(super) unsafe fn select_effective_client_effect(
         None => match select(current) {
             Ok(()) => WindowSelectionEffect::Applied,
             // Process detachment may have removed an earlier alias before returning an error.
-            Err(()) => WindowSelectionEffect::Uncertain,
+            Err(()) => {
+                trace_selection_failure(b"detach-unowned", Some(original), 0);
+                WindowSelectionEffect::Uncertain
+            }
         },
     }
 }
