@@ -43,7 +43,9 @@ enum HostedCompletion {
     ControlSet { lease: SystemHiveKeyLease, physical_path: String, saved: String, retired: Option<String> },
 }
 
-/// What a committed SYSTEM mutation changed, named by the affected key's physical path.
+/// What a committed SYSTEM mutation changed, named by the affected key's physical path. The
+/// queue of changes that wait for the handler also holds a driver's watch of a key from before
+/// the handler, and the close of that key: the watch sees what is committed between the two.
 pub(crate) enum CommittedChange {
     Values,
     Security,
@@ -54,6 +56,13 @@ pub(crate) enum CommittedChange {
     KeyCreated,
     /// `Select` names a new control set: the keys that came and went with it.
     ControlSetSaved { saved: String, retired: Option<String> },
+    Watched {
+        body: (nt_process::ProcessId, u64),
+        filter: u32,
+        watch_tree: bool,
+        watcher: crate::driver_launch::hosted_zw_notify_change_key::DriverKeyWatcher,
+    },
+    WatchedKeyClosed { body: (nt_process::ProcessId, u64) },
 }
 
 fn joined_key(parent: &str, leaf: &str) -> Option<String> {
@@ -120,6 +129,16 @@ unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: &Com
         CommittedChange::KeyRenamed(new) => handler.registry_key_renamed(path, new),
         CommittedChange::KeyRestored => handler.registry_key_restored(path),
         CommittedChange::KeyCreated => handler.registry_subkey_created(path),
+        &CommittedChange::Watched { body, filter, watch_tree, watcher } => {
+            let status = handler.watch_key_for_driver(body, path, filter, watch_tree, watcher);
+            if status & 0x8000_0000 != 0 {
+                print_str(b"[cm-notify] early driver watch lost status=0x");
+                print_hex(status);
+                print_str(b"\n");
+            }
+        }
+        &CommittedChange::WatchedKeyClosed { body: (process, handle) } =>
+            handler.registry_notify_handle_closed(process, handle),
         CommittedChange::ControlSetSaved { saved, retired } => {
             handler.registry_subkey_created(saved);
             handler.registry_key_values_changed(path);
@@ -165,7 +184,47 @@ pub(crate) unsafe fn queue_path_committed_change(path: &str, change: CommittedCh
     }
 }
 
-unsafe fn report_queued_committed(handler: &mut ExecNtHandler) {
+/// Keep a driver's watch of the key at `path` until there is a handler to arm it.
+pub(crate) unsafe fn queue_driver_watch(
+    body: (nt_process::ProcessId, u64),
+    path: &str,
+    filter: u32,
+    watch_tree: bool,
+    watcher: crate::driver_launch::hosted_zw_notify_change_key::DriverKeyWatcher,
+) -> u32 {
+    if filter & !nt_config_notify::REG_LEGAL_CHANGE_FILTER != 0 {
+        return nt_process::STATUS_INVALID_PARAMETER;
+    }
+    let _durable = allocator::enter_durable();
+    let queue = &mut *core::ptr::addr_of_mut!(COMMITTED_CHANGES);
+    let Some(path) = owned_key(path).filter(|_| queue.try_reserve(1).is_ok()) else {
+        return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+    };
+    queue.push((path, CommittedChange::Watched { body, filter, watch_tree, watcher }));
+    COMMITTED_CHANGES_READY.store(true, Ordering::Release);
+    nt_process::STATUS_PENDING
+}
+
+/// A driver closed a key before there is a handler. Only the key of a waiting watch matters.
+pub(crate) unsafe fn queue_watched_key_close(body: (nt_process::ProcessId, u64)) {
+    let queue = &mut *core::ptr::addr_of_mut!(COMMITTED_CHANGES);
+    if !queue.iter().any(|(_, change)| {
+        matches!(change, CommittedChange::Watched { body: watched, .. } if *watched == body)
+    }) {
+        return;
+    }
+    let _durable = allocator::enter_durable();
+    if queue.try_reserve(1).is_ok() {
+        queue.push((String::new(), CommittedChange::WatchedKeyClosed { body }));
+    } else {
+        // A watch must not outlive its key, whose handle value can be used again.
+        queue.retain(|(_, change)| {
+            !matches!(change, CommittedChange::Watched { body: watched, .. } if *watched == body)
+        });
+    }
+}
+
+pub(crate) unsafe fn report_queued_committed(handler: &mut ExecNtHandler) {
     if !COMMITTED_CHANGES_READY.swap(false, Ordering::AcqRel) { return; }
     let queued = {
         let _durable = allocator::enter_durable();
