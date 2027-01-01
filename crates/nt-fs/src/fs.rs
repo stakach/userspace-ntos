@@ -3240,15 +3240,19 @@ impl MemFs {
             return None;
         }
         match index {
-            0 => self.make_directory_entry(0, ".", FileShortName::EMPTY, node),
+            0 => self.make_directory_entry(0, ".", FileShortName::EMPTY, id),
             1 => {
-                let parent = self.node(node.parent).unwrap_or(node);
+                let parent = if self.node(node.parent).is_some() { node.parent } else { id };
                 self.make_directory_entry(1, "..", FileShortName::EMPTY, parent)
             }
             _ => {
                 let child = node.children.get(index - 2)?;
-                let target = self.node(child.node_id)?;
-                self.make_directory_entry(index, &child.created_name, child.short_name, target)
+                self.make_directory_entry(
+                    index,
+                    &child.created_name,
+                    child.short_name,
+                    child.node_id,
+                )
             }
         }
     }
@@ -3258,18 +3262,19 @@ impl MemFs {
         index: usize,
         name: &str,
         short_name: FileShortName,
-        target: &MemFsNode,
+        target: u64,
     ) -> Option<DirectoryEntry> {
-        let size = target.data.len(&self.blobs) as u64;
+        let metadata = self.metadata(target, false)?;
         let mut entry = DirectoryEntry {
             file_index: index as u32,
-            attributes: target.attributes,
-            end_of_file: size,
-            allocation_size: if target.is_dir {
-                0
-            } else {
-                target.allocation_size
-            },
+            creation_time: metadata.creation_time,
+            last_access_time: metadata.last_access_time,
+            last_write_time: metadata.last_write_time,
+            change_time: metadata.change_time,
+            end_of_file: metadata.end_of_file,
+            allocation_size: metadata.allocation_size,
+            attributes: metadata.attributes,
+            file_id: metadata.file_id,
             ..DirectoryEntry::default()
         };
         let mut name_len = 0usize;
