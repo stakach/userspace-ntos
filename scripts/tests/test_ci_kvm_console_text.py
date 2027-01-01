@@ -72,6 +72,15 @@ class ConsoleTextTests(unittest.TestCase):
         text, = visual._console_texts(self.image("console_glass_53136202717/corner.ppm.gz"))
         self.assertTrue(text.endswith("\n\nC:\\Users\\User>md basicproof\n"), text)
 
+    def test_a_character_touching_the_title_bar_does_not_move_the_text(self):
+        # KVM 53138858320: what is left of two underscores in the console's first row.
+        image = self.image("console_glass_53138858320/attrib.ppm.gz")
+        self.assertEqual(visual._consoles_of(image), ((153, 152, 823, 592),))
+        proof = visual.prove_readonly_attribute(image, "basicproof.txt", readonly=False)
+        self.assertTrue(proof.passed, proof.error)
+        self.assertIn("ATTRIB [+R | -R] [+A | -A] [+S | -S] [+H | -H] file ...\n", proof.ocr_text)
+        self.assertNotIn(console_text.UNKNOWN, proof.ocr_text)
+
     def test_a_covered_character_is_unknown(self):
         (left, top), = visual._console_text_origins(*visual.read_ppm(self.image(DIRECTORY)))
         # Something bright in the middle of the first line's "L".

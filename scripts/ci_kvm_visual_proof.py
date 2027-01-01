@@ -503,17 +503,19 @@ def _console_text_origins(width, height, pixels):
 
     origins = []
     stride = 16
+    gap = range(1, CELL_WIDTH + 4)
     for y in range(height - 1):
         run = 0
         for x in range(0, width, stride):
             run = run + 1 if begins(x, y) else 0
             if run < _CONSOLE_SEAM_WIDTH // stride:
                 continue
+            # A character of the first row can touch the title bar and hide the seam there.
             left = right = x - (run - 1) * stride
-            while begins(left - 1, y):
-                left -= 1
-            while begins(right, y):
-                right += 1
+            while step := next((d for d in gap if begins(left - d, y)), 0):
+                left -= step
+            while step := next((d for d in gap if begins(right + d - 1, y)), 0):
+                right += step
             bottom = y + 1 - _CONSOLE_TEXT_ORIGIN[1] + _CONSOLE_SIZE[1]
             # The taskbar's top edge is such a step too, but no console fits below it.
             if right - left <= _CONSOLE_TEXT_WIDTH and bottom <= height:
