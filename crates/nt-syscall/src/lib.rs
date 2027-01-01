@@ -21,6 +21,7 @@ pub mod copy_preflight;
 pub mod input_pagein;
 pub mod status_block_argument;
 pub mod supported_architectures;
+pub mod system_debug_control;
 pub mod system_information;
 
 // NTSTATUS (spec §18)
@@ -280,6 +281,7 @@ pub enum NativeService {
     NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
     NtQueryIntervalProfile,
     NtQueryLicenseValue,
+    NtSystemDebugControl,
     NtApphelpCacheControl,
     NtQuerySystemEnvironmentValue,
     NtSetSystemEnvironmentValue,
@@ -602,6 +604,7 @@ impl NativeService {
             }
             NtQueryIntervalProfile => "NtQueryIntervalProfile",
             NtQueryLicenseValue => "NtQueryLicenseValue",
+            NtSystemDebugControl => "NtSystemDebugControl",
             NtApphelpCacheControl => "NtApphelpCacheControl",
             NtQuerySystemEnvironmentValue => "NtQuerySystemEnvironmentValue",
             NtSetSystemEnvironmentValue => "NtSetSystemEnvironmentValue",
@@ -808,6 +811,7 @@ impl NativeService {
         NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
         NativeService::NtQueryIntervalProfile,
         NativeService::NtQueryLicenseValue,
+        NativeService::NtSystemDebugControl,
         NativeService::NtApphelpCacheControl,
         NativeService::NtQuerySystemEnvironmentValue,
         NativeService::NtSetSystemEnvironmentValue,

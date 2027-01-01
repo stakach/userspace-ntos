@@ -33009,6 +33009,12 @@ impl ExecNtHandler {
             NativeService::NtQueryIntervalProfile => unsafe { self.nt_query_interval_profile(args) },
             NativeService::NtSetIntervalProfile => unsafe { self.nt_set_interval_profile(args) },
             NativeService::NtQueryLicenseValue => unsafe { self.nt_query_license_value(args) },
+            NativeService::NtSystemDebugControl => nt_syscall::system_debug_control::system_debug_control(
+                nt_ulong_arg(args[0]),
+                nt_ulong_arg(args[2]),
+                ctx.previous_mode == nt_syscall::ProcessorMode::KernelMode
+                    || self.current_token_has_privilege(nt_security::SE_DEBUG),
+            ),
             NativeService::NtApphelpCacheControl => unsafe {
                 self.nt_apphelp_cache_control(args, ctx)
             },
