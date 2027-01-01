@@ -17,11 +17,31 @@ pub struct MappingDomain {
 }
 
 /// Cache behavior of a physical resource leaf that the native PageMap ABI can represent.
-/// Write combining is excluded until the kernel exposes a PAT mapping contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingCache {
     WriteBack,
     Uncached,
+    WriteCombining,
+}
+
+impl MappingCache {
+    /// The cache type of a page of device memory. Every mapping of a page must use the same
+    /// type, so the page decides and not the driver that asks for a mapping.
+    ///
+    /// The firmware reports the scanout as pixels: stores to it may be merged. All other device
+    /// memory can hold registers.
+    pub const fn of_device_page(page: u64, scanout: u64, scanout_bytes: u64) -> Self {
+        let (Some(page_end), Some(scanout_end)) =
+            (page.checked_add(0x1000), scanout.checked_add(scanout_bytes))
+        else {
+            return Self::Uncached;
+        };
+        if page >= scanout && page_end <= scanout_end {
+            Self::WriteCombining
+        } else {
+            Self::Uncached
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

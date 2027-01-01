@@ -452,7 +452,9 @@ unsafe fn build(
         };
         let rights = crate::hosted_page_cache::page_map_rights(
             access,
-            nt_pnp_context::resource_mapping::MappingCache::Uncached,
+            crate::hosted_page_cache::device_page_cache(
+                (*row).transaction.plan().identity().physical + index as u64 * 0x1000,
+            ),
         );
         (*row).stage = b"map-frame";
         let error = page_map_r(cap, va, rights, (*row).vspace.cap);

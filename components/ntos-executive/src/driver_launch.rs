@@ -2127,6 +2127,7 @@ pub const FSD_SERVICE_UUID_CREATE_LABEL: u64 = 0x7BC;
 pub const FSD_SERVICE_GOP_QUERY_LABEL: u64 = 0x7BD;
 pub const FSD_SERVICE_MMIO_REQUEST_LABEL: u64 = 0x7F2;
 const MM_NON_CACHED: u32 = nt_hal_abi::MM_NON_CACHED;
+const MM_WRITE_COMBINED: u32 = nt_hal_abi::MM_WRITE_COMBINED;
 pub const FSD_SERVICE_DISPLAY_OWNERSHIP_LABEL: u64 = 0x7BE;
 pub const FSD_SERVICE_PNP_NOTIFICATION_LABEL: u64 = 0x7BF;
 pub const FSD_SERVICE_PROPERTY_WRITE_LABEL: u64 = 0x7C0;
@@ -45548,7 +45549,7 @@ unsafe fn map_hosted_resource_frame_run(
     frame_base: u64,
     pages: u64,
     rights: u64,
-    cache: nt_pnp_context::resource_mapping::MappingCache,
+    memory: hosted_resource_mapping::RunMemory,
 ) -> Result<(), nt_status::NtStatus> {
     hosted_resource_mapping::map_run(
         instance_index,
@@ -45560,7 +45561,7 @@ unsafe fn map_hosted_resource_frame_run(
         frame_base,
         pages,
         rights,
-        cache,
+        memory,
     )
 }
 
@@ -70555,7 +70556,7 @@ pub(crate) fn service_hosted_driver_dma_adapter(
                     window.dma_frame_base,
                     window.dma_pages,
                     RW_NX,
-                    nt_pnp_context::resource_mapping::MappingCache::WriteBack,
+                    hosted_resource_mapping::RunMemory::Ram,
                 )
             } {
                 if unsafe {
@@ -76655,7 +76656,7 @@ pub(crate) unsafe fn grant_hosted_device_resources(
             instance_index, inst, paging_domain, device_id, pnp_context_lease,
             grant.component_va & !0xfff, grant.frame_base, grant.map_pages,
             if grant.writable { RW_NX } else { RO_NX },
-            nt_pnp_context::resource_mapping::MappingCache::Uncached,
+            hosted_resource_mapping::RunMemory::Device,
         ) {
             rollback_staged_hosted_resource_grant(
                 binding,
@@ -76719,7 +76720,7 @@ pub(crate) unsafe fn grant_hosted_device_resources(
             dma_frame_base,
             dma_pages,
             RW_NX,
-            nt_pnp_context::resource_mapping::MappingCache::WriteBack,
+            hosted_resource_mapping::RunMemory::Ram,
         ) {
             rollback_staged_hosted_resource_grant(
                 binding,
@@ -76742,7 +76743,7 @@ pub(crate) unsafe fn grant_hosted_device_resources(
                 dma_frame_base,
                 dma_pages,
                 RW_NX,
-                nt_pnp_context::resource_mapping::MappingCache::WriteBack,
+                hosted_resource_mapping::RunMemory::Ram,
             ) {
                 rollback_staged_hosted_resource_grant(
                     binding,

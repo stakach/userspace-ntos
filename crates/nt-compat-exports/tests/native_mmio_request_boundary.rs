@@ -17,6 +17,7 @@ const FSD_SERVICE_GOP_QUERY_LABEL: u64 = 42;
 const FSD_SHARED_VADDR: u64 = 0;
 const MM_NON_CACHED: u32 = 0;
 const MM_CACHED: u32 = 1;
+const MM_WRITE_COMBINED: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PhysicalOwner {
@@ -189,6 +190,18 @@ fn cached_contiguous_ram_keeps_its_distinct_cache_policy() {
     assert!(root_calls().is_empty());
     hosted_mmio_request::unmap_io_space(CONTIG_VA, LEN);
     assert!(root_calls().is_empty());
+}
+
+/// The type of device memory belongs to its pages, so this request maps them as any other does.
+#[test]
+fn write_combined_requests_reach_device_memory() {
+    for assigned in [true, false] {
+        reset();
+        ASSIGNED_GRANT.with(|grant| grant.set(assigned));
+        assert_eq!(hosted_mmio_request::map_io_space(PHYS, LEN, MM_WRITE_COMBINED), VA);
+        assert_eq!(live_receipts().len(), 1);
+        assert_eq!(hosted_mmio_request::map_io_space(PHYS, LEN, MM_CACHED), 0);
+    }
 }
 
 #[test]

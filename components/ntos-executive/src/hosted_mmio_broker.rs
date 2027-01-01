@@ -90,8 +90,8 @@ pub(super) unsafe fn map_assigned(
     let (owner, state) = pnp_owner(binding).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
     let resource = mapped_memory_resource(state, phys, length)
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
-    // The existing native BAR projection is strong UC. WC requires a proven per-CPU PAT and
-    // retirement of conflicting kernel aliases; WB cannot be returned for this UC projection.
+    // `map_io_space` turns a write-combined request into this one: the cache type of device
+    // memory belongs to its pages (`device_page_cache`). WB cannot be returned for it.
     if cache != nt_hal_abi::MM_NON_CACHED {
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }

@@ -333,7 +333,7 @@ fn video_pool_alias_cannot_take_the_assigned_framebuffer_aperture() {
 }
 
 #[test]
-fn framebuffer_bar_uses_uncached_rights_for_root_and_caller_page_maps() {
+fn every_device_map_takes_the_cache_type_of_the_physical_page() {
     struct RootFramebufferMap {
         call: Option<String>,
         rights: Option<Wiring>,
@@ -366,8 +366,8 @@ fn framebuffer_bar_uses_uncached_rights_for_root_and_caller_page_maps() {
         "the root framebuffer BAR map must acknowledge the native PageMap effect");
     let rights = framebuffer.rights.expect("root framebuffer PageMap rights");
     assert!(rights.calls.iter().any(|call| call.ends_with("page_map_rights"))
-        && rights.paths.iter().any(|path| path == "Uncached"),
-        "root framebuffer BAR must use the shared strong-UC rights policy");
+        && rights.calls.iter().any(|call| call.ends_with("of_device_page")),
+        "the root framebuffer map must take the cache type of each physical page");
 
     struct CallerRights(Option<Wiring>);
     impl<'ast> Visit<'ast> for CallerRights {
@@ -390,6 +390,16 @@ fn framebuffer_bar_uses_uncached_rights_for_root_and_caller_page_maps() {
     caller_rights.visit_item_fn(&build);
     let rights = caller_rights.0.expect("caller framebuffer PageMap rights");
     assert!(rights.calls.iter().any(|call| call.ends_with("page_map_rights"))
-        && rights.paths.iter().any(|path| path == "Uncached"),
-        "caller framebuffer BAR must use the shared strong-UC rights policy");
+        && rights.calls.iter().any(|call| call.ends_with("device_page_cache")),
+        "the caller framebuffer map must take the cache type of each physical page");
+
+    // Two mappings of one page may not disagree, so the other two device maps use the same rule.
+    for (file, name) in [
+        ("hosted_resource_mapping.rs", "map_run"),
+        ("hosted_gop_bar_projection.rs", "map_scanout"),
+    ] {
+        let facts = wiring(&function(&source(file), name));
+        assert!(facts.calls.iter().any(|call| call.ends_with("device_page_cache")),
+            "{file}: {name} must take the cache type of each physical page");
+    }
 }
