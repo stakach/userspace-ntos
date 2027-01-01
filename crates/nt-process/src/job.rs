@@ -825,6 +825,7 @@ impl JobStore {
         &mut self,
         process_id: ProcessId,
         times: ProcessTimes,
+        io: IoCounters,
         exit_status: u32,
     ) -> JobNotifications {
         let Some(id) = self.job_for_process(process_id) else {
@@ -854,6 +855,7 @@ impl JobStore {
             job.accounting.total_terminated_processes =
                 job.accounting.total_terminated_processes.saturating_add(1);
         }
+        job.accounting.io.add(io);
         job.accounting.total_user_time = job
             .accounting
             .total_user_time
@@ -1713,7 +1715,7 @@ mod tests {
         assert_eq!(jobs.assign(first, 40, 3, 0).unwrap().status, 0);
         assert_eq!(jobs.assign(other, 40, 3, 0), Err(STATUS_ACCESS_DENIED));
         assert_eq!(jobs.job_for_process(40), Some(first));
-        let notices = jobs.exit_process(40, zero_times(12, 7), 5);
+        let notices = jobs.exit_process(40, zero_times(12, 7), IoCounters::default(), 5);
         assert_eq!(notices.iter().count(), 0);
         let accounting = jobs.accounting(first).unwrap();
         assert_eq!(accounting.total_processes, 1);
@@ -1723,7 +1725,7 @@ mod tests {
             (12, 7)
         );
         assert!(jobs
-            .exit_process(40, zero_times(99, 99), 0)
+            .exit_process(40, zero_times(99, 99), IoCounters::default(), 0)
             .iter()
             .next()
             .is_none());
@@ -1751,7 +1753,7 @@ mod tests {
         assert_eq!(jobs.job_for_process(8), Some(job));
         assert_eq!(jobs.accounting(job).unwrap().active_processes, 1);
         assert!(jobs
-            .exit_process(8, zero_times(3, 2), STATUS_QUOTA_EXCEEDED)
+            .exit_process(8, zero_times(3, 2), IoCounters::default(), STATUS_QUOTA_EXCEEDED)
             .iter()
             .next()
             .is_none());
@@ -1778,7 +1780,7 @@ mod tests {
             assignment.notification.unwrap().message,
             JOB_OBJECT_MSG_NEW_PROCESS
         );
-        let notices = jobs.exit_process(44, zero_times(0, 0), 0);
+        let notices = jobs.exit_process(44, zero_times(0, 0), IoCounters::default(), 0);
         let messages: Vec<_> = notices.iter().map(|notice| notice.message).collect();
         assert_eq!(
             messages,

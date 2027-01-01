@@ -61,6 +61,8 @@ mod next_object;
 pub use next_object::IterationOrder;
 mod process_timer_resolution;
 mod process_list;
+mod io_accounting;
+pub use io_accounting::IoTransferKind;
 pub use process_list::{ListedHandle, ListedProcess, ListedThread};
 pub use process_timer_resolution::STATUS_TIMER_RESOLUTION_NOT_SET;
 mod process_session;
@@ -705,6 +707,8 @@ pub struct NtProcess {
     break_on_termination: bool,
     /// `EPROCESS.SetTimerResolution`: this process holds a timer-resolution request.
     timer_resolution_requested: bool,
+    /// `EPROCESS.ReadOperationCount` and its companions.
+    io: job::IoCounters,
     /// `EPROCESS.SectionBaseAddress` — the mapped base of the process image. Reported to a
     /// debugger in the `DbgKmCreateProcessApi` message. `0` until the host records it.
     pub image_base: u64,
@@ -851,6 +855,10 @@ impl NtProcess {
     /// `PSF_CREATE_REPORTED_BIT`.
     pub fn create_reported(&self) -> bool {
         self.create_reported
+    }
+    /// `EPROCESS.ReadOperationCount` and its companions.
+    pub fn io(&self) -> job::IoCounters {
+        self.io
     }
     /// `EPROCESS.PriorityClass`.
     pub fn priority_class(&self) -> u8 {
@@ -1244,6 +1252,8 @@ pub struct ProcessManager {
     dbgk: DebugObjectStore,
     /// Ps job objects and their exact process membership, accounting, and limit policy.
     jobs: job::JobStore,
+    /// The I/O of every process, those that have ended too.
+    system_io: job::IoCounters,
     /// Provider callbacks have independent image and EPROCESS lifetime ownership.
     process_exit_notify: process_exit_notify::ProcessExitNotifyLedger,
     /// One-time bootstrap designation with counted process/thread reference ownership.
@@ -1504,6 +1514,7 @@ impl ProcessManager {
                 default_hard_error_processing,
                 break_on_termination: false,
                 timer_resolution_requested: false,
+                io: job::IoCounters::default(),
                 image_base: 0,
                 peb_base_address: 0,
                 affinity_mask,
@@ -3849,7 +3860,8 @@ impl ProcessManager {
             }
         }
         if let Some(times) = self.process_times(pid) {
-            let notifications = self.jobs.exit_process(pid, times, exit_status);
+            let io = self.process(pid).map(NtProcess::io).unwrap_or_default();
+            let notifications = self.jobs.exit_process(pid, times, io, exit_status);
             self.jobs.queue_notifications(notifications);
         }
         if let Some(sid) = section {
@@ -4278,6 +4290,7 @@ impl ProcessManager {
             {
                 continue;
             }
+            accounting.io.add(process.io);
             if let Some(times) = self.process_times(*pid) {
                 accounting.total_user_time =
                     accounting.total_user_time.saturating_add(times.user_time);
@@ -5622,6 +5635,8 @@ mod kernel_object_publication_tests;
 mod idle_process_tests;
 #[cfg(test)]
 mod process_list_tests;
+#[cfg(test)]
+mod io_accounting_tests;
 #[cfg(test)]
 mod kernel_job_body_tests;
 #[cfg(test)]

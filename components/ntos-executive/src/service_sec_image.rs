@@ -20242,6 +20242,7 @@ unsafe fn pending_file_io_redrive_pass(
             }
         }
         crate::pending_file_caller::retire(identity);
+        nt_handler.count_retired_file_io(finished.pi, finished.major, terminal_information);
         if finished.major == nt_io_abi::major::IRP_MJ_WRITE {
             routed_write_coherence::settle_pending(
                 nt_handler, finished.irp_id, terminal_status, terminal_information,
