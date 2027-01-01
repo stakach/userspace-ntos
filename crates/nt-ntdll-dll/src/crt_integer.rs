@@ -54,10 +54,10 @@ secure_conversion!(ui64tow_s, "_ui64tow_s", u64, u16, crt_integer::ui64toa_s);
 ///
 /// # Safety
 /// `endptr` is null or writable; `offset` lies within the parsed string.
-unsafe fn store_end(endptr: *mut *mut u16, s: *const u16, offset: Option<usize>) {
+pub(crate) unsafe fn store_end<T>(endptr: *mut *mut T, s: *const T, offset: Option<usize>) {
     if let (false, Some(offset)) = (endptr.is_null(), offset) {
         // SAFETY: caller contract.
-        unsafe { *endptr = s.add(offset) as *mut u16 };
+        unsafe { *endptr = s.add(offset).cast_mut() };
     }
 }
 

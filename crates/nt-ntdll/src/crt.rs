@@ -345,16 +345,11 @@ pub fn wcsstr(hay: &[u16], needle: &[u16]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
 
-// --- narrow parse (atoi / strtol / strtoul) ---------------------------------------------------
+// --- decimal parse (atoi and relatives) -------------------------------------------------------
 
 /// `atoi`: parse a leading signed decimal.
 pub fn atoi(s: &[u8]) -> i32 {
     nt_ctype::atoi(s.iter().copied())
-}
-
-/// `atol`: parse a leading signed decimal long. Windows `long` is 32-bit; return widened to i64.
-pub fn atol(s: &[u8]) -> i64 {
-    atoi64(s).clamp(i32::MIN as i64, i32::MAX as i64)
 }
 
 /// `_atoi64`: parse a leading signed decimal i64.
@@ -394,20 +389,22 @@ pub fn atoi64(s: &[u8]) -> i64 {
     }
 }
 
+/// The text of a wide decimal number after its white space. A unit that is no byte ends it.
+fn wide_decimal(s: &[u16]) -> impl Iterator<Item = u8> + '_ {
+    s[..wcslen(s)]
+        .iter()
+        .skip_while(|&&unit| wide_is_space(u32::from(unit)) != 0)
+        .map(|&unit| u8::try_from(unit).unwrap_or(0))
+}
+
 /// `_wtoi64`: parse a leading signed decimal i64 from UTF-16 ASCII digits.
 pub fn wtoi64(s: &[u16]) -> i64 {
-    let bytes: Vec<u8> = s[..wcslen(s)].iter().map(|&w| (w & 0xFF) as u8).collect();
-    atoi64(&bytes)
+    atoi64(&wide_decimal(s).collect::<Vec<u8>>())
 }
 
-/// `_wtol`: parse a leading signed decimal long from UTF-16 ASCII digits.
-pub fn wtol(s: &[u16]) -> i64 {
-    wtoi64(s).clamp(i32::MIN as i64, i32::MAX as i64)
-}
-
-/// `strtoul` (the pure core): parse an unsigned integer in `base` (0 auto-detects `0x`/`0`).
-pub fn strtoul(s: &[u8], base: u32) -> u32 {
-    crate::rtl::integer::char_to_integer(&s[..strlen(s)], base).unwrap_or(0)
+/// `_wtoi` and `_wtol`: parse a leading signed decimal from UTF-16 ASCII digits.
+pub fn wtoi(s: &[u16]) -> i32 {
+    nt_ctype::atoi(wide_decimal(s))
 }
 
 fn normalize_radix(radix: i32) -> u32 {
@@ -693,14 +690,16 @@ mod tests {
     #[test]
     fn parse() {
         assert_eq!(atoi(b"  -42abc\0"), -42);
-        assert_eq!(atoi(b"2147483648\0"), i32::MAX); // saturates
-        assert_eq!(atol(b"2147483648\0"), i32::MAX as i64);
+        assert_eq!(atoi(b"2147483648\0"), i32::MIN); // the low 32 bits
         assert_eq!(atoi64(b" -9223372036854775809\0"), i64::MIN);
         assert_eq!(atoi64(b"9223372036854775808\0"), i64::MAX);
-        assert_eq!(strtoul(b"0xFF\0", 0), 255);
-        assert_eq!(strtoul(b"777\0", 8), 0o777);
         assert_eq!(wtoi64(&w("-42")), -42);
-        assert_eq!(wtol(&w("2147483648")), i32::MAX as i64);
+        assert_eq!(wtoi(&w("4294967295")), -1);
+        assert_eq!(wtoi(&w("\t\u{a0}\n 12")), 12);
+        assert_eq!(wtoi(&w("\u{3000} 12")), 0);
+        // U+0131 is not the digit 1.
+        assert_eq!(wtoi(&w("2\u{131}")), 2);
+        assert_eq!(wtoi64(&w("\u{a0}7\u{131}")), 7);
     }
 
     #[test]
