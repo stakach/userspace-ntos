@@ -84,7 +84,7 @@ pub fn ascii_is_csym(c: i32) -> bool {
 }
 
 /// `atoi`: skip white space, take one sign, then decimal digits up to the first other character
-/// (the terminating NUL included). A value outside `int` saturates. Nothing past that first
+/// (the terminating NUL included). Only the low 32 bits of the value are kept. Nothing past that first
 /// other character is taken from `text`.
 pub fn atoi(text: impl IntoIterator<Item = u8>) -> i32 {
     let mut text = text
@@ -98,14 +98,13 @@ pub fn atoi(text: impl IntoIterator<Item = u8>) -> i32 {
         }
         _ => false,
     };
-    let mut value = 0i64;
+    let mut value = 0i32;
     while let Some(digit) = text.next_if(u8::is_ascii_digit) {
         value = value
-            .saturating_mul(10)
-            .saturating_add(i64::from(digit - b'0'));
+            .wrapping_mul(10)
+            .wrapping_add(i32::from(digit - b'0'));
     }
-    let value = if negative { -value } else { value };
-    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    if negative { value.wrapping_neg() } else { value }
 }
 
 #[cfg(test)]
@@ -124,8 +123,14 @@ mod tests {
             (b"", 0),
             (b"abc", 0),
             (b"12\x0034", 12),
-            (b"99999999999999999999999", i32::MAX),
-            (b"-99999999999999999999999", i32::MIN),
+            // Wine ntdll's `str2long` rows.
+            (b"2147483648", i32::MIN),
+            (b"4294967294", -2),
+            (b"4294967295", -1),
+            (b"4294967296", 0),
+            (b"9999999999", 1410065407),
+            (b"-2147483649", i32::MAX),
+            (b"-4294967295", 1),
         ] {
             assert_eq!(atoi(text.iter().copied()), value, "{text:?}");
         }

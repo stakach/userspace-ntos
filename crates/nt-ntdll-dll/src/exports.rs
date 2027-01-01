@@ -8043,9 +8043,7 @@ pub unsafe extern "C" fn wtoi(s: *const u16) -> i32 {
     // SAFETY: caller contract.
     let n = unsafe { wcslen_raw(s) };
     let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    // Fold to ASCII bytes then reuse atoi (values are ASCII digits/sign).
-    let bytes: Vec<u8> = ws.iter().map(|&w| (w & 0xFF) as u8).collect();
-    nt_ntdll::crt::atoi(&bytes)
+    nt_ntdll::crt::wtoi(ws)
 }
 
 /// `atol(const char*) -> long`.
@@ -8053,11 +8051,9 @@ pub unsafe extern "C" fn wtoi(s: *const u16) -> i32 {
 /// # Safety
 /// `s` a NUL-terminated byte string.
 #[export_name = "atol"]
-pub unsafe extern "C" fn atol(s: *const u8) -> i64 {
+pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
     // SAFETY: caller contract.
-    let n = unsafe { strlen_raw(s) };
-    let bytes = unsafe { core::slice::from_raw_parts(s, n) };
-    nt_ntdll::crt::atol(bytes)
+    unsafe { atoi(s) }
 }
 
 /// `_atoi64(const char*) -> i64`.
@@ -8089,11 +8085,9 @@ pub unsafe extern "C" fn wtoi64(s: *const u16) -> i64 {
 /// # Safety
 /// `s` a NUL-terminated UTF-16 string.
 #[export_name = "_wtol"]
-pub unsafe extern "C" fn wtol(s: *const u16) -> i64 {
+pub unsafe extern "C" fn wtol(s: *const u16) -> i32 {
     // SAFETY: caller contract.
-    let n = unsafe { wcslen_raw(s) };
-    let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    nt_ntdll::crt::wtol(ws)
+    unsafe { wtoi(s) }
 }
 
 /// `strtol(const char* s, char** endptr, int base) -> long`.
@@ -8101,16 +8095,13 @@ pub unsafe extern "C" fn wtol(s: *const u16) -> i64 {
 /// # Safety
 /// `s` NUL-terminated; `endptr` null or writable.
 #[export_name = "strtol"]
-pub unsafe extern "C" fn strtol(s: *const u8, endptr: *mut *mut u8, base: i32) -> i64 {
+pub unsafe extern "C" fn strtol(s: *const u8, endptr: *mut *mut u8, base: i32) -> i32 {
     // SAFETY: caller contract.
-    let n = unsafe { strlen_raw(s) };
-    let bytes = unsafe { core::slice::from_raw_parts(s, n) };
-    let v = nt_ntdll::crt::strtoul(bytes, base as u32) as i64;
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract; consume the whole numeric run conservatively.
-        unsafe { *endptr = s.add(n) as *mut u8 };
-    }
-    v
+    let text = unsafe { core::slice::from_raw_parts(s, strlen_raw(s)) };
+    let (value, end) = nt_ntdll::crt_integer::strtol(text, base);
+    // SAFETY: `end` indexes `text`.
+    unsafe { crate::crt_integer::store_end(endptr, s, end) };
+    value
 }
 
 /// `strtoul(const char* s, char** endptr, int base) -> unsigned long`.
@@ -8118,16 +8109,13 @@ pub unsafe extern "C" fn strtol(s: *const u8, endptr: *mut *mut u8, base: i32) -
 /// # Safety
 /// `s` NUL-terminated; `endptr` null or writable.
 #[export_name = "strtoul"]
-pub unsafe extern "C" fn strtoul(s: *const u8, endptr: *mut *mut u8, base: i32) -> u64 {
+pub unsafe extern "C" fn strtoul(s: *const u8, endptr: *mut *mut u8, base: i32) -> u32 {
     // SAFETY: caller contract.
-    let n = unsafe { strlen_raw(s) };
-    let bytes = unsafe { core::slice::from_raw_parts(s, n) };
-    let v = nt_ntdll::crt::strtoul(bytes, base as u32) as u64;
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract.
-        unsafe { *endptr = s.add(n) as *mut u8 };
-    }
-    v
+    let text = unsafe { core::slice::from_raw_parts(s, strlen_raw(s)) };
+    let (value, end) = nt_ntdll::crt_integer::strtoul(text, base);
+    // SAFETY: `end` indexes `text`.
+    unsafe { crate::crt_integer::store_end(endptr, s, end) };
+    value
 }
 
 /// `wcstol(const wchar_t* s, wchar_t** endptr, int base) -> long`.
@@ -8135,17 +8123,13 @@ pub unsafe extern "C" fn strtoul(s: *const u8, endptr: *mut *mut u8, base: i32) 
 /// # Safety
 /// `s` NUL-terminated; `endptr` null or writable.
 #[export_name = "wcstol"]
-pub unsafe extern "C" fn wcstol(s: *const u16, endptr: *mut *mut u16, base: i32) -> i64 {
+pub unsafe extern "C" fn wcstol(s: *const u16, endptr: *mut *mut u16, base: i32) -> i32 {
     // SAFETY: caller contract.
-    let n = unsafe { wcslen_raw(s) };
-    let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    let bytes: Vec<u8> = ws.iter().map(|&w| (w & 0xFF) as u8).collect();
-    let v = nt_ntdll::crt::strtoul(&bytes, base as u32) as i64;
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract.
-        unsafe { *endptr = s.add(n) as *mut u16 };
-    }
-    v
+    let text = unsafe { core::slice::from_raw_parts(s, wcslen_raw(s)) };
+    let (value, end) = nt_ntdll::crt_integer::wcstol(text, base);
+    // SAFETY: `end` indexes `text`.
+    unsafe { crate::crt_integer::store_end(endptr, s, end) };
+    value
 }
 
 /// `wcstoul(const wchar_t* s, wchar_t** endptr, int base) -> unsigned long`.
@@ -8153,17 +8137,13 @@ pub unsafe extern "C" fn wcstol(s: *const u16, endptr: *mut *mut u16, base: i32)
 /// # Safety
 /// `s` NUL-terminated; `endptr` null or writable.
 #[export_name = "wcstoul"]
-pub unsafe extern "C" fn wcstoul(s: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
+pub unsafe extern "C" fn wcstoul(s: *const u16, endptr: *mut *mut u16, base: i32) -> u32 {
     // SAFETY: caller contract.
-    let n = unsafe { wcslen_raw(s) };
-    let ws = unsafe { core::slice::from_raw_parts(s, n) };
-    let bytes: Vec<u8> = ws.iter().map(|&w| (w & 0xFF) as u8).collect();
-    let v = nt_ntdll::crt::strtoul(&bytes, base as u32) as u64;
-    if !endptr.is_null() {
-        // SAFETY: endptr writable per the contract.
-        unsafe { *endptr = s.add(n) as *mut u16 };
-    }
-    v
+    let text = unsafe { core::slice::from_raw_parts(s, wcslen_raw(s)) };
+    let (value, end) = nt_ntdll::crt_integer::wcstoul(text, base);
+    // SAFETY: `end` indexes `text`.
+    unsafe { crate::crt_integer::store_end(endptr, s, end) };
+    value
 }
 
 unsafe fn write_narrow_ascii(buf: *mut u8, bytes: &[u8]) -> *mut u8 {
@@ -21822,6 +21802,33 @@ pub unsafe extern "system" fn rtl_get_nt_product_type(product_type: *mut u32) ->
     1
 }
 
+/// The version the kernel published in this process's PEB.
+pub(crate) unsafe fn peb_version() -> nt_ntdll::rtl::version::PebVersion {
+    // SAFETY: the PEB is mapped for the life of the process.
+    unsafe {
+        let peb = current_peb() as *const u8;
+        nt_ntdll::rtl::version::PebVersion {
+            major: core::ptr::read_unaligned(peb.add(0x118) as *const u32),
+            minor: core::ptr::read_unaligned(peb.add(0x11c) as *const u32),
+            build: core::ptr::read_unaligned(peb.add(0x120) as *const u16),
+            csd_version: core::ptr::read_unaligned(peb.add(0x122) as *const u16),
+            platform: core::ptr::read_unaligned(peb.add(0x124) as *const u32),
+        }
+    }
+}
+
+/// `NtProductType` and `SuiteMask` of KUSER_SHARED_DATA.
+unsafe fn product_and_suite() -> (u32, u32) {
+    let kuser = KUSER_SHARED_DATA_VA as *const u8;
+    // SAFETY: the kernel maps the page in every process.
+    unsafe {
+        (
+            core::ptr::read_unaligned(kuser.add(0x264) as *const u32),
+            core::ptr::read_unaligned(kuser.add(0x2d0) as *const u32),
+        )
+    }
+}
+
 /// `RtlGetVersion(PRTL_OSVERSIONINFOW VersionInformation) -> NTSTATUS`: the version the kernel
 /// published in the PEB. OSVERSIONINFOW: dwOSVersionInfoSize@0, dwMajorVersion@4,
 /// dwMinorVersion@8, dwBuildNumber@0xC, dwPlatformId@0x10, szCSDVersion[128]@0x14.
@@ -21840,23 +21847,16 @@ pub unsafe extern "system" fn rtl_get_version(vi: *mut c_void) -> NtStatus {
         let Some(extended) = nt_ntdll::rtl::version::version_info_kind(size) else {
             return STATUS_INVALID_PARAMETER;
         };
-        let peb = current_peb() as *const u8;
-        let version = nt_ntdll::rtl::version::PebVersion {
-            major: core::ptr::read_unaligned(peb.add(0x118) as *const u32),
-            minor: core::ptr::read_unaligned(peb.add(0x11c) as *const u32),
-            build: core::ptr::read_unaligned(peb.add(0x120) as *const u16),
-            csd_version: core::ptr::read_unaligned(peb.add(0x122) as *const u16),
-            platform: core::ptr::read_unaligned(peb.add(0x124) as *const u32),
-        };
-        let csd = core::ptr::read_unaligned(peb.add(0x2e8) as *const nt_ntdll_layout::UnicodeString);
+        let version = peb_version();
+        let csd = core::ptr::read_unaligned(
+            (current_peb() as *const u8).add(0x2e8) as *const nt_ntdll_layout::UnicodeString
+        );
         let csd_units = if csd.length != 0 && csd.buffer != 0 {
             core::slice::from_raw_parts(csd.buffer as *const u16, csd.length as usize / 2)
         } else {
             &[][..]
         };
-        let kuser = KUSER_SHARED_DATA_VA as *const u8;
-        let product_type = core::ptr::read_unaligned(kuser.add(0x264) as *const u32);
-        let suite_mask = core::ptr::read_unaligned(kuser.add(0x2d0) as *const u32);
+        let (product_type, suite_mask) = product_and_suite();
         let out = core::slice::from_raw_parts_mut(vi as *mut u8, if extended { 0x11c } else { 0x114 });
         nt_ntdll::rtl::version::fill_version_info(out, version, csd_units, product_type, suite_mask);
     }
@@ -21986,15 +21986,10 @@ pub unsafe extern "system" fn rtl_verify_version_info(
             product_type: *((vi as *const u8).add(0x11A)),
         }
     };
-    let have = rtl::status::OsVersionInfoEx {
-        major: 5,
-        minor: 2,
-        build: 3790,
-        platform_id: 2,
-        service_pack_major: 0,
-        service_pack_minor: 0,
-        suite_mask: 0,
-        product_type: 1,
+    // SAFETY: both live as long as the process.
+    let have = unsafe {
+        let (product_type, suite_mask) = product_and_suite();
+        peb_version().verifiable(product_type, suite_mask)
     };
     rtl::status::verify_version_info(&have, &want, type_mask, condition_mask)
 }
