@@ -45,6 +45,8 @@ ATTRIB_RETURNED = re.compile(
     r"(?im)^" + OCR_PUNCT_PREFIX + r"(?P<directory>[a-z]:\\[^\r\n>]*)>,?[ \t]*$"
 )
 NEXT_PROMPT = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>")
+NOTEPAD_STATUS = re.compile(
+    r"(?i)\bline\s+\d+,\s*column\s+\d+\s+windows\s*\(CR\s*\+\s*LF\)\s*UTF-8\b")
 READY_TITLE = re.compile(r"(?im)^[^\w\r\n]{0,3}Command Prompt[ \t]*$")
 # OCR may split a word between any two letters of the console's font.
 READY_BANNER = re.compile(r"(?im)\b" + r"[ \t]*".join(("L", "i", "b", "e", "r", "N", "T", r"\[", "V",
@@ -254,17 +256,14 @@ def contains_run_dialog(text):
 
 
 def contains_new_notepad(text):
-    """Require a Notepad window: its title without a file, or both its menu and its status bar.
+    """Require a Notepad window: its title without a file, or its whole status bar.
 
     Text recognition can lose or misread a letter or two of the title. Through glass it can lose
-    all of it, but reads the menu and the status bar, which are opaque.
+    the title and the menu, but reads the status bar, which is opaque and like no other program's.
     """
     titled = any(SequenceMatcher(None, word.lower(), "untitled").ratio() > 0.85
                  for word in re.findall(r"(?i)(\w+)\s*\W\s*notepad\b", text))
-    menu = re.search(r"(?i)\bedit\s+format\s+view\b", text)
-    return titled or (menu is not None and
-                      re.search(r"(?i)\bline\s+\d+,\s*column\s+\d+\b", text[menu.end():])
-                      is not None)
+    return titled or NOTEPAD_STATUS.search(text) is not None
 
 
 def contains_notepad_text(text, line):

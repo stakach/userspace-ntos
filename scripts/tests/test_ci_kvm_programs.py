@@ -77,11 +77,12 @@ class ProgramsTests(unittest.TestCase):
             self.assertFalse(contains_new_notepad(f"{name} - Notepad"), name)
         self.assertFalse(contains_new_notepad("Open: notepad"))
         self.assertFalse(contains_new_notepad("Entitled notes - Notepad"))
-        # KVM 53136199214 lost the title through glass in all 23 readings.
-        menu, status = "File\n\nEdit Format View\n\n", "Line 1, column 1\n\nWindows (CR +LF) UTF-8\n"
-        self.assertTrue(contains_new_notepad(menu + status))
-        self.assertFalse(contains_new_notepad(menu))
-        self.assertFalse(contains_new_notepad(status))
+        # KVM 53136199214 lost the title through glass in every reading, 53136573078 the menu too.
+        for status in ("Line 1, column 1\n\nWindows (CR+LF) UTF-8\n",
+                       "Line 1, column 1\n\nWindows (CR +LF) UTF-8\n"):
+            self.assertTrue(contains_new_notepad(status), status)
+        for part in ("File\n\nEdit Format View Help\n", "Line 1, column 1\n", "Windows (CR+LF) UTF-8\n"):
+            self.assertFalse(contains_new_notepad(part), part)
 
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
