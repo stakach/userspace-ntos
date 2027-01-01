@@ -446,6 +446,7 @@ jobs:
             python3 scripts/ci_kvm_cpu_profile.py sample "$CPU_PROFILE_SOCKET" native-kvm-cpu-profile.txt \
               native-kvm-cpu-profile-executive.nm "$RUNNER_TEMP/executive.asm" &
             trap "kill $!" EXIT
+            sudo bash scripts/ci_kvm_exits.sh > native-kvm-exits.txt 2>&1 &
           fi
           probe_args=()
           if [ -n "$REQUIRE_PASSIVE_WORKER_PROBE" ]; then probe_args+=(--require-passive); fi
@@ -716,6 +717,7 @@ jobs:
             native-kvm-cpu-samples-boot1.jsonl
             native-kvm-cpu-profile.txt
             native-kvm-cpu-profile-report.txt
+            native-kvm-exits.txt
             native-kvm-cpu-profile-kernel.nm
             native-kvm-cpu-profile-executive.nm
             native-kvm-blockstats.jsonl
