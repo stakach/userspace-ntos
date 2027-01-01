@@ -26801,6 +26801,7 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQueryIntervalProfile, 0x470),
             (NativeService::NtQueryLicenseValue, 0x471),
             (NativeService::NtApphelpCacheControl, 19),
+            (NativeService::NtSystemDebugControl, 0x4a5),
             (NativeService::NtQuerySystemEnvironmentValue, 0x476),
             (NativeService::NtSetSystemEnvironmentValue, 0x49f),
             (NativeService::NtSetLdtEntries, 0x49c),
