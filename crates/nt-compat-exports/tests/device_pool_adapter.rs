@@ -18,6 +18,8 @@ const FSD_POOL_VADDR: u64 = 0x400000;
 const FSD_POOL_FRAMES: u64 = 2;
 const POOL_DATA_OFF: u64 = 0x1000;
 const PAYLOAD: u64 = POOL_DATA_OFF + 16;
+/// Allocations a fixture pool has made; more than any generation a fixture uses.
+const MADE: u64 = 1000;
 const ADDRESS: u64 = FSD_POOL_VADDR + PAYLOAD;
 const CAPACITY: u64 = 0x200;
 const HOSTED_DMA_ADAPTER_SIZE: u64 = 0x40;
@@ -306,6 +308,15 @@ unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
     None
 }
 
+unsafe fn hosted_instance_pool_allocation_is_retired_unlocked(
+    inst: DriverInstance, address: u64, generation: u64,
+) -> bool {
+    let free = hosted_instance_pool_allocation_is_free_unlocked(inst, address);
+    let header = (inst.exec_pool_va + (address - FSD_POOL_VADDR) - 8) as *const u64;
+    (1..=MADE).contains(&generation)
+        && (free == Some(true) || free == Some(false) && read_volatile(header) != generation)
+}
+
 unsafe fn hosted_pool_allocation_exec_range(exec: u64, address: u64) -> Option<(u64, u64)> {
     assert_pool_locked(exec);
     let found = nt_io_manager::hosted_pool_range::walk_hosted_pool_allocation(
@@ -332,6 +343,7 @@ impl Pool {
         bytes[0] = PAYLOAD + CAPACITY;
         bytes[(POOL_DATA_OFF / 8) as usize] = CAPACITY;
         bytes[(POOL_DATA_OFF / 8 + 1) as usize] = generation;
+        bytes[(nt_io_manager::hosted_pool_arena::GENERATION_OFFSET / 8) as usize] = MADE;
         let inst = DriverInstance {
             used: true,
             exec_pool_va: bytes.as_mut_ptr() as u64,
@@ -342,6 +354,10 @@ impl Pool {
     unsafe fn set_generation(&self, generation: u64) {
         let _lock = hosted_instance_pool_lock(self.inst.exec_pool_va).unwrap();
         write_volatile((self.inst.exec_pool_va + PAYLOAD - 8) as *mut u64, generation);
+    }
+    unsafe fn free_storage(&self) -> bool {
+        let _lock = hosted_instance_pool_lock(self.inst.exec_pool_va).unwrap();
+        hosted_instance_pool_free_unlocked(self.inst, ADDRESS)
     }
     /// Mock the native allocator's exact free-list effect, not its authority policy.
     unsafe fn free_locked(&self, acknowledged: bool) -> bool {
@@ -937,10 +953,31 @@ fn actual_file_broker_frees_constructor_name_after_driver_replaces_field() {
         assert_eq!(native::file_storage_retirement_disposition(pool.inst, 41, ADDRESS, 17), Ok(3));
         assert_eq!(native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 18),
             Err(nt_status::NtStatus::INVALID_HANDLE));
-        native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17).unwrap();
-        native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17).unwrap();
         assert_eq!(native::acknowledge_file_storage_retirement(pool.inst, 42, ADDRESS, 17),
-            Err(nt_status::NtStatus::INVALID_HANDLE));
+            Err(nt_status::NtStatus::INVALID_HANDLE), "another File's storage");
+        native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17).unwrap();
+        // The component may not have seen the reply, and asks again.
+        native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17).unwrap();
+        assert_eq!(native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, MADE + 1),
+            Err(nt_status::NtStatus::INVALID_HANDLE), "storage that never existed");
+        STOPPED_HOLDER.with(|stopped| stopped.set(true));
+        assert_eq!(native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17),
+            Err(nt_status::NtStatus::DEVICE_BUSY));
+        STOPPED_HOLDER.with(|stopped| stopped.set(false));
+        {
+            // The address now has the storage of another File.
+            let _lock = hosted_instance_pool_lock(exec).unwrap();
+            let head = (exec + 8) as *mut u64;
+            assert_eq!(read_volatile(head), ADDRESS);
+            write_volatile(head, name_a);
+            write_volatile((exec + PAYLOAD - 8) as *mut u64, 20);
+        }
+        native::protect_file_storage(pool.inst, 43, ADDRESS).unwrap();
+        native::acknowledge_file_storage_retirement(pool.inst, 41, ADDRESS, 17).unwrap();
+        assert_eq!(native::acknowledge_file_storage_retirement(pool.inst, 43, ADDRESS, 20),
+            Err(nt_status::NtStatus::INVALID_HANDLE), "still in use");
+        assert!(native::cancel_unpublished_file_capture(pool.inst, 43, ADDRESS));
+        assert!(pool.free_storage());
         let _lock = hosted_instance_pool_lock(exec).unwrap();
         assert_eq!(hosted_instance_pool_allocation_is_free_unlocked(pool.inst, name_a), Some(true));
         assert_eq!(hosted_instance_pool_allocation_is_free_unlocked(pool.inst, ADDRESS), Some(true));
@@ -1089,7 +1126,7 @@ fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_ow
         assert_eq!(free_state(&pool, replacement), Some(true));
         assert_eq!(free_state(&pool, owner.file), Some(true));
         assert_eq!(free_state(&pool, owner.name), Some(true));
-        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        native::require_no_file_storage(pool.inst).unwrap();
     }
 }
 
@@ -1131,7 +1168,7 @@ fn create_name_replacement_is_retained_across_old_free_refusal() {
         assert_eq!(free_state(&pool, owner.name), Some(true));
         assert_eq!(free_state(&pool, replacement), Some(true));
         assert_eq!(free_state(&pool, owner.file), Some(true));
-        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        native::require_no_file_storage(pool.inst).unwrap();
     }
 }
 
@@ -1173,7 +1210,7 @@ fn create_name_reconciliation_rejects_malformed_or_foreign_replacement() {
         assert_eq!(free_state(&pool, owner.name), Some(true));
         assert_eq!(free_state(&pool, owner.file), Some(true));
         assert_eq!(free_state(&pool, replacement), Some(true));
-        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        native::require_no_file_storage(pool.inst).unwrap();
     }
 }
 
@@ -1193,7 +1230,7 @@ fn failed_create_retires_original_name_without_replacement() {
         assert_eq!(free_state(&pool, owner.name), Some(true));
         assert_eq!(free_state(&pool, owner.file), Some(true));
         assert_eq!(free_state(&pool, replacement), Some(false));
-        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        native::require_no_file_storage(pool.inst).unwrap();
     }
 }
 
@@ -1254,16 +1291,6 @@ fn scoped_create_name_free_controls_keep_other_owners_fenced() {
         }
         finish_legacy_fixture(&pool, owner);
     }
-}
-
-#[test]
-fn file_ack_tombstone_uses_durable_storage_before_reserve() {
-    let source = include_str!("../../../components/ntos-executive/src/hosted_device_allocations.rs");
-    let acknowledge = source.split("pub(super) fn acknowledge_file_storage_retirement(")
-        .nth(1).unwrap().split("pub(super) fn drain_file_storage_acknowledgements").next().unwrap();
-    let durable = acknowledge.find("crate::allocator::enter_durable()").unwrap();
-    let reserve = acknowledge.find("file_acks().try_reserve(1)").unwrap();
-    assert!(durable < reserve, "a retained ACK vector must outlive transient request storage");
 }
 
 #[test]
@@ -1854,7 +1881,7 @@ fn reparse_requires_bound_file_and_adopted_name_generations() {
         }
         finish_legacy_fixture(&pool, owner);
         assert!(inspect(owner.binding).is_err());
-        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        native::require_no_file_storage(pool.inst).unwrap();
     }
 }
 

@@ -152,7 +152,7 @@ mod hosted_device_allocations {
     pub fn drain_dma_adapter_tombstones(_: DriverInstance) -> ResultNt { Ok(()) }
     pub fn drain_dma_private_tombstones(_: DriverInstance) -> ResultNt { Ok(()) }
     pub fn drain_interrupt_projection_tombstones(_: DriverInstance) -> ResultNt { Ok(()) }
-    pub fn drain_file_storage_acknowledgements(_: DriverInstance) -> ResultNt { Ok(()) }
+    pub fn require_no_file_storage(_: DriverInstance) -> ResultNt { Ok(()) }
 }
 mod hosted_source_irp_ledger { pub fn drain_caller_terminal_acks(_: usize) -> super::ResultNt { Ok(()) } }
 mod hosted_driver_process_notify { pub fn retire_instance_images(_: usize) -> Result<(), u32> { Ok(()) } }
