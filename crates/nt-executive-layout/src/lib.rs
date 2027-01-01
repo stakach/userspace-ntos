@@ -397,7 +397,7 @@ pub mod client {
         Region::spanning(
             "system placements",
             root::FIXED_LOW.base,
-            component::SECTION_VIEWS.end(),
+            component::SHARED_BAND_END,
         ),
         root::DMA_GRAPH_SLOTS,
     ];
@@ -436,9 +436,12 @@ pub mod component {
         HEAP_BASE,
         COMPONENT_HEAP_MAX_FRAMES * PAGE,
     );
-    /// Provider views of section objects.
+    /// Where the addresses begin that a process gets when it names none. Below, driver mappings
+    /// and client mappings are mixed.
+    pub const SHARED_BAND_END: u64 = 0x0000_0100_3000_0000;
+    /// Provider views of section objects, above the user addresses like NT's session views.
     pub const SECTION_VIEWS: Region =
-        Region::spanning("provider section views", HEAP.end(), 0x0000_0100_3000_0000);
+        Region::new("provider section views", 0x0000_0900_0000_0000, 64 * GIB);
     /// Pages of callers that the driver host has locked, above every address a caller can have.
     pub const LOCKED_PAGES: Region =
         Region::new("locked caller pages", root::PS_OBJECTS.end(), GIB);
@@ -468,11 +471,13 @@ pub mod component {
 
     /// The band in which driver mappings and client mappings are mixed.
     pub const fn in_shared_band(address: u64) -> bool {
-        address >= root::FIXED_LOW.base && address < SECTION_VIEWS.end()
+        address >= root::FIXED_LOW.base && address < SHARED_BAND_END
     }
 
     const _: () = assert!(is_ascending(REGIONS));
     const _: () = assert!(client::WORKER_LANES.end() <= client::ENVIRONMENT.base);
     const _: () = assert!(RESOURCE_WINDOWS.base.is_multiple_of(TABLE_SPAN));
+    const _: () = assert!(HEAP.end() <= SHARED_BAND_END);
+    const _: () = assert!(USER_ADDRESS_LIMIT <= SECTION_VIEWS.base);
     const _: () = assert!(SECTION_VIEWS.base.is_multiple_of(TABLE_SPAN));
 }

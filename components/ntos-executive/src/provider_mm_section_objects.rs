@@ -496,6 +496,10 @@ pub(crate) unsafe fn map_prepared_tables(
 ) -> Result<(), u32> {
     let (row, mapping) = prepared_mapping(prepared)?;
     for index in 0..(*mapping).tables.len() {
+        let table = prepared.base + index as u64 * TABLE_SIZE;
+        if !crate::win32k_glue::ensure_w32_upper_paging(table, (*row).vspace.slot) {
+            return Err(NO_MEMORY);
+        }
         let Some(slot) = try_alloc_slot() else { return Err(NO_MEMORY); };
         (&mut (*mapping).tables)[index].slot = slot;
         (*mapping).uncertain = true;
@@ -505,8 +509,7 @@ pub(crate) unsafe fn map_prepared_tables(
         (&mut (*mapping).tables)[index].created = true;
         (*mapping).uncertain = false;
         (*mapping).uncertain = true;
-        if paging_struct_map_r(slot, LBL_X86_PAGE_TABLE_MAP,
-            prepared.base + index as u64 * TABLE_SIZE, (*row).vspace.slot) != 0 {
+        if paging_struct_map_r(slot, LBL_X86_PAGE_TABLE_MAP, table, (*row).vspace.slot) != 0 {
             return refused(mapping, FAILED);
         }
         (&mut (*mapping).tables)[index].mapped = true;

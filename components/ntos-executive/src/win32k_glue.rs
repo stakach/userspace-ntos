@@ -7272,7 +7272,20 @@ unsafe fn ensure_w32_paging_level(
 /// win32k-OWN demand-mapped regions (the demand-mapped pool at 0x0A00, whose 2 MiB PTs don't exist
 /// yet). Returns false when a required paging-structure map really failed.
 pub(crate) unsafe fn ensure_w32_client_paging(page: u64, w_pml4: u64) -> bool {
-    let (k_pdpt, k_pd, k_pt) = w32_client_paging_keys(page);
+    let (_, _, k_pt) = w32_client_paging_keys(page);
+    ensure_w32_upper_paging(page, w_pml4) && ensure_w32_paging_level(
+        k_pt,
+        OBJ_X86_PAGE_TABLE,
+        LBL_X86_PAGE_TABLE_MAP,
+        page,
+        w_pml4,
+        b"pt",
+    )
+}
+
+/// The levels above the page table, for a page whose table belongs to its own mapping.
+pub(crate) unsafe fn ensure_w32_upper_paging(page: u64, w_pml4: u64) -> bool {
+    let (k_pdpt, k_pd, _) = w32_client_paging_keys(page);
     if !ensure_w32_paging_level(
         k_pdpt,
         OBJ_X86_PDPT,
@@ -7283,23 +7296,13 @@ pub(crate) unsafe fn ensure_w32_client_paging(page: u64, w_pml4: u64) -> bool {
     ) {
         return false;
     }
-    if !ensure_w32_paging_level(
+    ensure_w32_paging_level(
         k_pd,
         OBJ_X86_PAGE_DIRECTORY,
         LBL_X86_PAGE_DIRECTORY_MAP,
         page,
         w_pml4,
         b"pd",
-    ) {
-        return false;
-    }
-    ensure_w32_paging_level(
-        k_pt,
-        OBJ_X86_PAGE_TABLE,
-        LBL_X86_PAGE_TABLE_MAP,
-        page,
-        w_pml4,
-        b"pt",
     )
 }
 
