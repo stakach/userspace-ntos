@@ -67,3 +67,21 @@ pub fn commit_target_within(
     let covered = |&target: &u64| (target - current_frames) * 0x1000 <= backing as u64;
     Some(step).filter(covered).or(floor.filter(covered))
 }
+
+/// How far past the bump mark a component with a reserved heap keeps its pages mapped. It has to
+/// cover the largest table that grows inside a lock; all of win32k's heap is about 1.5 MiB in a
+/// desktop.
+pub const TOUCH_AHEAD: usize = 2 << 20;
+/// The most one entry touches. Every page is a fault that root serves.
+pub const TOUCH_STEP: usize = 128 * 0x1000;
+
+/// The heap bytes to touch now, as offsets from the heap's start. Everything below
+/// `touched_end` has been touched; the bytes up to `bump_end` may not have been.
+pub fn pages_ahead(
+    bump_end: usize,
+    touched_end: usize,
+    reservation_end: usize,
+) -> core::ops::Range<usize> {
+    let wanted = (bump_end + TOUCH_AHEAD).next_multiple_of(0x1000).min(reservation_end);
+    touched_end..wanted.min(touched_end + TOUCH_STEP).max(touched_end)
+}

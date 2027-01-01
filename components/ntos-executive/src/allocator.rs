@@ -88,7 +88,8 @@ const ROOT_STACK_END: usize = HEAP_BASE + 112;
 /// [`SITE_LEDGER`] value once the ledger itself could not be allocated.
 const SITE_LEDGER_UNAVAILABLE: usize = 1;
 const ALLOC_LOCK: usize = HEAP_BASE + 120; // shared across lanes mapping the same heap frames
-const ROOT_COMMITTED_BYTES: usize = HEAP_BASE + 128; // root-only durable pages mapped from Untyped
+// Root: durable pages mapped from Untyped. A component with a reserved heap: pages it has touched.
+const COMMITTED_BYTES: usize = HEAP_BASE + 128;
 const DCERPC_TRACE_STATE: usize = HEAP_BASE + 136; // component-local tracing state pointer
 const DRIVER_OBJECT_EXTENSIONS_STATE: usize = HEAP_BASE + 144; // component-local append-only extension head
 const ALLOC_UNLOCKED: usize = 0;
@@ -101,7 +102,7 @@ const _: () = assert!(OOM_SCOPE_LEN + size_of::<usize>() <= LARGE_REPORTED);
 const _: () = assert!(LARGE_REPORTED + size_of::<usize>() <= SITE_LEDGER);
 const _: () = assert!(ROOT_STACK_END + size_of::<usize>() <= ALLOC_LOCK);
 const _: () = assert!(ALLOC_LOCK + size_of::<usize>() <= DATA);
-const _: () = assert!(ROOT_COMMITTED_BYTES + size_of::<usize>() <= DATA);
+const _: () = assert!(COMMITTED_BYTES + size_of::<usize>() <= DATA);
 const _: () = assert!(DCERPC_TRACE_STATE + size_of::<usize>() <= DATA);
 const _: () = assert!(DRIVER_OBJECT_EXTENSIONS_STATE + size_of::<usize>() <= DATA);
 const WORD: usize = size_of::<usize>();
@@ -588,19 +589,40 @@ pub unsafe fn initialize_reserved_heap(frames: u64) -> bool {
     unsafe { initialize_heap_limit(frames) }
 }
 
+/// Touch a component's reserved heap ahead of its bump mark, so that root maps those pages now.
+///
+/// A lane calls this while it holds no lock. Root may serve another lane of the component first,
+/// and a page that is still missing inside a lock would then keep both waiting for ever (#1551).
+/// Two lanes may touch the same pages; each records only what lies below its own last touch.
+pub(crate) fn map_heap_ahead() {
+    if is_root_heap() {
+        return;
+    }
+    let (bump, touched) = unsafe { (read_word(CTR), read_word(COMMITTED_BYTES)) };
+    let pages = headroom::pages_ahead(DATA - HEAP_BASE + bump, touched, heap_size());
+    if pages.is_empty() {
+        return;
+    }
+    let end = pages.end;
+    for offset in pages.step_by(0x1000) {
+        unsafe { read_volatile((HEAP_BASE + offset) as *const u8) };
+    }
+    unsafe { write_word(COMMITTED_BYTES, end) };
+}
+
 /// Publish root heap pages only after their frame caps and RW mappings are installed. Called at
 /// boot and by the root's allocation path while the heap lock is held.
 pub(crate) unsafe fn publish_root_heap_commit(frames: u64) {
-    let current = (unsafe { read_word(ROOT_COMMITTED_BYTES) } / 0x1000) as u64;
+    let current = (unsafe { read_word(COMMITTED_BYTES) } / 0x1000) as u64;
     assert!(unsafe { read_word(COMPONENT_HEAP_LIMIT_BYTES) } == 0);
     assert!(frames >= EXECUTIVE_INITIAL_HEAP_FRAMES);
     assert!(frames <= EXECUTIVE_DURABLE_HEAP_FRAMES);
     assert!(frames >= current);
-    unsafe { write_word(ROOT_COMMITTED_BYTES, frames as usize * 0x1000) };
+    unsafe { write_word(COMMITTED_BYTES, frames as usize * 0x1000) };
 }
 
 pub(crate) fn root_heap_committed_frames() -> u64 {
-    (unsafe { read_word(ROOT_COMMITTED_BYTES) } / 0x1000) as u64
+    (unsafe { read_word(COMMITTED_BYTES) } / 0x1000) as u64
 }
 
 /// Round a requested root allocation up to a 2 MiB commitment step. The terminal 4 MiB remains
@@ -707,7 +729,7 @@ fn transient_heap_start() -> usize {
 #[inline]
 fn durable_heap_end() -> usize {
     if transient_heap_size() != 0 {
-        HEAP_BASE + unsafe { read_word(ROOT_COMMITTED_BYTES) }
+        HEAP_BASE + unsafe { read_word(COMMITTED_BYTES) }
     } else {
         heap_limit_end()
     }
