@@ -871,7 +871,7 @@ impl NtProcess {
 }
 
 /// What a handle refers to (spec §8.1). v0.1 covers the object kinds the loader needs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HandleObject {
     Process(ProcessId),
     Thread(ThreadId),
@@ -5524,7 +5524,8 @@ impl ProcessManager {
             false
         }
     }
-    /// `NtDuplicateObject` into another process's table (spec §8) — the target gets its own handle.
+    /// Duplicate a handle into another process's table with `DUPLICATE_SAME_ACCESS` and no
+    /// attributes — the target gets its own handle.
     pub fn duplicate_handle(
         &mut self,
         src_pid: ProcessId,
@@ -5542,21 +5543,19 @@ impl ProcessManager {
         dst_pid: ProcessId,
         desired_access: Option<u32>,
     ) -> Result<Handle, u32> {
-        let (object, access, flags) = {
+        let (object, access) = {
             let e = self
                 .processes
                 .get(&src_pid)
                 .and_then(|p| p.handles.get(handle_to_slot(handle)?))
                 .and_then(HandleSlot::entry)
                 .ok_or(STATUS_INVALID_HANDLE)?;
-            (e.object, e.granted_access, e.flags)
+            (e.object, e.granted_access)
         };
         if matches!(object, HandleObject::AlpcPort { .. }) {
             return Err(STATUS_ACCESS_DENIED);
         }
-        let new_handle = self.insert_handle(dst_pid, object, desired_access.unwrap_or(access))?;
-        self.set_handle_flags(dst_pid, new_handle, flags)?;
-        Ok(new_handle)
+        self.insert_handle(dst_pid, object, desired_access.unwrap_or(access))
     }
     pub fn handle_count(&self, pid: ProcessId) -> usize {
         self.processes

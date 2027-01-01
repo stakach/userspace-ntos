@@ -70,6 +70,26 @@ impl ExecNtHandler {
         }
     }
 
+    /// The open objects of a type and their handles.
+    pub(super) fn type_totals(&self, object_type: NativeObjectType) -> (u32, u32) {
+        self.pm.handle_totals(|object| Self::handle_object_type(object) == object_type)
+    }
+
+    /// `OB_FLAG_PERMANENT`. The token store owns it for a token, the directory entry for any other
+    /// named object.
+    pub(super) fn query_object_is_permanent(
+        &self,
+        object: HandleObject,
+        namespace_index: Option<usize>,
+    ) -> bool {
+        if let HandleObject::TokenObject(token) = object {
+            return self.token_store.is_permanent(token) == Some(true);
+        }
+        self.query_object_namespace_index(object, namespace_index)
+            .and_then(|index| self.obj_ns.get(index))
+            .is_some_and(|entry| entry.permanent)
+    }
+
     /// `SystemHandleInformation` and `SystemExtendedHandleInformation`.
     pub(super) unsafe fn query_handle_list(
         &mut self,
