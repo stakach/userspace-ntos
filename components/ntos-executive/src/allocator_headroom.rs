@@ -43,3 +43,25 @@ pub fn commit_floor(current_frames: u64, requested_bytes: usize, reserved_frames
     (requested_frames > current_frames && requested_frames <= reserved_frames)
         .then_some(requested_frames)
 }
+
+/// Memory that heap growth leaves for page tables, reply objects and the like. Without those the
+/// executive cannot even finish what it is doing.
+const KERNEL_OBJECT_BYTES: u64 = 4 << 20;
+
+/// How much of the free Untyped memory the heap may take.
+pub fn backing_for_heap(untyped_free: u64) -> usize {
+    usize::try_from(untyped_free.saturating_sub(KERNEL_OBJECT_BYTES)).unwrap_or(usize::MAX)
+}
+
+/// The committed frames to grow to: the whole step, or else the `floor`, whichever `backing`
+/// bytes cover. This has to be known beforehand, because the kernel does not take back the
+/// memory of a growth that fails halfway.
+pub fn commit_target_within(
+    current_frames: u64,
+    step: u64,
+    floor: Option<u64>,
+    backing: usize,
+) -> Option<u64> {
+    let covered = |&target: &u64| (target - current_frames) * 0x1000 <= backing as u64;
+    Some(step).filter(covered).or(floor.filter(covered))
+}

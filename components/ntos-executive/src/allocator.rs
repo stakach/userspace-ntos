@@ -628,12 +628,28 @@ pub(crate) fn root_commit_target(current_frames: u64, requested_end: usize) -> O
 
 /// The fewest committed frames that satisfy a root allocation ending at `requested_end`, when
 /// that is more than `current_frames`.
-pub(crate) fn root_commit_floor(current_frames: u64, requested_end: usize) -> Option<u64> {
+fn root_commit_floor(current_frames: u64, requested_end: usize) -> Option<u64> {
     headroom::commit_floor(
         current_frames,
         requested_end.checked_sub(HEAP_BASE)?,
         EXECUTIVE_DURABLE_HEAP_FRAMES,
     )
+}
+
+/// Bytes of Untyped memory that the root heap may still take.
+pub(crate) fn root_heap_backing() -> usize {
+    headroom::backing_for_heap(crate::root_untyped_free_bytes())
+}
+
+/// Where the root heap's commitment goes from `current_frames` when its step is `step`, or
+/// `None` when memory does not suffice.
+pub(crate) fn root_commit_within_backing(
+    current_frames: u64,
+    step: u64,
+    requested_end: usize,
+) -> Option<u64> {
+    let floor = root_commit_floor(current_frames, requested_end);
+    headroom::commit_target_within(current_frames, step, floor, root_heap_backing())
 }
 
 #[inline]
@@ -1081,11 +1097,7 @@ fn durable_extent() -> headroom::DurableExtent {
         bump_end: DATA + unsafe { read_word(CTR) },
         committed_end: durable_heap_end(),
         reservation_end: transient_heap_start(),
-        backing_free: if root {
-            usize::try_from(crate::root_untyped_free_bytes()).unwrap_or(usize::MAX)
-        } else {
-            0
-        },
+        backing_free: if root { root_heap_backing() } else { 0 },
     }
 }
 

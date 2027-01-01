@@ -129,3 +129,33 @@ fn hive_checkpoint_admission_reads_obtainable_headroom() {
     assert!(admission.contains("crate::allocator::obtainable()"));
     assert!(!admission.contains("crate::allocator::remaining()"));
 }
+
+/// #1506, KVM run 53076786685: 27,136 frames were committed when an allocation needed 9.3 MB and
+/// 14 MiB of Untyped memory were left. Trying took all of it, in two passes.
+#[test]
+fn a_growth_that_does_not_fit_is_refused_before_it_takes_anything() {
+    use allocator_headroom::{backing_for_heap, commit_target_within};
+    let mib = 1usize << 20;
+    let left = backing_for_heap((14 * mib) as u64);
+    assert!(left < 14 * mib, "page tables and replies still need some");
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 8 * mib), None);
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 9 * mib), Some(29_220));
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 10 * mib), Some(29_696));
+    assert_eq!(commit_target_within(27_136, 29_696, None, 9 * mib), None);
+    assert_eq!(backing_for_heap(0), 0);
+}
+
+#[test]
+fn a_growth_and_its_headroom_use_the_same_limit() {
+    const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+    const ALLOCATOR: &str = include_str!("../../../components/ntos-executive/src/allocator.rs");
+    let grow = &MAIN[MAIN.find("unsafe fn grow_own_heap(").unwrap()..];
+    let grow = &grow[..grow.find("\n}\n").unwrap()];
+    assert!(grow.find("root_commit_within_backing(").unwrap() < grow.find("map_own_heap_frames(").unwrap());
+    assert_eq!(grow.matches("map_own_heap_frames(").count(), 1, "one try: a second takes more");
+    let limit = "backing_for_heap(crate::root_untyped_free_bytes())";
+    assert_eq!(ALLOCATOR.matches(limit).count(), 1);
+    let decide = &ALLOCATOR[ALLOCATOR.find("fn root_commit_within_backing(").unwrap()..];
+    assert!(decide[..decide.find("\n}\n").unwrap()].contains("floor, root_heap_backing())"));
+    assert!(ALLOCATOR.contains("backing_free: if root { root_heap_backing() } else { 0 }"));
+}
