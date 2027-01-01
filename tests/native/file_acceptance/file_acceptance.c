@@ -1938,6 +1938,17 @@ static void processor_time_case(void)
     ++completed;
 }
 
+/* Attributes, and the handles of the object in all processes. */
+static void object_basic(HANDLE handle, const char *name, uint32_t attributes_expected, uint32_t handles)
+{
+    uint8_t record[56];
+    status(name, NtQueryObject(handle, 0, record, sizeof(record), 0), SUCCESS);
+    eq(name, "attributes", field(record, 0, 4), attributes_expected);
+    if (!handles) return;
+    eq(name, "handles", field(record, 8, 4), handles);
+    eq(name, "pointers", field(record, 12, 4) > handles, 1);
+}
+
 /* An inheritable event of this process is in both lists of handles, under the type number that
  * NtQueryObject gives, here and in its list of all types. */
 static void handle_list_case(void)
@@ -1975,6 +1986,21 @@ static void handle_list_case(void)
               && field(list + at, 30, 2) == type[0x5a] && field(list + at, 32, 4) == 2
               && field(list + at, 24, 4) == 0x00100002;
     eq("handle-list-extended", "event", found, 1);
+
+    HANDLE duplicate = 0, root = 0; uint16_t units[8];
+    UNICODE_STRING root_name = string("\\", units);
+    OBJECT_ATTRIBUTES root_attributes = attributes(0, &root_name);
+    object_basic(event, "object-basic-single", 2, 1);
+    status("object-duplicate", NtDuplicateObject(CURRENT_PROCESS, event, CURRENT_PROCESS, &duplicate, 0, 0, 2), SUCCESS);
+    object_basic(event, "object-basic-original", 2, 2);
+    object_basic(duplicate, "object-basic-duplicate", 0, 2);
+    status("object-type-totals", NtQueryObject(event, 2, type, sizeof(type), 0), SUCCESS);
+    eq("object-type-totals", "counted", field(type, 0x10, 4) >= 1 && field(type, 0x14, 4) > field(type, 0x10, 4), 1);
+    (void)NtClose(duplicate);
+    object_basic(event, "object-basic-closed", 2, 1);
+    status("object-root-open", NtOpenDirectoryObject(&root, 1, &root_attributes), SUCCESS);
+    object_basic(root, "object-basic-permanent", 0x10, 0);
+    (void)NtClose(root);
     (void)NtClose(event);
     status("handle-list-closed", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
     found = 0;

@@ -4,8 +4,10 @@
 //! not listed, however long a handle keeps its object; an ended thread has left its process. A
 //! prepared thread that never started is not a thread of NT yet.
 
+use alloc::vec::Vec;
+
 use crate::{
-    slot_to_handle, Handle, HandleObject, IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
+    slot_to_handle, Handle, HandleFlags, HandleObject, IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
     ThreadId, ThreadState,
 };
 
@@ -99,6 +101,15 @@ impl IdleProcess {
 const PROTECT_CLOSE: u32 = 0x1;
 const INHERIT: u32 = 0x2;
 
+impl HandleFlags {
+    /// The `OBJ_*` attributes of the handle.
+    pub fn object_attributes(self) -> u32 {
+        let protect = if self.protect_from_close { PROTECT_CLOSE } else { 0 };
+        let inherit = if self.inherit { INHERIT } else { 0 };
+        protect | inherit
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListedHandle {
     pub process_id: ProcessId,
@@ -115,17 +126,36 @@ impl ProcessManager {
         self.processes.values().flat_map(|process| {
             process.handles.iter().enumerate().filter_map(|(slot, entry)| {
                 let entry = entry.entry()?;
-                let protect = if entry.flags.protect_from_close { PROTECT_CLOSE } else { 0 };
-                let inherit = if entry.flags.inherit { INHERIT } else { 0 };
                 Some(ListedHandle {
                     process_id: process.process_id,
                     handle: slot_to_handle(slot),
                     object: entry.object,
                     granted_access: entry.granted_access,
-                    attributes: protect | inherit,
+                    attributes: entry.flags.object_attributes(),
                 })
             })
         })
+    }
+
+    /// `HandleCount` of an object's header. Every open of a registry key makes a Key object of its
+    /// own in NT, while handles here can share one key target: a Key has the handle that is asked
+    /// about, and its duplicates are not told from other opens.
+    pub fn reported_handle_count(&self, object: HandleObject) -> u32 {
+        match object {
+            HandleObject::RegistryKey(_) => 1,
+            _ => self.handle_object_count(object) as u32,
+        }
+    }
+
+    /// The objects that handles lead to, and those handles, for the kinds of object that `wanted`
+    /// selects. An object without a handle is not counted.
+    pub fn handle_totals(&self, wanted: impl Fn(HandleObject) -> bool) -> (u32, u32) {
+        let mut objects: Vec<_> =
+            self.listed_handles().map(|listed| listed.object).filter(|object| wanted(*object)).collect();
+        let handles = objects.len() as u32;
+        objects.sort_unstable();
+        objects.dedup_by(|one, other| one == other && !matches!(one, HandleObject::RegistryKey(_)));
+        (objects.len() as u32, handles)
     }
 
     /// Every listed process but the Idle process, which comes first and is no CID.

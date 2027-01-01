@@ -871,7 +871,7 @@ impl NtProcess {
 }
 
 /// What a handle refers to (spec §8.1). v0.1 covers the object kinds the loader needs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HandleObject {
     Process(ProcessId),
     Thread(ThreadId),
