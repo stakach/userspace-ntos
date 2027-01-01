@@ -5462,6 +5462,16 @@ impl nt_ntdll::printf::Arguments for VaArguments<'_> {
             ArgumentKind::Double => unsafe { self.list.next_arg::<f64>().to_bits() },
         }
     }
+
+    fn narrow(&self, unit: u16) -> u8 {
+        // SAFETY: reads the process's published translation tables.
+        unsafe { nls_ansi_narrow_unit(unit) }
+    }
+
+    fn widen(&self, byte: u8) -> u16 {
+        // SAFETY: as in `narrow`.
+        unsafe { nls_ansi_widen_byte(byte) }
+    }
 }
 
 pub(crate) unsafe fn format_narrow_va(
@@ -12143,6 +12153,11 @@ impl nt_ntdll::rtl::message::MessageArguments for FormatMessageArguments {
             unsafe { core::ptr::write_unaligned(storage, self.cursor) };
         }
         Some(value)
+    }
+
+    fn widen(&self, byte: u8) -> u16 {
+        // SAFETY: reads the process's published translation tables.
+        unsafe { nls_ansi_widen_byte(byte) }
     }
 }
 
