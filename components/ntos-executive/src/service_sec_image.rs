@@ -14122,7 +14122,7 @@ unsafe fn lpc_request_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
         };
         let completed_csr_api_request = status == nt_syscall::STATUS_SUCCESS
             && pi < MAX_PI
-            && nt_handler.lpc_connection_is(wait.request.port_handle, pi, b"\\windows\\apiport");
+            && nt_handler.lpc_connection_is(wait.request.port_handle, pi, b"\\Windows\\ApiPort");
 
         let Ok(ticket) = (&mut *core::ptr::addr_of_mut!(LPC_REQUEST_WAITS))
             .begin_reply(slot, status) else {

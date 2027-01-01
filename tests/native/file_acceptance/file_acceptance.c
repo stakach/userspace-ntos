@@ -168,6 +168,11 @@ IMPORT NTSTATUS RtlAddSIDToBoundaryDescriptor(void **, void *);
 IMPORT void RtlDeleteBoundaryDescriptor(void *);
 IMPORT NTSTATUS NtQueryDirectoryObject(HANDLE, void *, uint32_t, uint8_t, uint8_t, uint32_t *, uint32_t *);
 IMPORT NTSTATUS NtOpenSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
+IMPORT NTSTATUS NtCreateSymbolicLinkObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, UNICODE_STRING *);
+IMPORT NTSTATUS NtCreatePort(HANDLE *, OBJECT_ATTRIBUTES *, uint32_t, uint32_t, uint32_t);
+IMPORT NTSTATUS NtConnectPort(HANDLE *, UNICODE_STRING *, void *, void *, void *, uint32_t *, void *, uint32_t *);
+IMPORT NTSTATUS NtListenPort(HANDLE, void *);
+IMPORT NTSTATUS NtAcceptConnectPort(HANDLE *, void *, void *, uint8_t, void *, void *);
 IMPORT NTSTATUS NtQuerySymbolicLinkObject(HANDLE, UNICODE_STRING *, uint32_t *);
 
 _Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "AMD64 OBJECT_ATTRIBUTES");
@@ -2158,6 +2163,56 @@ static void object_name_case(void)
     ++completed;
 }
 
+/* A port is found by its exact name, and a link's connection goes to the port behind it. */
+static NTSTATUS named_port(const char *name, uint32_t flags, HANDLE *port)
+{
+    uint16_t units[32]; UNICODE_STRING path = string(name, units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    oa.Attributes = flags;
+    return NtCreatePort(port, &oa, 0, 0x100, 0);
+}
+static NTSTATUS connect_port(const char *name)
+{
+    uint16_t units[32]; UNICODE_STRING path = string(name, units);
+    struct { uint32_t Length, Level; uint8_t Dynamic, EffectiveOnly; } qos = {12, 2, 1, 1};
+    HANDLE connection = 0;
+    return NtConnectPort(&connection, &path, &qos, 0, 0, 0, 0, 0);
+}
+static NTSTATUS port_link_worker(void *context)
+{
+    (void)context;
+    status("port-link-connect", connect_port("\\PortLink"), (NTSTATUS)0xc0000041u);
+    (void)NtTerminateThread(CURRENT_THREAD, SUCCESS);
+    fail();
+}
+static void port_name_case(void)
+{
+    static uint64_t message[0x128 / 8];
+    uint16_t link_units[16], target_units[16];
+    UNICODE_STRING link_name = string("\\PortLink", link_units);
+    UNICODE_STRING target = string("\\PortCase", target_units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &link_name);
+    HANDLE first = 0, second = 0, refused = 0, link = 0, worker = 0; CLIENT_ID id = {0, 0};
+    int64_t timeout = -100000000ll;
+    status("port-create", named_port("\\PortCase", 0, &first), SUCCESS);
+    status("port-taken", named_port("\\PortCase", 0, &refused), (NTSTATUS)0xc0000035u);
+    status("port-other-case", named_port("\\PORTCASE", 0, &second), SUCCESS);
+    status("port-without-case", named_port("\\portcase", 0x40, &refused), (NTSTATUS)0xc0000035u);
+    status("port-connect-case", connect_port("\\portcase"), (NTSTATUS)0xc0000034u);
+    status("port-link", NtCreateSymbolicLinkObject(&link, 1, &oa, &target), SUCCESS);
+    status("port-link-worker", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0,
+           port_link_worker, 0, &worker, &id), SUCCESS);
+    status("port-listen", NtListenPort(first, message), SUCCESS);
+    /* PORT_MESSAGE: the type at 4, the client's process and thread at 8. */
+    eq("port-listen", "type", field((unsigned char *)message, 4, 2) & 0xff, 10);
+    eq("port-listen", "client-thread", field((unsigned char *)message, 0x10, 8)
+       == (uint64_t)(uintptr_t)id.UniqueThread, 1);
+    status("port-refuse", NtAcceptConnectPort(&refused, 0, message, 0, 0, 0), SUCCESS);
+    status("port-link-wait", NtWaitForSingleObject(worker, 0, &timeout), SUCCESS);
+    (void)NtClose(worker); (void)NtClose(link); (void)NtClose(second); (void)NtClose(first);
+    ++completed;
+}
+
 /* The status block is a driver's answer; a request no driver got leaves it alone. */
 static void refused(const char *name, NTSTATUS returned, IO_STATUS_BLOCK *iosb)
 {
@@ -3098,6 +3153,7 @@ void NtProcessStartup(void *peb)
     shim_cache_case();
     process_suspend_case();
     object_name_case();
+    port_name_case();
     refused_request_case();
     direct_device_case();
     section_security_case();
@@ -3124,7 +3180,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 58);
+    eq("PASS", "cases", completed, 59);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

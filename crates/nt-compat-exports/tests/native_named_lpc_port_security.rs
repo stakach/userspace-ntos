@@ -98,3 +98,33 @@ fn the_kernel_command_port_is_assigned_the_system_descriptor() {
     let port = section(PORTS, "fn provision_kernel_lpc_port(", "\n    }\n");
     position(&port, "self.admit_kernel_object_name(");
 }
+
+/// #1514: the broker used to look the caller's own string up again, which a symbolic link or
+/// another spelling made a different port, or none.
+#[test]
+fn the_connection_goes_to_the_port_that_was_checked() {
+    let check = section(PORTS, "fn authorize_lpc_port_connect(", "\n    }\n");
+    let access = position(&check, "authorize_port_connect(");
+    let name = position(&check, "self.object_namespace_path_exact(index,");
+    assert!(access < name);
+    for (start, effect) in [
+        ("NativeService::NtConnectPort => unsafe {", "c.connect_port_with_client_security( &port.name,"),
+        ("NativeService::NtSecureConnectPort => unsafe {", "self.secure_lpc_client_connect( &port.name, port.listen_handle,"),
+    ] {
+        let service = section(HANDLER, start, "\n            NativeService::");
+        let check = position(&service, "self.authorize_lpc_port_connect(");
+        assert!(check < position(&service, effect), "{start}");
+    }
+}
+
+/// Like any object of a type that isn't case-insensitive, a port is found by its exact name.
+#[test]
+fn a_port_name_keeps_its_case() {
+    const NAMES: &str = include_str!("../../../components/ntos-executive/src/exec_named_objects.rs");
+    assert!(!section(NAMES, "fn name_ignores_case(", "\n}\n").contains("LPC_PORT"));
+    assert!(!section(PORTS, "fn lpc_port_path(", "\n}\n").contains("lowercase"));
+    let create = section(HANDLER, "NativeService::NtCreatePort => unsafe {", "\n            NativeService::");
+    position(&create, "self.admit_named_lpc_port( root_dir, &path[..path_len], attributes, creator,");
+    let admission = section(PORTS, "fn admit_named_lpc_port", "\n    }\n");
+    position(&admission, "OBJ_KIND_LPC_PORT, attributes, root, path)");
+}

@@ -29557,7 +29557,7 @@ impl ExecNtHandler {
             }
         };
         let connector_pi = connector_pi.min(u8::MAX as usize) as u8;
-        let trace_lsa = Self::lpc_name_equals_ascii(name, b"\\lsaauthenticationport");
+        let trace_lsa = lpc_name_is(name, b"\\LsaAuthenticationPort");
         if let Some(index) = self.lpc_connections.iter().position(|connection| {
             connection.client_handle == client_handle && connection.connector_pi == connector_pi
         }) {
@@ -29784,14 +29784,7 @@ impl ExecNtHandler {
         self.lpc_connections.iter().any(|connection| {
             connection.client_handle == handle
                 && connection.connector_pi as usize == connector_pi
-                && connection.name_len as usize == name.len()
-                && connection.name[..name.len()]
-                    .iter()
-                    .zip(name.iter())
-                    .all(|(&wide, &ascii)| {
-                        wide <= 0x7f
-                            && (wide as u8).to_ascii_lowercase() == ascii.to_ascii_lowercase()
-                    })
+                && lpc_name_is(&connection.name[..connection.name_len as usize], name)
         })
     }
 
@@ -29806,13 +29799,13 @@ impl ExecNtHandler {
     }
 
     fn trace_lpc_connection_miss(&self, handle: u64, connector_pi: usize, name: &[u8]) {
-        if !Self::ascii_name_equals(name, b"\\lsaauthenticationport") {
+        if name != b"\\LsaAuthenticationPort" {
             return;
         }
         let has_lsa_record = self.lpc_connections.iter().any(|connection| {
-            Self::lpc_name_equals_ascii(
+            lpc_name_is(
                 &connection.name[..connection.name_len as usize],
-                b"\\lsaauthenticationport",
+                b"\\LsaAuthenticationPort",
             )
         });
         if has_lsa_record && LPC_CACHE_MISS_TRACE_N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -29826,9 +29819,9 @@ impl ExecNtHandler {
             print_u64(self.lpc_connections.capacity() as u64);
             print_str(b"\n");
             for connection in self.lpc_connections.iter().filter(|connection| {
-                Self::lpc_name_equals_ascii(
+                lpc_name_is(
                     &connection.name[..connection.name_len as usize],
-                    b"\\lsaauthenticationport",
+                    b"\\LsaAuthenticationPort",
                 )
             }) {
                 print_str(b"[lpc-cache]   have pi=");
@@ -29840,23 +29833,6 @@ impl ExecNtHandler {
                 print_str(b"\n");
             }
         }
-    }
-
-    fn lpc_name_equals_ascii(name16: &[u16], expected: &[u8]) -> bool {
-        name16.len() == expected.len()
-            && name16.iter().zip(expected.iter()).all(|(&wide, &ascii)| {
-                wide <= 0x7f && (wide as u8).to_ascii_lowercase() == ascii.to_ascii_lowercase()
-            })
-    }
-
-    fn ascii_name_equals(name: &[u8], expected: &[u8]) -> bool {
-        name.len() == expected.len()
-            && name
-                .iter()
-                .zip(expected.iter())
-                .all(|(&actual, &expected)| {
-                    actual.to_ascii_lowercase() == expected.to_ascii_lowercase()
-                })
     }
 
     pub(crate) unsafe fn connect_srm_command_port(
@@ -30271,7 +30247,7 @@ impl ExecNtHandler {
         let server_port = lpc_client().and_then(|lpc| lpc.query_handle(request.port_handle).ok());
         let is_csr_api_port = server_port
             .as_ref()
-            .is_some_and(|port| lpc_name_is(&port.name, b"\\windows\\apiport"));
+            .is_some_and(|port| lpc_name_is(&port.name, b"\\Windows\\ApiPort"));
         if is_csr_api_port {
             CSR_MSGS.fetch_add(1, Ordering::Relaxed);
             if received.msg_type == nt_lpc_abi::msg_type::LPC_CLIENT_DIED {
@@ -30285,7 +30261,7 @@ impl ExecNtHandler {
         }
         let is_lsa_auth_port = server_port
             .as_ref()
-            .is_some_and(|port| lpc_name_is(&port.name, b"\\lsaauthenticationport"));
+            .is_some_and(|port| lpc_name_is(&port.name, b"\\LsaAuthenticationPort"));
         if is_lsa_auth_port {
             if received.msg_type == nt_lpc_abi::msg_type::LPC_CONNECTION_REQUEST {
                 LSA_CONNECT_DELIVERED.fetch_add(1, Ordering::Relaxed);
@@ -31320,19 +31296,7 @@ impl ExecNtHandler {
             }
         }
     }
-    /// Lowercase-ASCII a UTF-16 name for compact consumers that use folded lookup;
-    /// returns the filled length. Non-ASCII code units are truncated to their low byte.
-    pub(crate) fn fold_name(name16: &[u16], out: &mut [u8]) -> usize {
-        let mut n = 0;
-        for &w in name16 {
-            if n >= out.len() {
-                break;
-            }
-            out[n] = (w as u8).to_ascii_lowercase();
-            n += 1;
-        }
-        n
-    }
+
     /// Resolve an object path to an `obj_ns` index. A path starting with `\` walks from the root;
     /// otherwise it is relative to `root_idx` (an already-open directory, e.g. an OA RootDirectory).
     /// Intermediate symbolic links are followed; the final link is followed unless `follow_final_link`
@@ -31377,8 +31341,12 @@ impl ExecNtHandler {
         self.obj_ns.push_kind(leaf, parent, kind, target, permanent)
     }
 
-    pub(crate) fn lpc_port_handle_by_ascii(&self, path: &[u8]) -> Option<u64> {
-        let index = self.obj_resolve(path, 0)?;
+    /// The broker handle of the port with the absolute name `name16`.
+    pub(crate) fn lpc_port_handle_for_name16(&self, name16: &[u16]) -> Option<u64> {
+        let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
+        let length = named_lpc_ports::lpc_port_path(name16, &mut path).ok()?;
+        let index = self.obj_resolve_authorized_case(&path[..length], 0, true, false, |_| Ok(()))
+            .ok().flatten()?;
         let entry = self.obj_ns.get(index)?;
         if entry.kind == OBJ_KIND_LPC_PORT && entry.payload != 0 {
             Some(entry.payload)
@@ -31394,15 +31362,6 @@ impl ExecNtHandler {
         let entry = self.obj_ns.get(index)?;
         if !entry.is_live() || entry.kind != OBJ_KIND_EVENT { return None; }
         self.events.query_existing(index as u64).map(|(_, signaled)| signaled)
-    }
-
-    pub(crate) fn lpc_port_handle_for_name16(&self, name16: &[u16]) -> Option<u64> {
-        let mut nbuf = [0u8; OBJ_NAME_CAP];
-        let nlen = Self::fold_name(name16, &mut nbuf);
-        if nlen == 0 {
-            return None;
-        }
-        self.lpc_port_handle_by_ascii(&nbuf[..nlen])
     }
 
     /// Create a fresh ANONYMOUS (unnamed) event object (kind==2). Each call makes a DISTINCT obj_ns
@@ -34919,7 +34878,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let port = match self.admit_named_lpc_port(
-                    root_dir, &path[..path_len], creator, ctx.previous_mode) {
+                    root_dir, &path[..path_len], attributes, creator, ctx.previous_mode) {
                     Ok(port) => port,
                     Err(status) => return status,
                 };
@@ -34930,14 +34889,14 @@ impl ExecNtHandler {
                 };
                 let trace = LPC_PORT_CREATE_TRACE_N.fetch_add(1, Ordering::Relaxed);
                 if trace < 32 {
-                    let mut nb = [0u8; 96];
-                    let nlen = Self::fold_name(&name16, &mut nb);
                     print_str(b"[lpc-port] create begin pi=");
                     print_u64(self.pi as u64);
                     print_str(b" badge=");
                     print_u64(self.current_badge);
                     print_str(b" name=");
-                    print_str(&nb[..nlen]);
+                    for &unit in &port.broker_name {
+                        print_str(&[unit as u8]);
+                    }
                     print_str(b" maxconn=");
                     print_u64(args[2]);
                     print_str(b" maxmsg=");
@@ -34999,12 +34958,8 @@ impl ExecNtHandler {
                 // `NtReplyWaitReceivePort(AuthPortHandle, …)`. The loop recognizes that handle by
                 // resolving the named port object, not by a creation-order or global-handle side table.
                 {
-                    let mut nb = [0u8; 48];
-                    let nlen = Self::fold_name(&name16, &mut nb);
                     if self.current_process_is_lsass()
-                        && nb[..nlen]
-                            .windows(b"lsaauthenticationport".len())
-                            .any(|w| w == b"lsaauthenticationport")
+                        && lpc_name_is(&name16, b"\\LsaAuthenticationPort")
                     {
                         LSA_AUTH_PORT_OBJECT_HANDLE.store(handle, Ordering::Relaxed);
                         print_str(b"[lsa-port] lsass NtCreatePort(\\LsaAuthenticationPort) -> broker port handle=0x");
@@ -35097,13 +35052,13 @@ impl ExecNtHandler {
                 let clientview_ptr = args[3];
                 let conninfo_ptr = args[7];
                 let conninfo_len_ptr = args[8];
-                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
-                    Ok(handle) => handle,
+                let port = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(port) => port,
                     Err(status) => return status,
                 };
                 self.secure_lpc_client_connect(
-                    &name16,
-                    listen_handle,
+                    &port.name,
+                    port.listen_handle,
                     porthandle_ptr,
                     args[2],
                     clientview_ptr,
@@ -35119,7 +35074,7 @@ impl ExecNtHandler {
             // message identity and typed request continuation. The kernel-owned SRM command port is
             // the sole local service endpoint.
             NativeService::NtRequestWaitReplyPort => unsafe {
-                if self.lpc_connection_is(args[0], self.pi, b"\\sermcommandport") {
+                if self.lpc_connection_is(args[0], self.pi, b"\\SeRmCommandPort") {
                     return self.service_srm_request_reply(args[0], args[1], args[2]);
                 }
                 self.lpc_request_wait_or_park(args[0], args[1], args[2])
@@ -35175,8 +35130,8 @@ impl ExecNtHandler {
                 } else {
                     0
                 };
-                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
-                    Ok(handle) => handle,
+                let port = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(port) => port,
                     Err(status) => {
                         print_str(b"[lpc-connect] refused status=0x");
                         print_hex(status);
@@ -35194,7 +35149,7 @@ impl ExecNtHandler {
                     }
                 };
                 let (security, max_message_length) =
-                    match self.validate_secure_lpc_connect(listen_handle, args[2], 0) {
+                    match self.validate_secure_lpc_connect(port.listen_handle, args[2], 0) {
                         Ok(validated) => validated,
                         Err(status) => return status,
                     };
@@ -35219,12 +35174,12 @@ impl ExecNtHandler {
                 // the broker's connection request, accepts it, and completes it through the same LPC
                 // state machine as the user-mode SM/CSR/LSA rendezvous paths.
                 let srm_listen_handle = SRM_COMMAND_PORT_OBJECT_HANDLE.load(Ordering::Acquire);
-                if srm_listen_handle != 0 && listen_handle == srm_listen_handle {
+                if srm_listen_handle != 0 && port.listen_handle == srm_listen_handle {
                     if connector_view.is_some() || connector_remote_view.is_some() {
                         return STATUS_INVALID_PARAMETER;
                     }
                     return self.connect_srm_command_port(
-                        &name16,
+                        &port.name,
                         subsystem_type,
                         &conn_info[..conn_info_len],
                         args[0],
@@ -35243,7 +35198,7 @@ impl ExecNtHandler {
                 let client_thread = self.current_tid;
                 match lpc_client().map(|c| {
                     c.connect_port_with_client_security(
-                        &name16,
+                        &port.name,
                         subsystem_type,
                         &conn_info[..conn_info_len],
                         client_process,
@@ -35371,7 +35326,7 @@ impl ExecNtHandler {
                 let is_lsa_auth_port = self.current_process_is_lsass()
                     && lpc_client()
                         .and_then(|client| client.query_handle(server_receive_port).ok())
-                        .is_some_and(|port| lpc_name_is(&port.name, b"\\lsaauthenticationport"));
+                        .is_some_and(|port| lpc_name_is(&port.name, b"\\LsaAuthenticationPort"));
                 let server_handle = lpc_client().and_then(|client| {
                     if accept {
                         client
