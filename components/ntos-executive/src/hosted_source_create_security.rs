@@ -16,7 +16,7 @@ use nt_kernel_abi::security_create_x64::{
 };
 use nt_security::{
     source_create_security::{
-        SourceCreateSecurityKey, SourceCreateSecurityOwner, SourceCreateSecurityPhase,
+        SecurityContextAllocation, SourceCreateSecurityKey, SourceCreateSecurityOwner, SourceCreateSecurityPhase,
         SourceCreateSecurityTicket,
     },
     SubjectClientIdentity, TokenId, TokenStore,
@@ -116,15 +116,21 @@ fn row_storage_index(inst: DriverInstance, identity: SourceSecurityIdentity) -> 
     }
 }
 
-pub(super) unsafe fn live_context(inst: DriverInstance, address: u64) -> bool {
-    if address == 0 || address & 7 != 0 {
-        return false;
+/// The live security context at `address`, if its access state is live too.
+pub(super) unsafe fn live_context(
+    inst: DriverInstance,
+    address: u64,
+) -> Option<SecurityContextAllocation> {
+    if address & 7 != 0 {
+        return None;
     }
-    let Some(memory) = SourcePoolMemory::new(inst) else { return false; };
-    let Some(context) = memory.read_value::<IoSecurityContext>(address) else { return false; };
-    context.access_state.0 != 0
-        && context.access_state.0 & 7 == 0
-        && memory.read_value::<AccessState>(context.access_state.0).is_some()
+    let memory = SourcePoolMemory::new(inst)?;
+    let context = memory.read_value::<IoSecurityContext>(address)?;
+    if context.access_state.0 == 0 || context.access_state.0 & 7 != 0 {
+        return None;
+    }
+    memory.read_value::<AccessState>(context.access_state.0)?;
+    SecurityContextAllocation::new(address, memory.allocation_generation(address)?)
 }
 
 pub(super) unsafe fn capture_create_access(
@@ -176,7 +182,7 @@ pub(super) unsafe fn capture(
     source: DriverInstance,
     irp_id: u64,
     irp_generation: u64,
-    security_context_address: u64,
+    security_context: SecurityContextAllocation,
     primary: TokenId,
     client: Option<SubjectClientIdentity>,
     process_audit_id: u64,
@@ -198,14 +204,14 @@ pub(super) unsafe fn capture(
         irp_generation,
         source.hosted_domain_id,
         source.hosted_domain_cookie,
-        security_context_address,
+        security_context,
     )
     .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
     let identity = SourceSecurityIdentity { ticket, key };
     let rows = &mut *core::ptr::addr_of_mut!(ROWS);
     if rows.iter().any(|row| {
         row_matches(row, source)
-            && row.identity.key.security_context_address() == security_context_address
+            && row.identity.key.security_context() == security_context
     }) {
         return Err(STATUS_INVALID_HANDLE_LOCAL);
     }
@@ -232,18 +238,18 @@ pub(super) unsafe fn lookup(
     source: DriverInstance,
     security_context_address: u64,
 ) -> Option<SourceSecurityIdentity> {
-    let identity = (&*core::ptr::addr_of!(ROWS))
+    let security_context = live_context(source, security_context_address)?;
+    (&*core::ptr::addr_of!(ROWS))
         .iter()
         .find(|row| {
             row_matches(row, source)
-                && row.identity.key.security_context_address() == security_context_address
+                && row.identity.key.security_context() == security_context
                 && !matches!(
                     row.owner.phase(),
                     SourceCreateSecurityPhase::Terminal | SourceCreateSecurityPhase::Released
                 )
-        })?
-        .identity;
-    live_context(source, security_context_address).then_some(identity)
+        })
+        .map(|row| row.identity)
 }
 
 /// The live CREATE whose `ACCESS_STATE.SubjectSecurityContext` is at `address`.
@@ -257,13 +263,17 @@ pub(super) unsafe fn lookup_subject_context(
     (&*core::ptr::addr_of!(ROWS))
         .iter()
         .find(|row| {
+            let held = row.identity.key.security_context();
             row_matches(row, source)
                 && !matches!(
                     row.owner.phase(),
                     SourceCreateSecurityPhase::Terminal | SourceCreateSecurityPhase::Released
                 )
+                && memory.allocation_generation(held.address()).and_then(|generation| {
+                    SecurityContextAllocation::new(held.address(), generation)
+                }) == Some(held)
                 && memory
-                    .read_value::<IoSecurityContext>(row.identity.key.security_context_address())
+                    .read_value::<IoSecurityContext>(held.address())
                     .is_some_and(|context| context.access_state.0 == access_state)
         })
         .map(|row| row.identity)
@@ -310,7 +320,9 @@ pub(super) unsafe fn lookup_ticket(
                 )
         })?
         .identity;
-    live_context(source, identity.key.security_context_address()).then_some(identity)
+    (live_context(source, identity.key.security_context_address())
+        == Some(identity.key.security_context()))
+        .then_some(identity)
 }
 
 /// The raw security allocation may already be gone when a completed pending CREATE receives its

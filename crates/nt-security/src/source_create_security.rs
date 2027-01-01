@@ -1,7 +1,7 @@
 //! Retained source CREATE subject for cross-domain Mup forwarding.
 //!
 //! Native adapters must authenticate the source IRP and domain before constructing a key. The
-//! local `IO_SECURITY_CONTEXT` address is an equality check, never a portable token or pointer.
+//! local `IO_SECURITY_CONTEXT` allocation is an equality check, never a portable token or pointer.
 
 use crate::{
     CapturedSubjectContext, CapturedSubjectTokens, SubjectClientIdentity, TokenId, TokenStore,
@@ -33,13 +33,35 @@ impl SourceCreateSecurityTicket {
     }
 }
 
+/// The pool allocation that holds a CREATE's `IO_SECURITY_CONTEXT`. The driver's component frees
+/// it before the executive sees the CREATE return, and the next CREATE may get the same address:
+/// only the allocation's generation tells the two apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecurityContextAllocation {
+    address: NonZeroU64,
+    generation: NonZeroU64,
+}
+
+impl SecurityContextAllocation {
+    pub fn new(address: u64, generation: u64) -> Option<Self> {
+        Some(Self {
+            address: NonZeroU64::new(address)?,
+            generation: NonZeroU64::new(generation)?,
+        })
+    }
+
+    pub fn address(self) -> u64 {
+        self.address.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceCreateSecurityKey {
     irp_id: NonZeroU64,
     irp_generation: NonZeroU64,
     domain_id: NonZeroU64,
     domain_cookie: NonZeroU64,
-    security_context_address: NonZeroU64,
+    security_context: SecurityContextAllocation,
 }
 
 impl SourceCreateSecurityKey {
@@ -48,14 +70,14 @@ impl SourceCreateSecurityKey {
         irp_generation: u64,
         domain_id: u64,
         domain_cookie: u64,
-        security_context_address: u64,
+        security_context: SecurityContextAllocation,
     ) -> Option<Self> {
         Some(Self {
             irp_id: NonZeroU64::new(irp_id)?,
             irp_generation: NonZeroU64::new(irp_generation)?,
             domain_id: NonZeroU64::new(domain_id)?,
             domain_cookie: NonZeroU64::new(domain_cookie)?,
-            security_context_address: NonZeroU64::new(security_context_address)?,
+            security_context,
         })
     }
 
@@ -71,8 +93,11 @@ impl SourceCreateSecurityKey {
     pub fn domain_cookie(self) -> u64 {
         self.domain_cookie.get()
     }
+    pub fn security_context(self) -> SecurityContextAllocation {
+        self.security_context
+    }
     pub fn security_context_address(self) -> u64 {
-        self.security_context_address.get()
+        self.security_context.address()
     }
 }
 
