@@ -200,32 +200,21 @@ pub fn prefix_unicode_string(prefix: &[u16], s: &[u16], case_insensitive: bool) 
 /// The NetBIOS computer-name cap used by `RtlDnsHostNameToComputerName`.
 pub const MAX_COMPUTER_NAME_LENGTH: usize = 15;
 
-fn narrow_oem_unit(unit: u16) -> u8 {
-    if unit <= u8::MAX as u16 {
-        unit as u8
-    } else {
-        b'?'
-    }
-}
-
-/// `RtlEqualComputerName`: compare two computer names after uppercasing and narrowing through the
-/// single-byte OEM code-page path.
-pub fn equal_computer_name(a: &[u16], b: &[u16]) -> bool {
-    a.len() == b.len()
-        && a.iter().copied().zip(b.iter().copied()).all(|(lhs, rhs)| {
-            narrow_oem_unit(upcase_char(lhs)) == narrow_oem_unit(upcase_char(rhs))
-        })
-}
-
-/// `RtlEqualDomainName`: same comparison rules as `RtlEqualComputerName`.
-pub fn equal_domain_name(a: &[u16], b: &[u16]) -> bool {
-    equal_computer_name(a, b)
+/// `RtlEqualComputerName` and `RtlEqualDomainName`: compare two names as the OEM code page holds
+/// them. `oem` upper-cases a unit and converts it.
+pub fn equal_computer_name(a: &[u16], b: &[u16], oem: impl Fn(u16) -> u8) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| oem(a) == oem(b))
 }
 
 /// `RtlDnsHostNameToComputerName`: take the first DNS label, uppercase it, truncate it to the
 /// NetBIOS computer-name limit, and reject unmappable characters. The returned UTF-16 buffer is the
-/// content only; callers add the NUL terminator as needed.
-pub fn dns_host_name_to_computer_name(dns_host_name: &[u16]) -> Option<Vec<u16>> {
+/// content only; callers add the NUL terminator as needed. `oem` upper-cases a unit and converts it
+/// to the OEM code page, and `widen` converts back.
+pub fn dns_host_name_to_computer_name(
+    dns_host_name: &[u16],
+    oem: impl Fn(u16) -> u8,
+    widen: impl Fn(u8) -> u16,
+) -> Option<Vec<u16>> {
     let label_len = dns_host_name
         .iter()
         .position(|&unit| unit == b'.' as u16)
@@ -239,28 +228,27 @@ pub fn dns_host_name_to_computer_name(dns_host_name: &[u16]) -> Option<Vec<u16>>
         .iter()
         .take(MAX_COMPUTER_NAME_LENGTH)
     {
-        let narrowed = narrow_oem_unit(upcase_char(unit));
+        let narrowed = oem(unit);
         if narrowed == b'?' && unit != b'?' as u16 {
             return None;
         }
-        out.push(narrowed as u16);
+        out.push(widen(narrowed));
     }
     Some(out)
 }
 
-/// `RtlHashUnicodeString`: X65599 hash over the counted UTF-16 units.
-pub fn hash_unicode_string(src: &[u16], case_insensitive: bool, algorithm: u32) -> Option<u32> {
+/// `RtlHashUnicodeString`: X65599 hash over the counted UTF-16 units, each put through `fold`.
+pub fn hash_unicode_string(
+    src: &[u16],
+    fold: impl Fn(u16) -> u16,
+    algorithm: u32,
+) -> Option<u32> {
     if !matches!(algorithm, 0 | 1) {
         return None;
     }
     let mut hash = 0u32;
     for &unit in src {
-        let folded = if case_insensitive {
-            upcase_char(unit)
-        } else {
-            unit
-        };
-        hash = hash.wrapping_mul(65_599).wrapping_add(folded as u32);
+        hash = hash.wrapping_mul(65_599).wrapping_add(u32::from(fold(unit)));
     }
     Some(hash)
 }
@@ -283,6 +271,7 @@ pub fn find_char_in_unicode_string(
     flags: u32,
     search: &[u16],
     matches: &[u16],
+    upcase: impl Fn(u16) -> u16,
 ) -> FindCharInUnicodeString {
     const START_AT_END: u32 = 0x1;
     const COMPLEMENT_CHAR_SET: u32 = 0x2;
@@ -294,21 +283,8 @@ pub fn find_char_in_unicode_string(
 
     let want_to_find = flags & COMPLEMENT_CHAR_SET == 0;
     let case_insensitive = flags & CASE_INSENSITIVE != 0;
-    let contains = |unit: u16| {
-        let needle = if case_insensitive {
-            upcase_char(unit)
-        } else {
-            unit
-        };
-        matches.iter().copied().any(|candidate| {
-            let candidate = if case_insensitive {
-                upcase_char(candidate)
-            } else {
-                candidate
-            };
-            needle == candidate
-        })
-    };
+    let fold = |unit| if case_insensitive { upcase(unit) } else { unit };
+    let contains = |unit| matches.iter().any(|&candidate| fold(unit) == fold(candidate));
 
     if flags & START_AT_END != 0 {
         for (i, &unit) in search.iter().enumerate().rev() {
@@ -539,75 +515,105 @@ mod tests {
         assert!(!equal_string(&[0xE9], &[0xC9], true));
     }
 
+    fn exact(unit: u16) -> u16 {
+        unit
+    }
+
+    /// Upper case in a code page that holds Latin-1.
+    fn oem(unit: u16) -> u8 {
+        u8::try_from(upcase_char(unit)).unwrap_or(b'?')
+    }
+
+    /// Names that compare equal also hash equal, and a code page keeps its own characters.
+    #[test]
+    fn folding_is_the_systems_and_not_latin_1_only() {
+        // Cyrillic small and capital zhe; code page 866 has them at 0xa6 and 0x86.
+        let fold = |unit| if unit == 0x0436 { 0x0416 } else { upcase_char(unit) };
+        let hash = |unit| hash_unicode_string(&[unit], fold, 1);
+        assert_eq!(hash(0x0436), hash(0x0416));
+        assert_eq!(
+            find_char_in_unicode_string(4, &[0x0436], &[0x0416], fold),
+            FindCharInUnicodeString::Found(2)
+        );
+        let oem = |unit| if fold(unit) == 0x0416 { 0x86 } else { oem(unit) };
+        assert!(equal_computer_name(&[0x0436], &[0x0416], oem));
+        assert!(!equal_computer_name(&[0x0436], &[0x0100], oem));
+        let widen = |byte| if byte == 0x86 { 0x0416 } else { u16::from(byte) };
+        assert_eq!(
+            dns_host_name_to_computer_name(&[0x0436, u16::from(b'a')], oem, widen),
+            Some([0x0416, u16::from(b'A')].to_vec())
+        );
+    }
+
     #[test]
     fn computer_and_domain_names_use_uppercase_oem_comparison() {
-        assert!(equal_computer_name(&u("winlogon"), &u("WINLOGON")));
-        assert!(equal_domain_name(&u("domain"), &u("DOMAIN")));
-        assert!(!equal_computer_name(&u("host1"), &u("host2")));
-        assert!(!equal_computer_name(&u("host"), &u("hostx")));
+        assert!(equal_computer_name(&u("winlogon"), &u("WINLOGON"), oem));
+        assert!(equal_computer_name(&u("domain"), &u("DOMAIN"), oem));
+        assert!(!equal_computer_name(&u("host1"), &u("host2"), oem));
+        assert!(!equal_computer_name(&u("host"), &u("hostx"), oem));
 
         // The local boot OEM path maps unmappable UTF-16 units to '?' just like the existing
         // Unicode-to-OEM exports, so equality follows that narrowed representation.
-        assert!(equal_computer_name(&[0x0100], &[0x0102]));
+        assert!(equal_computer_name(&[0x0100], &[0x0102], oem));
     }
 
     #[test]
     fn dns_host_name_to_computer_name_matches_reactos_shape() {
         assert_eq!(
-            dns_host_name_to_computer_name(&u("workstation.example.test")),
+            dns_host_name_to_computer_name(&u("workstation.example.test"), oem, u16::from),
             Some(u("WORKSTATION"))
         );
         assert_eq!(
-            dns_host_name_to_computer_name(&u("abcdefghijklmnop.example")),
+            dns_host_name_to_computer_name(&u("abcdefghijklmnop.example"), oem, u16::from),
             Some(u("ABCDEFGHIJKLMNO"))
         );
-        assert_eq!(dns_host_name_to_computer_name(&u(".example")), None);
-        assert_eq!(dns_host_name_to_computer_name(&[]), None);
-        assert_eq!(dns_host_name_to_computer_name(&[0x0100]), None);
+        assert_eq!(dns_host_name_to_computer_name(&u(".example"), oem, u16::from), None);
+        assert_eq!(dns_host_name_to_computer_name(&[], oem, u16::from), None);
+        assert_eq!(dns_host_name_to_computer_name(&[0x0100], oem, u16::from), None);
         assert_eq!(
-            dns_host_name_to_computer_name(&u("?host")),
+            dns_host_name_to_computer_name(&u("?host"), oem, u16::from),
             Some(u("?HOST"))
         );
     }
 
     #[test]
     fn hash_unicode_string_matches_x65599_vectors() {
-        assert_eq!(hash_unicode_string(&u("T"), false, 1), Some(0x0000_0054));
-        assert_eq!(hash_unicode_string(&u("Test"), false, 1), Some(0x766b_b952));
-        assert_eq!(hash_unicode_string(&u("TeSt"), false, 1), Some(0x764b_b172));
-        assert_eq!(hash_unicode_string(&u("test"), false, 1), Some(0x4745_d132));
-        assert_eq!(hash_unicode_string(&u("test"), true, 1), Some(0x6689_c132));
-        assert_eq!(hash_unicode_string(&u("TEST"), true, 1), Some(0x6689_c132));
-        assert_eq!(hash_unicode_string(&u("TEST"), false, 1), Some(0x6689_c132));
+        assert_eq!(hash_unicode_string(&u("T"), exact, 1), Some(0x0000_0054));
+        assert_eq!(hash_unicode_string(&u("Test"), exact, 1), Some(0x766b_b952));
+        assert_eq!(hash_unicode_string(&u("TeSt"), exact, 1), Some(0x764b_b172));
+        assert_eq!(hash_unicode_string(&u("test"), exact, 1), Some(0x4745_d132));
+        assert_eq!(hash_unicode_string(&u("test"), upcase_char, 1), Some(0x6689_c132));
+        assert_eq!(hash_unicode_string(&u("TEST"), upcase_char, 1), Some(0x6689_c132));
+        assert_eq!(hash_unicode_string(&u("TEST"), exact, 1), Some(0x6689_c132));
         assert_eq!(
-            hash_unicode_string(&u("t\u{e9}st"), false, 1),
+            hash_unicode_string(&u("t\u{e9}st"), exact, 1),
             Some(0x8845_cfb6)
         );
         assert_eq!(
-            hash_unicode_string(&u("t\u{e9}st"), true, 1),
+            hash_unicode_string(&u("t\u{e9}st"), upcase_char, 1),
             Some(0xa789_bfb6)
         );
         assert_eq!(
-            hash_unicode_string(&u("T\u{c9}ST"), true, 1),
+            hash_unicode_string(&u("T\u{c9}ST"), upcase_char, 1),
             Some(0xa789_bfb6)
         );
         assert_eq!(
-            hash_unicode_string(&u("T\u{c9}ST"), false, 1),
+            hash_unicode_string(&u("T\u{c9}ST"), exact, 1),
             Some(0xa789_bfb6)
         );
         assert_eq!(
             hash_unicode_string(
                 &['T' as u16, 'e' as u16, 's' as u16, 't' as u16, 0, '1' as u16,],
-                false,
+                exact,
                 1,
             ),
             Some(0x3280_3083)
         );
         assert_eq!(
-            hash_unicode_string(&u("abcdef"), false, 0),
+            hash_unicode_string(&u("abcdef"), exact, 0),
             Some(0x9713_18c3)
         );
-        assert_eq!(hash_unicode_string(&u("Test"), false, 0xffff_ffff), None);
+        assert_eq!(hash_unicode_string(&u("Test"), exact, 0xffff_ffff), None);
     }
 
     #[test]
@@ -615,24 +621,24 @@ mod tests {
         use FindCharInUnicodeString::{Found, InvalidFlags, NotFound};
 
         let string = u("I am a string");
-        assert_eq!(find_char_in_unicode_string(0, &string, &u("a")), Found(6));
-        assert_eq!(find_char_in_unicode_string(1, &string, &u("a")), Found(10));
-        assert_eq!(find_char_in_unicode_string(2, &string, &u("a")), Found(2));
-        assert_eq!(find_char_in_unicode_string(3, &string, &u("G")), Found(24));
-        assert_eq!(find_char_in_unicode_string(0, &string, &u("A")), NotFound);
-        assert_eq!(find_char_in_unicode_string(4, &string, &u("A")), Found(6));
-        assert_eq!(find_char_in_unicode_string(6, &string, &u("i")), Found(4));
-        assert_eq!(find_char_in_unicode_string(7, &string, &u("G")), Found(22));
+        assert_eq!(find_char_in_unicode_string(0, &string, &u("a"), upcase_char), Found(6));
+        assert_eq!(find_char_in_unicode_string(1, &string, &u("a"), upcase_char), Found(10));
+        assert_eq!(find_char_in_unicode_string(2, &string, &u("a"), upcase_char), Found(2));
+        assert_eq!(find_char_in_unicode_string(3, &string, &u("G"), upcase_char), Found(24));
+        assert_eq!(find_char_in_unicode_string(0, &string, &u("A"), upcase_char), NotFound);
+        assert_eq!(find_char_in_unicode_string(4, &string, &u("A"), upcase_char), Found(6));
+        assert_eq!(find_char_in_unicode_string(6, &string, &u("i"), upcase_char), Found(4));
+        assert_eq!(find_char_in_unicode_string(7, &string, &u("G"), upcase_char), Found(22));
         assert_eq!(
-            find_char_in_unicode_string(8, &string, &string),
+            find_char_in_unicode_string(8, &string, &string, upcase_char),
             InvalidFlags
         );
 
         let alpha = u("abcdefghijklmnopqrstuvwxyz");
-        assert_eq!(find_char_in_unicode_string(0, &alpha, &[]), NotFound);
-        assert_eq!(find_char_in_unicode_string(2, &alpha, &[]), Found(2));
-        assert_eq!(find_char_in_unicode_string(1, &alpha, &u("rvz")), Found(50));
-        assert_eq!(find_char_in_unicode_string(3, &alpha, &u("rvz")), Found(48));
+        assert_eq!(find_char_in_unicode_string(0, &alpha, &[], upcase_char), NotFound);
+        assert_eq!(find_char_in_unicode_string(2, &alpha, &[], upcase_char), Found(2));
+        assert_eq!(find_char_in_unicode_string(1, &alpha, &u("rvz"), upcase_char), Found(50));
+        assert_eq!(find_char_in_unicode_string(3, &alpha, &u("rvz"), upcase_char), Found(48));
     }
 
     #[test]

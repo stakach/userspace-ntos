@@ -220,7 +220,7 @@ pub fn build_dll_redirection_section_for_assemblies(
             let data_offset = name_offset
                 .checked_add(name_storage)
                 .ok_or(STATUS_NO_MEMORY)?;
-            let hash = strings::hash_unicode_string(&redirect.name, true, HASH_ALGORITHM_X65599)
+            let hash = strings::hash_unicode_string(&redirect.name, strings::upcase_char, HASH_ALGORITHM_X65599)
                 .ok_or(STATUS_SXS_INVALID_ACTCTXDATA_FORMAT)?;
 
             write_u32(&mut section, index_offset, hash)?;
@@ -464,7 +464,7 @@ pub fn find_dll_redirection(
     name: &[u16],
 ) -> Result<Option<DllRedirectionMatch>, NtStatus> {
     let metadata = validate_dll_redirection_section(section)?;
-    let hash = strings::hash_unicode_string(name, true, HASH_ALGORITHM_X65599)
+    let hash = strings::hash_unicode_string(name, strings::upcase_char, HASH_ALGORITHM_X65599)
         .ok_or(STATUS_SXS_INVALID_ACTCTXDATA_FORMAT)?;
 
     for position in 0..metadata.count as usize {
@@ -653,7 +653,7 @@ pub fn build_window_class_redirection_section(
             let data_length = WINDOW_CLASS_REDIRECTION_SIZE
                 .checked_add(combined_strings)
                 .ok_or(STATUS_NO_MEMORY)?;
-            let hash = strings::hash_unicode_string(entry.name, true, HASH_ALGORITHM_X65599)
+            let hash = strings::hash_unicode_string(entry.name, strings::upcase_char, HASH_ALGORITHM_X65599)
                 .ok_or(STATUS_SXS_INVALID_ACTCTXDATA_FORMAT)?;
 
             write_u32(&mut section, index_offset, hash)?;
@@ -856,7 +856,7 @@ pub fn find_window_class_redirection(
     name: &[u16],
 ) -> Result<Option<WindowClassRedirectionMatch>, NtStatus> {
     let metadata = validate_window_class_redirection_section(section, assembly_count)?;
-    let hash = strings::hash_unicode_string(name, true, HASH_ALGORITHM_X65599)
+    let hash = strings::hash_unicode_string(name, strings::upcase_char, HASH_ALGORITHM_X65599)
         .ok_or(STATUS_SXS_INVALID_ACTCTXDATA_FORMAT)?;
     for position in 0..metadata.count as usize {
         let index_offset = usize::try_from(metadata.index_offset)

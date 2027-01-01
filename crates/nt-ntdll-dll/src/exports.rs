@@ -331,6 +331,12 @@ fn nls_is_oem_dbcs() -> bool {
     }
 }
 
+/// The OEM code page's byte for the upper case of `unit`.
+fn nls_upcase_oem_unit(unit: u16) -> u8 {
+    // SAFETY: reads the process's published translation tables.
+    unsafe { nls_oem_narrow_unit(nls_upcase_unit(unit)) }
+}
+
 pub(crate) fn nls_upcase_unit(unit: u16) -> u16 {
     if unit < b'a' as u16 {
         return unit;
@@ -24687,7 +24693,14 @@ pub unsafe extern "system" fn rtl_hash_unicode_string(
     } else {
         unsafe { core::slice::from_raw_parts(buffer, units) }
     };
-    match rtl::strings::hash_unicode_string(src, case_insensitive != 0, hash_algorithm) {
+    let fold = |unit| {
+        if case_insensitive != 0 {
+            nls_upcase_unit(unit)
+        } else {
+            unit
+        }
+    };
+    match rtl::strings::hash_unicode_string(src, fold, hash_algorithm) {
         Some(hash) => unsafe {
             *hash_value = hash;
             STATUS_SUCCESS
@@ -24714,7 +24727,7 @@ pub unsafe extern "system" fn rtl_find_char_in_unicode_string(
 
     let search = unsafe { us_slice(search_string) };
     let matches = unsafe { us_slice(match_string) };
-    match rtl::strings::find_char_in_unicode_string(flags, search, matches) {
+    match rtl::strings::find_char_in_unicode_string(flags, search, matches, nls_upcase_unit) {
         rtl::strings::FindCharInUnicodeString::Found(pos) => unsafe {
             *position = pos;
             STATUS_SUCCESS
@@ -26462,7 +26475,11 @@ pub unsafe extern "system" fn rtl_equal_computer_name(
     }
     // SAFETY: both descriptors are valid per the contract.
     let (name1, name2) = unsafe { (us_slice(computer_name1), us_slice(computer_name2)) };
-    u8::from(rtl::strings::equal_computer_name(name1, name2))
+    u8::from(rtl::strings::equal_computer_name(
+        name1,
+        name2,
+        nls_upcase_oem_unit,
+    ))
 }
 
 /// `RtlEqualDomainName(PUNICODE_STRING, PUNICODE_STRING) -> BOOLEAN` — same comparison as
@@ -26496,7 +26513,12 @@ pub unsafe extern "system" fn rtl_dns_host_name_to_computer_name(
     }
     // SAFETY: dns_host_name is valid per the contract.
     let dns = unsafe { us_slice(dns_host_name) };
-    let computer = match rtl::strings::dns_host_name_to_computer_name(dns) {
+    let computer = match rtl::strings::dns_host_name_to_computer_name(
+        dns,
+        nls_upcase_oem_unit,
+        // SAFETY: reads the process's published translation tables.
+        |byte| unsafe { nls_oem_widen_byte(byte) },
+    ) {
         Some(computer) => computer,
         None => return STATUS_INVALID_COMPUTER_NAME,
     };
