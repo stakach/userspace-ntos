@@ -6575,13 +6575,13 @@ pub(crate) static CENSUS_LAST_DUMP: AtomicU64 = AtomicU64::new(0);
 static OBJ_NS_CENSUS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Rows and held heap bytes of the tables that keep one record per completed operation and
-/// drop it only at teardown, or never: caller IRP terminal ACKs, File storage ACKs, hosted
+/// drop it only at teardown, or never: caller IRP terminal ACKs, hosted
 /// ingress cancellations, DMA private-graph tombstones and DMA adapter tombstones. Sampled like
 /// the object namespace; a flat row count here is what a bounded table looks like.
-static RETAINED_RECORD_CENSUS: [[AtomicU64; 2]; 5] =
-    [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 5];
-const RETAINED_RECORD_NAMES: [&[u8]; 5] =
-    [b"caller-ack", b"file-ack", b"cancel", b"dma-private", b"dma-adapter"];
+static RETAINED_RECORD_CENSUS: [[AtomicU64; 2]; 4] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 4];
+const RETAINED_RECORD_NAMES: [&[u8]; 4] =
+    [b"caller-ack", b"cancel", b"dma-private", b"dma-adapter"];
 
 /// Refresh the retained-record sample if the next [`census_tick_static`] will dump. A table
 /// whose owner is busy keeps its previous sample.
@@ -6589,11 +6589,11 @@ pub(crate) fn sample_retained_record_census(now: u64) {
     if now.wrapping_sub(CENSUS_LAST_DUMP.load(Ordering::Relaxed)) < CENSUS_PERIOD_100NS {
         return;
     }
-    let [caller_acks, file_acks, dma_private, dma_adapter] =
+    let [caller_acks, dma_private, dma_adapter] =
         driver_launch::hosted_retained_record_census();
     let cancellations =
         spawn_hosts::shared_ingress::owner::runtime::hosted_cancellation_census();
-    let samples = [caller_acks, file_acks, Some(cancellations), dma_private, dma_adapter];
+    let samples = [caller_acks, Some(cancellations), dma_private, dma_adapter];
     for (sample, value) in RETAINED_RECORD_CENSUS.iter().zip(samples) {
         if let Some((rows, bytes)) = value {
             sample[0].store(rows as u64, Ordering::Relaxed);

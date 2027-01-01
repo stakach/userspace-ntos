@@ -384,20 +384,8 @@ struct FileStorageRow {
     deferred_name_replacement: Option<SourcePoolAllocationIdentity>,
 }
 static mut FILE_ROWS: Vec<FileStorageRow> = Vec::new();
-#[derive(Clone, Copy)]
-struct FileStorageAck {
-    instance: DriverInstance,
-    domain: HostedDomainIdentity,
-    file_id: u64,
-    file: SourcePoolAllocationIdentity,
-    name: SourcePoolAllocationIdentity,
-}
-static mut FILE_ACKS: Vec<FileStorageAck> = Vec::new();
 fn file_rows() -> &'static mut Vec<FileStorageRow> {
     unsafe { &mut *core::ptr::addr_of_mut!(FILE_ROWS) }
-}
-fn file_acks() -> &'static mut Vec<FileStorageAck> {
-    unsafe { &mut *core::ptr::addr_of_mut!(FILE_ACKS) }
 }
 fn contains_allocation(identity: SourcePoolAllocationIdentity, address: u64) -> bool {
     address >= identity.component_address
@@ -1506,10 +1494,12 @@ pub(super) fn file_storage_retirement_disposition(
     Ok(u64::from(row.name_freed) | (u64::from(row.file_freed) << 1))
 }
 
+/// The component has seen that its File storage is freed, so the row can go. A component that
+/// did not see this reply asks again, perhaps after the address has other storage. The pool
+/// answers that: it never uses an allocation generation twice.
 pub(super) fn acknowledge_file_storage_retirement(
     inst: DriverInstance, file_id: u64, address: u64, file_generation: u64,
 ) -> Result<(), nt_status::NtStatus> {
-    let _durable = crate::allocator::enter_durable();
     let _guard = lock();
     let domain = validate_arena(inst)?;
     let Some(index) = file_rows().iter().position(|row| {
@@ -1518,43 +1508,43 @@ pub(super) fn acknowledge_file_storage_retirement(
             && row.file.pool_generation == file_generation && row.canonical_unbound
             && row.name_freed && row.file_freed && row.deferred_name_owner.is_none()
     }) else {
-        return if file_acks().iter().any(|ack| {
-            same_arena(ack.instance, inst) && ack.domain == domain
-                && ack.file_id == file_id && ack.file.component_address == address
-                && ack.file.pool_generation == file_generation
-        }) { Ok(()) } else { Err(nt_status::NtStatus::INVALID_HANDLE) };
+        // A row for this storage, or for earlier storage here, is not acknowledged yet.
+        if file_rows().iter().any(|row| {
+            same_arena(row.instance, inst) && row.file.component_address == address
+                && row.file.pool_generation <= file_generation
+        }) {
+            return Err(nt_status::NtStatus::INVALID_HANDLE);
+        }
+        let _pool = unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }
+            .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+        return if unsafe {
+            hosted_instance_pool_allocation_is_retired_unlocked(inst, address, file_generation)
+        } { Ok(()) } else { Err(nt_status::NtStatus::INVALID_HANDLE) };
     };
-    let row = &file_rows()[index];
-    file_acks().try_reserve(1).map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    file_acks().push(FileStorageAck {
-        instance: row.instance, domain: row.domain, file_id: row.file_id,
-        file: row.file, name: row.name,
-    });
     file_rows().swap_remove(index);
     Ok(())
 }
 
 /// Rows and heap bytes of the tables here that keep one record per completed operation
-/// until instance teardown: File storage ACKs, DMA private-graph tombstones and DMA adapter
-/// tombstones. `None` while another lane holds the catalog.
-pub(super) fn retained_record_census() -> Option<[(usize, usize); 3]> {
+/// until instance teardown: DMA private-graph tombstones and DMA adapter tombstones. `None`
+/// while another lane holds the catalog.
+pub(super) fn retained_record_census() -> Option<[(usize, usize); 2]> {
     LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).ok()?;
     let _guard = Guard;
     Some([
-        (file_acks().len(), file_acks().capacity() * core::mem::size_of::<FileStorageAck>()),
         dma_private_graph::tombstone_census(),
         dma_adapter_pair::tombstone_census(),
     ])
 }
 
-pub(super) fn drain_file_storage_acknowledgements(
+/// A driver can be torn down only after all its File storage is freed and acknowledged.
+pub(super) fn require_no_file_storage(
     inst: DriverInstance,
 ) -> Result<(), nt_status::NtStatus> {
     let _guard = lock();
     if file_rows().iter().any(|row| same_arena(row.instance, inst) || same_pool(row.instance, inst)) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    file_acks().retain(|ack| !same_arena(ack.instance, inst));
     Ok(())
 }
 

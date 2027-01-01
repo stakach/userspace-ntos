@@ -5374,6 +5374,16 @@ unsafe fn hosted_instance_pool_free(inst: DriverInstance, p: u64) -> bool {
     hosted_instance_pool_free_unlocked(inst, p)
 }
 
+/// Whether the block that got `generation` at `p` is no longer allocated. An inconsistent pool
+/// proves nothing.
+unsafe fn hosted_instance_pool_allocation_is_retired_unlocked(
+    inst: DriverInstance,
+    p: u64,
+    generation: u64,
+) -> bool {
+    hosted_pool_arena(inst.exec_pool_va).is_retired(p, generation) == Some(true)
+}
+
 /// Every record the root makes of a driver's block starts here. The driver must then ask the root
 /// to free the block; see `pool_free_private`.
 unsafe fn hosted_instance_pool_allocation_is_free_unlocked(
@@ -62083,17 +62093,16 @@ pub(crate) fn hosted_irq_delivery_census() -> (u64, u64, u64, u64, u64) {
 }
 
 /// Rows and heap bytes of the driver-host tables that keep one record per completed operation
-/// until instance teardown: caller IRP terminal ACKs, File storage ACKs, DMA private-graph
-/// tombstones and DMA adapter tombstones. A table whose owner is busy reports `None`.
-pub(crate) fn hosted_retained_record_census() -> [Option<(usize, usize)>; 4] {
-    let [file_acks, dma_private, dma_adapter] =
+/// until instance teardown: caller IRP terminal ACKs, DMA private-graph tombstones and DMA
+/// adapter tombstones. A table whose owner is busy reports `None`.
+pub(crate) fn hosted_retained_record_census() -> [Option<(usize, usize)>; 3] {
+    let [dma_private, dma_adapter] =
         match hosted_device_allocations::retained_record_census() {
             Some(rows) => rows.map(Some),
-            None => [None; 3],
+            None => [None; 2],
         };
     [
         hosted_source_irp_ledger::caller_terminal_ack_census(),
-        file_acks,
         dma_private,
         dma_adapter,
     ]
@@ -69365,7 +69374,7 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
         unsafe { hosted_device_allocations::drain_dma_adapter_tombstones(inst)? };
         unsafe { hosted_device_allocations::drain_dma_private_tombstones(inst)? };
         unsafe { hosted_device_allocations::drain_interrupt_projection_tombstones(inst)? };
-        hosted_device_allocations::drain_file_storage_acknowledgements(inst)?;
+        hosted_device_allocations::require_no_file_storage(inst)?;
         hosted_source_irp_ledger::drain_caller_terminal_acks(i)?;
         if !hosted_device_allocations::instance_quiesced(inst) {
             return Err(nt_status::NtStatus::DEVICE_BUSY);
