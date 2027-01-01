@@ -728,9 +728,36 @@ impl ExecNtHandler {
     ) -> Result<u64, u32> {
         let _durable = allocator::enter_durable();
         let reference = admission.existing.ok_or(0xC000_0008u32)?;
-        let identity = reference.identity();
         self.pm
             .validate_native_handle_caller(admission.subject.caller())?;
+        self.publish_section_reference(reference, admission.granted_access, publication)
+    }
+
+    /// Open a handle of `caller` to the data Section that `reference` keeps.
+    pub(crate) fn open_section_reference_handle(
+        &mut self,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        reference: SectionReference,
+        granted_access: u32,
+        attributes: u32,
+    ) -> Result<u64, u32> {
+        let _durable = allocator::enter_durable();
+        let mut publication = self.pm.reserve_native_section_handle(caller, attributes)?;
+        let opened = self.publish_section_reference(reference, granted_access, &mut publication);
+        if opened.is_err() {
+            publication.abort(&mut self.pm).expect("failed Section open reservation");
+        }
+        opened
+    }
+
+    /// Bind the reserved handle to the referenced Section and publish it.
+    fn publish_section_reference(
+        &mut self,
+        reference: SectionReference,
+        granted_access: u32,
+        publication: &mut nt_process::NativeSectionHandlePublication,
+    ) -> Result<u64, u32> {
+        let identity = reference.identity();
         let had_handle = self
             .pm
             .handle_object_count(nt_process::HandleObject::Section(
@@ -744,7 +771,7 @@ impl ExecNtHandler {
         publication.bind(
             &mut self.pm,
             identity.index() as nt_process::SectionId,
-            admission.granted_access,
+            granted_access,
         )?;
         if !had_handle && !table.bind_section_reference_handle(reference, publication.value()) {
             return Err(0xC000_0008);

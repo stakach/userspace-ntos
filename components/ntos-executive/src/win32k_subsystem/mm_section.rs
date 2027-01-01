@@ -5,7 +5,8 @@ use nt_io_manager::win32k_mm_section_wire::{self as wire, MmSectionCreateRequest
 
 use wire::{OP_CREATE_OBJECT as CREATE, OP_REFERENCE as REFERENCE,
     OP_DEREFERENCE as DEREFERENCE, OP_MAP as MAP, OP_UNMAP as UNMAP,
-    OP_MAP_CLIENT as MAP_CLIENT, OP_UNMAP_CLIENT as UNMAP_CLIENT};
+    OP_MAP_CLIENT as MAP_CLIENT, OP_UNMAP_CLIENT as UNMAP_CLIENT,
+    OP_REFERENCE_HANDLE as REFERENCE_HANDLE, OP_OPEN_HANDLE as OPEN_HANDLE};
 
 // Bounded boot timing for the Section path used by CSRSS font initialization.
 // These counters are observations only; the exact Section and FileObject identities
@@ -135,6 +136,36 @@ pub(super) unsafe fn reference(object: u64, release: bool) -> Result<u64, i32> {
         crate::provider_bugcheck::report(0xc4, [W32_SECTION_CREATE_LABEL, object, count, spare]);
     }
     Ok(count)
+}
+
+/// The object a Section handle names, with a new reference, and the handle's access.
+pub(super) unsafe fn reference_handle(
+    handle: u64, access: u32, mode: u64,
+) -> Result<(u64, u32), i32> {
+    loop {
+        let (status, object, granted) = call_with_options(
+            REFERENCE_HANDLE, handle, u64::from(access), u64::from(mode as u8 != 0));
+        // Another lane holds the pool. The root did nothing, so the same request may go again.
+        if status as u32 == nt_process::STATUS_DEVICE_BUSY { continue; }
+        if status != 0 { return Err(status); }
+        if object == 0 || granted > u64::from(u32::MAX) {
+            crate::provider_bugcheck::report(
+                0xc4, [W32_SECTION_CREATE_LABEL, REFERENCE_HANDLE, object, granted]);
+        }
+        return Ok((object, granted as u32));
+    }
+}
+
+/// A new handle of the running process to a Section object.
+pub(super) unsafe fn open_handle(object: u64, access: u32, attributes: u32) -> Result<u64, i32> {
+    let (status, handle, spare) = call_with_options(
+        OPEN_HANDLE, object, u64::from(access), u64::from(attributes));
+    if status != 0 { return Err(status); }
+    if handle == 0 || spare != 0 {
+        crate::provider_bugcheck::report(
+            0xc4, [W32_SECTION_CREATE_LABEL, OPEN_HANDLE, object, handle]);
+    }
+    Ok(handle)
 }
 
 pub(super) unsafe fn map(object: u64, size: u64) -> Result<(u64, u64), i32> {

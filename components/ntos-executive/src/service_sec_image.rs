@@ -8097,7 +8097,9 @@ pub(crate) unsafe fn service_win32k_section_create_request(
         Ok(handler) if registered_section_table_for_handler(handler).is_ok() => handler,
         Ok(_) => return SubmitResult::Ready((0xC000_00A3u32 as i32, 0, 0, 0)),
         Err(_) => {
-            if bootstrap_section_table().is_err() || op == mm_wire::OP_MAP_CLIENT
+            if bootstrap_section_table().is_err()
+                || matches!(op, mm_wire::OP_MAP_CLIENT | mm_wire::OP_REFERENCE_HANDLE
+                    | mm_wire::OP_OPEN_HANDLE)
                 || !crate::provider_section_broker::bootstrap_caller_admitted(caller)
             {
                 return SubmitResult::Ready((0xC000_00A3u32 as i32, 0, 0, 0));
@@ -8129,6 +8131,30 @@ pub(crate) unsafe fn service_win32k_section_create_request(
             );
         }
     };
+    if matches!(op, mm_wire::OP_REFERENCE_HANDLE | mm_wire::OP_OPEN_HANDLE) {
+        use crate::provider_mm_section_objects::{self as objects, PrepareFailure};
+        let physical = match crate::provider_service_ingress::physical_win32k_provider(
+            channel, route, dispatch,
+        ) {
+            Ok(physical) => physical,
+            Err(status) => return SubmitResult::Ready((status as i32, 0, 0, 0)),
+        };
+        let (Ok(access), Ok(option)) = (u32::try_from(second), u32::try_from(third)) else {
+            return SubmitResult::Ready((nt_process::STATUS_INVALID_PARAMETER as i32, 0, 0, 0));
+        };
+        let handler = handler as *mut ExecNtHandler;
+        let result = if op == mm_wire::OP_REFERENCE_HANDLE {
+            objects::reference_handle(handler, physical, caller, first, access, option != 0)
+        } else {
+            objects::open_handle(handler, physical, caller, first, access, option)
+                .map(|handle| (handle, 0)).map_err(PrepareFailure::from)
+        };
+        return match result {
+            Ok((first, second)) => SubmitResult::Ready((0, first, second, 0)),
+            Err(PrepareFailure::Definite(status)) => SubmitResult::Ready((status as i32, 0, 0, 0)),
+            Err(PrepareFailure::EffectUncertain { .. }) => SubmitResult::EffectUncertain,
+        };
+    }
     if matches!(op, mm_wire::OP_REFERENCE | mm_wire::OP_MAP | mm_wire::OP_MAP_CLIENT)
     {
         if (op != mm_wire::OP_MAP_CLIENT && third != 0)

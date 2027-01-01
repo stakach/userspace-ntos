@@ -8086,6 +8086,17 @@ extern "win64" fn s_ob_open_object_by_pointer(
             write_unaligned(handle, FAKE_PROCESS_HANDLE);
             return 0;
         }
+        if obj_type == nt_object_manager::object_type::section_object_type_addr() {
+            return match mm_section::open_handle(
+                object, desired_access as u32, handle_attributes as u32,
+            ) {
+                Ok(opened) => {
+                    write_unaligned(handle, opened);
+                    0
+                }
+                Err(status) => status,
+            };
+        }
         let Some(kind) = classify_type(obj_type) else {
             return STATUS_OBJECT_TYPE_MISMATCH;
         };
@@ -8431,6 +8442,22 @@ extern "win64" fn s_ob_reference_object_by_handle(
             assert_eq!(release_status, 0, "provider Event publication rollback failed");
             unsafe { write_unaligned(object_out, 0) };
             return 0xC000_0001u32 as i32;
+        }
+        return 0;
+    }
+    if obj_type == nt_object_manager::object_type::section_object_type_addr() {
+        let (object, granted) = match unsafe {
+            mm_section::reference_handle(handle, access as u32, mode)
+        } {
+            Ok(found) => found,
+            Err(status) => return status,
+        };
+        unsafe { write_unaligned(object_out, object) };
+        if !handle_info.is_null() {
+            unsafe {
+                write_unaligned(handle_info as *mut u32, 0);
+                write_unaligned(handle_info.add(4) as *mut u32, granted);
+            }
         }
         return 0;
     }

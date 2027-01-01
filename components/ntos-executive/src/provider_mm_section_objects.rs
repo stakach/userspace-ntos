@@ -221,6 +221,16 @@ pub(crate) unsafe fn prepare_bootstrap(
         (&mut *sections).clear_section(identity.index());
         return Err(NO_MEMORY.into());
     };
+    prepare_reference(core::ptr::null_mut(), sections, reference, physical)
+}
+
+/// The object of the Section that `reference` keeps. The object owns the reference from here on.
+unsafe fn prepare_reference(
+    handler: *mut ExecNtHandler,
+    sections: *mut GenericSectionTable,
+    reference: SectionReference,
+    physical: runtime::PhysicalSource,
+) -> Result<u64, PrepareFailure> {
     if (&mut *core::ptr::addr_of_mut!(OBJECTS)).try_reserve(1).is_err() {
         assert!((&mut *sections).release_section_reference(reference));
         return Err(NO_MEMORY.into());
@@ -253,7 +263,7 @@ pub(crate) unsafe fn prepare_bootstrap(
         &mut **rows.last_mut().unwrap() as *mut Object
     };
     let Some(slot) = try_alloc_slot() else {
-        if abort(core::ptr::null_mut(), address, physical).is_err() {
+        if abort(handler, address, physical).is_err() {
             (*row).uncertain = true;
             return Err(PrepareFailure::EffectUncertain { address });
         }
@@ -289,6 +299,65 @@ pub(crate) unsafe fn reference(
     let token = (&mut *table(handler)?).retain_section_reference(source).ok_or(NO_MEMORY)?;
     (*row).references.push(token);
     Ok((*row).references.len() as u64)
+}
+
+/// `ObReferenceObjectByHandle` for `MmSectionObjectType`: the object and the handle's access.
+pub(crate) unsafe fn reference_handle(
+    handler: *mut ExecNtHandler,
+    physical: runtime::PhysicalSource,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    handle: u64,
+    desired_access: u32,
+    user_mode: bool,
+) -> Result<(u64, u64), PrepareFailure> {
+    let _durable = crate::allocator::enter_durable();
+    if user_mode && nt_process::native_handle::names_kernel_table(handle) {
+        return Err(INVALID.into());
+    }
+    let named = (*handler).pm.lookup_native_section_handle(caller, handle)?;
+    if user_mode && desired_access & !named.granted_access() != 0 {
+        return Err(nt_process::STATUS_ACCESS_DENIED.into());
+    }
+    let granted = u64::from(named.granted_access());
+    // Image Sections have their own store and no kernel object here.
+    if crate::native_image_sections::NativeImageSectionId::from_section_id(named.section()).is_some() {
+        return Err(NOT_SUPPORTED.into());
+    }
+    let sections = table(handler)?;
+    let identity = (&*sections).section_identity(named.section() as usize).ok_or(INVALID)?;
+    let existing = (&*core::ptr::addr_of!(OBJECTS)).iter()
+        .find(|row| row.published && !row.retiring && !row.uncertain
+            && row.physical.domain == physical.domain && row.physical.pml4 == physical.pml4
+            && row.references.last().is_some_and(|held| held.identity() == identity))
+        .map(|row| row.address);
+    if let Some(address) = existing {
+        reference(handler, address, physical)?;
+        return Ok((address, granted));
+    }
+    provider_identity(physical)?;
+    if physical.pml4 == 0 { return Err(INVALID.into()); }
+    let held = (&mut *sections).retain_section(identity).ok_or(NO_MEMORY)?;
+    let address = prepare_reference(handler, sections, held, physical)?;
+    publish(address, physical).expect("a new Section object is unpublished");
+    Ok((address, granted))
+}
+
+/// `ObOpenObjectByPointer` for an unnamed data Section, which has no descriptor to check.
+pub(crate) unsafe fn open_handle(
+    handler: *mut ExecNtHandler,
+    physical: runtime::PhysicalSource,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    address: u64,
+    desired_access: u32,
+    attributes: u32,
+) -> Result<u64, u32> {
+    let row = object(address, physical)?;
+    if !(*row).published || (*row).retiring || (*row).uncertain { return Err(INVALID); }
+    let held = (*row).references.last().copied().ok_or(INVALID)?;
+    let section = held.identity().index() as nt_process::SectionId;
+    if (*handler).named_data_section_descriptor(section).is_some() { return Err(NOT_SUPPORTED); }
+    let granted = nt_security::NamedObjectType::Section.creator_access(desired_access);
+    (*handler).open_section_reference_handle(caller, held, granted, attributes)
 }
 
 pub(crate) unsafe fn dereference(

@@ -194,7 +194,7 @@ fn named_section_open_uses_typed_canonical_handles_without_identity_bypass() {
     let mut existing = Calls::default();
     existing.visit_block(&method(
         &source("exec_named_data_sections.rs"),
-        "publish_existing_data_section",
+        "publish_section_reference",
     ));
     for required in ["bind", "bind_section_reference_handle", "publish"] {
         assert!(
