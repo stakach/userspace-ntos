@@ -149,7 +149,7 @@ pub(super) fn owns_root_cap(cap: u64) -> bool {
     if cap == 0 {
         return false;
     }
-    if driver_launch::ps_pool_alias_owns_cap(cap) { return true; }
+    if driver_launch::win32k_page_alias_owns_cap(cap) { return true; }
     let Ok(_borrow) = Borrow::acquire() else {
         return true;
     };

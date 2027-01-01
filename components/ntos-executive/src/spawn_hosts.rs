@@ -188,6 +188,33 @@ pub(crate) struct HostCaps {
     pub io_port_faults: bool,
 }
 
+/// The paging structures a component's stack needs beside those of the executive image.
+#[derive(Clone, Copy)]
+pub(crate) enum StackPaging {
+    /// None: the stack lies in a page table of the image.
+    Image,
+    /// A page table. The image's page directory reaches the stack.
+    Table,
+    /// Every level below the PML4.
+    Hierarchy,
+}
+
+impl StackPaging {
+    /// Object type and map label of each structure, from the top down.
+    fn structures(self) -> &'static [(u64, u64)] {
+        const ALL: [(u64, u64); 3] = [
+            (OBJ_X86_PDPT, LBL_X86_PDPT_MAP),
+            (OBJ_X86_PAGE_DIRECTORY, LBL_X86_PAGE_DIRECTORY_MAP),
+            (OBJ_X86_PAGE_TABLE, LBL_X86_PAGE_TABLE_MAP),
+        ];
+        match self {
+            Self::Image => &[],
+            Self::Table => &ALL[2..],
+            Self::Hierarchy => &ALL,
+        }
+    }
+}
+
 /// Fully declarative description of an isolated component to spawn. DATA only — the POLICY
 /// (which frames/VAs/rights/caps). [`spawn_component`] turns it into the seL4 MECHANISM.
 pub(crate) struct ComponentDescriptor<'a> {
@@ -205,11 +232,10 @@ pub(crate) struct ComponentDescriptor<'a> {
     pub lazy_image: bool,
     /// Map the heap PT (`HEAP_BASE`) as part of the skeleton (kmdf/win32k need it before regions).
     pub map_heap_pt: bool,
-    /// Stack: base VA, frame count, and whether it needs its OWN dedicated PT (win32k's stack is
-    /// at a private VA outside the image skeleton).
+    /// Stack: base VA, frame count, and the paging structures it needs of its own.
     pub stack_base: u64,
     pub stack_frames: u64,
-    pub stack_dedicated_pt: bool,
+    pub stack_paging: StackPaging,
     /// Additional regions (heap, MMIO BARs, DMA, staging buffers, arenas, shared pages, …), in
     /// map order. Mapped after the image + stack + IPC buffer.
     pub regions: &'a [Region],
@@ -443,7 +469,7 @@ fn component_descriptor_map_cap_count(d: &ComponentDescriptor, img_count: u64) -
     } else {
         0
     };
-    let stack_pt_caps = u64::from(d.stack_dedicated_pt);
+    let stack_pt_caps = d.stack_paging.structures().len() as u64;
     let region_caps = d.regions.iter().fold(0u64, |acc, r| {
         acc.saturating_add(r.pts).saturating_add(r.count)
     });
@@ -926,12 +952,12 @@ unsafe fn spawn_component_inner(d: &ComponentDescriptor, resume: bool) -> Spawne
         trace_component_spawn_stage(b"image-mapped", img_count, map_cap_bank.count);
     }
     // Stack.
-    if d.stack_dedicated_pt {
+    for &(object_type, map_label) in d.stack_paging.structures() {
         component_map_paging_cap(
             &mut map_cap_bank,
-            b"stack-pt-map",
-            OBJ_X86_PAGE_TABLE,
-            LBL_X86_PAGE_TABLE_MAP,
+            b"stack-paging-map",
+            object_type,
+            map_label,
             d.stack_base,
             pml4,
         );
@@ -1273,7 +1299,7 @@ pub(crate) unsafe fn spawn_storage_host(
         map_heap_pt: true,
         stack_base: STACK_BASE,
         stack_frames: STACK_FRAMES,
-        stack_dedicated_pt: false,
+        stack_paging: StackPaging::Image,
         regions: &regions[..n],
         granted: GrantedCaps {
             result_ntfn: Some(result_cap),
@@ -7410,6 +7436,11 @@ unsafe fn pump_service_win32k_fault(
     }
     // Hard walls: a genuine null/low deref, a W^X write into the RX image, or the demand cap.
     if addr < 0x10000 || in_image || demand >= ch.demand_cap {
+        crate::win32k_glue::win32k_dispatch_backtrace();
+        return false;
+    }
+    // A page here would hide that a stack has overflowed.
+    if nt_executive_layout::root::WIN32K_STACKS.contains(addr, 1) {
         crate::win32k_glue::win32k_dispatch_backtrace();
         return false;
     }

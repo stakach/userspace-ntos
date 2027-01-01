@@ -219,11 +219,11 @@ pub(crate) fn service(
                 let result = crate::service_sec_image::with_provider_process_manager(|pm| {
                     pm.validate_native_handle_caller(caller)?;
                     let (body, _references) = pm.lookup_kernel_process_by_id(pid)?;
-                    let projected = if driver_ps_pool_alias::contains(
+                    let projected = if driver_win32k_pages::contains(
                         body,
                         nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES,
                     ) {
-                        driver_ps_pool_alias::grant(
+                        driver_win32k_pages::grant(
                             inst,
                             body,
                             nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES,

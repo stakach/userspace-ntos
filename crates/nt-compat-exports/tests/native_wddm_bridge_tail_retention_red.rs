@@ -123,6 +123,7 @@ fn complete_provider_export_marshal(
     _: &mut u64, _: bool,
 ) { COPYOUTS.fetch_add(1, Ordering::Relaxed); }
 unsafe fn trace(_: &[u8], _: u64, _: u64, _: &[u64], _: u64) {}
+unsafe fn trace_failed_request<T>(_: &T) {}
 unsafe fn reject(_: &[u8], _: u64, status: i32) -> (i32, u64) {
     REJECTS.fetch_add(1, Ordering::Relaxed);
     (status, 0)

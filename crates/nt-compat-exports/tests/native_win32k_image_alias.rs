@@ -209,8 +209,10 @@ mod nt_memory_manager {
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
 mod nt_executive_layout { pub mod root {
-    pub struct Region { pub base: u64 }
-    pub const FIXED_LOW: Region = Region { base: 0x100_0000_0000 }; pub const DISPLAY_WINDOW: Region = Region { base: 0x200_0000_0000 };
+    pub struct Region { pub base: u64, pub len: u64 }
+    impl Region { pub fn contains(&self, base: u64, len: u64) -> bool { base >= self.base && base + len <= self.base + self.len } }
+    pub const FIXED_LOW: Region = Region { base: 0x100_0000_0000, len: 0x1000 }; pub const DISPLAY_WINDOW: Region = Region { base: 0x200_0000_0000, len: 0x1000 };
+    pub const WIN32K_STACKS: Region = Region { base: 0x800_0480_0000, len: 0x100_0000 };
 } }
 mod borrowed_client_pages {
     #[derive(Clone, Copy)] pub struct BorrowedPage { pub frame: u64 }
@@ -554,6 +556,17 @@ fn a_hole_in_win32ks_own_memory_is_not_the_clients_fault() {
     assert!(!serve(0x100_0a12_3000, 6));
     assert!(unsafe { pump_client_view_refusal(&CHANNEL, 0x100_0a12_3000, 6) }.is_none());
     world(|w| assert!(w.own.is_empty()));
+}
+/// win32k gets a page of its own above the user addresses, but not beside a stack, where it would
+/// hide an overflow.
+#[test]
+fn a_fault_beside_a_stack_maps_nothing() {
+    world(|w| w.kind = 0);
+    with(Backing::Absent);
+    assert!(!serve(0x800_0480_0000 + 0x1f_fff8, 6));
+    world(|w| assert!(w.own.is_empty()));
+    assert!(serve(0x800_0580_0000, 6), "the band ends here");
+    world(|w| assert_eq!(w.own, [0x800_0580_0000]));
 }
 #[test]
 fn a_private_page_without_a_vad_is_mapped_as_before() {
