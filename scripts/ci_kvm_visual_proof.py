@@ -514,6 +514,15 @@ def _title_anchored_console_crops(image):
     return tuple(crops)
 
 
+def _without_frame(windows):
+    """Consoles without their frame and scroll bar, whose lines can be read as characters.
+
+    The caption and the text stay.
+    """
+    return tuple((left + 6, top + 4, right - 24, bottom - 8)
+                 for left, top, right, bottom in windows)
+
+
 def _filebasic_console_crop(image, region):
     """Move a FileBasic region with the one visible Command Prompt window.
 
@@ -560,7 +569,9 @@ def prove_ready_prompt(image):
     transcript = proof.ocr_text
     def candidate_crops():
         yield from READY_CONSOLE_CROPS
-        yield from _title_anchored_console_crops(image)
+        windows = _title_anchored_console_crops(image)
+        yield from windows
+        yield from _without_frame(windows)
 
     for crop in candidate_crops():
         try:
@@ -651,8 +662,8 @@ def prove_ver_input(image):
     if proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
     transcript = proof.ocr_text
-    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS,
-                                 *_title_anchored_console_crops(image))))
+    windows = _title_anchored_console_crops(image)
+    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS, *windows, *_without_frame(windows))))
     for console in crops:
         crop = (console[0], console[1], console[2],
                 min(console[3], console[1] + 126))

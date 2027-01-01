@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from scripts.ci_kvm_visual_proof import (
     _contains_start_search_edit_surface, locate_start_search_edit,
     VisualProof, prove_foreground_console_present,
     prove_hovered_command_prompt_search_result, prove_same_start_search_surface,
-    prove_start_menu_dismissed,
+    prove_start_menu_dismissed, prove_ver_input,
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "start_menu_glass_53120460504"
@@ -100,7 +101,19 @@ class GlassStartMenuTests(unittest.TestCase):
 
 
 class GlassConsoleTests(unittest.TestCase):
-    """The startup console of KVM 53118992179 over the wallpaper, as glass."""
+    """Consoles over the wallpaper, as glass.
+
+    `active` and `inactive` are the startup console of KVM 53118992179, `ver-input` is the
+    Command Prompt of 53125299914, whose frame and scroll bar were read as characters.
+    """
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_a_typed_command_is_read_without_the_window_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "console.ppm"
+            image.write_bytes(gzip.decompress((CONSOLES / "ver-input.ppm.gz").read_bytes()))
+            proof = prove_ver_input(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
 
     def test_an_active_and_an_inactive_console_are_found(self):
         for name in ("active", "inactive"):
