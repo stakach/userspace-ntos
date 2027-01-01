@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod live_index;
 mod records;
 
 static NEXT_ALLOCATION_CATALOG_ID: AtomicU64 = AtomicU64::new(1);
@@ -96,6 +97,8 @@ struct ProviderAllocationRecord {
     tag: u32,
     /// Stable record slot of the immediate live enclosing allocation.
     parent: Option<usize>,
+    /// The slot retired before this one, while this one is retired too.
+    next_dead: Option<usize>,
 }
 
 impl ProviderAllocationRecord {
@@ -111,6 +114,7 @@ impl ProviderAllocationRecord {
         capacity: 0,
         tag: 0,
         parent: None,
+        next_dead: None,
     };
 
     fn snapshot(self, slot: usize) -> Result<ProviderAllocationSnapshot, ProviderAllocationError> {
@@ -148,12 +152,9 @@ pub struct ProviderAllocationCatalog {
     /// a laminar family (nested or disjoint, unique bases), so every allocation overlapping a
     /// range is either inside it (a contiguous run of this index) or one of its containers (the
     /// parent chain of its predecessor).
-    live_by_base: Vec<usize>,
-    /// Retired slots, ascending, for lowest-slot reuse.
-    dead_slots: Vec<usize>,
-    /// Retired slots keyed by (arena id, arena generation, base, slot), so re-registering the
-    /// same address in the same arena reuses that address's slot.
-    dead_by_key: Vec<(u64, u64, u64, usize)>,
+    live_by_base: live_index::LiveIndex,
+    /// The slot retired last. It is used again first; its generation tells the uses apart.
+    last_dead: Option<usize>,
     pins: Vec<ProviderAllocationPinRecord>,
     next_pin_id: u64,
     #[cfg(test)]
@@ -175,9 +176,8 @@ impl ProviderAllocationCatalog {
         Self {
             catalog_id: 0,
             records: records::Records::new(),
-            live_by_base: Vec::new(),
-            dead_slots: Vec::new(),
-            dead_by_key: Vec::new(),
+            live_by_base: live_index::LiveIndex::new(),
+            last_dead: None,
             pins: Vec::new(),
             next_pin_id: 1,
             #[cfg(test)]
@@ -224,7 +224,7 @@ impl ProviderAllocationCatalog {
     /// over the live index, allocation-free, for a periodic census.
     pub fn live_by_arena(&self, out: &mut [(ProviderArenaIdentity, usize)]) -> usize {
         let mut seen = 0;
-        for &slot in &self.live_by_base {
+        for slot in self.live_by_base.iter() {
             let arena = self.records[slot].arena;
             let known = seen.min(out.len());
             match out[..known].iter_mut().find(|(known, _)| *known == arena) {
@@ -244,7 +244,7 @@ impl ProviderAllocationCatalog {
     /// returns how many tags were seen. Allocation-free, for a periodic census.
     pub fn live_by_tag(&self, arena: ProviderArenaIdentity, out: &mut [(u32, usize, u64)]) -> usize {
         let mut seen = 0;
-        for &slot in &self.live_by_base {
+        for slot in self.live_by_base.iter() {
             let record = self.records[slot];
             if record.arena != arena {
                 continue;
@@ -291,9 +291,11 @@ impl ProviderAllocationCatalog {
             .ok_or(ProviderAllocationError::InvalidRange)?;
         // Allocations starting inside the new range must lie wholly inside it.
         let first_inside = self.live_by_position(base);
-        let after_inside = self.live_by_position(end);
-        for &slot in &self.live_by_base[first_inside..after_inside] {
+        for slot in self.live_by_base.after(first_inside) {
             let record = self.records[slot];
+            if record.base >= end {
+                break;
+            }
             if record.retiring || record.arena == arena || record.base == base || record.end() > end {
                 return Err(ProviderAllocationError::AddressInUse);
             }
@@ -301,7 +303,7 @@ impl ProviderAllocationCatalog {
         // Allocations starting below it overlap only as containers of its predecessor; each
         // must contain the whole range. The first such container is the innermost parent.
         let mut parent: Option<usize> = None;
-        let mut container = first_inside.checked_sub(1).map(|position| self.live_by_base[position]);
+        let mut container = self.live_by_base.before(first_inside);
         while let Some(slot) = container {
             let record = self.records[slot];
             if record.end() > base {
@@ -313,13 +315,7 @@ impl ProviderAllocationCatalog {
             container = record.parent;
         }
 
-        let same_address = self.dead_by_key.partition_point(|&(id, generation, dead_base, _)|
-            (id, generation, dead_base) < (arena.id, arena.generation, base));
-        let reusable_slot = self.dead_by_key.get(same_address)
-            .filter(|&&(id, generation, dead_base, _)|
-                (id, generation, dead_base) == (arena.id, arena.generation, base))
-            .map(|&(_, _, _, slot)| slot)
-            .or_else(|| self.dead_slots.first().copied());
+        let reusable_slot = self.last_dead;
         let generation = reusable_slot.map_or(Ok(1), |slot| {
             self.records[slot].generation.checked_add(1)
                 .ok_or(ProviderAllocationError::IdentityExhausted)
@@ -327,23 +323,20 @@ impl ProviderAllocationCatalog {
         let next_slot = reusable_slot.unwrap_or(self.records.len());
         u64::try_from(next_slot).ok().and_then(|slot| slot.checked_add(1))
             .ok_or(ProviderAllocationError::IdentityExhausted)?;
-        // All fallible index growth precedes record and parent-link mutation. Retirement may
-        // later free every slot, so the free-slot indexes reserve room for all of them now.
-        let slots = self.records.len() + usize::from(reusable_slot.is_none());
-        self.live_by_base.try_reserve(1).map_err(|_| ProviderAllocationError::NoCapacity)?;
-        self.dead_slots.try_reserve(slots.saturating_sub(self.dead_slots.len()))
-            .map_err(|_| ProviderAllocationError::NoCapacity)?;
-        self.dead_by_key.try_reserve(slots.saturating_sub(self.dead_by_key.len()))
+        // All fallible growth precedes record and parent-link mutation.
+        let first_inside = self.live_by_base.try_reserve(first_inside)
             .map_err(|_| ProviderAllocationError::NoCapacity)?;
         let slot = match reusable_slot {
             Some(slot) => {
-                self.take_dead_slot(slot);
+                self.last_dead = self.records[slot].next_dead;
                 slot
             }
             None => self.records.try_append().map_err(|_| ProviderAllocationError::NoCapacity)?,
         };
-        for position in first_inside..after_inside {
-            let child = self.live_by_base[position];
+        for child in self.live_by_base.after(first_inside) {
+            if self.records[child].base >= end {
+                break;
+            }
             if self.records[child].parent == parent {
                 self.records[child].parent = Some(slot);
             }
@@ -357,35 +350,15 @@ impl ProviderAllocationCatalog {
             capacity,
             tag,
             parent,
+            next_dead: None,
         };
         self.live_by_base.insert(first_inside, slot);
         self.records[slot].snapshot(slot)
     }
 
-    /// The first position in `live_by_base` whose allocation starts at or above `address`.
-    fn live_by_position(&self, address: u64) -> usize {
-        self.live_by_base.partition_point(|&live| self.records[live].base < address)
-    }
-
-    fn take_dead_slot(&mut self, slot: usize) {
-        let record = self.records[slot];
-        let key = (record.arena.id, record.arena.generation, record.base, slot);
-        if let Ok(position) = self.dead_by_key.binary_search(&key) {
-            self.dead_by_key.remove(position);
-        }
-        if let Ok(position) = self.dead_slots.binary_search(&slot) {
-            self.dead_slots.remove(position);
-        }
-    }
-
-    /// Capacity for every slot was reserved when the slot was last registered.
-    fn record_dead_slot(&mut self, slot: usize) {
-        let record = self.records[slot];
-        let key = (record.arena.id, record.arena.generation, record.base, slot);
-        let position = self.dead_by_key.binary_search(&key).unwrap_err();
-        self.dead_by_key.insert(position, key);
-        let position = self.dead_slots.binary_search(&slot).unwrap_err();
-        self.dead_slots.insert(position, slot);
+    /// The gap before the first live allocation that starts at or above `address`.
+    fn live_by_position(&self, address: u64) -> live_index::Position {
+        self.live_by_base.position(|live| self.records[live].base < address)
     }
 
     pub fn snapshot(
@@ -414,8 +387,8 @@ impl ProviderAllocationCatalog {
         arena: ProviderArenaIdentity,
         base: u64,
     ) -> Result<ProviderAllocationSnapshot, ProviderAllocationError> {
-        let position = self.live_by_base.partition_point(|&slot| self.records[slot].base < base);
-        let slot = *self.live_by_base.get(position).ok_or(ProviderAllocationError::NotFound)?;
+        let slot = self.live_by_base.after(self.live_by_position(base)).next()
+            .ok_or(ProviderAllocationError::NotFound)?;
         let record = &self.records[slot];
         if record.base != base || record.arena != arena {
             return Err(ProviderAllocationError::NotFound);
@@ -446,13 +419,12 @@ impl ProviderAllocationCatalog {
             .checked_add(required)
             .filter(|_| address != 0 && required != 0)
             .ok_or(ProviderAllocationError::InvalidRange)?;
-        let position = self.live_by_base.partition_point(|&slot| {
+        let position = self.live_by_base.position(|slot| {
             #[cfg(test)]
             self.containing_inspections.set(self.containing_inspections.get() + 1);
             self.records[slot].base <= address
         });
-        let mut candidate = position.checked_sub(1)
-            .map(|position| self.live_by_base[position])
+        let mut candidate = self.live_by_base.before(position)
             .ok_or(ProviderAllocationError::NotFound)?;
         let (slot, record) = loop {
             #[cfg(test)]
@@ -537,10 +509,10 @@ impl ProviderAllocationCatalog {
         let snapshot = self.validate_retirement(identity)?;
         let slot = self.slot(identity)?;
         let position = self.live_by_position(snapshot.base);
-        debug_assert_eq!(self.live_by_base.get(position), Some(&slot));
-        self.live_by_base.remove(position);
+        let removed = self.live_by_base.remove(position);
+        debug_assert_eq!(removed, Some(slot));
         self.records[slot].live = false;
-        self.record_dead_slot(slot);
+        self.records[slot].next_dead = self.last_dead.replace(slot);
         Ok(snapshot)
     }
 
@@ -621,8 +593,8 @@ impl ProviderAllocationCatalog {
         }
         // Bases are unique, so the live allocation after this one in base order is inside it
         // exactly when it starts before this one ends.
-        let next = self.live_by_position(retiring.base) + 1;
-        if self.live_by_base.get(next).is_some_and(|&inner|
+        let next = self.live_by_base.after(self.live_by_position(retiring.base)).nth(1);
+        if next.is_some_and(|inner|
             self.records[inner].base < retiring.end())
         {
             return Err(ProviderAllocationError::ContainsLiveAllocations);
@@ -715,6 +687,12 @@ mod tests {
             catalog.retire(allocation.identity).unwrap();
         }
         let budget = 512;
+        // Nor may they shift an index of every live allocation: a temporary surface is one pair.
+        let moves_before = catalog.live_by_base.moves;
+        let low = catalog.register(arena(2), 0x20_0080, 0x40).unwrap();
+        catalog.retire(low.identity).unwrap();
+        let moves = catalog.live_by_base.moves - moves_before;
+        assert!(moves < budget, "one pair moved {moves} index entries");
         catalog.records.visits.set(0);
         let added = catalog.register(arena(2), 0x20_0000 + 8_192 * 0x100, 0x80).unwrap();
         let register_visits = catalog.records.visits.get();
@@ -731,13 +709,13 @@ mod tests {
     #[test]
     fn indexed_catalog_matches_the_direct_overlap_and_reuse_rules() {
         #[derive(Clone, Copy)]
-        struct Model { arena: u64, base: u64, end: u64, live: bool, slot: u64 }
+        struct Model { arena: u64, base: u64, end: u64, live: bool, slot: u64, retired: usize }
         let mut catalog = ProviderAllocationCatalog::new();
         let mut model: Vec<Model> = Vec::new();
         let mut identities: Vec<ProviderAllocationSnapshot> = Vec::new();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
-        for _ in 0..4_000 {
+        for turn in 0..4_000 {
             if next() % 3 == 0 && !identities.is_empty() {
                 let pick = (next() as usize) % identities.len();
                 let snapshot = identities[pick];
@@ -749,6 +727,7 @@ mod tests {
                 assert_eq!(result.is_ok(), !contains);
                 if result.is_ok() {
                     model[row].live = false;
+                    model[row].retired = turn;
                     identities.swap_remove(pick);
                 }
                 continue;
@@ -759,9 +738,8 @@ mod tests {
             let overlap_ok = model.iter().filter(|row| row.live && base < row.end && row.base < end)
                 .all(|row| row.arena != arena_id
                     && ((base < row.base && end >= row.end) || (row.base < base && row.end >= end)));
-            let expected_slot = model.iter().filter(|row| !row.live && row.arena == arena_id
-                    && row.base == base).map(|row| row.slot).min()
-                .or_else(|| model.iter().filter(|row| !row.live).map(|row| row.slot).min());
+            let expected_slot = model.iter().filter(|row| !row.live).max_by_key(|row| row.retired)
+                .map(|row| row.slot);
             let result = catalog.register(arena(arena_id), base, end - base);
             assert_eq!(result.is_ok(), overlap_ok, "register {arena_id}/{base:#x}..{end:#x}");
             if let Ok(snapshot) = result {
@@ -770,7 +748,7 @@ mod tests {
                     assert_eq!(slot, expected);
                     model.retain(|row| row.slot != slot);
                 }
-                model.push(Model { arena: arena_id, base, end, live: true, slot });
+                model.push(Model { arena: arena_id, base, end, live: true, slot, retired: 0 });
                 identities.push(snapshot);
             }
             let probe = 0x1000 + (next() % (72 * 0x100));

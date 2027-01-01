@@ -397,11 +397,18 @@ unsafe fn admit_deferred(handler: &mut ExecNtHandler) {
         return;
     };
     for slot in 0..=last_slot {
+        // Nearly every pending request belongs to a thread without a user APC. Ask that first:
+        // the row is large.
         let next = {
             let table = &*core::ptr::addr_of!(PENDING_FILE_IO);
             table
                 .identity(slot)
-                .and_then(|identity| table.get_exact(identity).map(|pending| (identity, pending)))
+                .and_then(|identity| table.row_exact(identity).map(|pending| (identity, pending)))
+                .filter(|(_, pending)| {
+                    u32::try_from(pending.tid)
+                        .is_ok_and(|tid| handler.pm.peek_user_apc(tid).is_some())
+                })
+                .map(|(identity, pending)| (identity, *pending))
         };
         let Some((identity, pending)) = next else {
             continue;

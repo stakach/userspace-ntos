@@ -169,6 +169,9 @@ pub struct SessionViewBand {
     next_generation: u64,
     committed_pages: u64,
     clients: u64,
+    /// Clients that a walk of the whole band found to alias every committed page, until a page
+    /// is committed or an alias removed. Each win32k call of a client asks.
+    complete_clients: u64,
 }
 
 impl SessionViewBand {
@@ -176,7 +179,15 @@ impl SessionViewBand {
     pub const fn new(base: u64, bytes: u64) -> Self {
         assert!(base % VIEW_ALIGNMENT == 0 && bytes % VIEW_ALIGNMENT == 0 && bytes != 0);
         assert!(base.checked_add(bytes).is_some());
-        Self { base, bytes, rows: Vec::new(), next_generation: 1, committed_pages: 0, clients: 0 }
+        Self {
+            base,
+            bytes,
+            rows: Vec::new(),
+            next_generation: 1,
+            committed_pages: 0,
+            clients: 0,
+            complete_clients: 0,
+        }
     }
 
     pub const fn base(&self) -> u64 {
@@ -344,6 +355,7 @@ impl SessionViewBand {
         let committed = CommittedPage { address: page, frame, provider, clients: 0 };
         row.pages[index] = Page::Committed(committed);
         self.committed_pages += 1;
+        self.complete_clients = 0;
         Ok(committed)
     }
 
@@ -454,19 +466,26 @@ impl SessionViewBand {
     }
 
     /// The first committed page at or after `from` that admitted client `pi` does not alias.
-    pub fn next_unmapped_for_client(&self, pi: usize, from: u64) -> Option<CommittedPage> {
+    pub fn next_unmapped_for_client(&mut self, pi: usize, from: u64) -> Option<CommittedPage> {
         if pi >= MAX_CLIENTS || self.clients & (1 << pi) == 0 {
             return None;
         }
         let bit = 1u64 << pi;
-        self.rows.iter()
+        if self.complete_clients & bit != 0 {
+            return None;
+        }
+        let next = self.rows.iter()
             .flat_map(|row| row.pages.iter())
             .filter_map(|page| match page {
                 Page::Committed(committed) if committed.address >= from
                     && committed.clients & bit == 0 => Some(*committed),
                 _ => None,
             })
-            .min_by_key(|committed| committed.address)
+            .min_by_key(|committed| committed.address);
+        if next.is_none() && from <= self.base {
+            self.complete_clients |= bit;
+        }
+        next
     }
 
     fn committed_mut(&mut self, address: u64) -> Option<&mut CommittedPage> {
@@ -501,6 +520,7 @@ impl SessionViewBand {
         }
         let committed = self.committed_mut(page).ok_or(BandError::NotCommitted)?;
         committed.clients &= !(1 << pi);
+        self.complete_clients &= !(1 << pi);
         Ok(())
     }
 
@@ -511,6 +531,7 @@ impl SessionViewBand {
         }
         let bit = 1u64 << pi;
         self.clients &= !bit;
+        self.complete_clients &= !bit;
         for row in &mut self.rows {
             for page in &mut row.pages {
                 if let Page::Committed(committed) | Page::Retiring(committed) = page {

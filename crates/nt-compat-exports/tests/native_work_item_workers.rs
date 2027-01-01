@@ -97,6 +97,9 @@ fn instance(index: usize) -> Option<DriverInstance> {
     (index == 0).then(|| DriverInstance {
         faulted: FAULTED.load(Ordering::SeqCst), exec_shared_va: SHARED.as_ptr() as u64 })
 }
+fn instance_ref(index: usize) -> Option<&'static DriverInstance> {
+    instance(index).map(|record| &*Box::leak(Box::new(record)))
+}
 unsafe fn driver_instances() -> Option<&'static Vec<()>> {
     static ROWS: std::sync::OnceLock<Vec<()>> = std::sync::OnceLock::new();
     Some(ROWS.get_or_init(|| vec![()]))

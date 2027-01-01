@@ -227,6 +227,10 @@ impl PendingTable {
     fn get_exact(&self, identity: PendingFileIoIdentity) -> Option<PendingFileIo> { unsafe {
         LIVE_ROW.filter(|(key, _)| *key == identity).map(|(_, row)| row)
     } }
+    fn row_exact(&self, identity: PendingFileIoIdentity) -> Option<&PendingFileIo> { unsafe {
+        (&*core::ptr::addr_of!(LIVE_ROW)).as_ref().filter(|(key, _)| *key == identity)
+            .map(|(_, row)| row)
+    } }
 }
 static PENDING_FILE_IO: PendingTable = PendingTable;
 fn thread_wait_state_badge_parked(badge: u64) -> bool { unsafe { PARKED_BADGE == Some(badge) } }

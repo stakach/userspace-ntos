@@ -90,7 +90,7 @@ fn a_parked_receive_is_asked_again_only_after_another_request() {
     let source = include_str!("../../../components/ntos-executive/src/native_alpc_send_receive_work.rs");
     let select = body(source, "fn selected_owner(");
     assert!(select.contains("owner.probe.still_empty(traffic)"));
-    assert!(select.contains("&& !owner.deadline.is_due("));
+    assert!(select.contains("&& !owner.timeout_due()"));
     let pass = body(source, "pub(crate) unsafe fn redrive(");
     let question = pass.find("if owner.submitted_once { owner.probe.ask(&channel.traffic); }")
         .expect("only a repeated request is without effect");

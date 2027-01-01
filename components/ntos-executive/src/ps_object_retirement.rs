@@ -17,17 +17,51 @@ struct Row {
     deletion: Option<ProcessObjectDeletion>,
 }
 
+/// The rows, which can only be changed in a way that makes their census due.
+mod rows {
+    use alloc::vec::Vec;
+
+    #[derive(Default)]
+    pub(super) struct Rows {
+        rows: Vec<super::Row>,
+        census_due: bool,
+    }
+
+    impl core::ops::Deref for Rows {
+        type Target = [super::Row];
+
+        fn deref(&self) -> &[super::Row] {
+            &self.rows
+        }
+    }
+
+    impl Rows {
+        pub(super) fn change(&mut self) -> &mut Vec<super::Row> {
+            self.census_due = true;
+            &mut self.rows
+        }
+
+        /// Whether the rows changed since the last call.
+        pub(super) fn take_census_due(&mut self) -> bool {
+            core::mem::take(&mut self.census_due)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Retirements {
-    rows: Vec<Row>,
+    rows: rows::Rows,
     last_census: [usize; 8],
 }
 
 impl Retirements {
     pub(crate) fn print_census_changes(&mut self) {
         crate::ps_object_backing::print_census_changes();
+        if !self.rows.take_census_due() {
+            return;
+        }
         let mut counts = [0usize; 8];
-        for row in &self.rows {
+        for row in self.rows.iter() {
             counts[0] += 1;
             counts[1] += usize::from(row.owner.is_none() && row.deletion.is_none());
             counts[6] += usize::from(row.backing.is_some());
@@ -93,9 +127,10 @@ impl Retirements {
             };
         }
         self.rows
+            .change()
             .try_reserve(1)
             .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-        self.rows.push(Row {
+        self.rows.change().push(Row {
             candidate,
             provider_badge: badge,
             provider_role: role,
@@ -120,7 +155,7 @@ impl Retirements {
 
     pub(crate) fn mark_execution_retired(&mut self, candidate: ProcessDeletionCandidate) -> Result<(), u32> {
         let row = self.index(candidate)
-            .and_then(|index| self.rows.get_mut(index))
+            .and_then(|index| self.rows.change().get_mut(index))
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         if row.execution_retired {
             return Err(nt_process::STATUS_INVALID_PARAMETER);
@@ -146,7 +181,7 @@ impl Retirements {
         if self.rows[index].owner.is_none() && self.rows[index].deletion.is_none() {
             // This call cannot enter a provider. The prepared native row receives the
             // sole ticket before any subsequent operation may invoke external code.
-            self.rows[index].owner =
+            self.rows.change()[index].owner =
                 Some(pm.withdraw_process_object_if_unreferenced(candidate.pid)?);
         }
         Ok(())
@@ -171,7 +206,7 @@ impl Retirements {
         let index = self
             .index(candidate)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.rows[index]
+        self.rows.change()[index]
             .provider
             .begin()
             .map_err(|_| nt_process::STATUS_INVALID_PARAMETER)
@@ -185,7 +220,7 @@ impl Retirements {
         let index = self
             .index(candidate)
             .expect("provider retirement retains its Ps ticket");
-        self.rows[index]
+        self.rows.change()[index]
             .provider
             .record(outcome)
             .expect("provider result belongs to the exact invoking retirement owner");
@@ -222,7 +257,7 @@ impl Retirements {
                 .owner
                 .as_ref()
                 .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-            self.rows[index].backing = Some(unsafe {
+            self.rows.change()[index].backing = Some(unsafe {
                 crate::ps_object_backing::retire_withdrawn(
                     pm,
                     owner,
@@ -231,33 +266,33 @@ impl Retirements {
             });
         }
         if self.rows[index].deletion.is_none() {
-            let owner = self.rows[index]
+            let owner = self.rows.change()[index]
                 .owner
                 .take()
                 .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
             match pm.finish_process_object_retirement(owner) {
-                Ok(deletion) => self.rows[index].deletion = Some(deletion),
+                Ok(deletion) => self.rows.change()[index].deletion = Some(deletion),
                 Err((status, owner)) => {
-                    self.rows[index].owner = Some(owner);
+                    self.rows.change()[index].owner = Some(owner);
                     return Err(status);
                 }
             }
         }
-        let receipt = self.rows[index]
+        let receipt = self.rows.change()[index]
             .backing
             .take()
             .expect("physical retirement precedes PM finish");
         if let Err((status, receipt)) =
             unsafe { crate::ps_object_backing::release_retired_addresses(receipt) }
         {
-            self.rows[index].backing = Some(receipt);
+            self.rows.change()[index].backing = Some(receipt);
             return Err(status);
         }
-        let deletion = self.rows[index]
+        let deletion = self.rows.change()[index]
             .deletion
             .take()
             .expect("PM payload remains retained until address release");
-        self.rows.swap_remove(index);
+        self.rows.change().swap_remove(index);
         Ok(deletion)
     }
 }

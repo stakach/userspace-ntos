@@ -160,13 +160,14 @@ pub(super) unsafe fn stop(instance_index: usize, domain: HostedDomainIdentity) -
 
 /// See that a worker comes for the oldest waiting item of one driver.
 unsafe fn provide_worker(instance_index: usize) {
-    let Some(inst) = instance(instance_index) else { return; };
+    let Some(inst) = instance_ref(instance_index) else { return; };
     if inst.faulted || inst.exec_shared_va == 0
         || hosted_work_queue_admission(inst.exec_shared_va).peek_ready().is_none()
         || hosted_ingress_sources::primary_route(instance_index).is_none()
     {
         return;
     }
+    let inst = *inst;
     let Some(domain) = instance_domain_identity(inst) else { return; };
     let Some(pool) = ensure_pool(instance_index, inst, domain) else { return; };
     match pool.workers.step() {
@@ -330,7 +331,9 @@ pub(super) unsafe fn service(
 /// worker could not be started.
 pub(crate) unsafe fn provide_workers() {
     for index in 0..driver_instances().map_or(0, Vec::len) {
-        let Some(inst) = instance(index).filter(|inst| inst.exec_shared_va != 0) else { continue; };
+        let Some(inst) = instance_ref(index).filter(|inst| inst.exec_shared_va != 0) else {
+            continue;
+        };
         let drops = (&*((inst.exec_shared_va + SH_WORK_QUEUE_DROPS) as *const AtomicU64))
             .load(Ordering::Relaxed);
         if drops != 0 && !inst.faulted {

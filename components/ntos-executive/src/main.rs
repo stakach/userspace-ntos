@@ -16972,8 +16972,9 @@ unsafe fn delay_timer_next_deadline(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
-    nt_time::earliest_deadline(root_polled_owners(handler, now,
-        driver_launch::hosted_zw_wait_timer(now).map(|(deadline, _)| deadline), None))
+    let owners = root_polled_owners(handler, now,
+        driver_launch::hosted_zw_wait_timer(now).map(|(deadline, _)| deadline), None);
+    nt_time::earliest_deadline(owners.iter().copied())
 }
 
 /// The root's registry of polled owners (`timer_deadline::owners`) at `now`, with the owners

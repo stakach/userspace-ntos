@@ -69507,12 +69507,12 @@ pub(crate) fn driver_add_device(driver_id: u64) -> u64 {
 
 /// Snapshot of a live instance, or None if `i` isn't launched.
 fn instance(i: usize) -> Option<DriverInstance> {
-    let t = unsafe { driver_instances()? };
-    if i < t.len() && t[i].used {
-        Some(t[i])
-    } else {
-        None
-    }
+    instance_ref(i).copied()
+}
+
+/// The record itself, which is large. No driver may be loaded or retired while it is borrowed.
+fn instance_ref(i: usize) -> Option<&'static DriverInstance> {
+    unsafe { driver_instances()? }.get(i).filter(|entry| entry.used)
 }
 
 /// The address space of a driver that is loaded, or that is being taken down.
@@ -69610,16 +69610,19 @@ pub(crate) fn hosted_published_dma_aperture_contains(pml4: u64, address: u64) ->
 fn instance_by_driver_id(driver_id: u64) -> Option<(usize, DriverInstance)> {
     let t = unsafe { driver_instances()? };
     t.iter()
-        .copied()
         .enumerate()
         .find(|(_, entry)| entry.used && entry.driver_id != 0 && entry.driver_id == driver_id)
+        .map(|(index, entry)| (index, *entry))
 }
 
 fn instance_by_shared_va(shared_va: u64) -> Option<(usize, DriverInstance)> {
     let t = unsafe { driver_instances()? };
-    t.iter().copied().enumerate().find(|(_, entry)| {
-        entry.used && entry.exec_shared_va != 0 && entry.exec_shared_va == shared_va
-    })
+    t.iter()
+        .enumerate()
+        .find(|(_, entry)| {
+            entry.used && entry.exec_shared_va != 0 && entry.exec_shared_va == shared_va
+        })
+        .map(|(index, entry)| (index, *entry))
 }
 
 /// The instance whose code made a provider Call, from the bank its lane shares with the root: the
