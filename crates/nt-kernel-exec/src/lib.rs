@@ -52,7 +52,6 @@ mod mutant;
 pub mod np_prefix;
 pub mod pc_speaker;
 pub mod provider_pool;
-pub mod provider_kernel_alias;
 pub mod process_attach;
 pub mod logical_processors;
 pub mod processor_topology;

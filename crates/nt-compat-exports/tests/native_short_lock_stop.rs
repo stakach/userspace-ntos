@@ -68,13 +68,10 @@ fn each_yielding_lock_of_win32k_is_asked() {
     for (lock, word) in [
         ("provider-metadata", "PROVIDER_METADATA_BUSY"),
         ("provider-pool", "WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET"),
-        ("cursor-alias-pool", "CURSOR_ALIAS_BUSY"),
     ] {
         assert!(WIN32K.contains(&format!("LockPoll::new(b\"{lock}\")")));
         assert!(held.contains(word), "{lock}");
     }
     let named = WIN32K.matches("LockPoll::new(b\"").count();
-    assert_eq!(named, 5, "a new yielding lock belongs in short_lock_held");
-    // The alias pages are mapped only in win32k; its lock has to be a word root shares.
-    assert!(function(WIN32K, "cursor_alias_lock").contains("CURSOR_ALIAS_BUSY"));
+    assert_eq!(named, 4, "a new yielding lock belongs in short_lock_held");
 }

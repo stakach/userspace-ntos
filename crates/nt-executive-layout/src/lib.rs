@@ -64,6 +64,11 @@ pub const DYNAMIC_RUNTIME_STRIDE: u64 = 128 * MIB;
 /// numbering. Root-only bands that need no fixed relation to the heap sit above it.
 pub const PRIVATE_VM_LIMIT: u64 = 0x0000_0100_4000_0000;
 
+/// The end of user addresses, which is also the start of the system's (`MmUserProbeAddress` and
+/// `MmSystemRangeStart`). win32k compares a pointer with it to learn whose the data is, so what
+/// win32k allocates for itself has to lie above it.
+pub const USER_ADDRESS_LIMIT: u64 = 0x0000_07ff_ffff_0000;
+
 /// Bands of the root executive's VSpace.
 pub mod root {
     use super::*;
@@ -77,12 +82,9 @@ pub mod root {
     /// The root heap: durable pages committed on demand, then the transient lane at its top.
     pub const HEAP: Region =
         Region::new("root heap", HEAP_BASE, ROOT_HEAP_RESERVATION_FRAMES * PAGE);
-    /// Demand-mapped large allocations of the win32k provider.
-    pub const PROVIDER_LARGE_POOL: Region =
-        Region::new("provider large pool", PRIVATE_VM_LIMIT, 64 * MIB);
     /// Demand-mapped provider argument leases.
     pub const PROVIDER_BULK_ARENA: Region =
-        Region::new("provider bulk arena", PROVIDER_LARGE_POOL.end(), 64 * MIB);
+        Region::new("provider bulk arena", 0x0000_0100_4400_0000, 64 * MIB);
     /// Window of the PE loader selftest.
     pub const PE_SCRATCH: Region =
         Region::new("PE loader scratch", PROVIDER_BULK_ARENA.end(), TABLE_SPAN);
@@ -300,6 +302,11 @@ pub mod root {
     /// The root's window onto the display adapter's memory BAR, in a PML4 branch of its own.
     pub const DISPLAY_WINDOW: Region =
         Region::new("display BAR window", 0x0000_0200_0000_0000, 512 * GIB);
+    /// The pool of the win32k provider, at the same address in the root and in win32k.
+    pub const PROVIDER_POOL: Region = Region::new("provider pool", 0x0000_0800_0000_0000, 8 * MIB);
+    /// Demand-mapped large allocations of the win32k provider.
+    pub const PROVIDER_LARGE_POOL: Region =
+        Region::new("provider large pool", PROVIDER_POOL.end(), 64 * MIB);
     /// Leased spans for retained device and firmware memory.
     pub const DEVICE_MAPPINGS: Region =
         Region::new("device mappings", 0x0000_4000_0000_0000, 4 * GIB);
@@ -315,7 +322,6 @@ pub mod root {
         FIXED_LOW,
         FILE_POOL,
         HEAP,
-        PROVIDER_LARGE_POOL,
         PROVIDER_BULK_ARENA,
         PE_SCRATCH,
         WIN32K_STACK_ALIASES,
@@ -333,11 +339,14 @@ pub mod root {
         ROOT_FAULT_SUPERVISOR_CELL,
         DYNAMIC_RUNTIME,
         DISPLAY_WINDOW,
+        PROVIDER_POOL,
+        PROVIDER_LARGE_POOL,
         DEVICE_MAPPINGS,
         PS_OBJECTS,
     ];
 
     const _: () = assert!(is_ascending(REGIONS));
+    const _: () = assert!(USER_ADDRESS_LIMIT <= PROVIDER_POOL.base);
     const _: () =
         assert!(HEAP.base.is_multiple_of(TABLE_SPAN) && HEAP.len.is_multiple_of(TABLE_SPAN));
     // The heap's page tables are built at boot into the page directory the image already has;

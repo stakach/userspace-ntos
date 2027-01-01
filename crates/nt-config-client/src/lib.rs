@@ -2539,8 +2539,11 @@ impl<B: Backend> ConfigClient<B> {
     }
 
     /// Discard a checkpoint whose image was not durably installed.
-    pub fn abort_system_hive_checkpoint(&mut self, prepared: &PreparedSystemHiveCheckpoint) {
-        self.abort_hive_checkpoint(prepared.transfer_token, prepared.mount_generation);
+    pub fn abort_system_hive_checkpoint(
+        &mut self,
+        prepared: &PreparedSystemHiveCheckpoint,
+    ) -> Result<(), i32> {
+        self.abort_hive_checkpoint(prepared.transfer_token, prepared.mount_generation)
     }
 
     /// Resolve `CurrentControlSet` through CM's mounted SYSTEM identity. The target itself may be
@@ -3489,15 +3492,20 @@ impl<B: Backend> ConfigClient<B> {
             .call(opcode::CM_OP_CHECKPOINT_SYSTEM_HIVE, header.as_bytes(), out))
     }
 
-    fn abort_hive_checkpoint(&mut self, transfer_token: u64, expected_generation: u64) {
-        let _ = self.hive_checkpoint_call(
+    fn abort_hive_checkpoint(
+        &mut self,
+        transfer_token: u64,
+        expected_generation: u64,
+    ) -> Result<(), i32> {
+        self.hive_checkpoint_call(
             hive_checkpoint_transfer::ABORT,
             transfer_token,
             expected_generation,
             0,
             0,
             &mut [],
-        );
+        )
+        .map(|_| ())
     }
 
     fn hive_key_call(

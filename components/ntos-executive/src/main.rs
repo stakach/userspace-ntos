@@ -1313,7 +1313,12 @@ const VM_REGION_CAPACITY: usize = 256;
 /// [`SMSS_ALLOC_VA`] as their preferred floor in the syscall policy layer; explicit reservations may
 /// occupy lower addresses when normal NT rounding admits them.
 const PRIVATE_VM_DOMAIN_BASE: u64 = 0;
-const USER_ADDRESS_LIMIT: u64 = 0x0000_07ff_ffff_0000;
+use nt_executive_layout::USER_ADDRESS_LIMIT;
+const _: () = assert!(
+    nt_compat_exports::memory::MM_USER_PROBE_ADDRESS == USER_ADDRESS_LIMIT
+        && nt_syscall_abi::user_stack_args::MM_USER_PROBE_ADDRESS == USER_ADDRESS_LIMIT
+        && nt_syscall::system_information::HIGHEST_USER_ADDRESS + 1 == USER_ADDRESS_LIMIT
+);
 static PROCESS_VM_REGION_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
 static mut PROCESS_VM_REGIONS: alloc::vec::Vec<nt_address_space::VmRegionMap<VM_REGION_CAPACITY>> =
     alloc::vec::Vec::new();
@@ -15879,10 +15884,11 @@ pub(crate) unsafe fn config_manager_acknowledge_system_hive_checkpoint(
 
 pub(crate) unsafe fn config_manager_abort_system_hive_checkpoint(
     prepared: &nt_config_client::PreparedSystemHiveCheckpoint,
-) {
-    if let Some(client) = CONFIG_CLIENT_PTR.as_mut() {
-        client.abort_system_hive_checkpoint(prepared);
-    }
+) -> Result<(), i32> {
+    CONFIG_CLIENT_PTR
+        .as_mut()
+        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?
+        .abort_system_hive_checkpoint(prepared)
 }
 
 /// The I/O Manager transport wrapper (carries the extra `flags` + a u64 `information`).
@@ -28331,8 +28337,8 @@ static PM_PROC_COUNT: AtomicU64 = AtomicU64::new(0);
 /// hosted mechanism table or the explicitly retained initial System identity.
 static PM_OBJECT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PM_INITIAL_SYSTEM_OBJECT_PRESENT: AtomicU64 = AtomicU64::new(0);
-/// Hosted EPROCESS allocations performed by real `NtCreateProcess[Ex]` calls after the SMSS
-/// bootstrap trio.
+/// Hosted EPROCESS allocations performed by real `NtCreateProcess[Ex]` calls. SMSS, which
+/// the kernel starts itself, is not among them.
 static PM_DYNAMIC_PROCESS_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Bit i set iff EPROCESS pi=i exists AND its image_file_name matches the expected hosted binary AND
 /// its pid is distinct — proves the real objects (not just pid scalars) back each hosted process.
@@ -32888,23 +32894,13 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             seh_image.publish_imports().expect("win32k exception linkage import publication failed");
             let pool_base = alloc_frame_run(win32k_subsystem::WIN32K_POOL_FRAMES);
             WIN32K_POOL_FRAME_BASE.store(pool_base, Ordering::Relaxed);
-            for page_table in 0..(win32k_subsystem::WIN32K_POOL_FRAMES + 511) / 512 {
-                let pt = alloc_slot();
-                let _ = untyped_retype(CAP_INIT_UNTYPED, OBJ_X86_PAGE_TABLE, PAGING_BITS, 1, pt);
-                let _ = paging_struct_map(
-                    pt,
-                    LBL_X86_PAGE_TABLE_MAP,
-                    win32k_subsystem::WIN32K_POOL_VADDR + page_table * 0x20_0000,
-                    CAP_INIT_THREAD_VSPACE,
-                );
-            }
             for frame in 0..win32k_subsystem::WIN32K_POOL_FRAMES {
-                let _ = page_map(
-                    pool_base + frame,
-                    win32k_subsystem::WIN32K_POOL_VADDR + frame * 0x1000,
-                    RW_NX,
-                    CAP_INIT_THREAD_VSPACE,
-                );
+                let address = win32k_subsystem::WIN32K_POOL_VADDR + frame * 0x1000;
+                if !ensure_executive_paging(address)
+                    || page_map_r(pool_base + frame, address, RW_NX, CAP_INIT_THREAD_VSPACE) != 0
+                {
+                    panic!("win32k pool could not be mapped in the executive");
+                }
             }
             if !win32k_subsystem::initialize_provider_pool() {
                 print_str(b"[win32k-svc] provider pool initialization failed\n");
@@ -33176,15 +33172,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     pts: 1,
                 };
                 n += 1;
-                // Pool arena (own window + PTs).
-                regions[n] = Region {
-                    source: FrameSource::Alias(pool_base),
-                    base_va: win32k_subsystem::WIN32K_POOL_VADDR,
-                    count: win32k_subsystem::WIN32K_POOL_FRAMES,
-                    rights: Rights::Uniform(RW_NX),
-                    pts: pts_for(win32k_subsystem::WIN32K_POOL_FRAMES),
-                };
-                n += 1;
                 // FreeType arena (own window + PTs, fresh frames).
                 regions[n] = Region {
                     source: FrameSource::FreshZeroed,
@@ -33340,23 +33327,17 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     caps: HostCaps::default(),
                 };
                 let mut sc = spawn_component_suspended(&d);
-                // Cursor capture buffers are provider-owned kernel-class pointers. Map a small
-                // separately accounted pool above MmUserProbeAddress, but below the reserved
-                // final canonical page; the ordinary shared provider pool remains unchanged.
-                if !win32k_glue::ensure_w32_client_paging(
-                    win32k_subsystem::WIN32K_CURSOR_ALIAS_VADDR,
-                    sc.pml4,
-                ) {
-                    panic!("win32k cursor alias paging setup failed");
-                }
-                let cursor_alias_frames = alloc_frame_run(win32k_subsystem::WIN32K_CURSOR_ALIAS_FRAMES);
-                for index in 0..win32k_subsystem::WIN32K_CURSOR_ALIAS_FRAMES {
-                    let frame = cursor_alias_frames + index;
-                    let address = win32k_subsystem::WIN32K_CURSOR_ALIAS_VADDR + index * 0x1000;
-                    if page_map_r(frame, address, RW_NX, sc.pml4) != 0 {
-                        panic!("win32k cursor alias frame mapping failed");
+                // The pool lies above the user addresses, outside the page directories that a
+                // component is spawned with.
+                for index in 0..win32k_subsystem::WIN32K_POOL_FRAMES {
+                    let address = win32k_subsystem::WIN32K_POOL_VADDR + index * 0x1000;
+                    let alias = copy_cap(pool_base + index);
+                    if !win32k_glue::ensure_w32_client_paging(address, sc.pml4)
+                        || page_map_r(alias, address, RW_NX, sc.pml4) != 0
+                    {
+                        panic!("win32k pool could not be mapped in win32k");
                     }
-                    spawn_hosts::component_map_cap_bank_store(&mut sc.map_cap_bank, frame);
+                    spawn_hosts::component_map_cap_bank_store(&mut sc.map_cap_bank, alias);
                 }
                 if !win32k_glue::ensure_w32_client_paging(
                     win32k_subsystem::WIN32K_KUSER_SHARED_DATA_VA,
@@ -33928,7 +33909,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     register_hosted_process_runtime_for_image(smss_image)
                         .expect("SMSS runtime layout must register before live SEC_IMAGE spawn");
                     let primary_runtime_reserved = reserve_primary_main_runtime();
-                    let smss_client_id = ps_bootstrap::hosted_main_client_id(smss_image.pi)
+                    let smss_client_id = ps_bootstrap::session_manager_client_id()
                         .expect("SMSS must own its canonical ClientId before spawn");
                     let smss_priority = ps_bootstrap::with_process_manager(|pm| {
                         native_thread_priority::initial_priority(pm, u64::from(smss_client_id.unique_thread))
@@ -34238,7 +34219,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     check(
                         b"exec_process_manager_dynamic_allocations",
                         PM_DYNAMIC_PROCESS_ALLOCATIONS.load(Ordering::Relaxed)
-                            >= hosted_process_count.saturating_sub(3),
+                            >= hosted_process_count.saturating_sub(1),
                         &mut passed,
                     );
                     check(
