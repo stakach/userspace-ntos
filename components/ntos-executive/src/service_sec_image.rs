@@ -6065,10 +6065,12 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
         }
     };
     // NT's lazy writer leaves a deferred flush dirty for its next scan. A requirement already
-    // present at entry, or a mount blocked by an uncertain write, turns refusal into a fault.
+    // present at entry turns a refusal into a fault, unless memory ran out before any write. A
+    // mount blocked by an uncertain write always does.
     let retry_lazily = |nt_handler: &mut ExecNtHandler, status: u32| {
         use crate::volume_lazy_flush::{classify_failed_checkpoint, FailedCheckpoint};
         let lazy_only = classify_failed_checkpoint(
+            status,
             required_at_entry,
             crate::writable_fs::system_wal_fold_blocked(),
         ) == FailedCheckpoint::RetryLazily;

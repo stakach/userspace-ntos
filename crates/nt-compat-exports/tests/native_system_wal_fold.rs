@@ -82,8 +82,12 @@ fn v2_fold_owns_cm_checkpoint_and_exact_reserve_until_two_slots_and_rollover() {
         && acknowledge.contains("config_manager_acknowledge_system_hive_checkpoint(prepared)")
         && acknowledge.contains("install_retained()"),
         "the CM ACK follows native proof completion while FOLD_WORK owns the lease");
-    assert!(!native.contains("config_manager_abort_system_hive_checkpoint("),
-        "an uncertain native fold cannot abandon its CM checkpoint");
+    let release = &native[native.find("fn release_unwritten_fold(").unwrap()..];
+    assert_eq!(native.matches("config_manager_abort_system_hive_checkpoint(").count(), 1);
+    assert!(release[..release.find("\n}\n").unwrap()]
+        .contains("config_manager_abort_system_hive_checkpoint("));
+    assert_eq!(native.matches("match release_unwritten_fold(").count(), 1,
+        "only a fold that wrote nothing can abandon its CM checkpoint");
 }
 
 #[test]

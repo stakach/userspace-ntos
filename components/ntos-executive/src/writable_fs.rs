@@ -502,9 +502,10 @@ fn create_information_changes_volume(information: u32) -> bool {
 
 fn snapshot_store_error_status(err: nt_fs::SnapshotBlockStoreError) -> u32 {
     match err {
-        nt_fs::SnapshotBlockStoreError::OutOfMemory
-        | nt_fs::SnapshotBlockStoreError::OutOfSpace
-        | nt_fs::SnapshotBlockStoreError::InvalidGeometry => nt_fs::STATUS_INSUFFICIENT_RESOURCES,
+        // Worth another try later, unlike a region that is too small or misdescribed.
+        nt_fs::SnapshotBlockStoreError::OutOfMemory => nt_fs::STATUS_INSUFFICIENT_RESOURCES,
+        nt_fs::SnapshotBlockStoreError::OutOfSpace => nt_fs::STATUS_DISK_FULL,
+        nt_fs::SnapshotBlockStoreError::InvalidGeometry => nt_fs::STATUS_INVALID_PARAMETER,
         nt_fs::SnapshotBlockStoreError::Io | nt_fs::SnapshotBlockStoreError::Corrupt => 0xC000_0001,
     }
 }

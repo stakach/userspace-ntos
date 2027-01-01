@@ -15879,10 +15879,11 @@ pub(crate) unsafe fn config_manager_acknowledge_system_hive_checkpoint(
 
 pub(crate) unsafe fn config_manager_abort_system_hive_checkpoint(
     prepared: &nt_config_client::PreparedSystemHiveCheckpoint,
-) {
-    if let Some(client) = CONFIG_CLIENT_PTR.as_mut() {
-        client.abort_system_hive_checkpoint(prepared);
-    }
+) -> Result<(), i32> {
+    CONFIG_CLIENT_PTR
+        .as_mut()
+        .ok_or(CONFIG_STATUS_DEVICE_NOT_READY)?
+        .abort_system_hive_checkpoint(prepared)
 }
 
 /// The I/O Manager transport wrapper (carries the extra `flags` + a u64 `information`).

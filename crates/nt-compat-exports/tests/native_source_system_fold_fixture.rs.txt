@@ -56,6 +56,7 @@ pub fn run(label: &str, default_route: u32, cases: &str) {
     ] {
         append(&mut production, PARENT, marker);
     }
+    production.push_str(statement(NATIVE, "static NO_MEMORY_UNTIL_100NS:"));
     for marker in [
         "fn stall_admission(",
         "unsafe fn retry_pending_admission(",
