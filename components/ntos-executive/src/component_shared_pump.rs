@@ -1282,6 +1282,13 @@ unsafe fn receive_or_park(
     }
 }
 
+/// Deliver a timer tick that this pass's nested work only recorded. An interrupt-lane exchange
+/// acknowledges a tick without arming the next shot, so a receive that then blocked would have no
+/// timer to wake it. Root does this for a driver turn. True if timers ran: look for work again.
+unsafe fn deliver_recorded_timer_tick(blocking: bool, off_member: bool) -> bool {
+    blocking && off_member && crate::drain_nested_pump_timer_delivery()
+}
+
 /// Whether this pump's own next Call is held and `receive` would take it now: a completion, a
 /// Call after a service wait that may resume, or an interim Call of a running dispatch. Reads
 /// only; `receive` repeats every check when it takes the Call.
@@ -1684,13 +1691,16 @@ pub(super) unsafe fn receive(
             continue;
         }
         drop(timer_irq_stage);
+        let blocking = serviced_scheduler_yield || !timer_checkpoint;
+        if deliver_recorded_timer_tick(blocking, off_member) {
+            continue;
+        }
         let file_receive = crate::driver_launch::file_rpc_pump_for_diagnostic(ch);
         let receive_started = if file_receive { crate::disk_census_ticks() } else { 0 };
         census_clock.end_phase();
         if observed_nested_file {
             crate::driver_launch::trace_port_connect_outer_probe(45, ch, 0);
         }
-        let blocking = serviced_scheduler_yield || !timer_checkpoint;
         trace_enclosed_ack_checkpoint(3, ch, route);
         let trace_enclosed = enclosed_wait.as_ref().is_some_and(|wait|
             wait.sample <= 16 || wait.sample.is_power_of_two());
