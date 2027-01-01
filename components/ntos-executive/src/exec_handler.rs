@@ -8878,22 +8878,19 @@ impl ExecNtHandler {
             .map(|runtime| runtime.role)
     }
 
-    pub(crate) fn hosted_thread_lpc_client_process(&self, badge: u64) -> u32 {
-        self.thread_runtime
-            .executable_by_badge(badge)
-            .map(|runtime| runtime.lpc_client_process)
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn hosted_thread_lpc_server_port(&self, badge: u64) -> u64 {
-        self.thread_runtime
-            .executable_by_badge(badge)
-            .map(|runtime| runtime.lpc_server_port)
-            .unwrap_or(0)
+    /// Whether this thread of the local security authority owes an LPC client its reply.
+    pub(crate) fn serves_lsa_client(&self, pi: usize, badge: u64) -> bool {
+        self.live_execution_role(pi) == Some(nt_exe_image::HostedProcessRole::LocalSecurityAuthority)
+            && self.thread_runtime
+                .executable_by_badge(badge)
+                .is_some_and(|runtime| runtime.lpc_client_process != 0)
     }
 
     fn current_thread_lpc_server_port(&self) -> u64 {
-        self.hosted_thread_lpc_server_port(self.current_badge)
+        self.thread_runtime
+            .executable_by_badge(self.current_badge)
+            .map(|runtime| runtime.lpc_server_port)
+            .unwrap_or(0)
     }
 
     fn set_current_thread_lpc_server_context(&mut self, port: u64, process: u64) {

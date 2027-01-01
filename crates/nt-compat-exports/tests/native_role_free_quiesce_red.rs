@@ -99,7 +99,7 @@ struct Parks { crash_parked: u64, wait_parked: u64 }
 struct LoopState { msg: Message, exit: Exit, parks: Parks, ingress: () }
 struct ExecNtHandler { states: Vec<State>, overflow: bool }
 impl ExecNtHandler {
-    fn hosted_thread_lpc_client_process(&self, _badge: u64) -> u64 { 0 }
+    fn serves_lsa_client(&self, _pi: usize, _badge: u64) -> bool { false }
 }
 struct Local { reply_main_slot: &'static AtomicU64 }
 fn local() -> Local { Local { reply_main_slot: &LOCAL_REPLY } }
@@ -143,7 +143,6 @@ fn production_worker_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8]) 
     let mut procs = [Proc::default()];
     let pi = 0usize;
     let fault_ep = 0u64;
-    let is_lsa_auth_server = false;
     let is_tp_worker = true;
     let mut nt_handler = handler;
     let turn = (|| -> ControlFlow<Turn> {

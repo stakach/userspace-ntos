@@ -14677,6 +14677,7 @@ struct RingChannel<'a> {
     req_vaddr: u64,
     rep_vaddr: u64,
     next_id: u64,
+    traffic: nt_alpc_native_later::port_probe::PortTraffic,
     completion_inbox: ring_channel_completion::CompletionInbox<OwnedSurtCompletion>,
     owned_capture: Option<Vec<u8>>,
     raw_capture: Vec<u8>,
@@ -14698,8 +14699,12 @@ static SURT_CLIENT_WAIT_WAKES: AtomicU64 = AtomicU64::new(0);
 const SURT_STATUS_INVALID_BUFFER_SIZE: i32 = 0xC000_0206u32 as i32;
 
 impl RingChannel<'_> {
-    /// Changes with every request that this ring carries.
-    fn requests_sent(&self) -> u64 { self.next_id }
+    fn take_request_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).expect("SURT request identity exhausted");
+        self.traffic.note_sent();
+        id
+    }
 
     /// Preserve the exact request identity if a synchronous retained call loses its wait.
     fn raw_owned(
@@ -14753,7 +14758,7 @@ impl RingChannel<'_> {
             return RingCallOutcome::NoEffect(nt_status::NtStatus::DEVICE_BUSY.raw());
         }
         self.owned_capture = Some(capture);
-        self.next_id = self.next_id.checked_add(1).expect("SURT request identity exhausted");
+        self.take_request_id();
         // The active request owns both shared frames until its exact CQE is polled.
         unsafe {
             let dst = self.req_vaddr as *mut u8;
@@ -14885,7 +14890,7 @@ impl RingChannel<'_> {
             // Neither shared frame can be reused while an earlier request is in flight.
             return (nt_status::NtStatus::DEVICE_BUSY.raw(), 0, 0, 0, 0);
         }
-        self.next_id = self.next_id.checked_add(1).expect("SURT request identity exhausted");
+        self.take_request_id();
         // SAFETY: single request in flight; the ring push/pop orders these writes.
         unsafe {
             let dst = self.req_vaddr as *mut u8;
@@ -28216,9 +28221,6 @@ pub(crate) static LSA_CONNECT_DELIVERED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_CONNECT_COMPLETED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_REQUESTS_DELIVERED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_REPLIES_DELIVERED: AtomicU64 = AtomicU64::new(0);
-/// Bounded trace counter for native services executed while a worker owns an authentication-port
-/// request, and the first unsupported service observed in that state.
-pub(crate) static LSA_SRV_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
 /// Temporary boot diagnostic scoped to one real authentication-port logon request.
 /// Reset when API 2 is delivered, so earlier LSA traffic cannot exhaust its trace budget.
 pub(crate) static LSA_LOGON_SSN_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -28226,6 +28228,8 @@ pub(crate) static LSA_LOGON_LAST_SSN: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(crate) static LSA_LOGON_LAST_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(crate) static LSA_LOGON_LAST_TCB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LSA_LOGON_SERVER_TID: AtomicU64 = AtomicU64::new(0);
+/// The first service without an implementation that a worker asked for while it owed an
+/// authentication-port client its reply.
 pub(crate) static LSA_SERVER_WALL_SSN: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The LSA `ApiNumber` of the last request the real server received (see `LSA_API_NUMBER`).
 pub(crate) static LSA_LAST_API_NUMBER: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -29972,6 +29976,7 @@ unsafe fn stand_up_service(
         req_vaddr: req_v,
         rep_vaddr: rep_v,
         next_id: 1,
+        traffic: nt_alpc_native_later::port_probe::PortTraffic::new(),
         completion_inbox: ring_channel_completion::CompletionInbox::new(),
         owned_capture: None,
         raw_capture: Vec::new(),

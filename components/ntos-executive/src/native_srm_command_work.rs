@@ -7,6 +7,7 @@
 
 use core::mem::size_of;
 
+use nt_alpc_native_later::port_probe::{PortProbe, PortTraffic};
 use nt_lpc_abi::{opcode, LpcClosePortRequest, LpcDataMessageMetadata, LpcMessageRequest,
     LpcReceiveRequest, PORT_MESSAGE_MAX_LEN};
 use nt_security::{LogonSessionRegistry, SystemAuditPolicy, TokenStore};
@@ -43,8 +44,7 @@ struct Owner {
     reply_request_len: usize,
     close_request: LpcClosePortRequest,
     flight: Flight,
-    /// How many requests the ring had carried when this port was last found empty.
-    empty_at: Option<u64>,
+    probe: PortProbe,
     fault_reported: bool,
 }
 
@@ -104,7 +104,7 @@ pub(crate) unsafe fn register(
             abi_size: size_of::<LpcClosePortRequest>() as u16,
             port_handle: server_handle, ..Default::default()
         },
-        flight: Flight::ReadyReceive, empty_at: None, fault_reported: false,
+        flight: Flight::ReadyReceive, probe: PortProbe::new(), fault_reported: false,
     });
     *reserved -= 1;
 }
@@ -137,12 +137,6 @@ fn luid(value: u64) -> nt_security::Luid {
 }
 
 impl Owner {
-    /// The root's ring carries every request that can put a message into this port, so a port
-    /// found empty stays empty until another request is sent.
-    fn still_empty(&self, sent: u64) -> bool {
-        matches!(self.flight, Flight::ReadyReceive) && self.empty_at == Some(sent)
-    }
-
     fn capture_request(&mut self, handler: &mut ExecNtHandler, information: u64,
         detail0: u64, detail1: u64) -> bool {
         let Ok(count) = usize::try_from(information) else { return false };
@@ -227,13 +221,15 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     if stale && matches!(owner.flight, Flight::ReadyReceive) {
         owner.flight = Flight::CloseReady;
     }
-    if owner.still_empty(channel.requests_sent()) { return; }
+    if matches!(owner.flight, Flight::ReadyReceive) && owner.probe.still_empty(&channel.traffic) {
+        return;
+    }
     match owner.flight {
         Flight::ReadyReceive => {
-            let asked = channel.requests_sent() + 1;
+            owner.probe.ask(&channel.traffic);
             let result = channel.raw_owned(opcode::LPC_OP_REPLY_WAIT_RECEIVE,
                 bytemuck::bytes_of(&owner.receive_request), &mut owner.receive);
-            settle_receive(owner, handler, result, asked);
+            settle_receive(owner, handler, result, &mut channel.traffic);
         }
         Flight::ReceiveSubmitted(id) => {
             if let Some((status, _flags, information, detail0, detail1)) =
@@ -241,7 +237,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             {
                 if stale { owner.flight = Flight::CloseReady; }
                 else { settle_receive(owner, handler, RingCallOutcome::Completed(status, 0,
-                    information, detail0, detail1), id + 1); }
+                    information, detail0, detail1), &mut channel.traffic); }
             }
         }
         Flight::ReplyReady => {
@@ -276,10 +272,8 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     }
 }
 
-/// `asked` is the ring's request count with this receive as the last one. Requests sent while its
-/// answer was under way may have filled the port, so they must not count as seen.
 fn settle_receive(owner: &mut Owner, handler: &mut ExecNtHandler, result: RingCallOutcome,
-    asked: u64) {
+    traffic: &mut PortTraffic) {
     match result {
         RingCallOutcome::NoEffect(status) if status == STATUS_DEVICE_BUSY => {}
         RingCallOutcome::NoEffect(_) => owner.flight = Flight::Fault,
@@ -287,7 +281,7 @@ fn settle_receive(owner: &mut Owner, handler: &mut ExecNtHandler, result: RingCa
             owner.flight = Flight::ReceiveSubmitted(request_id),
         RingCallOutcome::Completed(STATUS_PENDING, _, _, _, _) => {
             owner.flight = Flight::ReadyReceive;
-            owner.empty_at = Some(asked);
+            owner.probe.found_empty(traffic);
         }
         RingCallOutcome::Completed(0, _, information, detail0, detail1) => {
             owner.flight = if owner.capture_request(handler, information, detail0, detail1) {

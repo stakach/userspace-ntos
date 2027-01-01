@@ -433,11 +433,11 @@ fn checked_wire_rejects_unbound_owner_and_token_before_submission() {
 fn terminal_redrive_precedes_pending_listeners_after_ordered_admission() {
     use crate::redrive_selection::{select_redrive_owner, RedriveOwner, RedrivePhase};
     let mut owners = [
-        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: true, token_sequence: 1 },
-        RedriveOwner { phase: RedrivePhase::AckReady, submitted_once: true, token_sequence: 2 },
-        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: false, token_sequence: 3 },
-        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: false, token_sequence: 4 },
-        RedriveOwner { phase: RedrivePhase::Submitted(88), submitted_once: true, token_sequence: 5 },
+        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: true, token_sequence: 1, quiet: false },
+        RedriveOwner { phase: RedrivePhase::AckReady, submitted_once: true, token_sequence: 2, quiet: false },
+        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: false, token_sequence: 3, quiet: false },
+        RedriveOwner { phase: RedrivePhase::Ready, submitted_once: false, token_sequence: 4, quiet: false },
+        RedriveOwner { phase: RedrivePhase::Submitted(88), submitted_once: true, token_sequence: 5, quiet: false },
     ];
     let select = |active, cursor, entries: &[RedriveOwner]| {
         select_redrive_owner(entries.len(), active, cursor, |index| entries[index])
@@ -454,6 +454,13 @@ fn terminal_redrive_precedes_pending_listeners_after_ordered_admission() {
     owners[1].phase = RedrivePhase::ReplyReady;
     assert_eq!(select(None, 0, &owners), Some(1),
         "an ACKed owner must deliver its retained Reply before pending listeners");
+    owners[1].phase = RedrivePhase::Ready;
+    owners[4].phase = RedrivePhase::Ready;
+    owners[1].quiet = true;
+    owners[2].quiet = true;
+    assert_eq!(select(None, 1, &owners), Some(3), "a quiet listener does not hold up the next one");
+    for owner in &mut owners { owner.quiet = true; }
+    assert_eq!(select(None, 1, &owners), None);
 }
 
 #[test]

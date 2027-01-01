@@ -20,6 +20,8 @@ pub struct RedriveOwner {
     pub phase: RedrivePhase,
     pub submitted_once: bool,
     pub token_sequence: u64,
+    /// Waits at a port that cannot have changed since it was found empty.
+    pub quiet: bool,
 }
 
 pub fn select_redrive_owner(
@@ -54,5 +56,8 @@ pub fn select_redrive_owner(
         .min_by_key(|(_, token)| *token)
     { return Some(index); }
     (0..count).map(|offset| (cursor + offset) % count)
-        .find(|&index| owner(index).phase != RedrivePhase::InvalidTerminal)
+        .find(|&index| {
+            let candidate = owner(index);
+            candidate.phase != RedrivePhase::InvalidTerminal && !candidate.quiet
+        })
 }

@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_alpc_native_later::{NativeCaller, ReceiveTarget, RetainedLater, TerminalLater};
+use nt_alpc_native_later::port_probe::{PortProbe, PortTraffic};
 use nt_alpc_native_later::redrive_selection::{select_redrive_owner, RedriveOwner, RedrivePhase};
 use nt_alpc_native_later::reply_commit::ReplyCommitGate;
 use nt_user_host::startup_wait_observation::{
@@ -51,6 +52,7 @@ struct OwnedReceive {
     reply_status: i32,
     copyout_done: bool,
     submitted_once: bool,
+    probe: PortProbe,
     reply_commit: ReplyCommitGate,
     trace_scm: bool,
     trace_csrss: bool,
@@ -271,7 +273,7 @@ pub(crate) unsafe fn begin(handler: &mut ExecNtHandler, args: [u64; 8]) -> Resul
     };
     owners.push(OwnedReceive { pi, target, retained, output, ack,
         flight: Flight::Ready, reply_status: 0, copyout_done: false,
-        submitted_once: false, reply_commit, trace_scm, trace_csrss,
+        submitted_once: false, probe: PortProbe::new(), reply_commit, trace_scm, trace_csrss,
         wait_observation: StartupWaitObservation::new(
             (caller, token), StartupWaitKind::Alpc, port.service_handle,
             reply_cap, monotonic_time_100ns()),
@@ -290,7 +292,8 @@ enum RingStep {
     AckUncertain(u64),
 }
 
-fn selected_owner(owners: &[OwnedReceive], active: Option<u64>, cursor: usize) -> Option<usize> {
+fn selected_owner(owners: &[OwnedReceive], active: Option<u64>, cursor: usize,
+    traffic: &PortTraffic) -> Option<usize> {
     select_redrive_owner(owners.len(), active, cursor, |index| {
         let owner = &owners[index];
         let phase = match owner.flight {
@@ -303,7 +306,9 @@ fn selected_owner(owners: &[OwnedReceive], active: Option<u64>, cursor: usize) -
             Flight::InvalidTerminal => RedrivePhase::InvalidTerminal,
         };
         RedriveOwner { phase, submitted_once: owner.submitted_once,
-            token_sequence: owner.retained.token().1 }
+            token_sequence: owner.retained.token().1,
+            quiet: matches!(owner.flight, Flight::Ready) && owner.probe.still_empty(traffic)
+                && !owner.deadline.is_due(nt_time_snapshot()) }
     })
 }
 
@@ -343,12 +348,11 @@ unsafe fn retire(owner: OwnedReceive, handler: &mut ExecNtHandler) {
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> Option<(u64, u64)> {
     let owners = &mut *core::ptr::addr_of_mut!(OWNERS);
     if owners.is_empty() { return None; }
-    let active = match lpc_client() {
-        Some(client) => client.backend_mut().0.completion_inbox.active_request(),
-        None => return None,
-    };
+    let Some(client) = lpc_client() else { return None };
+    let channel = &client.backend_mut().0;
+    let active = channel.completion_inbox.active_request();
     let cursor = *core::ptr::addr_of!(NEXT_OWNER);
-    let Some(index) = selected_owner(owners, active, cursor) else { return None };
+    let Some(index) = selected_owner(owners, active, cursor, &channel.traffic) else { return None };
     *core::ptr::addr_of_mut!(NEXT_OWNER) = cursor.wrapping_add(1);
     let mut owner = owners.swap_remove(index);
     if matches!(owner.flight, Flight::ReplyIndeterminate) {
@@ -362,7 +366,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> Option<(u64, u64)> 
     let step = {
         let Some(client) = lpc_client() else { owners.push(owner); return None };
         let channel = &mut client.backend_mut().0;
-        match owner.flight {
+        let step = match owner.flight {
             Flight::Ready => {
                 let request_id = channel.next_id;
                 // After the first submission performed the send half, a due timeout asks the
@@ -376,6 +380,8 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> Option<(u64, u64)> 
                     owner.flight = Flight::InvalidTerminal;
                     RingStep::Idle
                 } else {
+                    // The first submission may also send, and that can fill a port.
+                    if owner.submitted_once { owner.probe.ask(&channel.traffic); }
                     owner.submitted_once = true;
                     owner.output.fill(0);
                     match channel.raw_owned(opcode,
@@ -412,7 +418,11 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> Option<(u64, u64)> 
                 None => RingStep::Idle,
             },
             Flight::ReplyReady | Flight::ReplyIndeterminate | Flight::InvalidTerminal => RingStep::Idle,
+        };
+        if let RingStep::Exact(_, STATUS_PENDING, ..) = step {
+            owner.probe.found_empty(&mut channel.traffic);
         }
+        step
     };
     match step {
         RingStep::Idle | RingStep::AckNoEffect => {}

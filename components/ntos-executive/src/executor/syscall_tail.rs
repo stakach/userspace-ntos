@@ -32,7 +32,7 @@ pub(super) unsafe fn syscall_tail(
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
     let ntdll = lp.images.ntdll;
     let Event {
-        event_runtime, is_tp_worker, is_lsa_auth_server, pi, ..
+        event_runtime, is_tp_worker, pi, ..
     } = *ev;
     let Syscall { native_call_transport, resume_ip, sp, flags, lsa_logon_trace_seq, .. } = *call;
     if native_call_transport {
@@ -152,8 +152,7 @@ pub(super) unsafe fn syscall_tail(
             print_str(b" SSN=");
             print_u64(lp.msg.m0);
             print_str(b" -> terminal worker containment; other threads continue\n");
-            if is_lsa_auth_server && nt_handler.hosted_thread_lpc_client_process(lp.msg.badge) != 0
-            {
+            if nt_handler.serves_lsa_client(pi, lp.msg.badge) {
                 LSA_SERVER_WALL_SSN.store(lp.msg.m0, Ordering::Relaxed);
             }
             procs[pi].faults = lp.exit.faults;
