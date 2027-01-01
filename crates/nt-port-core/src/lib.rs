@@ -171,7 +171,7 @@ pub struct PortHandleInfo<'a> {
     pub connection_id: u64,
     /// `None` for listen ports.
     pub state: Option<ConnState>,
-    /// Folded target/listen port name.
+    /// Target/listen port name, as it was created.
     pub port_name: &'a [u16],
     /// Kernel-supplied identity of the process/thread that created the named listen port.
     pub server_id: ClientId,
@@ -390,7 +390,7 @@ struct Port {
     object_id: u64,
     handle: u64,
     user_open: bool,
-    /// Folded (lowercase) UTF-16 name; empty = unnamed communication port.
+    /// UTF-16 name, compared exactly; empty = unnamed communication port.
     name: Vec<u16>,
     named: bool,
     api: PortApi,
@@ -432,7 +432,7 @@ struct Connection {
     id: u64,
     /// The receiving connection-port object, independent of namespace unlink/replacement.
     port_object_id: u64,
-    /// Folded name of the server port connected to.
+    /// Name of the server port connected to.
     port_name: Vec<u16>,
     subsystem_type: u32,
     client_id: ClientId,
@@ -541,7 +541,7 @@ impl PortCore {
         self.conn(id).map(|c| c.client_id)
     }
 
-    /// The folded name of the port a connection targets.
+    /// The name of the port a connection targets.
     pub fn connection_port_name(&self, id: u64) -> Option<&[u16]> {
         self.conn(id).map(|c| c.port_name.as_slice())
     }
@@ -600,20 +600,18 @@ impl PortCore {
 
     /// The API a registered named port was created under.
     pub fn port_api(&self, name: &[u16]) -> Option<PortApi> {
-        let folded = fold_name(name);
         self.ports
             .iter()
-            .find(|p| p.user_open && p.named && p.name == folded)
+            .find(|p| p.user_open && p.named && p.name == name)
             .map(|p| p.api)
     }
 
     /// The exact live listen handle currently published under this name.
     /// A closed and replaced port has a different handle even if its name matches.
     pub fn named_listen_port_handle(&self, name: &[u16]) -> Option<u64> {
-        let folded = fold_name(name);
         self.ports
             .iter()
-            .find(|port| port.user_open && port.named && port.name == folded)
+            .find(|port| port.user_open && port.named && port.name == name)
             .map(|port| port.handle)
     }
 
@@ -818,7 +816,7 @@ impl PortCore {
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let name = fold_name(name);
+        let name = name.to_vec();
         let named = !name.is_empty();
         if named {
             if let Some(port_index) = self
@@ -933,7 +931,7 @@ impl PortCore {
         if client_max_message.is_some_and(|limit| limit == 0 || limit > u16::MAX as u32) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let name = fold_name(name);
+        let name = name.to_vec();
         let port_idx = self
             .ports
             .iter()
@@ -2945,21 +2943,6 @@ impl Connection {
     }
 }
 
-/// Fold a UTF-16 name to lowercase ASCII for case-insensitive matching (NT
-/// object names fold ASCII).
-fn fold_name(name: &[u16]) -> Vec<u16> {
-    name.iter().map(|&u| fold(u)).collect()
-}
-
-#[inline]
-fn fold(u: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&u) {
-        u + 0x20
-    } else {
-        u
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,12 +3023,39 @@ mod tests {
     fn create_named_is_idempotent() {
         let mut core = PortCore::new();
         let a = core.create_port(&utf16("\\SmApiPort"), PortApi::Lpc);
-        let b = core.create_port(&utf16("\\smapiport"), PortApi::Lpc);
-        assert_eq!(a, b, "named ports fold + dedup");
+        let b = core.create_port(&utf16("\\SmApiPort"), PortApi::Lpc);
+        assert_eq!(a, b);
+    }
+
+    /// The Port type isn't case-insensitive (`lpc/port.c`), so these are two ports.
+    #[test]
+    fn names_that_differ_in_case_are_different_ports() {
+        let mut core = PortCore::new();
+        let a = core.create_port(&utf16("\\SmApiPort"), PortApi::Lpc);
+        let b = core.create_port(&utf16("\\smapiport"), PortApi::Alpc);
+        assert_ne!(a, b);
+        assert_eq!(
+            core.named_listen_port_handle(&utf16("\\SmApiPort")),
+            Some(a)
+        );
+        assert_eq!(
+            core.named_listen_port_handle(&utf16("\\smapiport")),
+            Some(b)
+        );
+        assert_eq!(core.port_api(&utf16("\\smapiport")), Some(PortApi::Alpc));
+        assert_eq!(
+            core.connect(&utf16("\\SMAPIPORT"), PortApi::Lpc, 2, &[])
+                .err(),
+            Some(NtStatus::OBJECT_NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            core.handle_info(a).unwrap().port_name,
+            utf16("\\SmApiPort").as_slice()
+        );
     }
 
     #[test]
-    fn checked_create_refuses_existing_folded_name_without_transferring_ownership() {
+    fn checked_create_refuses_existing_name_without_transferring_ownership() {
         let mut core = PortCore::new();
         let first_owner = ClientId {
             process: 7,
@@ -3065,7 +3075,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             core.create_port_with_owner_and_limits_checked(
-                &utf16("\\smapiport"),
+                &utf16("\\SmApiPort"),
                 PortApi::Alpc,
                 other_owner,
                 PortLimits::default(),
@@ -3128,7 +3138,7 @@ mod tests {
         let listen =
             core.create_port_with_owner(&utf16("\\LsaAuthenticationPort"), PortApi::Lpc, owner);
         let cid = match core
-            .connect(&utf16("\\LSAAUTHENTICATIONPORT"), PortApi::Lpc, 0, &[])
+            .connect(&utf16("\\LsaAuthenticationPort"), PortApi::Lpc, 0, &[])
             .unwrap()
         {
             ConnectOutcome::Pending { connection_id } => connection_id,
@@ -3145,7 +3155,7 @@ mod tests {
                 api: PortApi::Lpc,
                 connection_id: 0,
                 state: None,
-                port_name: &utf16("\\lsaauthenticationport"),
+                port_name: &utf16("\\LsaAuthenticationPort"),
                 server_id: owner,
                 client_id: None,
                 limits,
@@ -3159,7 +3169,7 @@ mod tests {
                 api: PortApi::Lpc,
                 connection_id: cid,
                 state: Some(ConnState::Connected),
-                port_name: &utf16("\\lsaauthenticationport"),
+                port_name: &utf16("\\LsaAuthenticationPort"),
                 server_id: owner,
                 client_id: Some(ClientId::default()),
                 limits,
@@ -3173,7 +3183,7 @@ mod tests {
                 api: PortApi::Lpc,
                 connection_id: cid,
                 state: Some(ConnState::Connected),
-                port_name: &utf16("\\lsaauthenticationport"),
+                port_name: &utf16("\\LsaAuthenticationPort"),
                 server_id: owner,
                 client_id: Some(ClientId::default()),
                 limits,

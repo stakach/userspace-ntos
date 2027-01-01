@@ -3179,12 +3179,11 @@ pub(crate) static WINLOGON_CRED_POST_RETURN_SSNS: AtomicU64 = AtomicU64::new(0);
 /// non-empty user name and domain in the real controls.
 pub(crate) static WINLOGON_CRED_LSA_CONNECT: AtomicU64 = AtomicU64::new(0);
 
-/// Case-insensitive compare of an NT object-name (UTF-16) against an ASCII literal. LPC object
-/// names follow the object manager's case-insensitive lookup contract.
+/// Whether the LPC port name `name16` is `ascii`. Port names keep their case (#1514).
 pub(crate) fn lpc_name_is(name16: &[u16], ascii: &[u8]) -> bool {
     name16.len() == ascii.len()
         && name16.iter().zip(ascii.iter()).all(|(unit, byte)| {
-            u8::try_from(*unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte))
+            u8::try_from(*unit).is_ok_and(|unit| unit == *byte)
         })
 }
 

@@ -128,7 +128,7 @@ impl Server {
         self.core.connection_subsystem_type(id)
     }
 
-    /// The folded name of the port a connection targets.
+    /// The name of the port a connection targets.
     pub fn connection_port_name(&self, id: u64) -> Option<&[u16]> {
         self.core.connection_port_name(id)
     }
@@ -1008,8 +1008,7 @@ fn read_req<T: Pod>(buf: &[u8]) -> Result<T, NtStatus> {
     bytemuck::try_pod_read_unaligned(slice).map_err(|_| NtStatus::INVALID_PARAMETER)
 }
 
-/// Read a UTF-16 name at `offset..offset+len_bytes`. Case-folding is done by the
-/// core on lookup.
+/// Read a UTF-16 name at `offset..offset+len_bytes`.
 fn read_name(buf: &[u8], offset: u32, len_bytes: u32) -> Result<Vec<u16>, NtStatus> {
     let bytes = read_blob(buf, offset, len_bytes)?;
     if bytes.len() % 2 != 0 {
@@ -1253,14 +1252,18 @@ mod tests {
     }
 
     #[test]
-    fn connect_is_case_insensitive() {
+    fn connect_compares_the_name_exactly() {
         let mut s = Server::new();
         let mut c = LpcClient::new(Direct {
             server: &mut s,
             out: [0; 512],
         });
         c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap();
-        let r = c.connect_port(&utf16("\\smapiport"), 0, &[]).unwrap();
+        assert_eq!(
+            c.connect_port(&utf16("\\smapiport"), 0, &[]).unwrap_err(),
+            NtStatus::OBJECT_NAME_NOT_FOUND
+        );
+        let r = c.connect_port(&utf16("\\SmApiPort"), 0, &[]).unwrap();
         assert!(!r.pending);
         assert_ne!(r.handle, 0);
     }
@@ -1285,12 +1288,10 @@ mod tests {
             out: [0; 512],
         });
         let a = c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap();
-        for name in ["\\SmApiPort", "\\smapiport"] {
-            assert_eq!(
-                c.create_port(&utf16(name), 0, 0, 0),
-                Err(NtStatus::OBJECT_NAME_COLLISION)
-            );
-        }
+        assert_eq!(
+            c.create_port(&utf16("\\SmApiPort"), 0, 0, 0),
+            Err(NtStatus::OBJECT_NAME_COLLISION)
+        );
         c.close_port(a).unwrap();
         assert_ne!(c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap(), a);
     }
@@ -1458,7 +1459,7 @@ mod tests {
                 .unwrap();
             conn_id = c
                 .connect_port_with_client_security(
-                    &utf16("\\LSAAUTHENTICATIONPORT"),
+                    &utf16("\\LsaAuthenticationPort"),
                     0,
                     &[],
                     0x44,
@@ -1488,7 +1489,7 @@ mod tests {
         assert_eq!(listen_info.endpoint, handle_endpoint::LISTEN_PORT);
         assert_eq!(listen_info.connection_id, 0);
         assert_eq!(listen_info.state, connection_state::NONE);
-        assert_eq!(listen_info.name, utf16("\\lsaauthenticationport"));
+        assert_eq!(listen_info.name, utf16("\\LsaAuthenticationPort"));
         assert_eq!(listen_info.server_process, 0x120);
         assert_eq!(listen_info.server_thread, 0x124);
         assert_eq!(listen_info.client_process, 0);
@@ -1502,7 +1503,7 @@ mod tests {
         assert_eq!(client_info.endpoint, handle_endpoint::CLIENT_COMM_PORT);
         assert_eq!(client_info.connection_id, conn_id);
         assert_eq!(client_info.state, connection_state::CONNECTED);
-        assert_eq!(client_info.name, utf16("\\lsaauthenticationport"));
+        assert_eq!(client_info.name, utf16("\\LsaAuthenticationPort"));
         assert_eq!(client_info.server_process, 0x120);
         assert_eq!(client_info.server_thread, 0x124);
         assert_eq!(client_info.client_process, 0x44);
@@ -1519,7 +1520,7 @@ mod tests {
         assert_eq!(server_info.endpoint, handle_endpoint::SERVER_COMM_PORT);
         assert_eq!(server_info.connection_id, conn_id);
         assert_eq!(server_info.state, connection_state::CONNECTED);
-        assert_eq!(server_info.name, utf16("\\lsaauthenticationport"));
+        assert_eq!(server_info.name, utf16("\\LsaAuthenticationPort"));
         assert_eq!(server_info.server_process, 0x120);
         assert_eq!(server_info.server_thread, 0x124);
         assert_eq!(server_info.client_process, 0x44);
@@ -2554,7 +2555,7 @@ mod tests {
         let retained_info = client.query_handle(retained).unwrap();
         assert_eq!(retained_info.endpoint, handle_endpoint::CLIENT_COMM_PORT);
         assert_eq!(retained_info.connection_id, pending.connection_id);
-        assert_eq!(retained_info.name, utf16("\\windows\\apiport"));
+        assert_eq!(retained_info.name, utf16("\\Windows\\ApiPort"));
 
         let request = port_message(0, b"create-system-thread");
         let result = client

@@ -8879,7 +8879,7 @@ pub(crate) unsafe fn service_lpc_request() -> i32 {
                             thread.unwrap(),
                         ) {
                             Ok(()) => {
-                                if lpc_name_is(&identity.name, b"\\windows\\apiport") {
+                                if lpc_name_is(&identity.name, b"\\Windows\\ApiPort") {
                                     CSR_KERNEL_MESSAGES_PENDING.fetch_add(1, Ordering::Relaxed);
                                 }
                                 0

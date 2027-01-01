@@ -19,11 +19,19 @@ const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 pub(super) struct NewLpcPort<'a> {
     name: NewObjectName<'a>,
     descriptor: Vec<u8>,
-    /// The broker knows a port by its absolute name.
+    /// The broker knows a port by its absolute name in the namespace.
     pub(super) broker_name: Vec<u16>,
 }
 
-/// The lower-case ASCII form the object namespace uses for `name16`.
+/// A port that the caller may connect to.
+pub(super) struct ConnectablePort {
+    pub(super) listen_handle: u64,
+    /// The port's own absolute name, by which the broker knows it. The caller's name may lead
+    /// here through a symbolic link.
+    pub(super) name: Vec<u16>,
+}
+
+/// The ASCII form the object namespace uses for `name16`.
 pub(super) fn lpc_port_path(
     name16: &[u16],
     path: &mut [u8; NAMED_OBJECT_PATH_CAP],
@@ -32,7 +40,7 @@ pub(super) fn lpc_port_path(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     for (byte, &unit) in path.iter_mut().zip(name16) {
-        *byte = (unit as u8).to_ascii_lowercase();
+        *byte = unit as u8;
     }
     Ok(name16.len())
 }
@@ -44,6 +52,7 @@ impl ExecNtHandler {
         &mut self,
         root: u64,
         path: &'a [u8],
+        attributes: u32,
         creator_address: u64,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<NewLpcPort<'a>, u32> {
@@ -54,11 +63,11 @@ impl ExecNtHandler {
         let caller = self.native_handle_caller(previous_mode)?;
         let (root, path) = self.native_directory_root_and_path(caller, root, path)?;
         let NamedObjectCreate::Insert(name) =
-            self.admit_named_object_create(caller, OBJ_KIND_LPC_PORT, 0, root, path)? else {
+            self.admit_named_object_create(caller, OBJ_KIND_LPC_PORT, attributes, root, path)? else {
             return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
         };
         let mut absolute = [0u8; NAMED_OBJECT_PATH_CAP];
-        let length = self.object_namespace_absolute_name_into(root, path, &mut absolute)
+        let length = self.object_namespace_absolute_name_into(name.parent, name.leaf, &mut absolute)
             .ok_or(STATUS_OBJECT_NAME_INVALID)?;
         let broker_name = absolute[..length].iter().map(|&byte| u16::from(byte)).collect();
         let _durable = allocator::enter_durable();
@@ -103,13 +112,14 @@ impl ExecNtHandler {
             NewLpcPort { name, descriptor, broker_name: Vec::new() }, handle)
     }
 
-    /// `NtSecureConnectPort`'s `ObReferenceObjectByName(.., PORT_CONNECT, ..)`: the broker listen
-    /// handle of the port `name16`, which the caller may connect to.
+    /// `NtSecureConnectPort`'s `ObReferenceObjectByName(.., PORT_CONNECT, ..)`: the port that
+    /// `name16` leads to, which the caller may connect to. The reference has no attributes, so
+    /// the name is compared exactly (`lpc/connect.c:245`).
     pub(super) fn authorize_lpc_port_connect(
         &mut self,
         name16: &[u16],
         previous_mode: nt_syscall::ProcessorMode,
-    ) -> Result<u64, u32> {
+    ) -> Result<ConnectablePort, u32> {
         let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
         let length = lpc_port_path(name16, &mut path)?;
         let caller = self.native_handle_caller(previous_mode)?;
@@ -123,7 +133,13 @@ impl ExecNtHandler {
                 nt_security::PORT_CONNECT, result.granted_access, result.status);
             return Err(result.status);
         }
-        Ok(self.obj_ns[index].payload)
+        let mut absolute = [0u8; NAMED_OBJECT_PATH_CAP];
+        let length = self.object_namespace_path_exact(index, &mut absolute)
+            .ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        Ok(ConnectablePort {
+            listen_handle: self.obj_ns[index].payload,
+            name: absolute[..length].iter().map(|&byte| u16::from(byte)).collect(),
+        })
     }
 
     /// Retire the name of every port whose last handle the broker has closed. A port that cannot
