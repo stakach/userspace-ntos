@@ -326,11 +326,24 @@ pub unsafe extern "system" fn rtl_get_callers_address(
 ///
 /// # Safety
 /// `image_base_out` null or writable; `control_pc` a code address.
-/// Report, once per process, the first walk frame inside a loaded image that has no function entry.
-fn report_unwind_gap(walk: nt_ntdll::seh_frame_audit::Walk, frame: u32, pc: u64, image_base: u64) {
+/// Report, once per process, the first walk frame inside a loaded image that wrongly has no function
+/// entry.
+///
+/// # Safety
+/// `rsp` is the stack pointer that the walk recovered for the frame.
+unsafe fn report_unwind_gap(
+    walk: nt_ntdll::seh_frame_audit::Walk,
+    frame: u32,
+    pc: u64,
+    image_base: u64,
+    rsp: u64,
+) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    let Some(gap) = nt_ntdll::seh_frame_audit::classify_missing_entry(walk, frame, pc, image_base)
+    // SAFETY: after the first frame, the walk has popped what is below the stack pointer.
+    let popped = || unsafe { (rsp.wrapping_sub(8) as *const u64).read_unaligned() };
+    let Some(gap) =
+        nt_ntdll::seh_frame_audit::classify_missing_entry(walk, frame, pc, image_base, popped)
     else {
         return;
     };
@@ -665,11 +678,13 @@ pub unsafe fn rtl_dispatch_exception(record: *mut c_void, context: *mut u8) -> b
             rtl_lookup_function_entry(control_pc, &mut image_base, core::ptr::null_mut())
         };
         if func.is_null() {
-            report_unwind_gap(nt_ntdll::seh_frame_audit::Walk::Dispatch, frame, control_pc, image_base);
             // A leaf frame (no .pdata): pop the return address directly and continue.
             // SAFETY: reads/writes our CONTEXT copy + the live stack.
             unsafe {
                 let rsp = core::ptr::read_unaligned(work_ptr.add(CTX_RSP) as *const u64);
+                report_unwind_gap(
+                    nt_ntdll::seh_frame_audit::Walk::Dispatch, frame, control_pc, image_base, rsp,
+                );
                 if rsp == 0 || rsp & 7 != 0 {
                     return finish_vectored_dispatch(record, context, false);
                 }
@@ -962,10 +977,12 @@ unsafe fn rtl_unwind_ex_from_context(
             rtl_lookup_function_entry(control_pc, &mut image_base, core::ptr::null_mut())
         };
         if func.is_null() {
-            report_unwind_gap(nt_ntdll::seh_frame_audit::Walk::Unwind, frame, control_pc, image_base);
             // Leaf: pop return addr and continue.
             // SAFETY: stack read + CONTEXT write.
             unsafe {
+                report_unwind_gap(
+                    nt_ntdll::seh_frame_audit::Walk::Unwind, frame, control_pc, image_base, rsp,
+                );
                 if rsp == 0 || rsp & 7 != 0 {
                     break;
                 }
