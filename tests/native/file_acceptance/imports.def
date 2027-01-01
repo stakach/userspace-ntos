@@ -50,6 +50,7 @@ EXPORTS
     NtQueryInformationProcess
     NtSetInformationProcess
     NtQueryInformationThread
+    NtCreateDirectoryObject
     NtOpenDirectoryObject
     NtQueryDirectoryObject
     NtOpenSymbolicLinkObject

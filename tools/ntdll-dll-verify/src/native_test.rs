@@ -135,6 +135,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtQueryKey",
     "NtQueryValueKey",
     "NtQueryInformationProcess",
+    "NtCreateDirectoryObject",
     "NtOpenDirectoryObject",
     "NtQueryDirectoryObject",
     "NtOpenSymbolicLinkObject",
