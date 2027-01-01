@@ -9,6 +9,8 @@ const PAGE: usize = 0x1000;
 /// Allocator metadata ahead of the first allocation (`allocator::DATA - HEAP_BASE`) in the
 /// logged runs, before the small-block cache words were added.
 const METADATA: usize = 152;
+/// The same today.
+const METADATA_NOW: usize = PAGE - 100_662_648 % PAGE;
 /// `EXECUTIVE_DURABLE_HEAP_FRAMES` in the logged runs: the 88 MiB root reservation of the time
 /// less its transient lane.
 const RESERVATION: usize = 21504 * PAGE;
@@ -143,6 +145,19 @@ fn a_growth_that_does_not_fit_is_refused_before_it_takes_anything() {
     assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 10 * mib), Some(29_696));
     assert_eq!(commit_target_within(27_136, 29_696, None, 9 * mib), None);
     assert_eq!(backing_for_heap(0), 0);
+}
+
+/// KVM run 53083150327: a registry write needed 494 more frames with 4,333,568 bytes left.
+#[test]
+fn a_growth_that_fits_is_granted_when_memory_is_short() {
+    use allocator_headroom::{backing_for_heap, commit_floor, commit_target_within};
+    let (committed, requested_end) = (100_662_648 + METADATA_NOW, 102_684_704 + METADATA_NOW);
+    assert_eq!(committed % PAGE, 0);
+    let current = (committed / PAGE) as u64;
+    let floor = commit_floor(current, requested_end, 64_512);
+    assert_eq!(floor, Some(current + 494));
+    assert_eq!(commit_target_within(current, current + 512, floor, backing_for_heap(4_333_568)),
+        Some(current + 512));
 }
 
 #[test]

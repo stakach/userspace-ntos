@@ -44,9 +44,9 @@ pub fn commit_floor(current_frames: u64, requested_bytes: usize, reserved_frames
         .then_some(requested_frames)
 }
 
-/// Memory that heap growth leaves for page tables, reply objects and the like. Without those the
-/// executive cannot even finish what it is doing.
-const KERNEL_OBJECT_BYTES: u64 = 4 << 20;
+/// Memory that heap growth leaves for page tables, reply objects and the like. It is small: a
+/// refused allocation can stop the system too, for example one that a registry write needs.
+const KERNEL_OBJECT_BYTES: u64 = 1 << 20;
 
 /// How much of the free Untyped memory the heap may take.
 pub fn backing_for_heap(untyped_free: u64) -> usize {
