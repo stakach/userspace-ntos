@@ -12616,18 +12616,6 @@ pub(crate) unsafe fn service_sec_image(
     // The bootstrap manifest supplies disk paths,
     // image identity, and runtime layout; each loaded PE is relocated to HOSTED_IMAGE_BASE and published
     // into the loaded-image registry below.
-    let mut csrss_pi = usize::MAX;
-    for index in 0..HOSTED_BOOTSTRAP_LOAD_COUNT {
-        let spec = hosted_bootstrap_load_spec(index).expect("bootstrap load spec index is bounded");
-        if spec.image.role == nt_exe_image::HostedProcessRole::Win32Subsystem {
-            csrss_pi = spec.image.pi;
-            break;
-        }
-    }
-    assert!(
-        csrss_pi != usize::MAX,
-        "bootstrap manifest must include CSRSS"
-    );
     let hosted_loaded_images = reset_service_hosted_loaded_images_work();
     // The primary image uses the same loaded-image authority as later child processes. Its
     // backing bytes remain valid throughout this service loop, like the supplied ntdll image.
@@ -12649,21 +12637,19 @@ pub(crate) unsafe fn service_sec_image(
         );
     }
     print_str(b"[sec-init] bootstrap-image-load end\n");
-    // Seeded Ps objects precede image loading. Admit each exact process only after its attached
+    // The session manager's process object precedes image loading. Admit it only after its
     // executable has passed PE parsing; win32k Ps WOW64 queries must never infer x64 from a name.
-    for pi in 0..HOSTED_PROCESS_MANAGER_SEED_COUNT {
-        let image = exe_image_catalog
-            .get_by_pi(pi)
-            .expect("seeded Ps process retains its hosted image identity");
-        let (validated_pe, _) = unsafe { hosted_loaded_images.pe_and_pool_for_image(image) }
-            .expect("seeded Ps process needs its exact parsed executable");
-        let cid = ps_bootstrap::hosted_main_client_id(pi)
-            .expect("seeded Ps process retains its exact main client ID");
-        unsafe { ps_bootstrap::with_process_manager(|pm| {
-            pm.admit_validated_process_image(cid.unique_process, validated_pe)
-        }) }
-        .expect("seeded Ps process architecture admission failed");
-    }
+    let image = exe_image_catalog
+        .get_by_pi(primary_pi)
+        .expect("the session manager retains its hosted image identity");
+    let (validated_pe, _) = unsafe { hosted_loaded_images.pe_and_pool_for_image(image) }
+        .expect("the session manager needs its exact parsed executable");
+    let cid = ps_bootstrap::session_manager_client_id()
+        .expect("the session manager retains its exact main client ID");
+    unsafe { ps_bootstrap::with_process_manager(|pm| {
+        pm.admit_validated_process_image(cid.unique_process, validated_pe)
+    }) }
+    .expect("session manager architecture admission failed");
     // Retain the existing bootstrap DLL registry and its parsed pool-backed images for legacy
     // bootstrap consumers. Ordinary File opens do not populate this store: canonical SEC_IMAGE
     // admission captures the opened File, and image residency reads that retained source.
@@ -13009,7 +12995,7 @@ pub(crate) unsafe fn service_sec_image(
     if first_ready {
         while loop_body::turn(&mut lp).is_continue() {}
     }
-    Ok(post_loop::report(&mut lp, csrss_pi))
+    Ok(post_loop::report(&mut lp))
 }
 
 #[inline(never)]

@@ -28332,8 +28332,8 @@ static PM_PROC_COUNT: AtomicU64 = AtomicU64::new(0);
 /// hosted mechanism table or the explicitly retained initial System identity.
 static PM_OBJECT_COUNT: AtomicU64 = AtomicU64::new(0);
 static PM_INITIAL_SYSTEM_OBJECT_PRESENT: AtomicU64 = AtomicU64::new(0);
-/// Hosted EPROCESS allocations performed by real `NtCreateProcess[Ex]` calls after the SMSS
-/// bootstrap trio.
+/// Hosted EPROCESS allocations performed by real `NtCreateProcess[Ex]` calls. SMSS, which
+/// the kernel starts itself, is not among them.
 static PM_DYNAMIC_PROCESS_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Bit i set iff EPROCESS pi=i exists AND its image_file_name matches the expected hosted binary AND
 /// its pid is distinct — proves the real objects (not just pid scalars) back each hosted process.
@@ -33929,7 +33929,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     register_hosted_process_runtime_for_image(smss_image)
                         .expect("SMSS runtime layout must register before live SEC_IMAGE spawn");
                     let primary_runtime_reserved = reserve_primary_main_runtime();
-                    let smss_client_id = ps_bootstrap::hosted_main_client_id(smss_image.pi)
+                    let smss_client_id = ps_bootstrap::session_manager_client_id()
                         .expect("SMSS must own its canonical ClientId before spawn");
                     let smss_priority = ps_bootstrap::with_process_manager(|pm| {
                         native_thread_priority::initial_priority(pm, u64::from(smss_client_id.unique_thread))
@@ -34239,7 +34239,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     check(
                         b"exec_process_manager_dynamic_allocations",
                         PM_DYNAMIC_PROCESS_ALLOCATIONS.load(Ordering::Relaxed)
-                            >= hosted_process_count.saturating_sub(3),
+                            >= hosted_process_count.saturating_sub(1),
                         &mut passed,
                     );
                     check(

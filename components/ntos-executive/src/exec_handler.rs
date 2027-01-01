@@ -4112,8 +4112,7 @@ impl ExecNtHandler {
         let real_time_is_universal = time_configuration.real_time_is_universal;
         let crate::ps_bootstrap::PsBootstrapSeed {
             ps,
-            pids: bootstrap_pids,
-            main_tids: bootstrap_main_tids,
+            session_manager,
         } = crate::ps_bootstrap::take();
         let nt_user_host::ps_bootstrap::PsBootstrapParts {
             pm, mut token_store, anonymous_logon_tokens,
@@ -4363,22 +4362,18 @@ impl ExecNtHandler {
             crate::volume_checkpoint_deferral::Deferral::new()
         );
         let handler = &mut *slot;
-        for (pi, &pid) in bootstrap_pids.iter().enumerate() {
-            let main_tid = bootstrap_main_tids[pi];
-            if pid != 0 && main_tid != 0 {
-                if let Some(image) = handler.hosted_process_image(pi) {
-                    let _ = handler.publish_registered_hosted_process_metadata(image);
-                    handler.register_hosted_process_identity(
-                        pi,
-                        pid,
-                        main_tid,
-                        image.top_badge,
-                        image.generation,
-                    ).expect("bootstrap process identity and deletion-owner capacity");
-                }
-                handler.observe_desktop_catalog(pi);
-            }
-        }
+        let session_manager_pi = crate::smss_bootstrap_image().pi;
+        let image = handler.hosted_process_image(session_manager_pi)
+            .expect("the session manager's image is registered before the handler exists");
+        let _ = handler.publish_registered_hosted_process_metadata(image);
+        handler.register_hosted_process_identity(
+            session_manager_pi,
+            session_manager.unique_process,
+            session_manager.unique_thread,
+            image.top_badge,
+            image.generation,
+        ).expect("bootstrap process identity and deletion-owner capacity");
+        handler.observe_desktop_catalog(session_manager_pi);
         if crate::writable_fs::snapshot_restore_seen() {
             handler
                 .refresh_boot_hive_checkpoints_from_writable_config()
