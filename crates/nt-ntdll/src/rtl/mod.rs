@@ -33,6 +33,7 @@ pub mod default_pipe_acl;
 pub mod dynamic_function_table;
 pub mod encode;
 pub mod environment;
+pub mod environment_block;
 pub mod extended_context;
 pub mod full_path;
 pub use nt_unwind as exception;

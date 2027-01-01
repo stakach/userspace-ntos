@@ -45,6 +45,15 @@ pub unsafe fn append(destination: &mut UnicodeString, source: *const u16, units:
     true
 }
 
+/// The difference of the first two units that differ under `fold`, else of the lengths.
+pub fn compare(a: &[u16], b: &[u16], fold: impl Fn(u16) -> u16) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| i32::from(fold(a)) - i32::from(fold(b)))
+        .find(|&difference| difference != 0)
+        .unwrap_or_else(|| a.len() as i32 - b.len() as i32)
+}
+
 /// The body bytes `RtlUnicodeStringToAnsiString` writes before its terminator into a caller's
 /// buffer of `capacity` bytes for a text of `body` bytes, and whether that is all of it. `None`
 /// when there is no room even for the terminator.
@@ -91,6 +100,14 @@ mod tests {
             assert_eq!(buffer, expected, "capacity {capacity}");
             assert_eq!(string.length, if fits { 8 } else { 4 });
         }
+    }
+
+    #[test]
+    fn strings_compare_by_unit_then_length() {
+        let fold = |unit| if unit == 0x434 { 0x414 } else { unit };
+        assert_eq!(compare(&[1, 0x434], &[1, 0x414], fold), 0);
+        assert_eq!(compare(&[1, 5], &[1, 3, 9], fold), 2);
+        assert_eq!(compare(&[1], &[1, 3, 9], fold), -2);
     }
 
     #[test]

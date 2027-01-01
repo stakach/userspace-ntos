@@ -1022,7 +1022,7 @@ pub extern "system" fn rtl_downcase_unicode_char(c: u16) -> u16 {
 ///
 /// # Safety
 /// `p` must point to a valid `UNICODE_STRING` whose `buffer`/`length` describe a valid region.
-unsafe fn us_slice<'a>(p: PCUnicodeString) -> &'a [u16] {
+pub(crate) unsafe fn us_slice<'a>(p: PCUnicodeString) -> &'a [u16] {
     if p.is_null() {
         return &[];
     }
@@ -1384,12 +1384,11 @@ unsafe fn boot_nt_duplicate_current_process_handle(
 /// The comparison behind every `UNICODE_STRING` one: the difference of the first two units that
 /// differ, else of the lengths. Ignoring case folds with the system's upper-case table.
 fn compare_units(a: &[u16], b: &[u16], case_insensitive: bool) -> i32 {
-    let fold = |unit| if case_insensitive { nls_upcase_unit(unit) } else { unit };
-    a.iter()
-        .zip(b)
-        .map(|(&a, &b)| i32::from(fold(a)) - i32::from(fold(b)))
-        .find(|&difference| difference != 0)
-        .unwrap_or_else(|| a.len() as i32 - b.len() as i32)
+    if case_insensitive {
+        rtl::counted_string::compare(a, b, nls_upcase_unit)
+    } else {
+        rtl::counted_string::compare(a, b, |unit| unit)
+    }
 }
 
 /// `RtlCompareUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN) -> LONG`.
@@ -2397,7 +2396,7 @@ pub unsafe extern "system" fn rtl_run_once_execute_once(
 /// On-target x86_64; the PEB is mapped at spawn.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn current_peb() -> u64 {
+pub(crate) unsafe fn current_peb() -> u64 {
     let peb: u64;
     // SAFETY: gs:[0x60] is the TEB->ProcessEnvironmentBlock self-pointer, set up at spawn.
     unsafe {
@@ -3321,169 +3320,6 @@ pub unsafe extern "system" fn rtl_destroy_process_parameters(params: *mut c_void
     STATUS_SUCCESS
 }
 
-/// `RtlCreateEnvironment(BOOLEAN Inherit, PVOID *Environment) -> NTSTATUS`. Step 4.C: real. Allocates
-/// a fresh environment block on the process heap. When `Inherit`, it copies the current process
-/// environment (PEB->ProcessParameters->Environment, a double-wide-NUL-terminated UTF-16 block);
-/// otherwise it creates a minimal empty block (a lone double-wide-NUL). Writes the block pointer to
-/// `*Environment`.
-///
-/// # Safety
-/// `environment` a valid writable out-pointer.
-#[export_name = "RtlCreateEnvironment"]
-pub unsafe extern "system" fn rtl_create_environment(
-    inherit: u8,
-    environment: *mut *mut c_void,
-) -> NtStatus {
-    if environment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // The source block + its byte length (incl. the terminating double-NUL) when inheriting.
-        let (src, bytes): (*const u16, usize) = if inherit != 0 {
-            // SAFETY: read NtCurrentPeb() = gs:[0x60] → ProcessParameters(+0x20) → Environment(+0x80).
-            unsafe {
-                let peb: u64;
-                core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags));
-                let params = core::ptr::read((peb + 0x20) as *const u64);
-                if params == 0 {
-                    (core::ptr::null(), 0)
-                } else {
-                    let env = core::ptr::read((params + 0x80) as *const u64) as *const u16;
-                    if env.is_null() {
-                        (core::ptr::null(), 0)
-                    } else {
-                        // Measure to the double-wide-NUL terminator.
-                        let mut n = 0usize;
-                        loop {
-                            let a = core::ptr::read(env.add(n));
-                            let b = core::ptr::read(env.add(n + 1));
-                            n += 1;
-                            if a == 0 && b == 0 {
-                                n += 1; // include the second NUL
-                                break;
-                            }
-                            if n > 0x8000 {
-                                break; // safety cap (128 Ki units)
-                            }
-                        }
-                        (env, n * 2)
-                    }
-                }
-            }
-        } else {
-            (core::ptr::null(), 0)
-        };
-        // Allocate at least an empty block (a lone double-wide-NUL = 4 bytes).
-        let alloc_bytes = if bytes >= 4 { bytes } else { 4 };
-        // SAFETY: on-target; the process heap is installed by LdrpInitialize.
-        let dst = unsafe { crate::process_heap_alloc(alloc_bytes) } as *mut u16;
-        if dst.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        // SAFETY: dst is a fresh alloc_bytes-byte allocation; src (if any) is a valid measured block.
-        unsafe {
-            if !src.is_null() && bytes >= 4 {
-                core::ptr::copy_nonoverlapping(src, dst, bytes / 2);
-            } else {
-                core::ptr::write(dst, 0);
-                core::ptr::write(dst.add(1), 0); // empty block: double-wide-NUL
-            }
-            *environment = dst as *mut c_void;
-        }
-        STATUS_SUCCESS
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = inherit;
-        STATUS_NO_MEMORY
-    }
-}
-
-/// `RtlSetEnvironmentVariable(PVOID *Environment, PUNICODE_STRING Name, PUNICODE_STRING Value)`.
-/// Honest seam.
-///
-/// # Safety
-/// Standard contract.
-/// `RtlSetEnvironmentVariable(PVOID *Environment, PUNICODE_STRING Name, PUNICODE_STRING Value)`.
-/// Step 4.C: real over the live process environment. Reads the target block (`*environment` if
-/// non-NULL, else `PEB->ProcessParameters->Environment`), sets/deletes the variable, serializes a
-/// fresh block on the process heap, and writes it back (updating the PEB pointer for the process-env
-/// case). smss's `SmpConfigureEnvironment` (sminit.c:503) calls this per Session Manager\Environment
-/// value while `SmpLoadDataFromRegistry` has the PEB env swapped to `SmpDefaultEnvironment`.
-///
-/// # Safety
-/// `name`/`value` valid `UNICODE_STRING`s (value NULL → delete); `environment` NULL or a valid
-/// writable `PVOID*`.
-#[export_name = "RtlSetEnvironmentVariable"]
-pub unsafe extern "system" fn rtl_set_environment_variable(
-    environment: *mut *mut c_void,
-    name: PCUnicodeString,
-    value: PCUnicodeString,
-) -> NtStatus {
-    if name.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: on-target; delegate to the live env editor.
-        return unsafe {
-            crate::on_target::rtl_set_environment_variable(
-                environment as *mut u64,
-                name as *const u8,
-                value as *const u8,
-            )
-        };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (environment, value);
-        STATUS_NOT_IMPLEMENTED
-    }
-}
-
-/// `RtlQueryEnvironmentVariable_U(PVOID Environment, PUNICODE_STRING Name, PUNICODE_STRING Value)`.
-/// Honest seam.
-///
-/// # Safety
-/// Standard contract.
-/// `RtlQueryEnvironmentVariable_U(PVOID Environment, PCUNICODE_STRING Name, PUNICODE_STRING Value)`.
-/// Step 4.C: real. Looks up `Name` in the env block (`Environment`, or the PEB process-env if NULL),
-/// copies the value into `Value->Buffer` (up to `Value->MaximumLength`), sets `Value->Length`, and
-/// returns STATUS_BUFFER_TOO_SMALL (with the required char count in `Value->Length`) if it doesn't
-/// fit, STATUS_VARIABLE_NOT_FOUND if absent. smss's `SmpParseCommandLine` (smutil.c:323) uses this to
-/// read `Path` from `SmpDefaultEnvironment`.
-///
-/// # Safety
-/// `name` a valid `UNICODE_STRING`; `value` a valid `UNICODE_STRING` with a `MaximumLength`-sized
-/// `Buffer`; `environment` NULL or a valid env block.
-#[export_name = "RtlQueryEnvironmentVariable_U"]
-pub unsafe extern "system" fn rtl_query_environment_variable_u(
-    environment: *mut c_void,
-    name: PCUnicodeString,
-    value: PUnicodeString,
-) -> NtStatus {
-    if name.is_null() || value.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: on-target; delegate to the live env reader.
-        return unsafe {
-            crate::on_target::rtl_query_environment_variable_u(
-                environment as *const u16,
-                name as *const u8,
-                value as *mut u8,
-            )
-        };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = environment;
-        STATUS_NOT_IMPLEMENTED
-    }
-}
-
 /// `RtlDosPathNameToNtPathName_U(PCWSTR, PUNICODE_STRING, PCWSTR*, PVOID) -> BOOLEAN`. Honest seam
 /// (the allocating NT-path conversion needs the process heap).
 ///
@@ -3527,7 +3363,12 @@ unsafe fn rtl_dos_path_name_to_nt_path_name_u_impl(
         unsafe { rtl_acquire_peb_lock() };
         let cwd = peb_current_directory();
         let current_handle = peb_current_directory_handle();
-        let plan = rtl::path::try_relative_nt_path_plan(input, &cwd, current_handle != 0);
+        let plan = rtl::path::try_relative_nt_path_plan(
+            input,
+            &cwd,
+            current_handle != 0,
+            crate::rtl_search_path::drive_directory,
+        );
         let mut containing_directory = 0u64;
         let mut cur_dir_ref = core::ptr::null_mut::<RtlpCurDirRef>();
         let mut status = match &plan {
@@ -3570,7 +3411,7 @@ unsafe fn rtl_dos_path_name_to_nt_path_name_u_impl(
     };
     #[cfg(not(target_arch = "x86_64"))]
     let (plan, containing_directory, cur_dir_ref, prepare_status) = {
-        let plan = rtl::path::try_relative_nt_path_plan(input, &[], false);
+        let plan = rtl::path::try_relative_nt_path_plan(input, &[], false, |_| None);
         let status = match &plan {
             Ok(_) => STATUS_SUCCESS,
             Err(rtl::path::NtPathPlanError::InvalidName) => STATUS_OBJECT_NAME_INVALID,
@@ -3735,51 +3576,6 @@ pub unsafe extern "system" fn rtl_does_file_exists_u(file_name: *const u16) -> u
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        0
-    }
-}
-
-/// `RtlDosSearchPath_U(PCWSTR Path, PCWSTR FileName, PCWSTR Extension, ULONG BufferLength, PWSTR
-/// Buffer, PWSTR *PartName) -> ULONG`. Step 4.C: real over the live FS. Searches each `;`-separated
-/// directory in `Path` for `FileName` (appending `Extension` when `FileName` has no `.`), probing
-/// existence via `NtQueryAttributesFile` (the executive resolves it against the real `\reactos` FS);
-/// on the first hit it writes the full DOS path into `Buffer`, sets `*PartName` to the file component,
-/// and returns the byte length written (0 = not found). smss's `SmpParseCommandLine` (smutil.c:360)
-/// uses this to locate `csrss.exe` on the `Path`.
-///
-/// # Safety
-/// `path`/`file_name` NUL-terminated UTF-16; `buffer` a `buffer_length`-byte writable region;
-/// `part_name` NULL or a valid `PWSTR*`.
-#[export_name = "RtlDosSearchPath_U"]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "system" fn rtl_dos_search_path_u(
-    path: *const u16,
-    file_name: *const u16,
-    extension: *const u16,
-    buffer_length: u32,
-    buffer: *mut u16,
-    part_name: *mut *mut u16,
-) -> u32 {
-    if path.is_null() || file_name.is_null() || buffer.is_null() {
-        return 0;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: on-target; delegate to the live-FS search.
-        return unsafe {
-            crate::on_target::rtl_dos_search_path_u(
-                path,
-                file_name,
-                extension,
-                buffer_length,
-                buffer,
-                part_name,
-            )
-        };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (extension, buffer_length, part_name);
         0
     }
 }
@@ -6146,231 +5942,6 @@ pub unsafe extern "system" fn rtl_reallocate_heap(
     {
         let _ = (heap, flags, ptr, size);
         core::ptr::null_mut()
-    }
-}
-
-/// `RtlExpandEnvironmentStrings_U(PWSTR Env, PUNICODE_STRING Src, PUNICODE_STRING Dst, PULONG RetLen)`.
-/// Live driver over the PEB env (`references/reactos/sdk/lib/rtl/env.c:264`).
-///
-/// # Safety
-/// `src`/`dst` valid `UNICODE_STRING*`; `ret_len` writable/NULL.
-#[export_name = "RtlExpandEnvironmentStrings_U"]
-pub unsafe extern "system" fn rtl_expand_environment_strings_u(
-    env: *const u16,
-    src: PCUnicodeString,
-    dst: PUnicodeString,
-    ret_len: *mut u32,
-) -> NtStatus {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: on-target; src/dst valid UNICODE_STRING per the contract.
-        unsafe {
-            crate::on_target::rtl_expand_environment_strings_u(
-                env,
-                src as *const u8,
-                dst as *mut u8,
-                ret_len,
-            )
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (env, src, dst, ret_len);
-        STATUS_NOT_IMPLEMENTED
-    }
-}
-
-/// `RtlExpandEnvironmentStrings(PWSTR Environment, PCWSTR Source, SIZE_T SourceLength,
-/// PWSTR Destination, SIZE_T DestinationLength, PSIZE_T ReturnLength) -> NTSTATUS`.
-///
-/// The buffer form counts source/destination lengths in UTF-16 code units while the `_U` form uses
-/// byte-counted `UNICODE_STRING`s. Keep one live expansion implementation and translate the ABI
-/// without changing its buffer-too-small or required-length behavior.
-///
-/// # Safety
-/// `source` is readable for `source_length` UTF-16 units; `destination` is writable for
-/// `destination_length` units when non-null; `return_length` is writable when non-null.
-#[export_name = "RtlExpandEnvironmentStrings"]
-pub unsafe extern "system" fn rtl_expand_environment_strings(
-    environment: *const u16,
-    source: *const u16,
-    source_length: usize,
-    destination: *mut u16,
-    destination_length: usize,
-    return_length: *mut usize,
-) -> NtStatus {
-    if (source.is_null() && source_length != 0)
-        || (destination.is_null() && destination_length != 0)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(source_bytes) = source_length.checked_mul(2) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(destination_bytes) = destination_length.checked_mul(2) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if source_bytes > u16::MAX as usize || destination_bytes > u16::MAX as usize {
-        return STATUS_NAME_TOO_LONG;
-    }
-
-    // Build the byte-exact descriptors without naming their private x64 padding field.
-    let mut source_string: UnicodeString = unsafe { core::mem::zeroed() };
-    source_string.length = source_bytes as u16;
-    source_string.maximum_length = source_bytes as u16;
-    source_string.buffer = source as u64;
-    let mut destination_string: UnicodeString = unsafe { core::mem::zeroed() };
-    destination_string.maximum_length = destination_bytes as u16;
-    destination_string.buffer = destination as u64;
-    let mut required_bytes = 0u32;
-    // SAFETY: the descriptors above cover the caller-provided buffers.
-    let status = unsafe {
-        rtl_expand_environment_strings_u(
-            environment,
-            &source_string,
-            &mut destination_string,
-            &mut required_bytes,
-        )
-    };
-    if !return_length.is_null() {
-        // The raw-buffer API reports UTF-16 code units including the trailing NUL.
-        unsafe { core::ptr::write_unaligned(return_length, (required_bytes as usize) / 2) };
-    }
-    status
-}
-
-/// `RtlQueryEnvironmentVariable(PWSTR Environment, PCWSTR Name, SIZE_T NameLength, PWSTR Value,
-/// SIZE_T ValueLength, PSIZE_T ReturnLength) -> NTSTATUS`.
-///
-/// This is the raw-buffer adapter for the live `_U` environment lookup. On success ReturnLength is
-/// the value length excluding NUL; on `STATUS_BUFFER_TOO_SMALL` it includes the required NUL, as in
-/// ReactOS `sdk/lib/rtl/env.c`.
-///
-/// # Safety
-/// `name` is readable for `name_length` UTF-16 units; `value` is writable for `value_length` units;
-/// `return_length` is a required writable pointer.
-#[export_name = "RtlQueryEnvironmentVariable"]
-pub unsafe extern "system" fn rtl_query_environment_variable(
-    environment: *const u16,
-    name: *const u16,
-    name_length: usize,
-    value: *mut u16,
-    value_length: usize,
-    return_length: *mut usize,
-) -> NtStatus {
-    if return_length.is_null()
-        || name_length == 0
-        || name.is_null()
-        || (value.is_null() && value_length != 0)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(name_bytes) = name_length.checked_mul(2) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(value_bytes) = value_length.checked_mul(2) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if name_bytes > u16::MAX as usize || value_bytes > u16::MAX as usize {
-        return STATUS_NAME_TOO_LONG;
-    }
-
-    // Build the byte-exact descriptors without naming their private x64 padding field.
-    let mut name_string: UnicodeString = unsafe { core::mem::zeroed() };
-    name_string.length = name_bytes as u16;
-    name_string.maximum_length = name_bytes as u16;
-    name_string.buffer = name as u64;
-    let mut value_string: UnicodeString = unsafe { core::mem::zeroed() };
-    value_string.maximum_length = value_bytes as u16;
-    value_string.buffer = value as u64;
-    // SAFETY: the descriptors above cover the caller-provided buffers.
-    let status = unsafe {
-        rtl_query_environment_variable_u(
-            environment as *mut c_void,
-            &name_string,
-            &mut value_string,
-        )
-    };
-    let mut required_units = (value_string.length as usize) / 2;
-    if status == STATUS_BUFFER_TOO_SMALL {
-        required_units = required_units.saturating_add(1);
-    }
-    unsafe { core::ptr::write_unaligned(return_length, required_units) };
-    status
-}
-
-/// `RtlSetCurrentEnvironment(PWSTR NewEnvironment, PWSTR *OldEnvironment) -> VOID`.
-///
-/// Swap the environment pointer in the current process parameters under the PEB lock. Ownership of
-/// the previous block is returned to the caller when requested, matching the ReactOS contract.
-///
-/// # Safety
-/// `new_environment` is a valid environment block; `old_environment` is writable when non-null.
-#[export_name = "RtlSetCurrentEnvironment"]
-pub unsafe extern "system" fn rtl_set_current_environment(
-    new_environment: *mut u16,
-    old_environment: *mut *mut u16,
-) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        rtl_acquire_peb_lock();
-        let peb = current_peb();
-        let params = if peb == 0 {
-            0
-        } else {
-            core::ptr::read((peb + 0x20) as *const u64)
-        };
-        let previous = if params == 0 {
-            core::ptr::null_mut()
-        } else {
-            let units = nt_ntdll::rtl::process_params::environment_units(new_environment);
-            let params = &mut *(params as *mut nt_ntdll_layout::RtlUserProcessParameters);
-            params.environment_size = core::mem::size_of_val(units) as u64;
-            core::mem::replace(&mut params.environment, new_environment as u64) as *mut u16
-        };
-        rtl_release_peb_lock();
-        if !old_environment.is_null() {
-            core::ptr::write(old_environment, previous);
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (new_environment, old_environment);
-    }
-}
-
-/// `RtlSetEnvironmentStrings(PWCHAR NewEnvironment, ULONG NewEnvironmentSize) -> NTSTATUS`.
-///
-/// Materialize an owned copy of the supplied byte-sized environment block and install it as the
-/// live process environment. The caller may release or reuse its source buffer after return.
-///
-/// # Safety
-/// `new_environment` is readable for `new_environment_size` bytes and contains a Windows UTF-16
-/// environment block.
-#[export_name = "RtlSetEnvironmentStrings"]
-pub unsafe extern "system" fn rtl_set_environment_strings(
-    new_environment: *const u16,
-    new_environment_size: u32,
-) -> NtStatus {
-    let size = new_environment_size as usize;
-    if new_environment.is_null() || size < 2 || size & 1 != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let copy = unsafe { crate::process_heap_alloc(size) } as *mut u16;
-        if copy.is_null() {
-            return STATUS_NO_MEMORY;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(new_environment as *const u8, copy as *mut u8, size);
-            rtl_set_current_environment(copy, core::ptr::null_mut());
-        }
-        STATUS_SUCCESS
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        STATUS_NO_MEMORY
     }
 }
 
@@ -10686,23 +10257,6 @@ pub extern "system" fn ldr_flush_alternate_resource_modules() -> u8 {
 // BATCH 4 — Rtl* path / current-directory / environment / message stragglers.
 // =================================================================================================
 
-/// `RtlDestroyEnvironment(PWSTR Environment) -> NTSTATUS` — free an environment block created by
-/// `RtlCreateEnvironment`.
-///
-/// # Safety
-/// `environment` from `RtlCreateEnvironment` (process-heap block) or NULL.
-#[export_name = "RtlDestroyEnvironment"]
-pub unsafe extern "system" fn rtl_destroy_environment(environment: *mut u16) -> NtStatus {
-    if !environment.is_null() {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: environment came from the process heap.
-        unsafe {
-            crate::process_heap_free(environment as *mut u8);
-        }
-    }
-    STATUS_SUCCESS
-}
-
 /// `RtlGetCurrentDirectory_U(ULONG BufferLength, PWSTR Buffer) -> ULONG` — copy the CWD into
 /// `Buffer` (bytes). Reads `PEB->ProcessParameters->CurrentDirectory.DosPath` (UNICODE_STRING @
 /// ProcessParameters+0x38). Returns the byte length (excl. NUL), or the required size if too small.
@@ -10821,8 +10375,8 @@ pub unsafe extern "system" fn rtl_set_current_directory_u(path: PCUnicodeString)
                 return STATUS_INVALID_PARAMETER;
             }
 
-            let cwd = peb_current_directory();
-            let full = nt_ntdll::rtl::environment::full_path_units(input, &cwd);
+            let full = crate::rtl_search_path::live_full_path(input)
+                .map_or_else(Vec::new, |full| full.path);
             if full.is_empty() {
                 return STATUS_OBJECT_NAME_INVALID;
             }
@@ -10952,10 +10506,8 @@ pub unsafe extern "system" fn rtl_get_full_path_name_ustr_ex(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let full = {
-        let cwd = peb_current_directory();
-        nt_ntdll::rtl::environment::full_path_units(&name_units, &cwd)
-    };
+    let full = unsafe { crate::rtl_search_path::live_full_path(&name_units) }
+        .map_or_else(Vec::new, |full| full.path);
     #[cfg(not(target_arch = "x86_64"))]
     let full = name_units.clone();
 
@@ -11768,7 +11320,7 @@ unsafe fn isolation_actctx_path(
             if redirection.flags & nt_ntdll::rtl::activation_section::DLL_REDIRECTION_PATH_EXPAND
                 != 0
             {
-                path = crate::on_target::expand_env_units(&path).ok_or(STATUS_UNSUCCESSFUL)?;
+                path = crate::environment_exports::expand_env_units(&path);
                 if path.last() == Some(&0) {
                     path.pop();
                 }
@@ -29009,13 +28561,13 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_create_process_parameters as *const () as usize,
         rtl_create_process_parameters_ex as *const () as usize,
         rtl_destroy_process_parameters as *const () as usize,
-        rtl_create_environment as *const () as usize,
-        rtl_set_environment_variable as *const () as usize,
-        rtl_query_environment_variable_u as *const () as usize,
+        crate::environment_exports::rtl_create_environment as *const () as usize,
+        crate::environment_exports::rtl_set_environment_variable as *const () as usize,
+        crate::environment_exports::rtl_query_environment_variable_u as *const () as usize,
         rtl_dos_path_name_to_nt_path_name_u as *const () as usize,
         rtl_dos_path_name_to_nt_path_name_u_with_status as *const () as usize,
         rtl_does_file_exists_u as *const () as usize,
-        rtl_dos_search_path_u as *const () as usize,
+        crate::rtl_search_path::rtl_dos_search_path_u as *const () as usize,
         rtl_query_registry_values as *const () as usize,
         rtl_check_registry_key as *const () as usize,
         rtl_create_registry_key as *const () as usize,
@@ -29104,7 +28656,7 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_initialize_critical_section_and_spin_count as *const () as usize,
         rtl_initialize_critical_section_ex as *const () as usize,
         rtl_reallocate_heap as *const () as usize,
-        rtl_expand_environment_strings_u as *const () as usize,
+        crate::environment_exports::rtl_expand_environment_strings_u as *const () as usize,
         rtl_open_current_user as *const () as usize,
         rtl_format_current_user_key_path as *const () as usize,
         snwprintf as *const () as usize,
@@ -30218,11 +29770,11 @@ pub unsafe extern "C" fn export_anchor() {
     ];
     core::hint::black_box(anchors_ldr);
     let anchors_pathenv: &[usize] = &[
-        rtl_destroy_environment as *const () as usize,
-        rtl_expand_environment_strings as *const () as usize,
-        rtl_query_environment_variable as *const () as usize,
-        rtl_set_current_environment as *const () as usize,
-        rtl_set_environment_strings as *const () as usize,
+        crate::environment_exports::rtl_destroy_environment as *const () as usize,
+        crate::environment_exports::rtl_expand_environment_strings as *const () as usize,
+        crate::environment_exports::rtl_query_environment_variable as *const () as usize,
+        crate::environment_exports::rtl_set_current_environment as *const () as usize,
+        crate::environment_exports::rtl_set_environment_strings as *const () as usize,
         rtl_get_current_transaction as *const () as usize,
         rtl_set_current_transaction as *const () as usize,
         rtl_get_frame as *const () as usize,

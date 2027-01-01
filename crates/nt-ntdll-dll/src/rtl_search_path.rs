@@ -8,12 +8,16 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use nt_ntdll::rtl::full_path;
+use nt_ntdll::rtl::path::{
+    determine_dos_path_name_type, dos_search_path_candidates, DosPathType,
+};
 use nt_ntdll::rtl::search_path::{self, CurrentDirectoryEntry, SearchPathMode};
 use nt_ntdll_layout::UnicodeString;
 
+use crate::environment_exports::rtl_query_environment_variable_u;
 use crate::exports::{
     isolation_system_root, peb_current_directory, process_image_path_name, rtl_acquire_peb_lock,
-    rtl_determine_dos_path_name_type_u_slice, rtl_query_environment_variable_u,
+    rtl_determine_dos_path_name_type_u_slice, rtl_does_file_exists_u,
     rtl_release_peb_lock, wcslen_raw,
 };
 
@@ -37,7 +41,7 @@ pub(crate) unsafe fn environment_variable(name: &str) -> Option<Vec<u16>> {
         value_string.maximum_length = (value.len() * 2).min(u16::MAX as usize) as u16;
         value_string.buffer = value.as_mut_ptr() as u64;
         match unsafe {
-            rtl_query_environment_variable_u(core::ptr::null_mut(), &name_string, &mut value_string)
+            rtl_query_environment_variable_u(core::ptr::null(), &name_string, &mut value_string)
         } {
             STATUS_SUCCESS => {
                 value.truncate(usize::from(value_string.length) / 2);
@@ -49,6 +53,23 @@ pub(crate) unsafe fn environment_variable(name: &str) -> Option<Vec<u16>> {
             _ => return None,
         }
     }
+}
+
+/// The directory of a drive that is not the current one, which the variable `=X:` holds.
+pub(crate) fn drive_directory(drive: u16) -> Option<Vec<u16>> {
+    let variable = alloc::format!("={}:", char::from_u32(drive.into())?);
+    // SAFETY: on-target.
+    unsafe { environment_variable(&variable) }
+}
+
+/// The full DOS path of `name` from the process's current directories.
+pub(crate) unsafe fn live_full_path(name: &[u16]) -> Option<full_path::FullPath> {
+    // SAFETY: on-target; the lock keeps the current directory in place.
+    unsafe { rtl_acquire_peb_lock() };
+    let full = full_path::full_path_name(name, &peb_current_directory(), drive_directory);
+    // SAFETY: taken above.
+    unsafe { rtl_release_peb_lock() };
+    full
 }
 
 /// The shared `RtlGetFullPathName_U[Ex]` body: bytes written without the terminator, the bytes
@@ -73,13 +94,7 @@ unsafe fn get_full_path_name(
     if !path_type.is_null() {
         unsafe { *path_type = rtl_determine_dos_path_name_type_u_slice(name) };
     }
-    unsafe { rtl_acquire_peb_lock() };
-    let full = full_path::full_path_name(name, &peb_current_directory(), |drive| {
-        let variable = alloc::format!("={}:", char::from_u32(drive.into())?);
-        unsafe { environment_variable(&variable) }
-    });
-    unsafe { rtl_release_peb_lock() };
-    let Some(full) = full else {
+    let Some(full) = (unsafe { live_full_path(name) }) else {
         return 0;
     };
     let bytes = full.path.len() * 2;
@@ -126,6 +141,46 @@ pub unsafe extern "system" fn rtl_get_full_path_name_uex(
     path_type: *mut u32,
 ) -> u32 {
     unsafe { get_full_path_name(file_name, size, buffer, file_part, path_type) }
+}
+
+/// `RtlDosSearchPath_U(PCWSTR Path, PCWSTR FileName, PCWSTR Extension, ULONG Size, PWSTR Buffer,
+/// PWSTR* PartName) -> ULONG`: the full path of the first file found, as `RtlGetFullPathName_U`
+/// reports it, or zero. A relative name is looked for in each directory of `Path`, with
+/// `Extension` added when it has no `.` at all; any other name only where it says.
+///
+/// # Safety
+/// The strings are null or NUL-terminated; `buffer` is writable for `size` bytes; `part_name` is
+/// null or writable.
+#[export_name = "RtlDosSearchPath_U"]
+pub unsafe extern "system" fn rtl_dos_search_path_u(
+    path: *const u16,
+    file_name: *const u16,
+    extension: *const u16,
+    size: u32,
+    buffer: *mut u16,
+    part_name: *mut *mut u16,
+) -> u32 {
+    if path.is_null() || file_name.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract; every candidate is terminated before it is used.
+    unsafe {
+        let text = |text: *const u16| core::slice::from_raw_parts(text, wcslen_raw(text));
+        let name = text(file_name);
+        let extension = (!extension.is_null()
+            && determine_dos_path_name_type(name) == DosPathType::Relative
+            && !name.contains(&u16::from(b'.')))
+        .then(|| text(extension));
+        let candidates =
+            dos_search_path_candidates(0, text(path), name, extension).unwrap_or_default();
+        for mut candidate in candidates {
+            candidate.push(0);
+            if rtl_does_file_exists_u(candidate.as_ptr()) != 0 {
+                return rtl_get_full_path_name_u(candidate.as_ptr(), size, buffer, part_name);
+            }
+        }
+    }
+    0
 }
 
 /// Build a search path from the live process state into a process-heap string the caller

@@ -94,6 +94,10 @@ pub mod crt_sort;
 #[cfg(target_arch = "x86_64")]
 pub mod rtl_search_path;
 
+/// Environment blocks and the process's variables.
+#[cfg(target_arch = "x86_64")]
+pub mod environment_exports;
+
 /// The loader's DLL search plan and the `Ldr*DllDirector*`/`LdrGetDllPath` exports.
 #[cfg(target_arch = "x86_64")]
 pub mod ldr_dll_search;
