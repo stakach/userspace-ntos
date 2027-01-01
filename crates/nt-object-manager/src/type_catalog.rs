@@ -117,12 +117,17 @@ impl NativeObjectType {
 }
 
 /// `OBJECT_TYPES_INFORMATION` at `address`: every type, each record at the next multiple of 8.
-pub fn all_types_information(address: u64) -> Vec<u8> {
+/// `totals` gives the number of objects and of handles of a type.
+pub fn all_types_information(
+    address: u64,
+    totals: impl Fn(NativeObjectType) -> (u32, u32),
+) -> Vec<u8> {
     let mut output = alloc::vec![0; 8];
     output[..4].copy_from_slice(&(NativeObjectType::ALL.len() as u32).to_le_bytes());
     for object_type in NativeObjectType::ALL {
         let at = address.wrapping_add(output.len() as u64);
-        output.extend(object_type.information(at, 0, 0));
+        let (objects, handles) = totals(object_type);
+        output.extend(object_type.information(at, objects, handles));
         output.resize(output.len().next_multiple_of(8), 0);
     }
     output
@@ -164,13 +169,18 @@ mod tests {
     #[test]
     fn the_list_of_types_is_in_the_order_of_their_numbers() {
         let base = 0x7000;
-        let list = all_types_information(base);
+        let list = all_types_information(base, |object_type| match object_type {
+            NativeObjectType::Event => (4, 6),
+            _ => (0, 0),
+        });
         assert_eq!(list[..4], 22u32.to_le_bytes());
         let mut record = 8;
         for (position, object_type) in NativeObjectType::ALL.into_iter().enumerate() {
             assert_eq!(record % 8, 0);
             assert_eq!(name_at(&list, base, record), object_type.name());
             assert_eq!(list[record + 0x5a], object_type.index());
+            let event = object_type == NativeObjectType::Event;
+            assert_eq!(u64_at(&list, record + 0x10), if event { 4 | 6 << 32 } else { 0 });
             assert_eq!(usize::from(object_type.index()), position + 2);
             record = (record + 0x68 + object_type.name().len() * 2 + 2).next_multiple_of(8);
         }

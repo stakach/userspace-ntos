@@ -1938,6 +1938,17 @@ static void processor_time_case(void)
     ++completed;
 }
 
+/* Attributes, and the handles of the object in all processes. */
+static void object_basic(HANDLE handle, const char *name, uint32_t attributes_expected, uint32_t handles)
+{
+    uint8_t record[56];
+    status(name, NtQueryObject(handle, 0, record, sizeof(record), 0), SUCCESS);
+    eq(name, "attributes", field(record, 0, 4), attributes_expected);
+    if (!handles) return;
+    eq(name, "handles", field(record, 8, 4), handles);
+    eq(name, "pointers", field(record, 12, 4) > handles, 1);
+}
+
 /* An inheritable event of this process is in both lists of handles, under the type number that
  * NtQueryObject gives, here and in its list of all types. */
 static void handle_list_case(void)
@@ -1975,6 +1986,28 @@ static void handle_list_case(void)
               && field(list + at, 30, 2) == type[0x5a] && field(list + at, 32, 4) == 2
               && field(list + at, 24, 4) == 0x00100002;
     eq("handle-list-extended", "event", found, 1);
+
+    HANDLE duplicate = 0, root = 0; uint16_t units[8];
+    UNICODE_STRING root_name = string("\\", units);
+    OBJECT_ATTRIBUTES root_attributes = attributes(0, &root_name);
+    object_basic(event, "object-basic-single", 2, 1);
+    status("object-duplicate", NtDuplicateObject(CURRENT_PROCESS, event, CURRENT_PROCESS, &duplicate, 0, 0, 2), SUCCESS);
+    object_basic(event, "object-basic-original", 2, 2);
+    object_basic(duplicate, "object-basic-duplicate", 0, 2);
+    HANDLE inherited = 0, same_attributes = 0;
+    status("object-duplicate-inherit", NtDuplicateObject(CURRENT_PROCESS, duplicate, CURRENT_PROCESS, &inherited, 0, 2, 2), SUCCESS);
+    object_basic(inherited, "object-basic-inherit", 2, 3);
+    status("object-duplicate-same", NtDuplicateObject(CURRENT_PROCESS, inherited, CURRENT_PROCESS, &same_attributes, 0, 0, 6), SUCCESS);
+    object_basic(same_attributes, "object-basic-same", 2, 4);
+    (void)NtClose(inherited);
+    (void)NtClose(same_attributes);
+    status("object-type-totals", NtQueryObject(event, 2, type, sizeof(type), 0), SUCCESS);
+    eq("object-type-totals", "counted", field(type, 0x10, 4) >= 1 && field(type, 0x14, 4) > field(type, 0x10, 4), 1);
+    (void)NtClose(duplicate);
+    object_basic(event, "object-basic-closed", 2, 1);
+    status("object-root-open", NtOpenDirectoryObject(&root, 1, &root_attributes), SUCCESS);
+    object_basic(root, "object-basic-permanent", 0x10, 0);
+    (void)NtClose(root);
     (void)NtClose(event);
     status("handle-list-closed", NtQuerySystemInformation(16, list, sizeof(list), &used), SUCCESS);
     found = 0;
@@ -2248,6 +2281,31 @@ static NTSTATUS map_file(HANDLE section, void **view, uint32_t protection)
 }
 static NTSTATUS image_section(HANDLE *section, HANDLE file)
 { return NtCreateSection(section, 0xd, 0, 0, 0x20, 0x01000000u, file); }
+
+/* A Section has a descriptor only together with a name. */
+static void section_security_case(void)
+{
+    uint16_t units[64]; UNICODE_STRING name = string("\\NtosSectionSecurity", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name); oa.SecurityDescriptor = (void *)system_reads;
+    int64_t size = 0x1000; HANDLE section = 0;
+    unsigned char descriptor[64]; uint32_t length = 0;
+    status("section-unnamed", NtCreateSection(&section, 0xf001f, 0, &size, 4, 0x08000000u, 0), SUCCESS);
+    status("section-unnamed-query", NtQuerySecurityObject(section, 7, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-unnamed-query", "empty", length == 20 && field(descriptor, 0, 4) == 0x80000001u
+       && !field(descriptor, 4, 8) && !field(descriptor, 12, 8), 1);
+    status("section-unnamed-set", NtSetSecurityObject(section, 4, (void *)system_reads), (NTSTATUS)0xc00000d7u);
+    (void)NtClose(section);
+
+    status("section-named", NtCreateSection(&section, 0xf001f, &oa, &size, 4, 0x08000000u, 0), SUCCESS);
+    status("section-named-query", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-named-query", "creator", length == sizeof(system_reads)
+       && field(descriptor, 32, 4) == 0x00020009 /* without the bits a Section does not have */, 1);
+    status("section-named-set", NtSetSecurityObject(section, 4, (void *)deny_all), SUCCESS);
+    status("section-named-changed", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-named-changed", "content", length == sizeof(deny_all) && same(descriptor, deny_all, sizeof(deny_all)), 1);
+    (void)NtClose(section);
+    ++completed;
+}
 
 static void mapped_file_case(void)
 {
@@ -3013,6 +3071,7 @@ void NtProcessStartup(void *peb)
     object_name_case();
     refused_request_case();
     direct_device_case();
+    section_security_case();
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
@@ -3035,7 +3094,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 56);
+    eq("PASS", "cases", completed, 57);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

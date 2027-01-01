@@ -12,7 +12,7 @@ use crate::{handle_to_slot, HandleObject, HandleReservation, HandleSlot, Process
 
 static NEXT_MANAGER_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum AlpcPortKind { Created, Later }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

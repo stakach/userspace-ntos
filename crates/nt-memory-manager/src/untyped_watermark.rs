@@ -1,4 +1,4 @@
-//! What is left of the boot Untyped.
+//! What is left of an Untyped.
 //!
 //! The kernel carves objects upward from a watermark. While the Untyped has any child the mark
 //! never moves back, so neither a deleted object nor alignment padding can be used again.

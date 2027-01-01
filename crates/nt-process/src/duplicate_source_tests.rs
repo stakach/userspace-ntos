@@ -94,3 +94,26 @@ fn an_absent_or_wide_value_never_aliases_a_table_handle() {
         );
     }
 }
+
+#[test]
+fn a_duplicate_has_the_attributes_its_caller_asks_for() {
+    const PROTECT_CLOSE: u32 = 1;
+    const INHERIT: u32 = 2;
+    const SAME_ACCESS: u32 = 2;
+    const SAME_ATTRIBUTES: u32 = 4;
+    for source_attributes in 0..4 {
+        let source = DuplicateSource {
+            object: HandleObject::Section(7),
+            granted_access: 0x4,
+            flags: HandleFlags::from_object_attributes(source_attributes),
+        };
+        for requested in [0, PROTECT_CLOSE, INHERIT, PROTECT_CLOSE | INHERIT] {
+            let plain = source.target_flags(requested, SAME_ACCESS);
+            assert_eq!(plain.object_attributes(), requested);
+            let same = source.target_flags(requested, SAME_ACCESS | SAME_ATTRIBUTES);
+            assert_eq!(same.object_attributes(), source_attributes);
+        }
+        // Other attributes do not belong to a handle.
+        assert_eq!(source.target_flags(0x40, 0), HandleFlags::default());
+    }
+}

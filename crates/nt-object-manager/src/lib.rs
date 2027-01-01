@@ -20,6 +20,7 @@ mod namespace;
 #[cfg(test)]
 mod namespace_bootstrap_tests;
 pub use namespace::{session_namespace_ownership, FilePathTarget, SessionNamespaceOwnership};
+pub mod basic_information;
 pub mod directory;
 pub mod hosted_dynamic_type;
 pub mod name_query;
