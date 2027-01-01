@@ -24,7 +24,7 @@ fn user_page_region_uses_checked_live_elf_budget_and_keeps_iommu_separate() {
 
 #[test]
 fn image_table_capacity_and_boot_refusal_are_checked_before_loader_allocation() {
-    assert!(ROOTSERVER.contains("pub const IMAGE_PAGES_CAP: usize = 8192"));
+    assert!(ROOTSERVER.contains("pub const IMAGE_PAGES_CAP: usize = 10240"));
     let reserve = BOOT.split("pub fn reserve_user_page_region()").nth(1).unwrap()
         .split("let user_pages_base = carve_chunk").next().unwrap();
     assert!(reserve.contains("IMAGE_PAGES_CAP"), "table capacity preflight before carve");

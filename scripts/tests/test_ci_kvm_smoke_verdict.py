@@ -65,6 +65,8 @@ class DesktopGateTests(unittest.TestCase):
             "driver callback lost": b"[provider-callback-busy] n/provider/dependent/kind/offset=1/5/14/2/24/\r\n",
             "kernel job lost": b"[kernel-job-stop] stage=run stop=walled\r\n",
             "pool free refused": b"[pool-free-refused] address=0x0x1000e80d910\r\n",
+            # KVM run 53076786685: the display stopped for good soon after this.
+            "kernel heap exhausted": b"[alloc-oom] size=9306112 align=8 cur=110379928\r\n",
             "unwind information missing": b"[seh-unwind-gap] walk=unwind frame=5 module=ntdll rva=0x2fe70\r\n",
             "service-loop exit": b"[service-loop-exit] reason=add-device-parent-retained site=483\r\n",
             "kernel panic": b"PANIC: src/arch/x86_64/exceptions.rs:412 boom\r\n",

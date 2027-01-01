@@ -79,10 +79,13 @@ fn the_window_and_its_address() {
             Err(NtStatus::INSUFFICIENT_RESOURCES), "never at a translated address");
         assert!(MADE.with_borrow(|made| made.is_empty()));
 
-        assert!(!module::record_low_ram(20, 0x2000_0000, 29), "root's own memory");
-        assert!(!module::record_low_ram(54, 0x1_0000_0000, 29), "above 4 GiB");
-        assert!(!module::record_low_ram(54, 0x2000_0000, 20), "smaller than a window");
-        assert!(module::record_low_ram(53, 0xe000_0000, 29), "it may end at 4 GiB");
+        let choose = |blocks: &[(u64, u64, u32)]| module::choose_low_ram(blocks.iter().copied());
+        assert_eq!(choose(&[(20, 0x2000_0000, 29), (54, 0x1_0000_0000, 29), (55, 0x2000_0000, 20)]),
+            None, "root's own memory, above 4 GiB, and smaller than a window");
+        assert_eq!(choose(&[(53, 0x3000_0000, 24), (54, 0x2000_0000, 21)]), Some(53),
+            "the largest, when none has enough");
+        assert_eq!(choose(&[(51, 0x3000_0000, 24), (52, 0x4000_0000, 29), (53, 0xfc00_0000, 26)]),
+            Some(53), "the smallest with enough; it may end at 4 GiB");
 
         // Behind the IOMMU, any memory will do.
         let (first, address) = module::allocate(&mut owner, &PciDevice { direct: false }, 4, 0x1000).unwrap();

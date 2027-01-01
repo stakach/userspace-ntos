@@ -23,8 +23,8 @@ static TRIMMED: AtomicU64 = AtomicU64::new(0);
 const KERNEL_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
 const HELD_CHUNK_BITS: u32 = 24;
-/// 16 MiB chunks kept from the system for a test, like the NT loader's /BURNMEMORY. The kernel
-/// hands out memory in powers of two, so a guest with a little less RAM does not run low.
+/// 16 MiB chunks kept from the system for a test, like the NT loader's /BURNMEMORY. Such a test
+/// has only the first block of RAM, less these.
 const HELD_CHUNKS: u32 = parse_mib(option_env!("NTOS_HELD_MEMORY_MIB")) >> (HELD_CHUNK_BITS - 20);
 
 const fn parse_mib(text: Option<&str>) -> u32 {
@@ -38,6 +38,11 @@ const fn parse_mib(text: Option<&str>) -> u32 {
         index += 1;
     }
     mib
+}
+
+/// Whether the system has all of the machine's RAM.
+pub(crate) const fn may_use_more_blocks() -> bool {
+    HELD_CHUNKS == 0
 }
 
 /// Take the held memory at start-up and never use it.

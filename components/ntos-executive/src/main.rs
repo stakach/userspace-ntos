@@ -2156,7 +2156,7 @@ static ROOT_CSPACE_END: AtomicU64 = AtomicU64::new(0);
 /// root-CSpace occupancy as used/capacity rather than an opaque absolute CPtr.
 static ROOT_CSPACE_START: AtomicU64 = AtomicU64::new(0);
 const ROOT_SLOT_RECYCLE_CAP: usize = 32768;
-const ROOT_SLOT_TRACK_CAP: usize = 1 << 20;
+const ROOT_SLOT_TRACK_CAP: usize = 1 << 21;
 const ROOT_SLOT_LIVE_WORDS: usize = ROOT_SLOT_TRACK_CAP / 64;
 const ROOT_RETYPE_FAN_OUT_LIMIT: u64 = 256;
 static mut ROOT_SLOT_RECYCLE: [u64; ROOT_SLOT_RECYCLE_CAP] = [0; ROOT_SLOT_RECYCLE_CAP];
@@ -5094,7 +5094,7 @@ fn image_writecopy_cow_spec(passed: &mut u64) {
 /// the recycled-frame cache, grow instead; their allocation and consistency failures are gate errors.
 /// This makes exhaustion a RED SPEC rather than a mystery.
 fn vm_pool_headroom_spec(passed: &mut u64) {
-    let untyped_total = UT_TOTAL_BYTES.load(Ordering::Relaxed);
+    let untyped_total = RAM_BLOCKS.total_bytes();
     let untyped_free = root_untyped_free_bytes();
     // The root heap commits pages as allocations need them, so what it has mapped above the
     // bump mark says little; what it can still obtain is the bound.
@@ -9008,21 +9008,19 @@ const EXECUTIVE_SCRATCH_LAYOUT: nt_address_space::scratch::ScratchWindowLayout =
 // metadata registries report live/capacity/growth/failure telemetry rather than imposing an
 // arbitrary admission cap. The next real resource exhaustion therefore names itself instead of
 // surfacing as a mysterious `STATUS_INSUFFICIENT_RESOURCES`.
-/// Cumulative successful bytes carved out of the single boot Untyped (`CAP_INIT_UNTYPED`; size from
-/// BootInfo).
+/// The boot RAM Untypeds. `CAP_INIT_UNTYPED` names the first, and a retype of it uses whichever
+/// has room. Only their marks say what is left.
+static RAM_BLOCKS: nt_memory_manager::ram_blocks::RamBlocks<32> =
+    nt_memory_manager::ram_blocks::RamBlocks::new(CAP_INIT_UNTYPED);
+/// Cumulative successful bytes carved out of the boot RAM Untypeds.
 /// This is diagnostic churn.
 pub(crate) static UT_RETYPE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Live bytes currently represented by root-CNode slots that were produced by retyping the boot
-/// Untyped. A deleted object's bytes leave this count but are not available again.
+/// RAM Untypeds. A deleted object's bytes leave this count but are not available again.
 pub(crate) static UT_RETYPE_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_LIVE_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
-/// How far the kernel has carved into the boot Untyped. Only this says what is left.
-static UT_WATERMARK_BYTES: AtomicU64 = AtomicU64::new(0);
-/// The boot Untyped's size, published by the kernel in `BootInfo.untyped_list[..]` (the one
-/// non-device untyped). Read at `_start`; 0 until then.
-pub(crate) static UT_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Minimum root-Untyped runway that must remain after a full desktop proof boot. CSpace exhaustion
 /// is now checked directly through live slot availability; Untyped pressure is a byte runway, not a
 /// stale percentage tied to the earlier, smaller boot frontier.
@@ -9081,29 +9079,21 @@ fn note_retype_attempt(untyped: u64) {
     UT_RETYPE_CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Follow the kernel's own rule for a retype of the boot Untyped.
-fn advance_untyped_mark(untyped: u64, obj: u64, bits: u32, num: u32) {
+/// The Untyped to name in a retype: for `CAP_INIT_UNTYPED`, the boot RAM Untyped with room.
+fn retype_source(untyped: u64, obj: u64, bits: u32, num: u32) -> u64 {
     if untyped != CAP_INIT_UNTYPED {
-        return;
+        return untyped;
     }
-    // The first retypes come before BootInfo has been read.
-    let total = match UT_TOTAL_BYTES.load(Ordering::Relaxed) {
-        0 => u64::MAX,
-        total => total,
-    };
-    if let Some(mark) = nt_memory_manager::untyped_watermark::after_retype(
-        UT_WATERMARK_BYTES.load(Ordering::Relaxed),
-        total,
-        retype_object_bytes(obj, bits),
-        u64::from(num),
-    ) {
-        UT_WATERMARK_BYTES.store(mark, Ordering::Relaxed);
-    }
+    RAM_BLOCKS.block_for(retype_object_bytes(obj, bits), u64::from(num))
 }
 
-fn note_retype_success(untyped: u64, obj: u64, bits: u32, num: u32, dest: u64) {
-    advance_untyped_mark(untyped, obj, bits, num);
-    if untyped != CAP_INIT_UNTYPED {
+/// Follow the kernel's own rule for a retype of a boot RAM Untyped. `false` for any other.
+fn advance_untyped_mark(source: u64, obj: u64, bits: u32, num: u32) -> bool {
+    RAM_BLOCKS.made(source, retype_object_bytes(obj, bits), u64::from(num))
+}
+
+fn note_retype_success(source: u64, obj: u64, bits: u32, num: u32, dest: u64) {
+    if !advance_untyped_mark(source, obj, bits, num) {
         return;
     }
     let bytes = retype_object_bytes(obj, bits);
@@ -9133,8 +9123,9 @@ fn note_retype_error(untyped: u64, obj: u64, label: u64) {
 /// label (that is the documented `SYS_SEND` hazard) — only the bytes are counted here.
 pub(crate) fn untyped_retype(untyped: u64, obj: u64, bits: u32, num: u32, dest: u64) -> u64 {
     note_retype_attempt(untyped);
-    let result = sel4_rt::untyped_retype(untyped, obj, bits, num, dest);
-    note_retype_success(untyped, obj, bits, num, dest);
+    let source = retype_source(untyped, obj, bits, num);
+    let result = sel4_rt::untyped_retype(source, obj, bits, num, dest);
+    note_retype_success(source, obj, bits, num, dest);
     result
 }
 
@@ -9161,7 +9152,7 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_str(b" untyped=");
     print_u64(live_untyped >> 10);
     print_str(b"KiB/");
-    print_u64(UT_TOTAL_BYTES.load(Ordering::Relaxed) >> 10);
+    print_u64(RAM_BLOCKS.total_bytes() >> 10);
     print_str(b"KiB ut-free=");
     print_u64(root_untyped_free_bytes() >> 10);
     print_str(b"KiB ut-cum=");
@@ -11766,7 +11757,7 @@ unsafe fn alloc_frame_run(count: u64) -> u64 {
             print_str(b" error=");
             print_u64(error);
             print_str(b" root-ut-total=");
-            print_u64(UT_TOTAL_BYTES.load(Ordering::Relaxed));
+            print_u64(RAM_BLOCKS.total_bytes());
             print_str(b" cumulative-retyped=");
             print_u64(UT_RETYPE_BYTES.load(Ordering::Relaxed));
             print_str(b" live-retyped=");
@@ -12578,12 +12569,13 @@ pub(crate) unsafe fn untyped_retype_r(
     dest: u64,
 ) -> u64 {
     note_retype_attempt(untyped);
+    let source = retype_source(untyped, obj, bits, num);
     let size_num = ((bits as u64) << 32) | (num as u64);
     let reply: u64;
     core::arch::asm!(
         "syscall",
         inout("rdx") SYS_CALL as u64 => _,
-        inout("rdi") untyped => _,
+        inout("rdi") source => _,
         inout("rsi") LBL_UNTYPED_RETYPE << 12 => reply,
         inout("r10") obj => _,
         inout("r8") size_num => _,
@@ -12596,7 +12588,7 @@ pub(crate) unsafe fn untyped_retype_r(
     let label = reply >> 12;
     note_retype_error(untyped, obj, label);
     if label == 0 {
-        note_retype_success(untyped, obj, bits, num, dest);
+        note_retype_success(source, obj, bits, num, dest);
     }
     label
 }
@@ -14074,12 +14066,13 @@ pub(crate) unsafe fn cnode_revoke_r(idx: u64) -> u64 {
 /// throwaway CHILD untyped.) Returns the error label (0 = success; non-zero once the untyped is
 /// exhausted).
 unsafe fn untyped_retype_from_r(untyped: u64, obj: u64, bits: u32, num: u32, dest: u64) -> u64 {
+    let source = retype_source(untyped, obj, bits, num);
     let size_num = ((bits as u64) << 32) | (num as u64);
     let reply: u64;
     core::arch::asm!(
         "syscall",
         inout("rdx") SYS_CALL as u64 => _,
-        inout("rdi") untyped => _,
+        inout("rdi") source => _,
         inout("rsi") LBL_UNTYPED_RETYPE << 12 => reply,
         inout("r10") obj => _,
         inout("r8") size_num => _,
@@ -14091,7 +14084,7 @@ unsafe fn untyped_retype_from_r(untyped: u64, obj: u64, bits: u32, num: u32, des
     );
     let label = reply >> 12;
     if label == 0 {
-        advance_untyped_mark(untyped, obj, bits, num);
+        advance_untyped_mark(source, obj, bits, num);
         root_slot_note_occupied(dest);
     }
     label
@@ -14364,17 +14357,20 @@ fn heap_commit_refusal_reportable() -> bool {
     HEAP_COMMIT_REFUSAL_REPORTS.fetch_add(1, Ordering::Relaxed) < HEAP_COMMIT_REFUSAL_REPORT_LIMIT
 }
 
-/// Bytes the boot Untyped can still back.
+/// Bytes the boot RAM Untypeds can still back.
 pub(crate) fn root_untyped_free_bytes() -> u64 {
-    UT_TOTAL_BYTES
-        .load(Ordering::Relaxed)
-        .saturating_sub(UT_WATERMARK_BYTES.load(Ordering::Relaxed))
+    RAM_BLOCKS.free_bytes()
+}
+
+/// The most that one retype can still get.
+pub(crate) fn root_largest_untyped_free_bytes() -> u64 {
+    RAM_BLOCKS.largest_free_bytes()
 }
 
 /// Map one contiguous root heap span, or nothing. This path uses only cap/syscall/static
 /// bookkeeping, so the allocator can invoke it while holding its own lock when the durable arena
-/// needs more pages. A refusal (no cap run, no Untyped memory, a failed map) returns every frame
-/// and slot it took and reports `false`: the allocation that needed the pages fails, the heap
+/// needs more pages. A refusal (no cap run, no Untyped memory, a failed map) returns every slot
+/// it took and reports `false`: the allocation that needed the pages fails, the heap
 /// keeps its published extent, and the executive keeps running.
 unsafe fn map_own_heap_frames(first: u64, count: u64) -> bool {
     let Some(frame_base) = try_alloc_slot_run(count) else {
@@ -14410,7 +14406,7 @@ unsafe fn map_own_heap_frames(first: u64, count: u64) -> bool {
                 print_str(b" error=");
                 print_u64(error);
                 print_str(b" root-ut-total=");
-                print_u64(UT_TOTAL_BYTES.load(Ordering::Relaxed));
+                print_u64(RAM_BLOCKS.total_bytes());
                 print_str(b" cumulative-retyped=");
                 print_u64(UT_RETYPE_BYTES.load(Ordering::Relaxed));
                 print_str(b" live-retyped=");
@@ -14450,7 +14446,7 @@ unsafe fn map_own_heap_frames(first: u64, count: u64) -> bool {
         return true;
     }
     // Deleting a frame cap unmaps it. The slots were never pinned, so each returns to the
-    // recycler, with its Untyped bytes for the ones that were retyped.
+    // recycler. The Untyped bytes of the frames are lost.
     for slot in frame_base..frame_base + count {
         if slot < frame_base + retyped {
             let _ = cnode_delete_recycle_r(slot);
@@ -14486,16 +14482,21 @@ pub(crate) unsafe fn grow_own_heap(requested_end: usize) -> bool {
     if target == current {
         return true;
     }
-    let target = if map_own_heap_frames(current, target - current) {
-        target
-    } else {
-        // The 2 MiB step is a batching convenience. When it cannot be backed, the pages this
-        // allocation needs may still be.
-        match allocator::root_commit_floor(current, requested_end) {
-            Some(floor) if floor < target && map_own_heap_frames(current, floor - current) => floor,
-            _ => return false,
+    // The 2 MiB step is a batching convenience. When it cannot be backed, the pages this
+    // allocation needs may still be.
+    let Some(target) = allocator::root_commit_within_backing(current, target, requested_end) else {
+        if heap_commit_refusal_reportable() {
+            print_str(b"[paging] executive heap growth refused frames=");
+            print_u64(target - current);
+            print_str(b" untyped-free=");
+            print_u64(root_untyped_free_bytes());
+            print_str(b"\n");
         }
+        return false;
     };
+    if !map_own_heap_frames(current, target - current) {
+        return false;
+    }
     allocator::publish_root_heap_commit(target);
     print_str(b"[heap] executive durable committed frames=");
     print_u64(target);
@@ -30655,24 +30656,29 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     let mut physical_pages = 0u64;
     let mut lowest_page = u64::MAX;
     let mut highest_page = 0u64;
-    for index in 0..(bi.untyped.end - bi.untyped.start) as usize {
-        let desc = bi.untyped_list[index];
-        if desc.is_device != 0 || u32::from(desc.size_bits) < PAGING_BITS || desc.size_bits >= 64 {
+    let ram = || {
+        (bi.untyped.start..bi.untyped.end)
+            .zip(bi.untyped_list.iter())
+            .filter(|(_, desc)| {
+                desc.is_device == 0 && (PAGING_BITS..64).contains(&u32::from(desc.size_bits))
+            })
+    };
+    let device_ram = hosted_pci_dma_memory::choose_low_ram(
+        ram().map(|(cap, desc)| (cap, desc.paddr, u32::from(desc.size_bits))),
+    );
+    for (cap, desc) in ram() {
+        // Set aside for devices, so programs are not told that they could have it.
+        if device_ram == Some(cap) {
             continue;
         }
-        // Set aside for devices, so programs are not told that they could have it.
-        if hosted_pci_dma_memory::record_low_ram(
-            bi.untyped.start + index as u64, desc.paddr, u32::from(desc.size_bits)) {
+        let bytes = 1u64 << desc.size_bits;
+        if cap == CAP_INIT_UNTYPED {
+            RAM_BLOCKS.measure_first(bytes);
+        } else if !low_memory::may_use_more_blocks() || !RAM_BLOCKS.add(cap, bytes) {
             continue;
         }
         let pages = 1u64 << (desc.size_bits as u32 - PAGING_BITS);
         let first = desc.paddr >> PAGING_BITS;
-        // The boot Untyped is the untyped_list entry at `CAP_INIT_UNTYPED`'s index — record its real
-        // size so the pool census reports untyped consumption against the kernel's actual capacity
-        // instead of a constant duplicated on this side.
-        if bi.untyped.start + index as u64 == CAP_INIT_UNTYPED {
-            UT_TOTAL_BYTES.store(1u64 << desc.size_bits, Ordering::Relaxed);
-        }
         physical_pages = physical_pages.saturating_add(pages);
         lowest_page = lowest_page.min(first);
         highest_page = highest_page.max(first.saturating_add(pages - 1));

@@ -9,6 +9,8 @@ const PAGE: usize = 0x1000;
 /// Allocator metadata ahead of the first allocation (`allocator::DATA - HEAP_BASE`) in the
 /// logged runs, before the small-block cache words were added.
 const METADATA: usize = 152;
+/// The same today.
+const METADATA_NOW: usize = PAGE - 100_662_648 % PAGE;
 /// `EXECUTIVE_DURABLE_HEAP_FRAMES` in the logged runs: the 88 MiB root reservation of the time
 /// less its transient lane.
 const RESERVATION: usize = 21504 * PAGE;
@@ -128,4 +130,48 @@ fn hive_checkpoint_admission_reads_obtainable_headroom() {
         .split("\n    fn ").next().unwrap();
     assert!(admission.contains("crate::allocator::obtainable()"));
     assert!(!admission.contains("crate::allocator::remaining()"));
+}
+
+/// #1506, KVM run 53076786685: 27,136 frames were committed when an allocation needed 9.3 MB and
+/// 14 MiB of Untyped memory were left. Trying took all of it, in two passes.
+#[test]
+fn a_growth_that_does_not_fit_is_refused_before_it_takes_anything() {
+    use allocator_headroom::{backing_for_heap, commit_target_within};
+    let mib = 1usize << 20;
+    let left = backing_for_heap((14 * mib) as u64, (14 * mib) as u64);
+    assert!(left < 14 * mib, "page tables and replies still need some");
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 8 * mib), None);
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 9 * mib), Some(29_220));
+    assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 10 * mib), Some(29_696));
+    assert_eq!(commit_target_within(27_136, 29_696, None, 9 * mib), None);
+    assert_eq!(backing_for_heap(0, 0), 0);
+    // With several blocks, the pieces left in each do not add up to one batch.
+    assert_eq!(backing_for_heap((14 * mib) as u64, mib as u64 / 2), mib / 2);
+}
+
+/// KVM run 53083150327: a registry write needed 494 more frames with 4,333,568 bytes left.
+#[test]
+fn a_growth_that_fits_is_granted_when_memory_is_short() {
+    use allocator_headroom::{backing_for_heap, commit_floor, commit_target_within};
+    let (committed, requested_end) = (100_662_648 + METADATA_NOW, 102_684_704 + METADATA_NOW);
+    assert_eq!(committed % PAGE, 0);
+    let current = (committed / PAGE) as u64;
+    let floor = commit_floor(current, requested_end, 64_512);
+    assert_eq!(floor, Some(current + 494));
+    assert_eq!(commit_target_within(current, current + 512, floor, backing_for_heap(4_333_568, 4_333_568)),
+        Some(current + 512));
+}
+
+#[test]
+fn a_growth_and_its_headroom_use_the_same_limit() {
+    const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+    const ALLOCATOR: &str = include_str!("../../../components/ntos-executive/src/allocator.rs");
+    let grow = &MAIN[MAIN.find("unsafe fn grow_own_heap(").unwrap()..];
+    let grow = &grow[..grow.find("\n}\n").unwrap()];
+    assert!(grow.find("root_commit_within_backing(").unwrap() < grow.find("map_own_heap_frames(").unwrap());
+    assert_eq!(grow.matches("map_own_heap_frames(").count(), 1, "one try: a second takes more");
+    assert_eq!(ALLOCATOR.matches("backing_for_heap(").count(), 1);
+    let decide = &ALLOCATOR[ALLOCATOR.find("fn root_commit_within_backing(").unwrap()..];
+    assert!(decide[..decide.find("\n}\n").unwrap()].contains("floor, root_heap_backing())"));
+    assert!(ALLOCATOR.contains("backing_free: if root { root_heap_backing() } else { 0 }"));
 }
