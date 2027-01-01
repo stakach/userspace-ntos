@@ -17,15 +17,6 @@ pub(crate) struct SecuredPortRegistry {
     ports: Vec<SecuredPort>,
 }
 
-fn fold(unit: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&unit) { unit + 0x20 } else { unit }
-}
-
-fn same_name(left: &[u16], right: &[u16]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| fold(*left) == fold(*right))
-}
-
 impl SecuredPortRegistry {
     pub(crate) fn new() -> Self { Self { ports: Vec::new() } }
 
@@ -34,7 +25,7 @@ impl SecuredPortRegistry {
         if listen_handle == 0 || owner_process == 0 || descriptor.is_empty() {
             return Err(0xC000_000D);
         }
-        if let Some(old) = self.ports.iter_mut().find(|port| same_name(&port.name, &name)) {
+        if let Some(old) = self.ports.iter_mut().find(|port| port.name == name) {
             *old = SecuredPort { name, descriptor, listen_handle, owner_process };
             return Ok(());
         }
@@ -47,7 +38,7 @@ impl SecuredPortRegistry {
     }
 
     pub(crate) fn find(&self, name: &[u16]) -> Option<&SecuredPort> {
-        self.ports.iter().find(|port| same_name(&port.name, name))
+        self.ports.iter().find(|port| port.name == name)
     }
 
     pub(crate) fn retire(&mut self, listen_handle: u64) {
@@ -63,9 +54,10 @@ mod tests {
     fn name_replacement_rebinds_exact_handle_and_retire_is_identity_checked() {
         let mut ports = SecuredPortRegistry::new();
         ports.register("\\SmApiPort".encode_utf16().collect(), alloc::vec![1], 10, 20).unwrap();
-        ports.register("\\SMAPIPORT".encode_utf16().collect(), alloc::vec![2], 11, 21).unwrap();
+        ports.register("\\SmApiPort".encode_utf16().collect(), alloc::vec![2], 11, 21).unwrap();
         ports.retire(10);
-        let bound = ports.find(&"\\smapiport".encode_utf16().collect::<Vec<_>>()).unwrap();
+        let bound = ports.find(&"\\SmApiPort".encode_utf16().collect::<Vec<_>>()).unwrap();
+        assert!(ports.find(&"\\smapiport".encode_utf16().collect::<Vec<_>>()).is_none());
         assert_eq!(bound.listen_handle, 11);
         assert_eq!(bound.owner_process, 21);
         assert_eq!(bound.descriptor, alloc::vec![2]);

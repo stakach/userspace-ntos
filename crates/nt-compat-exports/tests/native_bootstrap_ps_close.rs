@@ -31,7 +31,7 @@ fn finish_driver_registry_close(_:(),res:Result<(),NativePsCloseError>)->(i32,u6
 }
 mod ps_bootstrap {
     use super::*;
-    pub fn close_bootstrap_ps_handle(caller:u64,value:u64)->Result<(),NativePsCloseError>{
+    pub fn close_bootstrap_handle(caller:u64,value:u64)->Result<(),NativePsCloseError>{
         assert_eq!(caller,9);
         EFFECT.fetch_add(1,Ordering::SeqCst);
         match value {2=>Ok(()), 3=>Err(NativePsCloseError::BugCheck), _=>Err(NativePsCloseError::Status(7))}

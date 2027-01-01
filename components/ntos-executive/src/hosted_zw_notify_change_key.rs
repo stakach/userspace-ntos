@@ -88,13 +88,15 @@ pub(super) unsafe fn service(
         Err(status) => return status,
     };
     let Some(body) = key_body(caller, handle) else { return STATUS_INVALID_HANDLE };
-    let handler = match driver_registry_live_handler() {
-        Ok(handler) => handler,
-        Err(status) => return status,
-    };
     let watcher = DriverKeyWatcher { index, domain, item };
-    handler.watch_key_for_driver(body, slot.target.path().as_str(), filter, watch_tree != 0, watcher)
-        as i32
+    let (path, watch_tree) = (slot.target.path(), watch_tree != 0);
+    (match driver_registry_live_handler() {
+        Ok(handler) => {
+            handler.watch_key_for_driver(body, path.as_str(), filter, watch_tree, watcher)
+        }
+        Err(_) => crate::registry_mutation_work::queue_driver_watch(
+            body, path.as_str(), filter, watch_tree, watcher),
+    }) as i32
 }
 
 /// The driver of a request and what it gets.

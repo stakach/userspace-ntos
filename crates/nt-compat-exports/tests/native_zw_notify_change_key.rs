@@ -64,6 +64,7 @@ thread_local! {
     pub static PAGE: u64 = Box::leak(vec![0u64; 64].into_boxed_slice()).as_ptr() as u64;
     pub static STACK: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     pub static INSTANCE: Cell<Option<DriverInstance>> = const { Cell::new(None) };
+    pub static EARLY: Cell<bool> = const { Cell::new(false) };
     pub static LOCKED: Cell<bool> = const { Cell::new(false) };
     pub static QUEUED: RefCell<Vec<[u64; 6]>> = const { RefCell::new(Vec::new()) };
     pub static POLLS: Cell<u32> = const { Cell::new(0) };
@@ -79,7 +80,16 @@ impl Handler {
         STATUS_PENDING as u32
     }
 }
-pub fn driver_registry_live_handler() -> Result<&'static mut Handler, i32> { Ok(Box::leak(Box::new(Handler))) }
+pub fn driver_registry_live_handler() -> Result<&'static mut Handler, i32> {
+    if EARLY.get() { Err(0xc000_00a3u32 as i32) } else { Ok(Box::leak(Box::new(Handler))) }
+}
+pub mod registry_mutation_work {
+    pub unsafe fn queue_driver_watch(body: (u32, u64), path: &str, filter: u32, tree: bool,
+        watcher: crate::module::DriverKeyWatcher) -> u32 {
+        assert!(crate::EARLY.get());
+        crate::Handler.watch_key_for_driver(body, path, filter, tree, watcher)
+    }
+}
 pub struct Guard;
 impl Drop for Guard { fn drop(&mut self) { LOCKED.set(false) } }
 pub fn component_device_reply_lock() -> Guard { assert!(!LOCKED.replace(true)); Guard }
@@ -137,6 +147,18 @@ fn the_item_is_queued_once_the_key_changes() {
     assert_eq!(driver.iosb, [0x10c, 0]);
     assert_eq!(QUEUED.take(), [[0x9000, 1, item, 0x1234, 0x5678, 0]]);
     assert_eq!(POLLS.get(), 1, "root comes back for the item");
+}
+
+#[test]
+fn a_watch_from_before_the_handler_is_kept_for_it() {
+    EARLY.set(true);
+    let mut driver = Driver::new();
+    let item = driver.item();
+    assert_eq!(driver.watch(KEY, 0, item, 1), STATUS_PENDING);
+    let (body, filter, tree, watcher) = WATCHES.take().pop().unwrap();
+    assert_eq!((body, filter, tree), ((4, 0x10), 4, true));
+    unsafe { watcher.deliver(0x10c) };
+    assert_eq!(QUEUED.take().len(), 1);
 }
 
 #[test]

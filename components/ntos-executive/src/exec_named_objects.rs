@@ -45,8 +45,7 @@ pub(super) enum NamedObjectCreate<'a> {
 
 /// Whether names of `kind` are compared without case.
 pub(super) fn name_ignores_case(kind: u8, attributes: u32) -> bool {
-    // A port is still published and sought by its folded name.
-    let always = matches!(kind, OBJ_KIND_DIRECTORY | OBJ_KIND_SYMBOLIC_LINK | OBJ_KIND_LPC_PORT);
+    let always = matches!(kind, OBJ_KIND_DIRECTORY | OBJ_KIND_SYMBOLIC_LINK);
     object_attributes::name_ignores_case(always, attributes)
 }
 

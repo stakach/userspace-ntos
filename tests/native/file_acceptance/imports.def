@@ -50,9 +50,15 @@ EXPORTS
     NtQueryInformationProcess
     NtSetInformationProcess
     NtQueryInformationThread
+    NtCreateDirectoryObject
     NtOpenDirectoryObject
     NtQueryDirectoryObject
     NtOpenSymbolicLinkObject
+    NtCreateSymbolicLinkObject
+    NtCreatePort
+    NtConnectPort
+    NtListenPort
+    NtAcceptConnectPort
     NtQuerySymbolicLinkObject
     NtApphelpCacheControl
     NtFlushBuffersFile

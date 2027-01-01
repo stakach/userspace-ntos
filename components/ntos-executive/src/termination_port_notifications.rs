@@ -90,7 +90,7 @@ unsafe fn send_client_died(
     message[16..24].copy_from_slice(&tid.to_le_bytes());
     let csr_api_port = lpc
         .query_handle(endpoint)
-        .is_ok_and(|identity| lpc_name_is(&identity.name, b"\\windows\\apiport"));
+        .is_ok_and(|identity| lpc_name_is(&identity.name, b"\\Windows\\ApiPort"));
     let outcome = lpc.retained_request_port_outcome(endpoint, &message, pid, tid)?;
     if matches!(outcome, nt_lpc_client::RetainedRequestPortOutcome::Queued) {
         handler.lpc_endpoint_progress = true;

@@ -191,14 +191,21 @@ pub(crate) unsafe fn with_process_manager<R>(
 
 /// DriverEntry can open Ps objects before the canonical stores move to the live handler.
 /// The bootstrap PM permits only the running, pinned System target. It cannot require
-/// the live handler's process abandonment, debugger or deletion side effects.
-pub(crate) unsafe fn close_bootstrap_ps_handle(
+/// the live handler's process abandonment, debugger or deletion side effects. A handle to a
+/// permanent symbolic link (`boot_named_objects.rs`) has none of them.
+pub(crate) unsafe fn close_bootstrap_handle(
     caller: nt_process::native_handle::NativeHandleCaller,
     value: u64,
 ) -> Result<(), nt_process::native_handle::NativeCloseError> {
     use nt_process::native_handle::NativeCloseError;
     let closed = with_process_manager(|pm| {
-        let result = pm.close_bootstrap_ps_handle(caller, value);
+        let link = pm.inspect_native_close_target(caller, value)
+            .is_ok_and(|target| crate::boot_named_objects::is_permanent_link(target.object()));
+        let result = if link {
+            pm.close_bootstrap_permanent_handle(caller, value)
+        } else {
+            pm.close_bootstrap_ps_handle(caller, value)
+        };
         #[cfg(feature = "mup-provider-kernel-only")]
         if let Ok(closed) = &result {
             if let nt_process::HandleObject::Process(pid) = closed.object() {

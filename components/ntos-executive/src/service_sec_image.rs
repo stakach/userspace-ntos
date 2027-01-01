@@ -12734,6 +12734,8 @@ pub(crate) unsafe fn service_sec_image(
     }
     nt_handler.global_atoms = Some(crate::atom_bootstrap::take());
     register_service_delay_drain_context(&mut nt_handler);
+    // From now on a change is reported directly. What waited for a handler comes before it.
+    registry_mutation_work::report_queued_committed(&mut nt_handler);
     // Bootstrap may already have armed the PIT. Reconcile the transferred deadlines
     // with the runtime owner before receiving; failed handoff must not strand work.
     let timer_handoff = rearm_registered_delay_timer();
@@ -14122,7 +14124,7 @@ unsafe fn lpc_request_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
         };
         let completed_csr_api_request = status == nt_syscall::STATUS_SUCCESS
             && pi < MAX_PI
-            && nt_handler.lpc_connection_is(wait.request.port_handle, pi, b"\\windows\\apiport");
+            && nt_handler.lpc_connection_is(wait.request.port_handle, pi, b"\\Windows\\ApiPort");
 
         let Ok(ticket) = (&mut *core::ptr::addr_of_mut!(LPC_REQUEST_WAITS))
             .begin_reply(slot, status) else {
