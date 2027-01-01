@@ -24,6 +24,10 @@ class Wow64ShellTests(unittest.TestCase):
                          ["wow64-shell", "wow64-registry", "wow64-opengl", "wow64-opengl-closed",
                           "wow64-window", "wow64-typing"])
         self.assertEqual(steps[-1]["actions"], [{"type": NOTEPAD_LINE}])
+        # The 32-bit shell finds no ping.exe or taskkill.exe: its System32 is SysWOW64.
+        opengl = steps[10]["actions"]
+        self.assertEqual(opengl[0], {"type": "exit\n"})
+        self.assertIn("taskkill /im i386_glgears.exe", opengl[-1]["type"])
         load_script(SCRIPT)
 
     def test_only_the_answer_of_a_32_bit_shell_passes(self):
