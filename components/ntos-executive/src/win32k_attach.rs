@@ -12,6 +12,7 @@ pub(crate) static ATTACH_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Times the window could not be switched, for the log.
 static WINDOW_BUSY: AtomicU64 = AtomicU64::new(0);
+static SELECTION_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 static mut ATTACHED_OWNER: Option<WindowOwner> = None;
 static mut MAPPINGS: Vec<Mapping> = Vec::new();
@@ -252,17 +253,46 @@ pub(crate) unsafe fn detach_attached_client_process(owner: WindowOwner) -> Resul
     Ok(())
 }
 
+/// Say which step kept the window from `owner`. A parked lane that can't get its window is lost.
+pub(super) unsafe fn trace_selection_failure(step: &[u8], owner: Option<WindowOwner>, status: u32) {
+    let count = SELECTION_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 16 && !count.is_power_of_two() {
+        return;
+    }
+    print_str(b"[client-window-refused] count=");
+    print_u64(count);
+    print_str(b" step=");
+    print_str(step);
+    print_str(b" status=0x");
+    print_hex(status);
+    for (label, owner) in [(&b" for"[..], owner), (b" attached", attached_owner())] {
+        print_str(label);
+        print_str(b"[pi/pid]=");
+        print_u64(owner.map_or(u32::MAX as u64, |owner| owner.pi as u64));
+        print_str(b"/");
+        print_u64(owner.map_or(0, |owner| u64::from(owner.process.pid)));
+    }
+    let mappings = &*core::ptr::addr_of!(MAPPINGS);
+    print_str(b" pages/last=");
+    print_u64(mappings.len() as u64);
+    print_str(b"/");
+    print_hex_u64(mappings.last().map_or(0, |mapping| mapping.page()));
+    print_str(b"\n");
+}
+
 pub(crate) unsafe fn w32_client_attach(owner: WindowOwner) -> bool {
     w32_client_attach_effect(owner).is_applied()
 }
 
 pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelectionEffect {
     if !owner.is_valid() || owner.vspace != WIN32K_HOST_PML4.load(Ordering::Acquire) {
+        trace_selection_failure(b"owner", Some(owner), 0);
         return WindowSelectionEffect::RefusedNoEffect;
     }
     let prev = attached_owner();
     let mappings = &*core::ptr::addr_of!(MAPPINGS);
     if prev.is_none() && !mappings.is_empty() {
+        trace_selection_failure(b"orphaned-pages", Some(owner), 0);
         return WindowSelectionEffect::RefusedNoEffect;
     }
     if client_window_is_busy() {
@@ -275,14 +305,12 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
         let mut index = 0;
         while index < mappings.len() {
             let page = mappings[index].page();
-            if mappings[index]
-                .recover(&mut Backend {
-                    page,
-                    pml4: WIN32K_HOST_PML4.load(Ordering::Relaxed),
-                    source: 0,
-                })
-                .is_err()
-            {
+            if let Err(error) = mappings[index].recover(&mut Backend {
+                page,
+                pml4: WIN32K_HOST_PML4.load(Ordering::Relaxed),
+                source: 0,
+            }) {
+                trace_selection_failure(b"recover", Some(owner), error);
                 return WindowSelectionEffect::Uncertain;
             }
             if mappings[index].is_empty() {
@@ -295,9 +323,11 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     }
     if let Some(old) = prev {
         if old.pi == owner.pi {
+            trace_selection_failure(b"same-slot", Some(owner), 0);
             return WindowSelectionEffect::RefusedNoEffect;
         }
-        if detach_attached_client_process(old).is_err() {
+        if let Err(status) = detach_attached_client_process(old) {
+            trace_selection_failure(b"detach", Some(owner), status);
             // A prior page may already have been detached. The retained journal decides recovery.
             return WindowSelectionEffect::Uncertain;
         }
