@@ -101,12 +101,9 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 fn encode_io(io: IoCounters, bytes: &mut [u8], offset: usize) {
-    write_u64(bytes, offset, io.read_operation_count);
-    write_u64(bytes, offset + 8, io.write_operation_count);
-    write_u64(bytes, offset + 16, io.other_operation_count);
-    write_u64(bytes, offset + 24, io.read_transfer_count);
-    write_u64(bytes, offset + 32, io.write_transfer_count);
-    write_u64(bytes, offset + 40, io.other_transfer_count);
+    for (index, value) in io.fields().into_iter().enumerate() {
+        write_u64(bytes, offset + index * 8, value);
+    }
 }
 
 fn decode_io(bytes: &[u8], offset: usize) -> IoCounters {

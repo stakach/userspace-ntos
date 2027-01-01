@@ -26,8 +26,8 @@ pub const fn query_output_alignment(class: u32) -> u64 {
     if class == SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS { 1 } else { 4 }
 }
 
-/// The memory-manager facts of `SYSTEM_PERFORMANCE_INFORMATION`. Every other counter in the
-/// record (I/O transfers, fault kinds, pool and cache statistics, context switches) has no
+/// The memory-manager facts and the I/O totals of `SYSTEM_PERFORMANCE_INFORMATION`. Every other
+/// counter in the record (fault kinds, pool and cache statistics, context switches) has no
 /// producer in this executive and is reported as zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemPerformanceInformation {
@@ -37,6 +37,8 @@ pub struct SystemPerformanceInformation {
     pub committed_pages: u32,
     pub commit_limit_pages: u32,
     pub peak_commitment_pages: u32,
+    /// In the order of `IO_COUNTERS`.
+    pub io: [u64; 6],
 }
 
 impl SystemPerformanceInformation {
@@ -55,12 +57,25 @@ impl SystemPerformanceInformation {
             committed_pages: pages(committed_bytes),
             commit_limit_pages: commit_limit_pages.min(u32::MAX as u64) as u32,
             peak_commitment_pages: pages(peak_committed_bytes),
+            io: [0; 6],
         }
+    }
+
+    pub fn with_io(self, io: [u64; 6]) -> Self {
+        Self { io, ..self }
     }
 
     pub fn encode(self) -> [u8; SYSTEM_PERFORMANCE_INFORMATION_SIZE] {
         let mut output = [0u8; SYSTEM_PERFORMANCE_INFORMATION_SIZE];
         output[0..8].copy_from_slice(&self.idle_time_100ns.to_le_bytes());
+        let (operations, transferred) = self.io.split_at(3);
+        for (index, bytes) in transferred.iter().enumerate() {
+            output[0x08 + index * 8..][..8].copy_from_slice(&bytes.to_le_bytes());
+        }
+        // NT counts the operations in ULONGs, which wrap.
+        for (index, count) in operations.iter().enumerate() {
+            output[0x20 + index * 4..][..4].copy_from_slice(&(*count as u32).to_le_bytes());
+        }
         output[0x2c..0x30].copy_from_slice(&self.available_pages.to_le_bytes());
         output[0x30..0x34].copy_from_slice(&self.committed_pages.to_le_bytes());
         output[0x34..0x38].copy_from_slice(&self.commit_limit_pages.to_le_bytes());
@@ -248,6 +263,10 @@ mod tests {
         assert_eq!(word(0x38), 0xffff);
         assert_eq!(output[..8], 0x1_2345_6789u64.to_le_bytes());
         assert!(output[8..0x2c].iter().chain(&output[0x3c..]).all(|byte| *byte == 0));
+        let output = record.with_io([1, 2, 1 << 32 | 3, 4, 5, 6]).encode();
+        let word = |offset: usize| u32::from_le_bytes(output[offset..offset + 4].try_into().unwrap());
+        assert_eq!([0x08, 0x0c, 0x10, 0x18].map(word), [4, 0, 5, 6]);
+        assert_eq!([0x20, 0x24, 0x28, 0x2c].map(word), [1, 2, 3, 0x1_2345]);
         let saturated = SystemPerformanceInformation::from_memory(u64::MAX, 0, 0, u64::MAX, 0);
         assert_eq!((saturated.available_pages, saturated.commit_limit_pages), (u32::MAX, u32::MAX));
     }

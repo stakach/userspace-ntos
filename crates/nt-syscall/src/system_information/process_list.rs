@@ -9,6 +9,7 @@ pub const SYSTEM_EXTENDED_PROCESS_INFORMATION_CLASS: u32 = 57;
 pub const SYSTEM_PROCESS_ID_INFORMATION_CLASS: u32 = 88;
 
 pub const VM_COUNTERS_EX_SIZE: usize = 0x60;
+pub const VM_COUNTERS_EX2_SIZE: usize = 0x70;
 pub const SYSTEM_PROCESS_ID_INFORMATION_SIZE: usize = 0x18;
 
 const PROCESS_SIZE: usize = 0x100;
@@ -16,11 +17,14 @@ const THREAD_SIZE: usize = 0x50;
 const EXTENDED_THREAD_SIZE: usize = 0x88;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 
-/// `VM_COUNTERS_EX`. Page faults and pool quota are not counted here and are zero.
+/// `VM_COUNTERS_EX2`, which begins with `VM_COUNTERS_EX`. Page faults, pool quota and the
+/// commitment of shared sections are not counted here and are zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmCounters {
     pub virtual_bytes: u64,
     pub working_set_bytes: u64,
+    /// The part of the working set that no other process can share.
+    pub private_working_set_bytes: u64,
     pub private_bytes: u64,
     pub peak_private_bytes: u64,
 }
@@ -28,8 +32,8 @@ pub struct VmCounters {
 impl VmCounters {
     /// The peaks of the virtual size and the working set are not recorded: the present value is
     /// the highest one known.
-    pub fn encode(self) -> [u8; VM_COUNTERS_EX_SIZE] {
-        let mut output = [0; VM_COUNTERS_EX_SIZE];
+    pub fn encode(self) -> [u8; VM_COUNTERS_EX2_SIZE] {
+        let mut output = [0; VM_COUNTERS_EX2_SIZE];
         put_u64(&mut output, 0x00, self.virtual_bytes);
         put_u64(&mut output, 0x08, self.virtual_bytes);
         put_u64(&mut output, 0x18, self.working_set_bytes);
@@ -37,6 +41,7 @@ impl VmCounters {
         put_u64(&mut output, 0x48, self.private_bytes);
         put_u64(&mut output, 0x50, self.peak_private_bytes);
         put_u64(&mut output, 0x58, self.private_bytes);
+        put_u64(&mut output, 0x60, self.private_working_set_bytes);
         output
     }
 }
@@ -52,6 +57,8 @@ pub struct SystemProcess {
     pub user_time_100ns: i64,
     pub kernel_time_100ns: i64,
     pub memory: VmCounters,
+    /// In the order of `IO_COUNTERS`.
+    pub io: [u64; 6],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +119,7 @@ impl ProcessListEncoder {
 
         let record = &mut self.output[start..];
         put_u32(record, 0x04, count);
+        put_u64(record, 0x08, process.memory.private_working_set_bytes);
         put_u64(record, 0x20, process.create_time_100ns as u64);
         put_u64(record, 0x28, process.user_time_100ns as u64);
         put_u64(record, 0x30, process.kernel_time_100ns as u64);
@@ -126,7 +134,11 @@ impl ProcessListEncoder {
         put_u32(record, 0x60, process.handle_count);
         put_u32(record, 0x64, process.session_id);
         put_u64(record, 0x68, process.process_id);
-        record[0x70..0x70 + VM_COUNTERS_EX_SIZE].copy_from_slice(&process.memory.encode());
+        record[0x70..0x70 + VM_COUNTERS_EX_SIZE]
+            .copy_from_slice(&process.memory.encode()[..VM_COUNTERS_EX_SIZE]);
+        for (index, value) in process.io.into_iter().enumerate() {
+            put_u64(record, 0xd0 + index * 8, value);
+        }
     }
 
     /// The stack bounds of the extended record are those of the kernel stack. Hosted threads
@@ -234,9 +246,11 @@ mod tests {
             memory: VmCounters {
                 virtual_bytes: 0x9000,
                 working_set_bytes: 0x5000,
+                private_working_set_bytes: 0x2000,
                 private_bytes: 0x3000,
                 peak_private_bytes: 0x4000,
             },
+            io: [1, 2, 3, 4, 5, 6],
         }
     }
 
@@ -283,6 +297,9 @@ mod tests {
         assert_eq!([long(second, 0x88), long(second, 0x90)], [0x5000; 2]);
         assert_eq!([long(second, 0xb8), long(second, 0xc0), long(second, 0xc8)], [0x3000, 0x4000, 0x3000]);
 
+        assert_eq!(long(second, 0x08), 0x2000);
+        assert_eq!([0xd0, 0xd8, 0xe0, 0xe8, 0xf0, 0xf8].map(|at| long(second, at)), [1, 2, 3, 4, 5, 6]);
+
         let first_thread = &second[0x100..];
         assert_eq!([long(first_thread, 0), long(first_thread, 8), long(first_thread, 0x10)], [0x66, 0x55, 0x44]);
         assert_eq!([long(first_thread, 0x20), long(first_thread, 0x28), long(first_thread, 0x30)], [0x7000, 0x20, 0x24]);
@@ -294,6 +311,13 @@ mod tests {
         let third = &second[0x1b0..];
         assert_eq!((word(third, 0), word(third, 4)), (0, 0));
         assert_eq!(third.len(), 0x108);
+    }
+
+    #[test]
+    fn memory_counters_end_with_the_private_working_set() {
+        let output = process(0x20).memory.encode();
+        assert_eq!(output.len(), 0x70);
+        assert_eq!([0x18, 0x20, 0x58, 0x60, 0x68].map(|at| long(&output, at)), [0x5000, 0x5000, 0x3000, 0x2000, 0]);
     }
 
     #[test]
