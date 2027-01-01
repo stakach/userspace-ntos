@@ -1840,6 +1840,39 @@ def prove_wow64_shell(image):
                                "no answer of a 32-bit cmd.exe visible")
 
 
+def _gear_colors(pixels):
+    """Count the pixels that have a lit shade of the red, the green and the blue gear."""
+    red = green = blue = 0
+    for r, g, b in zip(pixels[0::3], pixels[1::3], pixels[2::3]):
+        if r > 120:
+            red += g < 60 and b < 40
+        elif g > 110:
+            green += r < 60 and g > 2 * b
+        elif b > 130:
+            blue += r < 110 and g < 110 and abs(r - g) < 12
+    return red, green, blue
+
+
+def prove_gears(image):
+    """Require the three gears that glgears draws: about 16100 red, 3900 green and 3200 blue pixels.
+
+    The desktop with its usual windows has up to 350 red and hardly any green. The dialog that
+    chooses a color has 1300, 2100 and 1400.
+    """
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        _, _, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"gears framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    counts = _gear_colors(pixels)
+    passed = all(count >= least for count, least in zip(counts, (8000, 2000, 1600)))
+    return VisualProof(passed, "gear pixels: red {} green {} blue {}".format(*counts),
+                       "" if passed else "gears not visible",
+                       image_name=image.name, image_sha256=digest)
+
+
 def prove_closed_programs(image, names):
     """Require that every program showed a window that taskkill could ask to close."""
     return _prove_console_text(image, lambda text: contains_closed_programs(text, names),

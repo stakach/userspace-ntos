@@ -1,10 +1,11 @@
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (contains_notepad_text, contains_wow64_registry,
-                                          contains_wow64_shell)
+                                          contains_wow64_shell, prove_gears)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_wow64_shell_interaction_steps.json")
@@ -20,8 +21,13 @@ class Wow64ShellTests(unittest.TestCase):
         self.assertEqual([step["name"] for step in steps[:8]],
                          [step["name"] for step in desktop[:8]])
         self.assertEqual([step["name"] for step in steps[8:]],
-                         ["wow64-shell", "wow64-registry", "wow64-window", "wow64-typing"])
+                         ["wow64-shell", "wow64-registry", "wow64-opengl", "wow64-opengl-closed",
+                          "wow64-window", "wow64-typing"])
         self.assertEqual(steps[-1]["actions"], [{"type": NOTEPAD_LINE}])
+        # The 32-bit shell finds no ping.exe or taskkill.exe: its System32 is SysWOW64.
+        opengl = steps[10]["actions"]
+        self.assertEqual(opengl[0], {"type": "exit\n"})
+        self.assertIn("taskkill /im i386_glgears.exe", opengl[-1]["type"])
         load_script(SCRIPT)
 
     def test_only_the_answer_of_a_32_bit_shell_passes(self):
@@ -40,6 +46,30 @@ class Wow64ShellTests(unittest.TestCase):
             self.assertTrue(contains_wow64_registry(f"{command}{key}    TEMP    {kind}    x\n"))
         self.assertFalse(contains_wow64_registry(f"{command}{key}"))
         self.assertFalse(contains_wow64_registry("    TEMP    REG_SZ    x\n"))
+
+    def test_the_gears_need_all_three_colors(self):
+        red, green, blue = (204, 26, 0), (0, 204, 51), (51, 51, 255)
+
+        def proof(*areas):
+            width, height = 200, 200
+            pixels = bytearray(b"\0" * (width * height * 3))
+            at = 0
+            for color, count in areas:
+                pixels[at:at + 3 * count] = bytes(color) * count
+                at += 3 * count
+            with tempfile.TemporaryDirectory() as directory:
+                image = Path(directory) / "frame.ppm"
+                image.write_bytes(f"P6\n{width} {height}\n255\n".encode() + pixels)
+                return prove_gears(image)
+
+        self.assertTrue(proof((red, 16100), (green, 3900), (blue, 3200)).passed)
+        # A black window, as in KVM 53076786685, and one that lacks a gear.
+        black = proof()
+        self.assertFalse(black.passed or black.fatal)
+        self.assertEqual(black.error, "gears not visible")
+        self.assertFalse(proof((red, 16100), (green, 3900)).passed)
+        self.assertFalse(proof((red, 200), (green, 200), (blue, 200)).passed)
+        self.assertTrue(prove_gears(Path("missing.ppm")).fatal)
 
     def test_the_typed_line_is_in_the_window_and_not_at_the_prompt(self):
         title = "*Untitled - Notepad\nFile Edit Format View Help\n"

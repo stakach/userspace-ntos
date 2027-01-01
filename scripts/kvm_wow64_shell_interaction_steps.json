@@ -13,6 +13,8 @@
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "wow64-shell", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\cmd.exe\n"}, {"type": "echo %processor_architecture% program\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
     {"name": "wow64-registry", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\reg.exe query hkcu\\environment\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
+    {"name": "wow64-opengl", "actions": [{"type": "exit\n"}, {"type": "cls\n"}, {"type": "start c:\\windows\\syswow64\\i386_glgears & ping -n 45 127.0.0.1>nul & taskkill /im i386_glgears.exe\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
+    {"name": "wow64-opengl-closed", "actions": [], "wait_seconds": 180, "readiness_poll_seconds": 4},
     {"name": "wow64-window", "actions": [{"type": "cls\n"}, {"type": "c:\\windows\\syswow64\\notepad.exe\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
     {"name": "wow64-typing", "actions": [{"type": "thirty two bits of text"}], "wait_seconds": 60, "readiness_poll_seconds": 4}
   ]
