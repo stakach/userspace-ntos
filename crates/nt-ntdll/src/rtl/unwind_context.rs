@@ -10,6 +10,9 @@ pub fn publish_completed_frame(restoration: &mut RawContext, unwound: &RawContex
 
 /// `STATUS_LONGJUMP`. The first parameter of the exception record is the `jmp_buf`.
 pub const STATUS_LONGJUMP: u32 = 0x8000_0026;
+/// `STATUS_UNWIND_CONSOLIDATE`. The first parameter of the exception record is a routine that ends
+/// the unwind, such as the body of a C++ `catch`. It returns the address to continue at.
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 /// `sizeof(_JUMP_BUFFER)`.
 pub const JUMP_BUFFER_SIZE: usize = 0x100;
 
