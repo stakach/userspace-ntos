@@ -4564,6 +4564,11 @@ impl ExecNtHandler {
                 return;
             }
         }
+        if let Err(status) = unsafe { Self::publish_firmware_description() } {
+            print_str(b"[hardware-reg] CM firmware publication failed status=0x");
+            print_hex(status as u32);
+            print_str(b"\n");
+        }
         print_str(b"[hardware-reg] provisioned volatile CPU registry keys=");
         print_u64(created as u64);
         print_str(b" processors=");
@@ -4575,6 +4580,23 @@ impl ExecNtHandler {
         print_str(b"\" FeatureSet=0x");
         print_hex(processor.processor_feature_bits);
         print_str(b"\n");
+    }
+
+    /// The firmware's description of itself and the machine, from its SMBIOS table.
+    unsafe fn publish_firmware_description() -> Result<(), i32> {
+        const KEY: &str = r"\Registry\Machine\Hardware\Description\System\BIOS";
+        let Some(smbios) = crate::smbios_data() else {
+            return Ok(());
+        };
+        crate::config_manager_create_key_with_options(KEY, true)?;
+        for (name, value) in nt_smbios::bios_registry_values(smbios) {
+            let (kind, data) = match value {
+                nt_smbios::RegistryValue::Text(text) => (1, registry_sz_bytes(&text)),
+                nt_smbios::RegistryValue::Number(number) => (4, number.to_le_bytes().to_vec()),
+            };
+            crate::config_manager_set_value(KEY, name, kind, &data)?;
+        }
+        Ok(())
     }
 
     /// Materialize the timezone selected by ReactOS setup through the CM mutation path.

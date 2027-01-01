@@ -68,7 +68,7 @@ impl ExecNtHandler {
         };
         let _transient = crate::allocator::enter_transient();
         let tables = crate::firmware_tables().iter().map(alloc::vec::Vec::as_slice);
-        let answer = records::query_firmware_table(&request, length, tables);
+        let answer = records::query_firmware_table(&request, length, tables, crate::smbios_data());
         if (!answer.output.is_empty() && !self.xas_try_write_buf(buffer, &answer.output))
             || (return_length != 0 && !self.xas_write_u32(return_length, answer.return_length))
         {

@@ -14,6 +14,7 @@ const STATUS_NOT_FOUND: u32 = 0xC000_0225;
 
 /// Providers are written as four-character constants, so the first letter is the highest byte.
 const ACPI: u32 = u32::from_be_bytes(*b"ACPI");
+const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
 const ENUMERATE: u32 = 0;
 const GET: u32 = 1;
 
@@ -32,13 +33,15 @@ impl FirmwareTableAnswer {
     }
 }
 
-/// Answer the request at the start of a buffer of `length` bytes from the ACPI `tables`. A table
-/// starts with its signature, and those four bytes are its ID. Of several tables with one
-/// signature the first is found.
+/// Answer the request at the start of a buffer of `length` bytes from the ACPI `tables` and the
+/// `RawSMBIOSData` in `smbios`. An ACPI table starts with its signature, and those four bytes are
+/// its ID. Of several tables with one signature the first is found. The SMBIOS table is the only
+/// one of its provider: its ID is listed as zero, and a request's ID doesn't matter.
 pub fn query_firmware_table<'a>(
     request: &[u8; FIRMWARE_TABLE_HEADER_SIZE],
     length: usize,
     tables: impl Iterator<Item = &'a [u8]>,
+    smbios: Option<&[u8]>,
 ) -> FirmwareTableAnswer {
     let word = |at: usize| u32::from_le_bytes(request[at..at + 4].try_into().unwrap());
     let (provider, action, table_id) = (word(0), word(4), word(8));
@@ -48,17 +51,18 @@ pub fn query_firmware_table<'a>(
             ..FirmwareTableAnswer::refused(STATUS_INFO_LENGTH_MISMATCH)
         };
     }
-    if provider != ACPI {
-        return FirmwareTableAnswer::refused(STATUS_NOT_IMPLEMENTED);
-    }
     let mut tables = tables.filter(|table| table.len() >= 4);
-    let data = match action {
-        ENUMERATE => tables.flat_map(|table| table[..4].iter().copied()).collect(),
-        GET => match tables.find(|table| table[..4] == table_id.to_le_bytes()) {
-            Some(table) => table.to_vec(),
-            None => return FirmwareTableAnswer::refused(STATUS_NOT_FOUND),
-        },
+    let found = match (provider, action) {
+        (ACPI, ENUMERATE) => Some(tables.flat_map(|table| table[..4].iter().copied()).collect()),
+        (ACPI, GET) => {
+            tables.find(|table| table[..4] == table_id.to_le_bytes()).map(<[u8]>::to_vec)
+        }
+        (RSMB, ENUMERATE) => smbios.map(|_| [0; 4].to_vec()),
+        (RSMB, GET) => smbios.map(<[u8]>::to_vec),
         _ => return FirmwareTableAnswer::refused(STATUS_NOT_IMPLEMENTED),
+    };
+    let Some(data) = found else {
+        return FirmwareTableAnswer::refused(STATUS_NOT_FOUND);
     };
     let mut output = request.to_vec();
     put_u32(&mut output, 0x0c, data.len() as u32);
@@ -82,7 +86,7 @@ mod tests {
         put_u32(&mut request, 4, action);
         request[8..12].copy_from_slice(id);
         put_u32(&mut request, 12, 0xdead_beef);
-        query_firmware_table(&request, length, TABLES.into_iter())
+        query_firmware_table(&request, length, TABLES.into_iter(), Some(b"version, structures"))
     }
 
     #[test]
@@ -104,6 +108,32 @@ mod tests {
     }
 
     #[test]
+    fn the_smbios_data_is_the_only_table_of_its_provider() {
+        let answer = query(b"RSMB", 0, &[0; 4], 20);
+        assert_eq!((answer.status, answer.return_length), (0, 20));
+        assert_eq!(answer.output[12..], [4, 0, 0, 0, 0, 0, 0, 0]);
+        for id in [b"\0\0\0\0", b"any "] {
+            let answer = query(b"RSMB", 1, id, 0x100);
+            assert_eq!((answer.status, answer.return_length), (0, 35));
+            assert_eq!(&answer.output[12..], b"\x13\0\0\0version, structures");
+        }
+        assert_eq!(query(b"RSMB", 1, &[0; 4], 34).status, STATUS_BUFFER_TOO_SMALL);
+    }
+
+    #[test]
+    fn a_machine_may_have_no_smbios_table() {
+        for action in [ENUMERATE, GET] {
+            let mut request = [0u8; 16];
+            put_u32(&mut request, 0, RSMB);
+            put_u32(&mut request, 4, action);
+            assert_eq!(
+                query_firmware_table(&request, 64, TABLES.into_iter(), None),
+                FirmwareTableAnswer::refused(STATUS_NOT_FOUND)
+            );
+        }
+    }
+
+    #[test]
     fn a_short_buffer_learns_the_size_and_gets_no_data() {
         let answer = query(b"ACPI", 1, b"FACP", 23);
         assert_eq!((answer.status, answer.return_length), (STATUS_BUFFER_TOO_SMALL, 24));
@@ -115,7 +145,7 @@ mod tests {
 
     #[test]
     fn other_providers_and_actions_are_not_there() {
-        for answer in [query(b"RSMB", 1, &[0; 4], 64), query(b"FIRM", 0, &[0; 4], 64),
+        for answer in [query(b"RSMB", 2, &[0; 4], 64), query(b"FIRM", 0, &[0; 4], 64),
             query(b"IPCA", 0, &[0; 4], 64), query(b"ACPI", 2, &[0; 4], 64)]
         {
             assert_eq!(answer, FirmwareTableAnswer::refused(STATUS_NOT_IMPLEMENTED));

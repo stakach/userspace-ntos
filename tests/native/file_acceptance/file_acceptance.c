@@ -2010,6 +2010,50 @@ static void handle_list_case(void)
     ++completed;
 }
 
+/* Whether the registry says the same manufacturer as the table's `text`. */
+static int registry_manufacturer_is(const unsigned char *text)
+{
+    uint16_t units[96], value_units[32]; HANDLE key = 0; uint32_t length = 0, same = 0;
+    _Alignas(8) unsigned char value[256];
+    UNICODE_STRING path = string("\\Registry\\Machine\\Hardware\\Description\\System\\BIOS", units);
+    UNICODE_STRING name = string("SystemManufacturer", value_units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    status("machine-bios-key", NtOpenKey(&key, 1, &oa), SUCCESS);
+    status("machine-bios-manufacturer", NtQueryValueKey(key, &name, 2, value, sizeof(value), &length), SUCCESS);
+    (void)NtClose(key);
+    if (u32(value + 4) != 1) return 0;
+    while (text[same] != 0 && field(value, 12 + same * 2, 2) == text[same]) ++same;
+    return same != 0 && text[same] == 0 && field(value, 12 + same * 2, 2) == 0 && u32(value + 8) == same * 2 + 2;
+}
+
+/* The SMBIOS table: the system's structure is there, and the walk ends at the last structure. */
+static void machine_smbios_checks(unsigned char *firmware, uint32_t size)
+{
+    uint32_t *request = (uint32_t *)firmware, used = 0, at = 24, system = 0, end = 0, maker = 0;
+    request[0] = 0x52534d42; request[1] = 0; request[2] = 0; request[3] = 0; /* 'RSMB', every table */
+    status("machine-smbios-list", NtQuerySystemInformation(76, firmware, size, &used), SUCCESS);
+    eq("machine-smbios-list", "id", used == 20 ? field(firmware, 16, 4) : 1, 0);
+    request[1] = 1;
+    status("machine-smbios", NtQuerySystemInformation(76, firmware, size, &used), SUCCESS);
+    eq("machine-smbios", "length", used > 24 && field(firmware, 20, 4) == used - 24, 1);
+    eq("machine-smbios", "version", firmware[17] >= 2, 1);
+    while (!end && at + 4 <= used && firmware[at + 1] >= 4) {
+        system += firmware[at] == 1;
+        end = firmware[at] == 127;
+        uint32_t string_number = firmware[at] == 1 ? firmware[at + 4] : 0;
+        at += firmware[at + 1];
+        if (string_number != 0) {
+            maker = at;
+            while (--string_number != 0) while (firmware[maker++] != 0) {}
+        }
+        while (at + 2 <= used && (firmware[at] | firmware[at + 1]) != 0) ++at;
+        at += 2;
+    }
+    eq("machine-smbios", "system", system, 1);
+    eq("machine-smbios", "end", end && at == used, 1);
+    eq("machine-bios-manufacturer", "same", maker != 0 && registry_manufacturer_is(firmware + maker), 1);
+}
+
 /* Records about the machine that repeat, or add to, those of older classes. */
 static void machine_record_case(void)
 {
@@ -2033,6 +2077,7 @@ static void machine_record_case(void)
     eq("machine-firmware", "checksum", sum & 0xff, 0);
     request[2] = 0x454e4f4e; /* NONE */
     status("machine-firmware-absent", NtQuerySystemInformation(76, firmware, sizeof(firmware), 0), (NTSTATUS)0xc0000225u);
+    machine_smbios_checks(firmware, sizeof(firmware));
     status("machine-alignment", NtQuerySystemInformation(58, record, 4, 0), SUCCESS);
     eq("machine-alignment", "bytes", field(record, 0, 4), 64);
 

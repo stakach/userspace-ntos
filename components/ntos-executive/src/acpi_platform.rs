@@ -105,6 +105,13 @@ pub(crate) fn firmware_tables() -> &'static [Vec<u8>] {
     unsafe { &*core::ptr::addr_of!(FIRMWARE_TABLES) }
 }
 
+/// `RawSMBIOSData` of the firmware's SMBIOS table, if there is one.
+static mut SMBIOS_DATA: Option<Vec<u8>> = None;
+
+pub(crate) fn smbios_data() -> Option<&'static [u8]> {
+    unsafe { (*core::ptr::addr_of!(SMBIOS_DATA)).as_deref() }
+}
+
 /// Restart the machine. Returns only when that did not work.
 pub(crate) unsafe fn reset_machine() -> nt_status::NtStatus {
     let Some((register, value)) = PLATFORM_RESET else {
@@ -940,6 +947,27 @@ unsafe fn discover_acpi_platform_authority_inner(
         );
     }
     FIRMWARE_TABLES = tables;
+    if let Some(smbios) = bi.smbios_table() {
+        let table = nt_acpi::PhysicalMemoryReader::read(
+            &mut reader,
+            smbios.paddr,
+            smbios.length as usize,
+        )
+        .map_err(|_| reader.failure.unwrap_or(nt_status::NtStatus::UNSUCCESSFUL))?;
+        SMBIOS_DATA = Some(nt_smbios::raw_smbios_data(
+            smbios.major,
+            smbios.minor,
+            smbios.dmi_revision,
+            &table,
+        ));
+        print_str(b"[smbios] version/bytes=");
+        print_u64(u64::from(smbios.major));
+        print_str(b".");
+        print_u64(u64::from(smbios.minor));
+        print_str(b"/");
+        print_u64(u64::from(smbios.length));
+        print_str(b"\n");
+    }
     let regions = core::mem::take(&mut reader.regions);
     drop(reader);
 
