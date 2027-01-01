@@ -17943,6 +17943,7 @@ unsafe fn dispatch_ps_provider_command(command: u64, expected: u64, flags: u64) 
 /// `(low32, full_result)` — win32k uses pointer-width syscall returns, with the low 32 bits kept as
 /// status-compatible data for legacy harness readers.
 unsafe fn win32k_dispatch(_req: &crate::spawn_hosts::DispatchReq) -> (i32, u64) {
+    crate::allocator::map_heap_ahead();
     object_security::retry_retirements();
     let callback_frame =
         (WIN32K_SHARED_VADDR + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;

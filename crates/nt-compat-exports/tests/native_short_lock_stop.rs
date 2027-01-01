@@ -75,3 +75,13 @@ fn each_yielding_lock_of_win32k_is_asked() {
     let named = WIN32K.matches("LockPoll::new(b\"").count();
     assert_eq!(named, 4, "a new yielding lock belongs in short_lock_held");
 }
+
+/// #1551: a holder needs root after all when its table grows into a heap page that is not mapped
+/// yet. Root may be serving a newer lane that waits for that very lock, so the pages are made
+/// present on entry, while the lane holds nothing.
+#[test]
+fn a_lane_maps_its_heap_ahead_before_it_can_take_a_lock() {
+    let dispatch = function(WIN32K, "win32k_dispatch");
+    let body = dispatch[dispatch.find("{\n").unwrap() + 2..].trim_start();
+    assert!(body.starts_with("crate::allocator::map_heap_ahead();"), "{}", &body[..80]);
+}

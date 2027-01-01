@@ -175,3 +175,31 @@ fn a_growth_and_its_headroom_use_the_same_limit() {
     assert!(decide[..decide.find("\n}\n").unwrap()].contains("floor, root_heap_backing())"));
     assert!(ALLOCATOR.contains("backing_free: if root { root_heap_backing() } else { 0 }"));
 }
+
+/// #1551: pages a component touches while it holds no lock, so that none is missing later.
+#[test]
+fn a_reserved_heap_is_touched_ahead_of_its_bump_mark() {
+    use allocator_headroom::{pages_ahead, TOUCH_AHEAD, TOUCH_STEP};
+    let end = 64 * TOUCH_AHEAD;
+    // From the start of the heap: a page below the bump mark may be allocated and still unused.
+    assert_eq!(pages_ahead(5 * PAGE + 8, 0, end), 0..TOUCH_STEP);
+    // Every entry goes one step further until the distance is reached.
+    let (bump, mut touched, mut entries) = (5 * PAGE + 8, 0, 0);
+    loop {
+        let pages = pages_ahead(bump, touched, end);
+        if pages.is_empty() {
+            break;
+        }
+        assert_eq!(pages.start, touched);
+        assert!(pages.len() <= TOUCH_STEP && pages.end % PAGE == 0);
+        touched = pages.end;
+        entries += 1;
+    }
+    assert!(touched >= bump + TOUCH_AHEAD && touched < bump + TOUCH_AHEAD + PAGE);
+    assert!(entries <= TOUCH_AHEAD / TOUCH_STEP + 1);
+    // The mark went on by less than a page: nothing to do.
+    assert!(pages_ahead(bump + 16, touched, end).is_empty());
+    // Never past the reservation.
+    assert_eq!(pages_ahead(end - PAGE, end - 2 * PAGE, end), end - 2 * PAGE..end);
+    assert!(pages_ahead(end, end, end).is_empty());
+}
