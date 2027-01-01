@@ -372,7 +372,10 @@ pub unsafe extern "system" fn rtl_is_name_in_expression(
     let name = if name.length == 0 { &[] } else {
         unsafe { core::slice::from_raw_parts(name.buffer as *const u16, name.length as usize / 2) }
     };
-    match_expression(expr, name, ignore_case != 0, upcase_table) as u8
+    let fold = |unit| folded(unit, ignore_case != 0, upcase_table);
+    u8::from(nt_fsrtl::name_expression::is_name_in_expression(expr, name, |expected, unit| {
+        fold(expected) == fold(unit)
+    }))
 }
 
 fn folded(unit: u16, ignore_case: bool, upcase_table: *const u16) -> u16 {
@@ -383,76 +386,6 @@ fn folded(unit: u16, ignore_case: bool, upcase_table: *const u16) -> u16 {
         unsafe { *upcase_table.add(unit as usize) }
     } else {
         crate::exports::rtl_upcase_unicode_char(unit)
-    }
-}
-
-fn match_expression(expr: &[u16], name: &[u16], ignore_case: bool, table: *const u16) -> bool {
-    if expr.is_empty() || name.is_empty() {
-        return expr.is_empty() && name.is_empty();
-    }
-    if expr == [b'*' as u16] || expr == [b'*' as u16, b'.' as u16, b'*' as u16] {
-        return true;
-    }
-    let (mut e, mut n) = (0usize, 0usize);
-    let (mut star_e, mut star_n) = (None::<usize>, 0usize);
-    loop {
-        if e == expr.len() && n == name.len() {
-            return true;
-        }
-        let ec = expr.get(e).copied().unwrap_or(0);
-        let nc = name.get(n).copied().unwrap_or(0);
-        let ec_folded = folded(ec, ignore_case, table);
-        let nc_folded = folded(nc, ignore_case, table);
-        if (ec == b'?' as u16 && n < name.len())
-            || (ec != b'*' as u16 && ec != b'<' as u16 && ec != b'?' as u16
-                && ec != b'>' as u16 && ec_folded == nc_folded && e < expr.len())
-        {
-            e += 1;
-            n += 1;
-            continue;
-        }
-        if ec == b'*' as u16 || ec == b'<' as u16 {
-            star_e = Some(e);
-            star_n = n;
-            e += 1;
-            continue;
-        }
-        if ec == b'>' as u16 {
-            if n == name.len() || nc == b'.' as u16 {
-                while e < expr.len() && expr[e] == b'>' as u16 {
-                    e += 1;
-                }
-            } else {
-                n += 1;
-                e += 1;
-            }
-            continue;
-        }
-        if ec == b'"' as u16 {
-            if n == name.len() {
-                e += 1;
-                continue;
-            }
-            if nc == b'.' as u16 {
-                e += 1;
-                n += 1;
-                continue;
-            }
-        }
-        if let Some(star) = star_e {
-            if expr[star] == b'<' as u16 && e >= expr.len()
-                && name[star_n..].contains(&(b'.' as u16))
-            {
-                return false;
-            }
-            if star_n < name.len() {
-                star_n += 1;
-                n = star_n;
-                e = star + 1;
-                continue;
-            }
-        }
-        return false;
     }
 }
 
@@ -534,17 +467,5 @@ mod tests {
             assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), value);
         }
         assert_eq!(&group[12..], &capability[16..]);
-    }
-
-    #[test]
-    fn nt_filename_wildcards_and_case_mapping() {
-        let expr: Vec<u16> = "*.TXT".encode_utf16().collect();
-        let name: Vec<u16> = "notes.txt".encode_utf16().collect();
-        assert!(match_expression(&expr, &name, true, core::ptr::null()));
-        assert!(!match_expression(&expr, &name, false, core::ptr::null()));
-        assert!(match_expression(&"A?C".encode_utf16().collect::<Vec<_>>(),
-                                  &"ABC".encode_utf16().collect::<Vec<_>>(), false, core::ptr::null()));
-        assert!(!match_expression(&"A?C".encode_utf16().collect::<Vec<_>>(),
-                                   &"AC".encode_utf16().collect::<Vec<_>>(), false, core::ptr::null()));
     }
 }
