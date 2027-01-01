@@ -919,10 +919,12 @@ pub(crate) unsafe fn component_execution_is_busy() -> bool {
     (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).execution_busy()
 }
 
-/// A fresh win32k dispatch may not start now: a lane's returning pump is unsettled, or a
-/// dispatch holds the singleton shared page (#419).
+/// A fresh win32k dispatch may not start now: a lane's returning pump is unsettled, a
+/// dispatch holds the singleton shared page (#419), or the client window can't be switched
+/// (#1510).
 pub(crate) unsafe fn component_shared_publication_is_busy() -> bool {
     component_fresh_dispatch_busy() || crate::win32k_shared_page_authority::is_held()
+        || crate::win32k_glue::client_window_is_busy()
 }
 
 /// The suspension-model half of the busy fence. The win32k funnel checks only this: it takes
