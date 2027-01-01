@@ -70,8 +70,11 @@ class ProgramsTests(unittest.TestCase):
         self.assertTrue(contains_run_dialog("Run\n\nType the name of a program, folder"))
         self.assertFalse(contains_run_dialog("Run\n\nProgram Files"))
         self.assertTrue(contains_new_notepad("Untitled - Notepad"))
-        # Run 53053284502 read the title like this, where another window begins behind it.
-        self.assertTrue(contains_new_notepad("Intitled - Notepad"))
+        # Readings of this title in runs 53053284502 and 53064149941.
+        for reading in ("Intitled", "Untied"):
+            self.assertTrue(contains_new_notepad(f"{reading} - Notepad"), reading)
+        for name in ("title", "document", "untidy"):
+            self.assertFalse(contains_new_notepad(f"{name} - Notepad"), name)
         self.assertFalse(contains_new_notepad("Open: notepad"))
         self.assertFalse(contains_new_notepad("Entitled notes - Notepad"))
 

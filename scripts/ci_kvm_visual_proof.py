@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import csv
+from difflib import SequenceMatcher
 import hashlib
 import io
 from pathlib import Path
@@ -255,9 +256,10 @@ def contains_run_dialog(text):
 def contains_new_notepad(text):
     """Require the title of a Notepad window without a file.
 
-    Its first letter can be lost or misread where the edge of another window meets it.
+    Text recognition can lose or misread a letter or two of it.
     """
-    return re.search(r"(?i)\b\w?ntitled\s*\W\s*notepad\b", text) is not None
+    return any(SequenceMatcher(None, word.lower(), "untitled").ratio() > 0.85
+               for word in re.findall(r"(?i)(\w+)\s*\W\s*notepad\b", text))
 
 
 def contains_notepad_text(text, line):
