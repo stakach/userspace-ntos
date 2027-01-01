@@ -150,6 +150,8 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXECUTING_TID: AtomicU64 = AtomicU64::new(0);
+/// The process of `EXECUTING_TID`, while that is not 0.
+static EXECUTING_PI: AtomicU64 = AtomicU64::new(0);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 static NEXT_ORDER: AtomicU64 = AtomicU64::new(1);
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -724,6 +726,15 @@ pub(crate) fn has_thread(tid: u64) -> bool {
             && work.caller.hosted_tid() == tid) }
 }
 
+pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
+    let holds = |owner: usize, tid: u64| owner == pi && preserve_tid != Some(tid);
+    let executing = EXECUTING_TID.load(Ordering::Acquire);
+    executing != 0 && holds(EXECUTING_PI.load(Ordering::Acquire) as usize, executing)
+        || unsafe { (&*core::ptr::addr_of!(WORK)).iter().flatten()
+            .any(|work| !matches!(work.phase, Phase::ReconcileRuntime)
+                && matches!(&work.caller, Caller::Hosted(caller) if holds(caller.pi, caller.tid))) }
+}
+
 /// Called only when the exact HiveTicket's native WAL command physically entered.
 pub(crate) unsafe fn mark_prepared_entered(journal_id: u64) -> Result<(), u32> {
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -1137,6 +1148,9 @@ unsafe fn redrive_rows(handler: &mut ExecNtHandler, outer: bool) {
             let earlier_unpublished = rows.iter().flatten().any(|other|
                 other.hive == work.hive && other.order < work.order
                     && blocks_later_preparation(&other.phase));
+            if let Caller::Hosted(caller) = &work.caller {
+                EXECUTING_PI.store(caller.pi as u64, Ordering::Release);
+            }
             EXECUTING_TID.store(if matches!(work.phase, Phase::ReconcileRuntime) {
                 0
             } else {
