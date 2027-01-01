@@ -45272,7 +45272,7 @@ unsafe fn spawn_fsd_component(
         map_heap_pt: true,
         stack_base: FSD_STACK_VADDR,
         stack_frames: FSD_STACK_FRAMES,
-        stack_dedicated_pt: true,
+        stack_paging: crate::spawn_hosts::StackPaging::Table,
         regions: &regions,
         granted: GrantedCaps {
             result_ntfn: None,

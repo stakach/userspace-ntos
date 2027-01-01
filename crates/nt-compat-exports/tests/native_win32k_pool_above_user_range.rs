@@ -18,6 +18,21 @@ fn both_pools_of_win32k_lie_above_the_user_addresses() {
     ));
 }
 
+/// So do its stacks (#1541): what win32k builds on its stack for another driver has an address that
+/// means nothing else in that driver, and win32k does not take it for its caller's.
+#[test]
+fn the_stacks_of_win32k_lie_above_the_user_addresses() {
+    let stacks = root::WIN32K_STACKS;
+    assert!(stacks.base >= USER_ADDRESS_LIMIT);
+    assert!(WIN32K.contains(
+        "pub const WIN32K_STACK_VADDR: u64 = nt_executive_layout::root::WIN32K_STACKS.base;"
+    ));
+    assert!(WIN32K.contains("<= nt_executive_layout::root::WIN32K_STACKS.end()"));
+    for other in component::REGIONS {
+        assert!(!stacks.overlaps(other), "{}", other.name);
+    }
+}
+
 /// The compositor gives each window two surfaces, and a view takes at least one whole page table.
 /// The fonts alone take 64 (#1527).
 #[test]
