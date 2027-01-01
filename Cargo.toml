@@ -85,6 +85,7 @@ members = [
     "crates/nt-pnp-manager",
     "crates/nt-pnp-context",
     "crates/nt-root-bus",
+    "crates/nt-smbios",
     "crates/nt-um-abi",
     "crates/nt-driver-supervisor",
     "crates/nt-driver-start",

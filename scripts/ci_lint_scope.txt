@@ -52,6 +52,7 @@ nt-power-types
 nt-register-access
 nt-resource-manager
 nt-root-bus
+nt-smbios
 nt-rtl-timer-wait
 nt-rtl-work-item
 nt-setupapi

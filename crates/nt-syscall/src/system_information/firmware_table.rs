@@ -33,16 +33,6 @@ impl FirmwareTableAnswer {
     }
 }
 
-/// `RawSMBIOSData`: the SMBIOS structure `table` behind its version and length.
-pub fn raw_smbios_data(major: u8, minor: u8, dmi_revision: u8, table: &[u8]) -> Vec<u8> {
-    // The first byte would say that the table was read by the calls of SMBIOS 2.0.
-    let mut data = Vec::with_capacity(8 + table.len());
-    data.extend([0, major, minor, dmi_revision]);
-    data.extend((table.len() as u32).to_le_bytes());
-    data.extend(table);
-    data
-}
-
 /// Answer the request at the start of a buffer of `length` bytes from the ACPI `tables` and the
 /// `RawSMBIOSData` in `smbios`. An ACPI table starts with its signature, and those four bytes are
 /// its ID. Of several tables with one signature the first is found. The SMBIOS table is the only
@@ -96,8 +86,7 @@ mod tests {
         put_u32(&mut request, 4, action);
         request[8..12].copy_from_slice(id);
         put_u32(&mut request, 12, 0xdead_beef);
-        let smbios = raw_smbios_data(2, 8, 0x28, b"structures");
-        query_firmware_table(&request, length, TABLES.into_iter(), Some(&smbios))
+        query_firmware_table(&request, length, TABLES.into_iter(), Some(b"version, structures"))
     }
 
     #[test]
@@ -119,16 +108,16 @@ mod tests {
     }
 
     #[test]
-    fn the_smbios_table_follows_its_version_and_length() {
+    fn the_smbios_data_is_the_only_table_of_its_provider() {
         let answer = query(b"RSMB", 0, &[0; 4], 20);
         assert_eq!((answer.status, answer.return_length), (0, 20));
         assert_eq!(answer.output[12..], [4, 0, 0, 0, 0, 0, 0, 0]);
         for id in [b"\0\0\0\0", b"any "] {
             let answer = query(b"RSMB", 1, id, 0x100);
-            assert_eq!((answer.status, answer.return_length), (0, 34));
-            assert_eq!(&answer.output[12..], b"\x12\0\0\0\0\x02\x08\x28\x0a\0\0\0structures");
+            assert_eq!((answer.status, answer.return_length), (0, 35));
+            assert_eq!(&answer.output[12..], b"\x13\0\0\0version, structures");
         }
-        assert_eq!(query(b"RSMB", 1, &[0; 4], 33).status, STATUS_BUFFER_TOO_SMALL);
+        assert_eq!(query(b"RSMB", 1, &[0; 4], 34).status, STATUS_BUFFER_TOO_SMALL);
     }
 
     #[test]

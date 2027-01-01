@@ -95,6 +95,7 @@ nt-netbuffer = { path = "../../crates/nt-netbuffer" }
 nt-ndis-miniport = { path = "../../crates/nt-ndis-miniport" }
 # Root-bus PDO identity/state for registry-selected devnodes.
 nt-root-bus = { path = "../../crates/nt-root-bus" }
+nt-smbios = { path = "../../crates/nt-smbios" }
 # PnP resource-assignment policy — PCI enum + BAR-size probe + CM_RESOURCE_LIST build. The
 # executive-side broker (pnp.rs) mints the caps this policy's resource list describes.
 nt-pnp = { path = "../../crates/nt-pnp" }

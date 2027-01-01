@@ -954,7 +954,7 @@ unsafe fn discover_acpi_platform_authority_inner(
             smbios.length as usize,
         )
         .map_err(|_| reader.failure.unwrap_or(nt_status::NtStatus::UNSUCCESSFUL))?;
-        SMBIOS_DATA = Some(nt_syscall::system_information::raw_smbios_data(
+        SMBIOS_DATA = Some(nt_smbios::raw_smbios_data(
             smbios.major,
             smbios.minor,
             smbios.dmi_revision,
