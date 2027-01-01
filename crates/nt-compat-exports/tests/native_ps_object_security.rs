@@ -282,3 +282,33 @@ fn diagnostic_open_runs_as_a_user_mode_smss_thread() {
     assert!(call.contains("nt_syscall::ProcessorMode::UserMode"));
     assert!(source[..open].contains("main_thread(smss_pid)"));
 }
+
+/// Any other process is created by a program that runs. One seeded here would stay in every process
+/// list without ever running.
+#[test]
+fn the_kernel_seeds_only_the_session_manager() {
+    let seed = function("ps_bootstrap.rs", "seed_processes");
+    assert!(
+        !seed.stmts.iter().any(|stmt| matches!(
+            stmt,
+            syn::Stmt::Expr(syn::Expr::ForLoop(_), _)
+        )),
+        "one process needs no loop"
+    );
+    let calls = calls("ps_bootstrap.rs", "seed_processes");
+    let count = |name: &str| calls.iter().filter(|(called, _)| called == name).count();
+    assert_eq!(count("smss_bootstrap_image"), 1);
+    assert_eq!(count("create_process"), 1);
+    assert_eq!(count("create_thread"), 1);
+}
+
+#[test]
+fn the_process_open_self_test_finds_a_running_subsystem_process() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/ntos-executive/src/diag/post_loop.rs"),
+    )
+    .unwrap();
+    assert!(!source.contains("pm_pid_for_pi(1)"), "slot 1 never holds a process");
+    assert!(source.contains("HostedProcessRole::Win32Subsystem"));
+}

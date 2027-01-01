@@ -120,6 +120,9 @@ enum Work {
 }
 
 static mut WORK: Option<Work> = None;
+/// When a fold that got no memory may start over. The refusal can reach only the I/O pump, so the
+/// next caller learns it from here instead of preparing everything again at once.
+static NO_MEMORY_UNTIL_100NS: AtomicU64 = AtomicU64::new(0);
 const ADMISSION_RETRY_100NS: u64 = 5 * 10_000_000;
 static FOLD_MEASURES: AtomicU64 = AtomicU64::new(0);
 static FOLD_MEASURE_LIMIT_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -223,16 +226,65 @@ fn trace_failure(receipt: FailureReceipt, id: u64, mount: SectionMountId,
     print_str(b"\n");
 }
 
-fn stall_before_commit(
+/// Let CM and the capacity fence accept SYSTEM writes again. `Ok(false)`: CM is serving another
+/// call and still holds the prepared image.
+fn release_unwritten_fold(
+    prepared: Option<&nt_config_client::PreparedSystemHiveCheckpoint>,
+) -> Result<bool, u32> {
+    if let Some(prepared) = prepared {
+        if !crate::config_manager_channel_idle()
+            || unsafe { crate::config_manager_abort_system_hive_checkpoint(prepared) }.is_err()
+        {
+            return Ok(false);
+        }
+    }
+    unsafe { system_snapshot_capacity::abandon_fold() }?;
+    Ok(true)
+}
+
+/// No write has entered. A refusal for lack of memory gives everything back: the image buffer,
+/// both proofs, the reserve and CM's image. The log stays usable, and the next due fold starts
+/// over. Waiting with them could last forever, with every SYSTEM write held back. Any other
+/// refusal contradicts the proofs and keeps every owner.
+fn refuse_before_commit(
     slot: &mut Option<Work>, id: u64, lease: snapshot_storage::Lease,
     token: nt_fs::RegistryWalContinuation, proof: nt_fs::RecheckedPairedWalSnapshot,
     prepared: Option<nt_config_client::PreparedSystemHiveCheckpoint>,
-    image: Option<snapshot_capture::CapturedSnapshot>, stage: &'static [u8], status: u32,
+    image: Option<snapshot_capture::CapturedSnapshot>, trigger: &'static [u8],
+    stage: &'static [u8], status: u32,
 ) -> u32 {
-    let receipt = FailureReceipt { stage, status };
     let mount = *lease.identity();
+    let (token, pair, image, status) = if status == nt_fs::STATUS_INSUFFICIENT_RESOURCES {
+        let manifest = proof.manifest();
+        drop(image);
+        match snapshot_storage::install_wal_continuation(&lease, token, proof.into_pair()) {
+            Ok(()) => {
+                drop(lease);
+                trace_failure(FailureReceipt { stage, status }, id, mount, false, false);
+                let retry_after_100ns = crate::monotonic_time_100ns()
+                    .saturating_add(ADMISSION_RETRY_100NS);
+                return match release_unwritten_fold(prepared.as_ref()) {
+                    Ok(true) => {
+                        NO_MEMORY_UNTIL_100NS.store(retry_after_100ns, Ordering::Release);
+                        status
+                    }
+                    Ok(false) => {
+                        *slot = Some(Work::AdmissionPending { prepared, manifest, mount,
+                            retry_after_100ns,
+                            last_status: status, source_recheck_id: Some(id), trigger });
+                        snapshot_storage::BUSY
+                    }
+                    Err(status) => status,
+                };
+            }
+            Err((error, token, pair)) => (token, pair, None, error),
+        }
+    } else {
+        (token, proof.into_pair(), image, status)
+    };
+    let receipt = FailureReceipt { stage, status };
     *slot = Some(Work::Stalled(StalledState::BeforeCommit {
-        _lease: lease, _token: token, _pair: proof.into_pair(), _image: image,
+        _lease: lease, _token: token, _pair: pair, _image: image,
         _prepared: prepared, _recheck_id: id, receipt,
     }));
     let status = block(status);
@@ -264,12 +316,12 @@ unsafe fn advance_recheck() -> Result<(), u32> {
         start_after_print, trace, trigger, .. }) = slot.take()
         else { unreachable!() };
     if proof.manifest() != manifest || proof.anchor() != token.anchor() {
-        return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+        return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
             b"recheck-manifest",
             nt_fs::STATUS_DATA_ERROR));
     }
     let Some(fs) = (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).as_ref() else {
-        return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+        return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
             b"resident-fs-absent",
             nt_fs::STATUS_DEVICE_NOT_READY));
     };
@@ -279,16 +331,21 @@ unsafe fn advance_recheck() -> Result<(), u32> {
     let baseline = match snapshot_capture::CapturedSnapshot::capture(&lease, fs) {
         Ok(image) => image,
         Err(status) => {
-            return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+            return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
                 b"baseline-capture", status));
         }
     };
     let mut staged = match nt_fs::FileSystem::from_volume_snapshot(baseline.as_slice()) {
         Ok(fs) => fs,
-        Err(_) => {
-            return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
-                b"baseline-import",
-                nt_fs::STATUS_DATA_ERROR));
+        Err(error) => {
+            // The buffer is shared under the lease: return it before the lease can go.
+            drop(baseline);
+            let status = match error {
+                nt_fs::MemFsSnapshotError::OutOfMemory => nt_fs::STATUS_INSUFFICIENT_RESOURCES,
+                _ => nt_fs::STATUS_DATA_ERROR,
+            };
+            return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
+                b"baseline-import", status));
         }
     };
     // The staged volume counts its own changes. Only the mark of the live one can later show
@@ -296,20 +353,20 @@ unsafe fn advance_recheck() -> Result<(), u32> {
     let live_mark = baseline.proof().change_mark();
     drop(baseline);
     if let Err(status) = stage_prepared_checkpoint(&mut staged, &prepared) {
-        return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+        return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
             b"prepared-checkpoint", status));
     }
     let dirty_at_capture = SNAPSHOT_PUBLICATION.is_dirty();
     let mut capture_epoch = match SNAPSHOT_PUBLICATION.begin_fold_capture() {
         Ok(capture) => capture,
-        Err(_) => return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+        Err(_) => return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
             b"fold-capture-admission",
             nt_fs::STATUS_INSUFFICIENT_RESOURCES)),
     };
     let image = match snapshot_capture::CapturedSnapshot::capture(&lease, &staged) {
         Ok(image) => image,
         Err(status) => {
-            return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
+            return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, None, trigger,
                 b"staged-capture", status));
         }
     };
@@ -319,7 +376,7 @@ unsafe fn advance_recheck() -> Result<(), u32> {
         image, fold_manifest(manifest), proof) {
         Ok(commit) => commit,
         Err((error, image, proof)) => {
-            return Err(stall_before_commit(slot, id, lease, token, proof, prepared, Some(image),
+            return Err(refuse_before_commit(slot, id, lease, token, proof, prepared, Some(image), trigger,
                 b"first-commit-admission",
                 snapshot_store_error_status(error)));
         }
@@ -479,6 +536,9 @@ pub(super) unsafe fn fold_system_wal_native(trigger: &'static [u8]) -> Result<bo
     if (&*core::ptr::addr_of!(WORK)).is_some() {
         advance_recheck()?;
         return Err(snapshot_storage::BUSY);
+    }
+    if crate::monotonic_time_100ns() < NO_MEMORY_UNTIL_100NS.load(Ordering::Acquire) {
+        return Err(nt_fs::STATUS_INSUFFICIENT_RESOURCES);
     }
     prepare_fold_admission(BlockSourceKind::Native, trigger)
 }

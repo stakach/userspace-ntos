@@ -12,7 +12,6 @@ use super::*;
 
 pub(super) unsafe fn report(
     lp: &mut LoopState<'_>,
-    csrss_pi: usize,
 ) -> (
     u64,
     u64,
@@ -273,7 +272,10 @@ pub(super) unsafe fn report(
     }
     // === Path 2 lifecycle self-test (POST-LOOP: no more per-syscall heap reset follows, so these
     // durable pm allocations are safe). Proves NtOpenProcess + NtTerminateProcess route through pm.
-    // The 3 HOSTED EPROCESSes are left untouched — terminate runs on a THROWAWAY process. ===
+    // The hosted EPROCESSes are left untouched — terminate runs on a THROWAWAY process. ===
+    let csrss_pi = nt_handler
+        .unique_live_execution_target(nt_exe_image::HostedProcessRole::Win32Subsystem)
+        .map(|(target, _)| target.pi);
     {
         // NtOpenProcess: smss (pi 0) opens csrss by pid → a real Process(csrss_pid) handle in smss's
         // EPROCESS table. The caller is smss's main thread in user mode, so the open is checked
@@ -281,7 +283,7 @@ pub(super) unsafe fn report(
         nt_handler.pi = 0;
         let mut open_ok = 0u64;
         if let (Some(smss_pid), Some(csrss_pid)) =
-            (nt_handler.pm_pid_for_pi(0), nt_handler.pm_pid_for_pi(1))
+            (nt_handler.pm_pid_for_pi(0), csrss_pi.and_then(|pi| nt_handler.pm_pid_for_pi(pi)))
         {
             let saved_tid = nt_handler.current_tid;
             nt_handler.current_tid = nt_handler.pm.main_thread(smss_pid).unwrap_or(0) as u64;
@@ -4207,8 +4209,8 @@ pub(super) unsafe fn report(
     print_str(b" failures=");
     print_u64(quiesce_suspend_failures as u64);
     print_str(b"\n");
-    if csrss_process_handle != 0 {
-        print_str(b"[sec-stop] csrss (badge 2) spawned, handle 0x");
+    if let Some(csrss_pi) = csrss_pi.filter(|_| csrss_process_handle != 0) {
+        print_str(b"[sec-stop] csrss spawned, handle 0x");
         print_hex(csrss_process_handle as u32);
         print_str(b"; demand-paged ");
         print_u64(procs[csrss_pi].faults);

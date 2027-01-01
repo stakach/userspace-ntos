@@ -294,6 +294,18 @@ pub(crate) unsafe fn finish_fold() -> Result<(), u32> {
     Ok(())
 }
 
+/// Release the fold fence of a fold that wrote nothing. The image's capacity claim stays: the
+/// records it stands for are still in the log.
+pub(crate) unsafe fn abandon_fold() -> Result<(), u32> {
+    let mount = mounted_identity().map_err(|_| invariant_failure())?;
+    let folding = &mut *core::ptr::addr_of_mut!(FOLDING);
+    if folding.is_none_or(|claim| claim.mount != mount) {
+        return Err(invariant_failure());
+    }
+    *folding = None;
+    Ok(())
+}
+
 /// Consume the exact retained claim when the durable fold installs its CM image in the live
 /// filesystem. A refused effect restores both the token and image to the caller.
 pub(crate) unsafe fn replace_folded(
