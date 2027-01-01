@@ -303,12 +303,7 @@ fn video_pool_alias_cannot_take_the_assigned_framebuffer_aperture() {
         );
     }
     let reserved = wiring(&function(&layout, "is_reserved_win32k_video_aperture"));
-    for name in [
-        "WIN32K_FB_VA",
-        "WIN32K_POOL_VADDR",
-        "WIN32K_VIDEO_POOL_ALIAS_VA",
-        "WIN32K_FTYP_VADDR",
-    ] {
+    for name in ["WIN32K_FB_VA", "WIN32K_FTYP_VADDR"] {
         assert!(
             reserved.paths.iter().any(|path| path == name),
             "unbacked faults must be excluded from the {name} reservation"
@@ -332,7 +327,7 @@ fn video_pool_alias_cannot_take_the_assigned_framebuffer_aperture() {
     let prepare = wiring(&function(&aperture, "prepare"));
     assert!(
         prepare.methods.iter().any(|method| method == "checked_add")
-            && prepare.paths.iter().any(|path| path == "WIN32K_POOL_VADDR"),
+            && prepare.paths.iter().any(|path| path == "WIN32K_VIDEO_POOL_ALIAS_VA"),
         "the exact BAR span must fit below the win32k pool boundary"
     );
 }

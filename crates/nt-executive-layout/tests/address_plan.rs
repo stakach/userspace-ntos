@@ -100,11 +100,6 @@ fn every_root_band_is_where_the_plan_says() {
         (&root::FILE_POOL, 0x0100_1500_0000, 0x0100_1800_0000),
         (&root::HEAP, 0x0100_1e00_0000, 0x0100_2e00_0000),
         (
-            &root::PROVIDER_LARGE_POOL,
-            0x0100_4000_0000,
-            0x0100_4400_0000,
-        ),
-        (
             &root::PROVIDER_BULK_ARENA,
             0x0100_4400_0000,
             0x0100_4800_0000,
@@ -153,6 +148,12 @@ fn every_root_band_is_where_the_plan_says() {
         ),
         (&root::DYNAMIC_RUNTIME, 0x0107_0000_0000, 0x0107_c800_0000),
         (&root::DISPLAY_WINDOW, 0x0200_0000_0000, 0x0280_0000_0000),
+        (&root::PROVIDER_POOL, 0x0800_0000_0000, 0x0800_0080_0000),
+        (
+            &root::PROVIDER_LARGE_POOL,
+            0x0800_0080_0000,
+            0x0800_0480_0000,
+        ),
         (&root::DEVICE_MAPPINGS, 0x4000_0000_0000, 0x4001_0000_0000),
         (&root::PS_OBJECTS, 0x4080_0000_0000, 0x4100_0000_0000),
     ];
@@ -296,7 +297,7 @@ fn the_root_heap_stays_under_the_image_page_directory() {
 fn the_private_memory_limit_separates_the_two_groups() {
     assert!(root::HEAP.end() <= PRIVATE_VM_LIMIT);
     const _: () = assert!(root::STATIC_SCRATCH.base >= PRIVATE_VM_LIMIT);
-    assert_eq!(root::PROVIDER_LARGE_POOL.base, PRIVATE_VM_LIMIT);
+    const _: () = assert!(root::PROVIDER_BULK_ARENA.base >= PRIVATE_VM_LIMIT);
     assert!(component::SECTION_VIEWS.end() <= PRIVATE_VM_LIMIT);
 }
 

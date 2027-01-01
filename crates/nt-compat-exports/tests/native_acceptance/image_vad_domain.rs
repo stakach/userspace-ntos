@@ -23,6 +23,9 @@ fn value(file: &syn::File, expression: &syn::Expr) -> u64 {
         },
         syn::Expr::Path(path) => {
             let name = &path.path.segments.last().unwrap().ident;
+            if name == "USER_ADDRESS_LIMIT" {
+                return nt_executive_layout::USER_ADDRESS_LIMIT;
+            }
             let constant = file
                 .items
                 .iter()

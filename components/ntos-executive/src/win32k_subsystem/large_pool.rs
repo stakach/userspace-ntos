@@ -14,8 +14,7 @@ use super::*;
 
 pub(super) const BASE: u64 = nt_executive_layout::root::PROVIDER_LARGE_POOL.base;
 pub(super) const BYTES: u64 = nt_executive_layout::root::PROVIDER_LARGE_POOL.len;
-const _: () = assert!(BASE >= crate::PRIVATE_VM_LIMIT);
-const _: () = assert!(BASE + BYTES <= WIN32K_BULK_ARENA_VADDR);
+const _: () = assert!(BASE >= crate::USER_ADDRESS_LIMIT);
 
 // Inline bytes reside in the shared executive image; no provider-private Vec or Box pointer
 // crosses into the root fault pump. Const construction avoids a large provider stack temporary.
