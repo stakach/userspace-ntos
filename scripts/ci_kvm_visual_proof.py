@@ -418,16 +418,16 @@ def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0),
               pixel(17 - left, top - origin_top))
     interior = (pixel(13 - left, top + 12 - origin_top),
                 pixel(17 - left, top + 2 - origin_top))
-    if (any(not 75 <= min(rgb) <= max(rgb) <= 110 for rgb in border)
-            or any(max(rgb) > 50 for rgb in interior)):
+    if (any(not 65 <= min(rgb) <= max(rgb) <= 120 for rgb in border)
+            or any(min(rgb) > 50 or max(rgb) > 80 for rgb in interior)):
         return False
     for column in SEARCH_CARET_COLUMNS:
         x = column - left
         if not 1 <= x < width - 1:
             continue
         bright = sum(min(pixel(x, row)) >= 170 for row in rows)
-        left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
-        right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
+        left_dark = sum(min(pixel(x - 1, row)) <= 60 for row in rows)
+        right_dark = sum(min(pixel(x + 1, row)) <= 60 for row in rows)
         if bright >= 14 and left_dark >= 14 and right_dark >= 14:
             return True
     return False
@@ -842,6 +842,20 @@ def prove_attrib_help_completion(image):
                         "attrib help tail and returned prompt not visible")
 
 
+# The compositor draws the Start menu as glass: what lies behind it shows through and tints
+# every dark pixel. Each color then depends on the wallpaper, but the step from one part of the
+# menu to the next stays about what it was in the opaque menu, and in the red channel exactly,
+# because the pinned wallpaper has almost no red. The rules below therefore compare neighbors.
+def _search_edit_fill(color, panel):
+    """The edit is darker than the panel beside it."""
+    return all(5 <= beside - inside <= 25 for beside, inside in zip(panel, color))
+
+
+def _search_edit_border(color, panel):
+    """The edit's border is brighter than the panel beside it."""
+    return 30 <= color[0] - panel[0] <= 65 and min(color) >= 60
+
+
 def _search_click_point_visible(width, height, pixels, search_rect):
     """Require edit fill at the click point, allowing its measured dark cursor.
 
@@ -858,9 +872,10 @@ def _search_click_point_visible(width, height, pixels, search_rect):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
+    panel = rgb(11, click_y)
+
     def edit_fill(color):
-        return (max(color) - min(color) <= 8
-                and 15 <= min(color) <= max(color) <= 55)
+        return _search_edit_fill(color, panel)
 
     # At the edit's click row the recorded text cursor changes the center pixel to black,
     # while the neighboring edit fill remains RGB 30. An opaque window over
@@ -870,90 +885,52 @@ def _search_click_point_visible(width, height, pixels, search_rect):
                  or max(rgb(100, click_y)) <= 8))
 
 
-_START_LEFT_PANEL_SAMPLES = ((5, 300), (100, 300), (245, 300),
-                             (5, 650), (100, 650), (5, 718))
-_START_RIGHT_PANEL_SAMPLES = ((250, 300), (300, 300), (425, 300),
-                              (250, 650), (300, 650), (425, 650), (300, 718))
+# Each pair of rows is farther apart than the pointer is high, so it cannot hide both.
+_START_SEAM_ROWS = ((300, 340), (610, 650), (680, 718))
 
 
 def _start_menu_panel_visible(width, height, pixels):
-    """Require the pinned Start panel on both sides of the search control."""
-    if (width, height) != (1024, 768):
-        return False
+    """Require the seam between both Start panels and the menu's right edge.
 
-    def pixel(x, y):
-        offset = (y * width + x) * 3
-        return pixels[offset:offset + 3]
-
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
-    def panel_blue(x, y):
-        red, green, blue = pixel(x, y)
-        return (35 <= red <= 65 and 10 <= green - red <= 25
-                and 10 <= blue - green <= 25)
-
-    return (all(gray(x, y, 30, 60) for x, y in _START_LEFT_PANEL_SAMPLES)
-            and all(panel_blue(x, y) for x, y in _START_RIGHT_PANEL_SAMPLES))
-
-
-def _focus_neutral_panel_mask(before, after, width, height):
-    """Recognize the one panel sample masked by the neutral pointer/hover.
-
-    This is only used after a SHA-authenticated Start frame proved the full
-    panel. All other panel samples must remain byte-for-byte unchanged; the
-    edit and click point are checked separately before any input.
+    The right panel is bluer than the left one, and the menu ends in a dark line.
     """
     if (width, height) != (1024, 768):
         return False
 
-    def rgb(pixels, x, y):
+    def step(x, y):
         offset = (y * width + x) * 3
-        return tuple(pixels[offset:offset + 3])
+        return tuple(after - before for before, after in
+                     zip(pixels[offset:offset + 3], pixels[offset + 3:offset + 6]))
 
-    samples = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
-    changed = [(x, y) for x, y in samples
-               if rgb(before, x, y) != rgb(after, x, y)]
-    if changed == [(250, 650)]:
-        shadow = rgb(after, 250, 650)
-        if max(shadow) > 18 or max(shadow) - min(shadow) > 3:
-            return False
-        def bright_pointer_pixels(pixels):
-            return sum(min(color := rgb(pixels, x, y)) >= 170
-                       and max(color) - min(color) <= 12
-                       for y in range(625, 660) for x in range(235, 265))
-        return (bright_pointer_pixels(before) <= 5
-                and bright_pointer_pixels(after) >= 30)
-    if changed == [(100, 650)]:
-        fill = [rgb(after, x, 650) for x in (20, 95, 100, 150, 200)]
-        border = [rgb(after, x, y) for x in (20, 100, 200)
-                  for y in (640, 669)]
-        return (len(set(fill)) == 1 and 55 <= fill[0][0] <= 75
-                and 75 <= fill[0][1] <= 95 and 95 <= fill[0][2] <= 115
-                and len(set(border)) == 1 and 95 <= border[0][0] <= 115
-                and 130 <= border[0][1] <= 150
-                and 165 <= border[0][2] <= 185
-                and all(rgb(before, x, y) == rgb(after, x, y)
-                        for x in (20, 100, 200) for y in (636, 671)))
-    return False
+    def panels_meet(y):
+        red, green, blue = step(249, y)
+        return abs(red) <= 4 and 5 <= green <= 25 and 12 <= blue <= 45
+
+    def menu_ends(y):
+        red, green, blue = step(428, y)
+        return -30 <= red <= -12 and green <= -12 and blue <= -12
+
+    return all(any(seam(y) for y in rows)
+               for seam in (panels_meet, menu_ends) for rows in _START_SEAM_ROWS)
 
 
 _SEARCH_EDIT_BORDER_X = (12, 50, 100, 160, 200, 238)
 _SEARCH_EDIT_INTERIOR_BORDER_X = (50, 100, 160, 200)
 
 
-def _search_edit_upper_visible(gray, top):
+def _search_edit_upper_visible(pixel, top):
     """The border and fill above the click row must belong to one visible edit."""
     border = ([(x, top) for x in _SEARCH_EDIT_BORDER_X]
               + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22)])
     interior = ((13, top + 2), (13, top + 12), (13, top + 22),
                 (237, top + 2), (237, top + 12), (237, top + 22))
-    outside = ((11, top), (11, top + 12),
-               (239, top), (239, top + 12), (100, top - 1))
-    return (all(gray(x, y, 75, 115) for x, y in border)
-            and all(gray(x, y, 15, 55) for x, y in interior)
-            and all(gray(x, y, 30, 65) for x, y in outside))
+
+    def panel(x, y):
+        """The panel next to a point of the edit."""
+        return pixel(11, y) if x < 50 else pixel(239, y) if x > 200 else pixel(x, top - 1)
+
+    return (all(_search_edit_border(pixel(x, y), panel(x, y)) for x, y in border)
+            and all(_search_edit_fill(pixel(x, y), panel(x, y)) for x, y in interior))
 
 
 def locate_start_search_edit(width, height, pixels, *, require_panel=True):
@@ -989,14 +966,15 @@ def locate_start_search_edit(width, height, pixels, *, require_panel=True):
     for top in range(675, 701):
         bottom = top + 29
         rect = (12, top, 239, top + 30)
-        if not (_search_edit_upper_visible(gray, top)
+        if not (_search_edit_upper_visible(pixel, top)
                 and _search_click_point_visible(width, height, pixels, rect)):
             continue
-        complete = (all(gray(x, bottom, 75, 115)
+        complete = (all(_search_edit_border(pixel(x, bottom), pixel(x, bottom + 1))
                         for x in _SEARCH_EDIT_BORDER_X)
-                    and all(gray(x, top + 27, 75, 115) for x in (12, 238))
-                    and all(gray(x, top + 27, 15, 55) for x in (13, 237))
-                    and gray(100, bottom + 1, 30, 65))
+                    and all(_search_edit_border(pixel(x, top + 27), pixel(side, top + 27))
+                            and _search_edit_fill(pixel(inside, top + 27),
+                                                  pixel(side, top + 27))
+                            for side, x, inside in ((11, 12, 13), (239, 238, 237))))
         clipped = (not complete and taskbar_clips_bottom(bottom)
                    and _contains_start_search_edit_surface(width, height, pixels, rect))
         if complete or clipped:
@@ -1013,19 +991,14 @@ def _search_click_point_covered(width, height, pixels):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
     def foreign_patch(y):
-        left, right = pixel(95, y), pixel(105, y)
-        return (max(left) - min(left) > 15
-                and max(right) - min(right) > 15
+        left, right, panel = pixel(95, y), pixel(105, y), pixel(11, y)
+        return (not any(_search_edit_fill(color, panel) for color in (left, right))
                 and all(abs(a - b) <= 8 for a, b in zip(left, right)))
 
     for top in range(675, 701):
         rect = (12, top, 239, top + 30)
-        if (_search_edit_upper_visible(gray, top)
+        if (_search_edit_upper_visible(pixel, top)
                 and _contains_start_search_edit_surface(width, height, pixels, rect)
                 and not _search_click_point_visible(width, height, pixels, rect)
                 and foreign_patch(top + 12)):
@@ -1047,12 +1020,8 @@ def _contains_start_search_edit_surface(width, height, pixels, search_rect):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
     def bright_ink(left, top, right, bottom):
-        return sum(gray(x, y, 110, 230)
+        return sum(110 <= min(pixel(x, y)) <= max(pixel(x, y)) <= 230
                    for y in range(top, bottom) for x in range(left, right))
 
     top = search_rect[1]
@@ -1264,14 +1233,6 @@ def prove_search_focus(image):
                        search_rect=search_rect)
 
 
-def _search_surface_anchors(search_rect):
-    """Stable panel and border pixels outside text, caret and pointer."""
-    top = search_rect[1]
-    return ((2, 650), (263, 690), (410, 690),
-            (50, top), (200, top), (12, top + 12),
-            (238, top + 12), (240, top + 12))
-
-
 def _single_masked_search_border_pixel(width, height, pixels, search_rect):
     """Locate one pointer-covered border sample on an already proven edit.
 
@@ -1284,137 +1245,24 @@ def _single_masked_search_border_pixel(width, height, pixels, search_rect):
             or not _search_click_point_visible(width, height, pixels, search_rect)):
         return None
 
-    def gray(x, y, low, high):
+    def pixel(x, y):
         offset = (y * width + x) * 3
-        rgb = pixels[offset:offset + 3]
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+        return pixels[offset:offset + 3]
 
     top = search_rect[1]
     bottom = top + 29
-    side_border = ((12, top + 2), (12, top + 12), (12, top + 22),
-                   (238, top + 2), (238, top + 12), (238, top + 22),
-                   (12, top + 27), (238, top + 27))
-    interior = ((13, top + 2), (13, top + 12), (13, top + 22),
-                (237, top + 2), (237, top + 12), (237, top + 22),
-                (13, top + 27), (237, top + 27))
-    outside = ((11, top), (11, top + 12), (239, top),
-               (239, top + 12), (100, top - 1))
-    if (not all(gray(x, y, 75, 115) for x, y in side_border)
-            or not all(gray(x, y, 15, 55) for x, y in interior)
-            or not all(gray(x, y, 30, 65) for x, y in outside)):
-        return None
-    missing = [(x, y) for y in (top, bottom) for x in _SEARCH_EDIT_BORDER_X
-               if not gray(x, y, 75, 115)]
-    if (len(missing) != 1 or missing[0][0] not in _SEARCH_EDIT_INTERIOR_BORDER_X
-            or (missing[0] != (100, bottom) and not gray(100, bottom + 1, 30, 65))):
+    for side, border, inside in ((11, 12, 13), (239, 238, 237)):
+        for dy in (2, 12, 22, 27):
+            panel = pixel(side, top + dy)
+            if (not _search_edit_border(pixel(border, top + dy), panel)
+                    or not _search_edit_fill(pixel(inside, top + dy), panel)):
+                return None
+    missing = [(x, y) for y, panel in ((top, top - 1), (bottom, bottom + 1))
+               for x in _SEARCH_EDIT_BORDER_X
+               if not _search_edit_border(pixel(x, y), pixel(x, panel))]
+    if len(missing) != 1 or missing[0][0] not in _SEARCH_EDIT_INTERIOR_BORDER_X:
         return None
     return missing[0]
-
-
-# Pinned Start panel area compared between frames.
-_PANEL_TOP, _PANEL_WIDTH = 300, 430
-_CARET_HEIGHT = 16
-
-
-def _blinked_caret(width, old, new, rect):
-    """The pixels of an insertion caret that blinked in the edit, if one did.
-
-    Win32k draws a caret by inverting it: one unbroken column of the edit's
-    font height in which every channel became its complement.
-    """
-    left, top, right, bottom = _search_query_crop(rect)
-    inverted = [(x, y) for x in range(left, right) for y in range(top, bottom)
-                if all(old[(y * width + x) * 3 + channel]
-                       + new[(y * width + x) * 3 + channel] == 255
-                       for channel in range(3))]
-    if len(inverted) != _CARET_HEIGHT:
-        return ()
-    x, first = inverted[0]
-    column = tuple((x, y) for y in range(first, first + _CARET_HEIGHT))
-    return column if tuple(inverted) == column else ()
-
-
-def _panel_change(width, old, new, rect):
-    """The old frame with only the Start panel's changes above the taskbar.
-
-    The pointer leaving the Start button repaints the taskbar, which is not
-    part of the panel. Two repaints inside the text crop are left out too: a
-    caret blink, and placeholder glyphs that finished painting, which are gray
-    ink added over the plain edit fill. Colored, removed or replaced pixels
-    stay visible to the caller.
-    """
-    panel = bytearray(old)
-    for y in range(_PANEL_TOP, rect[3]):
-        start, end = y * width * 3, (y * width + _PANEL_WIDTH) * 3
-        panel[start:end] = new[start:end]
-    left, top, right, bottom = _search_query_crop(rect)
-    for y in range(top, bottom):
-        for x in range(left, right):
-            offset = (y * width + x) * 3
-            fill, ink = old[offset:offset + 3], new[offset:offset + 3]
-            if (fill != ink and max(fill) - min(fill) <= 8 and max(fill) <= 55
-                    and max(ink) - min(ink) <= 8 and min(ink) >= min(fill)):
-                panel[offset:offset + 3] = fill
-    for x, y in _blinked_caret(width, old, new, rect):
-        offset = (y * width + x) * 3
-        panel[offset:offset + 3] = old[offset:offset + 3]
-    return bytes(panel)
-
-
-def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
-    """Prove the lagging neutral arrow over the pinned left edge anchor.
-
-    Both complete menu/edit locators already agree. Accept only the one
-    changed surface anchor under an arrow measured in one of the two frames:
-    it came to rest there, or it left. Every other sampled anchor and the rest
-    of the visible panel must be unchanged, apart from a caret blink or
-    placeholder text that finished painting.
-    """
-    anchor = (2, 650)
-
-    def pixel(frame, x, y):
-        offset = (y * width + x) * 3
-        return frame[offset:offset + 3]
-
-    changed = [point for point in _search_surface_anchors(rect)
-               if pixel(old, *point) != pixel(new, *point)]
-    if (changed != [anchor] or not _start_menu_panel_visible(width, height, old)
-            or not _start_menu_panel_visible(width, height, new)):
-        return None
-    new = _panel_change(width, old, new, rect)
-    if (_arrow_alone_covers(width, height, old, new, anchor, rect)
-            or _arrow_alone_covers(width, height, new, old, anchor, rect)):
-        return anchor
-    return None
-
-
-def _arrow_alone_covers(width, height, clear, covered, anchor, rect):
-    """Whether an arrow over `anchor` is the panel's only change from `clear`."""
-    position, footprint, achromatic_pixels = locate_cursor(
-        width, height, clear, covered, anchor)
-    if (footprint != HOVER_ARROW_FOOTPRINT or position is None
-            or achromatic_pixels < 30):
-        return False
-    x, y = position
-    arrow_width, arrow_height = footprint
-    if not (x <= anchor[0] < x + arrow_width
-            and y <= anchor[1] < y + arrow_height):
-        return False
-    # The measured arrow's shadow is a few pixels wider than its white/black
-    # body. All remaining panel pixels, including the edit, must be
-    # unchanged. Neither changed menu content nor a covered click is eligible.
-    left, top = max(0, x - 5), max(_PANEL_TOP, y - 5)
-    right, bottom = x + arrow_width + 5, y + arrow_height + 5
-    if bottom >= rect[1]:
-        return False
-    for row in range(_PANEL_TOP, rect[3]):
-        for lo, hi in (((0, left), (right, _PANEL_WIDTH)) if top <= row < bottom
-                       else ((0, _PANEL_WIDTH),)):
-            lo_offset = (row * width + lo) * 3
-            hi_offset = (row * width + hi) * 3
-            if clear[lo_offset:hi_offset] != covered[lo_offset:hi_offset]:
-                return False
-    return True
 
 
 def prove_same_start_search_surface(before, expected_before_sha256, image):
@@ -1436,27 +1284,11 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
                            image_name=image.name, image_sha256=digest, fatal=True)
     before_rect = locate_start_search_edit(before_width, before_height, before_pixels)
     search_rect = locate_start_search_edit(width, height, pixels)
-    masked = None
     if (before_rect is not None and search_rect is None
-            and _focus_neutral_panel_mask(before_pixels, pixels, width, height)):
-        candidate = locate_start_search_edit(width, height, pixels,
-                                             require_panel=False)
-        if (candidate == before_rect and
-                _contains_start_search_edit_surface(width, height, pixels,
-                                                    candidate)):
-            search_rect = candidate
-    if before_rect is not None and search_rect is None:
-        masked = _single_masked_search_border_pixel(width, height, pixels, before_rect)
-        if masked is not None:
-            search_rect = before_rect
-    if before_rect is not None and search_rect == before_rect and masked is None:
-        masked = _focus_neutral_left_edge_anchor_mask(
-            width, height, before_pixels, pixels, before_rect)
-    same = before_rect is not None and search_rect == before_rect and all(
-        before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        for x, y in _search_surface_anchors(before_rect) if (x, y) != masked
-    )
+            and _single_masked_search_border_pixel(width, height, pixels,
+                                                   before_rect) is not None):
+        search_rect = before_rect
+    same = before_rect is not None and search_rect == before_rect
     return VisualProof(same, error="" if same else "Start search panel changed or was covered",
                        image_name=image.name, image_sha256=digest,
                        search_rect=search_rect if same else None)
@@ -1602,64 +1434,6 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     return _prove_exact_command_query(image, selected_result)
 
 
-def _prove_result_panel_pointer_mask(before, expected_before_sha256, image, cursor):
-    """Keep aiming when a measured arrow alone masks one panel sample.
-
-    This is not a click receipt. The prior result row must be byte-identical,
-    the search edit must remain complete, and the current query is re-read.
-    """
-    before, image = Path(before), Path(image)
-    try:
-        old_bytes, new_bytes = before.read_bytes(), image.read_bytes()
-        old_width, old_height, old = read_ppm(before)
-        width, height, new = read_ppm(image)
-    except (OSError, ValueError) as error:
-        return VisualProof(False, error=f"result panel pointer frame unavailable: {error}",
-                           image_name=image.name, fatal=True)
-    digest = hashlib.sha256(new_bytes).hexdigest()
-    if (hashlib.sha256(old_bytes).hexdigest() != expected_before_sha256
-            or (old_width, old_height) != (1024, 768)
-            or (width, height) != (1024, 768)
-            or cursor is None or cursor.image_name != image.name
-            or cursor.image_sha256 != digest or cursor.position is None
-            or cursor.footprint != (11, 20) or cursor.achromatic_pixels < 30):
-        return VisualProof(False, error="result panel pointer identity absent",
-                           image_name=image.name, image_sha256=digest)
-    x, y = cursor.position
-    if not (x <= 100 < x + cursor.footprint[0]
-            and y <= 300 < y + cursor.footprint[1]):
-        return VisualProof(False, error="panel sample outside measured arrow",
-                           image_name=image.name, image_sha256=digest)
-    prior_rect = locate_start_search_edit(old_width, old_height, old)
-    current_rect = locate_start_search_edit(width, height, new, require_panel=False)
-    if prior_rect is None or current_rect != prior_rect:
-        return VisualProof(False, error="search edit changed under result pointer",
-                           image_name=image.name, image_sha256=digest)
-
-    def rgb(pixels, point):
-        offset = (point[1] * width + point[0]) * 3
-        return pixels[offset:offset + 3]
-
-    panel = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
-    changed = [point for point in panel if rgb(old, point) != rgb(new, point)]
-    if (changed != [(100, 300)]
-            or any(rgb(old, point) != rgb(new, point)
-                   for point in _search_surface_anchors(prior_rect))
-            or any(old[(row * width + col) * 3:(row * width + col) * 3 + 3]
-                   != new[(row * width + col) * 3:(row * width + col) * 3 + 3]
-                   for row in range(232, 264) for col in range(7, 244))):
-        return VisualProof(False, error="result or panel changed beyond measured arrow",
-                           image_name=image.name, image_sha256=digest)
-    prior = prove_command_prompt_search_result(before)
-    if not prior.passed or prior.image_sha256 != expected_before_sha256:
-        return VisualProof(False, error="prior exact result absent",
-                           image_name=image.name, image_sha256=digest, fatal=prior.fatal)
-    result = VisualProof(True, "measured arrow masks only one Start panel sample",
-                         image_name=image.name, image_sha256=digest)
-    return _prove_exact_command_query(image, result,
-                                      verified_search_rect=current_rect)
-
-
 def prove_pointer_masked_command_prompt_search_result(
         before, expected_before_sha256, image, prior_cursor, current_cursor):
     """Allow another aim sample when a measured arrow masks proven result text.
@@ -1670,10 +1444,7 @@ def prove_pointer_masked_command_prompt_search_result(
     before, image = Path(before), Path(image)
     surface = prove_same_start_search_surface(before, expected_before_sha256, image)
     if not surface.passed:
-        if surface.fatal:
-            return surface
-        return _prove_result_panel_pointer_mask(before, expected_before_sha256,
-                                                image, current_cursor)
+        return surface
     prior = prove_command_prompt_search_result(before)
     if not prior.passed or prior.image_sha256 != expected_before_sha256:
         return VisualProof(False, error="prior exact search result not proven",

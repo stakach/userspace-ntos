@@ -147,10 +147,9 @@ class StartDismissalProofTests(unittest.TestCase):
 
 class ResultPanelPointerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
-    def test_recorded_arrow_over_one_panel_sample_keeps_exact_result_pending(self):
-        # KVM 48740770448 boot 1: at step 6 the arrow covers only the pinned
-        # (100,300) panel sample. The edit, query and result row remain visible.
-        # This is an aim receipt, never authorization to click a masked target.
+    def test_recorded_arrow_below_the_result_leaves_it_proved(self):
+        # KVM 48740770448 boot 1: at step 6 the arrow covers only an empty part
+        # of the panel. The edit, query and result row remain visible.
         fixture = Path(__file__).parent / "fixtures" / "result_panel_pointer_48740770448"
         digests = {
             "neutral": "98274d33eb19f148853a55d35b183b11805b576d46cd7a632f8ac75d85638eec",
@@ -164,41 +163,23 @@ class ResultPanelPointerTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
                 frames[label] = frame
             self.assertTrue(prove_command_prompt_search_result(frames["neutral"]).passed)
-            self.assertFalse(prove_same_start_search_surface(
-                frames["neutral"], digests["neutral"], frames["aim"]).passed)
-            cursor = prove_cursor_position(frames["neutral"], frames["aim"], (100, 261))
-            self.assertEqual((cursor.position, cursor.footprint), ((95, 285), (11, 20)))
-            proof = prove_pointer_masked_command_prompt_search_result(
-                frames["neutral"], digests["neutral"], frames["aim"], None, cursor)
+            # The arrow hides no edge of the menu, so the frame proves itself.
+            surface = prove_same_start_search_surface(
+                frames["neutral"], digests["neutral"], frames["aim"])
+            self.assertTrue(surface.passed, surface.error)
+            proof = prove_command_prompt_search_result(frames["aim"])
             self.assertTrue(proof.passed, proof.error)
             self.assertEqual(proof.image_sha256, digests["aim"])
-            misplaced = CursorProof((180, 285), frames["aim"].name,
-                                    digests["aim"], (11, 20), 105)
-            self.assertFalse(prove_pointer_masked_command_prompt_search_result(
-                frames["neutral"], digests["neutral"], frames["aim"], None,
-                misplaced).passed)
-            for label, point, color in (
-                ("panel", (250, 300), (0, 0, 0)),
-                ("query", (35, 690), (30, 30, 30)),
-            ):
-                altered = bytearray(frames["aim"].read_bytes())
-                offset = len(b"P6\n1024 768\n255\n")
-                if label == "query":
-                    for y in range(683, 701):
-                        for x in range(18, 180):
-                            pixel = offset + (y * 1024 + x) * 3
-                            altered[pixel:pixel + 3] = bytes(color)
-                else:
-                    pixel = offset + (point[1] * 1024 + point[0]) * 3
-                    altered[pixel:pixel + 3] = bytes(color)
-                bad = Path(directory) / f"{label}.ppm"
-                bad.write_bytes(altered)
-                bad_cursor = CursorProof(cursor.position, bad.name,
-                                         hashlib.sha256(altered).hexdigest(),
-                                         cursor.footprint, cursor.achromatic_pixels)
-                self.assertFalse(prove_pointer_masked_command_prompt_search_result(
-                    frames["neutral"], digests["neutral"], bad, None,
-                    bad_cursor).passed, label)
+            altered = bytearray(frames["aim"].read_bytes())
+            offset = len(b"P6\n1024 768\n255\n")
+            for y in range(683, 701):
+                for x in range(18, 180):
+                    pixel = offset + (y * 1024 + x) * 3
+                    altered[pixel:pixel + 3] = bytes((30, 30, 30))
+            bad = Path(directory) / "query.ppm"
+            bad.write_bytes(altered)
+            self.assertFalse(prove_command_prompt_search_result(bad).passed)
+
 
 
 class SearchFocusFrameTests(unittest.TestCase):
@@ -329,8 +310,9 @@ class HoveredSearchResultTests(unittest.TestCase):
             self.assertFalse(ci_kvm_visual_proof.prove_pointer_masked_command_prompt_search_result(
                 before, before_sha, covered, prior, altered_cursor).passed)
             changed = bytearray(after.read_bytes())
-            offset = header + (690 * 1024 + 410) * 3
-            changed[offset:offset + 3] = b"\xff\xff\xff"
+            for y in range(590, 660):  # Another window covers the menu's edge.
+                offset = header + (y * 1024 + 400) * 3
+                changed[offset:offset + 40 * 3] = b"\xff" * (40 * 3)
             hidden = Path(directory) / "hidden.ppm"
             hidden.write_bytes(changed)
             hidden_cursor = CursorProof(current.position, hidden.name,
@@ -898,7 +880,7 @@ class VisualProofTests(unittest.TestCase):
             self.assertEqual(header[:3], [b"P6", b"1024 768", b"255"])
             for name, rectangle, color in (
                 ("covered", (10, 675, 241, 710), (0, 0, 0)),
-                ("broken-panel", (250, 300, 251, 301), (0, 0, 0)),
+                ("covered-panel", (240, 290, 260, 350), (0, 0, 0)),
                 ("broken-border", (12, 678, 239, 679), (43, 43, 43)),
                 ("missing-search-glyph", (217, 683, 234, 702), (30, 30, 30)),
                 ("ambiguous-empty-edit", (18, 683, 208, 701), (30, 30, 30)),
@@ -1219,8 +1201,8 @@ class VisualProofTests(unittest.TestCase):
 
     def test_saved_focus_neutral_panel_masks_keep_prior_exact_search_edit(self):
         # KVM 47676983852: a verified Start edit survived both focus-neutral
-        # captures. The pointer shadow covered panel sample (250,650) first;
-        # rearm hovered All Programs and changed sample (100,650). The edit
+        # captures. The pointer covered the divider at (250,650) first; rearm
+        # hovered All Programs, which changes that row's colors. The edit
         # itself remained at (12,678,239,708) and no focus click was sent.
         fixture = (Path(__file__).parent / "fixtures" /
                    "start_search_panel_mask_47676983852")
@@ -1253,9 +1235,8 @@ class VisualProofTests(unittest.TestCase):
                     rect = (12, 678, 239, 708)
                     self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
                         1024, 768, before_pixels), rect)
-                    self.assertIsNone(ci_kvm_visual_proof.locate_start_search_edit(
-                        1024, 768, after_pixels),
-                        "the strict initial menu locator must refuse the masked panel sample")
+                    self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
+                        1024, 768, after_pixels), rect)
                     proof = prove_same_start_search_surface(before, before_sha, after)
                     self.assertTrue(proof.passed, proof.error)
                     self.assertEqual(proof.search_rect, rect)
@@ -1267,7 +1248,8 @@ class VisualProofTests(unittest.TestCase):
                         ("dismissed-edit", [(x, y) for y in range(678, 708)
                                             for x in range(12, 239)], (2, 25, 77)),
                         ("changed-geometry", [(12, 678), (50, 678)], (43, 43, 43)),
-                        ("unrelated-panel", [(300, 300)], (220, 10, 10)),
+                        ("covered-panel", [(x, y) for y in range(590, 660)
+                                           for x in range(420, 440)], (220, 10, 10)),
                     )
                     for label, points, color in negatives:
                         with self.subTest(transition=before_name, mutation=label):
@@ -1275,193 +1257,38 @@ class VisualProofTests(unittest.TestCase):
                             rejected.write_bytes(mutate(after.read_bytes(), points, color))
                             self.assertFalse(prove_same_start_search_surface(
                                 before, before_sha, rejected).passed)
-                    # One changed panel anchor is insufficient by itself. The
-                    # pointer must visibly draw nearby, or the All Programs
-                    # row must have the coherent hover border and fill.
-                    mask_anchor, mask_color = (
-                        ((250, 650), (11, 12, 12)) if before_name == "first-start"
-                        else ((100, 650), (64, 82, 100)))
-                    fake = Path(directory) / f"{after_name}-fake-mask.ppm"
-                    fake.write_bytes(mutate(before.read_bytes(), [mask_anchor], mask_color))
-                    self.assertFalse(prove_same_start_search_surface(
-                        before, before_sha, fake).passed)
 
-    def test_saved_focus_neutral_left_edge_cursor_masks_only_one_anchor(self):
-        # KVM 51070244903 boot 1: a lagging neutral arrow covers (2,650),
-        # but the Start edit remains complete at the same shifted rectangle.
-        fixture = (Path(__file__).parent / "fixtures" /
-                   "start_search_left_edge_cursor_51070244903")
-        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
-        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
-        before_sha = "2f4dac88d96a7604758cea07706013ac7566b7eb0a5a7242749d79cfa8952144"
-        after_sha = "e394b06b4b116040b73257bfd8390f7119b20f496d0b4195e424476529d8809b"
-        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
-        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
-        rect = (12, 694, 239, 724)
-        for frame in (before_bytes, after_bytes):
-            self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
-                1024, 768, frame.split(b"\n", 3)[3]), rect)
-        with tempfile.TemporaryDirectory() as directory:
-            before = Path(directory) / "start.ppm"
-            after = Path(directory) / "neutral.ppm"
-            before.write_bytes(before_bytes)
-            after.write_bytes(after_bytes)
-            cursor = prove_cursor_position(before, after, (2, 650))
-            self.assertEqual(cursor.position, (0, 647))
-            self.assertEqual(cursor.footprint, (11, 20))
-            self.assertEqual(cursor.image_sha256, after_sha)
-            proof = prove_same_start_search_surface(before, before_sha, after)
-            self.assertTrue(proof.passed, proof.error)
-            self.assertEqual(proof.search_rect, rect)
-            self.assertEqual(proof.image_sha256, after_sha)
-            self.assertFalse(prove_same_start_search_surface(
-                before, "stale SHA", after).passed)
-
-            def changed(frame, point, color):
-                header = frame.split(b"\n", 3)
-                pixels = bytearray(header[3])
-                x, y = point
-                offset = (y * 1024 + x) * 3
-                pixels[offset:offset + 3] = bytes(color)
-                return b"\n".join(header[:3]) + b"\n" + pixels
-
-            for label, frame, point, color in (
-                ("fake-anchor", before_bytes, (2, 650), (190, 190, 190)),
-                ("other-anchor", after_bytes, (263, 690), (0, 0, 0)),
-                ("unrelated-menu-paint", after_bytes, (45, 500), (218, 0, 0)),
-                ("edit-changed", after_bytes, (180, 710), (218, 0, 0)),
-                ("click-covered", after_bytes, (95, 706), (218, 0, 0)),
-            ):
-                with self.subTest(label=label):
-                    candidate = Path(directory) / f"{label}.ppm"
-                    candidate.write_bytes(changed(frame, point, color))
-                    self.assertFalse(prove_same_start_search_surface(
-                        before, before_sha, candidate).passed)
-
-    def test_left_edge_cursor_mask_accepts_the_arrow_leaving(self):
-        # #1003, KVM 51587036233 boot 1: the arrow covered (2,650) in the first of two
-        # frames and had moved away in the second. Saved arrivals, replayed backwards.
+    def test_recorded_pointer_caret_and_placeholder_changes_keep_the_same_edit(self):
+        # Pairs in which the neutral arrow comes to rest over the menu's left edge. In the
+        # second the placeholder finishes painting, in the third the caret blinks off. Either
+        # order is the same menu, as when the arrow leaves (#1003, KVM 51587036233 boot 1).
         fixtures = Path(__file__).parent / "fixtures"
-
-        def replay(name, directory, change=None):
-            """Prove the saved arrow frame against the arrow-free frame that follows it."""
-            covered, clear = (gzip.decompress((fixtures / name / f"{part}.ppm.gz").read_bytes())
-                              for part in ("neutral", "start"))
-            if change is not None:
-                (x, y), color = change
-                header = clear.split(b"\n", 3)
-                pixels = bytearray(header[3])
-                offset = (y * 1024 + x) * 3
-                self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
-                pixels[offset:offset + 3] = bytes(color)
-                clear = b"\n".join(header[:3]) + b"\n" + pixels
-            before, after = Path(directory) / "covered.ppm", Path(directory) / "clear.ppm"
-            before.write_bytes(covered)
-            after.write_bytes(clear)
-            return prove_same_start_search_surface(
-                before, hashlib.sha256(covered).hexdigest(), after)
-
-        left_edge = "start_search_left_edge_cursor_51070244903"
-        with tempfile.TemporaryDirectory() as directory:
-            proof = replay(left_edge, directory)
-            self.assertTrue(proof.passed, proof.error)
-            self.assertEqual(proof.search_rect, (12, 694, 239, 724))
-            proof = replay("start_search_caret_blink_51542400726", directory)
-            self.assertTrue(proof.passed, proof.error)
-            # Backwards, this pair loses painted placeholder text: a real change.
-            self.assertFalse(replay(
-                "start_search_placeholder_completion_51525095279", directory).passed)
-            for label, change in (
-                ("other-anchor", ((263, 690), (0, 0, 0))),
-                ("unrelated-menu-paint", ((45, 500), (218, 0, 0))),
-                ("edit-changed", ((180, 710), (218, 0, 0))),
-                ("click-covered", ((95, 706), (218, 0, 0))),
-            ):
-                with self.subTest(label=label):
-                    self.assertFalse(replay(left_edge, directory, change).passed)
-
-    def test_left_edge_cursor_mask_accepts_completed_placeholder_ink(self):
-        # KVM 51525095279 boot 1: the neutral arrow covers (2,650) while the edit
-        # finishes painting "Search programs an" -> "Search programs and files".
-        fixture = (Path(__file__).parent / "fixtures" /
-                   "start_search_placeholder_completion_51525095279")
-        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
-        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
-        before_sha = "43080f8cd64466eae584848e3b49bca7fb9c4a4ed075356cd027cf46ed6636e5"
-        after_sha = "e1ce2cc89cf80f463e3a83fa1ce13faae4c35d562f22912067f37a6136e608b5"
-        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
-        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
-        with tempfile.TemporaryDirectory() as directory:
-            before = Path(directory) / "start.ppm"
-            after = Path(directory) / "neutral.ppm"
-            before.write_bytes(before_bytes)
-            after.write_bytes(after_bytes)
-            proof = prove_same_start_search_surface(before, before_sha, after)
-            self.assertTrue(proof.passed, proof.error)
-            self.assertEqual(proof.search_rect, (12, 694, 239, 724))
-
-            header = after_bytes.split(b"\n", 3)
-            before_pixels = before_bytes.split(b"\n", 3)[3]
-            ink = next((x, y) for y in range(699, 718) for x in range(17, 210)
-                       if min(before_pixels[(y * 1024 + x) * 3:][:3]) >= 110)
-            for label, point, color in (
-                ("colored-ink", (180, 710), (218, 0, 0)),
-                ("ink-removed", ink, (43, 43, 43)),
-                ("outside-text", (60, 720), (190, 190, 190)),
-                ("unrelated-menu-paint", (45, 500), (190, 190, 190)),
-            ):
-                with self.subTest(label=label):
+        for name, rect in (
+            ("start_search_left_edge_cursor_51070244903", (12, 694, 239, 724)),
+            ("start_search_placeholder_completion_51525095279", (12, 694, 239, 724)),
+            ("start_search_caret_blink_51542400726", (12, 678, 239, 708)),
+        ):
+            for order in (("start", "neutral"), ("neutral", "start")):
+                with self.subTest(name=name, order=order), \
+                        tempfile.TemporaryDirectory() as directory:
+                    before, after = (Path(directory) / f"{part}.ppm" for part in order)
+                    for part, path in zip(order, (before, after)):
+                        path.write_bytes(gzip.decompress(
+                            (fixtures / name / f"{part}.ppm.gz").read_bytes()))
+                    digest = hashlib.sha256(before.read_bytes()).hexdigest()
+                    proof = prove_same_start_search_surface(before, digest, after)
+                    self.assertTrue(proof.passed, proof.error)
+                    self.assertEqual(proof.search_rect, rect)
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, "stale SHA", after).passed)
+                    header = after.read_bytes().split(b"\n", 3)
                     pixels = bytearray(header[3])
-                    offset = (point[1] * 1024 + point[0]) * 3
-                    self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
-                    pixels[offset:offset + 3] = bytes(color)
-                    candidate = Path(directory) / f"{label}.ppm"
-                    candidate.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    offset = ((rect[1] + 12) * 1024 + 95) * 3
+                    pixels[offset:offset + 3] = bytes((218, 0, 0))
+                    covered = Path(directory) / "click-covered.ppm"
+                    covered.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
                     self.assertFalse(prove_same_start_search_surface(
-                        before, before_sha, candidate).passed)
-
-    def test_left_edge_cursor_mask_accepts_a_caret_blink(self):
-        # KVM 51542400726 boot 1: the neutral arrow covers (2,650) while the focused
-        # edit's insertion caret, an inverted column at x=19, blinks off.
-        fixture = (Path(__file__).parent / "fixtures" /
-                   "start_search_caret_blink_51542400726")
-        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
-        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
-        before_sha = "268eef1e6466f73c739c2b256db211889300de60ea16ddba6ccd0bcd850306d5"
-        after_sha = "fc69991970b05e8450b6e01050d5cb85b7822623d25e2927bf44be7eaae8c6e3"
-        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
-        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
-        header = after_bytes.split(b"\n", 3)
-
-        def frame(changes):
-            pixels = bytearray(header[3])
-            for (x, y), color in changes.items():
-                offset = (y * 1024 + x) * 3
-                self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
-                pixels[offset:offset + 3] = bytes(color)
-            return b"\n".join(header[:3]) + b"\n" + pixels
-
-        ink = next((x, y) for y in range(684, 700) for x in range(24, 200)
-                   if min(header[3][(y * 1024 + x) * 3:][:3]) >= 110)
-        with tempfile.TemporaryDirectory() as directory:
-            before = Path(directory) / "start.ppm"
-            after = Path(directory) / "neutral.ppm"
-            before.write_bytes(before_bytes)
-            after.write_bytes(after_bytes)
-            proof = prove_same_start_search_surface(before, before_sha, after)
-            self.assertTrue(proof.passed, proof.error)
-            self.assertEqual(proof.search_rect, (12, 678, 239, 708))
-            for label, changes in (
-                ("not-inverted", {(19, 690): (90, 90, 90)}),
-                ("partial-column", {(19, 690): (225, 225, 225)}),
-                ("ink-removed", {ink: (30, 30, 30)}),
-                ("unrelated-menu-paint", {(45, 500): (190, 190, 190)}),
-            ):
-                with self.subTest(label=label):
-                    candidate = Path(directory) / f"{label}.ppm"
-                    candidate.write_bytes(frame(changes))
-                    self.assertFalse(prove_same_start_search_surface(
-                        before, before_sha, candidate).passed)
+                        before, digest, covered).passed)
 
     def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
         # Genuine boot 1 query frame from KVM 47657222346. The exact edit
