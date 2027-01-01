@@ -8,7 +8,7 @@ use super::*;
 use crate::hosted_pnp_context::HostedPnpContextOwner;
 use nt_status::NtStatus;
 
-/// The RAM Untyped that lies below 4 GiB, if the machine had one to give.
+/// The RAM Untyped below 4 GiB that is kept for devices, if the machine had one to give.
 static LOW_RAM_UNTYPED: AtomicU64 = AtomicU64::new(0);
 
 const LOW_MEMORY_END: u64 = 1 << 32;
@@ -16,16 +16,22 @@ const LOW_MEMORY_END: u64 = 1 << 32;
 const WINDOW_BLOCK_BITS: u32 = 21;
 const _: () = assert!(HOSTED_PCI_DMA_WINDOW_LEN <= 1 << WINDOW_BLOCK_BITS);
 
-/// Whether this entry of the boot information is the low RAM Untyped.
-pub(super) fn record_low_ram(cap: u64, paddr: u64, size_bits: u32) -> bool {
-    let low = cap != CAP_INIT_UNTYPED
-        && size_bits >= WINDOW_BLOCK_BITS
-        && size_bits < 32
-        && paddr.checked_add(1 << size_bits).is_some_and(|end| end <= LOW_MEMORY_END);
-    if low {
-        LOW_RAM_UNTYPED.store(cap, Ordering::Relaxed);
-    }
-    low
+/// Room for 16 windows, which is more than a machine has such devices.
+const ENOUGH_BITS: u32 = WINDOW_BLOCK_BITS + 4;
+
+/// Choose the RAM Untyped for these windows among `(capability, address, size in bits)`: the
+/// smallest with room for enough of them, or else the largest.
+pub(super) fn choose_low_ram(blocks: impl Iterator<Item = (u64, u64, u32)>) -> Option<u64> {
+    let (cap, _) = blocks
+        .filter(|&(cap, paddr, size_bits)| {
+            cap != CAP_INIT_UNTYPED
+                && (WINDOW_BLOCK_BITS..32).contains(&size_bits)
+                && paddr.checked_add(1 << size_bits).is_some_and(|end| end <= LOW_MEMORY_END)
+        })
+        .map(|(cap, _, size_bits)| (cap, size_bits))
+        .min_by_key(|&(_, size_bits)| (size_bits < ENOUGH_BITS, size_bits.abs_diff(ENOUGH_BITS)))?;
+    LOW_RAM_UNTYPED.store(cap, Ordering::Relaxed);
+    Some(cap)
 }
 
 /// The first frame of `pages` new ones, which `owner` keeps, and the address of the window that
