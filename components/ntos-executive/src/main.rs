@@ -14361,6 +14361,11 @@ pub(crate) fn root_untyped_free_bytes() -> u64 {
     RAM_BLOCKS.free_bytes()
 }
 
+/// The most that one retype can still get.
+pub(crate) fn root_largest_untyped_free_bytes() -> u64 {
+    RAM_BLOCKS.largest_free_bytes()
+}
+
 /// Map one contiguous root heap span, or nothing. This path uses only cap/syscall/static
 /// bookkeeping, so the allocator can invoke it while holding its own lock when the durable arena
 /// needs more pages. A refusal (no cap run, no Untyped memory, a failed map) returns every slot

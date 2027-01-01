@@ -48,9 +48,11 @@ pub fn commit_floor(current_frames: u64, requested_bytes: usize, reserved_frames
 /// refused allocation can stop the system too, for example one that a registry write needs.
 const KERNEL_OBJECT_BYTES: u64 = 1 << 20;
 
-/// How much of the free Untyped memory the heap may take.
-pub fn backing_for_heap(untyped_free: u64) -> usize {
-    usize::try_from(untyped_free.saturating_sub(KERNEL_OBJECT_BYTES)).unwrap_or(usize::MAX)
+/// How much of the free Untyped memory one growth may take. Its frames are made in batches, and
+/// each has to fit in one block: what is scattered over other blocks does not count.
+pub fn backing_for_heap(untyped_free: u64, largest_block_free: u64) -> usize {
+    let available = untyped_free.saturating_sub(KERNEL_OBJECT_BYTES).min(largest_block_free);
+    usize::try_from(available).unwrap_or(usize::MAX)
 }
 
 /// The committed frames to grow to: the whole step, or else the `floor`, whichever `backing`

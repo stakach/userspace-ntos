@@ -638,7 +638,8 @@ fn root_commit_floor(current_frames: u64, requested_end: usize) -> Option<u64> {
 
 /// Bytes of Untyped memory that the root heap may still take.
 pub(crate) fn root_heap_backing() -> usize {
-    headroom::backing_for_heap(crate::root_untyped_free_bytes())
+    headroom::backing_for_heap(
+        crate::root_untyped_free_bytes(), crate::root_largest_untyped_free_bytes())
 }
 
 /// Where the root heap's commitment goes from `current_frames` when its step is `step`, or

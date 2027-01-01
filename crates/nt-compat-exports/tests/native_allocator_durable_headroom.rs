@@ -138,13 +138,15 @@ fn hive_checkpoint_admission_reads_obtainable_headroom() {
 fn a_growth_that_does_not_fit_is_refused_before_it_takes_anything() {
     use allocator_headroom::{backing_for_heap, commit_target_within};
     let mib = 1usize << 20;
-    let left = backing_for_heap((14 * mib) as u64);
+    let left = backing_for_heap((14 * mib) as u64, (14 * mib) as u64);
     assert!(left < 14 * mib, "page tables and replies still need some");
     assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 8 * mib), None);
     assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 9 * mib), Some(29_220));
     assert_eq!(commit_target_within(27_136, 29_696, Some(29_220), 10 * mib), Some(29_696));
     assert_eq!(commit_target_within(27_136, 29_696, None, 9 * mib), None);
-    assert_eq!(backing_for_heap(0), 0);
+    assert_eq!(backing_for_heap(0, 0), 0);
+    // With several blocks, the pieces left in each do not add up to one batch.
+    assert_eq!(backing_for_heap((14 * mib) as u64, mib as u64 / 2), mib / 2);
 }
 
 /// KVM run 53083150327: a registry write needed 494 more frames with 4,333,568 bytes left.
@@ -156,7 +158,7 @@ fn a_growth_that_fits_is_granted_when_memory_is_short() {
     let current = (committed / PAGE) as u64;
     let floor = commit_floor(current, requested_end, 64_512);
     assert_eq!(floor, Some(current + 494));
-    assert_eq!(commit_target_within(current, current + 512, floor, backing_for_heap(4_333_568)),
+    assert_eq!(commit_target_within(current, current + 512, floor, backing_for_heap(4_333_568, 4_333_568)),
         Some(current + 512));
 }
 
@@ -168,8 +170,7 @@ fn a_growth_and_its_headroom_use_the_same_limit() {
     let grow = &grow[..grow.find("\n}\n").unwrap()];
     assert!(grow.find("root_commit_within_backing(").unwrap() < grow.find("map_own_heap_frames(").unwrap());
     assert_eq!(grow.matches("map_own_heap_frames(").count(), 1, "one try: a second takes more");
-    let limit = "backing_for_heap(crate::root_untyped_free_bytes())";
-    assert_eq!(ALLOCATOR.matches(limit).count(), 1);
+    assert_eq!(ALLOCATOR.matches("backing_for_heap(").count(), 1);
     let decide = &ALLOCATOR[ALLOCATOR.find("fn root_commit_within_backing(").unwrap()..];
     assert!(decide[..decide.find("\n}\n").unwrap()].contains("floor, root_heap_backing())"));
     assert!(ALLOCATOR.contains("backing_free: if root { root_heap_backing() } else { 0 }"));
