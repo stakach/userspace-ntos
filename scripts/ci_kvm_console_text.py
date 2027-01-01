@@ -18,6 +18,9 @@ UNKNOWN = "\N{REPLACEMENT CHARACTER}"
 # edge above it too, but not to the second level.
 _BRIGHT = 128
 _SURELY_BRIGHT = 165
+# The text is white and each glyph has a pixel that shows it, even the thin "|". Where glass
+# shows bright wallpaper, its blue shine passes the levels above, but has no such pixel.
+_WHITE = 140
 # The underscore is a thin gray line. It is told by its step from the row above.
 _UNDERSCORE_ROW = 15
 _UNDERSCORE_STEP = 40
@@ -76,8 +79,17 @@ def read_cells(width, pixels, left, top, columns, rows):
                        - pixels[((line - 1) * width + x + dx) * 3 + 1] >= _UNDERSCORE_STEP
                        for dx in range(CELL_WIDTH))
 
+        def white(column):
+            x = left + column * CELL_WIDTH
+            return any(min(pixels[offset:offset + 3]) >= _WHITE
+                       for y in range(line - _UNDERSCORE_ROW, line + 1)
+                       for offset in range((y * width + x) * 3,
+                                           (y * width + x + CELL_WIDTH) * 3, 3))
+
         text = ""
         for column, (bright, surely) in enumerate(cells):
+            if bright and not white(column):
+                bright = surely = 0
             if surely & _CURSOR == _CURSOR:
                 bright, surely = bright & ~_CURSOR, surely & ~_CURSOR
             character = _character(bright, surely)

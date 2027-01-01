@@ -67,6 +67,11 @@ class ConsoleTextTests(unittest.TestCase):
             "tasklist.exe                  1248           1      4,464 K",
             "", r"C:\Users\User>"])
 
+    def test_the_shine_of_the_wallpaper_is_no_text(self):
+        # KVM 53136202717: bright wallpaper behind the lower right corner of the window.
+        text, = visual._console_texts(self.image("console_glass_53136202717/corner.ppm.gz"))
+        self.assertTrue(text.endswith("\n\nC:\\Users\\User>md basicproof\n"), text)
+
     def test_a_covered_character_is_unknown(self):
         (left, top), = visual._console_text_origins(*visual.read_ppm(self.image(DIRECTORY)))
         # Something bright in the middle of the first line's "L".

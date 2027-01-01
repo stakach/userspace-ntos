@@ -743,7 +743,7 @@ def prove_ver_input(image):
 def prove_basicproof_create_input(image):
     """Verify the exact foreground line before sending its Return key."""
     exact = _prove_exact_console(
-        image, lambda text: CREATE_COMMAND.fullmatch(text.splitlines()[-1]) is not None)
+        image, lambda text: CREATE_COMMAND.fullmatch(text.rstrip().splitlines()[-1]) is not None)
     if exact is not None:
         return exact
     result = _prove_image(image,
