@@ -43,6 +43,7 @@ FAULT_RECORDS = (
     ("driver callback lost", re.compile(rb"\[provider-callback-busy\] [^\r\n]*")),
     ("kernel job lost", re.compile(rb"\[kernel-job-stop\] [^\r\n]*")),
     ("pool free refused", re.compile(rb"\[pool-free-refused\] [^\r\n]*")),
+    ("kernel heap exhausted", re.compile(rb"\[alloc-oom\] [^\r\n]*")),
     ("unwind information missing", re.compile(rb"\[seh-unwind-gap\] [^\r\n]*")),
     ("main spawn quarantine", re.compile(rb"^\[sec-image-main\] fatal [^\r\n]*", re.M)),
     ("primary publication refusal", re.compile(rb"^\[sec-init\] primary publication refused stage=[^\r\n]*", re.M)),

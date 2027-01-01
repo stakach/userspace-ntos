@@ -21,6 +21,11 @@ impl Block {
         }
     }
 
+    fn free_bytes(&self) -> u64 {
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        bytes.saturating_sub(self.mark.load(Ordering::Relaxed))
+    }
+
     fn after(&self, object_bytes: u64, count: u64) -> Option<u64> {
         let mark = self.mark.load(Ordering::Relaxed);
         after_retype(mark, self.bytes.load(Ordering::Relaxed), object_bytes, count)
@@ -104,13 +109,15 @@ impl<const N: usize> RamBlocks<N> {
         if self.total_bytes() == 0 {
             return 0;
         }
-        self.blocks()
-            .iter()
-            .map(|block| {
-                let bytes = block.bytes.load(Ordering::Relaxed);
-                bytes.saturating_sub(block.mark.load(Ordering::Relaxed))
-            })
-            .sum()
+        self.blocks().iter().map(Block::free_bytes).sum()
+    }
+
+    /// The most that one request can still get: it is never divided between two blocks.
+    pub fn largest_free_bytes(&self) -> u64 {
+        if self.total_bytes() == 0 {
+            return 0;
+        }
+        self.blocks().iter().map(Block::free_bytes).max().unwrap_or(0)
     }
 }
 
@@ -148,6 +155,15 @@ mod tests {
         }
         assert_eq!(blocks.free_bytes(), 0);
         assert_eq!(blocks.block_for(PAGE, 1), FIRST, "its refusal is the answer");
+    }
+
+    #[test]
+    fn a_request_gets_no_more_than_one_block_has() {
+        let blocks = blocks();
+        assert_eq!(blocks.largest_free_bytes(), 8 * PAGE);
+        assert!(blocks.made(54, PAGE, 7));
+        assert_eq!((blocks.largest_free_bytes(), blocks.free_bytes()), (2 * PAGE, 5 * PAGE));
+        assert_eq!(RamBlocks::<1>::new(FIRST).largest_free_bytes(), 0);
     }
 
     #[test]

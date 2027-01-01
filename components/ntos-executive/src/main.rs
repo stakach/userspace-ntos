@@ -14361,10 +14361,15 @@ pub(crate) fn root_untyped_free_bytes() -> u64 {
     RAM_BLOCKS.free_bytes()
 }
 
+/// The most that one retype can still get.
+pub(crate) fn root_largest_untyped_free_bytes() -> u64 {
+    RAM_BLOCKS.largest_free_bytes()
+}
+
 /// Map one contiguous root heap span, or nothing. This path uses only cap/syscall/static
 /// bookkeeping, so the allocator can invoke it while holding its own lock when the durable arena
-/// needs more pages. A refusal (no cap run, no Untyped memory, a failed map) returns every frame
-/// and slot it took and reports `false`: the allocation that needed the pages fails, the heap
+/// needs more pages. A refusal (no cap run, no Untyped memory, a failed map) returns every slot
+/// it took and reports `false`: the allocation that needed the pages fails, the heap
 /// keeps its published extent, and the executive keeps running.
 unsafe fn map_own_heap_frames(first: u64, count: u64) -> bool {
     let Some(frame_base) = try_alloc_slot_run(count) else {
@@ -14440,7 +14445,7 @@ unsafe fn map_own_heap_frames(first: u64, count: u64) -> bool {
         return true;
     }
     // Deleting a frame cap unmaps it. The slots were never pinned, so each returns to the
-    // recycler, with its Untyped bytes for the ones that were retyped.
+    // recycler. The Untyped bytes of the frames are lost.
     for slot in frame_base..frame_base + count {
         if slot < frame_base + retyped {
             let _ = cnode_delete_recycle_r(slot);
@@ -14476,16 +14481,21 @@ pub(crate) unsafe fn grow_own_heap(requested_end: usize) -> bool {
     if target == current {
         return true;
     }
-    let target = if map_own_heap_frames(current, target - current) {
-        target
-    } else {
-        // The 2 MiB step is a batching convenience. When it cannot be backed, the pages this
-        // allocation needs may still be.
-        match allocator::root_commit_floor(current, requested_end) {
-            Some(floor) if floor < target && map_own_heap_frames(current, floor - current) => floor,
-            _ => return false,
+    // The 2 MiB step is a batching convenience. When it cannot be backed, the pages this
+    // allocation needs may still be.
+    let Some(target) = allocator::root_commit_within_backing(current, target, requested_end) else {
+        if heap_commit_refusal_reportable() {
+            print_str(b"[paging] executive heap growth refused frames=");
+            print_u64(target - current);
+            print_str(b" untyped-free=");
+            print_u64(root_untyped_free_bytes());
+            print_str(b"\n");
         }
+        return false;
     };
+    if !map_own_heap_frames(current, target - current) {
+        return false;
+    }
     allocator::publish_root_heap_commit(target);
     print_str(b"[heap] executive durable committed frames=");
     print_u64(target);
