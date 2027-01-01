@@ -35,7 +35,7 @@ class FileBasicConsoleGeometryTests(unittest.TestCase):
             proof = visual.prove_basicproof_create_input(image)
             self.assertTrue(proof.passed, proof.error)
             self.assertEqual(proof.image_sha256, MOVED_SHA)
-            self.assertIn("create input crop: C:\\Users\\User>md basicproof", proof.ocr_text)
+            self.assertIn("\nC:\\Users\\User>md basicproof\n", proof.ocr_text)
 
     def test_all_six_filebasic_regions_follow_title_and_stay_inside_console(self):
         with tempfile.TemporaryDirectory() as directory:

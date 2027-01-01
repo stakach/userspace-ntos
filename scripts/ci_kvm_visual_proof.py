@@ -11,9 +11,11 @@ import subprocess
 
 try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
+    from .ci_kvm_console_text import CELL_WIDTH, read_cells
     from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
+    from ci_kvm_console_text import CELL_WIDTH, read_cells
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 
 
@@ -478,10 +480,11 @@ _CONSOLE_SIZE = (670, 440)
 _CONSOLE_TEXT_WIDTH = 640
 _CONSOLE_SEAM_WIDTH = 540  # Without the caption buttons, which can reach down to the text.
 _CONSOLE_TEXT_ORIGIN = (8, 28)
+_CONSOLE_CELLS = (80, 25)
 
 
-def _console_windows(width, height, pixels):
-    """Find each console by the seam between its title bar and its text area.
+def _console_text_origins(width, height, pixels):
+    """Find where each console's text begins, by the seam between title bar and text area.
 
     The text area is black and the title bar above it dark gray. Seen through glass both are
     lighter by what lies behind them, and the step between them stays.
@@ -493,7 +496,7 @@ def _console_windows(width, height, pixels):
             zip(pixels[offset:offset + 3],
                 pixels[offset + width * 3:offset + width * 3 + 3])))
 
-    windows = []
+    origins = []
     stride = 16
     for y in range(height - 1):
         run = 0
@@ -506,19 +509,50 @@ def _console_windows(width, height, pixels):
                 left -= 1
             while begins(right, y):
                 right += 1
-            window_left = left - _CONSOLE_TEXT_ORIGIN[0]
-            top = y + 1 - _CONSOLE_TEXT_ORIGIN[1]
+            bottom = y + 1 - _CONSOLE_TEXT_ORIGIN[1] + _CONSOLE_SIZE[1]
             # The taskbar's top edge is such a step too, but no console fits below it.
-            if right - left <= _CONSOLE_TEXT_WIDTH and top + _CONSOLE_SIZE[1] <= height:
-                windows.append((max(window_left, 0), max(top, 0),
-                                min(window_left + _CONSOLE_SIZE[0], width),
-                                top + _CONSOLE_SIZE[1]))
+            if right - left <= _CONSOLE_TEXT_WIDTH and bottom <= height:
+                origins.append((left, y + 1))
             break
+    return tuple(origins)
+
+
+def _console_windows(width, height, pixels):
+    """Return the visible part of each console window."""
+    windows = []
+    for left, top in _console_text_origins(width, height, pixels):
+        left -= _CONSOLE_TEXT_ORIGIN[0]
+        top -= _CONSOLE_TEXT_ORIGIN[1]
+        windows.append((max(left, 0), max(top, 0), min(left + _CONSOLE_SIZE[0], width),
+                        top + _CONSOLE_SIZE[1]))
     return tuple(windows)
 
 
 def _consoles_of(image):
     return _console_windows(*read_ppm(image))
+
+
+def _console_texts(image):
+    """Read each console of a screenshot exactly."""
+    width, height, pixels = read_ppm(image)
+    columns, rows = _CONSOLE_CELLS
+    return tuple(read_cells(width, pixels, left, top, columns, rows)
+                 for left, top in _console_text_origins(width, height, pixels)
+                 if left + columns * CELL_WIDTH <= width)
+
+
+def _prove_exact_console(image, predicate):
+    """Prove text from the one console's exact characters, or leave it to OCR with None."""
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        if len(_consoles_of(image)) != 1:
+            return None
+        text, = _console_texts(image)
+    except (OSError, ValueError):
+        return None
+    return (VisualProof(True, text, image_name=image.name, image_sha256=digest)
+            if predicate(text) else None)
 
 
 def _without_frame(windows):
@@ -567,6 +601,12 @@ def _pad_ppm_bottom(frame, rows):
             + header[3] + b"\xff" * (width * rows * 3))
 
 
+def _banner_and_prompt(text):
+    """Find the shell's banner followed by an empty input line."""
+    banner = READY_BANNER.search(text)
+    return banner is not None and READY_PROMPT.search(text, banner.end()) is not None
+
+
 def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
     proof = _prove_image(image, contains_ready_prompt,
@@ -575,6 +615,8 @@ def prove_ready_prompt(image):
     if not windows:
         return proof
     transcript = proof.ocr_text
+    exact = _prove_exact_console(image, _banner_and_prompt)
+    exact = exact.ocr_text if exact is not None else ""
     for crop in (*windows, *_without_frame(windows)):
         try:
             frame = crop_ppm(image, *crop)
@@ -596,8 +638,8 @@ def prove_ready_prompt(image):
                                f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
                                proof.image_name, proof.image_sha256, fatal=True)
         title = re.search(r"(?i)\bCommand Prompt\b", foreground)
-        banner = READY_BANNER.search(foreground, title.end()) if title else None
-        if banner and READY_PROMPT.search(foreground, banner.end()):
+        if title and any(_banner_and_prompt(text)
+                         for text in (foreground[title.end():], exact)):
             return VisualProof(True, transcript, image_name=proof.image_name,
                                image_sha256=proof.image_sha256)
     return VisualProof(False, transcript, proof.error,
@@ -659,6 +701,9 @@ def _block_cursor_after_ver(image, crop, frame):
 
 def prove_ver_input(image):
     """Inspect the current console pixels before allowing a Return key."""
+    exact = _prove_exact_console(image, lambda text: _ver_input_line(text) is not None)
+    if exact is not None:
+        return exact
     proof = _prove_image(image, contains_ver_input,
                          "exact ver input line not visible")
     windows = () if proof.fatal else _consoles_of(image)
@@ -697,6 +742,10 @@ def prove_ver_input(image):
 
 def prove_basicproof_create_input(image):
     """Verify the exact foreground line before sending its Return key."""
+    exact = _prove_exact_console(
+        image, lambda text: CREATE_COMMAND.fullmatch(text.splitlines()[-1]) is not None)
+    if exact is not None:
+        return exact
     result = _prove_image(image,
                           lambda text: READY_TITLE.search(text) is not None
                           and CREATE_COMMAND.search(text) is not None
@@ -729,6 +778,11 @@ def prove_basicproof_create_input(image):
 
 def prove_basicproof_create_completion(image, *, expect_existing=False):
     """After Return, require a new empty prompt before another command."""
+    exact = _prove_exact_console(
+        image, contains_persisted_basicproof_directory if expect_existing
+        else contains_basicproof_create_completion)
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_basicproof_create_completion,
                           "md basicproof did not return to an empty prompt")
     if result.fatal:
@@ -789,6 +843,9 @@ def prove_basicproof_create_completion(image, *, expect_existing=False):
 
 
 def prove_child_stdout_completion(image):
+    exact = _prove_exact_console(image, contains_child_stdout_completion)
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_child_stdout_completion,
                           "child stdout marker and returned prompt not visible")
     if result.fatal:
@@ -820,6 +877,10 @@ def prove_child_stdout_completion(image):
 
 
 def prove_basicproof_directory(image):
+    exact = _prove_exact_console(
+        image, lambda text: contains_basicproof_directory(text) and READY_PROMPT.search(text))
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_basicproof_directory,
                           "basicproof directory listing not visible")
     if result.fatal:
@@ -851,8 +912,9 @@ def prove_basicproof_directory(image):
 
 
 def prove_attrib_help_completion(image):
-    return _prove_image(image, contains_attrib_help_completion,
-                        "attrib help tail and returned prompt not visible")
+    exact = _prove_exact_console(image, contains_attrib_help_completion)
+    return exact or _prove_image(image, contains_attrib_help_completion,
+                                 "attrib help tail and returned prompt not visible")
 
 
 # The compositor draws the Start menu as glass: what lies behind it shows through and tints
@@ -1532,6 +1594,9 @@ def _prove_console_text(image, predicate, name, missing):
     Scattered-text recognition can return the words of a row in any order, or drop one, so the
     console's text is read row by row last.
     """
+    exact = _prove_exact_console(image, predicate)
+    if exact is not None:
+        return exact
     proof = _prove_image(image, predicate, missing)
     windows = () if proof.passed or proof.fatal else _consoles_of(image)
     if not windows:
@@ -1693,6 +1758,10 @@ def prove_notepad_text(image, line):
 def prove_readonly_attribute(image, name, *, readonly):
     """Require the captured attrib query and its exact before/after state."""
     state = "present" if readonly else "absent"
+    exact = _prove_exact_console(
+        image, lambda text: contains_readonly_attribute(text, name, readonly=readonly))
+    if exact is not None:
+        return exact
     result = _prove_image(image,
                           lambda text: contains_readonly_attribute(text, name, readonly=readonly),
                           f"exact {name} attrib readback with read-only {state} not visible")
