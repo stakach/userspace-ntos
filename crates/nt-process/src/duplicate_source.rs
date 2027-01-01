@@ -13,6 +13,20 @@ pub struct DuplicateSource {
     pub flags: HandleFlags,
 }
 
+const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
+
+impl DuplicateSource {
+    /// What the new handle carries: the attributes that the caller of `NtDuplicateObject` asks
+    /// for, or with `DUPLICATE_SAME_ATTRIBUTES` those of the source.
+    pub fn target_flags(&self, attributes: u32, options: u32) -> HandleFlags {
+        if options & DUPLICATE_SAME_ATTRIBUTES != 0 {
+            self.flags
+        } else {
+            HandleFlags::from_object_attributes(attributes)
+        }
+    }
+}
+
 impl ProcessManager {
     /// Resolve `handle` in the table of `source`, which may be another process than the caller's.
     /// `NtCurrentProcess()` is then the source process, and `NtCurrentThread()` still the calling
