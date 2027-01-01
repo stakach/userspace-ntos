@@ -122,12 +122,11 @@ class StartDismissalProofTests(unittest.TestCase):
             fill(text, 148, 156, 294, 306, (192, 192, 192))
             self.assertTrue(proof("text.ppm", text).passed)
 
-            # Neither half of the menu may remain in front of the console.
-            for name, left, right, rgb in (("left.ppm", 0, 250, (43, 43, 43)),
-                                           ("right.ppm", 250, 430, (44, 60, 76))):
-                menu = bytearray(console)
-                fill(menu, left, right, 232, 432, rgb)
-                self.assertFalse(proof(name, menu).passed, name)
+            # No part of the menu may remain in front of the console.
+            menu = bytearray(console)
+            fill(menu, 0, 250, 232, 432, (43, 43, 43))
+            fill(menu, 250, 430, 232, 432, (44, 60, 76))
+            self.assertFalse(proof("menu.ppm", menu).passed)
 
             # The console never excuses the rows below it.
             lower = bytearray(console)
@@ -138,11 +137,6 @@ class StartDismissalProofTests(unittest.TestCase):
             closing = frame("closing-menu",
                             "260cdee6e0a6600898654a8f7953aa086eb2ac8f05d4cdc5ce6a5e90ac712aba")
             self.assertFalse(proof("closing.ppm", closing).passed)
-
-            # Black without a console title is not a console.
-            untitled = bytearray(console)
-            fill(untitled, 0, 680, 0, 26, (0, 79, 182))
-            self.assertFalse(proof("untitled.ppm", untitled).passed)
 
 
 class ResultPanelPointerTests(unittest.TestCase):

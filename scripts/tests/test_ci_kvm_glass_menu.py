@@ -2,13 +2,18 @@ import gzip
 import hashlib
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts.ci_kvm_visual_proof import (
-    _contains_start_search_edit_surface, locate_start_search_edit, prove_same_start_search_surface,
+    _contains_start_search_edit_surface, locate_start_search_edit,
+    VisualProof, prove_foreground_console_present,
+    prove_hovered_command_prompt_search_result, prove_same_start_search_surface,
+    prove_start_menu_dismissed,
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "start_menu_glass_53120460504"
+CONSOLES = Path(__file__).parent / "fixtures" / "console_glass_53118992179"
 SEARCH_EDIT = (12, 678, 239, 708)
 
 
@@ -16,7 +21,8 @@ class GlassStartMenuTests(unittest.TestCase):
     """The Start menu that the compositor draws (#1527).
 
     `menu` is from KVM 53120460504, `menu-over-console` from 53118992179, where the startup
-    console is visible through the menu. Everything outside the menu is black.
+    console is visible through the menu. In `result` and `result-hovered`, both from 53123137191, the
+    menu shows a search result. Everything outside the menu is one flat color.
     """
 
     def frame(self, name, *changes):
@@ -61,6 +67,48 @@ class GlassStartMenuTests(unittest.TestCase):
                 before, hashlib.sha256(before.read_bytes()).hexdigest(), after)
             self.assertTrue(proof.passed, proof.error)
             self.assertEqual(proof.search_rect, SEARCH_EDIT)
+
+    def test_a_remaining_menu_is_not_dismissed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("menu", "menu-over-console"):
+                path = Path(directory) / f"{name}.ppm"
+                path.write_bytes(b"".join(self.frame(name)))
+                self.assertFalse(prove_start_menu_dismissed(path).passed, name)
+
+    def test_the_selected_result_is_proved_under_the_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before, after = (Path(directory) / f"{name}.ppm"
+                             for name in ("result", "result-hovered"))
+            for path in (before, after):
+                path.write_bytes(b"".join(self.frame(path.stem)))
+            digest = hashlib.sha256(before.read_bytes()).hexdigest()
+            # Only the pixels are judged here, not what the local OCR reads.
+            read = patch.multiple(
+                "scripts.ci_kvm_visual_proof",
+                prove_command_prompt_search_result=lambda image: VisualProof(
+                    True, image_name=image.name, image_sha256=digest),
+                _prove_exact_command_query=lambda _image, result: result)
+            read.start()
+            self.addCleanup(read.stop)
+            proof = prove_hovered_command_prompt_search_result(before, digest, after)
+            self.assertTrue(proof.passed, proof.error)
+            for color in ((43, 68, 113), (104, 141, 178), (0, 0, 0)):
+                after.write_bytes(b"".join(
+                    self.frame("result-hovered", ((8, 241, 243, 262), color))))
+                self.assertFalse(prove_hovered_command_prompt_search_result(
+                    before, digest, after).passed, color)
+
+
+class GlassConsoleTests(unittest.TestCase):
+    """The startup console of KVM 53118992179 over the wallpaper, as glass."""
+
+    def test_an_active_and_an_inactive_console_are_found(self):
+        for name in ("active", "inactive"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                image = Path(directory) / "console.ppm"
+                image.write_bytes(gzip.decompress((CONSOLES / f"{name}.ppm.gz").read_bytes()))
+                self.assertTrue(prove_foreground_console_present(image).passed)
+                self.assertTrue(prove_start_menu_dismissed(image).passed)
 
 
 if __name__ == "__main__":

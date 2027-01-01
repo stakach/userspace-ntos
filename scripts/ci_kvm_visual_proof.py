@@ -889,29 +889,29 @@ def _search_click_point_visible(width, height, pixels, search_rect):
 _START_SEAM_ROWS = ((300, 340), (610, 650), (680, 718))
 
 
+def _panels_meet(pixels, width, y):
+    """The right Start panel is bluer than the left one."""
+    red, green, blue = _step_right(pixels, width, 249, y)
+    return abs(red) <= 4 and 5 <= green <= 25 and 12 <= blue <= 45
+
+
+def _menu_ends(pixels, width, y):
+    """The Start menu ends in a dark line."""
+    red, green, blue = _step_right(pixels, width, 428, y)
+    return -30 <= red <= -12 and green <= -12 and blue <= -12
+
+
+def _step_right(pixels, width, x, y):
+    offset = (y * width + x) * 3
+    return tuple(after - before for before, after in
+                 zip(pixels[offset:offset + 3], pixels[offset + 3:offset + 6]))
+
+
 def _start_menu_panel_visible(width, height, pixels):
-    """Require the seam between both Start panels and the menu's right edge.
-
-    The right panel is bluer than the left one, and the menu ends in a dark line.
-    """
-    if (width, height) != (1024, 768):
-        return False
-
-    def step(x, y):
-        offset = (y * width + x) * 3
-        return tuple(after - before for before, after in
-                     zip(pixels[offset:offset + 3], pixels[offset + 3:offset + 6]))
-
-    def panels_meet(y):
-        red, green, blue = step(249, y)
-        return abs(red) <= 4 and 5 <= green <= 25 and 12 <= blue <= 45
-
-    def menu_ends(y):
-        red, green, blue = step(428, y)
-        return -30 <= red <= -12 and green <= -12 and blue <= -12
-
-    return all(any(seam(y) for y in rows)
-               for seam in (panels_meet, menu_ends) for rows in _START_SEAM_ROWS)
+    """Require the seam between both Start panels and the menu's right edge."""
+    return (width, height) == (1024, 768) and all(
+        any(seam(pixels, width, y) for y in rows)
+        for seam in (_panels_meet, _menu_ends) for rows in _START_SEAM_ROWS)
 
 
 _SEARCH_EDIT_BORDER_X = (12, 50, 100, 160, 200, 238)
@@ -1099,7 +1099,7 @@ def prove_start_menu_dismissed(image):
     """Prove the pinned desktop is visible across both former Start panels.
 
     The startup console can open while the menu closes and then stays over the upper
-    rows. Its own client area there also shows that the menu is gone.
+    rows, so only the menu's own seams tell there whether it is gone.
     """
     image = Path(image)
     try:
@@ -1111,24 +1111,13 @@ def prove_start_menu_dismissed(image):
     if (width, height) != (1024, 768):
         return VisualProof(False, error="Start dismissal has no exact frame geometry",
                            image_name=image.name, image_sha256=digest, fatal=True)
-    # Interior desktop points avoid icon rows and cover both halves of every
-    # observed menu position, including the clipped upper-menu failure.
-    left, right = (150, 200), (300, 380)
-    surface = _foreground_console_samples(width, pixels)
-    console = surface is not None and _black_console_client(pixels, surface[1])
-
-    def desktop_visible(y, columns):
-        return all(_desktop_wallpaper_pixel(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
-                   for x in columns)
-
-    def console_visible(y):
-        # One of the two points in each panel may lie on a printed character.
-        return console and all(any(_black_console_client(pixels, ((y * width + x) * 3,))
-                                   for x in columns) for columns in (left, right))
-
-    passed = (all(desktop_visible(y, left + right) for y in (500, 600, 650, 706))
-              and all(desktop_visible(y, left + right) or console_visible(y)
-                      for y in (300, 400)))
+    # What a part of the menu leaves on the screen ends in one of its seams.
+    menu = any(sum(seam(pixels, width, y) for y in range(240, 720, 5)) >= 3
+               for seam in (_panels_meet, _menu_ends))
+    # Glass can have the wallpaper's color, an opaque window cannot.
+    desktop = all(_desktop_wallpaper_pixel(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                  for y in (500, 600, 650, 706) for x in (150, 200, 300, 380))
+    passed = desktop and not menu
     return VisualProof(passed, error="" if passed else "Start menu dismissal unproved",
                        image_name=image.name, image_sha256=digest)
 
@@ -1165,7 +1154,7 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
     title, client = surface
-    passed = (_black_console_client(source_pixels, client)
+    passed = (_foreground_console_samples(width, current_pixels) is None
               and all(_desktop_wallpaper_pixel(current_pixels[offset:offset + 3])
                       for offset in (*title, *client)))
     return VisualProof(passed, error="" if passed else "console window still covers desktop",
@@ -1173,27 +1162,28 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
 
 
 def _foreground_console_samples(width, pixels):
-    """Return the desktop coordinates covered by the measured title and client."""
+    """Return the desktop coordinates covered by the measured title and client.
+
+    The client area is black and the title bar above it dark gray. Seen through glass both are
+    lighter by what lies behind them, and the step between them stays.
+    """
     def offset(x, y):
         return (y * width + x) * 3
 
-    def title_pixel(x, y):
-        rgb = pixels[offset(x, y):offset(x, y) + 3]
-        return 20 <= min(rgb) <= max(rgb) <= 60 and max(rgb) - min(rgb) <= 8
+    def client_begins(x, y):
+        title = pixels[offset(x, y):offset(x, y) + 3]
+        client = pixels[offset(x, y + 1):offset(x, y + 1) + 3]
+        return all(12 <= above - below <= 50 for above, below in zip(title, client))
 
     # The window manager chooses where the console opens, the top edge of the
     # screen included. Find its title before sampling the client relative to it.
     columns = (500, 600)
-    title_rows = [y for y in range(200) if all(title_pixel(x, y) for x in columns)]
-    if not title_rows:
+    title_y = next((y for y in range(200) if all(client_begins(x, y) for x in columns)), None)
+    if title_y is None:
         return None
-    title_y = title_rows[len(title_rows) // 2]
+    title_y = max(0, title_y - 8)
     client = tuple(offset(x, title_y + dy) for dy in (50, 150, 250) for x in columns)
     return tuple(offset(x, title_y) for x in columns), client
-
-
-def _black_console_client(pixels, offsets):
-    return all(max(pixels[pos:pos + 3]) <= 16 for pos in offsets)
 
 
 def prove_foreground_console_present(image):
@@ -1206,7 +1196,7 @@ def prove_foreground_console_present(image):
         return VisualProof(False, error=f"console framebuffer unavailable: {error}",
                            image_name=image.name, fatal=True)
     samples = _foreground_console_samples(width, pixels) if (width, height) == (1024, 768) else None
-    passed = samples is not None and _black_console_client(pixels, samples[1])
+    passed = samples is not None
     return VisualProof(passed, error="" if passed else "console surface geometry unavailable",
                        image_name=image.name, image_sha256=digest)
 
@@ -1372,18 +1362,31 @@ _START_ROW_FILL = (64, 82, 100)
 
 
 def _start_row_highlighted(border, fill):
-    """Require one moment of the highlight's fade, past its middle, in every sample."""
-    if len(set(border)) != 1 or len(set(fill)) != 1:
+    """Require one moment of the highlight's fade, past its middle, in every sample.
+
+    Each sample is its color before and now. The border covers what is behind it. The fill is
+    glass: all of it brightens alike, in green and blue less than an opaque fill would.
+    """
+    (_, _, start), (_, _, now) = border[0]
+    if start >= _START_ROW_BORDER[2]:
+        return False
+    moment = (now - start) / (_START_ROW_BORDER[2] - start)
+    if not 0.5 <= moment <= 1:
         return False
 
-    def matches(color, final, moment):
-        return all(abs(value - (start + moment * (end - start))) <= 1
-                   for value, start, end in zip(color, _START_ROW_PANEL, final))
+    def covered(before, after):
+        return all(abs(value - (old + moment * (end - old))) <= 1
+                   for value, old, end in zip(after, before, _START_ROW_BORDER))
 
-    blue, end = _START_ROW_PANEL[2], _START_ROW_BORDER[2]
-    moment = (border[0][2] - blue) / (end - blue)
-    return (0.5 <= moment <= 1 and matches(border[0], _START_ROW_BORDER, moment)
-            and matches(fill[0], _START_ROW_FILL, moment))
+    def brightened(before, after):
+        red, green, blue = (moment * (end - panel)
+                            for end, panel in zip(_START_ROW_FILL, _START_ROW_PANEL))
+        change = [new - old for old, new in zip(before, after)]
+        return (abs(change[0] - red) <= 1 and red < change[1] <= green + 1
+                and change[1] < change[2] <= blue + 1)
+
+    return (all(covered(*sample) for sample in border)
+            and all(brightened(*sample) for sample in fill))
 
 
 def prove_hovered_command_prompt_search_result(before, expected_before_sha256, image):
@@ -1422,8 +1425,9 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     border = ((7, 240), (243, 240), (7, 263), (243, 263))
     fill = ((10, 250), (15, 250), (200, 250), (242, 250))
     icon = ((25, 247), (28, 250), (30, 250), (33, 253), (36, 257))
-    selected = (_start_row_highlighted([tuple(pixel(pixels, x, y)) for x, y in border],
-                                       [tuple(pixel(pixels, x, y)) for x, y in fill])
+    selected = (_start_row_highlighted(*(
+        [(tuple(pixel(prior_pixels, x, y)), tuple(pixel(pixels, x, y))) for x, y in points]
+        for points in (border, fill)))
                 and all(pixel(pixels, x, y) == pixel(prior_pixels, x, y)
                         for x, y in icon))
     if not selected:
