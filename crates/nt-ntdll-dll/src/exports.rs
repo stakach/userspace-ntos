@@ -775,6 +775,9 @@ unsafe fn rtl_unicode_string_to_multibyte_string_impl(
         }
         (*dst).length = body_bytes as u16;
 
+        // `RtlUnicodeStringToAnsiString` fills a buffer that is too short; the other forms leave it.
+        let mut body_bytes = body_bytes;
+        let mut complete = true;
         let dbuf = if allocate != 0 {
             let p = crate::process_heap_alloc(total_bytes) as *mut u8;
             if p.is_null() {
@@ -784,8 +787,14 @@ unsafe fn rtl_unicode_string_to_multibyte_string_impl(
             (*dst).maximum_length = total_bytes as u16;
             p
         } else {
-            if total_bytes > (*dst).maximum_length as usize {
-                return STATUS_BUFFER_OVERFLOW;
+            let capacity = (*dst).maximum_length as usize;
+            if total_bytes > capacity {
+                let partial = rtl::counted_string::terminated_body(body_bytes, capacity)
+                    .filter(|_| !oem && !upcase && nul_terminate);
+                let Some(partial) = partial else {
+                    return STATUS_BUFFER_OVERFLOW;
+                };
+                (body_bytes, complete) = partial;
             }
             let p = (*dst).buffer as *mut u8;
             if !nul_terminate && total_bytes == 0 {
@@ -808,14 +817,14 @@ unsafe fn rtl_unicode_string_to_multibyte_string_impl(
                 oem,
                 upcase,
             );
-            if status == STATUS_SUCCESS && consumed < source_bytes / 2 {
+            if status == STATUS_SUCCESS && complete && consumed < source_bytes / 2 {
                 STATUS_BUFFER_OVERFLOW
             } else {
                 status
             }
         } else {
             let mut single_status = STATUS_SUCCESS;
-            for i in 0..(source_bytes / 2) {
+            for i in 0..body_bytes {
                 let original = core::ptr::read(sbuf.add(i));
                 let unit = if upcase {
                     nls_upcase_unit(original)
@@ -848,7 +857,7 @@ unsafe fn rtl_unicode_string_to_multibyte_string_impl(
             core::ptr::write(dbuf.add(written as usize), 0);
         }
         (*dst).length = written as u16;
-        STATUS_SUCCESS
+        if complete { STATUS_SUCCESS } else { STATUS_BUFFER_OVERFLOW }
     }
 }
 
@@ -960,14 +969,16 @@ pub unsafe extern "system" fn rtl_init_unicode_string(dst: PUnicodeString, src: 
     if dst.is_null() {
         return;
     }
-    // SAFETY: caller-guaranteed NUL-terminated src.
-    let len = unsafe { wcslen_raw(src) };
-    let bytes = (len * 2) as u16;
-    // SAFETY: dst is a valid writable UNICODE_STRING per the contract.
+    let (length, maximum_length) = if src.is_null() {
+        (0, 0)
+    } else {
+        // SAFETY: caller-guaranteed NUL-terminated src.
+        rtl::counted_string::described_lengths(unsafe { wcslen_raw(src) }, 2)
+    };
+    // SAFETY: dst is writable per the contract.
     unsafe {
-        (*dst).length = bytes;
-        // MaximumLength includes the terminating NUL (the real RtlInitUnicodeString contract).
-        (*dst).maximum_length = if src.is_null() { 0 } else { bytes + 2 };
+        (*dst).length = length;
+        (*dst).maximum_length = maximum_length;
         (*dst).buffer = src as u64;
     }
 }
@@ -981,12 +992,16 @@ pub unsafe extern "system" fn rtl_init_ansi_string(dst: PUnicodeString, src: *co
     if dst.is_null() {
         return;
     }
-    // SAFETY: caller-guaranteed NUL-terminated src.
-    let len = unsafe { strlen_raw(src) } as u16;
-    // SAFETY: dst is a valid writable ANSI_STRING (same 16-byte shape) per the contract.
+    let (length, maximum_length) = if src.is_null() {
+        (0, 0)
+    } else {
+        // SAFETY: caller-guaranteed NUL-terminated src.
+        rtl::counted_string::described_lengths(unsafe { strlen_raw(src) }, 1)
+    };
+    // SAFETY: dst is writable per the contract.
     unsafe {
-        (*dst).length = len;
-        (*dst).maximum_length = if src.is_null() { 0 } else { len + 1 };
+        (*dst).length = length;
+        (*dst).maximum_length = maximum_length;
         (*dst).buffer = src as u64;
     }
 }
@@ -1366,6 +1381,17 @@ unsafe fn boot_nt_duplicate_current_process_handle(
     }
 }
 
+/// The comparison behind every `UNICODE_STRING` one: the difference of the first two units that
+/// differ, else of the lengths. Ignoring case folds with the system's upper-case table.
+fn compare_units(a: &[u16], b: &[u16], case_insensitive: bool) -> i32 {
+    let fold = |unit| if case_insensitive { nls_upcase_unit(unit) } else { unit };
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| i32::from(fold(a)) - i32::from(fold(b)))
+        .find(|&difference| difference != 0)
+        .unwrap_or_else(|| a.len() as i32 - b.len() as i32)
+}
+
 /// `RtlCompareUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN) -> LONG`.
 ///
 /// # Safety
@@ -1377,12 +1403,8 @@ pub unsafe extern "system" fn rtl_compare_unicode_string(
     case_insensitive: u8,
 ) -> i32 {
     // SAFETY: caller contract.
-    let (sa, sb) = unsafe { (us_slice(a), us_slice(b)) };
-    match rtl::strings::compare_unicode_string(sa, sb, case_insensitive != 0) {
-        core::cmp::Ordering::Less => -1,
-        core::cmp::Ordering::Equal => 0,
-        core::cmp::Ordering::Greater => 1,
-    }
+    let (a, b) = unsafe { (us_slice(a), us_slice(b)) };
+    compare_units(a, b, case_insensitive != 0)
 }
 
 /// `RtlEqualUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN) -> BOOLEAN`.
@@ -1396,8 +1418,8 @@ pub unsafe extern "system" fn rtl_equal_unicode_string(
     case_insensitive: u8,
 ) -> u8 {
     // SAFETY: caller contract.
-    let (sa, sb) = unsafe { (us_slice(a), us_slice(b)) };
-    rtl::strings::equal_unicode_string(sa, sb, case_insensitive != 0) as u8
+    let (a, b) = unsafe { (us_slice(a), us_slice(b)) };
+    (a.len() == b.len() && compare_units(a, b, case_insensitive != 0) == 0) as u8
 }
 
 /// `RtlPrefixUnicodeString(PCUNICODE_STRING prefix, PCUNICODE_STRING, BOOLEAN) -> BOOLEAN`.
@@ -1411,8 +1433,9 @@ pub unsafe extern "system" fn rtl_prefix_unicode_string(
     case_insensitive: u8,
 ) -> u8 {
     // SAFETY: caller contract.
-    let (sp, ss) = unsafe { (us_slice(prefix), us_slice(s)) };
-    rtl::strings::prefix_unicode_string(sp, ss, case_insensitive != 0) as u8
+    let (prefix, s) = unsafe { (us_slice(prefix), us_slice(s)) };
+    s.get(..prefix.len())
+        .is_some_and(|start| compare_units(prefix, start, case_insensitive != 0) == 0) as u8
 }
 
 /// `RtlAppendUnicodeToString(PUNICODE_STRING, PCWSTR) -> NTSTATUS`.
@@ -1428,23 +1451,11 @@ pub unsafe extern "system" fn rtl_append_unicode_to_string(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller contract.
-    let extra_len = unsafe { wcslen_raw(src) };
-    // SAFETY: caller contract.
-    unsafe {
-        let cur = (*dst).length as usize;
-        let cap = (*dst).maximum_length as usize;
-        if (cur + extra_len * 2) > cap {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        let base = (*dst).buffer as *mut u16;
-        if base.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let dst_at = base.add(cur / 2);
-        core::ptr::copy_nonoverlapping(src, dst_at, extra_len);
-        (*dst).length = (cur + extra_len * 2) as u16;
+    if unsafe { rtl::counted_string::append(&mut *dst, src, wcslen_raw(src)) } {
+        STATUS_SUCCESS
+    } else {
+        STATUS_BUFFER_TOO_SMALL
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlAppendUnicodeStringToString(PUNICODE_STRING, PCUNICODE_STRING) -> NTSTATUS`.
@@ -1459,24 +1470,16 @@ pub unsafe extern "system" fn rtl_append_unicode_string_to_string(
     if dst.is_null() || src.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller contract.
-    let ssrc = unsafe { us_slice(src) };
-    // SAFETY: caller contract.
-    unsafe {
-        let cur = (*dst).length as usize;
-        let cap = (*dst).maximum_length as usize;
-        let extra = ssrc.len() * 2;
-        if (cur + extra) > cap {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        let base = (*dst).buffer as *mut u16;
-        if base.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        core::ptr::copy_nonoverlapping(ssrc.as_ptr(), base.add(cur / 2), ssrc.len());
-        (*dst).length = (cur + extra) as u16;
+    // SAFETY: caller contract. `src` may be `dst`, so its fields are read first.
+    let appended = unsafe {
+        let (buffer, units) = ((*src).buffer as *const u16, usize::from((*src).length) / 2);
+        rtl::counted_string::append(&mut *dst, buffer, units)
+    };
+    if appended {
+        STATUS_SUCCESS
+    } else {
+        STATUS_BUFFER_TOO_SMALL
     }
-    STATUS_SUCCESS
 }
 
 /// `RtlUnicodeStringToInteger(PCUNICODE_STRING, ULONG base, PULONG value) -> NTSTATUS`.
@@ -25090,19 +25093,17 @@ pub unsafe extern "system" fn rtl_compare_unicode_strings(
     string2_length: usize,
     case_insensitive: u8,
 ) -> i32 {
-    let min_len = string1_length.min(string2_length);
-    for i in 0..min_len {
-        let (mut c1, mut c2) = unsafe { (*string1.add(i), *string2.add(i)) };
-        if case_insensitive != 0 {
-            c1 = nls_upcase_unit(c1);
-            c2 = nls_upcase_unit(c2);
+    // SAFETY: caller contract.
+    unsafe fn units<'a>(string: *const u16, length: usize) -> &'a [u16] {
+        if string.is_null() || length == 0 {
+            return &[];
         }
-        let diff = c1 as i32 - c2 as i32;
-        if diff != 0 {
-            return diff;
-        }
+        // SAFETY: caller contract.
+        unsafe { core::slice::from_raw_parts(string, length) }
     }
-    string1_length as i32 - string2_length as i32
+    // SAFETY: caller contract.
+    let (a, b) = unsafe { (units(string1, string1_length), units(string2, string2_length)) };
+    compare_units(a, b, case_insensitive != 0)
 }
 
 /// `RtlHashUnicodeString(PCUNICODE_STRING, BOOLEAN, ULONG, PULONG) -> NTSTATUS`.

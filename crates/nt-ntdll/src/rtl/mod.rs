@@ -26,6 +26,7 @@ pub mod bitmap;
 pub mod caller_token;
 pub use nt_rtl::{compression, dos8dot3, generic_table, splay};
 pub mod convert;
+pub mod counted_string;
 pub mod current_object;
 pub mod debug_buffer;
 pub mod default_pipe_acl;
