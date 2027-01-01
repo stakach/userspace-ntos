@@ -745,6 +745,9 @@ pub(super) unsafe fn syscall_tail(
             if let Some(token) = sc.start_timing_token {
                 start_menu_latency_trace::wait_parked(token);
             }
+            if let Some(wait) = sc.park_debug_event.take() {
+                object_waiter_expect_debug_event(park_wait_tid, wait);
+            }
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
             delay_timer_rearm_after_park(&mut nt_handler, timed);

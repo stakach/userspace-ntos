@@ -177,6 +177,8 @@ pub mod on_target;
 /// unwind machinery over the pure `nt_ntdll::rtl::exception` core). See [`seh`].
 #[cfg(target_arch = "x86_64")]
 pub mod seh;
+#[cfg(target_arch = "x86_64")]
+mod debugger_stop;
 
 /// The process heap backing type installed at Step 4.B (a real `NtAllocateVirtualMemory` region).
 #[cfg(target_arch = "x86_64")]

@@ -436,24 +436,27 @@ pub(super) unsafe fn debug_exception(
     // DbgkForwardException: software int3 reports as `DbgBreakpointStateChange`, while #DB
     // single-step and hardware breakpoints report as `DbgSingleStepStateChange`. No-op when
     // nothing debugs this process.
-    if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::new(exception_code, debug_ip)) && dbgk_block_and_park(
+    let fault = if debug_reason == nt_process::dbgk::SEL4_DEBUG_REASON_SOFTWARE_BREAK_REQUEST {
+        nt_thread_start::user_exception::HardwareFault::Breakpoint
+    } else {
+        nt_thread_start::user_exception::HardwareFault::Debug
+    };
+    let record = crate::user_exception_delivery::debug_record(fault, debug_ip);
+    if dbgk_forward_exception(nt_handler, pi, record) && dbgk_block_and_park(
         &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
         pi, nt_process::dbgk::DBGK_BLOCK_DEBUG_EXCEPTION, debug_ip, lp.msg.m2, lp.msg.m3, &mut lp.msg,
     )? {
         return ControlFlow::Break(Turn::Next);
     }
-    // NT first-chance delivery of an `int 3` to the thread's own handlers, after the
-    // debugger's first chance: STATUS_BREAKPOINT at the int 3 (KiBreakpointTrap).
-    if debug_reason == nt_process::dbgk::SEL4_DEBUG_REASON_SOFTWARE_BREAK_REQUEST
-        && deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, tcb,
-            nt_thread_start::user_exception::HardwareFault::Breakpoint, debug_ip, ntdll, &mut lp.msg,
-        )?
-    {
+    // Without a debugger the thread's own handlers get it: STATUS_BREAKPOINT at the `int 3`
+    // (KiBreakpointTrap), or STATUS_SINGLE_STEP.
+    if deliver_to_user(
+        &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, tcb, fault, debug_ip, ntdll,
+        &mut lp.msg,
+    )? {
         return ControlFlow::Break(Turn::Next);
     }
-    // Undeliverable #BP, or a debugger-declined #DB single-step or hardware breakpoint — a
-    // crash. Park+log.
+    // Undeliverable. Park+log.
     return ControlFlow::Break(lp.park_and_log(pi, b"debug-exception(4)", debug_ip, debug_ip));
 }
 

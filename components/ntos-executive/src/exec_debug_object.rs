@@ -250,10 +250,13 @@ impl ExecNtHandler {
         &mut self,
         object: nt_process::dbgk::DebugObjectId,
     ) {
+        // A thread that still waits for an event finds the object gone (`DebuggerInactive`).
+        let event = self.pm.debug_object(object).map_or(0, |object| object.host_event);
         let named = self.debug_object_namespace_index(object);
         if let Some(index) = named {
             if self.obj_ns[index].permanent {
                 self.pm.close_debug_object(object);
+                self.wake_debug_event_waiters(event);
                 return;
             }
         }
@@ -261,5 +264,15 @@ impl ExecNtHandler {
             self.obj_ns[index].unlink();
         }
         self.pm.destroy_debug_object(object);
+        self.wake_debug_event_waiters(event);
+    }
+
+    /// Set `EventsPresent`, given as the object's `host_event`.
+    fn wake_debug_event_waiters(&mut self, event: u64) {
+        if event != 0 {
+            let _ = self.events.set_existing(event - 1);
+            // SAFETY: the handler runs on the root thread, which owns the wait table.
+            unsafe { wait_wake_dispatcher_set(self) };
+        }
     }
 }

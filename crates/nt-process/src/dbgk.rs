@@ -323,6 +323,17 @@ impl ExceptionRecord {
         }
     }
 
+    /// The record as a debugger gets it if 32-bit code raised the exception
+    /// (`STATUS_WX86_BREAKPOINT`, `STATUS_WX86_SINGLE_STEP`).
+    pub fn raised_by_32_bit_code(mut self) -> Self {
+        self.exception_code = match self.exception_code {
+            STATUS_BREAKPOINT => 0x4000_001F,
+            STATUS_SINGLE_STEP => 0x4000_001E,
+            code => code,
+        };
+        self
+    }
+
     /// Attach `parameters` (`ExceptionInformation`, at most 15 — `EXCEPTION_MAXIMUM_PARAMETERS`)
     /// and set `NumberParameters` accordingly. Extra entries beyond 15 are dropped, exactly as
     /// `KiDispatchException` clamps.
@@ -434,6 +445,14 @@ pub const DBGK_BLOCK_VM_FAULT: u8 = 3;
 /// it replies length 0; the recorded resume IP already points past the trapping instruction.
 pub const DBGK_BLOCK_DEBUG_EXCEPTION: u8 = 4;
 
+/// The exception that a blocked thread reported. It is the thread's own record: the debugger may
+/// have got another code ([`ExceptionRecord::raised_by_32_bit_code`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlockedException {
+    pub record: ExceptionRecord,
+    pub first_chance: bool,
+}
+
 /// The **blocked reporting thread** carried by a [`DebugEvent`].
 ///
 /// `DbgkpQueueMessage` keeps the reporting thread parked on the event's `ContinueEvent` until
@@ -464,6 +483,8 @@ pub struct ReporterBlock {
     /// The status a **syscall**-flavoured reporter returns when it is resumed (what the syscall
     /// would have returned had it never blocked). Ignored for the fault flavours.
     pub resume_status: u64,
+    /// The reported exception. `None` for the other events, such as a module load.
+    pub exception: Option<BlockedException>,
 }
 
 impl ReporterBlock {
@@ -472,8 +493,7 @@ impl ReporterBlock {
         self.kind != DBGK_BLOCK_NONE && self.reply_cap != 0
     }
 
-    /// Whether the reporter blocked at a FAULT (as opposed to inside a syscall). A fault reporter
-    /// resumes only on `DBG_CONTINUE`; a syscall reporter resumes on any non-terminating continue.
+    /// Whether the reporter blocked at a FAULT (as opposed to inside a syscall).
     pub fn is_fault(&self) -> bool {
         matches!(
             self.kind,
@@ -488,12 +508,12 @@ pub enum WakeAction {
     /// Nothing was blocked (or nothing to do) — `NtDebugContinue` just resolves the event.
     None,
     /// Resume the reporter so it CONTINUES EXECUTION (`DBG_CONTINUE` / `DBG_EXCEPTION_HANDLED`,
-    /// and — for a syscall reporter — `DBG_EXCEPTION_NOT_HANDLED` too, since a syscall-reported
-    /// event is not an exception the debugger can decline).
+    /// and any other status for an event that is not an exception).
     Resume,
-    /// Leave the reporter blocked: the fault site's own handling stands (`DBG_EXCEPTION_NOT_HANDLED`
-    /// at a fault — the second-chance / park outcome).
-    LeaveBlocked,
+    /// The debugger declined the first chance: the thread's own handlers get the exception.
+    DispatchException(ExceptionRecord),
+    /// The debugger declined the second chance: the process ends with this exception code.
+    EndProcess(u32),
     /// `DBG_TERMINATE_THREAD` — terminate the reporting thread; it is never resumed.
     TerminateThread,
     /// `DBG_TERMINATE_PROCESS` — terminate the reporting thread's whole process.
@@ -517,17 +537,14 @@ pub fn wake_action(block: &ReporterBlock, continue_status: u32) -> WakeAction {
         DBG_TERMINATE_THREAD => WakeAction::TerminateThread,
         DBG_TERMINATE_PROCESS => WakeAction::TerminateProcess,
         DBG_CONTINUE | DBG_EXCEPTION_HANDLED => WakeAction::Resume,
-        // `DBG_EXCEPTION_NOT_HANDLED`: the debugger declined the exception, so the normal path
-        // proceeds. For a FAULT that means the fault site's own unrecoverable handling stands (the
-        // thread stays blocked, exactly as `park_and_log!` leaves it); for a SYSCALL-reported event
-        // (a module load) there is no exception to decline, so the syscall simply completes.
-        _ => {
-            if block.is_fault() {
-                WakeAction::LeaveBlocked
-            } else {
-                WakeAction::Resume
+        // `DBG_EXCEPTION_NOT_HANDLED`: `KiDispatchException` goes on as without a debugger.
+        _ => match block.exception {
+            Some(BlockedException { record, first_chance: true }) => {
+                WakeAction::DispatchException(record)
             }
-        }
+            Some(BlockedException { record, .. }) => WakeAction::EndProcess(record.exception_code),
+            None => WakeAction::Resume,
+        },
     }
 }
 
@@ -1546,6 +1563,18 @@ mod tests {
         // Flushing the remainder clears the signal.
         assert_eq!(object.flush_process(9).len(), 1);
         assert!(!object.events_present());
+    }
+
+    /// `wow64.dll` turns these codes back into the plain ones for a 32-bit debugger. A 64-bit one
+    /// sees by them which code stopped, and as ordinary exceptions.
+    #[test]
+    fn a_debugger_can_tell_a_breakpoint_of_32_bit_code_from_one_of_64_bit_code() {
+        let record = |code| ExceptionRecord::new(code, 0x40_1000).raised_by_32_bit_code();
+        assert_eq!(record(STATUS_BREAKPOINT).exception_code, 0x4000_001F);
+        assert_eq!(record(STATUS_SINGLE_STEP).exception_code, 0x4000_001E);
+        assert_eq!(record(STATUS_ACCESS_VIOLATION).exception_code, STATUS_ACCESS_VIOLATION);
+        let message = DbgKmMessage::Exception { record: record(STATUS_BREAKPOINT), first_chance: 1 };
+        assert_eq!(message.state(), DBG_EXCEPTION_STATE_CHANGE);
     }
 
     #[test]

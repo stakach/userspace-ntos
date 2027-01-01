@@ -40,6 +40,8 @@ pub(super) struct ObjectWaiterRecord {
     pub(super) resume_flags: u64,
     pub(super) native_call_transport: bool,
     pub(super) deadline: nt_delay_execution::Deadline,
+    /// For `NtWaitForDebugEvent`: the object has to give up an event before the wait can end.
+    pub(super) debug_event: Option<crate::debug_event_wait::DebugEventWait>,
 }
 
 impl ObjectWaiterRecord {
@@ -67,6 +69,7 @@ impl ObjectWaiterRecord {
             resume_flags: 0,
             native_call_transport: false,
             deadline: nt_delay_execution::Deadline::Infinite,
+            debug_event: None,
         }
     }
 
@@ -305,6 +308,18 @@ fn object_waiter_oldest_unselected_for_owner(
                 .map(|age| (record.sequence, record.objects[0].raw(), age)))
             .max_by_key(|(sequence, _, age)| (*age, core::cmp::Reverse(*sequence)))
     }
+}
+
+/// Make the parked wait of `tid` one for a debug event.
+pub(super) fn object_waiter_expect_debug_event(
+    tid: u64,
+    wait: crate::debug_event_wait::DebugEventWait,
+) {
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(OBJECT_WAITERS) };
+    let identity = table.iter().find(|(_, record)| record.tid == tid).map(|(identity, _)| identity);
+    let expected = identity
+        .is_some_and(|identity| table.update_exact(identity, |record| record.debug_event = Some(wait)));
+    assert!(expected, "a parked debugger wait lost its row");
 }
 
 pub(super) fn object_waiter_park(

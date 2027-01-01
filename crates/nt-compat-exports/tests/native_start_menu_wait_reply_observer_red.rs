@@ -128,7 +128,7 @@ fn parked_wait_reply_observes_new_exact_ack_before_marking_send_delivered() {
     let (_, send) = function(SEND, "unsafe fn send(");
     let (timed, after_timed) = braced_body(send, "if let Some(token) = record.start_timing_token {");
     let (ordinary, _) = braced_body(after_timed, "else {");
-    let ready = timed.find("start_menu_latency_trace::parked_reply_ready(token, attempt.status())")
+    let ready = timed.find("start_menu_latency_trace::parked_reply_ready(token, status)")
         .expect("settle the parked handler before its physical send");
     let observed = timed.find("client_reply_on_observed(")
         .expect("parked Start Reply needs a typed physical-send receipt");
@@ -136,7 +136,9 @@ fn parked_wait_reply_observes_new_exact_ack_before_marking_send_delivered() {
         .expect("exact token must pair its typed acknowledgment");
     assert!(ready < observed && observed < paired,
         "settlement and exact acknowledgment must surround the physical send in order");
-    assert!(ordinary.contains("reply_parked_syscall(record.reply_cap, attempt.status())"),
+    assert!(send.contains("None => attempt.status(),"),
+        "only a debugger's wait may end with another status than the claimed one");
+    assert!(ordinary.contains("reply_parked_syscall(record.reply_cap, status)"),
         "ordinary wait replies keep their existing no-token send path");
     let marked = send.find("record.reply_sent = true").expect("published send receipt");
     let paired_in_send = send.find("start_menu_latency_trace::reply_send_result(token, observation)")

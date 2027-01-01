@@ -186,6 +186,7 @@ mod thread_alert;
 use object_wait::*;
 use ob::{ObjEntry, ObjectNamespace};
 mod object_wait_apc;
+mod debug_event_wait;
 mod object_wait_reply;
 mod dispatcher_signal;
 mod file_reference_retirement;
@@ -18036,9 +18037,7 @@ unsafe fn dbgk_reporter_resume(
     true
 }
 
-/// `DbgkpWakeTarget`'s NON-resuming half: the reporter is never woken (`DBG_EXCEPTION_NOT_HANDLED`
-/// at a fault ⇒ the fault site's own unrecoverable handling stands; `DBG_TERMINATE_*` ⇒ the thread
-/// is dead; a teardown release ⇒ the fault was unrecoverable anyway). The thread stays blocked
+/// `DbgkpWakeTarget`'s NON-resuming half: the thread or its process ends. The thread stays blocked
 /// after acknowledged containment. Shared ingress retains the Reply until semantic release;
 /// private debugger fixtures use their owned delete/retype path.
 unsafe fn dbgk_reporter_abandon(block: &nt_process::dbgk::ReporterBlock) -> bool {
@@ -20108,13 +20107,26 @@ unsafe fn object_waiter_select_ready(
     let Some((selected_slot, mut wake_index)) = object_waiter_ready_selection(handler, record) else {
         return false;
     };
+    let debug_event_status = match record.debug_event {
+        Some(mut wait) => {
+            let Some(status) = wait.take(handler, record.caller.process().pid) else {
+                return false;
+            };
+            (&mut *core::ptr::addr_of_mut!(object_wait::OBJECT_WAITERS))
+                .update_exact(identity, |record| record.debug_event = Some(wait));
+            Some(status)
+        }
+        None => None,
+    };
     let mutant_limit = if record.wait_all {
         record.objects[..count].iter().copied()
             .any(|object| handler.wait_object_mutant_limit_for(object, record.tid))
     } else {
         handler.wait_object_mutant_limit_for(record.objects[selected_slot], record.tid)
     };
-    if mutant_limit {
+    if let Some(status) = debug_event_status {
+        wake_index = u64::from(status);
+    } else if mutant_limit {
         wake_index = 0xC000_0191;
     } else if record.wait_all {
         let mut abandoned = false;
@@ -24928,6 +24940,10 @@ struct ExecNtHandler {
     /// WITHOUT replying. `false` = no block requested — the plain-boot value, since the poster
     /// returns on its first line with no debug object alive.
     dbgk_block_request: bool,
+    /// The exception that was reported to a debugger just now; its reporter's block takes it.
+    dbgk_reported_exception: Option<nt_process::dbgk::BlockedException>,
+    /// Set with `wait_park_event` by an `NtWaitForDebugEvent` that has to wait.
+    debug_event_wait: Option<debug_event_wait::DebugEventWait>,
     /// An npfs endpoint transition may have completed another retained read/transceive/listen IRP.
     /// The loop drains those exact driver completions; this latch never owns their publication.
     pipe_endpoint_progress: bool,
@@ -28455,11 +28471,9 @@ static DBGK_DEBUG_EXCEPTION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 /// then applies the continue status to it. With no debugger attached (every boot today) nothing is
 /// ever parked, so all five stay **0** and every fault site behaves byte-identically.
 static DBGK_REPORTERS_BLOCKED: AtomicU64 = AtomicU64::new(0);
-/// `DBG_CONTINUE` / `DBG_EXCEPTION_HANDLED` (and a syscall reporter's `DBG_EXCEPTION_NOT_HANDLED`):
-/// the reporter was RESUMED with its fault-flavoured reply and continues execution.
+/// The reporter runs again: resumed where it was, or in its own handlers after a declined exception.
 static DBGK_REPORTERS_RESUMED: AtomicU64 = AtomicU64::new(0);
-/// `DBG_EXCEPTION_NOT_HANDLED` at a FAULT: the debugger declined it, so the fault site's own
-/// unrecoverable handling stands and the reporter is left blocked (its Reply object recycled).
+/// A declined exception that could not be delivered: the reporter stays blocked or its process ends.
 static DBGK_REPORTERS_LEFT_BLOCKED: AtomicU64 = AtomicU64::new(0);
 /// `DBG_TERMINATE_THREAD` / `DBG_TERMINATE_PROCESS` ENFORCED: the reporting thread (or its whole
 /// process) is really terminated in the process manager and never resumed.

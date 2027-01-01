@@ -341,8 +341,8 @@ pub(super) unsafe fn receive_after_contained_caller(
 // into the `DEBUG_EVENT` — and the site must recv the next event WITHOUT replying
 // (`dbgk_block_and_park!` below does exactly that). `NtDebugContinue` then applies the continue
 // status: `DBG_CONTINUE` resumes it with the FAULT-flavoured reply (a `#PF` retries the faulting
-// instruction, an int3 resumes past it), `DBG_EXCEPTION_NOT_HANDLED` leaves the site's own
-// handling standing, and `DBG_TERMINATE_THREAD`/`DBG_TERMINATE_PROCESS` are ENFORCED.
+// instruction, an int3 resumes past it), `DBG_EXCEPTION_NOT_HANDLED` gives the exception
+// to the thread's own handlers, and `DBG_TERMINATE_THREAD`/`DBG_TERMINATE_PROCESS` are ENFORCED.
 // See `ntdll_plan.md` §D.
 pub(super) unsafe fn dbgk_forward_exception(
     nt_handler: &mut ExecNtHandler,

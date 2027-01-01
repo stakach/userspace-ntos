@@ -6,7 +6,8 @@
 //! process with the exception code.
 
 use crate::*;
-use nt_thread_start::user_exception::HardwareFault;
+use nt_thread_start::amd64_context::LegacyContextRestore;
+use nt_thread_start::user_exception::{ExceptionRecord, HardwareFault};
 
 /// Why an exception could not be handed to the thread; the caller keeps its current handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,18 @@ pub(crate) fn debug_record(fault: HardwareFault, ip: u64) -> nt_process::dbgk::E
         .with_parameters(&record.parameters[..record.parameter_count as usize])
 }
 
+/// The record that the thread's own handlers get for an exception a debugger declined.
+pub(crate) fn user_record(record: &nt_process::dbgk::ExceptionRecord) -> ExceptionRecord {
+    ExceptionRecord {
+        code: record.exception_code,
+        flags: record.exception_flags,
+        chained: record.exception_record,
+        address: record.exception_address,
+        parameter_count: record.number_parameters,
+        parameters: record.exception_information,
+    }
+}
+
 /// The lowest address of the stack the frame goes on. A WOW64 thread has two stacks: its 32-bit
 /// code faults on the one its creator allocated, not on the 64-bit one the kernel recorded.
 unsafe fn exception_stack_bottom(
@@ -139,13 +152,46 @@ pub(crate) unsafe fn deliver_user_exception(
     reply: u64,
     ntdll: (u64, &nt_pe_loader::PeFile<'_>),
 ) -> Result<u32, NotDelivered> {
-    let (runtime, tcb) = faulting_thread(handler, pi, badge)?;
     let (record, delivered_ip) = nt_thread_start::user_exception::classify(fault, ip);
+    deliver_user_record(handler, pi, badge, &record, Some(delivered_ip), reply, ntdll)
+}
+
+/// Deliver the exception `record` to the thread behind `badge`, whose Call or fault waits under
+/// `reply`. Its CONTEXT is the thread's present state, with `ip` if that is given.
+pub(crate) unsafe fn deliver_user_record(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    badge: u64,
+    record: &ExceptionRecord,
+    ip: Option<u64>,
+    reply: u64,
+    ntdll: (u64, &nt_pe_loader::PeFile<'_>),
+) -> Result<u32, NotDelivered> {
+    let (tcb, install) = prepare_dispatch(handler, pi, badge, record, ip, reply, ntdll)?;
+    match crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(reply, tcb, &install) {
+        Ok(Ok(())) => Ok(record.code),
+        Ok(Err(_)) => Err(NotDelivered::Restart),
+        Err(_) => panic!("uncertain exception-dispatch restart retains its hosted Call owner"),
+    }
+}
+
+/// Write the exception frame to the thread's stack. Returns the thread's TCB and the state that
+/// enters the dispatcher.
+pub(crate) unsafe fn prepare_dispatch(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    badge: u64,
+    record: &ExceptionRecord,
+    ip: Option<u64>,
+    reply: u64,
+    ntdll: (u64, &nt_pe_loader::PeFile<'_>),
+) -> Result<(u64, LegacyContextRestore), NotDelivered> {
+    let (runtime, tcb) = faulting_thread(handler, pi, badge)?;
     let snapshot =
         crate::thread_context::LegacyThreadContext::read(tcb).map_err(|_| NotDelivered::ThreadState)?;
     // The fault saved the thread's full user state; only the reported RIP can differ.
     let mut live = snapshot.registers;
-    live[0] = delivered_ip;
+    live[0] = ip.unwrap_or(live[0]);
     let stack_bottom = exception_stack_bottom(pi, &runtime, live[1], live[2])
         .ok_or(NotDelivered::Unwritable(Unwritable { tid: runtime.tid, code: record.code }))?;
     let (ntdll_base, ntdll_pe) = ntdll;
@@ -159,7 +205,7 @@ pub(crate) unsafe fn deliver_user_exception(
         &live,
         &snapshot.floating_point,
         &snapshot.debug,
-        &record,
+        record,
         dispatcher,
         stack_bottom,
         crate::exec_handler::HIGHEST_USER_ADDRESS,
@@ -171,13 +217,5 @@ pub(crate) unsafe fn deliver_user_exception(
     handler
         .process_memory_write_status(pi, prepared.frame_va, &prepared.frame)
         .map_err(|_| NotDelivered::Unwritable(Unwritable { tid: runtime.tid, code: record.code }))?;
-    match crate::spawn_hosts::shared_ingress::owner::runtime::restart_hosted(
-        reply,
-        tcb,
-        &prepared.install,
-    ) {
-        Ok(Ok(())) => Ok(record.code),
-        Ok(Err(_)) => Err(NotDelivered::Restart),
-        Err(_) => panic!("uncertain exception-dispatch restart retains its hosted Call owner"),
-    }
+    Ok((tcb, prepared.install))
 }
