@@ -1994,6 +1994,13 @@ static void handle_list_case(void)
     status("object-duplicate", NtDuplicateObject(CURRENT_PROCESS, event, CURRENT_PROCESS, &duplicate, 0, 0, 2), SUCCESS);
     object_basic(event, "object-basic-original", 2, 2);
     object_basic(duplicate, "object-basic-duplicate", 0, 2);
+    HANDLE inherited = 0, same_attributes = 0;
+    status("object-duplicate-inherit", NtDuplicateObject(CURRENT_PROCESS, duplicate, CURRENT_PROCESS, &inherited, 0, 2, 2), SUCCESS);
+    object_basic(inherited, "object-basic-inherit", 2, 3);
+    status("object-duplicate-same", NtDuplicateObject(CURRENT_PROCESS, inherited, CURRENT_PROCESS, &same_attributes, 0, 0, 6), SUCCESS);
+    object_basic(same_attributes, "object-basic-same", 2, 4);
+    (void)NtClose(inherited);
+    (void)NtClose(same_attributes);
     status("object-type-totals", NtQueryObject(event, 2, type, sizeof(type), 0), SUCCESS);
     eq("object-type-totals", "counted", field(type, 0x10, 4) >= 1 && field(type, 0x14, 4) > field(type, 0x10, 4), 1);
     (void)NtClose(duplicate);

@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    slot_to_handle, Handle, HandleFlags, HandleObject, IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
+    slot_to_handle, Handle, HandleObject, IdleProcess, NtProcess, NtThread, ProcessId, ProcessManager, ProcessState, ProcessTimes,
     ThreadId, ThreadState,
 };
 
@@ -94,19 +94,6 @@ impl IdleProcess {
             state: RUNNING,
             wait_reason: EXECUTIVE,
         })
-    }
-}
-
-/// `OBJ_PROTECT_CLOSE` and `OBJ_INHERIT`.
-const PROTECT_CLOSE: u32 = 0x1;
-const INHERIT: u32 = 0x2;
-
-impl HandleFlags {
-    /// The `OBJ_*` attributes of the handle.
-    pub fn object_attributes(self) -> u32 {
-        let protect = if self.protect_from_close { PROTECT_CLOSE } else { 0 };
-        let inherit = if self.inherit { INHERIT } else { 0 };
-        protect | inherit
     }
 }
 
