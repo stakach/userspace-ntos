@@ -1,15 +1,18 @@
 use nt_fs::{SnapshotBlockDevice, SnapshotBlockStore, SnapshotBlockStoreError, WalSnapshotManifest};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Per thread: the test harness allocates on its own thread while the test runs.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: This wrapper forwards every allocation operation to System with unchanged arguments.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         // SAFETY: The caller supplies the GlobalAlloc layout contract unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -20,7 +23,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         // SAFETY: The allocation, layout, and requested size retain System's contract.
         unsafe { System.realloc(ptr, layout, size) }
     }
@@ -41,7 +44,7 @@ impl AllocationCheckedDisk {
     }
 
     fn check_no_allocation_after_entry(&mut self) {
-        let now = ALLOCATIONS.load(Ordering::Relaxed);
+        let now = ALLOCATIONS.get();
         match self.entered_at {
             Some(entered_at) => assert_eq!(now, entered_at, "snapshot sync I/O allocated after entry"),
             None => self.entered_at = Some(now),
