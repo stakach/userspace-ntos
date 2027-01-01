@@ -1253,10 +1253,21 @@ mod hosted_video_port_pnp;
 mod driver_ps_context;
 #[path = "driver_thread_projection.rs"]
 pub(crate) mod driver_thread_projection;
-#[path = "driver_ps_pool_alias.rs"]
-mod driver_ps_pool_alias;
+#[path = "driver_win32k_pages.rs"]
+mod driver_win32k_pages;
 
-pub(crate) fn ps_pool_alias_owns_cap(cap: u64) -> bool { driver_ps_pool_alias::owns_cap(cap) }
+pub(crate) fn win32k_page_alias_owns_cap(cap: u64) -> bool { driver_win32k_pages::owns_cap(cap) }
+
+/// What the use of an absent page at `address` comes to for the driver of `pml4`, when the address
+/// is one of win32k's. Apart from a lack of resources, an error means that win32k has nothing there.
+pub(crate) unsafe fn share_win32k_page(pml4: u64, address: u64) -> Option<Result<(), u32>> {
+    if !driver_win32k_pages::is_win32k_address(address) { return None; }
+    let _durable = crate::allocator::enter_durable();
+    Some(match hosted_domain_identity_for_pml4(pml4) {
+        Some(domain) => driver_win32k_pages::grant_for_access(domain, pml4, address),
+        None => Err(nt_process::STATUS_INVALID_HANDLE),
+    })
+}
 
 #[path = "driver_registry_handles.rs"]
 pub(crate) mod driver_registry_handles;

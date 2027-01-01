@@ -78,6 +78,18 @@ pub(super) unsafe fn service(ch: &PumpChannel, addr: u64, fsr: u64) -> Option<Re
     if fsr & 1 == 0 && crate::driver_launch::locked_pages::mapped_again(ch.pml4, page) {
         return Some(Ok(()));
     }
+    if ch.caps.kind == ReqKind::Irp && fsr & 0x11 == 0 {
+        // An empty page of the driver's own would stand for win32k's data here (#1541).
+        if let Some(shared) = crate::driver_launch::share_win32k_page(ch.pml4, addr) {
+            return Some(shared.map_err(|status| {
+                trace_refusal(ch, addr, fsr, 0);
+                match status {
+                    nt_process::STATUS_INSUFFICIENT_RESOURCES => CpuFault::PageFailed(status),
+                    _ => CpuFault::Exception,
+                }
+            }));
+        }
+    }
     if ch.caps.kind != ReqKind::Irp || fsr & 0x10 != 0 || addr < 0x10000 || is_driver_address(ch, page) {
         return None;
     }

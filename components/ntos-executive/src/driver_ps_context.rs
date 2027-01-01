@@ -21,8 +21,8 @@ pub(super) unsafe fn project(
             (PublishedBody::Process, process_body, EPROCESS_BODY_BYTES),
             (PublishedBody::Thread, thread_body, ETHREAD_BODY_BYTES),
         ] {
-            if driver_ps_pool_alias::contains(address, bytes) {
-                driver_ps_pool_alias::grant(inst, address, bytes)?;
+            if driver_win32k_pages::contains(address, bytes) {
+                driver_win32k_pages::grant(inst, address, bytes)?;
             } else {
                 crate::ps_object_backing::grant_published_body(
                     pm, thread, body, target, crate::executor::local().scratch_base.load(Ordering::Relaxed),
@@ -52,8 +52,8 @@ pub(super) unsafe fn project_irp_effective_process(
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         if effective == original { return Ok(()); }
         use nt_kernel_abi::ps_hosted_x64::EPROCESS_BODY_BYTES;
-        if driver_ps_pool_alias::contains(effective, EPROCESS_BODY_BYTES) {
-            driver_ps_pool_alias::grant(inst, effective, EPROCESS_BODY_BYTES)
+        if driver_win32k_pages::contains(effective, EPROCESS_BODY_BYTES) {
+            driver_win32k_pages::grant(inst, effective, EPROCESS_BODY_BYTES)
         } else {
             crate::ps_object_backing::grant_referenced_body(
                 pm, effective, target,
@@ -88,8 +88,8 @@ pub(super) unsafe fn project_irp_referenced_caller(
             (2, effective, EPROCESS_BODY_BYTES),
         ] {
             if index == 2 && effective == original { continue; }
-            if driver_ps_pool_alias::contains(body, bytes) {
-                driver_ps_pool_alias::grant(inst, body, bytes)?;
+            if driver_win32k_pages::contains(body, bytes) {
+                driver_win32k_pages::grant(inst, body, bytes)?;
             } else {
                 crate::ps_object_backing::grant_referenced_body(
                     pm, body, target,
@@ -127,7 +127,7 @@ pub(super) unsafe fn project_idle(
 }
 
 pub(super) unsafe fn retire(inst: DriverInstance) -> Result<(), u32> {
-    driver_ps_pool_alias::retire(inst)?;
+    driver_win32k_pages::retire(inst)?;
     if !crate::ps_object_backing::references_provider_vspace(inst.pml4) { return Ok(()); }
     let domain = instance_domain_identity(inst).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let target = crate::ps_object_provider::ProviderRoot::hosted(domain, inst.pml4)?;

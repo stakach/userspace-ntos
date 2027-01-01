@@ -323,11 +323,11 @@ pub(crate) fn service(
                     } else {
                         nt_kernel_abi::ps_hosted_x64::ETHREAD_BODY_BYTES
                     };
-                    let projected = if driver_ps_pool_alias::contains(
+                    let projected = if driver_win32k_pages::contains(
                         body,
                         body_bytes,
                     ) {
-                        driver_ps_pool_alias::grant(
+                        driver_win32k_pages::grant(
                             inst,
                             body,
                             body_bytes,
