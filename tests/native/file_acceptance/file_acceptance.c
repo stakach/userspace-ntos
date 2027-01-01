@@ -2298,7 +2298,8 @@ static void section_security_case(void)
 
     status("section-named", NtCreateSection(&section, 0xf001f, &oa, &size, 4, 0x08000000u, 0), SUCCESS);
     status("section-named-query", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
-    eq("section-named-query", "creator", length == sizeof(system_reads) && field(descriptor, 32, 4) == 0x00120089, 1);
+    eq("section-named-query", "creator", length == sizeof(system_reads)
+       && field(descriptor, 32, 4) == 0x00020009 /* without the bits a Section does not have */, 1);
     status("section-named-set", NtSetSecurityObject(section, 4, (void *)deny_all), SUCCESS);
     status("section-named-changed", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
     eq("section-named-changed", "content", length == sizeof(deny_all) && same(descriptor, deny_all, sizeof(deny_all)), 1);
