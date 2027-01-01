@@ -5323,7 +5323,7 @@ fn sec_image_forward_policy() -> SecImageForwardPolicy {
     let slot_pressure = slots_cap != 0 && slot_free <= SEC_IMAGE_PREFETCH_LOW_SLOT_HEADROOM;
     let slot_critical = slots_cap != 0 && slot_free <= SEC_IMAGE_PREFETCH_CRITICAL_SLOT_HEADROOM;
     let frame_registry = client_frame_registry_stats();
-    let untyped_total = UT_TOTAL_BYTES.load(Ordering::Relaxed);
+    let untyped_total = RAM_BLOCKS.total_bytes();
     let untyped_free = crate::low_memory::available_bytes();
     let untyped_soft = untyped_total != 0
         && untyped_free

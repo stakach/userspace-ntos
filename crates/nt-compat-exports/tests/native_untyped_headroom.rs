@@ -12,12 +12,30 @@ fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
     &body[..body.find("\n}\n").unwrap()]
 }
 
-/// The contiguous-memory broker retypes through the second wrapper.
+/// #1504: each wrapper asks for the block with room, names it to the kernel and counts it there.
 #[test]
-fn every_boot_untyped_retype_moves_the_mark() {
+fn every_boot_untyped_retype_uses_and_moves_the_mark_of_one_block() {
+    for wrapper in ["fn untyped_retype(", "unsafe fn untyped_retype_r(", "unsafe fn untyped_retype_from_r("] {
+        let body = function(MAIN, wrapper);
+        let chosen = body.find("let source = retype_source(untyped, obj, bits, num);").unwrap();
+        let named = body.find("untyped_retype(source,")
+            .or(body.find("inout(\"rdi\") source => _")).unwrap();
+        let counted = body.find("note_retype_success(source,")
+            .or(body.find("advance_untyped_mark(source,")).unwrap();
+        assert!(chosen < named && named < counted, "{wrapper}");
+    }
     assert!(function(MAIN, "fn note_retype_success(").contains("advance_untyped_mark("));
-    assert!(function(MAIN, "unsafe fn untyped_retype_from_r(").contains("advance_untyped_mark("));
-    assert!(function(MAIN, "fn root_untyped_free_bytes(").contains("UT_WATERMARK_BYTES"));
+    assert!(function(MAIN, "fn advance_untyped_mark(").contains("RAM_BLOCKS.made("));
+    assert!(function(MAIN, "fn root_untyped_free_bytes(").contains("RAM_BLOCKS.free_bytes()"));
+}
+
+/// A low-memory test has the first block only; memory for devices is nobody else's.
+#[test]
+fn the_other_blocks_are_used_except_for_devices_and_low_memory_tests() {
+    let add = MAIN.find("RAM_BLOCKS.add(").unwrap();
+    let before = &MAIN[add - 700..add];
+    assert!(before.contains("if device_ram == Some(cap) {\n            continue;"));
+    assert!(before.contains("!low_memory::may_use_more_blocks() ||"));
 }
 
 #[test]
