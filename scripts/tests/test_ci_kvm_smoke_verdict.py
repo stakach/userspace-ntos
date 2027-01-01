@@ -64,6 +64,9 @@ class DesktopGateTests(unittest.TestCase):
             # KVM run 52805635755: ndis never learned tcpip's answer, and the card had no adapter.
             "driver callback lost": b"[provider-callback-busy] n/provider/dependent/kind/offset=1/5/14/2/24/\r\n",
             "kernel job lost": b"[kernel-job-stop] stage=run stop=walled\r\n",
+            # KVM run 53102832772: the picture stood still for three minutes, and the run passed.
+            "component worker lost": (b"[component-terminal] delivery retained after failure lane=23 "
+                                      b"generation=1 reason=repark-rejected\r\n"),
             "pool free refused": b"[pool-free-refused] address=0x0x1000e80d910\r\n",
             # KVM run 53076786685: the display stopped for good soon after this.
             "kernel heap exhausted": b"[alloc-oom] size=9306112 align=8 cur=110379928\r\n",

@@ -42,6 +42,7 @@ FAULT_RECORDS = (
     ("driver bugcheck", re.compile(rb"\[fsd-bugcheck\] [^\r\n]*")),
     ("driver callback lost", re.compile(rb"\[provider-callback-busy\] [^\r\n]*")),
     ("kernel job lost", re.compile(rb"\[kernel-job-stop\] [^\r\n]*")),
+    ("component worker lost", re.compile(rb"\[component-terminal\] [^\r\n]*")),
     ("pool free refused", re.compile(rb"\[pool-free-refused\] [^\r\n]*")),
     ("kernel heap exhausted", re.compile(rb"\[alloc-oom\] [^\r\n]*")),
     ("unwind information missing", re.compile(rb"\[seh-unwind-gap\] [^\r\n]*")),
