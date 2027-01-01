@@ -375,3 +375,19 @@ fn code_page_files_use_normal_file_and_section_paths_not_boot_staging() {
         );
     }
 }
+
+/// #282: NT gives an object of a type that does not require security a descriptor only together
+/// with a name (ReactOS `ObInsertObject`).
+#[test]
+fn a_section_without_a_name_is_not_assigned_a_descriptor() {
+    let source = include_str!(
+        "../../../../components/ntos-executive/src/exec_named_data_sections.rs"
+    );
+    let assign = source.find("nt_security::assign_section_security(").unwrap();
+    assert_eq!(source.matches("assign_section_security(").count(), 1);
+    let parent = source[..assign].rfind("let descriptor = match parent {").unwrap();
+    let named = &source[parent..];
+    let named = &named[..named.find("None => None,").unwrap()];
+    assert!(parent + named.len() > assign, "assigned in the named arm only");
+    assert!(source.contains("if let Some(descriptor) = admission.descriptor.take() {"));
+}
