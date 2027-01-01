@@ -17424,17 +17424,18 @@ fn hosted_worker_kpcr(runtime: HostedDriverThreadRuntime) -> Option<(u64, u64)> 
         executive.checked_add(FSD_WORKER_KPCR_OFFSET)?))
 }
 
+/// The worker lanes of a driver host. The same code runs on win32k's lanes, which lie above.
+const FSD_WORKER_LANES: nt_component_suspension::LaneAddressLayout =
+    nt_component_suspension::LaneAddressLayout {
+        base: FSD_WORKER_VADDR,
+        stride: FSD_WORKER_STRIDE,
+        stack_bytes: FSD_WORKER_STACK_FRAMES * 0x1000,
+        ipc_buffer_offset: FSD_WORKER_IPCBUF_OFFSET,
+        capacity: (nt_executive_layout::component::DRIVER_WORKERS.len / FSD_WORKER_STRIDE) as usize,
+    };
+
 fn hosted_worker_component_base_from_rsp(rsp: u64) -> Option<u64> {
-    if rsp < FSD_WORKER_VADDR {
-        return None;
-    }
-    let relative = rsp - FSD_WORKER_VADDR;
-    let offset = relative % FSD_WORKER_STRIDE;
-    if offset >= FSD_WORKER_STACK_FRAMES * 0x1000 {
-        return None;
-    }
-    let slot = relative / FSD_WORKER_STRIDE;
-    FSD_WORKER_VADDR.checked_add(slot.checked_mul(FSD_WORKER_STRIDE)?)
+    FSD_WORKER_LANES.stack_bounds_for_stack_pointer(rsp).map(|(base, _)| base)
 }
 
 /// The part of the running driver thread's stack that is in use.
@@ -20023,8 +20024,8 @@ fn hosted_kpcr_layout() -> Option<(nt_hosted_runtime::HostedCurrentThreadKpcr, u
     }
     nt_hosted_runtime::HostedCurrentThreadKpcr::new(
         FSD_STACK_VADDR, FSD_STACK_BYTES, FSD_KPCR_VA,
-        FSD_WORKER_VADDR, FSD_WORKER_STRIDE, FSD_WORKER_STACK_FRAMES * 0x1000,
-        FSD_WORKER_KPCR_OFFSET,
+        FSD_WORKER_LANES.base, FSD_WORKER_LANES.stride, FSD_WORKER_LANES.capacity as u64,
+        FSD_WORKER_LANES.stack_bytes, FSD_WORKER_KPCR_OFFSET,
     )
     .map(|layout| (layout, rsp))
 }

@@ -4,6 +4,7 @@
 //! as a kernel address.
 
 use nt_compat_exports::memory::MM_USER_PROBE_ADDRESS;
+use nt_component_suspension::LaneAddressLayout;
 use nt_executive_layout::{component, root, USER_ADDRESS_LIMIT};
 
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
@@ -30,6 +31,38 @@ fn the_stacks_of_win32k_lie_above_the_user_addresses() {
     assert!(WIN32K.contains("<= nt_executive_layout::root::WIN32K_STACKS.end()"));
     for other in component::REGIONS {
         assert!(!stacks.overlaps(other), "{}", other.name);
+    }
+}
+
+/// Driver host code runs on win32k's lanes too and tells by the stack pointer where the lane's
+/// IPC buffer is. A range without an end took win32k's stacks for those of driver workers, and the
+/// fifth word of a message went nowhere.
+#[test]
+fn win32ks_stacks_are_not_taken_for_those_of_driver_workers() {
+    const DRIVERS: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    const SPIN: &str = include_str!("../../../components/ntos-executive/src/hosted_driver_spin_wait.rs");
+    let workers = component::DRIVER_WORKERS;
+    let stride = 0x20_0000;
+    let lanes = LaneAddressLayout {
+        base: workers.base,
+        stride,
+        stack_bytes: 0x2_0000,
+        ipc_buffer_offset: 0x4_0000,
+        capacity: (workers.len / stride) as usize,
+    };
+    assert!(lanes.ipc_buffer_for_stack_pointer(workers.end() - stride + 8).is_some());
+    for stack in [workers.end(), root::WIN32K_STACKS.base + 8, root::WIN32K_STACKS.base + stride + 8] {
+        assert_eq!(lanes.ipc_buffer_for_stack_pointer(stack), None);
+    }
+    assert!(DRIVERS.contains("capacity: (nt_executive_layout::component::DRIVER_WORKERS.len / FSD_WORKER_STRIDE) as usize"));
+    for (source, name) in [
+        (DRIVERS, "fn hosted_worker_component_base_from_rsp("),
+        (DRIVERS, "fn hosted_kpcr_layout("),
+        (SPIN, "fn lane_token("),
+    ] {
+        let body = &source[source.find(name).unwrap()..];
+        let body = &body[..body.find("\n}").unwrap()];
+        assert!(!body.contains("FSD_WORKER_VADDR"), "{name} names the range itself");
     }
 }
 
