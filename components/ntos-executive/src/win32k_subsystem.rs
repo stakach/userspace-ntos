@@ -153,18 +153,12 @@ const WIN32K_IMAGE_BYTES: u64 = WIN32K_IMAGE_FRAMES * 0x1000;
 /// Pool arena used by the `ExAllocatePool*` trampolines and component-owned GUI objects. It is
 /// pre-mapped because provider pointers must remain directly dereferenceable, but allocation is a
 /// headered first-fit free list with eager coalescing and tail trimming. Counter at +0, free-list
-/// head at +8, data at +0x1000. Its own 0x0A00_0000 window spans four 2 MiB page tables.
-pub const WIN32K_POOL_VADDR: u64 = 0x0000_0100_0A00_0000;
-pub const WIN32K_POOL_FRAMES: u64 = 2048; // 8 MiB, pre-mapped
+/// head at +8, data at +0x1000.
+pub const WIN32K_POOL_VADDR: u64 = nt_executive_layout::root::PROVIDER_POOL.base;
+pub const WIN32K_POOL_FRAMES: u64 = nt_executive_layout::root::PROVIDER_POOL.len / 0x1000;
 /// Caller alias space for video provider RAM. The preceding 16 MiB band belongs to
 /// the assigned display BAR even before its first VideoPortMapMemory request.
-pub const WIN32K_VIDEO_POOL_ALIAS_VA: u64 = WIN32K_POOL_VADDR + WIN32K_POOL_FRAMES * 0x1000;
-/// Dedicated provider-owned cursor capture pool. Its payload lies above the imported
-/// MmUserProbeAddress without changing the user probe contract for client buffers.
-pub const WIN32K_CURSOR_ALIAS_VADDR: u64 = 0x0000_7fff_ffff_1000;
-pub const WIN32K_CURSOR_ALIAS_FRAMES: u64 = 14;
-const WIN32K_CURSOR_ALIAS_BYTES: u64 = WIN32K_CURSOR_ALIAS_FRAMES * 0x1000;
-const WIN32K_CURSOR_POOL_TAG: u32 = u32::from_be_bytes(*b"ucsU");
+pub const WIN32K_VIDEO_POOL_ALIAS_VA: u64 = WIN32K_FB_END;
 /// The win32k COMPONENT's own stack (32 frames = 128 KiB, own 2 MiB PT). Deliberately NOT at the
 /// hosted-process `STACK_BASE` (0x100_105C_0000): win32k must be able to dereference a GUI client's
 /// stack-built pointers (e.g. winlogon's NtUserCreateWindowStation OBJECT_ATTRIBUTES) at their
@@ -558,8 +552,7 @@ impl Drop for ProviderStackEventActivationGuard {
         }
     }
 }
-const _: () = assert!(WIN32K_HEAP_VADDR + WIN32K_HEAP_FRAMES * 0x1000 <= WIN32K_POOL_VADDR);
-const _: () = assert!(WIN32K_POOL_VADDR + WIN32K_POOL_FRAMES * 0x1000 <= WIN32K_STACK_VADDR);
+const _: () = assert!(WIN32K_HEAP_VADDR + WIN32K_HEAP_FRAMES * 0x1000 <= WIN32K_FB_VA);
 /// Shared handoff page (executive ↔ host). Within the pool's 2 MiB PT window (0x0700..0x0720).
 pub const WIN32K_SHARED_VADDR: u64 = 0x0000_0100_0718_0000;
 
@@ -1978,85 +1971,6 @@ pub type ProviderPoolCensus = shared_pool::PoolCensus;
 
 struct ProviderPoolMemory;
 
-struct CursorAliasMemory;
-
-impl shared_pool::PoolMemory for CursorAliasMemory {
-    fn len(&self) -> u64 { WIN32K_CURSOR_ALIAS_BYTES }
-
-    fn read_u64(&self, offset: u64) -> Option<u64> {
-        if offset.checked_add(8)? > self.len() || offset & 7 != 0 { return None; }
-        Some(unsafe { read_volatile((WIN32K_CURSOR_ALIAS_VADDR + offset) as *const u64) })
-    }
-
-    fn write_u64(&mut self, offset: u64, value: u64) -> bool {
-        if offset.checked_add(8).is_none_or(|end| end > self.len()) || offset & 7 != 0 { return false; }
-        unsafe { write_volatile((WIN32K_CURSOR_ALIAS_VADDR + offset) as *mut u64, value) };
-        true
-    }
-
-    fn zero(&mut self, offset: u64, len: u64) -> bool {
-        if offset.checked_add(len).is_none_or(|end| end > self.len()) { return false; }
-        unsafe { core::ptr::write_bytes((WIN32K_CURSOR_ALIAS_VADDR + offset) as *mut u8, 0, len as usize) };
-        true
-    }
-}
-
-fn cursor_alias_window() -> nt_kernel_exec::provider_kernel_alias::KernelAliasWindow {
-    nt_kernel_exec::provider_kernel_alias::KernelAliasWindow::new(
-        WIN32K_CURSOR_ALIAS_VADDR,
-        WIN32K_CURSOR_ALIAS_BYTES,
-        nt_compat_exports::memory::MM_USER_PROBE_ADDRESS,
-    ).expect("cursor alias VA must be kernel-classified and canonical")
-}
-
-pub(crate) fn is_reserved_cursor_alias_page(page: u64) -> bool {
-    cursor_alias_window().contains_page(page)
-}
-
-/// Not the word in the pool's own header: root does not map the alias pages, and has to see
-/// whether this lock is held.
-static CURSOR_ALIAS_BUSY: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-struct CursorAliasLockGuard;
-
-impl Drop for CursorAliasLockGuard {
-    fn drop(&mut self) {
-        CURSOR_ALIAS_BUSY.store(false, Ordering::Release);
-    }
-}
-
-unsafe fn cursor_alias_lock() -> Option<CursorAliasLockGuard> {
-    let magic = &*((WIN32K_CURSOR_ALIAS_VADDR + shared_pool::MAGIC_OFFSET) as *const AtomicU64);
-    if magic.load(Ordering::Acquire) != shared_pool::MAGIC { return None; }
-    let mut poll = LockPoll::new(b"cursor-alias-pool");
-    while CURSOR_ALIAS_BUSY
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        poll.yield_once();
-    }
-    Some(CursorAliasLockGuard)
-}
-
-unsafe fn cursor_alias_alloc(size: u64) -> u64 {
-    let Some(_guard) = cursor_alias_lock() else { return 0; };
-    cursor_alias_window().allocate(&mut CursorAliasMemory, size).map_or(0, |allocation| allocation.address)
-}
-
-unsafe fn cursor_alias_free(address: u64) -> bool {
-    let Some(_guard) = cursor_alias_lock() else { return false; };
-    cursor_alias_window().free(&mut CursorAliasMemory, address).is_ok()
-}
-
-unsafe fn initialize_cursor_alias_pool() -> bool {
-    let magic = &*((WIN32K_CURSOR_ALIAS_VADDR + shared_pool::MAGIC_OFFSET) as *const AtomicU64);
-    if magic.load(Ordering::Relaxed) != 0 { return false; }
-    if cursor_alias_window().initialize(&mut CursorAliasMemory).is_err() { return false; }
-    magic.store(shared_pool::MAGIC, Ordering::Release);
-    true
-}
-
 impl shared_pool::PoolMemory for ProviderPoolMemory {
     fn len(&self) -> u64 {
         WIN32K_POOL_FRAMES * 0x1000
@@ -2184,7 +2098,6 @@ unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, Provid
 /// processor to release them, so root lets it run before it stops the lane.
 pub(crate) unsafe fn short_lock_held() -> bool {
     PROVIDER_METADATA_BUSY.load(Ordering::Acquire)
-        || CURSOR_ALIAS_BUSY.load(Ordering::Acquire)
         || provider_pool_ready()
             && (&*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64))
                 .load(Ordering::Acquire) != nt_hosted_runtime::HOSTED_POOL_LOCK_FREE
@@ -2799,7 +2712,6 @@ unsafe fn pool_alloc(size: u64) -> u64 {
 /// +8, payload starts at +0x1000.
 pub const WIN32K_FTYP_VADDR: u64 = 0x0000_0100_0B00_0000;
 pub const WIN32K_FTYP_FRAMES: u64 = 512; // 2 MiB (own window, pre-mapped)
-const _: () = assert!(WIN32K_FB_VA + 0x0100_0000 <= WIN32K_POOL_VADDR);
 const _: () = assert!(WIN32K_VIDEO_POOL_ALIAS_VA < WIN32K_FTYP_VADDR);
 /// FreeType's `EngAllocMem` tag ('FTYP', little-endian) — see the ftfd ft_alloc disasm.
 pub const FTYP_TAG: u64 = 0x5059_5446;
@@ -10694,9 +10606,7 @@ extern "win64" fn s_mm_map_view_of_section(
 /// tagged allocations (unbounded) go to a separate arena so they can't starve the main pool.
 extern "win64" fn s_ex_alloc_pool_with_tag(_pool: u64, size: u64, tag: u64) -> u64 {
     unsafe {
-        if tag as u32 == WIN32K_CURSOR_POOL_TAG {
-            cursor_alias_alloc(size)
-        } else if (tag as u32) as u64 == FTYP_TAG {
+        if (tag as u32) as u64 == FTYP_TAG {
             reclaiming_pool_alloc(size)
         } else {
             provider_pool_alloc_tagged(size, false, tag as u32)
@@ -10801,11 +10711,6 @@ unsafe fn release_monitor_array_projection(p: u64) -> Option<bool> {
 
 extern "win64" fn s_ex_free_pool_with_tag(p: u64, _tag: u64) {
     unsafe {
-        if (WIN32K_CURSOR_ALIAS_VADDR..WIN32K_CURSOR_ALIAS_VADDR + WIN32K_CURSOR_ALIAS_BYTES).contains(&p) {
-            if cursor_alias_free(p) { return; }
-            print_str(b"[win32k-host] invalid cursor alias pool free\n");
-            park();
-        }
         let in_provider_pool = provider_pool_contains(p);
         if in_provider_pool && source_irp::is_source_irp(p) {
             print_str(b"[win32k-host] source IRP requires exact retirement, not ExFreePool\n");
@@ -16991,9 +16896,9 @@ const DATA_EXPORTS: &[(&str, u64)] = &[
     ("LpcPortObjectType", 0),
     ("SeExports", WIN32K_SE_EXPORTS_VA),
     ("NlsMbCodePageTag", WIN32K_NLS_MB_TAG_VA),
-    ("MmSystemRangeStart", 0xFFFF_0800_0000_0000),
-    ("MmUserProbeAddress", 0x0000_7FFF_FFFF_0000),
-    ("MmHighestUserAddress", 0x0000_7FFF_FFFF_EFFF),
+    ("MmSystemRangeStart", crate::USER_ADDRESS_LIMIT),
+    ("MmUserProbeAddress", crate::USER_ADDRESS_LIMIT),
+    ("MmHighestUserAddress", crate::USER_ADDRESS_LIMIT - 1),
     ("MmSectionObjectType", 0),
     ("PsJobType", 0),
     ("MmWriteableSharedUserData", WIN32K_KUSER_SHARED_DATA_VA),
@@ -17488,10 +17393,6 @@ pub unsafe extern "C" fn win32k_subsystem_entry(heap_frames: u64) -> ! {
     }
     if !provider_pool_ready() {
         print_str(b"[win32k-host] ERROR: provider pool metadata is not initialized\n");
-        park();
-    }
-    if !initialize_cursor_alias_pool() {
-        print_str(b"[win32k-host] ERROR: cursor alias pool initialization failed\n");
         park();
     }
     if registered_provider_wait_domain().is_none() {
@@ -19237,8 +19138,9 @@ unsafe fn unicode_string_equals_ignore_ascii_case(address: u64, expected: &[u8])
 }
 
 const fn user_pointer_range_valid(address: u64, bytes: u64) -> bool {
-    const USER_PROBE_ADDRESS: u64 = 0x0000_7FFF_FFFF_0000;
-    address != 0 && address < USER_PROBE_ADDRESS && bytes <= USER_PROBE_ADDRESS - address
+    address != 0
+        && address < crate::USER_ADDRESS_LIMIT
+        && bytes <= crate::USER_ADDRESS_LIMIT - address
 }
 
 const fn message_is_broadcastable(message: u64) -> bool {
@@ -20028,12 +19930,12 @@ unsafe fn record_registered_ntuser_handler() {
 /// Reserved caller aperture for the assigned display resource grant. Actual visibility belongs
 /// to the video-memory mapping transaction, never to loading a particular display image.
 pub const WIN32K_FB_VA: u64 = 0x0000_0100_0900_0000;
+pub const WIN32K_FB_END: u64 = WIN32K_FB_VA + 0x0100_0000;
 
 /// Reservation geometry is not mapping authority. Only the exact resource or pinned RAM
 /// transaction may populate its band; an unbacked fault must not acquire private memory.
 pub(crate) const fn is_reserved_win32k_video_aperture(address: u64) -> bool {
-    (address >= WIN32K_FB_VA && address < WIN32K_POOL_VADDR)
-        || (address >= WIN32K_VIDEO_POOL_ALIAS_VA && address < WIN32K_FTYP_VADDR)
+    address >= WIN32K_FB_VA && address < WIN32K_FTYP_VADDR
 }
 
 

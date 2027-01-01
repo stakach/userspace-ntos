@@ -9,7 +9,7 @@ pub struct PhysicalMapping {
 }
 
 /// Highest address accepted by NT's user-buffer probe helpers on this x64 target.
-pub const MM_USER_PROBE_ADDRESS: u64 = 0x0000_7fff_ffff_0000;
+pub const MM_USER_PROBE_ADDRESS: u64 = 0x0000_07ff_ffff_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserProbeError {

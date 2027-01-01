@@ -9,7 +9,7 @@
 /// Lowest address user mode may map; the first 64 KiB is never valid user memory.
 pub const MM_LOWEST_USER_ADDRESS: u64 = 0x0000_0000_0001_0000;
 /// `MmUserProbeAddress` on x64: the first address a user-mode probe rejects.
-pub const MM_USER_PROBE_ADDRESS: u64 = 0x0000_7FFF_FFFF_0000;
+pub const MM_USER_PROBE_ADDRESS: u64 = 0x0000_07FF_FFFF_0000;
 pub const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 
 /// Byte offset from the syscall-entry RSP to stack argument index 4 (the fifth argument).
