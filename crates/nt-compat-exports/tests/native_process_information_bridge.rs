@@ -86,6 +86,10 @@ fn a_parked_query_keeps_the_process_it_arrived_for() {
         .unwrap();
     assert!(!parked.contains("current_query_process("), "the window belongs to whoever runs now");
     assert!(parked.contains("names_live_process(handler, self.effective)"));
+    // A client's call is its own authority. Only a driver's own job is in the retained table, so
+    // asking that table refused every query.
+    assert!(!parked.contains("resolve_retained("));
+    assert!(parked.contains("handler.pm.validate_native_handle_caller(self.caller)"));
     assert!(submit.contains("current_query_process("));
     assert!(submit.contains("names_live_process(handler, effective)"));
 }

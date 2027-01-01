@@ -38,6 +38,7 @@ enum Phase {
 
 struct Work {
     channel: spawn_hosts::PumpChannel,
+    caller: nt_process::native_handle::NativeHandleCaller,
     /// The process selected for the caller when the query arrived.
     effective: WindowOwner,
     route: nt_component_suspension::peer_registry::PeerRoute,
@@ -115,24 +116,19 @@ impl Work {
                     self.indeterminate = true;
                     return Step::Wait;
                 }
-                // The initiating scope owns the caller reference through this parked job.
-                // Resolve its original dispatch instead of asking for a fresh caller scope.
-                let caller = match crate::provider_registry_caller::resolve_retained(
-                    self.route, self.dispatch, self.channel.pml4,
-                ) {
-                    Ok(caller) => caller,
-                    Err(status) => {
-                        self.status = status as i32;
-                        self.phase = Phase::ReadyReply;
-                        return Step::Progress;
-                    }
-                };
+                // The client's call is still running, so the caller captured from it is valid
+                // until its process is taken down.
+                if let Err(status) = handler.pm.validate_native_handle_caller(self.caller) {
+                    self.status = status as i32;
+                    self.phase = Phase::ReadyReply;
+                    return Step::Progress;
+                }
                 let Some(logical) = self.channel.logical_caller else {
                     self.status = INVALID_HANDLE as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
                 };
-                if caller.effective_process() != logical.thread().process_id()
+                if self.caller.effective_process() != logical.thread().process_id()
                     || !validate_provider_logical_caller(logical)
                 {
                     self.status = INVALID_HANDLE as i32;
@@ -421,7 +417,7 @@ pub(crate) unsafe fn service_win32k_process_query_request(
         return reject(RESOURCES);
     }
     (&mut *core::ptr::addr_of_mut!(WORK)).push(Work {
-        channel: *channel, effective, route, dispatch, source, reply: reply_cap, token, badge, mi,
+        channel: *channel, caller, effective, route, dispatch, source, reply: reply_cap, token, badge, mi,
         address: packet, length: packet_length, generation: packet_generation,
         packet: None, phase: Phase::Capture, status: 0, indeterminate: false,
     });
