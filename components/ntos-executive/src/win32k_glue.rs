@@ -2888,6 +2888,8 @@ pub(crate) unsafe fn user_callback_return_readiness(
                 client: shared_page_client_identity(win32k_client_context_from_callback_client(client)),
             };
             match crate::win32k_shared_page_authority::reacquire_readiness(page_identity) {
+                Ok(nt_user_callback::SharedPageReacquireReadiness::Ready)
+                    if client_window_is_busy() => UserCallbackReturnReadiness::Deferred,
                 Ok(nt_user_callback::SharedPageReacquireReadiness::Ready) => {
                     UserCallbackReturnReadiness::Ready
                 }
