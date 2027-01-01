@@ -8,8 +8,8 @@ use nt_user_host::ps_object_security::{
 
 pub(crate) struct PsBootstrapSeed {
     pub ps: nt_user_host::ps_bootstrap::PsBootstrapState,
-    pub pids: [nt_process::ProcessId; HOSTED_PROCESS_MANAGER_SEED_COUNT],
-    pub main_tids: [nt_process::ThreadId; HOSTED_PROCESS_MANAGER_SEED_COUNT],
+    /// The session manager and its first thread: the only process the kernel starts itself.
+    pub session_manager: nt_process::ClientId,
 }
 
 static mut BOOTSTRAP: BootstrapStore<PsBootstrapSeed> = BootstrapStore::new();
@@ -165,13 +165,11 @@ pub(crate) unsafe fn take() -> PsBootstrapSeed {
         .expect("Ps bootstrap must be initialized and transferred only once")
 }
 
-pub(crate) unsafe fn hosted_main_client_id(pi: usize) -> Option<nt_process::ClientId> {
+pub(crate) unsafe fn session_manager_client_id() -> Option<nt_process::ClientId> {
     (&*core::ptr::addr_of!(BOOTSTRAP))
         .with_ref(|seed| {
-            let &pid = seed.pids.get(pi)?;
-            let &tid = seed.main_tids.get(pi)?;
-            let client_id = seed.ps.process_manager().client_id(tid)?;
-            (client_id.unique_process == pid).then_some(client_id)
+            let client_id = seed.ps.process_manager().client_id(seed.session_manager.unique_thread)?;
+            (client_id == seed.session_manager).then_some(client_id)
         })
         .ok()
         .flatten()
@@ -251,8 +249,6 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
     let system = pm
         .initial_system_identity()
         .expect("bootstrap owns initial System identity");
-    let mut pids = [0; HOSTED_PROCESS_MANAGER_SEED_COUNT];
-    let mut main_tids = [0; HOSTED_PROCESS_MANAGER_SEED_COUNT];
 
     pm.reserve_modules(64);
     pm.reserve_process_capacity(MAX_PI + 1);
@@ -269,37 +265,23 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
     PM_HANDLE_CAP_MAX.store(0, Ordering::Relaxed);
     PM_HANDLE_CAP_GROWTHS.store(0, Ordering::Relaxed);
 
-    for pi in 0..HOSTED_PROCESS_MANAGER_SEED_COUNT {
-        let image = hosted_process_manager_seed_image(pi).expect("bootstrap seed index is bounded");
-        let parent = if pi == 0 {
-            system.process_id()
-        } else {
-            pids[0]
-        };
-        // The kernel seeds these on behalf of the initial System thread (PspCreateProcess).
-        let security = assign_process_object_security(pm, tokens, system.thread_id(), Some(parent))?;
-        let pid = pm.create_process(image.process_name, Some(parent), None);
-        pm.insert_process_security(pid, security)?;
-        let token = tokens.insert(nt_security::AccessToken::system());
-        assert_eq!(pm.replace_process_primary_token(pid, Some(token)), Ok(None));
-        pids[pi] = pid;
-    }
-    for &pid in &pids {
-        pm.reserve_process_threads(pid, 1 + PM_RUNTIME_THREAD_SLOTS);
-        assert!(pm.set_peb_base(pid, ClientEnvironment::NATIVE.peb));
-    }
-    for (pi, &pid) in pids.iter().enumerate() {
-        // PspCreateThread's subject is the creating (System) process.
-        let security = assign_thread_object_security(pm, tokens, system.process_id())?;
-        main_tids[pi] = pm.create_thread(pid, 0, 0, false)?;
-        pm.insert_thread_security(main_tids[pi], security)?;
-    }
-    for &pid in &pids {
-        pm.reserve_handles(pid, PM_HANDLE_RESERVE);
-    }
+    // The kernel creates the session manager on behalf of the initial System thread
+    // (PspCreateProcess). Every later process is created by a program that runs.
+    let parent = system.process_id();
+    let security = assign_process_object_security(pm, tokens, system.thread_id(), Some(parent))?;
+    let pid = pm.create_process(smss_bootstrap_image().process_name, Some(parent), None);
+    pm.insert_process_security(pid, security)?;
+    let token = tokens.insert(nt_security::AccessToken::system());
+    assert_eq!(pm.replace_process_primary_token(pid, Some(token)), Ok(None));
+    pm.reserve_process_threads(pid, 1 + PM_RUNTIME_THREAD_SLOTS);
+    assert!(pm.set_peb_base(pid, ClientEnvironment::NATIVE.peb));
+    // PspCreateThread's subject is the creating (System) process.
+    let security = assign_thread_object_security(pm, tokens, system.process_id())?;
+    let tid = pm.create_thread(pid, 0, 0, false)?;
+    pm.insert_thread_security(tid, security)?;
+    pm.reserve_handles(pid, PM_HANDLE_RESERVE);
     Ok(PsBootstrapSeed {
         ps,
-        pids,
-        main_tids,
+        session_manager: nt_process::ClientId { unique_process: pid, unique_thread: tid },
     })
 }
