@@ -2,7 +2,8 @@
 
 Consoles draw one font in fixed cells, so every character always has the same pixels. Optical
 recognition guesses at them and depends on what shines through a window. Comparing the cells
-with the font doesn't: the glyphs' bright pixels are the same in front of any background.
+with the font doesn't: glass leaves the glyphs' bright pixels as they are and only lifts the dim
+ones on their edges.
 """
 
 import json
@@ -13,8 +14,10 @@ CELL_HEIGHT = 16
 UNKNOWN = "\N{REPLACEMENT CHARACTER}"
 
 # Text pixels are brighter than this in the green channel, which is the middle one of the three
-# subpixels; the background stays below it.
+# subpixels; the background stays below it. Over bright wallpaper, glass can lift a glyph's dim
+# edge above it too, but not to the second level.
 _BRIGHT = 128
+_SURELY_BRIGHT = 165
 # The underscore is a thin gray line. It is told by its step from the row above.
 _UNDERSCORE_ROW = 15
 _UNDERSCORE_STEP = 40
@@ -32,41 +35,39 @@ _CURSOR = _mask([0] * 12 + [0xFF] * 4)
 def _load_font():
     """Each character's pixels: 16 rows of 8, the left one in the highest bit."""
     path = Path(__file__).with_name("ci_kvm_console_font.json")
-    return {int(pixels, 16): character
+    font = {int(pixels, 16): character
             for character, pixels in json.loads(path.read_text()).items()}
+    return font | {0: " "}
 
 
 _FONT = _load_font()
 
 
-def _character(cell, underlined):
-    """Name the glyph that explains a cell, apart from pixels on its edge."""
-    exact = _FONT.get(cell)
-    if exact is not None:
-        return exact
-    if cell & _INSIDE == 0:
-        return "_" if underlined else " "
-    matches = [glyph for glyph in _FONT
-               if glyph & ~cell == 0 and (cell & ~glyph) & _INSIDE == 0]
-    if not matches:
+def _character(bright, surely_bright):
+    """Name the glyph that explains a cell best, or `UNKNOWN` if none or several do."""
+    if bright in _FONT:
+        return _FONT[bright]
+    fits = sorted(((glyph ^ bright).bit_count(), character) for glyph, character in _FONT.items()
+                  if glyph & ~bright == 0 and surely_bright & ~glyph & _INSIDE == 0)
+    if not fits or len(fits) > 1 and fits[0][0] == fits[1][0]:
         return UNKNOWN
-    # One glyph can contain another, such as ":" the ".": the larger explains more.
-    return _FONT[max(matches, key=int.bit_count)]
+    return fits[0][1]
 
 
 def read_cells(width, pixels, left, top, columns, rows):
     """Return the text of a grid of cells, one line for each row."""
     lines = []
     for row in range(rows):
-        cells = [0] * columns
+        cells = [(0, 0)] * columns
         for y in range(top + row * CELL_HEIGHT, top + (row + 1) * CELL_HEIGHT):
             start = (y * width + left) * 3 + 1
             greens = pixels[start:start + columns * CELL_WIDTH * 3:3]
             for column in range(columns):
-                bits = 0
+                bright, surely = cells[column]
                 for green in greens[column * CELL_WIDTH:(column + 1) * CELL_WIDTH]:
-                    bits = bits << 1 | (green >= _BRIGHT)
-                cells[column] = cells[column] << CELL_WIDTH | bits
+                    bright = bright << 1 | (green >= _BRIGHT)
+                    surely = surely << 1 | (green >= _SURELY_BRIGHT)
+                cells[column] = bright, surely
         line = top + row * CELL_HEIGHT + _UNDERSCORE_ROW
 
         def underlined(column):
@@ -75,7 +76,11 @@ def read_cells(width, pixels, left, top, columns, rows):
                        - pixels[((line - 1) * width + x + dx) * 3 + 1] >= _UNDERSCORE_STEP
                        for dx in range(CELL_WIDTH))
 
-        lines.append("".join(
-            _character(cell & ~_CURSOR if cell & _CURSOR == _CURSOR else cell, underlined(column))
-            for column, cell in enumerate(cells)).rstrip())
+        text = ""
+        for column, (bright, surely) in enumerate(cells):
+            if surely & _CURSOR == _CURSOR:
+                bright, surely = bright & ~_CURSOR, surely & ~_CURSOR
+            character = _character(bright, surely)
+            text += "_" if character == " " and underlined(column) else character
+        lines.append(text.rstrip())
     return "\n".join(lines).rstrip() + "\n"

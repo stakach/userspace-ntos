@@ -56,6 +56,17 @@ class ConsoleTextTests(unittest.TestCase):
         self.assertTrue(proof.passed, proof.error)
         self.assertEqual(proof.ocr_text, TEXT)
 
+    def test_text_over_bright_wallpaper_is_read(self):
+        # KVM 53131436417: the wallpaper shines through the lower left of the window.
+        text, = visual._console_texts(self.image(
+            "console_glass_53131436417/processes.ppm.gz"))
+        self.assertNotIn(console_text.UNKNOWN, text)
+        self.assertEqual(text.splitlines()[-5:], [
+            "conhost.exe                    880           1     12,492 K",
+            "charmap.exe                   1060           1     12,460 K",
+            "tasklist.exe                  1248           1      4,464 K",
+            "", r"C:\Users\User>"])
+
     def test_a_covered_character_is_unknown(self):
         (left, top), = visual._console_text_origins(*visual.read_ppm(self.image(DIRECTORY)))
         # Something bright in the middle of the first line's "L".
@@ -77,7 +88,7 @@ class ConsoleTextTests(unittest.TestCase):
         self.assertEqual(len(set(font.values())), len(font))
         for character, pixels in font.items():
             self.assertEqual(len(pixels), 32, character)
-            self.assertEqual(console_text._character(int(pixels, 16), False), character)
+            self.assertEqual(console_text._character(int(pixels, 16), 0), character)
 
 
 if __name__ == "__main__":
