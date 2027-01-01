@@ -1,7 +1,6 @@
 //! Generation-owned scanout alias for a hosted display provider's GOP handoff.
 
 use super::*;
-use nt_pnp_context::resource_mapping::MappingCache;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase { Mapping, Ready, Uncertain, Retired }
@@ -224,7 +223,9 @@ pub(super) unsafe fn map_scanout(
         // Adopt before PageMap; a nonzero error after entry leaves the effect uncertain.
         rows[index].owner.as_mut().unwrap().adopt_alias_cap(cap, true);
         if page_map_r(cap, target_va,
-            hosted_resource_mapping::page_map_rights(RW_NX, MappingCache::Uncached), inst.pml4) != 0 {
+            hosted_resource_mapping::page_map_rights(
+                RW_NX, hosted_resource_mapping::device_page_cache(expected_phys)),
+            inst.pml4) != 0 {
             uncertain!();
         }
     }

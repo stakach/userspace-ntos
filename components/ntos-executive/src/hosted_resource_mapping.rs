@@ -6,7 +6,7 @@ use nt_pnp_context::resource_mapping::{
     ResourceMappingTable,
 };
 
-pub(super) use crate::hosted_page_cache::page_map_rights;
+pub(super) use crate::hosted_page_cache::{device_page_cache, page_map_rights};
 
 static mut MAPPINGS: ResourceMappingTable = ResourceMappingTable::new();
 
@@ -69,6 +69,15 @@ unsafe fn release(receipt: OwnerReceipt) -> Result<(), nt_status::NtStatus> {
     }
 }
 
+/// What a run of frames is made of.
+#[derive(Clone, Copy)]
+pub(super) enum RunMemory {
+    /// Ordinary memory, always cached.
+    Ram,
+    /// Registers or pixels of a device; each page has its own cache type.
+    Device,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn map_run(
     instance_index: usize,
@@ -80,7 +89,7 @@ pub(super) unsafe fn map_run(
     frame_base: u64,
     pages: u64,
     rights: u64,
-    cache: MappingCache,
+    memory: RunMemory,
 ) -> Result<(), nt_status::NtStatus> {
     let _durable = crate::allocator::enter_durable();
     let bytes = pages
@@ -116,6 +125,10 @@ pub(super) unsafe fn map_run(
         if expected.is_some_and(|expected| expected != physical_page) {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
+        let cache = match memory {
+            RunMemory::Ram => MappingCache::WriteBack,
+            RunMemory::Device => device_page_cache(physical_page),
+        };
         let key = MappingKey {
             domain: MappingDomain {
                 id: domain.domain_id.raw(),

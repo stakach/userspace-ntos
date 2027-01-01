@@ -38,7 +38,7 @@ pub(crate) unsafe fn service_fault(
                     id: domain.domain_id.raw(),
                     cookie: domain.cookie,
                 })
-            || key.cache != MappingCache::Uncached
+            || key.cache == MappingCache::WriteBack
             || (fsr & 2 != 0 && key.rights & 1 == 0)
         {
             return None;

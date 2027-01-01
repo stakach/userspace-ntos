@@ -35,6 +35,12 @@ fn trace_hosted_mm_map_io_space(phys: u64, length: u64, cache: u32, result: u64,
 pub(super) fn map_io_space(phys: u64, length: u64, cache: u32) -> u64 {
     unsafe {
         let shared = hosted_component_resource_shared_va();
+        // A page of device memory has one cache type for all its mappings. NT, too, ignores the
+        // requested one when the page is already mapped with another.
+        let device_cache = match cache {
+            MM_WRITE_COMBINED => MM_NON_CACHED,
+            other => other,
+        };
         if length == 0 || phys.checked_add(length).is_none() {
             trace_hosted_mm_map_io_space(phys, length, cache, 0, b"range");
             return 0;
@@ -46,7 +52,7 @@ pub(super) fn map_io_space(phys: u64, length: u64, cache: u32) -> u64 {
             length,
             true,
         ) {
-            if cache != MM_NON_CACHED {
+            if device_cache != MM_NON_CACHED {
                 trace_hosted_mm_map_io_space(phys, length, cache, 0, b"cache-mismatch");
                 return 0;
             }
@@ -54,7 +60,7 @@ pub(super) fn map_io_space(phys: u64, length: u64, cache: u32) -> u64 {
                 trace_hosted_mm_map_io_space(phys, length, cache, 0, b"invalid-grant");
                 return 0;
             }
-            let result = submit_mmio_map_request(phys, length, cache).unwrap_or(0);
+            let result = submit_mmio_map_request(phys, length, device_cache).unwrap_or(0);
             trace_hosted_mm_map_io_space(phys, length, cache, result, b"resource-request");
             return result;
         }
@@ -66,7 +72,7 @@ pub(super) fn map_io_space(phys: u64, length: u64, cache: u32) -> u64 {
             // A live GOP/Dxg registration may own the scanout without a PnP memory grant.
             // The same authenticated root request path checks its publication and records an
             // independent receipt even when the generation's VA projection already exists.
-            if let Some(projected) = submit_mmio_map_request(phys, length, cache) {
+            if let Some(projected) = submit_mmio_map_request(phys, length, device_cache) {
                 trace_hosted_mm_map_io_space(phys, length, cache, projected, b"root-request");
                 return projected;
             }

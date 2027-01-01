@@ -31615,7 +31615,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         FB_VADDR + page * 0x1000,
                         hosted_page_cache::page_map_rights(
                             RW_NX,
-                            nt_pnp_context::resource_mapping::MappingCache::Uncached,
+                            nt_pnp_context::resource_mapping::MappingCache::of_device_page(
+                                region.paddr + page * 0x1000,
+                                fb_paddr,
+                                fb_size,
+                            ),
                         ),
                         CAP_INIT_THREAD_VSPACE,
                     ) != 0
