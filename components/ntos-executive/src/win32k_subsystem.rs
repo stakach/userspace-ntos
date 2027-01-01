@@ -164,10 +164,11 @@ pub const WIN32K_VIDEO_POOL_ALIAS_VA: u64 = WIN32K_FB_VA + 0x0100_0000;
 /// stack-built pointers (e.g. winlogon's NtUserCreateWindowStation OBJECT_ATTRIBUTES) at their
 /// IDENTITY VA (STACK_BASE region) via the per-client attach — so that VA MUST be free in win32k's
 /// own VSpace (else win32k's own stack shadows it and the client pointer reads win32k's stack garbage).
-pub const WIN32K_STACK_VADDR: u64 = 0x0000_0100_0D00_0000;
+/// It lies above the user addresses, like every stack of NT's kernel, and no other component has
+/// anything there (#1541).
+pub const WIN32K_STACK_VADDR: u64 = nt_executive_layout::root::WIN32K_STACKS.base;
 /// On-demand physical execution lanes share win32k's VSpace but own disjoint stacks and IPC pages.
-/// The arena ends before the FSD image at 0x100_0E00_0000.
-pub const WIN32K_LANE_ARENA_VADDR: u64 = 0x0000_0100_0D20_0000;
+pub const WIN32K_LANE_ARENA_VADDR: u64 = WIN32K_STACK_VADDR + 0x20_0000;
 pub const WIN32K_LANE_STRIDE: u64 = 0x0004_0000;
 pub const WIN32K_LANE_STACK_FRAMES: u64 = 32;
 pub const WIN32K_LANE_IPCBUF_OFFSET: u64 = 0x0002_0000;
@@ -176,7 +177,7 @@ pub const WIN32K_LANE_KPCR_OFFSET: u64 = 0x0002_1000;
 pub const WIN32K_LANE_CAPACITY: usize = 48;
 const _: () = assert!(
     WIN32K_LANE_ARENA_VADDR + WIN32K_LANE_CAPACITY as u64 * WIN32K_LANE_STRIDE
-        <= crate::driver_launch::FSD_CODE_VA
+        <= nt_executive_layout::root::WIN32K_STACKS.end()
 );
 const _: () = assert!(WIN32K_LANE_STACK_FRAMES * 0x1000 <= WIN32K_LANE_IPCBUF_OFFSET);
 const _: () = assert!(WIN32K_LANE_IPCBUF_OFFSET + 0x1000 <= WIN32K_LANE_STRIDE);

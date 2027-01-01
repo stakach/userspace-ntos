@@ -629,6 +629,20 @@ pub(crate) unsafe fn win32k_physical_lane_count() -> usize {
         .unwrap_or(0)
 }
 
+/// The root's capability to the frame behind a page of a lane's stack. A lane keeps its stack for
+/// good. `None` beside the stacks.
+pub(crate) unsafe fn win32k_stack_frame(page: u64) -> Option<u64> {
+    let lane = win32k_physical_lanes_mut().iter().find(|lane| {
+        page >= lane.stack_base && page < lane.stack_base + lane.stack_frames * 0x1000
+    })?;
+    let base = match (&lane.primary, &lane.worker) {
+        (Some(primary), _) => primary.stack_frame_base,
+        (None, Some(worker)) => worker.stack_frame_base,
+        (None, None) => return None,
+    };
+    (base != 0).then(|| base + (page - lane.stack_base) / 0x1000)
+}
+
 /// Translate a stack target only through its retained physical peer. The returned VA is valid
 /// while the lane remains retained; callers must still pin the active stack range across async IO.
 pub(crate) unsafe fn win32k_stack_alias_for_route(

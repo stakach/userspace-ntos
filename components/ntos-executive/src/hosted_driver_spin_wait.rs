@@ -26,10 +26,8 @@ pub(super) fn lane_token() -> u64 {
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)); }
     if (FSD_STACK_VADDR..FSD_STACK_VADDR + FSD_STACK_BYTES).contains(&rsp) {
         FSD_STACK_VADDR
-    } else if rsp >= FSD_WORKER_VADDR && FSD_WORKER_STRIDE != 0 {
-        FSD_WORKER_VADDR + (rsp - FSD_WORKER_VADDR) / FSD_WORKER_STRIDE * FSD_WORKER_STRIDE
     } else {
-        rsp & !0xfff
+        hosted_worker_component_base_from_rsp(rsp).unwrap_or(rsp & !0xfff)
     }
 }
 

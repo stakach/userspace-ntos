@@ -176,6 +176,25 @@ unsafe fn reject(stage: &[u8], slot: u64, status: i32) -> (i32, u64) {
     (status, 0)
 }
 
+/// The status argument of `SendIoctl`.
+const SEND_IOCTL_STATUS: usize = 5;
+static FAILED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+const FAILED_REQUEST_LIMIT: u64 = 32;
+
+/// A request that the provider took and answered with an error, which the Boolean result hides.
+unsafe fn trace_failed_request(tail: &BridgeTail) {
+    let Some((_, status)) = &tail.targets[SEND_IOCTL_STATUS] else { return };
+    let (code, status) = (tail.caller_args[0], read_volatile(*status as *const i32));
+    if status >= 0 || FAILED_REQUESTS.fetch_add(1, Ordering::Relaxed) >= FAILED_REQUEST_LIMIT {
+        return;
+    }
+    print_str(b"[wddm-bridge] request failed code=0x");
+    print_hex(code as u32);
+    print_str(b" status=0x");
+    print_hex(status as u32);
+    print_str(b"\n");
+}
+
 /// One routed bridge call from the exact physical win32k lane: `(status, provider result)`.
 /// `entry_rsp` is the entry's stack pointer; the caller's arguments start at `entry_rsp + 8`.
 pub(crate) unsafe fn service(
@@ -534,6 +553,7 @@ impl BridgeTail {
             &mut result, false);
         trace(b"done", self.slot, self.provider_rva,
             &self.caller_args[..self.argument_count], result);
+        trace_failed_request(&self);
         WddmBridgeProgress::Reply((STATUS_SUCCESS, result))
     }
 }

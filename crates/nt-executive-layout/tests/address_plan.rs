@@ -154,6 +154,7 @@ fn every_root_band_is_where_the_plan_says() {
             0x0800_0080_0000,
             0x0800_0480_0000,
         ),
+        (&root::WIN32K_STACKS, 0x0800_0480_0000, 0x0800_0580_0000),
         (&root::DEVICE_MAPPINGS, 0x4000_0000_0000, 0x4001_0000_0000),
         (&root::PS_OBJECTS, 0x4080_0000_0000, 0x4100_0000_0000),
     ];

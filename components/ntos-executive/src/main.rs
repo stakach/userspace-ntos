@@ -33270,10 +33270,10 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     lazy_image: true,
                     map_heap_pt: true,
                     // win32k's OWN stack at WIN32K_STACK_VADDR (NOT STACK_BASE — that VA must stay free
-                    // for the per-client attach). Its own dedicated PT (128 KiB fits one PT).
+                    // for the per-client attach). 128 KiB fit one page table.
                     stack_base: win32k_subsystem::WIN32K_STACK_VADDR,
                     stack_frames,
-                    stack_dedicated_pt: true,
+                    stack_paging: spawn_hosts::StackPaging::Hierarchy,
                     regions: &regions[..n],
                     granted: GrantedCaps {
                         result_ntfn: None,

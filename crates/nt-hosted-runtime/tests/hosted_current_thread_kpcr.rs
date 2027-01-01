@@ -4,6 +4,7 @@ const PRIMARY_STACK: u64 = 0x1000_0000;
 const PRIMARY_KPCR: u64 = 0x1004_1000;
 const WORKERS: u64 = 0x1100_0000;
 const STRIDE: u64 = 0x20_0000;
+const SLOTS: u64 = 38;
 const WORKER_KPCR_OFFSET: u64 = 0x4_3000;
 
 fn layout() -> HostedCurrentThreadKpcr {
@@ -13,6 +14,7 @@ fn layout() -> HostedCurrentThreadKpcr {
         PRIMARY_KPCR,
         WORKERS,
         STRIDE,
+        SLOTS,
         32 * 0x1000,
         WORKER_KPCR_OFFSET,
     )
@@ -53,6 +55,10 @@ fn irq_unknown_and_stale_projection_require_broker_fallback() {
     assert_eq!(layout.expected_kpcr(PRIMARY_STACK + 32 * 0x1000), None);
     assert_eq!(layout.expected_kpcr(WORKERS + STRIDE + 32 * 0x1000), None);
     assert_eq!(layout.expected_kpcr(u64::MAX), None);
+    // win32k's stacks lie above and are no workers.
+    assert!(layout.expected_kpcr(WORKERS + (SLOTS - 1) * STRIDE).is_some());
+    assert_eq!(layout.expected_kpcr(WORKERS + SLOTS * STRIDE), None);
+    assert_eq!(layout.expected_kpcr(0x800_0480_0000), None);
     assert_eq!(
         layout.projected_thread(PRIMARY_STACK + 0x100, PRIMARY_KPCR, 0),
         None

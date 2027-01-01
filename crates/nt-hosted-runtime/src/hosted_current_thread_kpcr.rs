@@ -15,6 +15,7 @@ pub struct HostedCurrentThreadKpcr {
     primary_kpcr: u64,
     worker_base: u64,
     worker_stride: u64,
+    worker_slots: u64,
     worker_stack_bytes: u64,
     worker_kpcr_offset: u64,
 }
@@ -26,6 +27,7 @@ impl HostedCurrentThreadKpcr {
         primary_kpcr: u64,
         worker_base: u64,
         worker_stride: u64,
+        worker_slots: u64,
         worker_stack_bytes: u64,
         worker_kpcr_offset: u64,
     ) -> Option<Self> {
@@ -46,6 +48,7 @@ impl HostedCurrentThreadKpcr {
                 primary_kpcr,
                 worker_base,
                 worker_stride,
+                worker_slots,
                 worker_stack_bytes,
                 worker_kpcr_offset,
             }),
@@ -64,7 +67,7 @@ impl HostedCurrentThreadKpcr {
         }
         let relative = rsp - self.worker_base;
         let slot = relative / self.worker_stride;
-        if relative % self.worker_stride >= self.worker_stack_bytes {
+        if slot >= self.worker_slots || relative % self.worker_stride >= self.worker_stack_bytes {
             return None;
         }
         let offset = match slot.checked_mul(self.worker_stride) {

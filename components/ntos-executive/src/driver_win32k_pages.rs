@@ -1,4 +1,9 @@
-//! Retained canonical Ps pool-page aliases for exact hosted provider lifetimes.
+//! Pages of win32k's pool and stacks that other drivers have mapped, at win32k's own addresses.
+//!
+//! In NT a kernel address means the same memory to every driver. win32k hands out addresses of its
+//! pool (canonical process and thread bodies among them) and of its stacks, and no other component
+//! has anything there. A driver gets such a page when it first uses it, or before it is given a
+//! body, and keeps it until it is unloaded: the frames stay with the same addresses for good.
 
 use super::*;
 use nt_memory_manager::alias_transition::{AliasTransition, AliasTransitionIo};
@@ -20,34 +25,59 @@ pub(super) fn contains(body: u64, bytes: usize) -> bool {
     body >= base && body.checked_add(bytes as u64).is_some_and(|end| end <= limit)
 }
 
+/// The root's capability to the frame behind a page of win32k's pool or of a lane's stack.
+unsafe fn source_of(page: u64) -> Option<u64> {
+    if contains(page, 0x1000) {
+        let base = crate::WIN32K_POOL_FRAME_BASE.load(Ordering::Acquire);
+        return (base != 0).then(|| base + (page - crate::win32k_subsystem::WIN32K_POOL_VADDR) / 0x1000);
+    }
+    crate::win32k_glue::win32k_stack_frame(page)
+}
+
+/// Whether win32k alone places memory at `address`.
+pub(super) fn is_win32k_address(address: u64) -> bool {
+    use nt_executive_layout::root::{PROVIDER_LARGE_POOL, PROVIDER_POOL, WIN32K_STACKS};
+    [PROVIDER_POOL, PROVIDER_LARGE_POOL, WIN32K_STACKS].iter().any(|band| band.contains(address, 1))
+}
+
+/// A driver has used `address`, which is one of win32k's and not mapped for it. An error where
+/// win32k has no page, such as beside a stack, or none that it can share.
+pub(super) unsafe fn grant_for_access(domain: HostedDomainIdentity, pml4: u64, address: u64) -> Result<(), u32> {
+    grant_page(domain, pml4, address & !0xfff)
+}
+
 /// The caller has validated these exact body addresses against a retained canonical PM actor.
 pub(super) unsafe fn grant(inst: DriverInstance, body: u64, bytes: usize) -> Result<(), u32> {
     let invalid = nt_process::STATUS_INVALID_HANDLE;
     if !contains(body, bytes) { return Err(invalid); }
     let domain = instance_domain_identity(inst).ok_or(invalid)?;
-    if !matches_ps_provider_root(domain, inst.pml4) { return Err(invalid); }
-    let base = crate::WIN32K_POOL_FRAME_BASE.load(Ordering::Acquire);
-    if base == 0 { return Err(invalid); }
     let mut page = body & !0xfff;
     while page < body + bytes as u64 {
-        let source = base + (page - crate::win32k_subsystem::WIN32K_POOL_VADDR) / 0x1000;
-        let rows = &mut *core::ptr::addr_of_mut!(ROWS);
-        let index = match rows.iter().position(|row| row.domain == domain && row.pml4 == inst.pml4 && row.page == page) {
-            Some(index) => index,
-            None => {
-                rows.try_reserve(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-                rows.push(Row { domain, pml4: inst.pml4, page, source, alias: AliasTransition::empty(), retiring: false });
-                rows.len() - 1
-            }
-        };
-        let row = &mut rows[index];
-        if row.retiring || row.source != source { return Err(invalid); }
-        if row.alias.live().is_none() {
-            let mut io = Io { domain, pml4: inst.pml4, page, source };
-            if !row.alias.is_empty() { row.alias.recover(&mut io)?; }
-            row.alias.replace(RW_NX, &mut io)?;
-        }
+        grant_page(domain, inst.pml4, page)?;
         page += 0x1000;
+    }
+    Ok(())
+}
+
+unsafe fn grant_page(domain: HostedDomainIdentity, pml4: u64, page: u64) -> Result<(), u32> {
+    let invalid = nt_process::STATUS_INVALID_HANDLE;
+    if !matches_ps_provider_root(domain, pml4) { return Err(invalid); }
+    let source = source_of(page).ok_or(invalid)?;
+    let rows = &mut *core::ptr::addr_of_mut!(ROWS);
+    let index = match rows.iter().position(|row| row.domain == domain && row.pml4 == pml4 && row.page == page) {
+        Some(index) => index,
+        None => {
+            rows.try_reserve(1).map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
+            rows.push(Row { domain, pml4, page, source, alias: AliasTransition::empty(), retiring: false });
+            rows.len() - 1
+        }
+    };
+    let row = &mut rows[index];
+    if row.retiring || row.source != source { return Err(invalid); }
+    if row.alias.live().is_none() {
+        let mut io = Io { domain, pml4, page, source };
+        if !row.alias.is_empty() { row.alias.recover(&mut io)?; }
+        row.alias.replace(RW_NX, &mut io)?;
     }
     Ok(())
 }
