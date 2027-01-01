@@ -21049,6 +21049,7 @@ struct BootSystemImageReport {
     replayed_sequence: u64,
     selected_control_set: u32,
     image_bytes: u64,
+    configured: bool,
 }
 
 unsafe fn prepare_boot_system_hive_image() -> Result<BootSystemImageReport, BootSystemImageError> {
@@ -21104,6 +21105,7 @@ unsafe fn prepare_boot_system_hive_image() -> Result<BootSystemImageReport, Boot
         replayed_sequence: composed.replayed_sequence,
         selected_control_set,
         image_bytes,
+        configured: composed.configured,
     })
 }
 
@@ -32350,7 +32352,11 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     print_u64(boot_system.selected_control_set as u64);
     print_str(b" image-bytes=");
     print_u64(boot_system.image_bytes);
-    print_str(b"\n");
+    print_str(if boot_system.configured {
+        b" configuration=written\n"
+    } else {
+        b" configuration=kept\n"
+    });
 
     // The mounted File backend resolves both layers. Publish it only after the boot SYSTEM
     // authority has restored the writable snapshot; an earlier lookup would consume that mount.
