@@ -862,6 +862,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-smbios"
+version = "0.1.0"
+
+[[package]]
 name = "nt-srm-message"
 version = "0.1.0"
 dependencies = [
