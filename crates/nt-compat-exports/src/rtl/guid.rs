@@ -1,12 +1,13 @@
 //! Allocation-free parsing of the native `RtlGUIDFromString` UTF-16 syntax.
 
-/// Parse `{8-4-4-4-12}` into the 16-byte Windows `GUID` memory representation.
+/// Parse `{8-4-4-4-12}` at the start of `s` into the 16-byte Windows `GUID` memory representation.
+/// Text after the closing brace is ignored, as in ReactOS and Wine.
 ///
 /// The first three fields are stored little-endian; the final eight bytes keep
 /// their textual order. Both uppercase and lowercase hexadecimal are accepted.
 pub fn guid_from_string(s: &[u16]) -> Option<[u8; 16]> {
-    if s.len() != 38
-        || s[0] != b'{' as u16
+    let s = s.get(..38)?;
+    if s[0] != b'{' as u16
         || s[9] != b'-' as u16
         || s[14] != b'-' as u16
         || s[19] != b'-' as u16
@@ -68,11 +69,25 @@ mod tests {
         );
     }
 
+    /// The shell passes a whole name such as `::{GUID}\::{GUID}` from its first brace on.
+    #[test]
+    fn ignores_text_after_the_closing_brace() {
+        let alone: alloc::vec::Vec<_> =
+            "{20D04FE0-3AEA-1069-A2D8-08002B30309D}".encode_utf16().collect();
+        for rest in ["x", "\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"] {
+            let mut name = alone.clone();
+            name.extend(rest.encode_utf16());
+            assert_eq!(guid_from_string(&name), guid_from_string(&alone), "{rest}");
+        }
+        assert!(guid_from_string(&alone).is_some());
+    }
+
     #[test]
     fn rejects_wrong_shape_non_ascii_and_non_hex() {
         for value in [
             "11223344-5566-7788-99aa-bbccddeeff10",
-            "{11223344-5566-7788-99aa-bbccddeeff10}x",
+            "{11223344-5566-7788-99aa-bbccddeeff10",
+            "",
             "{11223344-5566-7788-99aa-bbccddeeff1g}",
             "{11223344_5566-7788-99aa-bbccddeeff10}",
             "{11223344-5566-7788-99aa-bbccddeeff１0}",

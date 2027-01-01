@@ -15883,10 +15883,12 @@ pub unsafe extern "system" fn rtl_guid_from_string(
             core::ptr::read_unaligned(core::ptr::addr_of!((*guid_string).buffer)),
         )
     };
-    if length != 38 * 2 || maximum_length < length || buffer == 0 {
+    if maximum_length < length || buffer == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let s = unsafe { core::slice::from_raw_parts(buffer as *const u16, 38) };
+    let s = unsafe {
+        core::slice::from_raw_parts(buffer as *const u16, usize::from(length / 2))
+    };
     match nt_ntdll::rtl::guid::guid_from_string(s) {
         Some(g) => {
             // SAFETY: guid writable for 16 bytes per the contract.
