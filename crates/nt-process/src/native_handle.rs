@@ -561,6 +561,30 @@ impl NativePsHandlePublication {
     }
 }
 
+/// Whether `value` is a kernel handle: an entry of System's table, whoever the caller is.
+pub const fn names_kernel_table(value: u64) -> bool {
+    value & KERNEL_HANDLE_TAG == KERNEL_HANDLE_TAG
+}
+
+/// The entry `value` names, and whether it is one of System's table.
+fn decode_table_entry(mode: AccessMode, value: u64) -> Result<(Handle, bool), u32> {
+    let kernel = names_kernel_table(value);
+    if kernel && mode != AccessMode::KernelMode {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    let raw_with_tags = if kernel { value & !KERNEL_HANDLE_TAG } else { value };
+    if raw_with_tags > (MAX_RAW_HANDLE | 3) {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    // EXHANDLE reserves its low two bits for application tags. Validate the full native
+    // width before clearing them, so unrelated high bits never alias a valid table entry.
+    let raw = raw_with_tags & !3;
+    if raw == 0 {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    Ok((raw as Handle, kernel))
+}
+
 impl ProcessManager {
     /// Validate a retained directory operation without consuming its handle. The
     /// host may then submit one canonical effect while retaining this owner.
@@ -954,33 +978,36 @@ impl ProcessManager {
             value if value == u64::MAX - 1 => return Ok(NativeHandleScope::CurrentThread),
             _ => {}
         }
-        let kernel = value & KERNEL_HANDLE_TAG == KERNEL_HANDLE_TAG;
-        let raw_with_tags = if kernel {
-            if caller.mode != AccessMode::KernelMode {
-                return Err(STATUS_INVALID_HANDLE);
-            }
-            value & !KERNEL_HANDLE_TAG
-        } else {
-            value
-        };
-        if raw_with_tags > (MAX_RAW_HANDLE | 3) {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        // EXHANDLE reserves its low two bits for application tags. Validate the full native
-        // width before clearing them, so unrelated high bits never alias a valid table entry.
-        let raw = raw_with_tags & !3;
-        if raw == 0 {
-            return Err(STATUS_INVALID_HANDLE);
-        }
+        let (handle, kernel) = decode_table_entry(caller.mode, value)?;
         Ok(NativeHandleScope::Table {
             owner: if kernel {
                 caller.system.process_id()
             } else {
                 caller.effective_process
             },
-            handle: raw as Handle,
+            handle,
             kernel,
         })
+    }
+
+    /// The table and the entry that `value` names for a caller whose thread is attached to
+    /// `process`. The pseudo handles of the caller's own process and thread have no entry.
+    pub fn native_handle_entry(
+        &self,
+        process: ProcessId,
+        mode: AccessMode,
+        value: u64,
+    ) -> Result<(ProcessId, Handle), u32> {
+        if value >= u64::MAX - 1 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let (handle, kernel) = decode_table_entry(mode, value)?;
+        let owner = if kernel {
+            self.initial_system_identity().ok_or(STATUS_INVALID_HANDLE)?.process_id()
+        } else {
+            process
+        };
+        Ok((owner, handle))
     }
 
     /// `ObSetHandleAttributes`: update one entry in the authenticated caller's exact table.

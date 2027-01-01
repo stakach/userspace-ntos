@@ -23,6 +23,26 @@ impl nt_security::ClientMemory for ComponentMemory {
     }
 }
 
+/// The attributes of an Event that gets no name, or `None` for a named one.
+pub(super) unsafe fn unnamed_attributes(object_attributes: u64) -> Result<Option<u32>, i32> {
+    use nt_object_manager::object_attributes::{name_presence, object_attributes_are_valid};
+    let length = read_unaligned(object_attributes as *const u32);
+    let attributes = read_unaligned((object_attributes + 24) as *const u32);
+    if !object_attributes_are_valid(length, attributes) {
+        return Err(STATUS_INVALID_PARAMETER_I32);
+    }
+    let root = read_unaligned((object_attributes + 8) as *const u64);
+    let name = read_unaligned((object_attributes + 16) as *const u64);
+    if name_presence(root, name != 0).map_err(|status| status as i32)? {
+        return Ok(None);
+    }
+    // The broker's unnamed create has no room for a descriptor.
+    if read_unaligned((object_attributes + 32) as *const u64) != 0 {
+        return Err(nt_process::native_handle::STATUS_NOT_SUPPORTED as i32);
+    }
+    Ok(Some(attributes))
+}
+
 pub(super) fn create_named_event(
     handle_out: *mut u64,
     desired_access: u32,

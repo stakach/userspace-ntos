@@ -7573,7 +7573,7 @@ pub(crate) unsafe fn service_win32k_event_request(
             service_win32k_provider_sync_request(provider, owner, op, arg1, arg2, arg3)
         }
         crate::win32k_subsystem::W32_EVENT_OP_CREATE => handler
-            .provider_create_event(pi, arg1 as u32, arg2 as u32, arg3 != 0)
+            .provider_create_event(pi, arg1 as u32, arg2 as u32, arg3 != 0, (arg2 >> 32) as u32)
             .map(|handle| (0, handle, 0, 0))
             .unwrap_or_else(|status| (status as i32, 0, 0, 0)),
         crate::win32k_subsystem::W32_EVENT_OP_REFERENCE =>

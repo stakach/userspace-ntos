@@ -24,6 +24,15 @@ pub const fn object_attributes_are_valid(length: u32, attributes: u32) -> bool {
     length == OBJECT_ATTRIBUTES_LENGTH && attributes_are_known(attributes)
 }
 
+/// Whether the object gets a name. Without one it is private to its handles, and a root directory
+/// makes no sense: `STATUS_OBJECT_NAME_INVALID`.
+pub const fn name_presence(root_directory: u64, has_name: bool) -> Result<bool, u32> {
+    if !has_name && root_directory != 0 {
+        return Err(0xC000_0033);
+    }
+    Ok(has_name)
+}
+
 /// Whether names of a type are compared without case. Directories, symbolic links and I/O
 /// objects always are (`ObpCaseInsensitive`, which the registry leaves on); the others only on
 /// request.
@@ -45,6 +54,14 @@ pub fn object_path_is_well_formed(path: &[u8], component_limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_object_needs_no_name_but_a_root_directory_does() {
+        assert_eq!(name_presence(0, false), Ok(false));
+        assert_eq!(name_presence(0, true), Ok(true));
+        assert_eq!(name_presence(0x40, true), Ok(true));
+        assert_eq!(name_presence(0x40, false), Err(0xc000_0033));
+    }
 
     #[test]
     fn only_the_exact_length_and_known_attributes_are_accepted() {

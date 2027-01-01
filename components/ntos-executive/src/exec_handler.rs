@@ -10648,7 +10648,6 @@ impl ExecNtHandler {
         required_access: u32,
     ) -> Result<(nt_kernel_exec::EventObjectId, usize), u32> {
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
-        const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
         const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
         if handle >= OBJ_HANDLE_BASE {
             let index = (handle - OBJ_HANDLE_BASE) as usize;
@@ -10658,14 +10657,26 @@ impl ExecNtHandler {
             };
         }
         let pid = self.pm_pid_for_pi(pi).ok_or(STATUS_INVALID_HANDLE)?;
-        let id = match self.pm.lookup_handle(pid, handle as nt_process::Handle) {
+        self.event_object_for_table_entry(pid, handle as nt_process::Handle, required_access)
+    }
+
+    fn event_object_for_table_entry(
+        &self,
+        table_owner: nt_process::ProcessId,
+        handle: nt_process::Handle,
+        required_access: u32,
+    ) -> Result<(nt_kernel_exec::EventObjectId, usize), u32> {
+        const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+        const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+        const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
+        let id = match self.pm.lookup_handle(table_owner, handle) {
             Some(nt_process::HandleObject::Event(id)) => nt_kernel_exec::EventObjectId(id),
             Some(_) => return Err(STATUS_OBJECT_TYPE_MISMATCH),
             None => return Err(STATUS_INVALID_HANDLE),
         };
         let granted = self
             .pm
-            .handle_access(pid, handle as nt_process::Handle)
+            .handle_access(table_owner, handle)
             .ok_or(STATUS_INVALID_HANDLE)?;
         if required_access != 0 && granted & required_access != required_access {
             return Err(STATUS_ACCESS_DENIED);
@@ -24796,16 +24807,31 @@ impl ExecNtHandler {
         desired_access: u32,
         event_type: u32,
         initial_state: bool,
+        attributes: u32,
     ) -> Result<u64, u32> {
+        use nt_process::native_handle::OBJ_KERNEL_HANDLE;
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
-        if event_type > 1 || self.pm_pid_for_pi(pi).is_none() {
+        let (Some(pid), Some(generation)) =
+            (self.pm_pid_for_pi(pi), self.hosted_process_generation(pi))
+        else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        if event_type > 1 {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        let kernel = attributes & OBJ_KERNEL_HANDLE != 0;
+        let table_owner = if kernel {
+            self.pm.initial_system_identity().ok_or(STATUS_INVALID_PARAMETER)?.process_id()
+        } else {
+            pid
+        };
         let index = self
             .obj_create_anon_event(event_type == 1, initial_state)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        match self.mint_event_handle_for_pi(pi, index, desired_access, 0) {
+        match self.mint_event_handle_for_owner(index, desired_access,
+            nt_kernel_exec::EventObjectOwner::new(pid as u64, generation),
+            table_owner, kernel, attributes) {
             Some(handle) => Ok(handle),
             None => {
                 self.rollback_new_event(index);
@@ -24868,13 +24894,16 @@ impl ExecNtHandler {
         desired_access: u32,
         proposed_body: u64,
     ) -> Result<(u64, nt_kernel_exec::EventObjectId, u64, u32), u32> {
-        let (id, index) = self.event_object_for_handle_in_pi(pi, handle, desired_access)?;
+        use nt_types::AccessMode::KernelMode;
         let pid = self
             .pm_pid_for_pi(pi)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        // win32k has refused a program's own use of a kernel handle already.
+        let (table_owner, entry) = self.pm.native_handle_entry(pid, KernelMode, handle)?;
+        let (id, index) = self.event_object_for_table_entry(table_owner, entry, desired_access)?;
         let granted_access = self
             .pm
-            .handle_access(pid, handle as nt_process::Handle)
+            .handle_access(table_owner, entry)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         self.retain_provider_event_pointer(id, index, proposed_body, granted_access)
     }
@@ -25208,15 +25237,16 @@ impl ExecNtHandler {
 
     pub(crate) fn provider_close_event(&mut self, pi: usize, handle: u64) -> Result<(), u32> {
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+        use nt_types::AccessMode::KernelMode;
         let pid = self.pm_pid_for_pi(pi).ok_or(STATUS_INVALID_HANDLE)?;
-        let handle32 = u32::try_from(handle).map_err(|_| STATUS_INVALID_HANDLE)?;
+        let (table_owner, entry) = self.pm.native_handle_entry(pid, KernelMode, handle)?;
         if !matches!(
-            self.pm.lookup_handle(pid, handle32),
+            self.pm.lookup_handle(table_owner, entry),
             Some(nt_process::HandleObject::Event(_))
         ) {
             return Err(STATUS_INVALID_HANDLE);
         }
-        self.close_process_handle_checked(pid, handle)?
+        self.close_process_handle_checked(table_owner, u64::from(entry))?
             .then_some(())
             .ok_or(STATUS_INVALID_HANDLE)
     }
