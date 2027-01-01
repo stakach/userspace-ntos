@@ -226,10 +226,13 @@ def contains_closed_programs(text, names):
     """Require that taskkill found each program and asked its windows to close.
 
     Only that message names a program together with its id. Text recognition can read the words
-    before the name, which stand below each other in the console, in any order, and it can lose
-    the last letter of the name.
+    before the name, which stand below each other in the console, in any order. It can lose the
+    dot or the last letter of the name, and take an m for an n.
     """
-    return all(re.search(rf"(?i)\b{re.escape(name[:-4])}\s?\.\s?exe?\W+with\s+PID\s+\d+", text)
+    def program(name):
+        return re.sub("[mn]", "[mn]", re.escape(name[:-4].lower()))
+
+    return all(re.search(rf"(?i)\b{program(name)}\s?\.?\s?exe?\W+with\s+PID\s+\d+", text)
                for name in names)
 
 
@@ -250,8 +253,11 @@ def contains_run_dialog(text):
 
 
 def contains_new_notepad(text):
-    """Require the title of a Notepad window without a file."""
-    return re.search(r"(?i)\buntitled\s*\W\s*notepad\b", text) is not None
+    """Require the title of a Notepad window without a file.
+
+    Its first letter can be lost or misread where the edge of another window meets it.
+    """
+    return re.search(r"(?i)\b\w?ntitled\s*\W\s*notepad\b", text) is not None
 
 
 def contains_notepad_text(text, line):
