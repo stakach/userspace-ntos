@@ -158,7 +158,7 @@ pub const WIN32K_POOL_VADDR: u64 = nt_executive_layout::root::PROVIDER_POOL.base
 pub const WIN32K_POOL_FRAMES: u64 = nt_executive_layout::root::PROVIDER_POOL.len / 0x1000;
 /// Caller alias space for video provider RAM. The preceding 16 MiB band belongs to
 /// the assigned display BAR even before its first VideoPortMapMemory request.
-pub const WIN32K_VIDEO_POOL_ALIAS_VA: u64 = WIN32K_FB_END;
+pub const WIN32K_VIDEO_POOL_ALIAS_VA: u64 = WIN32K_FB_VA + 0x0100_0000;
 /// The win32k COMPONENT's own stack (32 frames = 128 KiB, own 2 MiB PT). Deliberately NOT at the
 /// hosted-process `STACK_BASE` (0x100_105C_0000): win32k must be able to dereference a GUI client's
 /// stack-built pointers (e.g. winlogon's NtUserCreateWindowStation OBJECT_ATTRIBUTES) at their
@@ -19930,7 +19930,6 @@ unsafe fn record_registered_ntuser_handler() {
 /// Reserved caller aperture for the assigned display resource grant. Actual visibility belongs
 /// to the video-memory mapping transaction, never to loading a particular display image.
 pub const WIN32K_FB_VA: u64 = 0x0000_0100_0900_0000;
-pub const WIN32K_FB_END: u64 = WIN32K_FB_VA + 0x0100_0000;
 
 /// Reservation geometry is not mapping authority. Only the exact resource or pinned RAM
 /// transaction may populate its band; an unbacked fault must not acquire private memory.

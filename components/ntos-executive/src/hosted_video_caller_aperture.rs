@@ -209,7 +209,7 @@ pub(super) unsafe fn prepare(
         || state
             .video_memory_caller_va
             .checked_add(state.video_memory_len)
-            .is_none_or(|end| end > crate::win32k_subsystem::WIN32K_FB_END)
+            .is_none_or(|end| end > crate::win32k_subsystem::WIN32K_VIDEO_POOL_ALIAS_VA)
     {
         return Err(nt_status::NtStatus::NOT_SUPPORTED);
     }
