@@ -47,7 +47,7 @@ fn body<'a>(source: &'a str, start: &str) -> &'a str {
 }
 
 /// An empty port can only fill through a request on the root's own ring, so the pass must not
-/// ask the port server again before one was sent.
+/// ask the port server again before one was sent (`nt_alpc_native_later::port_probe`).
 #[test]
 fn the_command_port_is_asked_again_only_after_another_request() {
     let source = include_str!("../../../components/ntos-executive/src/native_srm_command_work.rs");
@@ -56,10 +56,9 @@ fn the_command_port_is_asked_again_only_after_another_request() {
     let ask = pass.find("LPC_OP_REPLY_WAIT_RECEIVE").expect("the pass asks the port");
     let stale = pass.find("if stale &&").expect("a dead client closes its port");
     assert!(quiet < ask && stale < ask);
-    assert!(body(source, "fn settle_receive(").contains("empty_at = Some(asked)"));
-    // A late answer says nothing about what was sent after its question.
-    assert!(pass.contains("let asked = channel.requests_sent() + 1;"));
-    assert!(pass.contains("detail1), id + 1);"));
+    let question = pass.find("owner.probe.ask(&channel.traffic);").expect("the question is noted");
+    assert!(quiet < question && question < ask);
+    assert!(body(source, "fn settle_receive(").contains("owner.probe.found_empty(traffic);"));
 }
 
 /// Section owners are looked through only while one of them has cleanup left.
@@ -83,4 +82,19 @@ fn section_owners_are_searched_only_while_one_is_retiring() {
         }
         assert!(places >= 2, "{owner} is set in {places} places");
     }
+}
+
+/// The same for a parked `NtAlpcSendWaitReceivePort`, whose timeout must still end it.
+#[test]
+fn a_parked_receive_is_asked_again_only_after_another_request() {
+    let source = include_str!("../../../components/ntos-executive/src/native_alpc_send_receive_work.rs");
+    let select = body(source, "fn selected_owner(");
+    assert!(select.contains("owner.probe.still_empty(traffic)"));
+    assert!(select.contains("&& !owner.deadline.is_due("));
+    let pass = body(source, "pub(crate) unsafe fn redrive(");
+    let question = pass.find("if owner.submitted_once { owner.probe.ask(&channel.traffic); }")
+        .expect("only a repeated request is without effect");
+    assert!(question < pass.find("owner.submitted_once = true;").unwrap());
+    assert!(question < pass.find("channel.raw_owned(opcode,").unwrap());
+    assert!(pass.contains("owner.probe.found_empty(&mut channel.traffic);"));
 }

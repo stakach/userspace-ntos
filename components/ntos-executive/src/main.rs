@@ -14677,6 +14677,7 @@ struct RingChannel<'a> {
     req_vaddr: u64,
     rep_vaddr: u64,
     next_id: u64,
+    traffic: nt_alpc_native_later::port_probe::PortTraffic,
     completion_inbox: ring_channel_completion::CompletionInbox<OwnedSurtCompletion>,
     owned_capture: Option<Vec<u8>>,
     raw_capture: Vec<u8>,
@@ -14698,8 +14699,12 @@ static SURT_CLIENT_WAIT_WAKES: AtomicU64 = AtomicU64::new(0);
 const SURT_STATUS_INVALID_BUFFER_SIZE: i32 = 0xC000_0206u32 as i32;
 
 impl RingChannel<'_> {
-    /// Changes with every request that this ring carries.
-    fn requests_sent(&self) -> u64 { self.next_id }
+    fn take_request_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).expect("SURT request identity exhausted");
+        self.traffic.note_sent();
+        id
+    }
 
     /// Preserve the exact request identity if a synchronous retained call loses its wait.
     fn raw_owned(
@@ -14753,7 +14758,7 @@ impl RingChannel<'_> {
             return RingCallOutcome::NoEffect(nt_status::NtStatus::DEVICE_BUSY.raw());
         }
         self.owned_capture = Some(capture);
-        self.next_id = self.next_id.checked_add(1).expect("SURT request identity exhausted");
+        self.take_request_id();
         // The active request owns both shared frames until its exact CQE is polled.
         unsafe {
             let dst = self.req_vaddr as *mut u8;
@@ -14885,7 +14890,7 @@ impl RingChannel<'_> {
             // Neither shared frame can be reused while an earlier request is in flight.
             return (nt_status::NtStatus::DEVICE_BUSY.raw(), 0, 0, 0, 0);
         }
-        self.next_id = self.next_id.checked_add(1).expect("SURT request identity exhausted");
+        self.take_request_id();
         // SAFETY: single request in flight; the ring push/pop orders these writes.
         unsafe {
             let dst = self.req_vaddr as *mut u8;
@@ -29972,6 +29977,7 @@ unsafe fn stand_up_service(
         req_vaddr: req_v,
         rep_vaddr: rep_v,
         next_id: 1,
+        traffic: nt_alpc_native_later::port_probe::PortTraffic::new(),
         completion_inbox: ring_channel_completion::CompletionInbox::new(),
         owned_capture: None,
         raw_capture: Vec::new(),
