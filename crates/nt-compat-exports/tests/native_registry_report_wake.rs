@@ -38,6 +38,7 @@ fn actual_registry_report_retry_and_ordinary_receive_owners_are_independent() {
     let mut fixture = String::from(SUPPORT);
     for marker in ["pub(crate) enum CommittedChange", "fn owned_key(",
         "unsafe fn report_committed(", "unsafe fn note_committed(",
+        "pub(crate) unsafe fn queue_driver_watch(", "pub(crate) unsafe fn queue_watched_key_close(",
         "pub(crate) unsafe fn queue_path_committed_change(", "unsafe fn report_queued_committed(",
         "pub(crate) fn next_deadline(", "pub(crate) fn wake_due("] {
         fixture.push_str(block(MUTATION, marker).unwrap());
@@ -133,8 +134,31 @@ struct ResolvedPath { physical_path: String }
 fn config_manager_resolve_system_hive_path(path: &str) -> Result<ResolvedPath, ()> {
     Ok(ResolvedPath { physical_path: path.to_owned() })
 }
+mod nt_process {
+    pub type ProcessId = u32;
+    pub const STATUS_PENDING: u32 = 0x103;
+    pub const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
+}
+mod nt_config_notify { pub const REG_LEGAL_CHANGE_FILTER: u32 = 0xf; }
+mod driver_launch { pub mod hosted_zw_notify_change_key {
+    #[derive(Clone, Copy, Debug, PartialEq)] pub struct DriverKeyWatcher(pub u64);
+} }
+use driver_launch::hosted_zw_notify_change_key::DriverKeyWatcher;
+fn print_str(_: &[u8]) {}
+fn print_hex(_: u32) {}
 #[derive(Default)] struct ExecNtHandler { changes: Vec<(String, u8)> }
 impl ExecNtHandler {
+    unsafe fn watch_key_for_driver(&mut self, body: (u32, u64), path: &str, filter: u32, tree: bool,
+        watcher: DriverKeyWatcher) -> u32 {
+        assert_eq!((body, filter, tree, watcher), ((4, 0x10), 4, true, DriverKeyWatcher(9)));
+        self.changes.push((path.to_owned(), 6));
+        0x103
+    }
+    unsafe fn registry_notify_handle_closed(&mut self, process: u32, handle: u64) {
+        assert_eq!((process, handle), (4, 0x10));
+        self.changes.push((String::new(), 7));
+    }
     fn registry_key_values_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 1)); }
     fn registry_key_security_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 2)); }
     fn registry_key_renamed(&mut self, _: &str, _: &str) { panic!("no rename here") }
@@ -235,6 +259,24 @@ fn a_saved_control_set_reports_the_new_set_then_select_then_the_removed_set() {
         let expected: &[&str] = if last { &["new", "select", "old"] } else { &["new", "select"] };
         assert_eq!(reported, expected);
     }
+}
+#[test]
+fn an_early_watch_sees_what_is_committed_until_its_key_is_closed() {
+    reset();
+    let mut handler = ExecNtHandler::default();
+    unsafe {
+        queue_path_committed_change("key", CommittedChange::Values);
+        queue_watched_key_close((4, 0x10)); // nobody watches it yet
+        assert_eq!(queue_driver_watch((4, 0x10), "key", 4, true, DriverKeyWatcher(9)), 0x103);
+        assert_eq!(queue_driver_watch((4, 0x10), "key", 0x10, true, DriverKeyWatcher(9)), 0xc000_000d);
+        queue_path_committed_change("key", CommittedChange::Security);
+        queue_watched_key_close((4, 0x14)); // another key
+        queue_watched_key_close((4, 0x10));
+        queue_path_committed_change("key", CommittedChange::KeyDeleted);
+        report_queued_committed(&mut handler);
+    }
+    let reported: Vec<_> = handler.changes.iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(reported, [1, 6, 2, 7, 3]);
 }
 #[test]
 fn bootstrap_report_only_is_not_a_registry_retry_timer_even_without_handler() {

@@ -32,6 +32,7 @@ pub use serial_records::yield_now;
 
 mod acpi_platform;
 mod boot_namespace;
+mod boot_named_objects;
 mod boot_progress;
 mod boot_launch_controller;
 pub(crate) use boot_progress::{

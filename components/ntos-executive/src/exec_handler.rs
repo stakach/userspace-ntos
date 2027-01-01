@@ -222,7 +222,7 @@ mod named_lpc_ports;
 #[path = "exec_named_objects.rs"]
 mod named_objects;
 #[path = "exec_provider_named_objects.rs"]
-mod provider_named_objects;
+pub(crate) mod provider_named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
 mod event_terminal_receipt;
 
@@ -9882,7 +9882,7 @@ impl ExecNtHandler {
         access & !(0xF000_0000 | 0x0200_0000)
     }
 
-    fn object_namespace_handle_tag(kind: u8, index: usize) -> Option<u64> {
+    pub(crate) fn object_namespace_handle_tag(kind: u8, index: usize) -> Option<u64> {
         let tag = match kind {
             OBJ_KIND_SYMBOLIC_LINK => SYMBOLIC_LINK_HANDLE_TAG,
             OBJ_KIND_SEMAPHORE => SEMAPHORE_HANDLE_TAG,
@@ -9900,7 +9900,7 @@ impl ExecNtHandler {
         }
     }
 
-    fn opaque_object_namespace_index(tag: u64) -> Option<(u8, usize)> {
+    pub(crate) fn opaque_object_namespace_index(tag: u64) -> Option<(u8, usize)> {
         let tag_kind = if tag & SEMAPHORE_HANDLE_TAG_MASK == SEMAPHORE_HANDLE_TAG {
             Some(OBJ_KIND_SEMAPHORE)
         } else if tag & MUTANT_HANDLE_TAG_MASK == MUTANT_HANDLE_TAG {
@@ -31296,12 +31296,6 @@ impl ExecNtHandler {
             }
         }
     }
-    fn object_path_components(path: &[u8]) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
-        path.split(|&c| c == b'\\')
-            .filter(|component| !component.is_empty())
-            .map(|component| component.to_vec())
-            .collect()
-    }
 
     /// Resolve an object path to an `obj_ns` index. A path starting with `\` walks from the root;
     /// otherwise it is relative to `root_idx` (an already-open directory, e.g. an OA RootDirectory).
@@ -31324,11 +31318,7 @@ impl ExecNtHandler {
 
     /// Find a direct child using the request's case-sensitivity policy.
     pub(crate) fn obj_child_case(&self, parent: usize, leaf: &[u8], case_insensitive: bool) -> Option<usize> {
-        self.obj_ns.iter().position(|entry| {
-            if !entry.is_live() || entry.parent != parent { return false; }
-            if case_insensitive { ascii_eq_ignore_case(entry.name(), leaf) }
-            else { entry.name() == leaf }
-        })
+        self.obj_ns.child(parent, leaf, case_insensitive)
     }
 
     /// Existing compact-namespace consumers use case-insensitive lookup.

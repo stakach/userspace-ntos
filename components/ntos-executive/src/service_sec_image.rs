@@ -12732,6 +12732,8 @@ pub(crate) unsafe fn service_sec_image(
     }
     nt_handler.global_atoms = Some(crate::atom_bootstrap::take());
     register_service_delay_drain_context(&mut nt_handler);
+    // From now on a change is reported directly. What waited for a handler comes before it.
+    registry_mutation_work::report_queued_committed(&mut nt_handler);
     // Bootstrap may already have armed the PIT. Reconcile the transferred deadlines
     // with the runtime owner before receiving; failed handoff must not strand work.
     let timer_handoff = rearm_registered_delay_timer();

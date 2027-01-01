@@ -373,6 +373,29 @@ fn bootstrap_ps_close_preserves_unsupported_targets_and_protected_system_entry()
 }
 
 #[test]
+fn bootstrap_closes_a_handle_to_a_permanent_object_for_kernel_mode_only() {
+    let (mut pm, user, kernel, pid, _) = fixture();
+    let (_foreign_pm, _, foreign, _, _) = fixture();
+    let owner = pm.initial_system_identity().unwrap().process_id();
+    let object = HandleObject::Opaque(8);
+    let handle = pm.insert_handle(owner, object, 1).unwrap();
+    let value = KERNEL_HANDLE_TAG | u64::from(handle);
+    for caller in [user, foreign] {
+        assert_eq!(pm.close_bootstrap_permanent_handle(caller, value).unwrap_err(),
+            NativeCloseError::Status(STATUS_INVALID_HANDLE));
+    }
+    assert_eq!(pm.lookup_handle(owner, handle), Some(object));
+    let closed = pm.close_bootstrap_permanent_handle(kernel, value).unwrap();
+    assert_eq!((closed.table_owner(), closed.handle()), (owner, handle));
+    assert_eq!(closed.into_object(), object);
+    assert_eq!(pm.close_bootstrap_permanent_handle(kernel, value).unwrap_err(),
+        NativeCloseError::Status(STATUS_INVALID_HANDLE));
+    // A handle outside the kernel's table is the caller's own.
+    let local = pm.insert_handle(pid, object, 1).unwrap();
+    assert!(pm.close_bootstrap_permanent_handle(kernel, u64::from(local)).is_ok());
+}
+
+#[test]
 fn bootstrap_ps_close_rejects_foreign_caller_pseudo_and_retired_designation() {
     let (mut pm, user, kernel, pid, _) = fixture();
     let (_foreign_pm, _, foreign, _, _) = fixture();

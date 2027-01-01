@@ -236,58 +236,8 @@ impl ExecNtHandler {
         root_idx: usize,
         follow_final_link: bool,
         case_insensitive: bool,
-        mut traverse: impl FnMut(usize) -> Result<(), u32>,
+        traverse: impl FnMut(usize) -> Result<(), u32>,
     ) -> Result<Option<usize>, u32> {
-        const SYMLINK_LIMIT: u32 = 32;
-        let mut components = Self::object_path_components(path);
-        let mut cur = if path.first() == Some(&b'\\') {
-            0
-        } else {
-            root_idx
-        };
-        let mut index = 0usize;
-        let mut hops = 0u32;
-        while index < components.len() {
-            let Some(cur_entry) = self.obj_ns.get(cur) else {
-                return Ok(None);
-            };
-            if !cur_entry.is_live() || cur_entry.kind != OBJ_KIND_DIRECTORY {
-                return Ok(None);
-            }
-            traverse(cur)?;
-            let Some(child) = self.obj_child_case(cur, &components[index], case_insensitive) else {
-                return Ok(None);
-            };
-            let Some(entry) = self.obj_ns.get(child) else {
-                return Ok(None);
-            };
-            if !entry.is_live() {
-                return Ok(None);
-            }
-            let final_component = index + 1 == components.len();
-            if entry.kind == OBJ_KIND_SYMBOLIC_LINK && (!final_component || follow_final_link) {
-                hops += 1;
-                if hops > SYMLINK_LIMIT {
-                    return Ok(None);
-                }
-                let target = entry.target();
-                let target_absolute = target.first() == Some(&b'\\');
-                let mut rebuilt = Self::object_path_components(target);
-                rebuilt.extend(components[index + 1..].iter().cloned());
-                components = rebuilt;
-                cur = if target_absolute {
-                    0
-                } else if entry.parent == OBJ_PARENT_ROOT {
-                    0
-                } else {
-                    entry.parent
-                };
-                index = 0;
-                continue;
-            }
-            cur = child;
-            index += 1;
-        }
-        Ok(Some(cur))
+        self.obj_ns.resolve(path, root_idx, follow_final_link, case_insensitive, traverse)
     }
 }
