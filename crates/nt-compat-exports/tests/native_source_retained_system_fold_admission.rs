@@ -274,6 +274,18 @@ fn clean_non_system_suffix_retries_capacity_without_inventing_a_checkpoint_token
 }
 
 #[test]
+fn a_fold_that_got_no_memory_prepares_nothing_until_its_time() {
+    reset();
+    let now = NOW_100NS.load(Ordering::Acquire);
+    NO_MEMORY_UNTIL_100NS.store(now + 1, Ordering::Release);
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_INSUFFICIENT_RESOURCES));
+    assert_eq!(CM_PREPARES.load(Ordering::Acquire), 0);
+    NO_MEMORY_UNTIL_100NS.store(now, Ordering::Release);
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
+    assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn clean_empty_wal_does_not_claim_capacity_or_enter_header() {
     reset();
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);

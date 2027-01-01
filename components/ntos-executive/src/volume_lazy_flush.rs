@@ -91,17 +91,22 @@ impl StoragePath {
 /// What the service boundary does with a failed checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailedCheckpoint {
-    /// Only the lazy flush owed it and the volume stays writable: retry one delay later.
+    /// The volume stays writable, and only the lazy flush owed it or memory ran out before any
+    /// write: retry one delay later.
     RetryLazily,
     /// A caller is waiting for durability, or the mount is now blocked: a durability fault.
     Refuse,
 }
 
+const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+
 pub(crate) const fn classify_failed_checkpoint(
+    status: u32,
     caller_required: bool,
     mount_blocked: bool,
 ) -> FailedCheckpoint {
-    if caller_required || mount_blocked {
+    let must_publish = caller_required && status != STATUS_INSUFFICIENT_RESOURCES;
+    if must_publish || mount_blocked {
         FailedCheckpoint::Refuse
     } else {
         FailedCheckpoint::RetryLazily

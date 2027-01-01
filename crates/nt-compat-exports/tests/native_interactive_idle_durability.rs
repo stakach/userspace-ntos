@@ -103,9 +103,19 @@ fn the_lazy_flush_waits_while_the_storage_path_cannot_serve_it() {
 
 #[test]
 fn a_failed_lazy_only_checkpoint_is_retried_not_fatal() {
-    assert_eq!(classify_failed_checkpoint(false, false), FailedCheckpoint::RetryLazily);
-    assert_eq!(classify_failed_checkpoint(true, false), FailedCheckpoint::Refuse);
-    assert_eq!(classify_failed_checkpoint(false, true), FailedCheckpoint::Refuse);
+    const FAILED: u32 = 0xC000_0001;
+    assert_eq!(classify_failed_checkpoint(FAILED, false, false), FailedCheckpoint::RetryLazily);
+    assert_eq!(classify_failed_checkpoint(FAILED, true, false), FailedCheckpoint::Refuse);
+    assert_eq!(classify_failed_checkpoint(FAILED, false, true), FailedCheckpoint::Refuse);
+}
+
+/// A checkpoint that waited once counts as required. Running out of memory while it is prepared
+/// loses nothing, so that must not stop the system (#1519).
+#[test]
+fn a_checkpoint_refused_for_memory_is_retried_even_when_it_was_required() {
+    const NO_MEMORY: u32 = nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32;
+    assert_eq!(classify_failed_checkpoint(NO_MEMORY, true, false), FailedCheckpoint::RetryLazily);
+    assert_eq!(classify_failed_checkpoint(NO_MEMORY, true, true), FailedCheckpoint::Refuse);
 }
 
 #[test]

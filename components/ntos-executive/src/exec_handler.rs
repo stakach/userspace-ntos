@@ -21082,7 +21082,13 @@ impl ExecNtHandler {
             .process_deletion_candidates
             .get_exact(pi, pid, candidate.generation)
             .expect("queued process deletion identity must remain owned");
+        // Closing the process's own handles below can lead back here for the same process.
+        match self.process_deletion_candidates.begin_attempt(candidate) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return HostedProcessDeletionOutcome::Pending(candidate.phase),
+        }
         let outcome = self.try_delete_hosted_process_object_exact(candidate);
+        self.process_deletion_candidates.end_attempt(pi, pid, candidate.generation);
         if outcome == HostedProcessDeletionOutcome::Complete {
             let candidate = self
                 .process_deletion_candidates
