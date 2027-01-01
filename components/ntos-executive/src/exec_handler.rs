@@ -164,6 +164,8 @@ pub(crate) mod initial_thread_creation;
 #[path = "exec_file_flush.rs"]
 mod file_flush;
 
+#[path = "exec_file_io_accounting.rs"]
+mod file_io_accounting;
 #[path = "exec_process_list.rs"]
 mod process_list;
 #[path = "exec_handle_list.rs"]
@@ -4270,6 +4272,7 @@ impl ExecNtHandler {
         write_field!(io_completion_park, None);
         write_field!(io_signal_event, -1);
         write_field!(pending_file_io_transfer, None);
+        write_field!(file_io_answer, None);
         write_field!(pending_basic_prepared_transfer, None);
         write_field!(pending_basic_primary_reservation, None);
         write_field!(pending_basic_sidecar_reservation, None);
@@ -12663,6 +12666,7 @@ impl ExecNtHandler {
         completed_inline: bool,
         completion_port_suppressed: bool,
     ) {
+        self.note_file_io_answer(information);
         if !nt_io_completion::file_io_status_publishes_completion(status, completed_inline) {
             return;
         }
@@ -12797,6 +12801,7 @@ impl ExecNtHandler {
         status: u32,
         information: u64,
     ) -> bool {
+        self.note_file_io_answer(information);
         self.probe_file_io_output(iosb, None).is_ok()
             && self.publish_file_io_status(iosb, status, information).is_ok()
     }
@@ -15621,8 +15626,8 @@ impl ExecNtHandler {
             },
             2 => exact(0x30), // IO_COUNTERS
             3 => match information_length {
-                // VM_COUNTERS / VM_COUNTERS_EX
-                0x58 | 0x60 => Ok(information_length as usize),
+                // VM_COUNTERS / VM_COUNTERS_EX / VM_COUNTERS_EX2
+                0x58 | 0x60 | 0x70 => Ok(information_length as usize),
                 _ => Err(nt_process::STATUS_INFO_LENGTH_MISMATCH),
             },
             4 => exact(0x20),  // KERNEL_USER_TIMES
@@ -15765,11 +15770,13 @@ impl ExecNtHandler {
         information_class: u32,
         information_length: usize,
         previous_mode: nt_syscall::ProcessorMode,
-    ) -> Result<([u8; 0x60], usize, Option<nt_process::Handle>), u32> {
+    ) -> Result<(
+        [u8; nt_syscall::system_information::VM_COUNTERS_EX2_SIZE], usize, Option<nt_process::Handle>,
+    ), u32> {
         let caller_pid = self
             .pm_pid_for_pi(self.pi)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let mut output = [0u8; 0x60];
+        let mut output = [0u8; nt_syscall::system_information::VM_COUNTERS_EX2_SIZE];
         let mut published_handle = None;
         fn put_u32(output: &mut [u8], off: usize, value: u32) {
             output[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -15811,11 +15818,15 @@ impl ExecNtHandler {
                 information_length
             }
             2 => {
-                let _pid = self.pm.resolve_process_handle(
+                let pid = self.pm.resolve_process_handle(
                     caller_pid,
                     handle,
                     nt_process::PROCESS_QUERY_INFORMATION,
                 )?;
+                let io = self.pm.process(pid).map(nt_process::NtProcess::io).unwrap_or_default();
+                for (index, value) in io.fields().into_iter().enumerate() {
+                    put_u64(&mut output, index * 8, value);
+                }
                 0x30
             }
             3 => {
@@ -15824,7 +15835,8 @@ impl ExecNtHandler {
                     handle,
                     nt_process::PROCESS_QUERY_INFORMATION,
                 )?;
-                output.copy_from_slice(&self.process_vm_counters(pid).encode());
+                output[..information_length]
+                    .copy_from_slice(&self.process_vm_counters(pid).encode()[..information_length]);
                 information_length
             }
             4 => {
@@ -31826,9 +31838,11 @@ impl NativeSyscallHandler for ExecNtHandler {
                 .then(|| self.hosted_file_route_for(call.handle)).flatten()
         });
         let io_started = io_call.map(|_| crate::disk_census_ticks());
+        self.file_io_answer = None;
         let status = self.with_previous_mode(ctx.previous_mode, |handler| {
             handler.handle_service(ctx, args, out)
         });
+        self.count_answered_file_io(ctx.service);
         if status == 0x8000_0011 && ctx.service == NativeService::NtOpenFile {
             static OPEN_BUSY_RETURN_TRACE_N: AtomicU64 = AtomicU64::new(0);
             if OPEN_BUSY_RETURN_TRACE_N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -31897,6 +31911,7 @@ impl ExecNtHandler {
         status: u32,
         information: u64,
     ) -> Result<(), u32> {
+        self.note_file_io_answer(0);
         // IopCreateFile leaves the committed handle in the table on a late output fault.
         nt_address_space::native_output::publish_file_create_result_checked(
             file_handle_out, iosb, handle, status, information,
@@ -34486,6 +34501,7 @@ impl ExecNtHandler {
                                 .saturating_add(service_sec_image::pagefile_work::total_pages()),
                             processor_information::total_idle_time_100ns(),
                         )
+                        .with_io(self.pm.system_io().fields())
                         .encode();
                         self.xas_try_write_buf(buf, &output)
                     }

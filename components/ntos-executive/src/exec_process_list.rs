@@ -28,34 +28,54 @@ fn system_thread(thread: nt_process::ListedThread) -> SystemThread {
     }
 }
 
-/// Visit the owner slot of every page that is resident in a process.
-unsafe fn for_each_resident_page(mut visit: impl FnMut(u64)) {
+/// The pages of a process that are resident.
+#[derive(Clone, Copy, Default)]
+struct ResidentPages {
+    all: u64,
+    private: u64,
+}
+
+impl ResidentPages {
+    fn count(&mut self, private: bool) {
+        self.all += 1;
+        self.private += u64::from(private);
+    }
+}
+
+/// Visit every page that is resident in a process: the process's slot, and whether the page is
+/// its private memory.
+unsafe fn for_each_resident_page(mut visit: impl FnMut(u64, bool)) {
     for record in (*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY)).records() {
-        visit(record.pi);
+        visit(record.pi, record.owns_frame);
     }
     for mapping in shared_image_mappings().iter() {
-        visit(mapping.identity.pi);
+        visit(mapping.identity.pi, false);
     }
 }
 
 impl ExecNtHandler {
     /// `ProcessVmCounters`.
     pub(super) unsafe fn process_vm_counters(&self, pid: nt_process::ProcessId) -> VmCounters {
-        let mut resident_pages = 0;
+        let mut resident = ResidentPages::default();
         if let Some(pi) = self.pi_for_pid(pid) {
-            for_each_resident_page(|owner| resident_pages += u64::from(owner == pi as u64));
+            for_each_resident_page(|owner, private| {
+                if owner == pi as u64 {
+                    resident.count(private);
+                }
+            });
         }
-        self.vm_counters(pid, resident_pages)
+        self.vm_counters(pid, resident)
     }
 
-    unsafe fn vm_counters(&self, pid: nt_process::ProcessId, resident_pages: u64) -> VmCounters {
+    unsafe fn vm_counters(&self, pid: nt_process::ProcessId, resident: ResidentPages) -> VmCounters {
         let commit = self.process_commit.accounting(pid).unwrap_or_default();
         VmCounters {
             virtual_bytes: self
                 .pi_for_pid(pid)
                 .and_then(|pi| process_vm_region_map(pi))
                 .map_or(0, |regions| regions.virtual_bytes()),
-            working_set_bytes: resident_pages * PAGE_BYTES,
+            working_set_bytes: resident.all * PAGE_BYTES,
+            private_working_set_bytes: resident.private * PAGE_BYTES,
             private_bytes: commit.current_bytes,
             peak_private_bytes: commit.peak_bytes,
         }
@@ -71,10 +91,10 @@ impl ExecNtHandler {
     ) -> u32 {
         self.sample_scheduler_times_where(|_| true);
         let _transient = crate::allocator::enter_transient();
-        let mut resident_pages = alloc::vec![0u64; MAX_PI];
-        for_each_resident_page(|owner| {
+        let mut resident_pages = alloc::vec![ResidentPages::default(); MAX_PI];
+        for_each_resident_page(|owner, private| {
             if let Some(pages) = resident_pages.get_mut(owner as usize) {
-                *pages += 1;
+                pages.count(private);
             }
         });
 
@@ -92,7 +112,7 @@ impl ExecNtHandler {
             let pid = process.process_id;
             let resident = self.pi_for_pid(pid)
                 .and_then(|pi| resident_pages.get(pi).copied())
-                .unwrap_or(0);
+                .unwrap_or_default();
             let record = SystemProcess {
                 process_id: pid.into(),
                 parent_process_id: process.parent.unwrap_or(0).into(),
@@ -103,6 +123,7 @@ impl ExecNtHandler {
                 user_time_100ns: listed.times.user_time,
                 kernel_time_100ns: listed.times.kernel_time,
                 memory: self.vm_counters(pid, resident),
+                io: process.io().fields(),
             };
             let name: Vec<u16> = process.image_file_name.encode_utf16().collect();
             list.push(record, &name, self.pm.listed_threads(process).map(system_thread));

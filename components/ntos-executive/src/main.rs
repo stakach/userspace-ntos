@@ -24845,6 +24845,8 @@ struct ExecNtHandler {
     /// loop attaches the live reply cap only when `pending_file_io_wait` says the native API or
     /// synchronous File object must wait for terminal completion.
     pending_file_io_transfer: Option<nt_io_manager::PendingFileIo>,
+    /// The bytes that the File request of the current call transferred, once it has ended.
+    file_io_answer: Option<u64>,
     pending_basic_prepared_transfer: Option<nt_io_manager::PendingBasicPreparedOwner<
         crate::writable_fs::BasicFileReference>>,
     pending_basic_primary_reservation: Option<nt_io_manager::PendingBasicPrimaryReservation>,

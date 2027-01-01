@@ -1847,6 +1847,8 @@ static void process_list_case(void)
     eq("process-list-self", "named", self != 0 && process_named(self, "file_acceptance.exe"), 1);
     eq("process-list-self", "parent", field(self, 0x58, 8), basic[5]);
     eq("process-list-self", "memory", field(self, 0x78, 8) != 0 && field(self, 0x90, 8) != 0, 1);
+    eq("process-list-self", "private", field(self, 8, 8) != 0 && field(self, 8, 8) < field(self, 0x90, 8), 1);
+    eq("process-list-self", "io", field(self, 0xd0, 8) != 0 && field(self, 0xe8, 8) != 0, 1);
     eq("process-list-self", "created", field(self, 0x20, 8) != 0, 1);
     for (uint32_t i = 0; i < field(self, 4, 4); ++i)
         threads += field(self + 0x100 + i * 0x50, 0x28, 8) == basic[4]
@@ -2388,6 +2390,32 @@ static void directory_security_case(void)
     status("directory-closed-to-all", NtOpenDirectoryObject(&refused, 1, &oa), ACCESS_DENIED);
     (void)NtClose(reader); (void)NtClose(query); (void)NtClose(directory);
     status("directory-gone", NtOpenDirectoryObject(&refused, 1, &oa), (NTSTATUS)0xc0000034u);
+    ++completed;
+}
+
+/* What this process has read and written since it asked before. */
+static void io_counters(uint64_t counters[6])
+{ status("io-counters-query", NtQueryInformationProcess(CURRENT_PROCESS, 2, counters, 48, 0), SUCCESS); }
+static void io_counters_case(void)
+{
+    unsigned char bytes[0x123]; uint64_t before[6], after[6], memory[14];
+    HANDLE file = 0; IO_STATUS_BLOCK iosb; int64_t start = 0, end = sizeof(bytes);
+    io_counters(before);
+    status("io-counters-create", open_path("\\SystemRoot\\Fonts\\ntos-counted.tmp", &file, 0x10003, 5), SUCCESS);
+    fill(bytes, sizeof(bytes), 0x5a);
+    status("io-counters-write", NtWriteFile(file, 0, 0, 0, &iosb, bytes, sizeof(bytes), &start, 0), SUCCESS);
+    status("io-counters-read", NtReadFile(file, 0, 0, 0, &iosb, bytes, 0x21, &start, 0), SUCCESS);
+    status("io-counters-read-end", NtReadFile(file, 0, 0, 0, &iosb, bytes, 0x21, &end, 0), (NTSTATUS)0xc0000011u);
+    io_counters(after);
+    eq("io-counters", "reads", after[0] - before[0], 2);
+    eq("io-counters", "writes", after[1] - before[1], 1);
+    eq("io-counters", "others", after[2] != before[2], 1);
+    eq("io-counters", "read-bytes", after[3] - before[3], 0x21);
+    eq("io-counters", "written-bytes", after[4] - before[4], sizeof(bytes));
+    status("io-counters-delete", set_delete(file), SUCCESS);
+    status("io-counters-close", NtClose(file), SUCCESS);
+    status("memory-counters", NtQueryInformationProcess(CURRENT_PROCESS, 3, memory, sizeof(memory), 0), SUCCESS);
+    eq("memory-counters", "private-part", memory[12] != 0 && memory[12] < memory[4], 1);
     ++completed;
 }
 
@@ -3169,6 +3197,7 @@ void NtProcessStartup(void *peb)
     directory_ex_case();
     last_known_good_case();
     process_list_case();
+    io_counters_case();
     processor_topology_case();
     processor_time_case();
     handle_list_case();
@@ -3180,7 +3209,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 59);
+    eq("PASS", "cases", completed, 60);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

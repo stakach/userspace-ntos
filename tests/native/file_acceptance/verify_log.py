@@ -621,10 +621,25 @@ REQUIRED = {
     ("process-list-system", "named"): 1,
     ("process-list-self", "named"): 1,
     ("process-list-self", "memory"): 1,
+    ("process-list-self", "private"): 1,
+    ("process-list-self", "io"): 1,
     ("process-list-self", "created"): 1,
     ("process-list-self", "threads"): 1,
     ("process-list-extended", "status"): 0,
     ("process-list-extended", "longer"): 1,
+    ("io-counters-create", "status"): 0,
+    ("io-counters-write", "status"): 0,
+    ("io-counters-read", "status"): 0,
+    ("io-counters-read-end", "status"): 0xC0000011,
+    ("io-counters", "reads"): 2,
+    ("io-counters", "writes"): 1,
+    ("io-counters", "others"): 1,
+    ("io-counters", "read-bytes"): 0x21,
+    ("io-counters", "written-bytes"): 0x123,
+    ("io-counters-delete", "status"): 0,
+    ("io-counters-close", "status"): 0,
+    ("memory-counters", "status"): 0,
+    ("memory-counters", "private-part"): 1,
     ("process-id-name-length", "status"): 0xC0000004,
     ("process-id-name-length", "sufficient"): 1,
     ("process-id-name", "status"): 0,
@@ -790,7 +805,7 @@ REQUIRED = {
     ("unwind-fault", "stack"): 0,
     ("unwind-fault", "finally"): 1,
     ("unwind-no-target", "status"): 0xC0000029,
-    ("PASS", "cases"): 59,
+    ("PASS", "cases"): 60,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -960,6 +975,8 @@ REQUIRED.update({
 })
 
 REPEATED = {
+    # Before the transfers and after them.
+    ("io-counters-query", "status"): (2, 0),
     # The create, then the query of the handle.
     ("inherit-none", "status"): (2, 0),
     ("inherit-event", "status"): (2, 0),
