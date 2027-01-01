@@ -2275,6 +2275,30 @@ static NTSTATUS map_file(HANDLE section, void **view, uint32_t protection)
 static NTSTATUS image_section(HANDLE *section, HANDLE file)
 { return NtCreateSection(section, 0xd, 0, 0, 0x20, 0x01000000u, file); }
 
+/* A Section has a descriptor only together with a name. */
+static void section_security_case(void)
+{
+    uint16_t units[64]; UNICODE_STRING name = string("\\NtosSectionSecurity", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name); oa.SecurityDescriptor = (void *)system_reads;
+    int64_t size = 0x1000; HANDLE section = 0;
+    unsigned char descriptor[64]; uint32_t length = 0;
+    status("section-unnamed", NtCreateSection(&section, 0xf001f, 0, &size, 4, 0x08000000u, 0), SUCCESS);
+    status("section-unnamed-query", NtQuerySecurityObject(section, 7, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-unnamed-query", "empty", length == 20 && field(descriptor, 0, 4) == 0x80000001u
+       && !field(descriptor, 4, 8) && !field(descriptor, 12, 8), 1);
+    status("section-unnamed-set", NtSetSecurityObject(section, 4, (void *)system_reads), (NTSTATUS)0xc00000d7u);
+    (void)NtClose(section);
+
+    status("section-named", NtCreateSection(&section, 0xf001f, &oa, &size, 4, 0x08000000u, 0), SUCCESS);
+    status("section-named-query", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-named-query", "creator", length == sizeof(system_reads) && field(descriptor, 32, 4) == 0x00120089, 1);
+    status("section-named-set", NtSetSecurityObject(section, 4, (void *)deny_all), SUCCESS);
+    status("section-named-changed", NtQuerySecurityObject(section, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("section-named-changed", "content", length == sizeof(deny_all) && same(descriptor, deny_all, sizeof(deny_all)), 1);
+    (void)NtClose(section);
+    ++completed;
+}
+
 static void mapped_file_case(void)
 {
     const char *name = "\\SystemRoot\\Fonts\\ntos-mapped.tmp";
@@ -3039,6 +3063,7 @@ void NtProcessStartup(void *peb)
     object_name_case();
     refused_request_case();
     direct_device_case();
+    section_security_case();
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
@@ -3061,7 +3086,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 56);
+    eq("PASS", "cases", completed, 57);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

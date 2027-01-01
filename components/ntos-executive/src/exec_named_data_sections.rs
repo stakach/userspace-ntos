@@ -642,14 +642,14 @@ impl ExecNtHandler {
     }
 
     /// The owned descriptor record for a Section handle, after ObReferenceObjectByHandle-style
-    /// granted-access validation. Only DATA Sections created through the admitted path own a
-    /// descriptor record; other Section bodies have no descriptor to query or replace.
+    /// granted-access validation. A Section without a name has none: NT gives an object whose type
+    /// does not require security a descriptor only together with a name.
     fn data_section_security_record(
         &self,
         caller: nt_process::native_handle::NativeHandleCaller,
         handle: u64,
         required_access: u32,
-    ) -> Result<usize, u32> {
+    ) -> Result<Option<usize>, u32> {
         let section = self.pm.lookup_native_section_handle(caller, handle)?;
         if section.granted_access() & required_access != required_access {
             return Err(nt_security::STATUS_ACCESS_DENIED);
@@ -658,10 +658,9 @@ impl ExecNtHandler {
         let identity = unsafe { &*ctx.generic_sections }
             .section_identity(section.section() as usize)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        self.data_section_security
+        Ok(self.data_section_security
             .iter()
-            .position(|record| record.identity == identity)
-            .ok_or(0xC000_00BB) // STATUS_NOT_SUPPORTED
+            .position(|record| record.identity == identity))
     }
 
     /// The stored descriptor of a named data Section; an unnamed Section has none.
@@ -685,8 +684,8 @@ impl ExecNtHandler {
         security_information: u32,
     ) -> Result<Vec<u8>, u32> {
         let index = self.data_section_security_record(caller, handle, required_access)?;
-        nt_security::query_security_descriptor_bytes(
-            &self.data_section_security[index].descriptor,
+        nt_security::query_object_security(
+            index.map(|index| self.data_section_security[index].descriptor.as_slice()),
             security_information,
         )
     }
@@ -701,12 +700,15 @@ impl ExecNtHandler {
     ) -> Result<(), u32> {
         let _durable = allocator::enter_durable();
         let index = self.data_section_security_record(caller, handle, required_access)?;
-        let record = &mut self.data_section_security[index];
-        record.descriptor = nt_security::set_security_descriptor_bytes(
-            &record.descriptor,
+        let mut record = index.map(|index| &mut self.data_section_security[index]);
+        let updated = nt_security::set_object_security(
+            record.as_ref().map(|record| record.descriptor.as_slice()),
             security_information,
             modification,
         )?;
+        if let Some(record) = &mut record {
+            record.descriptor = updated;
+        }
         Ok(())
     }
 
