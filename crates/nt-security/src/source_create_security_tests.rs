@@ -1,10 +1,14 @@
 use super::*;
 use crate::{AccessToken, SecurityImpersonationLevel, TokenStore, TokenType};
 
+fn context(address: u64, generation: u64) -> SecurityContextAllocation {
+    SecurityContextAllocation::new(address, generation).unwrap()
+}
+
 fn identities() -> (SourceCreateSecurityTicket, SourceCreateSecurityKey) {
     (
         SourceCreateSecurityTicket::new(7, 3).unwrap(),
-        SourceCreateSecurityKey::new(11, 2, 19, 5, 0x1000).unwrap(),
+        SourceCreateSecurityKey::new(11, 2, 19, 5, context(0x1000, 9)).unwrap(),
     )
 }
 
@@ -23,14 +27,15 @@ fn source_and_ticket_components_must_be_nonzero() {
     assert!(SourceCreateSecurityTicket::new(0, 1).is_none());
     assert!(SourceCreateSecurityTicket::new(1, 0).is_none());
     for key in [
-        SourceCreateSecurityKey::new(0, 2, 19, 5, 0x1000),
-        SourceCreateSecurityKey::new(11, 0, 19, 5, 0x1000),
-        SourceCreateSecurityKey::new(11, 2, 0, 5, 0x1000),
-        SourceCreateSecurityKey::new(11, 2, 19, 0, 0x1000),
-        SourceCreateSecurityKey::new(11, 2, 19, 5, 0),
+        SourceCreateSecurityKey::new(0, 2, 19, 5, context(0x1000, 9)),
+        SourceCreateSecurityKey::new(11, 0, 19, 5, context(0x1000, 9)),
+        SourceCreateSecurityKey::new(11, 2, 0, 5, context(0x1000, 9)),
+        SourceCreateSecurityKey::new(11, 2, 19, 0, context(0x1000, 9)),
     ] {
         assert!(key.is_none());
     }
+    assert!(SecurityContextAllocation::new(0, 9).is_none());
+    assert!(SecurityContextAllocation::new(0x1000, 0).is_none());
 }
 
 #[test]
@@ -40,11 +45,12 @@ fn wrong_source_or_ticket_cannot_resolve_subject() {
     let mut owner =
         SourceCreateSecurityOwner::capture(&mut store, ticket, key, primary, None, 17).unwrap();
     for bad in [
-        SourceCreateSecurityKey::new(12, 2, 19, 5, 0x1000).unwrap(),
-        SourceCreateSecurityKey::new(11, 3, 19, 5, 0x1000).unwrap(),
-        SourceCreateSecurityKey::new(11, 2, 20, 5, 0x1000).unwrap(),
-        SourceCreateSecurityKey::new(11, 2, 19, 6, 0x1000).unwrap(),
-        SourceCreateSecurityKey::new(11, 2, 19, 5, 0x2000).unwrap(),
+        SourceCreateSecurityKey::new(12, 2, 19, 5, context(0x1000, 9)).unwrap(),
+        SourceCreateSecurityKey::new(11, 3, 19, 5, context(0x1000, 9)).unwrap(),
+        SourceCreateSecurityKey::new(11, 2, 20, 5, context(0x1000, 9)).unwrap(),
+        SourceCreateSecurityKey::new(11, 2, 19, 6, context(0x1000, 9)).unwrap(),
+        SourceCreateSecurityKey::new(11, 2, 19, 5, context(0x2000, 9)).unwrap(),
+        SourceCreateSecurityKey::new(11, 2, 19, 5, context(0x1000, 10)).unwrap(),
     ] {
         assert!(owner.resolve(&store, ticket, bad).is_err());
     }
@@ -98,7 +104,7 @@ fn retained_client_wins_over_primary_and_replacement() {
         .token_ids(
             &store,
             ticket,
-            SourceCreateSecurityKey::new(11, 2, 19, 6, 0x1000,).unwrap()
+            SourceCreateSecurityKey::new(11, 2, 19, 6, context(0x1000, 9)).unwrap()
         )
         .is_err());
     owner.mark_pending();

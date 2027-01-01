@@ -79,6 +79,18 @@ impl SourcePoolMemory {
         self.allocation_exec(address, length).is_some()
     }
 
+    /// The generation of the live allocation that starts at `address`; no other allocation of
+    /// this pool has or will have it.
+    pub(super) fn allocation_generation(&self, address: u64) -> Option<u64> {
+        if unsafe { hosted_instance_pool_allocation_is_free_unlocked(self.source, address) }
+            != Some(false)
+        {
+            return None;
+        }
+        let exec = self.source.exec_pool_va.checked_add(address.checked_sub(FSD_POOL_VADDR)?)?;
+        Some(unsafe { read_volatile((exec - 8) as *const u64) })
+    }
+
     pub(super) fn write(&self, address: u64, src: &[u8]) -> bool {
         let Some(exec) = self.allocation_exec(address, src.len()) else {
             return false;

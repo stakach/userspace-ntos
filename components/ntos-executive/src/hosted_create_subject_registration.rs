@@ -70,9 +70,10 @@ pub(super) unsafe fn service(
     if read_unaligned((exec_iosl + 8) as *const u64) != security_context {
         return (STATUS_INVALID_HANDLE_LOCAL, 0, 0);
     }
-    if !hosted_source_create_security::live_context(source, security_context) {
+    let Some(allocation) = hosted_source_create_security::live_context(source, security_context)
+    else {
         return (STATUS_INVALID_HANDLE_LOCAL, 0, 0);
-    }
+    };
     let create_access = match hosted_source_create_security::capture_create_access(
         source,
         security_context,
@@ -93,7 +94,7 @@ pub(super) unsafe fn service(
             source,
             canonical_irp.raw(),
             u64::from(canonical_irp.generation()),
-            security_context,
+            allocation,
             primary,
             client,
             u64::from(thread.process_id()),
