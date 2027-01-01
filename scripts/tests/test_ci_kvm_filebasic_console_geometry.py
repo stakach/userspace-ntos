@@ -30,7 +30,7 @@ class FileBasicConsoleGeometryTests(unittest.TestCase):
         # while the unsent `md basicproof` command was painted at y316.
         with tempfile.TemporaryDirectory() as directory:
             image = self.frame(directory, "filebasic_moved_create_49959760287.ppm.gz", MOVED_SHA)
-            self.assertEqual(visual._title_anchored_console_crops(image),
+            self.assertEqual(visual._consoles_of(image),
                              ((153, 152, 823, 592),))
             proof = visual.prove_basicproof_create_input(image)
             self.assertTrue(proof.passed, proof.error)
@@ -43,10 +43,10 @@ class FileBasicConsoleGeometryTests(unittest.TestCase):
                 ("filebasic_moved_create_49959760287.ppm.gz", MOVED_SHA,
                  (153, 152, 823, 592)),
                 ("filebasic_boot2_readback_49959760287.ppm.gz", BOOT2_SHA,
-                 (66, 64, 736, 504)),
+                 (65, 64, 735, 504)),
             ):
                 image = self.frame(directory, filename, digest)
-                self.assertEqual(visual._title_anchored_console_crops(image), (console,))
+                self.assertEqual(visual._consoles_of(image), (console,))
                 for region in (
                     visual.CREATE_INPUT_CROP, visual.CREATE_PROMPT_CROP,
                     visual.CREATE_EXISTING_CROP, visual.DIRECTORY_LIST_CROP,
@@ -70,7 +70,7 @@ class FileBasicConsoleGeometryTests(unittest.TestCase):
             image = self.frame(directory, "filebasic_moved_create_49959760287.ppm.gz", MOVED_SHA)
             for titles in ((), ((153, 152, 823, 592), (66, 64, 736, 504))):
                 with self.subTest(titles=titles), patch.object(
-                    visual, "_title_anchored_console_crops", return_value=titles
+                    visual, "_consoles_of", return_value=titles
                 ):
                     proof = visual.prove_basicproof_create_input(image)
                     self.assertFalse(proof.passed)
@@ -88,7 +88,7 @@ class FileBasicConsoleGeometryTests(unittest.TestCase):
             ):
                 with self.subTest(check=check), patch.object(visual, "_prove_image",
                                                      return_value=accepted), patch.object(
-                    visual, "_title_anchored_console_crops",
+                    visual, "_consoles_of",
                     return_value=((153, 152, 823, 592), (66, 64, 736, 504))
                 ):
                     self.assertFalse(check().passed)

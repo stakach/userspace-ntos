@@ -103,7 +103,7 @@ class ProgramsTests(unittest.TestCase):
 
         module = "scripts.ci_kvm_visual_proof."
         with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
-                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "_consoles_of", return_value=[(44, 42, 714, 482)]), \
                 mock.patch(module + "crop_ppm", return_value=b""), \
                 mock.patch(module + "subprocess.run", side_effect=recognise):
             self.assertTrue(prove_process_list("frame.ppm", ["explorer.exe"]).passed)
@@ -122,7 +122,7 @@ class ProgramsTests(unittest.TestCase):
 
         module = "scripts.ci_kvm_visual_proof."
         with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
-                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "_consoles_of", return_value=[(44, 42, 714, 482)]), \
                 mock.patch(module + "crop_ppm", return_value=b""), \
                 mock.patch(module + "subprocess.run", side_effect=recognise):
             self.assertTrue(prove_closed_programs("frame.ppm", ["winmine.exe"]).passed)

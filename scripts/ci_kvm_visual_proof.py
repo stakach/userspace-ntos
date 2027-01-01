@@ -44,7 +44,9 @@ ATTRIB_RETURNED = re.compile(
 )
 NEXT_PROMPT = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>")
 READY_TITLE = re.compile(r"(?im)^[^\w\r\n]{0,3}Command Prompt[ \t]*$")
-READY_BANNER = re.compile(r"(?im)\bLiberNT[ \t]*\[Version[ \t]+\d")
+# OCR may split a word between any two letters of the console's font.
+READY_BANNER = re.compile(r"(?im)\b" + r"[ \t]*".join(("L", "i", "b", "e", "r", "N", "T", r"\[", "V",
+                                                       "e", "r", "s", "i", "o", "n", r"\d")))
 # Sparse-text OCR may join up to three punctuation glyphs from adjacent desktop
 # text to the prompt line, and read the block cursor as a trailing comma. Keep
 # the drive-path token and line tail anchored so typed commands still fail.
@@ -61,10 +63,6 @@ SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command 
 SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
 # The Start edit can move vertically as the panel's content changes. Its
 # observed border, rather than a fixed screen row, owns click and text crops.
-# Original pixels covering earlier foreground console positions. Sparse OCR of
-# the full frame can mix desktop text with the new window. Each crop must
-# independently show the title, banner and empty prompt.
-READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
 # caret six through twenty-one rows below the edit's observed top border. It
 # begins at x=19 when empty and moves with the query.
@@ -475,43 +473,52 @@ def _prove_image(image, predicate, missing):
                        image_sha256=image_sha256)
 
 
-def _title_anchored_console_crops(image):
-    """Locate a moved console from its painted title, then OCR its own pixels."""
-    width, height, _ = read_ppm(image)
-    if width < 670 or height < 440:
-        return ()
-    try:
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-            input=Path(image).read_bytes(), capture_output=True, timeout=20, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ()
-    if result.returncode != 0:
-        return ()
-    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")),
-                          delimiter="\t")
-    lines = {}
-    for row in rows:
-        if row["level"] == "5":
-            key = tuple(row[field] for field in ("page_num", "block_num", "par_num", "line_num"))
-            lines.setdefault(key, []).append(row)
-    crops = []
-    for words in lines.values():
-        for first, second in zip(words, words[1:]):
-            if (re.fullmatch(r"\W*Command\W*", first["text"], re.IGNORECASE)
-                    and re.fullmatch(r"\W*Prompt\W*", second["text"], re.IGNORECASE)):
-                title_left = int(first["left"])
-                title_right = int(second["left"]) + int(second["width"])
-                title_top = min(int(first["top"]), int(second["top"]))
-                # The pinned console is 670x440; its caption is centered. Move
-                # the crop with the real caption instead of assuming a screen row.
-                left = max(0, min((title_left + title_right) // 2 - 335, width - 670))
-                top = max(0, min(title_top - 14, height - 440))
-                crop = (left, top, left + 670, top + 440)
-                if crop not in crops:
-                    crops.append(crop)
-    return tuple(crops)
+# The pinned console is 670x440 with 80 columns of 8 pixels. Its text begins below the title bar.
+_CONSOLE_SIZE = (670, 440)
+_CONSOLE_TEXT_WIDTH = 640
+_CONSOLE_SEAM_WIDTH = 540  # Without the caption buttons, which can reach down to the text.
+_CONSOLE_TEXT_ORIGIN = (8, 28)
+
+
+def _console_windows(width, height, pixels):
+    """Find each console by the seam between its title bar and its text area.
+
+    The text area is black and the title bar above it dark gray. Seen through glass both are
+    lighter by what lies behind them, and the step between them stays.
+    """
+    def begins(x, y):
+        offset = (y * width + x) * 3
+        return (0 <= x < width and all(
+            12 <= above - below <= 50 for above, below in
+            zip(pixels[offset:offset + 3],
+                pixels[offset + width * 3:offset + width * 3 + 3])))
+
+    windows = []
+    stride = 16
+    for y in range(height - 1):
+        run = 0
+        for x in range(0, width, stride):
+            run = run + 1 if begins(x, y) else 0
+            if run < _CONSOLE_SEAM_WIDTH // stride:
+                continue
+            left = right = x - (run - 1) * stride
+            while begins(left - 1, y):
+                left -= 1
+            while begins(right, y):
+                right += 1
+            window_left = left - _CONSOLE_TEXT_ORIGIN[0]
+            top = y + 1 - _CONSOLE_TEXT_ORIGIN[1]
+            # The taskbar's top edge is such a step too, but no console fits below it.
+            if right - left <= _CONSOLE_TEXT_WIDTH and top + _CONSOLE_SIZE[1] <= height:
+                windows.append((max(window_left, 0), max(top, 0),
+                                min(window_left + _CONSOLE_SIZE[0], width),
+                                top + _CONSOLE_SIZE[1]))
+            break
+    return tuple(windows)
+
+
+def _consoles_of(image):
+    return _console_windows(*read_ppm(image))
 
 
 def _without_frame(windows):
@@ -530,9 +537,9 @@ def _filebasic_console_crop(image, region):
     inferred 440-pixel console. Clip only that edge, never include desktop or
     another window's pixels. Missing or ambiguous titles cannot authorize input.
     """
-    consoles = _title_anchored_console_crops(image)
+    consoles = _consoles_of(image)
     if len(consoles) != 1:
-        raise ValueError(f"expected one foreground Command Prompt title, found {len(consoles)}")
+        raise ValueError(f"expected one visible console, found {len(consoles)}")
     console = consoles[0]
     left = console[0] + region[0] - 65
     top = console[1] + region[1] - 65
@@ -564,16 +571,11 @@ def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
     proof = _prove_image(image, contains_ready_prompt,
                          "ready Command Prompt not visible")
-    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+    windows = () if proof.passed or proof.fatal else _consoles_of(image)
+    if not windows:
         return proof
     transcript = proof.ocr_text
-    def candidate_crops():
-        yield from READY_CONSOLE_CROPS
-        windows = _title_anchored_console_crops(image)
-        yield from windows
-        yield from _without_frame(windows)
-
-    for crop in candidate_crops():
+    for crop in (*windows, *_without_frame(windows)):
         try:
             frame = crop_ppm(image, *crop)
             result = subprocess.run(
@@ -659,12 +661,12 @@ def prove_ver_input(image):
     """Inspect the current console pixels before allowing a Return key."""
     proof = _prove_image(image, contains_ver_input,
                          "exact ver input line not visible")
-    if proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
-        return proof
+    windows = () if proof.fatal else _consoles_of(image)
+    if not windows:
+        return VisualProof(False, proof.ocr_text, proof.error or "no console visible",
+                           proof.image_name, proof.image_sha256, fatal=proof.fatal)
     transcript = proof.ocr_text
-    windows = _title_anchored_console_crops(image)
-    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS, *windows, *_without_frame(windows))))
-    for console in crops:
+    for console in (*windows, *_without_frame(windows)):
         crop = (console[0], console[1], console[2],
                 min(console[3], console[1] + 126))
         try:
@@ -1159,42 +1161,19 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         return VisualProof(False, error="console close has no exact source or frame geometry",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    surface = _foreground_console_samples(width, source_pixels)
-    if surface is None:
+    windows = _console_windows(width, height, source_pixels)
+    if not windows:
         return VisualProof(False, error="proved console title geometry unavailable",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    title, client = surface
-    passed = (_foreground_console_samples(width, current_pixels) is None
-              and all(_desktop_wallpaper_pixel(current_pixels[offset:offset + 3])
-                      for offset in (*title, *client)))
+    left, top = windows[0][:2]
+    points = [(left + dx, top + dy) for dy in (19, 69, 169, 269) for dx in (457, 557)]
+    passed = (not _console_windows(width, height, current_pixels)
+              and all(_desktop_wallpaper_pixel(
+                  current_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                  for x, y in points))
     return VisualProof(passed, error="" if passed else "console window still covers desktop",
                        image_name=image.name, image_sha256=current_sha)
-
-
-def _foreground_console_samples(width, pixels):
-    """Return the desktop coordinates covered by the measured title and client.
-
-    The client area is black and the title bar above it dark gray. Seen through glass both are
-    lighter by what lies behind them, and the step between them stays.
-    """
-    def offset(x, y):
-        return (y * width + x) * 3
-
-    def client_begins(x, y):
-        title = pixels[offset(x, y):offset(x, y) + 3]
-        client = pixels[offset(x, y + 1):offset(x, y + 1) + 3]
-        return all(12 <= above - below <= 50 for above, below in zip(title, client))
-
-    # The window manager chooses where the console opens, the top edge of the
-    # screen included. Find its title before sampling the client relative to it.
-    columns = (500, 600)
-    title_y = next((y for y in range(200) if all(client_begins(x, y) for x in columns)), None)
-    if title_y is None:
-        return None
-    title_y = max(0, title_y - 8)
-    client = tuple(offset(x, title_y + dy) for dy in (50, 150, 250) for x in columns)
-    return tuple(offset(x, title_y) for x in columns), client
 
 
 def prove_foreground_console_present(image):
@@ -1206,8 +1185,7 @@ def prove_foreground_console_present(image):
     except (OSError, ValueError) as error:
         return VisualProof(False, error=f"console framebuffer unavailable: {error}",
                            image_name=image.name, fatal=True)
-    samples = _foreground_console_samples(width, pixels) if (width, height) == (1024, 768) else None
-    passed = samples is not None
+    passed = bool(_console_windows(width, height, pixels))
     return VisualProof(passed, error="" if passed else "console surface geometry unavailable",
                        image_name=image.name, image_sha256=digest)
 
@@ -1359,10 +1337,35 @@ def _prove_exact_command_query(image, result, *, verified_search_rect=None):
                        image_sha256=result.image_sha256, search_rect=search_rect)
 
 
+def _prove_search_result_row(image, result):
+    """Read the first result alone, where the whole frame's words were misread."""
+    if SEARCH_MENU_SHUTDOWN.search(result.ocr_text) is None:
+        return result
+    try:
+        row = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+            input=crop_ppm(image, *_SEARCH_RESULT_TITLE, scale=2),
+            capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return VisualProof(False, result.ocr_text, f"search result OCR unavailable: {error}",
+                           result.image_name, result.image_sha256, fatal=True)
+    text = row.stdout.decode("utf-8", errors="replace")
+    passed = row.returncode == 0 and SEARCH_COMMAND_PROMPT.search(text) is not None
+    return VisualProof(passed, result.ocr_text + "\nsearch result crop: " + text,
+                       "" if passed else result.error, result.image_name, result.image_sha256)
+
+
+# The first result's row without its icon.
+_SEARCH_RESULT_TITLE = (43, 241, 236, 263)
+
+
 def prove_command_prompt_search_result(image):
     """Require the visible result and exact typed query in the original frame."""
     result = _prove_image(image, contains_command_prompt_search_result,
                           "Command Prompt search result not visible")
+    if not result.passed and not result.fatal:
+        result = _prove_search_result_row(image, result)
     return _prove_exact_command_query(image, result) if result.passed else result
 
 
@@ -1530,10 +1533,10 @@ def _prove_console_text(image, predicate, name, missing):
     console's text is read row by row last.
     """
     proof = _prove_image(image, predicate, missing)
-    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+    windows = () if proof.passed or proof.fatal else _consoles_of(image)
+    if not windows:
         return proof
     transcript = proof.ocr_text
-    windows = _title_anchored_console_crops(image)
     # The window crop can keep a strip of the desktop beside it, whose icon labels spoil the
     # first glyphs of a line. The console's own text area cannot.
     interiors = [(left + 8, top + 28, right - 24, bottom - 8)

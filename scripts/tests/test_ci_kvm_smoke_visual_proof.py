@@ -1509,9 +1509,7 @@ class VisualProofTests(unittest.TestCase):
                     image = Path(directory) / filename.removesuffix(".gz")
                     image.write_bytes(gzip.decompress((fixtures / filename).read_bytes()))
                     self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
-                    with patch("scripts.ci_kvm_visual_proof._title_anchored_console_crops",
-                               return_value=()), \
-                         patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                         ocr.side_effect = (
                             subprocess.CompletedProcess([], 0, sparse, ""),
                             subprocess.CompletedProcess([], 0, foreground, ""),
@@ -1524,7 +1522,7 @@ class VisualProofTests(unittest.TestCase):
                         self.assertEqual(len(ocr.call_args_list), 2)
                         self.assertEqual(ocr.call_args_list[1].args[0][-1], "6")
                         self.assertEqual(ocr.call_args_list[1].kwargs["input"],
-                                         crop_ppm(image, 130, 130, 760, 610))
+                                         crop_ppm(image, 153, 152, 823, 592))
                         self.assertIn("C:\\Users\\User>", proof.ocr_text)
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
@@ -1610,6 +1608,8 @@ class VisualProofTests(unittest.TestCase):
             ):
                 with self.subTest(sparse=sparse, foreground=foreground), \
                      patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=image_bytes), \
+                     patch("scripts.ci_kvm_visual_proof._consoles_of",
+                           return_value=((0, 0, 670, 440),)), \
                      patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                     ocr.side_effect = (
                         subprocess.CompletedProcess([], 0, sparse, ""),
@@ -1624,6 +1624,8 @@ class VisualProofTests(unittest.TestCase):
             image = Path(directory) / "console.ppm"
             image.write_bytes(image_bytes)
             with patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=image_bytes), \
+                 patch("scripts.ci_kvm_visual_proof._consoles_of",
+                       return_value=((0, 0, 670, 440),)), \
                  patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.side_effect = (
                     subprocess.CompletedProcess([], 0, "Command Prompt\n", ""),
