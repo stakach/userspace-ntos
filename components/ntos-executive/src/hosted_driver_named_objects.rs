@@ -230,14 +230,28 @@ unsafe fn serve(
         return system_routine(instance, &staged_name(arguments)?);
     }
     let caller = crate::provider_registry_caller::resolve(channel)?;
-    let handler = &mut *crate::service_sec_image::registry_live_handler_pointer()?;
+    let live = crate::service_sec_image::registry_live_handler();
     if operation == QUERY_SYMBOLIC_LINK {
-        let target = handler.provider_symbolic_link_target(caller, a1)?;
-        return answer_name(arguments, target).map(|()| 0);
+        return match live {
+            Ok(handler) => {
+                answer_name(arguments, handler.provider_symbolic_link_target(caller, a1)?)
+            }
+            Err(_) => answer_name(
+                arguments, &crate::boot_named_objects::symbolic_link_target(caller, a1)?),
+        }
+        .map(|()| 0);
     }
     let name = staged_name(arguments)?;
     let access = u32::try_from(a1).map_err(|_| INVALID)?;
     let attributes = u32::try_from(a2).map_err(|_| INVALID)?;
+    let handler = match live {
+        Ok(handler) => handler,
+        Err(_) if operation == OPEN_SYMBOLIC_LINK => {
+            return crate::boot_named_objects::open_symbolic_link(
+                caller, access, attributes, a3, name.as_bytes());
+        }
+        Err(status) => return Err(status),
+    };
     match operation {
         OPEN_EVENT => {
             handler.provider_open_named_event(caller, access, attributes, a3, name.as_bytes())

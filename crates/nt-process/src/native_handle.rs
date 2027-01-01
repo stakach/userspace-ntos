@@ -764,6 +764,21 @@ impl ProcessManager {
         self.close_native_handle(caller, value)
     }
 
+    /// Before the live executive owns close effects: a kernel-mode caller's handle to an object
+    /// that is not deleted with its last handle. The owner of the object's type vouches for that.
+    pub fn close_bootstrap_permanent_handle(
+        &mut self,
+        caller: NativeHandleCaller,
+        value: u64,
+    ) -> Result<ClosedNativeHandle, NativeCloseError> {
+        if caller.mode() != AccessMode::KernelMode
+            || !self.validate_initial_system_caller(caller.system)
+        {
+            return Err(NativeCloseError::Status(STATUS_INVALID_HANDLE));
+        }
+        self.close_native_handle(caller, value)
+    }
+
     /// Close only a Process/Thread handle in its single canonical native scope. Reserved and
     /// Bound entries are never visible to this operation; exact publication abort owns them.
     /// Caller admission is required even in KernelMode, so this is not a teardown bypass.

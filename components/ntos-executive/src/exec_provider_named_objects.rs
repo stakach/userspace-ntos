@@ -7,27 +7,27 @@ use nt_process::{HandleObject, ProcessId, STATUS_INVALID_HANDLE, STATUS_INVALID_
 /// The name lookup reads this one. Attributes this path does not carry out are refused.
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
-impl ExecNtHandler {
-    /// The table a handle for `caller` goes into.
-    fn provider_handle_table(
-        &self,
-        caller: NativeHandleCaller,
-        attributes: u32,
-    ) -> Result<ProcessId, u32> {
-        self.pm.validate_native_handle_caller(caller)?;
-        if attributes & !(OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE) != 0 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        if attributes & OBJ_KERNEL_HANDLE == 0 {
-            return Ok(caller.effective_process());
-        }
-        if caller.mode() != nt_types::AccessMode::KernelMode {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let system = self.pm.initial_system_identity().ok_or(STATUS_INVALID_HANDLE)?;
-        Ok(system.process_id())
+/// The table a handle for `caller` goes into.
+pub(crate) fn provider_handle_table(
+    pm: &nt_process::ProcessManager,
+    caller: NativeHandleCaller,
+    attributes: u32,
+) -> Result<ProcessId, u32> {
+    pm.validate_native_handle_caller(caller)?;
+    if attributes & !(OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE) != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
     }
+    if attributes & OBJ_KERNEL_HANDLE == 0 {
+        return Ok(caller.effective_process());
+    }
+    if caller.mode() != nt_types::AccessMode::KernelMode {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let system = pm.initial_system_identity().ok_or(STATUS_INVALID_HANDLE)?;
+    Ok(system.process_id())
+}
 
+impl ExecNtHandler {
     fn provider_open_named_object(
         &mut self,
         caller: NativeHandleCaller,
@@ -51,7 +51,7 @@ impl ExecNtHandler {
         root: u64,
         name: &[u8],
     ) -> Result<u64, u32> {
-        let table = self.provider_handle_table(caller, attributes)?;
+        let table = provider_handle_table(&self.pm, caller, attributes)?;
         let (index, granted) = self.provider_open_named_object(
             caller, OBJ_KIND_EVENT, access, attributes, root, name)?;
         let system = self.pm.initial_system_identity().ok_or(STATUS_INVALID_HANDLE)?;
@@ -71,7 +71,7 @@ impl ExecNtHandler {
         root: u64,
         name: &[u8],
     ) -> Result<u64, u32> {
-        let table = self.provider_handle_table(caller, attributes)?;
+        let table = provider_handle_table(&self.pm, caller, attributes)?;
         let (index, granted) = self.provider_open_named_object(
             caller, OBJ_KIND_SYMBOLIC_LINK, access, attributes, root, name)?;
         let tag = Self::object_namespace_handle_tag(OBJ_KIND_SYMBOLIC_LINK, index)
