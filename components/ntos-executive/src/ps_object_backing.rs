@@ -107,6 +107,7 @@ impl Borrow {
     }
 
     /// Every mutable use of the table takes this one, so the census need not look for changes.
+    /// A grant does not: it usually finds the body mapped, and mapping it marks the census itself.
     fn for_change() -> Result<Self, u32> {
         let borrow = Self::acquire()?;
         CENSUS_DUE.store(true, Ordering::Relaxed);
@@ -508,7 +509,7 @@ pub(super) unsafe fn grant_published_body(
     target: ProviderRoot,
     scratch_base: u64,
 ) -> Result<(), u32> {
-    let borrow = Borrow::for_change()?;
+    let borrow = Borrow::acquire()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -560,7 +561,7 @@ pub(super) unsafe fn grant_referenced_body(
     target: ProviderRoot,
     scratch_base: u64,
 ) -> Result<(), u32> {
-    let borrow = Borrow::for_change()?;
+    let borrow = Borrow::acquire()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -1179,6 +1180,7 @@ impl ObjectPageIo<Descriptor, MappingTarget> for Io<'_> {
         unsafe { frame_acquisition::acquire(self.scratch_base) }
     }
     fn prepare_alias(&mut self, descriptor: &Descriptor, target: MappingTarget) -> Result<(), u32> {
+        CENSUS_DUE.store(true, Ordering::Relaxed);
         self.mapping_root(target)?;
         if descriptor.address != self.address {
             return Err(INVALID);

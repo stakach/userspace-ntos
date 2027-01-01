@@ -65,10 +65,9 @@ struct OwnedReceive {
 
 /// Earliest monotonic time a parked receive's timeout falls due, for the service loop's timer.
 pub(crate) fn next_deadline() -> Option<u64> {
-    let now = nt_time_snapshot();
     unsafe { (&*core::ptr::addr_of!(OWNERS)).iter() }
-        .filter(|owner| owner.submitted_once)
-        .filter_map(|owner| owner.deadline.monotonic_target(now))
+        .filter(|owner| owner.submitted_once && owner.has_timeout())
+        .filter_map(|owner| owner.deadline.monotonic_target(nt_time_snapshot()))
         .min()
 }
 
@@ -109,6 +108,13 @@ pub(crate) fn csrss_wait_census(now_100ns: u64) -> Option<CsrssAlpcWaitCensus> {
 
 impl OwnedReceive {
     fn caller(&self) -> NativeCaller { self.retained.caller() }
+
+    /// Most receives wait without a limit, and need no clock.
+    fn has_timeout(&self) -> bool { !matches!(self.deadline, nt_time::Deadline::Infinite) }
+
+    fn timeout_due(&self) -> bool {
+        self.has_timeout() && self.deadline.is_due(nt_time_snapshot())
+    }
 
     fn exact_caller_live(&self, handler: &ExecNtHandler) -> bool {
         let caller = self.caller();
@@ -308,7 +314,7 @@ fn selected_owner(owners: &[OwnedReceive], active: Option<u64>, cursor: usize,
         RedriveOwner { phase, submitted_once: owner.submitted_once,
             token_sequence: owner.retained.token().1,
             quiet: matches!(owner.flight, Flight::Ready) && owner.probe.still_empty(traffic)
-                && !owner.deadline.is_due(nt_time_snapshot()) }
+                && !owner.timeout_due() }
     })
 }
 
@@ -371,7 +377,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> Option<(u64, u64)> 
                 let request_id = channel.next_id;
                 // After the first submission performed the send half, a due timeout asks the
                 // service to fix this invocation's terminal instead of polling again.
-                let opcode = if owner.submitted_once && owner.deadline.is_due(nt_time_snapshot()) {
+                let opcode = if owner.submitted_once && owner.timeout_due() {
                     nt_alpc_abi::opcode::ALPC_OP_EXPIRE_SEND_RECEIVE
                 } else {
                     nt_alpc_abi::opcode::ALPC_OP_SEND_RECEIVE

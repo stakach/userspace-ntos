@@ -7,7 +7,7 @@ use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 static mut CALLERS: PendingCallerTable<PendingFileIoIdentity> = PendingCallerTable::new();
 
-fn matches_caller(caller: ProviderLogicalCaller, pending: PendingFileIo) -> bool {
+fn matches_caller(caller: ProviderLogicalCaller, pending: &PendingFileIo) -> bool {
     caller.pi() == pending.pi as usize
         && u64::from(caller.thread().thread_id()) == pending.tid
         && caller.badge() == pending.badge
@@ -43,7 +43,7 @@ pub(crate) unsafe fn prepare_selected_publication(
     let caller = (&*core::ptr::addr_of!(CALLERS))
         .get_reserved(identity.slot(), identity)
         .ok_or(SelectedFileCallerError::MissingReservedCaller)?;
-    if !matches_caller(caller, pending) {
+    if !matches_caller(caller, &pending) {
         return Err(SelectedFileCallerError::CallerMismatch);
     }
     Ok(SelectedFileCallerPublication {
@@ -75,14 +75,14 @@ pub(crate) unsafe fn try_publish_selected(
         }
         expected.busy = live.busy;
     }
-    if live != expected || !matches_caller(claim.caller, live) {
+    if live != expected || !matches_caller(claim.caller, &live) {
         return Err((SelectedFileCallerError::PublishedFileChanged, claim));
     }
     match (&mut *core::ptr::addr_of_mut!(CALLERS)).publish_checked(
         identity.slot(),
         identity,
         claim.caller,
-        |stored| matches_caller(stored, live),
+        |stored| matches_caller(stored, &live),
     ) {
         Ok(caller) => Ok(caller),
         Err(error) => Err((SelectedFileCallerError::PublishRejected(error), claim)),
@@ -114,7 +114,7 @@ pub(crate) unsafe fn publish_identity(identity: PendingFileIoIdentity, pending: 
         .get_reserved(identity.slot(), identity)
         .expect("pending File publication lost its reserved caller");
     assert!(
-        matches_caller(caller, pending),
+        matches_caller(caller, &pending),
         "pending File publication changed its original caller"
     );
     // Admission already captured the lifetime. Publication must not recapture a replacement
@@ -152,7 +152,7 @@ pub(crate) unsafe fn caller(
     identity: PendingFileIoIdentity,
     pending: PendingFileIo,
 ) -> Option<ProviderLogicalCaller> {
-    let live = (&*core::ptr::addr_of!(PENDING_FILE_IO)).get_exact(identity)?;
+    let live = (&*core::ptr::addr_of!(PENDING_FILE_IO)).row_exact(identity)?;
     if live.irp_id != pending.irp_id
         || live.pi != pending.pi
         || live.tid != pending.tid

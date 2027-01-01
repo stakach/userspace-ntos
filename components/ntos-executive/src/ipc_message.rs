@@ -2,20 +2,23 @@
 
 use crate::executor;
 use core::sync::atomic::Ordering;
-use nt_component_suspension::{IpcBufferSnapshot, ReceivedMessage};
+use nt_component_suspension::{ReceivedMessage, IPC_BUFFER_WORDS};
 
+type Words = [u64; IPC_BUFFER_WORDS];
+
+/// The received message as it was. A pass of the service loop takes about fifty of these, so the
+/// words are moved as one block each way. Only this thread's system calls change the buffer, and
+/// their assembly is a barrier for every memory access.
 pub(crate) struct SavedMessageBuffer {
-    base: *mut u64,
-    snapshot: IpcBufferSnapshot,
+    base: *mut Words,
+    words: Words,
 }
 
 impl SavedMessageBuffer {
     pub(crate) unsafe fn capture() -> Self {
-        let base = executor::local().ipc_buffer.load(Ordering::Relaxed) as *mut u64;
+        let base = executor::local().ipc_buffer.load(Ordering::Relaxed) as *mut Words;
         assert!(!base.is_null(), "deferred IPC has no root message buffer");
-        let snapshot =
-            IpcBufferSnapshot::capture(|index| core::ptr::read_volatile(base.add(index)));
-        Self { base, snapshot }
+        Self { base, words: core::ptr::read(base) }
     }
 }
 
@@ -23,9 +26,7 @@ impl Drop for SavedMessageBuffer {
     fn drop(&mut self) {
         // The root TCB and its IPC mapping outlive the entire service loop. Nested snapshots
         // restore in stack order; deferred capability replies are consumed before this restore.
-        self.snapshot.restore(|index, word| unsafe {
-            core::ptr::write_volatile(self.base.add(index), word)
-        });
+        unsafe { core::ptr::copy_nonoverlapping(&self.words, self.base, 1) };
     }
 }
 

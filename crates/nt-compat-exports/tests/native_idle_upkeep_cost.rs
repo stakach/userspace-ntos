@@ -19,10 +19,29 @@ fn the_backing_census_is_counted_only_after_a_change() {
     let due = print.find("CENSUS_DUE").expect("the census does not ask whether it is due");
     assert!(due < print.find("arena.rows").unwrap());
     // Every other mutable use of the table must take the borrow that marks the census due.
-    let rest = BACKING.replace(print, "");
+    let mut rest = BACKING.replace(print, "");
+    // A grant finds the body mapped nearly every time, and every win32k call makes two of them.
+    // The mapping itself marks the census due.
+    for grant in ["unsafe fn grant_published_body(", "unsafe fn grant_referenced_body("] {
+        let grant = body(BACKING, grant);
+        assert!(grant.contains("Borrow::acquire()"), "a grant marks the census without a change");
+        rest = rest.replace(grant, "");
+    }
+    let map = BACKING.find("fn prepare_alias(").unwrap();
+    let map = &BACKING[map..map + BACKING[map..].find("\n    }\n").unwrap()];
+    assert!(map.contains("CENSUS_DUE.store(true"));
     let changes = rest.matches("addr_of_mut!(ARENA)").count();
-    assert!(changes > 10);
+    assert!(changes > 8);
     assert_eq!(rest.matches("Borrow::for_change()").count(), changes);
+}
+
+#[test]
+fn the_process_retirement_census_is_counted_only_after_a_change() {
+    let source = include_str!("../../../components/ntos-executive/src/ps_object_retirement.rs");
+    let print = &source[source.find("fn print_census_changes(").unwrap()..];
+    // The rows are reached for a change only through the accessor that makes the census due.
+    assert!(print.find("take_census_due()").unwrap() < print.find("self.rows.iter()").unwrap());
+    assert!(!source.contains("DerefMut"));
 }
 
 #[test]
