@@ -293,6 +293,25 @@ impl<M: HostedPoolMemory> HostedPoolArena<M> {
         Some(scan.target.map_or(HostedPoolBlockState::NotABlock, |target| target.state))
     }
 
+    /// Whether the block that got `generation` at `address` is no longer allocated. Each
+    /// allocation has its own generation, so this stays true once it is, also after the space is
+    /// used again. `None` if the pool's records contradict each other.
+    pub fn is_retired(&self, address: u64, generation: u64) -> Option<bool> {
+        let made = self.memory.read(GENERATION_OFFSET);
+        let in_pool = address
+            .checked_sub(self.address)
+            .is_some_and(|offset| (self.data_offset + HEADER..self.bytes).contains(&offset));
+        if !in_pool || generation == 0 || generation > made {
+            return Some(false);
+        }
+        Some(match self.state(address)? {
+            HostedPoolBlockState::Live => {
+                self.memory.read(address - self.address - 8) != generation
+            }
+            HostedPoolBlockState::Free | HostedPoolBlockState::NotABlock => true,
+        })
+    }
+
     pub fn usage(&self) -> Option<HostedPoolUsage> {
         Some(self.scan(None, None)?.usage)
     }

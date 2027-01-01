@@ -348,3 +348,35 @@ fn the_root_recognises_its_blocks_after_every_single_store() {
         assert_eq!(pool.known_generation(address), None);
     }
 }
+
+#[test]
+fn a_freed_block_stays_retired_whatever_becomes_of_its_space() {
+    let mut pool = pool(BYTES);
+    let first = pool.allocate_known(40).unwrap();
+    let generation = pool.known_generation(first).unwrap();
+    let second = pool.allocate_known(40).unwrap();
+    let second_generation = pool.known_generation(second).unwrap();
+    let guard = pool.allocate(40).unwrap();
+    assert_eq!(pool.is_retired(first, generation), Some(false), "still allocated");
+    assert_eq!(pool.is_retired(first, 0), Some(false));
+    assert_eq!(pool.is_retired(first, generation + 1000), Some(false), "never allocated");
+    pool.free(first).unwrap();
+    assert_eq!(pool.is_retired(first, generation), Some(true));
+    assert_eq!(pool.is_retired(second, second_generation), Some(false));
+    // The same address, allocated again.
+    assert_eq!(pool.allocate_known(40), Ok(first));
+    let again = pool.known_generation(first).unwrap();
+    assert_eq!(pool.is_retired(first, generation), Some(true));
+    assert_eq!(pool.is_retired(first, again), Some(false));
+    // Joined with the previous block, the second address no longer names one.
+    pool.free(first).unwrap();
+    pool.free(second).unwrap();
+    assert_eq!(pool.state(second), Some(HostedPoolBlockState::Free));
+    assert_eq!(pool.allocate(90), Ok(first));
+    assert_eq!(pool.state(second), Some(HostedPoolBlockState::NotABlock));
+    assert_eq!(pool.is_retired(second, second_generation), Some(true));
+    assert_eq!(pool.state(guard), Some(HostedPoolBlockState::Live));
+    for address in [0, ADDRESS, ADDRESS + DATA, ADDRESS + BYTES, u64::MAX] {
+        assert_eq!(pool.is_retired(address, generation), Some(false), "not a pool address");
+    }
+}
