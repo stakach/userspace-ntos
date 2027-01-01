@@ -157,6 +157,7 @@ IMPORT NTSTATUS NtSetInformationProcess(HANDLE, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtApphelpCacheControl(uint32_t, void *);
 IMPORT NTSTATUS NtQueryInformationThread(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtInitializeRegistry(uint16_t);
+IMPORT NTSTATUS NtCreateDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtOpenDirectoryObject(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtOpenEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *);
 IMPORT NTSTATUS NtCreatePrivateNamespace(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, void *);
@@ -2307,6 +2308,34 @@ static void section_security_case(void)
     ++completed;
 }
 
+/* A Directory's descriptor decides who opens it, and its handles who reads and changes it. */
+static void directory_security_case(void)
+{
+    uint16_t units[64]; UNICODE_STRING name = string("\\NtosDirectorySecurity", units);
+    OBJECT_ATTRIBUTES create = attributes(0, &name), oa = attributes(0, &name);
+    HANDLE directory = 0, query = 0, reader = 0, refused = 0;
+    unsigned char descriptor[64]; uint32_t length = 0;
+    create.SecurityDescriptor = (void *)system_reads;
+    status("directory-create", NtCreateDirectoryObject(&directory, 0xf000f, &create), SUCCESS);
+    status("directory-query", NtQuerySecurityObject(directory, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("directory-query", "creator", length == sizeof(system_reads)
+       && field(descriptor, 32, 4) == 0x00020009 /* without the bits a Directory does not have */, 1);
+    status("directory-open-more", NtOpenDirectoryObject(&refused, 2, &oa), ACCESS_DENIED);
+    status("directory-open-query", NtOpenDirectoryObject(&query, 1, &oa), SUCCESS);
+    status("directory-query-right", NtQuerySecurityObject(query, 4, descriptor, sizeof(descriptor), &length), ACCESS_DENIED);
+    status("directory-open-read", NtOpenDirectoryObject(&reader, 0x20000, &oa), SUCCESS);
+    status("directory-read", NtQuerySecurityObject(reader, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    status("directory-set-right", NtSetSecurityObject(reader, 4, (void *)deny_all), ACCESS_DENIED);
+    status("directory-set-fault", NtSetSecurityObject(directory, 4, (void *)16), (NTSTATUS)0xc0000005u);
+    status("directory-set", NtSetSecurityObject(directory, 4, (void *)deny_all), SUCCESS);
+    status("directory-changed", NtQuerySecurityObject(reader, 4, descriptor, sizeof(descriptor), &length), SUCCESS);
+    eq("directory-changed", "content", length == sizeof(deny_all) && same(descriptor, deny_all, sizeof(deny_all)), 1);
+    status("directory-closed-to-all", NtOpenDirectoryObject(&refused, 1, &oa), ACCESS_DENIED);
+    (void)NtClose(reader); (void)NtClose(query); (void)NtClose(directory);
+    status("directory-gone", NtOpenDirectoryObject(&refused, 1, &oa), (NTSTATUS)0xc0000034u);
+    ++completed;
+}
+
 static void mapped_file_case(void)
 {
     const char *name = "\\SystemRoot\\Fonts\\ntos-mapped.tmp";
@@ -3072,6 +3101,7 @@ void NtProcessStartup(void *peb)
     refused_request_case();
     direct_device_case();
     section_security_case();
+    directory_security_case();
     mapped_file_case();
     mapped_image_case();
     write_watch_case();
@@ -3094,7 +3124,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 57);
+    eq("PASS", "cases", completed, 58);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
