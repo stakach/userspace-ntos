@@ -75,3 +75,21 @@ fn attached_query_owner_requires_original_record_and_active_alias_agreement() {
     assert_eq!(selected_effective_owner(original, Some((original, attached, false)), Some(original)), None);
     assert_eq!(selected_effective_owner(original, None, Some(attached)), None);
 }
+
+/// Other clients get win32k's window while the query is parked, so only its arrival can tell which
+/// process was selected (#1527).
+#[test]
+fn a_parked_query_keeps_the_process_it_arrived_for() {
+    let source = include_str!("../../../components/ntos-executive/src/process_information_native.rs");
+    let (parked, submit) = source
+        .split_once("pub(crate) unsafe fn service_win32k_process_query_request(")
+        .unwrap();
+    assert!(!parked.contains("current_query_process("), "the window belongs to whoever runs now");
+    assert!(parked.contains("names_live_process(handler, self.effective)"));
+    // A client's call is its own authority. Only a driver's own job is in the retained table, so
+    // asking that table refused every query.
+    assert!(!parked.contains("resolve_retained("));
+    assert!(parked.contains("handler.pm.validate_native_handle_caller(self.caller)"));
+    assert!(submit.contains("current_query_process("));
+    assert!(submit.contains("names_live_process(handler, effective)"));
+}

@@ -11,9 +11,11 @@ import subprocess
 
 try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
+    from .ci_kvm_console_text import CELL_WIDTH, read_cells
     from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
+    from ci_kvm_console_text import CELL_WIDTH, read_cells
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 
 
@@ -43,8 +45,12 @@ ATTRIB_RETURNED = re.compile(
     r"(?im)^" + OCR_PUNCT_PREFIX + r"(?P<directory>[a-z]:\\[^\r\n>]*)>,?[ \t]*$"
 )
 NEXT_PROMPT = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>")
+NOTEPAD_STATUS = re.compile(
+    r"(?i)\bline\s+\d+,\s*column\s+\d+\s+windows\s*\(CR\s*\+\s*LF\)\s*UTF-8\b")
 READY_TITLE = re.compile(r"(?im)^[^\w\r\n]{0,3}Command Prompt[ \t]*$")
-READY_BANNER = re.compile(r"(?im)\bLiberNT[ \t]*\[Version[ \t]+\d")
+# OCR may split a word between any two letters of the console's font.
+READY_BANNER = re.compile(r"(?im)\b" + r"[ \t]*".join(("L", "i", "b", "e", "r", "N", "T", r"\[", "V",
+                                                       "e", "r", "s", "i", "o", "n", r"\d")))
 # Sparse-text OCR may join up to three punctuation glyphs from adjacent desktop
 # text to the prompt line, and read the block cursor as a trailing comma. Keep
 # the drive-path token and line tail anchored so typed commands still fail.
@@ -61,10 +67,6 @@ SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command 
 SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
 # The Start edit can move vertically as the panel's content changes. Its
 # observed border, rather than a fixed screen row, owns click and text crops.
-# Original pixels covering earlier foreground console positions. Sparse OCR of
-# the full frame can mix desktop text with the new window. Each crop must
-# independently show the title, banner and empty prompt.
-READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
 # caret six through twenty-one rows below the edit's observed top border. It
 # begins at x=19 when empty and moves with the query.
@@ -254,12 +256,14 @@ def contains_run_dialog(text):
 
 
 def contains_new_notepad(text):
-    """Require the title of a Notepad window without a file.
+    """Require a Notepad window: its title without a file, or its whole status bar.
 
-    Text recognition can lose or misread a letter or two of it.
+    Text recognition can lose or misread a letter or two of the title. Through glass it can lose
+    the title and the menu, but reads the status bar, which is opaque and like no other program's.
     """
-    return any(SequenceMatcher(None, word.lower(), "untitled").ratio() > 0.85
-               for word in re.findall(r"(?i)(\w+)\s*\W\s*notepad\b", text))
+    titled = any(SequenceMatcher(None, word.lower(), "untitled").ratio() > 0.85
+                 for word in re.findall(r"(?i)(\w+)\s*\W\s*notepad\b", text))
+    return titled or NOTEPAD_STATUS.search(text) is not None
 
 
 def contains_notepad_text(text, line):
@@ -418,16 +422,16 @@ def contains_search_focus_caret(width, height, pixels, *, origin=(0, 0),
               pixel(17 - left, top - origin_top))
     interior = (pixel(13 - left, top + 12 - origin_top),
                 pixel(17 - left, top + 2 - origin_top))
-    if (any(not 75 <= min(rgb) <= max(rgb) <= 110 for rgb in border)
-            or any(max(rgb) > 50 for rgb in interior)):
+    if (any(not 65 <= min(rgb) <= max(rgb) <= 120 for rgb in border)
+            or any(min(rgb) > 50 or max(rgb) > 80 for rgb in interior)):
         return False
     for column in SEARCH_CARET_COLUMNS:
         x = column - left
         if not 1 <= x < width - 1:
             continue
         bright = sum(min(pixel(x, row)) >= 170 for row in rows)
-        left_dark = sum(max(pixel(x - 1, row)) <= 60 for row in rows)
-        right_dark = sum(max(pixel(x + 1, row)) <= 60 for row in rows)
+        left_dark = sum(min(pixel(x - 1, row)) <= 60 for row in rows)
+        right_dark = sum(min(pixel(x + 1, row)) <= 60 for row in rows)
         if bright >= 14 and left_dark >= 14 and right_dark >= 14:
             return True
     return False
@@ -475,43 +479,95 @@ def _prove_image(image, predicate, missing):
                        image_sha256=image_sha256)
 
 
-def _title_anchored_console_crops(image):
-    """Locate a moved console from its painted title, then OCR its own pixels."""
-    width, height, _ = read_ppm(image)
-    if width < 670 or height < 440:
-        return ()
+# The pinned console is 670x440 with 80 columns of 8 pixels. Its text begins below the title bar.
+_CONSOLE_SIZE = (670, 440)
+_CONSOLE_TEXT_WIDTH = 640
+_CONSOLE_SEAM_WIDTH = 540  # Without the caption buttons, which can reach down to the text.
+_CONSOLE_TEXT_ORIGIN = (8, 28)
+_CONSOLE_CELLS = (80, 25)
+
+
+def _console_text_origins(width, height, pixels):
+    """Find where each console's text begins, by the seam between title bar and text area.
+
+    The text area is black and the title bar above it dark gray. Seen through glass both are
+    lighter by what lies behind them, and the step between them stays.
+    """
+    def begins(x, y):
+        offset = (y * width + x) * 3
+        return (0 <= x < width and all(
+            12 <= above - below <= 50 for above, below in
+            zip(pixels[offset:offset + 3],
+                pixels[offset + width * 3:offset + width * 3 + 3])))
+
+    origins = []
+    stride = 16
+    gap = range(1, CELL_WIDTH + 4)
+    for y in range(height - 1):
+        run = 0
+        for x in range(0, width, stride):
+            run = run + 1 if begins(x, y) else 0
+            if run < _CONSOLE_SEAM_WIDTH // stride:
+                continue
+            # A character of the first row can touch the title bar and hide the seam there.
+            left = right = x - (run - 1) * stride
+            while step := next((d for d in gap if begins(left - d, y)), 0):
+                left -= step
+            while step := next((d for d in gap if begins(right + d - 1, y)), 0):
+                right += step
+            bottom = y + 1 - _CONSOLE_TEXT_ORIGIN[1] + _CONSOLE_SIZE[1]
+            # The taskbar's top edge is such a step too, but no console fits below it.
+            if right - left <= _CONSOLE_TEXT_WIDTH and bottom <= height:
+                origins.append((left, y + 1))
+            break
+    return tuple(origins)
+
+
+def _console_windows(width, height, pixels):
+    """Return the visible part of each console window."""
+    windows = []
+    for left, top in _console_text_origins(width, height, pixels):
+        left -= _CONSOLE_TEXT_ORIGIN[0]
+        top -= _CONSOLE_TEXT_ORIGIN[1]
+        windows.append((max(left, 0), max(top, 0), min(left + _CONSOLE_SIZE[0], width),
+                        top + _CONSOLE_SIZE[1]))
+    return tuple(windows)
+
+
+def _consoles_of(image):
+    return _console_windows(*read_ppm(image))
+
+
+def _console_texts(image):
+    """Read each console of a screenshot exactly."""
+    width, height, pixels = read_ppm(image)
+    columns, rows = _CONSOLE_CELLS
+    return tuple(read_cells(width, pixels, left, top, columns, rows)
+                 for left, top in _console_text_origins(width, height, pixels)
+                 if left + columns * CELL_WIDTH <= width)
+
+
+def _prove_exact_console(image, predicate):
+    """Prove text from the one console's exact characters, or leave it to OCR with None."""
+    image = Path(image)
     try:
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-            input=Path(image).read_bytes(), capture_output=True, timeout=20, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ()
-    if result.returncode != 0:
-        return ()
-    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")),
-                          delimiter="\t")
-    lines = {}
-    for row in rows:
-        if row["level"] == "5":
-            key = tuple(row[field] for field in ("page_num", "block_num", "par_num", "line_num"))
-            lines.setdefault(key, []).append(row)
-    crops = []
-    for words in lines.values():
-        for first, second in zip(words, words[1:]):
-            if (re.fullmatch(r"\W*Command\W*", first["text"], re.IGNORECASE)
-                    and re.fullmatch(r"\W*Prompt\W*", second["text"], re.IGNORECASE)):
-                title_left = int(first["left"])
-                title_right = int(second["left"]) + int(second["width"])
-                title_top = min(int(first["top"]), int(second["top"]))
-                # The pinned console is 670x440; its caption is centered. Move
-                # the crop with the real caption instead of assuming a screen row.
-                left = max(0, min((title_left + title_right) // 2 - 335, width - 670))
-                top = max(0, min(title_top - 14, height - 440))
-                crop = (left, top, left + 670, top + 440)
-                if crop not in crops:
-                    crops.append(crop)
-    return tuple(crops)
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        if len(_consoles_of(image)) != 1:
+            return None
+        text, = _console_texts(image)
+    except (OSError, ValueError):
+        return None
+    return (VisualProof(True, text, image_name=image.name, image_sha256=digest)
+            if predicate(text) else None)
+
+
+def _without_frame(windows):
+    """Consoles without their frame and scroll bar, whose lines can be read as characters.
+
+    The caption and the text stay.
+    """
+    return tuple((left + 6, top + 4, right - 24, bottom - 8)
+                 for left, top, right, bottom in windows)
 
 
 def _filebasic_console_crop(image, region):
@@ -521,9 +577,9 @@ def _filebasic_console_crop(image, region):
     inferred 440-pixel console. Clip only that edge, never include desktop or
     another window's pixels. Missing or ambiguous titles cannot authorize input.
     """
-    consoles = _title_anchored_console_crops(image)
+    consoles = _consoles_of(image)
     if len(consoles) != 1:
-        raise ValueError(f"expected one foreground Command Prompt title, found {len(consoles)}")
+        raise ValueError(f"expected one visible console, found {len(consoles)}")
     console = consoles[0]
     left = console[0] + region[0] - 65
     top = console[1] + region[1] - 65
@@ -551,18 +607,23 @@ def _pad_ppm_bottom(frame, rows):
             + header[3] + b"\xff" * (width * rows * 3))
 
 
+def _banner_and_prompt(text):
+    """Find the shell's banner followed by an empty input line."""
+    banner = READY_BANNER.search(text)
+    return banner is not None and READY_PROMPT.search(text, banner.end()) is not None
+
+
 def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
     proof = _prove_image(image, contains_ready_prompt,
                          "ready Command Prompt not visible")
-    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+    windows = () if proof.passed or proof.fatal else _consoles_of(image)
+    if not windows:
         return proof
     transcript = proof.ocr_text
-    def candidate_crops():
-        yield from READY_CONSOLE_CROPS
-        yield from _title_anchored_console_crops(image)
-
-    for crop in candidate_crops():
+    exact = _prove_exact_console(image, _banner_and_prompt)
+    exact = exact.ocr_text if exact is not None else ""
+    for crop in (*windows, *_without_frame(windows)):
         try:
             frame = crop_ppm(image, *crop)
             result = subprocess.run(
@@ -583,8 +644,8 @@ def prove_ready_prompt(image):
                                f"foreground OCR failed ({result.returncode}): {stderr.strip()}",
                                proof.image_name, proof.image_sha256, fatal=True)
         title = re.search(r"(?i)\bCommand Prompt\b", foreground)
-        banner = READY_BANNER.search(foreground, title.end()) if title else None
-        if banner and READY_PROMPT.search(foreground, banner.end()):
+        if title and any(_banner_and_prompt(text)
+                         for text in (foreground[title.end():], exact)):
             return VisualProof(True, transcript, image_name=proof.image_name,
                                image_sha256=proof.image_sha256)
     return VisualProof(False, transcript, proof.error,
@@ -646,14 +707,17 @@ def _block_cursor_after_ver(image, crop, frame):
 
 def prove_ver_input(image):
     """Inspect the current console pixels before allowing a Return key."""
+    exact = _prove_exact_console(image, lambda text: _ver_input_line(text) is not None)
+    if exact is not None:
+        return exact
     proof = _prove_image(image, contains_ver_input,
                          "exact ver input line not visible")
-    if proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
-        return proof
+    windows = () if proof.fatal else _consoles_of(image)
+    if not windows:
+        return VisualProof(False, proof.ocr_text, proof.error or "no console visible",
+                           proof.image_name, proof.image_sha256, fatal=proof.fatal)
     transcript = proof.ocr_text
-    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS,
-                                 *_title_anchored_console_crops(image))))
-    for console in crops:
+    for console in (*windows, *_without_frame(windows)):
         crop = (console[0], console[1], console[2],
                 min(console[3], console[1] + 126))
         try:
@@ -684,6 +748,10 @@ def prove_ver_input(image):
 
 def prove_basicproof_create_input(image):
     """Verify the exact foreground line before sending its Return key."""
+    exact = _prove_exact_console(
+        image, lambda text: CREATE_COMMAND.fullmatch(text.rstrip().splitlines()[-1]) is not None)
+    if exact is not None:
+        return exact
     result = _prove_image(image,
                           lambda text: READY_TITLE.search(text) is not None
                           and CREATE_COMMAND.search(text) is not None
@@ -716,6 +784,11 @@ def prove_basicproof_create_input(image):
 
 def prove_basicproof_create_completion(image, *, expect_existing=False):
     """After Return, require a new empty prompt before another command."""
+    exact = _prove_exact_console(
+        image, contains_persisted_basicproof_directory if expect_existing
+        else contains_basicproof_create_completion)
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_basicproof_create_completion,
                           "md basicproof did not return to an empty prompt")
     if result.fatal:
@@ -776,6 +849,9 @@ def prove_basicproof_create_completion(image, *, expect_existing=False):
 
 
 def prove_child_stdout_completion(image):
+    exact = _prove_exact_console(image, contains_child_stdout_completion)
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_child_stdout_completion,
                           "child stdout marker and returned prompt not visible")
     if result.fatal:
@@ -807,6 +883,10 @@ def prove_child_stdout_completion(image):
 
 
 def prove_basicproof_directory(image):
+    exact = _prove_exact_console(
+        image, lambda text: contains_basicproof_directory(text) and READY_PROMPT.search(text))
+    if exact is not None:
+        return exact
     result = _prove_image(image, contains_basicproof_directory,
                           "basicproof directory listing not visible")
     if result.fatal:
@@ -838,8 +918,23 @@ def prove_basicproof_directory(image):
 
 
 def prove_attrib_help_completion(image):
-    return _prove_image(image, contains_attrib_help_completion,
-                        "attrib help tail and returned prompt not visible")
+    exact = _prove_exact_console(image, contains_attrib_help_completion)
+    return exact or _prove_image(image, contains_attrib_help_completion,
+                                 "attrib help tail and returned prompt not visible")
+
+
+# The compositor draws the Start menu as glass: what lies behind it shows through and tints
+# every dark pixel. Each color then depends on the wallpaper, but the step from one part of the
+# menu to the next stays about what it was in the opaque menu, and in the red channel exactly,
+# because the pinned wallpaper has almost no red. The rules below therefore compare neighbors.
+def _search_edit_fill(color, panel):
+    """The edit is darker than the panel beside it."""
+    return all(5 <= beside - inside <= 25 for beside, inside in zip(panel, color))
+
+
+def _search_edit_border(color, panel):
+    """The edit's border is brighter than the panel beside it."""
+    return 30 <= color[0] - panel[0] <= 65 and min(color) >= 60
 
 
 def _search_click_point_visible(width, height, pixels, search_rect):
@@ -858,9 +953,10 @@ def _search_click_point_visible(width, height, pixels, search_rect):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
+    panel = rgb(11, click_y)
+
     def edit_fill(color):
-        return (max(color) - min(color) <= 8
-                and 15 <= min(color) <= max(color) <= 55)
+        return _search_edit_fill(color, panel)
 
     # At the edit's click row the recorded text cursor changes the center pixel to black,
     # while the neighboring edit fill remains RGB 30. An opaque window over
@@ -870,90 +966,52 @@ def _search_click_point_visible(width, height, pixels, search_rect):
                  or max(rgb(100, click_y)) <= 8))
 
 
-_START_LEFT_PANEL_SAMPLES = ((5, 300), (100, 300), (245, 300),
-                             (5, 650), (100, 650), (5, 718))
-_START_RIGHT_PANEL_SAMPLES = ((250, 300), (300, 300), (425, 300),
-                              (250, 650), (300, 650), (425, 650), (300, 718))
+# Each pair of rows is farther apart than the pointer is high, so it cannot hide both.
+_START_SEAM_ROWS = ((300, 340), (610, 650), (680, 718))
+
+
+def _panels_meet(pixels, width, y):
+    """The right Start panel is bluer than the left one."""
+    red, green, blue = _step_right(pixels, width, 249, y)
+    return abs(red) <= 4 and 5 <= green <= 25 and 12 <= blue <= 45
+
+
+def _menu_ends(pixels, width, y):
+    """The Start menu ends in a dark line."""
+    red, green, blue = _step_right(pixels, width, 428, y)
+    return -30 <= red <= -12 and green <= -12 and blue <= -12
+
+
+def _step_right(pixels, width, x, y):
+    offset = (y * width + x) * 3
+    return tuple(after - before for before, after in
+                 zip(pixels[offset:offset + 3], pixels[offset + 3:offset + 6]))
 
 
 def _start_menu_panel_visible(width, height, pixels):
-    """Require the pinned Start panel on both sides of the search control."""
-    if (width, height) != (1024, 768):
-        return False
-
-    def pixel(x, y):
-        offset = (y * width + x) * 3
-        return pixels[offset:offset + 3]
-
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
-    def panel_blue(x, y):
-        red, green, blue = pixel(x, y)
-        return (35 <= red <= 65 and 10 <= green - red <= 25
-                and 10 <= blue - green <= 25)
-
-    return (all(gray(x, y, 30, 60) for x, y in _START_LEFT_PANEL_SAMPLES)
-            and all(panel_blue(x, y) for x, y in _START_RIGHT_PANEL_SAMPLES))
-
-
-def _focus_neutral_panel_mask(before, after, width, height):
-    """Recognize the one panel sample masked by the neutral pointer/hover.
-
-    This is only used after a SHA-authenticated Start frame proved the full
-    panel. All other panel samples must remain byte-for-byte unchanged; the
-    edit and click point are checked separately before any input.
-    """
-    if (width, height) != (1024, 768):
-        return False
-
-    def rgb(pixels, x, y):
-        offset = (y * width + x) * 3
-        return tuple(pixels[offset:offset + 3])
-
-    samples = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
-    changed = [(x, y) for x, y in samples
-               if rgb(before, x, y) != rgb(after, x, y)]
-    if changed == [(250, 650)]:
-        shadow = rgb(after, 250, 650)
-        if max(shadow) > 18 or max(shadow) - min(shadow) > 3:
-            return False
-        def bright_pointer_pixels(pixels):
-            return sum(min(color := rgb(pixels, x, y)) >= 170
-                       and max(color) - min(color) <= 12
-                       for y in range(625, 660) for x in range(235, 265))
-        return (bright_pointer_pixels(before) <= 5
-                and bright_pointer_pixels(after) >= 30)
-    if changed == [(100, 650)]:
-        fill = [rgb(after, x, 650) for x in (20, 95, 100, 150, 200)]
-        border = [rgb(after, x, y) for x in (20, 100, 200)
-                  for y in (640, 669)]
-        return (len(set(fill)) == 1 and 55 <= fill[0][0] <= 75
-                and 75 <= fill[0][1] <= 95 and 95 <= fill[0][2] <= 115
-                and len(set(border)) == 1 and 95 <= border[0][0] <= 115
-                and 130 <= border[0][1] <= 150
-                and 165 <= border[0][2] <= 185
-                and all(rgb(before, x, y) == rgb(after, x, y)
-                        for x in (20, 100, 200) for y in (636, 671)))
-    return False
+    """Require the seam between both Start panels and the menu's right edge."""
+    return (width, height) == (1024, 768) and all(
+        any(seam(pixels, width, y) for y in rows)
+        for seam in (_panels_meet, _menu_ends) for rows in _START_SEAM_ROWS)
 
 
 _SEARCH_EDIT_BORDER_X = (12, 50, 100, 160, 200, 238)
 _SEARCH_EDIT_INTERIOR_BORDER_X = (50, 100, 160, 200)
 
 
-def _search_edit_upper_visible(gray, top):
+def _search_edit_upper_visible(pixel, top):
     """The border and fill above the click row must belong to one visible edit."""
     border = ([(x, top) for x in _SEARCH_EDIT_BORDER_X]
               + [(x, top + dy) for x in (12, 238) for dy in (2, 12, 22)])
     interior = ((13, top + 2), (13, top + 12), (13, top + 22),
                 (237, top + 2), (237, top + 12), (237, top + 22))
-    outside = ((11, top), (11, top + 12),
-               (239, top), (239, top + 12), (100, top - 1))
-    return (all(gray(x, y, 75, 115) for x, y in border)
-            and all(gray(x, y, 15, 55) for x, y in interior)
-            and all(gray(x, y, 30, 65) for x, y in outside))
+
+    def panel(x, y):
+        """The panel next to a point of the edit."""
+        return pixel(11, y) if x < 50 else pixel(239, y) if x > 200 else pixel(x, top - 1)
+
+    return (all(_search_edit_border(pixel(x, y), panel(x, y)) for x, y in border)
+            and all(_search_edit_fill(pixel(x, y), panel(x, y)) for x, y in interior))
 
 
 def locate_start_search_edit(width, height, pixels, *, require_panel=True):
@@ -989,14 +1047,15 @@ def locate_start_search_edit(width, height, pixels, *, require_panel=True):
     for top in range(675, 701):
         bottom = top + 29
         rect = (12, top, 239, top + 30)
-        if not (_search_edit_upper_visible(gray, top)
+        if not (_search_edit_upper_visible(pixel, top)
                 and _search_click_point_visible(width, height, pixels, rect)):
             continue
-        complete = (all(gray(x, bottom, 75, 115)
+        complete = (all(_search_edit_border(pixel(x, bottom), pixel(x, bottom + 1))
                         for x in _SEARCH_EDIT_BORDER_X)
-                    and all(gray(x, top + 27, 75, 115) for x in (12, 238))
-                    and all(gray(x, top + 27, 15, 55) for x in (13, 237))
-                    and gray(100, bottom + 1, 30, 65))
+                    and all(_search_edit_border(pixel(x, top + 27), pixel(side, top + 27))
+                            and _search_edit_fill(pixel(inside, top + 27),
+                                                  pixel(side, top + 27))
+                            for side, x, inside in ((11, 12, 13), (239, 238, 237))))
         clipped = (not complete and taskbar_clips_bottom(bottom)
                    and _contains_start_search_edit_surface(width, height, pixels, rect))
         if complete or clipped:
@@ -1013,19 +1072,14 @@ def _search_click_point_covered(width, height, pixels):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
     def foreign_patch(y):
-        left, right = pixel(95, y), pixel(105, y)
-        return (max(left) - min(left) > 15
-                and max(right) - min(right) > 15
+        left, right, panel = pixel(95, y), pixel(105, y), pixel(11, y)
+        return (not any(_search_edit_fill(color, panel) for color in (left, right))
                 and all(abs(a - b) <= 8 for a, b in zip(left, right)))
 
     for top in range(675, 701):
         rect = (12, top, 239, top + 30)
-        if (_search_edit_upper_visible(gray, top)
+        if (_search_edit_upper_visible(pixel, top)
                 and _contains_start_search_edit_surface(width, height, pixels, rect)
                 and not _search_click_point_visible(width, height, pixels, rect)
                 and foreign_patch(top + 12)):
@@ -1047,12 +1101,8 @@ def _contains_start_search_edit_surface(width, height, pixels, search_rect):
         offset = (y * width + x) * 3
         return pixels[offset:offset + 3]
 
-    def gray(x, y, low, high):
-        rgb = pixel(x, y)
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
-
     def bright_ink(left, top, right, bottom):
-        return sum(gray(x, y, 110, 230)
+        return sum(110 <= min(pixel(x, y)) <= max(pixel(x, y)) <= 230
                    for y in range(top, bottom) for x in range(left, right))
 
     top = search_rect[1]
@@ -1130,7 +1180,7 @@ def prove_start_menu_dismissed(image):
     """Prove the pinned desktop is visible across both former Start panels.
 
     The startup console can open while the menu closes and then stays over the upper
-    rows. Its own client area there also shows that the menu is gone.
+    rows, so only the menu's own seams tell there whether it is gone.
     """
     image = Path(image)
     try:
@@ -1142,24 +1192,13 @@ def prove_start_menu_dismissed(image):
     if (width, height) != (1024, 768):
         return VisualProof(False, error="Start dismissal has no exact frame geometry",
                            image_name=image.name, image_sha256=digest, fatal=True)
-    # Interior desktop points avoid icon rows and cover both halves of every
-    # observed menu position, including the clipped upper-menu failure.
-    left, right = (150, 200), (300, 380)
-    surface = _foreground_console_samples(width, pixels)
-    console = surface is not None and _black_console_client(pixels, surface[1])
-
-    def desktop_visible(y, columns):
-        return all(_desktop_wallpaper_pixel(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
-                   for x in columns)
-
-    def console_visible(y):
-        # One of the two points in each panel may lie on a printed character.
-        return console and all(any(_black_console_client(pixels, ((y * width + x) * 3,))
-                                   for x in columns) for columns in (left, right))
-
-    passed = (all(desktop_visible(y, left + right) for y in (500, 600, 650, 706))
-              and all(desktop_visible(y, left + right) or console_visible(y)
-                      for y in (300, 400)))
+    # What a part of the menu leaves on the screen ends in one of its seams.
+    menu = any(sum(seam(pixels, width, y) for y in range(240, 720, 5)) >= 3
+               for seam in (_panels_meet, _menu_ends))
+    # Glass can have the wallpaper's color, an opaque window cannot.
+    desktop = all(_desktop_wallpaper_pixel(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                  for y in (500, 600, 650, 706) for x in (150, 200, 300, 380))
+    passed = desktop and not menu
     return VisualProof(passed, error="" if passed else "Start menu dismissal unproved",
                        image_name=image.name, image_sha256=digest)
 
@@ -1190,41 +1229,19 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         return VisualProof(False, error="console close has no exact source or frame geometry",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    surface = _foreground_console_samples(width, source_pixels)
-    if surface is None:
+    windows = _console_windows(width, height, source_pixels)
+    if not windows:
         return VisualProof(False, error="proved console title geometry unavailable",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    title, client = surface
-    passed = (_black_console_client(source_pixels, client)
-              and all(_desktop_wallpaper_pixel(current_pixels[offset:offset + 3])
-                      for offset in (*title, *client)))
+    left, top = windows[0][:2]
+    points = [(left + dx, top + dy) for dy in (19, 69, 169, 269) for dx in (457, 557)]
+    passed = (not _console_windows(width, height, current_pixels)
+              and all(_desktop_wallpaper_pixel(
+                  current_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+                  for x, y in points))
     return VisualProof(passed, error="" if passed else "console window still covers desktop",
                        image_name=image.name, image_sha256=current_sha)
-
-
-def _foreground_console_samples(width, pixels):
-    """Return the desktop coordinates covered by the measured title and client."""
-    def offset(x, y):
-        return (y * width + x) * 3
-
-    def title_pixel(x, y):
-        rgb = pixels[offset(x, y):offset(x, y) + 3]
-        return 20 <= min(rgb) <= max(rgb) <= 60 and max(rgb) - min(rgb) <= 8
-
-    # The window manager chooses where the console opens, the top edge of the
-    # screen included. Find its title before sampling the client relative to it.
-    columns = (500, 600)
-    title_rows = [y for y in range(200) if all(title_pixel(x, y) for x in columns)]
-    if not title_rows:
-        return None
-    title_y = title_rows[len(title_rows) // 2]
-    client = tuple(offset(x, title_y + dy) for dy in (50, 150, 250) for x in columns)
-    return tuple(offset(x, title_y) for x in columns), client
-
-
-def _black_console_client(pixels, offsets):
-    return all(max(pixels[pos:pos + 3]) <= 16 for pos in offsets)
 
 
 def prove_foreground_console_present(image):
@@ -1236,8 +1253,7 @@ def prove_foreground_console_present(image):
     except (OSError, ValueError) as error:
         return VisualProof(False, error=f"console framebuffer unavailable: {error}",
                            image_name=image.name, fatal=True)
-    samples = _foreground_console_samples(width, pixels) if (width, height) == (1024, 768) else None
-    passed = samples is not None and _black_console_client(pixels, samples[1])
+    passed = bool(_console_windows(width, height, pixels))
     return VisualProof(passed, error="" if passed else "console surface geometry unavailable",
                        image_name=image.name, image_sha256=digest)
 
@@ -1264,14 +1280,6 @@ def prove_search_focus(image):
                        search_rect=search_rect)
 
 
-def _search_surface_anchors(search_rect):
-    """Stable panel and border pixels outside text, caret and pointer."""
-    top = search_rect[1]
-    return ((2, 650), (263, 690), (410, 690),
-            (50, top), (200, top), (12, top + 12),
-            (238, top + 12), (240, top + 12))
-
-
 def _single_masked_search_border_pixel(width, height, pixels, search_rect):
     """Locate one pointer-covered border sample on an already proven edit.
 
@@ -1284,137 +1292,24 @@ def _single_masked_search_border_pixel(width, height, pixels, search_rect):
             or not _search_click_point_visible(width, height, pixels, search_rect)):
         return None
 
-    def gray(x, y, low, high):
+    def pixel(x, y):
         offset = (y * width + x) * 3
-        rgb = pixels[offset:offset + 3]
-        return max(rgb) - min(rgb) <= 8 and low <= min(rgb) <= max(rgb) <= high
+        return pixels[offset:offset + 3]
 
     top = search_rect[1]
     bottom = top + 29
-    side_border = ((12, top + 2), (12, top + 12), (12, top + 22),
-                   (238, top + 2), (238, top + 12), (238, top + 22),
-                   (12, top + 27), (238, top + 27))
-    interior = ((13, top + 2), (13, top + 12), (13, top + 22),
-                (237, top + 2), (237, top + 12), (237, top + 22),
-                (13, top + 27), (237, top + 27))
-    outside = ((11, top), (11, top + 12), (239, top),
-               (239, top + 12), (100, top - 1))
-    if (not all(gray(x, y, 75, 115) for x, y in side_border)
-            or not all(gray(x, y, 15, 55) for x, y in interior)
-            or not all(gray(x, y, 30, 65) for x, y in outside)):
-        return None
-    missing = [(x, y) for y in (top, bottom) for x in _SEARCH_EDIT_BORDER_X
-               if not gray(x, y, 75, 115)]
-    if (len(missing) != 1 or missing[0][0] not in _SEARCH_EDIT_INTERIOR_BORDER_X
-            or (missing[0] != (100, bottom) and not gray(100, bottom + 1, 30, 65))):
+    for side, border, inside in ((11, 12, 13), (239, 238, 237)):
+        for dy in (2, 12, 22, 27):
+            panel = pixel(side, top + dy)
+            if (not _search_edit_border(pixel(border, top + dy), panel)
+                    or not _search_edit_fill(pixel(inside, top + dy), panel)):
+                return None
+    missing = [(x, y) for y, panel in ((top, top - 1), (bottom, bottom + 1))
+               for x in _SEARCH_EDIT_BORDER_X
+               if not _search_edit_border(pixel(x, y), pixel(x, panel))]
+    if len(missing) != 1 or missing[0][0] not in _SEARCH_EDIT_INTERIOR_BORDER_X:
         return None
     return missing[0]
-
-
-# Pinned Start panel area compared between frames.
-_PANEL_TOP, _PANEL_WIDTH = 300, 430
-_CARET_HEIGHT = 16
-
-
-def _blinked_caret(width, old, new, rect):
-    """The pixels of an insertion caret that blinked in the edit, if one did.
-
-    Win32k draws a caret by inverting it: one unbroken column of the edit's
-    font height in which every channel became its complement.
-    """
-    left, top, right, bottom = _search_query_crop(rect)
-    inverted = [(x, y) for x in range(left, right) for y in range(top, bottom)
-                if all(old[(y * width + x) * 3 + channel]
-                       + new[(y * width + x) * 3 + channel] == 255
-                       for channel in range(3))]
-    if len(inverted) != _CARET_HEIGHT:
-        return ()
-    x, first = inverted[0]
-    column = tuple((x, y) for y in range(first, first + _CARET_HEIGHT))
-    return column if tuple(inverted) == column else ()
-
-
-def _panel_change(width, old, new, rect):
-    """The old frame with only the Start panel's changes above the taskbar.
-
-    The pointer leaving the Start button repaints the taskbar, which is not
-    part of the panel. Two repaints inside the text crop are left out too: a
-    caret blink, and placeholder glyphs that finished painting, which are gray
-    ink added over the plain edit fill. Colored, removed or replaced pixels
-    stay visible to the caller.
-    """
-    panel = bytearray(old)
-    for y in range(_PANEL_TOP, rect[3]):
-        start, end = y * width * 3, (y * width + _PANEL_WIDTH) * 3
-        panel[start:end] = new[start:end]
-    left, top, right, bottom = _search_query_crop(rect)
-    for y in range(top, bottom):
-        for x in range(left, right):
-            offset = (y * width + x) * 3
-            fill, ink = old[offset:offset + 3], new[offset:offset + 3]
-            if (fill != ink and max(fill) - min(fill) <= 8 and max(fill) <= 55
-                    and max(ink) - min(ink) <= 8 and min(ink) >= min(fill)):
-                panel[offset:offset + 3] = fill
-    for x, y in _blinked_caret(width, old, new, rect):
-        offset = (y * width + x) * 3
-        panel[offset:offset + 3] = old[offset:offset + 3]
-    return bytes(panel)
-
-
-def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
-    """Prove the lagging neutral arrow over the pinned left edge anchor.
-
-    Both complete menu/edit locators already agree. Accept only the one
-    changed surface anchor under an arrow measured in one of the two frames:
-    it came to rest there, or it left. Every other sampled anchor and the rest
-    of the visible panel must be unchanged, apart from a caret blink or
-    placeholder text that finished painting.
-    """
-    anchor = (2, 650)
-
-    def pixel(frame, x, y):
-        offset = (y * width + x) * 3
-        return frame[offset:offset + 3]
-
-    changed = [point for point in _search_surface_anchors(rect)
-               if pixel(old, *point) != pixel(new, *point)]
-    if (changed != [anchor] or not _start_menu_panel_visible(width, height, old)
-            or not _start_menu_panel_visible(width, height, new)):
-        return None
-    new = _panel_change(width, old, new, rect)
-    if (_arrow_alone_covers(width, height, old, new, anchor, rect)
-            or _arrow_alone_covers(width, height, new, old, anchor, rect)):
-        return anchor
-    return None
-
-
-def _arrow_alone_covers(width, height, clear, covered, anchor, rect):
-    """Whether an arrow over `anchor` is the panel's only change from `clear`."""
-    position, footprint, achromatic_pixels = locate_cursor(
-        width, height, clear, covered, anchor)
-    if (footprint != HOVER_ARROW_FOOTPRINT or position is None
-            or achromatic_pixels < 30):
-        return False
-    x, y = position
-    arrow_width, arrow_height = footprint
-    if not (x <= anchor[0] < x + arrow_width
-            and y <= anchor[1] < y + arrow_height):
-        return False
-    # The measured arrow's shadow is a few pixels wider than its white/black
-    # body. All remaining panel pixels, including the edit, must be
-    # unchanged. Neither changed menu content nor a covered click is eligible.
-    left, top = max(0, x - 5), max(_PANEL_TOP, y - 5)
-    right, bottom = x + arrow_width + 5, y + arrow_height + 5
-    if bottom >= rect[1]:
-        return False
-    for row in range(_PANEL_TOP, rect[3]):
-        for lo, hi in (((0, left), (right, _PANEL_WIDTH)) if top <= row < bottom
-                       else ((0, _PANEL_WIDTH),)):
-            lo_offset = (row * width + lo) * 3
-            hi_offset = (row * width + hi) * 3
-            if clear[lo_offset:hi_offset] != covered[lo_offset:hi_offset]:
-                return False
-    return True
 
 
 def prove_same_start_search_surface(before, expected_before_sha256, image):
@@ -1436,27 +1331,11 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
                            image_name=image.name, image_sha256=digest, fatal=True)
     before_rect = locate_start_search_edit(before_width, before_height, before_pixels)
     search_rect = locate_start_search_edit(width, height, pixels)
-    masked = None
     if (before_rect is not None and search_rect is None
-            and _focus_neutral_panel_mask(before_pixels, pixels, width, height)):
-        candidate = locate_start_search_edit(width, height, pixels,
-                                             require_panel=False)
-        if (candidate == before_rect and
-                _contains_start_search_edit_surface(width, height, pixels,
-                                                    candidate)):
-            search_rect = candidate
-    if before_rect is not None and search_rect is None:
-        masked = _single_masked_search_border_pixel(width, height, pixels, before_rect)
-        if masked is not None:
-            search_rect = before_rect
-    if before_rect is not None and search_rect == before_rect and masked is None:
-        masked = _focus_neutral_left_edge_anchor_mask(
-            width, height, before_pixels, pixels, before_rect)
-    same = before_rect is not None and search_rect == before_rect and all(
-        before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
-        for x, y in _search_surface_anchors(before_rect) if (x, y) != masked
-    )
+            and _single_masked_search_border_pixel(width, height, pixels,
+                                                   before_rect) is not None):
+        search_rect = before_rect
+    same = before_rect is not None and search_rect == before_rect
     return VisualProof(same, error="" if same else "Start search panel changed or was covered",
                        image_name=image.name, image_sha256=digest,
                        search_rect=search_rect if same else None)
@@ -1526,10 +1405,35 @@ def _prove_exact_command_query(image, result, *, verified_search_rect=None):
                        image_sha256=result.image_sha256, search_rect=search_rect)
 
 
+def _prove_search_result_row(image, result):
+    """Read the first result alone, where the whole frame's words were misread."""
+    if SEARCH_MENU_SHUTDOWN.search(result.ocr_text) is None:
+        return result
+    try:
+        row = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+            input=crop_ppm(image, *_SEARCH_RESULT_TITLE, scale=2),
+            capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return VisualProof(False, result.ocr_text, f"search result OCR unavailable: {error}",
+                           result.image_name, result.image_sha256, fatal=True)
+    text = row.stdout.decode("utf-8", errors="replace")
+    passed = row.returncode == 0 and SEARCH_COMMAND_PROMPT.search(text) is not None
+    return VisualProof(passed, result.ocr_text + "\nsearch result crop: " + text,
+                       "" if passed else result.error, result.image_name, result.image_sha256)
+
+
+# The first result's row without its icon.
+_SEARCH_RESULT_TITLE = (43, 241, 236, 263)
+
+
 def prove_command_prompt_search_result(image):
     """Require the visible result and exact typed query in the original frame."""
     result = _prove_image(image, contains_command_prompt_search_result,
                           "Command Prompt search result not visible")
+    if not result.passed and not result.fatal:
+        result = _prove_search_result_row(image, result)
     return _prove_exact_command_query(image, result) if result.passed else result
 
 
@@ -1540,18 +1444,31 @@ _START_ROW_FILL = (64, 82, 100)
 
 
 def _start_row_highlighted(border, fill):
-    """Require one moment of the highlight's fade, past its middle, in every sample."""
-    if len(set(border)) != 1 or len(set(fill)) != 1:
+    """Require one moment of the highlight's fade, past its middle, in every sample.
+
+    Each sample is its color before and now. The border covers what is behind it. The fill is
+    glass: all of it brightens alike, in green and blue less than an opaque fill would.
+    """
+    (_, _, start), (_, _, now) = border[0]
+    if start >= _START_ROW_BORDER[2]:
+        return False
+    moment = (now - start) / (_START_ROW_BORDER[2] - start)
+    if not 0.5 <= moment <= 1:
         return False
 
-    def matches(color, final, moment):
-        return all(abs(value - (start + moment * (end - start))) <= 1
-                   for value, start, end in zip(color, _START_ROW_PANEL, final))
+    def covered(before, after):
+        return all(abs(value - (old + moment * (end - old))) <= 1
+                   for value, old, end in zip(after, before, _START_ROW_BORDER))
 
-    blue, end = _START_ROW_PANEL[2], _START_ROW_BORDER[2]
-    moment = (border[0][2] - blue) / (end - blue)
-    return (0.5 <= moment <= 1 and matches(border[0], _START_ROW_BORDER, moment)
-            and matches(fill[0], _START_ROW_FILL, moment))
+    def brightened(before, after):
+        red, green, blue = (moment * (end - panel)
+                            for end, panel in zip(_START_ROW_FILL, _START_ROW_PANEL))
+        change = [new - old for old, new in zip(before, after)]
+        return (abs(change[0] - red) <= 1 and red < change[1] <= green + 1
+                and change[1] < change[2] <= blue + 1)
+
+    return (all(covered(*sample) for sample in border)
+            and all(brightened(*sample) for sample in fill))
 
 
 def prove_hovered_command_prompt_search_result(before, expected_before_sha256, image):
@@ -1590,8 +1507,9 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     border = ((7, 240), (243, 240), (7, 263), (243, 263))
     fill = ((10, 250), (15, 250), (200, 250), (242, 250))
     icon = ((25, 247), (28, 250), (30, 250), (33, 253), (36, 257))
-    selected = (_start_row_highlighted([tuple(pixel(pixels, x, y)) for x, y in border],
-                                       [tuple(pixel(pixels, x, y)) for x, y in fill])
+    selected = (_start_row_highlighted(*(
+        [(tuple(pixel(prior_pixels, x, y)), tuple(pixel(pixels, x, y))) for x, y in points]
+        for points in (border, fill)))
                 and all(pixel(pixels, x, y) == pixel(prior_pixels, x, y)
                         for x, y in icon))
     if not selected:
@@ -1600,64 +1518,6 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     selected_result = VisualProof(True, "selected Command Prompt row and icon visible",
                                   image_name=image.name, image_sha256=surface.image_sha256)
     return _prove_exact_command_query(image, selected_result)
-
-
-def _prove_result_panel_pointer_mask(before, expected_before_sha256, image, cursor):
-    """Keep aiming when a measured arrow alone masks one panel sample.
-
-    This is not a click receipt. The prior result row must be byte-identical,
-    the search edit must remain complete, and the current query is re-read.
-    """
-    before, image = Path(before), Path(image)
-    try:
-        old_bytes, new_bytes = before.read_bytes(), image.read_bytes()
-        old_width, old_height, old = read_ppm(before)
-        width, height, new = read_ppm(image)
-    except (OSError, ValueError) as error:
-        return VisualProof(False, error=f"result panel pointer frame unavailable: {error}",
-                           image_name=image.name, fatal=True)
-    digest = hashlib.sha256(new_bytes).hexdigest()
-    if (hashlib.sha256(old_bytes).hexdigest() != expected_before_sha256
-            or (old_width, old_height) != (1024, 768)
-            or (width, height) != (1024, 768)
-            or cursor is None or cursor.image_name != image.name
-            or cursor.image_sha256 != digest or cursor.position is None
-            or cursor.footprint != (11, 20) or cursor.achromatic_pixels < 30):
-        return VisualProof(False, error="result panel pointer identity absent",
-                           image_name=image.name, image_sha256=digest)
-    x, y = cursor.position
-    if not (x <= 100 < x + cursor.footprint[0]
-            and y <= 300 < y + cursor.footprint[1]):
-        return VisualProof(False, error="panel sample outside measured arrow",
-                           image_name=image.name, image_sha256=digest)
-    prior_rect = locate_start_search_edit(old_width, old_height, old)
-    current_rect = locate_start_search_edit(width, height, new, require_panel=False)
-    if prior_rect is None or current_rect != prior_rect:
-        return VisualProof(False, error="search edit changed under result pointer",
-                           image_name=image.name, image_sha256=digest)
-
-    def rgb(pixels, point):
-        offset = (point[1] * width + point[0]) * 3
-        return pixels[offset:offset + 3]
-
-    panel = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
-    changed = [point for point in panel if rgb(old, point) != rgb(new, point)]
-    if (changed != [(100, 300)]
-            or any(rgb(old, point) != rgb(new, point)
-                   for point in _search_surface_anchors(prior_rect))
-            or any(old[(row * width + col) * 3:(row * width + col) * 3 + 3]
-                   != new[(row * width + col) * 3:(row * width + col) * 3 + 3]
-                   for row in range(232, 264) for col in range(7, 244))):
-        return VisualProof(False, error="result or panel changed beyond measured arrow",
-                           image_name=image.name, image_sha256=digest)
-    prior = prove_command_prompt_search_result(before)
-    if not prior.passed or prior.image_sha256 != expected_before_sha256:
-        return VisualProof(False, error="prior exact result absent",
-                           image_name=image.name, image_sha256=digest, fatal=prior.fatal)
-    result = VisualProof(True, "measured arrow masks only one Start panel sample",
-                         image_name=image.name, image_sha256=digest)
-    return _prove_exact_command_query(image, result,
-                                      verified_search_rect=current_rect)
 
 
 def prove_pointer_masked_command_prompt_search_result(
@@ -1670,10 +1530,7 @@ def prove_pointer_masked_command_prompt_search_result(
     before, image = Path(before), Path(image)
     surface = prove_same_start_search_surface(before, expected_before_sha256, image)
     if not surface.passed:
-        if surface.fatal:
-            return surface
-        return _prove_result_panel_pointer_mask(before, expected_before_sha256,
-                                                image, current_cursor)
+        return surface
     prior = prove_command_prompt_search_result(before)
     if not prior.passed or prior.image_sha256 != expected_before_sha256:
         return VisualProof(False, error="prior exact search result not proven",
@@ -1743,11 +1600,14 @@ def _prove_console_text(image, predicate, name, missing):
     Scattered-text recognition can return the words of a row in any order, or drop one, so the
     console's text is read row by row last.
     """
+    exact = _prove_exact_console(image, predicate)
+    if exact is not None:
+        return exact
     proof = _prove_image(image, predicate, missing)
-    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+    windows = () if proof.passed or proof.fatal else _consoles_of(image)
+    if not windows:
         return proof
     transcript = proof.ocr_text
-    windows = _title_anchored_console_crops(image)
     # The window crop can keep a strip of the desktop beside it, whose icon labels spoil the
     # first glyphs of a line. The console's own text area cannot.
     interiors = [(left + 8, top + 28, right - 24, bottom - 8)
@@ -1904,6 +1764,10 @@ def prove_notepad_text(image, line):
 def prove_readonly_attribute(image, name, *, readonly):
     """Require the captured attrib query and its exact before/after state."""
     state = "present" if readonly else "absent"
+    exact = _prove_exact_console(
+        image, lambda text: contains_readonly_attribute(text, name, readonly=readonly))
+    if exact is not None:
+        return exact
     result = _prove_image(image,
                           lambda text: contains_readonly_attribute(text, name, readonly=readonly),
                           f"exact {name} attrib readback with read-only {state} not visible")

@@ -77,6 +77,12 @@ class ProgramsTests(unittest.TestCase):
             self.assertFalse(contains_new_notepad(f"{name} - Notepad"), name)
         self.assertFalse(contains_new_notepad("Open: notepad"))
         self.assertFalse(contains_new_notepad("Entitled notes - Notepad"))
+        # KVM 53136199214 lost the title through glass in every reading, 53136573078 the menu too.
+        for status in ("Line 1, column 1\n\nWindows (CR+LF) UTF-8\n",
+                       "Line 1, column 1\n\nWindows (CR +LF) UTF-8\n"):
+            self.assertTrue(contains_new_notepad(status), status)
+        for part in ("File\n\nEdit Format View Help\n", "Line 1, column 1\n", "Windows (CR+LF) UTF-8\n"):
+            self.assertFalse(contains_new_notepad(part), part)
 
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
@@ -103,7 +109,7 @@ class ProgramsTests(unittest.TestCase):
 
         module = "scripts.ci_kvm_visual_proof."
         with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
-                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "_consoles_of", return_value=[(44, 42, 714, 482)]), \
                 mock.patch(module + "crop_ppm", return_value=b""), \
                 mock.patch(module + "subprocess.run", side_effect=recognise):
             self.assertTrue(prove_process_list("frame.ppm", ["explorer.exe"]).passed)
@@ -122,7 +128,7 @@ class ProgramsTests(unittest.TestCase):
 
         module = "scripts.ci_kvm_visual_proof."
         with mock.patch(module + "_prove_image", return_value=VisualProof(False, scattered, "no")), \
-                mock.patch(module + "_title_anchored_console_crops", return_value=[(44, 42, 714, 482)]), \
+                mock.patch(module + "_consoles_of", return_value=[(44, 42, 714, 482)]), \
                 mock.patch(module + "crop_ppm", return_value=b""), \
                 mock.patch(module + "subprocess.run", side_effect=recognise):
             self.assertTrue(prove_closed_programs("frame.ppm", ["winmine.exe"]).passed)

@@ -293,7 +293,10 @@ fn uncertain_prepare_arm(source: &str, owner: Option<&str>, function_name: &str)
 
 #[test]
 fn live_and_bootstrap_cap_copy_failure_is_typed_as_effect_uncertain() {
-    for name in ["prepare", "prepare_bootstrap"] {
+    let mut bootstrap = Calls::default();
+    bootstrap.visit_item_fn(&function(OBJECTS, "prepare_bootstrap"));
+    assert!(bootstrap.0.iter().any(|call| call == "prepare_reference"));
+    for name in ["prepare", "prepare_reference"] {
         let prepare = function(OBJECTS, name);
         let mut calls = Calls::default();
         calls.visit_item_fn(&prepare);

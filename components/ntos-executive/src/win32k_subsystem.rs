@@ -5158,16 +5158,22 @@ extern "win64" fn s_zw_create_event(
     if event_type > 1 {
         return 0xC000_000Du32 as i32; // STATUS_INVALID_PARAMETER
     }
-    if object_attributes != 0 {
-        return named_event::create_named_event(handle_out, desired_access as u32,
-            object_attributes, event_type as u32, initial_state != 0);
-    }
+    let attributes = if object_attributes == 0 {
+        0
+    } else {
+        match unsafe { named_event::unnamed_attributes(object_attributes) } {
+            Ok(Some(attributes)) => attributes,
+            Ok(None) => return named_event::create_named_event(handle_out, desired_access as u32,
+                object_attributes, event_type as u32, initial_state != 0),
+            Err(status) => return status,
+        }
+    };
     unsafe {
         write_unaligned(handle_out, 0);
         let (status, handle, _, _) = win32k_event_broker_call(
             W32_EVENT_OP_CREATE,
             desired_access,
-            event_type,
+            event_type | (u64::from(attributes) << 32),
             initial_state,
         );
         if status != 0 {
@@ -8080,6 +8086,17 @@ extern "win64" fn s_ob_open_object_by_pointer(
             write_unaligned(handle, FAKE_PROCESS_HANDLE);
             return 0;
         }
+        if obj_type == nt_object_manager::object_type::section_object_type_addr() {
+            return match mm_section::open_handle(
+                object, desired_access as u32, handle_attributes as u32,
+            ) {
+                Ok(opened) => {
+                    write_unaligned(handle, opened);
+                    0
+                }
+                Err(status) => status,
+            };
+        }
         let Some(kind) = classify_type(obj_type) else {
             return STATUS_OBJECT_TYPE_MISMATCH;
         };
@@ -8372,6 +8389,9 @@ extern "win64" fn s_ob_reference_object_by_handle(
         return 0;
     }
     if obj_type == nt_object_manager::object_type::event_object_type_addr() {
+        if mode as u8 != 0 && nt_process::native_handle::names_kernel_table(handle) {
+            return STATUS_INVALID_HANDLE_I32;
+        }
         if !unsafe { provider_event_projection_reserve() } {
             return STATUS_NO_MEMORY;
         }
@@ -8422,6 +8442,22 @@ extern "win64" fn s_ob_reference_object_by_handle(
             assert_eq!(release_status, 0, "provider Event publication rollback failed");
             unsafe { write_unaligned(object_out, 0) };
             return 0xC000_0001u32 as i32;
+        }
+        return 0;
+    }
+    if obj_type == nt_object_manager::object_type::section_object_type_addr() {
+        let (object, granted) = match unsafe {
+            mm_section::reference_handle(handle, access as u32, mode)
+        } {
+            Ok(found) => found,
+            Err(status) => return status,
+        };
+        unsafe { write_unaligned(object_out, object) };
+        if !handle_info.is_null() {
+            unsafe {
+                write_unaligned(handle_info as *mut u32, 0);
+                write_unaligned(handle_info.add(4) as *mut u32, granted);
+            }
         }
         return 0;
     }
@@ -9174,6 +9210,9 @@ extern "win64" fn s_zw_duplicate_object(
 extern "win64" fn s_ob_close_handle(handle: u64, mode: u64) -> i32 {
     if handle == FAKE_PROCESS_HANDLE {
         return 0;
+    }
+    if mode as u8 != 0 && nt_process::native_handle::names_kernel_table(handle) {
+        return STATUS_INVALID_HANDLE_I32;
     }
     match unsafe { close_token_handle(handle) } {
         Ok(true) => return 0,

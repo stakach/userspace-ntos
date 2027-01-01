@@ -157,6 +157,27 @@ fn kernel_event_reference_resolves_system_table_under_exact_native_caller() {
 }
 
 #[test]
+fn a_kernel_handle_of_an_attached_process_names_an_entry_of_systems_table() {
+    let (mut pm, _, _, local_pid, _) = fixture();
+    let system = pm.initial_system_identity().unwrap().process_id();
+    let event = HandleObject::Event(nt_types::ObjectId(0xE4));
+    let handle = pm.insert_handle(system, event, 0x2).unwrap();
+    let tagged = KERNEL_HANDLE_TAG | u64::from(handle);
+    use AccessMode::{KernelMode, UserMode};
+    assert_eq!(pm.native_handle_entry(local_pid, KernelMode, tagged), Ok((system, handle)));
+    assert_eq!(pm.native_handle_entry(local_pid, UserMode, tagged), Err(STATUS_INVALID_HANDLE));
+    for mode in [KernelMode, UserMode] {
+        assert_eq!(pm.native_handle_entry(local_pid, mode, u64::from(handle)),
+            Ok((local_pid, handle)));
+        // The caller's own process and thread have no entry; neither has a wider value.
+        for value in [0, 3, u64::MAX, u64::MAX - 1, 1 << 32 | u64::from(handle)] {
+            assert_eq!(pm.native_handle_entry(local_pid, mode, value),
+                Err(STATUS_INVALID_HANDLE), "{value:#x}");
+        }
+    }
+}
+
+#[test]
 fn initial_system_kernel_event_create_has_identity_without_hosted_process_index() {
     let (pm, user, other_kernel, _, _) = fixture();
     let system = pm.initial_system_identity().unwrap();

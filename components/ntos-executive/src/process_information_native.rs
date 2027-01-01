@@ -6,6 +6,8 @@ use crate::process_information_bridge::{
 };
 use crate::process_information_capture::{capture_process_information, ProcessImageEvidence};
 use alloc::vec::Vec;
+use nt_user_host::client_alias_window::WindowOwner;
+use nt_user_host::process_identity::ProcessGeneration;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spawn_hosts::shared_ingress::owner::runtime;
 
@@ -36,6 +38,9 @@ enum Phase {
 
 struct Work {
     channel: spawn_hosts::PumpChannel,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    /// The process selected for the caller when the query arrived.
+    effective: WindowOwner,
     route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     source: runtime::PhysicalSource,
@@ -59,6 +64,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
 
 enum Step { Progress, Wait, Finished }
+
+/// Whether `owner` is still the process that runs in its slot.
+fn names_live_process(handler: &ExecNtHandler, owner: WindowOwner) -> bool {
+    let ProcessGeneration::Hosted(generation) = owner.process.generation else { return false; };
+    handler.hosted_process_generation(owner.pi) == Some(generation)
+        && handler.pm_pid_for_pi(owner.pi) == Some(owner.process.pid)
+}
 
 impl Work {
     unsafe fn cancel(&mut self) -> Step {
@@ -104,47 +116,26 @@ impl Work {
                     self.indeterminate = true;
                     return Step::Wait;
                 }
-                // The initiating scope owns the caller reference through this parked job.
-                // Resolve its original dispatch instead of asking for a fresh caller scope.
-                let caller = match crate::provider_registry_caller::resolve_retained(
-                    self.route, self.dispatch, self.channel.pml4,
-                ) {
-                    Ok(caller) => caller,
-                    Err(status) => {
-                        self.status = status as i32;
-                        self.phase = Phase::ReadyReply;
-                        return Step::Progress;
-                    }
-                };
+                // The client's call is still running, so the caller captured from it is valid
+                // until its process is taken down.
+                if let Err(status) = handler.pm.validate_native_handle_caller(self.caller) {
+                    self.status = status as i32;
+                    self.phase = Phase::ReadyReply;
+                    return Step::Progress;
+                }
                 let Some(logical) = self.channel.logical_caller else {
                     self.status = INVALID_HANDLE as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
                 };
-                if caller.effective_process() != logical.thread().process_id()
+                if self.caller.effective_process() != logical.thread().process_id()
                     || !validate_provider_logical_caller(logical)
                 {
                     self.status = INVALID_HANDLE as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
                 }
-                let Some(effective) = crate::win32k_glue::current_query_process(
-                    logical, self.channel.pml4,
-                ) else {
-                    self.status = INVALID_HANDLE as i32;
-                    self.phase = Phase::ReadyReply;
-                    return Step::Progress;
-                };
-                if handler.hosted_process_generation(effective.pi) != Some(
-                    match effective.process.generation {
-                        nt_user_host::process_identity::ProcessGeneration::Hosted(generation) => generation,
-                        _ => {
-                            self.status = INVALID_HANDLE as i32;
-                            self.phase = Phase::ReadyReply;
-                            return Step::Progress;
-                        }
-                    }
-                ) || handler.pm_pid_for_pi(effective.pi) != Some(effective.process.pid) {
+                if !names_live_process(handler, self.effective) {
                     self.status = INVALID_HANDLE as i32;
                     self.phase = Phase::ReadyReply;
                     return Step::Progress;
@@ -174,7 +165,7 @@ impl Work {
                     let request = decode_request(&bytes).map_err(|_| INVALID_PARAMETER)?;
                     let captured = capture_process_information(
                         &handler.pm,
-                        effective.process.pid,
+                        self.effective.process.pid,
                         request.handle,
                         request.class,
                         request.output_address,
@@ -405,11 +396,7 @@ pub(crate) unsafe fn service_win32k_process_query_request(
         return reject(DEVICE_NOT_READY);
     }
     let handler = &*handler_ptr;
-    if handler.hosted_process_generation(effective.pi) != Some(match effective.process.generation {
-        nt_user_host::process_identity::ProcessGeneration::Hosted(generation) => generation,
-        _ => return reject(INVALID_HANDLE),
-    }) || handler.pm_pid_for_pi(effective.pi) != Some(effective.process.pid)
-    {
+    if !names_live_process(handler, effective) {
         return reject(INVALID_HANDLE);
     }
     // Reserve the semantic row and physical wait before any pin, copy, or reply effect. Its
@@ -430,7 +417,7 @@ pub(crate) unsafe fn service_win32k_process_query_request(
         return reject(RESOURCES);
     }
     (&mut *core::ptr::addr_of_mut!(WORK)).push(Work {
-        channel: *channel, route, dispatch, source, reply: reply_cap, token, badge, mi,
+        channel: *channel, caller, effective, route, dispatch, source, reply: reply_cap, token, badge, mi,
         address: packet, length: packet_length, generation: packet_generation,
         packet: None, phase: Phase::Capture, status: 0, indeterminate: false,
     });

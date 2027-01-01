@@ -5,7 +5,7 @@ use nt_executive_layout::{
     client, component, first_overlap, is_ascending, root, Region, COMPONENT_HEAP_MAX_FRAMES,
     DEMAND_SCRATCH_WINDOW, DYNAMIC_RUNTIME_STRIDE, HEAP_BASE, HOSTED_PROCESS_LIMIT, PAGE,
     PRIVATE_VM_LIMIT, ROOT_HEAP_RESERVATION_FRAMES, STATIC_PROCESS_COUNT, TABLE_SPAN,
-    WORKER_LANES_PER_PROCESS, WORKER_MIRROR_STRIDE,
+    USER_ADDRESS_LIMIT, WORKER_LANES_PER_PROCESS, WORKER_MIRROR_STRIDE,
 };
 
 fn assert_disjoint(space: &str, regions: &[Region]) {
@@ -199,8 +199,8 @@ fn every_component_band_is_where_the_plan_says() {
         (&component::HEAP, 0x0100_1e00_0000, 0x0100_2380_0000),
         (
             &component::SECTION_VIEWS,
-            0x0100_2380_0000,
-            0x0100_3000_0000,
+            0x0900_0000_0000,
+            0x0910_0000_0000,
         ),
         (&component::LOCKED_PAGES, 0x4100_0000_0000, 0x4100_4000_0000),
     ];
@@ -230,7 +230,6 @@ fn the_root_and_component_heaps_share_a_base_and_nothing_else() {
     assert_eq!(root::HEAP.len % TABLE_SPAN, 0);
     // A component's neighbours are placed against the component maximum, not the root's.
     assert_eq!(component::RESOURCE_WINDOWS.end(), component::HEAP.base);
-    assert_eq!(component::SECTION_VIEWS.base, component::HEAP.end());
     assert_eq!(component::RESOURCE_WINDOWS.len % TABLE_SPAN, 0);
 }
 
@@ -298,7 +297,7 @@ fn the_private_memory_limit_separates_the_two_groups() {
     assert!(root::HEAP.end() <= PRIVATE_VM_LIMIT);
     const _: () = assert!(root::STATIC_SCRATCH.base >= PRIVATE_VM_LIMIT);
     const _: () = assert!(root::PROVIDER_BULK_ARENA.base >= PRIVATE_VM_LIMIT);
-    assert!(component::SECTION_VIEWS.end() <= PRIVATE_VM_LIMIT);
+    const _: () = assert!(component::SHARED_BAND_END <= PRIVATE_VM_LIMIT);
 }
 
 #[test]
@@ -432,10 +431,10 @@ fn a_driver_owns_its_bands_and_nothing_of_its_callers() {
     for region in component::REGIONS {
         assert!(component::driver_owns(region.base));
         assert!(component::driver_owns(region.end() - 1));
-        // Locked pages lie above every address that a caller can have.
+        // Section views and locked pages lie above every address that a caller can have.
         assert_eq!(
             component::in_shared_band(region.base),
-            *region != component::LOCKED_PAGES,
+            region.base < USER_ADDRESS_LIMIT,
             "{}",
             region.name
         );

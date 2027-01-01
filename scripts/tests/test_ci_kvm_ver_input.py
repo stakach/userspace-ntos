@@ -135,8 +135,8 @@ class VerInputGateTests(unittest.TestCase):
                                "C:\\Users\\User>ver\n", image_name=image.name,
                                image_sha256="fresh-frame-sha")
             with patch("scripts.ci_kvm_visual_proof._prove_image", return_value=full), \
-                 patch("scripts.ci_kvm_visual_proof._title_anchored_console_crops",
-                       return_value=()), \
+                 patch("scripts.ci_kvm_visual_proof._consoles_of",
+                       return_value=((0, 0, 670, 440),)), \
                  patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=b"crop"), \
                  patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess(

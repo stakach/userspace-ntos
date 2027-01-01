@@ -201,10 +201,10 @@ class RecordedStartReflowTests(unittest.TestCase):
 
 class RecordedMovedHoverArrowTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
-    def test_first_result_aim_keeps_recorded_panel_pointer_pending(self):
+    def test_first_result_aim_below_the_result_keeps_it_visible(self):
         # KVM 48740770448 boot 1: the neutral frame proves the exact result,
         # but has no measured prior cursor. The first aim's arrow covers only
-        # one Start panel sample while the result and query remain visible.
+        # an empty part of the panel while the result and query remain visible.
         fixture = (Path(__file__).parent / "fixtures" /
                    "result_panel_pointer_48740770448")
         digests = {
@@ -240,12 +240,11 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
             self.assertIsNone(runner.search_result_reference_cursor)
             self.assertTrue(runner._search_result_visible(
                 frames["aim"].name, allow_hover=True, cursor=cursor))
-            self.assertTrue(runner.pointer_masked_active)
+            self.assertFalse(runner.pointer_masked_active)
             receipts = [json.loads(line) for line in
                         (root / "interaction.jsonl").read_text().splitlines()]
             self.assertEqual(receipts[-1]["event"], "target-visibility")
-            self.assertTrue(receipts[-1]["pointer_masked"])
-            self.assertFalse(receipts[-1]["passed"])
+            self.assertTrue(receipts[-1]["passed"])
             self.assertFalse(any(event["type"] == "btn" for batch in batches
                                  for events, _pause in batch for event in events))
 

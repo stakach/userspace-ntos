@@ -13,6 +13,10 @@ pub const OP_UNMAP: u64 = 9;
 pub const OP_MAP_CLIENT: u64 = 10;
 /// Retire the exact client projection before its Section backing can be released.
 pub const OP_UNMAP_CLIENT: u64 = 11;
+/// The object a Section handle names: handle, desired access, processor mode.
+pub const OP_REFERENCE_HANDLE: u64 = 12;
+/// A new handle of the caller to an object: pointer, desired access, handle attributes.
+pub const OP_OPEN_HANDLE: u64 = 13;
 const HEADER_BYTES: usize = 16;
 const FILE_OBJECT_OFFSET: usize = HEADER_BYTES + base_wire::PACKET_BYTES;
 const MAGIC: u32 = u32::from_le_bytes(*b"WMSC");

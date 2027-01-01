@@ -58,13 +58,11 @@ class RecordedVerCaptureTests(unittest.TestCase):
             image.write_bytes(raw)
             log = root / "native-kvm-interact.jsonl"
             self.receipt(log)
-            with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
-                ocr.return_value = subprocess.CompletedProcess([], 0, VER_OCR, "")
-                proof = self.prove(root, log)
+            proof = self.prove(root, log)
             self.assertTrue(proof.passed, proof.error)
             self.assertEqual(proof.image_name, FRAME)
             self.assertEqual(proof.image_sha256, FRAME_SHA)
-            self.assertEqual(ocr.call_args.kwargs["input"], raw)
+            self.assertIn("C:\\Users\\User>ver\n\nMicrosoft Windows [Version", proof.ocr_text)
 
     def test_wrong_step_or_unrecorded_rearmed_frame_cannot_prove_ver(self):
         with tempfile.TemporaryDirectory() as directory:
