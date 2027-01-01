@@ -202,8 +202,8 @@ pub(super) struct Candidate {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PageResumeAdmission {
     Ready,
-    /// Another exact dispatch owns the singleton publication. The selected frame and Reply
-    /// remain untouched, so a later pass can retry after that owner parks or completes.
+    /// Another exact dispatch owns the singleton publication, or the client window can't be
+    /// switched yet. The selected frame and Reply remain untouched, so a later pass can retry.
     Busy,
     /// A missing/stale/uncertain page is handled by the existing physical refusal path.
     Refused,
@@ -221,10 +221,12 @@ unsafe fn page_resume_admission(pending: &PendingComponentDispatch) -> PageResum
             (pending.dispatch, pending.client, pending.shared_resume),
         PendingComponentDispatch::ServiceWait(pending) => {
             if !matches!(pending.direct_page_restore, win32k_glue::DirectSourcePageRestore::None) {
-                return if crate::service_sec_image::direct_source_page::restored_page_is_current(*pending) {
-                    Ready
-                } else {
+                return if !crate::service_sec_image::direct_source_page::restored_page_is_current(*pending) {
                     Refused
+                } else if win32k_glue::client_window_is_busy() {
+                    Busy
+                } else {
+                    Ready
                 };
             }
             (pending.snapshot.dispatch, pending.snapshot.client,
@@ -242,6 +244,7 @@ unsafe fn page_resume_admission(pending: &PendingComponentDispatch) -> PageResum
         return Refused;
     }
     match crate::win32k_shared_page_authority::reacquire_readiness(identity) {
+        Ok(Readiness::Ready) if win32k_glue::client_window_is_busy() => Busy,
         Ok(Readiness::Ready) => Ready,
         Ok(Readiness::Busy(_)) => Busy,
         Err(_) => Refused,
