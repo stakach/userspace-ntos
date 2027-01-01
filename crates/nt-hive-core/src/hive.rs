@@ -1072,7 +1072,7 @@ impl Hive {
     /// Mark an overlay composition clean without rewinding the persisted journal head.
     /// Generated cells receive no independently durable sequence; their construction clocks
     /// must not make the composed image dirty or advance its next log-record number.
-    fn finish_clean_import_at_sequence(&mut self, sequence: u64) {
+    pub fn finish_clean_import_at_sequence(&mut self, sequence: u64) {
         assert!(self.pending_value_journal.is_none(), "retained publication excludes import reset");
         self.sequence = sequence;
         self.generation = 0;

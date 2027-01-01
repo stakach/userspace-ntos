@@ -1101,6 +1101,29 @@ pub struct ComposedBootSystemHive {
     pub hive: Hive,
     pub origin: BootSystemHiveOrigin,
     pub replayed_sequence: u64,
+    /// The generated configuration was written in this boot; otherwise the hive already had it.
+    pub configured: bool,
+}
+
+/// The value of a control set's own key that names the generated configuration the set has.
+const CONFIGURATION_VALUE: &str = "SystemConfiguration";
+
+/// Names a generated configuration by its content (FNV-1a).
+fn configuration_identity(image: &[u8]) -> [u8; 8] {
+    image
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+        })
+        .to_le_bytes()
+}
+
+fn has_configuration(hive: &Hive, identity: &[u8]) -> bool {
+    hive.current_control_set()
+        .ok()
+        .and_then(|selected| hive.open_key(selected.as_str()))
+        .and_then(|key| hive.query_value(key, CONFIGURATION_VALUE))
+        .is_some_and(|(_, value)| value == identity)
 }
 
 /// Sequence proof for complete, individually checked WAL payloads appended to SYSTEM.LOG.
@@ -1112,6 +1135,10 @@ pub struct BootSystemWalSuffix {
 }
 
 /// Construct the one boot SYSTEM authority from persistence, installed media, and setup overlay.
+///
+/// The overlay is written once to a control set. Its identity is saved with it, and a set that has
+/// it is left as it is: later changes to a configured value are the user's. A different overlay, which comes
+/// with an updated system, is written again.
 ///
 /// Installed REGF is the first-boot base and the baseline for a valid journal-only checkpoint. A
 /// present primary is decoded according to its declared magic and never falls through to installed
@@ -1216,14 +1243,34 @@ fn compose_boot_system_hive_inner(
         nt_hive_core::try_replay_log(&mut base, persisted_log, base_sequence)
             .map_err(BootSystemHiveComposeError::PersistedLog)?
     };
-    let generated = nt_hive_core::decode_image(generated_overlay_image)
+    let mut generated = nt_hive_core::decode_image(generated_overlay_image)
         .map_err(BootSystemHiveComposeError::GeneratedOverlay)?;
-    let hive = nt_hive_core::compose_system_hive_overlay_secured(&base, &generated)
-        .map_err(BootSystemHiveComposeError::Compose)?;
+    let identity = configuration_identity(generated_overlay_image);
+    let configured = !has_configuration(&base, &identity);
+    let hive = if configured {
+        let selected = generated.current_control_set().map_err(|_| {
+            BootSystemHiveComposeError::Compose(
+                nt_hive_core::HiveOverlayError::InvalidControlSetSelection,
+            )
+        })?;
+        let key = generated.create_key(selected.as_str());
+        generated.set_value(
+            key,
+            CONFIGURATION_VALUE,
+            RegistryValueType::Qword,
+            identity.to_vec(),
+        );
+        nt_hive_core::compose_system_hive_overlay_secured(&base, &generated)
+            .map_err(BootSystemHiveComposeError::Compose)?
+    } else {
+        base.finish_clean_import_at_sequence(base.sequence);
+        base
+    };
     Ok(ComposedBootSystemHive {
         hive,
         origin,
         replayed_sequence,
+        configured,
     })
 }
 
@@ -2577,6 +2624,69 @@ mod tests {
             .open_key(r"ControlSet001\Services\GeneratedDriver")
             .is_none());
         assert_eq!(composed.hive.dirty_count(), 0);
+    }
+
+    /// Setup writes its configuration once. Repeating it at every boot would undo what the user
+    /// changed since, and a new system brings its own.
+    #[test]
+    fn a_configuration_the_hive_already_has_leaves_later_changes_alone() {
+        const SERVICE: &str = r"ControlSet001\Services\GeneratedDriver";
+        let (installed_bytes, _) = secured_services_test_hive();
+        let installed = RegfHive::new(&installed_bytes).expect("installed REGF");
+        let first = generated_overlay_image();
+        let boot = |primary: Option<&[u8]>, log: &[u8], overlay: &[u8]| {
+            compose_boot_system_hive(Some(&installed), primary, log, overlay).unwrap()
+        };
+        let start = |boot: &ComposedBootSystemHive| {
+            let key = boot.hive.open_key(SERVICE).unwrap();
+            boot.hive.query_dword(key, "Start")
+        };
+        let disabled = 4u32;
+
+        let installation = boot(None, &[], &first);
+        assert_eq!(start(&installation), Some(1));
+        let saved = nt_hive_core::encode_image(&installation.hive);
+        let change = nt_hive_core::encode_log_record(
+            &nt_hive_core::HiveLogOp::SetValue {
+                path: SERVICE,
+                name: "Start",
+                value_type: RegistryValueType::Dword,
+                data: &disabled.to_le_bytes(),
+            },
+            1,
+        );
+
+        let second = boot(Some(&saved), &change, &first);
+        assert_eq!(start(&second), Some(disabled));
+        assert_eq!((second.hive.sequence, second.hive.dirty_count()), (1, 0));
+
+        let saved = nt_hive_core::encode_image(&second.hive);
+        assert_eq!(start(&boot(Some(&saved), &[], &first)), Some(disabled));
+
+        let mut update = nt_hive_core::decode_image(&first).unwrap();
+        let key = update.open_key(SERVICE).unwrap();
+        update.set_dword(key, "Start", 2);
+        let update = nt_hive_core::encode_image(&update);
+        let updated = boot(Some(&saved), &[], &update);
+        assert_eq!(start(&updated), Some(2));
+
+        // The configuration is part of one control set. Another set does not have it yet.
+        let mut other = nt_hive_core::decode_image(&saved).unwrap();
+        let select = other.open_key("Select").unwrap();
+        other.set_dword(select, "Current", 2);
+        let set = other.create_key("ControlSet002");
+        let security = other
+            .key_security_descriptor(other.root())
+            .unwrap()
+            .to_vec();
+        assert!(other.set_key_security_descriptor(set, &security));
+        let other = boot(Some(&nt_hive_core::encode_image(&other)), &[], &first);
+        let key = other
+            .hive
+            .open_key(r"ControlSet002\Services\GeneratedDriver")
+            .unwrap();
+        assert_eq!(other.hive.query_dword(key, "Start"), Some(1));
+        assert_eq!(start(&other), Some(disabled));
     }
 
     #[test]
