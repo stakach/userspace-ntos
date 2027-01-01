@@ -10,6 +10,9 @@ pub(crate) static W32_CONNECTED_MASK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static W32_CLIENT_PI: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(crate) static ATTACH_SWITCHES: AtomicU64 = AtomicU64::new(0);
 
+/// Times the window could not be switched, for the log.
+static WINDOW_BUSY: AtomicU64 = AtomicU64::new(0);
+
 static mut ATTACHED_OWNER: Option<WindowOwner> = None;
 static mut MAPPINGS: Vec<Mapping> = Vec::new();
 
@@ -193,6 +196,32 @@ pub(crate) unsafe fn detach_attached_client_page_with_access(
     Ok(())
 }
 
+/// Whether a page that the window maps is being installed, retired or cleaned up. The window
+/// can't be switched until the root has finished that, so work that needs another client waits.
+pub(crate) unsafe fn client_window_is_busy() -> bool {
+    let owner = attached_owner();
+    let busy = (&*core::ptr::addr_of!(MAPPINGS)).iter().find(|mapping| {
+        mapping.is_claimed()
+            || owner.is_some_and(|owner| {
+                hosted_thread_memory_access(owner.pi as u64, mapping.page(), 4096).is_err()
+            })
+    });
+    let Some(mapping) = busy else { return false };
+    let count = WINDOW_BUSY.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_power_of_two() {
+        print_str(b"[client-window-busy] count/pi/page/claimed=");
+        print_u64(count);
+        print_str(b"/");
+        print_u64(attached_pi());
+        print_str(b"/");
+        print_hex_u64(mapping.page());
+        print_str(b"/");
+        print_u64(u64::from(mapping.is_claimed()));
+        print_str(b"\n");
+    }
+    true
+}
+
 pub(crate) unsafe fn detach_attached_client_process(owner: WindowOwner) -> Result<(), u32> {
     driver_window::detach_process(owner.pi)?;
     let Some(current) = attached_owner() else {
@@ -210,9 +239,7 @@ pub(crate) unsafe fn detach_attached_client_process(owner: WindowOwner) -> Resul
     }
     let pi = owner.pi as u64;
     // Preflight the entire attachment before detaching any unrelated page.
-    if (&*core::ptr::addr_of!(MAPPINGS)).iter().any(|mapping| {
-        mapping.is_claimed() || hosted_thread_memory_access(pi, mapping.page(), 4096).is_err()
-    }) {
+    if client_window_is_busy() {
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     }
     loop {
@@ -241,12 +268,7 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     if prev.is_none() && !mappings.is_empty() {
         return WindowSelectionEffect::RefusedNoEffect;
     }
-    if mappings.iter().any(|mapping| {
-        mapping.is_claimed()
-            || prev.is_some_and(|old| {
-                hosted_thread_memory_access(old.pi as u64, mapping.page(), 4096).is_err()
-            })
-    }) {
+    if client_window_is_busy() {
         return WindowSelectionEffect::RefusedNoEffect;
     }
     #[cfg(feature = "debug-trace")]

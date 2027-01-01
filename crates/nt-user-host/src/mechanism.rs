@@ -141,6 +141,9 @@ impl ProcessDeletionCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessDeletionCandidateTable<const N: usize> {
     records: Vec<ProcessDeletionCandidate>,
+    /// Processes whose deletion is being worked on right now. Closing a process's handles can ask
+    /// for its deletion again; that request must not run past the attempt it came from.
+    attempts: Vec<(usize, u32, u64)>,
 }
 
 impl<const N: usize> Default for ProcessDeletionCandidateTable<N> {
@@ -151,7 +154,7 @@ impl<const N: usize> Default for ProcessDeletionCandidateTable<N> {
 
 impl<const N: usize> ProcessDeletionCandidateTable<N> {
     pub const fn new() -> Self {
-        Self { records: Vec::new() }
+        Self { records: Vec::new(), attempts: Vec::new() }
     }
 
     /// Reset only an empty table. Live retry owners must pass exact final removal or untouched
@@ -166,9 +169,32 @@ impl<const N: usize> ProcessDeletionCandidateTable<N> {
     /// Reserve retry-owner storage before an effect that may publish a new process identity.
     /// Failure never changes existing candidates or their once-only receipts.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), MechanismError> {
+        // Every record can have one attempt, so starting one never needs memory.
+        let attempts = (self.records.len() - self.attempts.len()).saturating_add(additional);
         self.records
             .try_reserve(additional)
+            .and_then(|()| self.attempts.try_reserve(attempts))
             .map_err(|_| MechanismError::InsufficientResources)
+    }
+
+    /// Start the only attempt at this exact deletion. `Ok(false)` means one is already running;
+    /// the record stays queued for the next pass.
+    pub fn begin_attempt(
+        &mut self,
+        candidate: ProcessDeletionCandidate,
+    ) -> Result<bool, MechanismError> {
+        self.record_mut(candidate)?;
+        let key = (candidate.pi, candidate.pid, candidate.generation);
+        if self.attempts.contains(&key) {
+            return Ok(false);
+        }
+        self.attempts.push(key);
+        Ok(true)
+    }
+
+    /// End the attempt `begin_attempt` started, whatever progress its record made.
+    pub fn end_attempt(&mut self, pi: usize, pid: u32, generation: u64) {
+        self.attempts.retain(|key| *key != (pi, pid, generation));
     }
 
     fn record_mut(

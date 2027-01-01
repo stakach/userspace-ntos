@@ -218,3 +218,15 @@ fn rundown_acknowledgement_survives_all_retirement_transitions_not_slot_reuse() 
     );
     assert_eq!(table.get(replacement.pi), Some(replacement));
 }
+
+#[test]
+fn a_deletion_has_one_attempt_at_a_time_and_keeps_its_progress() {
+    let (mut table, candidate) = queued();
+    assert_eq!(table.begin_attempt(candidate), Ok(true));
+    assert_eq!(table.begin_attempt(candidate), Ok(false), "a request from inside the attempt");
+    let acknowledged = table.acknowledge_lpc_rundown_exact(candidate).unwrap();
+    assert_eq!(table.begin_attempt(acknowledged), Ok(false), "progress does not start another");
+    table.end_attempt(candidate.pi, candidate.pid, candidate.generation);
+    assert_eq!(table.begin_attempt(candidate), Err(MechanismError::StaleIdentity));
+    assert_eq!(table.begin_attempt(acknowledged), Ok(true));
+}
