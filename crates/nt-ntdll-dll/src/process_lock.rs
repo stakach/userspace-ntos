@@ -76,7 +76,8 @@ impl<T> ProcessLock<T> {
     pub(crate) unsafe fn reset(&self, value: T) {
         unsafe {
             *self.section.0.get() = LoaderCriticalSection::new();
-            *self.value.get() = value;
+            // The old value belongs to another process: forget it, and do not free it.
+            self.value.get().write(value);
         }
     }
 }
