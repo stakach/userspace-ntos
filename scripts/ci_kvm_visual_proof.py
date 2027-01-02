@@ -506,10 +506,11 @@ def _console_text_origins(width, height, pixels):
     for y in range(height - 1):
         run = 0
         for x in range(0, width, stride):
-            run = run + 1 if begins(x, y) else 0
+            # A character of the first row can touch the title bar and hide the seam there.
+            seen = begins(x, y) or run and any(begins(x + d, y) for d in gap)
+            run = run + 1 if seen else 0
             if run < _CONSOLE_SEAM_WIDTH // stride:
                 continue
-            # A character of the first row can touch the title bar and hide the seam there.
             left = right = x - (run - 1) * stride
             while step := next((d for d in gap if begins(left - d, y)), 0):
                 left -= step
