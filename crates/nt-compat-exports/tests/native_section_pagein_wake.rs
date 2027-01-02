@@ -132,6 +132,7 @@ fn work(id: u64, lease: u64) -> Work {
         read_id: Some(id), ready_probe: None, section: 1, lease, page_index: 3 }
 }
 mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
+mod component_call_rundown { pub unsafe fn redrive_before_receive(_: &mut crate::ExecNtHandler) -> bool { false } }
 mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
 mod process_image_snapshot_work { pub unsafe fn refresh_published_read_wake() {} }
 mod native_image_pagein_work { pub unsafe fn refresh_published_read_wake() {} }

@@ -82,6 +82,7 @@ static RECEIVE_CHILD: AtomicBool = AtomicBool::new(false);
 static CONTEXT_ALLOWED: AtomicBool = AtomicBool::new(true);
 static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { CLOCK.load(Ordering::Acquire) }
+mod component_call_rundown { pub unsafe fn redrive_before_receive(_: &mut crate::ExecNtHandler) -> bool { false } }
 mod allocator { pub fn enter_durable() {} }
 mod completion_retry { pub fn due() -> bool { false } }
 mod nt_process {

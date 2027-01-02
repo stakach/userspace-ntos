@@ -65,6 +65,11 @@ const MOUNT_QUERIES: [u32; 15] = [
     0x002d_0c14, // IOCTL_STORAGE_GET_HOTPLUG_INFO
     0x002d_4800, // IOCTL_STORAGE_CHECK_VERIFY
 ];
+/// What the disk driver answers from its own counters, without its medium.
+const COUNTER_CONTROLS: [u32; 2] = [
+    0x0007_0020, // IOCTL_DISK_PERFORMANCE
+    0x0007_0060, // IOCTL_DISK_PERFORMANCE_OFF
+];
 const DATA_IN: u32 = 0x40;
 const DATA_OUT: u32 = 0x80;
 
@@ -86,6 +91,7 @@ impl PossibleScsiEffect {
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY && input_len == 0 && output_len >= 24)
             || (ioctl_code == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX && input_len == 0 && output_len >= 40)
             || MOUNT_QUERIES.contains(&ioctl_code)
+            || COUNTER_CONTROLS.contains(&ioctl_code)
         {
             Self::ProvenReadOnly
         } else {
@@ -280,6 +286,18 @@ mod tests {
             assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, 0),
                 PossibleScsiEffect::PossiblyMutating, "{code:#x}");
         }
+    }
+
+    /// Task Manager reads the counters that the disk driver keeps, and stops them when it ends.
+    #[test]
+    fn the_counters_of_the_disk_driver_are_not_on_the_medium() {
+        for (code, output) in [(0x0007_0020, 88), (0x0007_0060, 0)] {
+            assert_eq!(PossibleScsiEffect::from_disk_device_control(code, 0, output),
+                PossibleScsiEffect::ProvenReadOnly, "{code:#x}");
+        }
+        // IOCTL_DISK_COPY_DATA has the next function code.
+        assert_eq!(PossibleScsiEffect::from_disk_device_control(0x0007_c064, 0, 0),
+            PossibleScsiEffect::PossiblyMutating);
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub use nested_child_receive::{
     nested_child_scheduler_turn, NestedChildSchedulerPhase, NestedChildSchedulerTurn,
     NestedChildReceiveDisposition, NestedChildReceiveFlags, NestedChildReceiveObservation,
 };
+mod client_call;
 mod resume_refusal;
 pub use resume_refusal::RefusedClientDelivery;
 pub use service_wait::{retire_finished_rows, ServiceWaitOccupancy, ServiceWaitTokenIssuer};
