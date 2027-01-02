@@ -6,6 +6,7 @@ use crate::native_image_sections::{
     NativeImageContents, NativeImageError, NativeImageReservation, NativeImageSectionId,
     NativeImageSource,
 };
+use nt_memory_manager::data_section::STATUS_INVALID_FILE_FOR_SECTION;
 
 const SEC_IMAGE: u32 = 0x0100_0000;
 const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
@@ -191,7 +192,7 @@ impl ExecNtHandler {
         admission: RoutedImageAdmission,
     ) -> Result<ReservedNativeImageSection, u32> {
         if admission.metadata.is_directory {
-            return Err(STATUS_INVALID_IMAGE_FORMAT);
+            return Err(STATUS_INVALID_FILE_FOR_SECTION);
         }
         self.drop_outdated_image(admission.metadata.file);
         crate::driver_launch::record_section_file(
@@ -300,7 +301,7 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_PARAMETER);
         }
         if file_size == 0 {
-            return Err(STATUS_INVALID_IMAGE_FORMAT);
+            return Err(STATUS_INVALID_FILE_FOR_SECTION);
         }
         if image.file() != file_identity {
             return Err(STATUS_INVALID_HANDLE);
@@ -310,7 +311,7 @@ impl ExecNtHandler {
                 Some(layout) => layout,
                 None => match &contents {
                     NativeImageContents::Snapshot(bytes) => nt_pe_loader::PeLayout::parse(bytes)
-                        .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?,
+                        .map_err(nt_pe_loader::PeError::section_status)?,
                     NativeImageContents::RetainedDisk | NativeImageContents::RetainedRouted => {
                         return Err(STATUS_INVALID_IMAGE_FORMAT)
                     }

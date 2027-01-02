@@ -4,6 +4,7 @@ use crate::thread_resources::ThreadMemoryRange;
 use crate::thread_rollback::{ThreadRollback, ThreadRollbackId, ThreadRollbackStage};
 use crate::thread_stack_release::ThreadStackReleaseRequest;
 use alloc::vec::Vec;
+use nt_address_space::shared_list::TableMemory;
 use nt_address_space::{
     VmBasicInformation, VmCommittedRangeTable, VmRegionMap, MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE,
     MEM_RESERVE, PAGE_SIZE, STATUS_CONFLICTING_ADDRESSES, STATUS_INSUFFICIENT_RESOURCES,
@@ -27,11 +28,11 @@ pub trait ThreadChargeRetirementIo {
 
 /// Scratch tables are never retained by the owner. They must be disjoint from the canonical
 /// tables and stay exclusively borrowed through the complete final publication.
-pub struct ThreadChargeTables<'a, const FIXED: usize, const PRIVATE: usize> {
-    pub fixed: &'a mut VmCommittedRangeTable<FIXED>,
-    pub private: &'a mut VmRegionMap<PRIVATE>,
-    pub fixed_scratch: &'a mut VmCommittedRangeTable<FIXED>,
-    pub private_scratch: &'a mut VmRegionMap<PRIVATE>,
+pub struct ThreadChargeTables<'a, M: TableMemory> {
+    pub fixed: &'a mut VmCommittedRangeTable<M>,
+    pub private: &'a mut VmRegionMap<M>,
+    pub fixed_scratch: &'a mut VmCommittedRangeTable<M>,
+    pub private_scratch: &'a mut VmRegionMap<M>,
 }
 
 /// This is not page-release authority. The caller must retain the exact pending runtime and its
@@ -153,15 +154,15 @@ impl ThreadChargeRetirement {
     /// Missing fixed ranges are errors. Dynamic release additionally requires a captured NT5 opt-in
     /// request for the same thread and allocation base, never merely INITIAL_TEB geometry. The
     /// request stays with the caller on every failure and transfers only on successful preparation.
-    pub fn prepare<const F: usize, const V: usize>(
+    pub fn prepare<M: TableMemory>(
         id: ThreadRollbackId,
         process: ProcessIdentity,
         thread: ThreadLifetime,
         fixed_ranges: &[ThreadMemoryRange],
         dynamic_range: Option<ThreadMemoryRange>,
         release_request: &mut Option<ThreadStackReleaseRequest>,
-        fixed: &VmCommittedRangeTable<F>,
-        private: &VmRegionMap<V>,
+        fixed: &VmCommittedRangeTable<M>,
+        private: &VmRegionMap<M>,
     ) -> Result<Self, u32> {
         let identity = id.identity();
         if !process.is_valid()
@@ -294,12 +295,12 @@ impl ThreadChargeRetirement {
 
     /// A failed page is retried at the same cursor. No numeric cap inventory is cached here;
     /// the resident/pagefile tables retain their own checked partial cleanup states.
-    pub fn advance_dynamic<const V: usize>(
+    pub fn advance_dynamic<M: TableMemory>(
         &mut self,
         id: ThreadRollbackId,
         process: ProcessIdentity,
         thread: ThreadLifetime,
-        private: &VmRegionMap<V>,
+        private: &VmRegionMap<M>,
         page_budget: usize,
         io: &mut impl ThreadChargeRetirementIo,
     ) -> Result<bool, u32> {
@@ -348,12 +349,12 @@ impl ThreadChargeRetirement {
 
     /// Rebuild candidates from current tables only after physical completion. Paired accounting
     /// release is the last fallible operation; publication and acknowledgement cannot reenter.
-    pub fn commit<const F: usize, const V: usize>(
+    pub fn commit<M: TableMemory>(
         &mut self,
         id: ThreadRollbackId,
         process: ProcessIdentity,
         thread: ThreadLifetime,
-        tables: ThreadChargeTables<'_, F, V>,
+        tables: ThreadChargeTables<'_, M>,
         mm: &mut ProcessCommitLedger,
         pm: &mut ProcessManager,
     ) -> Result<(), u32> {
@@ -386,8 +387,8 @@ impl ThreadChargeRetirement {
                 tables.private.query_basic(page, limit)
             })?;
         }
-        *tables.fixed_scratch = *tables.fixed;
-        *tables.private_scratch = *tables.private;
+        *tables.fixed_scratch = tables.fixed.clone();
+        *tables.private_scratch = tables.private.clone();
         for range in &self.fixed_ranges {
             tables
                 .fixed_scratch
@@ -413,8 +414,8 @@ impl ThreadChargeRetirement {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
         crate::commit_release::release(mm, pm, process.pid, self.charged_bytes())?;
-        *tables.fixed = *tables.fixed_scratch;
-        *tables.private = *tables.private_scratch;
+        *tables.fixed = tables.fixed_scratch.clone();
+        *tables.private = tables.private_scratch.clone();
         self.committed = true;
         Ok(())
     }

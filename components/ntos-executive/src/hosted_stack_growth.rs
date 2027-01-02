@@ -54,7 +54,7 @@ pub(crate) unsafe fn service_hosted_stack_growth(
     };
     let ThreadStack { allocation_base, stack_base, .. } = stack;
     let Some(map) = process_vm_region_map_mut(pi)
-        .map(|map| map as *mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>)
+        .map(|map| map as *mut ProcessRegions)
     else {
         return Ok(None);
     };
@@ -127,10 +127,8 @@ pub(crate) unsafe fn service_hosted_stack_growth(
         extension_disabled: u32::from_le_bytes(flags) & 0x0001_0000 != 0,
         protection: protection & !PAGE_GUARD,
     };
-    let before = &mut *core::ptr::addr_of_mut!(VM_MAP_STACK_GROWTH_BEFORE);
-    let candidate = &mut *core::ptr::addr_of_mut!(VM_MAP_STACK_GROWTH_CANDIDATE);
-    *before = *map;
-    *candidate = *before;
+    let before = &(*map).clone();
+    let candidate = &mut before.clone();
     let changes = prepare_guard_growth_into(
         before,
         candidate,

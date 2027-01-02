@@ -154,13 +154,10 @@ impl ExecNtHandler {
             return nt_process::STATUS_INVALID_HANDLE;
         }
         if process_committed_mapping_basic_information(target_pi as u64, base).is_some() {
-            let before_committed = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_BEFORE);
-            let after_committed = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
-            let Some(snapshot) = process_committed_mapping_snapshot(target_pi as u64) else {
+            let Some(before_committed) = process_committed_mapping_snapshot(target_pi as u64) else {
                 return nt_process::STATUS_INVALID_HANDLE;
             };
-            *before_committed = snapshot;
-            *after_committed = *before_committed;
+            let mut after_committed = before_committed.clone();
             let plan = match after_committed.protect(base, size, new_protection) {
                 Ok(plan) => plan,
                 Err(status) => return status,
@@ -245,10 +242,8 @@ impl ExecNtHandler {
         let Some(vm_map) = process_vm_region_map_mut(target_pi) else {
             return nt_process::STATUS_INVALID_HANDLE;
         };
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
-        *after = *before;
+        let before = vm_map.clone();
+        let mut after = before.clone();
         let plan = match after.protect(base, size, new_protection) {
             Ok(plan) => plan,
             Err(status) => return status,
@@ -267,7 +262,7 @@ impl ExecNtHandler {
         crate::note_high_water(&crate::VM_REGION_HW, after.extent_count() as u64);
         crate::note_high_water(
             &crate::VM_PROTECTION_OVERRIDE_HW,
-            after.protection_override_count() as u64,
+            after.protected_run_count() as u64,
         );
         let transition = match (ProtectionTarget {
             pi: target_pi,
@@ -283,7 +278,7 @@ impl ExecNtHandler {
             Ok(transition) => transition,
             Err(status) => return status,
         };
-        *vm_map = *after;
+        *vm_map = after;
         commit_transition_protection(transition);
         let registry_slot = self.loop_ctx.and_then(|ctx| {
             (&*ctx.reg)
