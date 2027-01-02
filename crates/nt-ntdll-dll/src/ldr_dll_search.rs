@@ -115,19 +115,18 @@ pub(crate) unsafe fn with_plan<R>(plan: SearchPlan, load: impl FnOnce() -> R) ->
 }
 
 /// The plan of the load in progress, or the default plan for a load outside `LdrLoadDll` (the
-/// process's static imports). `None` when the process inputs cannot be read.
+/// process's static imports).
 ///
 /// # Safety
 /// The caller holds the loader lock or is the single-threaded process initialisation.
-pub(crate) unsafe fn current_plan() -> Option<SearchPlan> {
+pub(crate) unsafe fn current_plan() -> Result<SearchPlan, u32> {
     if let Some(plan) = unsafe { &*core::ptr::addr_of!(ACTIVE_PLAN) } {
-        return Some(plan.clone());
+        return Ok(plan.clone());
     }
-    let inputs = unsafe { ProcessInputs::read() }.ok()?;
+    let inputs = unsafe { ProcessInputs::read() }?;
     let path = unsafe { state() }
-        .dll_path(None, 0, &inputs.context())
-        .ok()?;
-    Some(inputs.plan(&path))
+        .dll_path(None, 0, &inputs.context())?;
+    Ok(inputs.plan(&path))
 }
 
 /// Run `body` on the search state under the loader lock.

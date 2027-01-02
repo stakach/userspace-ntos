@@ -3370,6 +3370,65 @@ static void store(unsigned char *at, uint64_t value, unsigned bytes)
 {
     while (bytes--) { *at++ = (unsigned char)value; value >>= 8; }
 }
+/* LdrLoadDll says why it can't load a DLL, also when another one imports it. */
+static NTSTATUS load_failure(UNICODE_STRING name)
+{
+    void *module = (void *)1; NTSTATUS result = LdrLoadDll(0, 0, &name, &module);
+    if (!result) LdrUnloadDll(module);
+    return result;
+}
+static void module_failure_case(void)
+{
+    /* The loader keeps a DLL mapped whose imports failed, so the last two files stay. */
+    static const uint16_t *const files[] = {
+        u"\\ntos-cut.dll", u"\\ntos-held.dll", u"\\ntos-wants-cut.dll", u"\\ntos-wants-none.dll"};
+    HANDLE file = 0, held = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0; unsigned made = 0, removed = 0;
+    status("load-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("load-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("load-source-close", NtClose(file), SUCCESS);
+    unsigned char *image = (unsigned char *)module_library, *pe = image + u32(image + 0x3c);
+    unsigned char *data = pe + 24 + (pe[20] | pe[21] << 8) + 40, *at = image + u32(data + 20) - u32(data + 12);
+    for (int i = 0; i < 4; ++i) {
+        IO_STATUS_BLOCK written;
+        if (i == 2) {
+            /* One function of one DLL, by its number. */
+            store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
+            store(pe + 0x88 + 8, 0x2d20, 4); store(pe + 0x8c + 8, 40, 4);
+            for (int n = 0; n < 0xa0; ++n) at[0x2d20 + n] = 0;
+            store(at + 0x2d20, 0x2d50, 4); store(at + 0x2d2c, 0x2d80, 4); store(at + 0x2d30, 0x2d60, 4);
+            store(at + 0x2d50, 1ull << 63 | 1, 8); store(at + 0x2d60, 1ull << 63 | 1, 8);
+        }
+        if (i >= 2) {
+            const char *import = i == 2 ? "ntos-cut.dll" : "ntos-none.dll";
+            for (int n = 0; n < 16; ++n) at[0x2d80 + n] = 0;
+            for (int n = 0; import[n]; ++n) at[0x2d80 + n] = (unsigned char)import[n];
+        }
+        if (module_open(files[i], &file, 2, 5, NON_DIRECTORY)) break;
+        made += !NtWriteFile(file, 0, 0, 0, &written, module_library, i ? (uint32_t)iosb.Information : 0x200, &start, 0);
+        NtClose(file);
+    }
+    eq("load-files", "made", made, 4);
+    status("load-none", load_failure(joined(1, u"ntos-none", u"")), (NTSTATUS)0xc0000135u);
+    status("load-none-there", load_failure(module_path(1, u"\\ntos-none.dll")), (NTSTATUS)0xc0000135u);
+    status("load-cut", load_failure(module_path(1, files[0])), (NTSTATUS)0xc000007bu);
+    status("load-cut-found", load_failure(joined(1, u"ntos-cut", u"")), (NTSTATUS)0xc000007bu);
+    /* A DLL of another machine is refused only if it has code; lz32.dll has none. */
+    status("load-wrong-machine", load_failure(module_path(1, u"\\SysWOW64\\version.dll")), (NTSTATUS)0xc000007bu);
+    status("load-directory", load_failure(module_path(1, u"\\System32\\drivers.")), (NTSTATUS)0xc00000bau);
+    { UNICODE_STRING path = joined(0, u"\\SystemRoot", files[1]); OBJECT_ATTRIBUTES oa = attributes(0, &path);
+      IO_STATUS_BLOCK opened;
+      status("load-hold", NtCreateFile(&held, 1 | SYNC, &oa, &opened, 0, 0x80, 0, 1, NON_DIRECTORY | SYNC_NONALERT, 0, 0), SUCCESS); }
+    status("load-held", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000043u);
+    status("load-let-go", NtClose(held), SUCCESS);
+    status("load-free", load_failure(module_path(1, files[1])), SUCCESS);
+    status("load-import-cut", load_failure(module_path(1, files[2])), (NTSTATUS)0xc000007bu);
+    status("load-import-none", load_failure(module_path(1, files[3])), (NTSTATUS)0xc0000135u);
+    for (int i = 0; i < 2; ++i)
+        removed += !module_open(files[i], &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+    eq("load-files", "removed", removed, 2);
+    ++completed;
+}
+
 static void make_tls_library(unsigned char *file)
 {
     unsigned char *pe = file + u32(file + 0x3c), *sections = pe + 24 + (pe[20] | pe[21] << 8);
@@ -3982,8 +4041,9 @@ void NtProcessStartup(void *peb)
     region_count_case();
     image_kind_case();
     module_count_case();
+    module_failure_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 69);
+    eq("PASS", "cases", completed, 70);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
