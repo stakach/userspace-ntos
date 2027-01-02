@@ -42,7 +42,7 @@ if __package__:
                                       prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
-                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_notepad_text, prove_program_text, prove_wow64_shell, prove_wow64_registry, prove_gears, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
+                                      prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_notepad_text, prove_program_text, prove_wow64_shell, prove_wow64_registry, prove_gears, prove_control_panel, prove_network_connections, KILLED_PROGRAMS, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
@@ -75,7 +75,7 @@ else:
                                     prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
-                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_notepad_text, prove_program_text, prove_wow64_shell, prove_wow64_registry, prove_gears, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
+                                    prove_hovered_command_prompt_search_result, prove_ping, prove_running_driver, DEMAND_DRIVER, prove_lookup, prove_daytime, prove_file_text, prove_listed_file, prove_closed_programs, prove_process_list, prove_run_dialog, prove_new_notepad, prove_notepad_text, prove_program_text, prove_wow64_shell, prove_wow64_registry, prove_gears, prove_control_panel, prove_network_connections, KILLED_PROGRAMS, PROGRAM_GROUPS, LOOPBACK_ADDRESS, GATEWAY_ADDRESS, SECOND_GATEWAY_ADDRESS, LOOKUP_NAME,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
@@ -1475,6 +1475,12 @@ def main():
             checks["wow64-window"] = lambda name: prove_new_notepad(ROOT / name)
             checks["wow64-typing"] = lambda name: prove_notepad_text(
                 ROOT / name, "thirty two bits of text")
+            checks["control-panel"] = lambda name: prove_control_panel(ROOT / name)
+            checks["control-panel-closed"] = lambda name: prove_closed_programs(
+                ROOT / name, ["control11.exe"])
+            checks["programs-killed"] = lambda name: prove_closed_programs(
+                ROOT / name, [f"{program}.exe" for program in KILLED_PROGRAMS])
+            checks["network-connections"] = lambda name: prove_network_connections(ROOT / name)
             checks["changed-directory"] = lambda name: prove_listed_file(
                 ROOT / name, "d", data_disk.SECOND_DISC_FILE, data_disk.SECOND_DISC_FILE_SIZE)
             checks["changed-file"] = lambda name: prove_file_text(
