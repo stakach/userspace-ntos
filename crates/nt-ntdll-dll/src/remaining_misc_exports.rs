@@ -65,17 +65,8 @@ pub unsafe extern "system" fn rtl_get_device_family_info_enum(
 ) {
     let (packed, device_family, device_form) = unsafe {
         let product_type = nt_product_type();
-        let peb: u64;
-        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags, readonly));
-        let peb = peb as *const u8;
         nt_ntdll::rtl::version::device_family_info(
-            nt_ntdll::rtl::version::PebVersion {
-                major: core::ptr::read_unaligned(peb.add(0x118) as *const u32),
-                minor: core::ptr::read_unaligned(peb.add(0x11c) as *const u32),
-                build: core::ptr::read_unaligned(peb.add(0x120) as *const u16),
-                csd_version: 0,
-                platform: 2,
-            },
+            crate::exports::peb_version(),
             product_type,
         )
     };

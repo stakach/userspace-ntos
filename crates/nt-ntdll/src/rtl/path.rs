@@ -449,6 +449,7 @@ pub fn try_relative_nt_path_plan(
     name: &[u16],
     cwd: &[u16],
     has_current_directory_handle: bool,
+    drive_directory: impl Fn(u16) -> Option<Vec<u16>>,
 ) -> Result<RelativeNtPathPlan, NtPathPlanError> {
     if name.is_empty() {
         return Err(NtPathPlanError::InvalidName);
@@ -495,14 +496,18 @@ pub fn try_relative_nt_path_plan(
     if input_type == DosPathType::RootLocalDevice {
         return finish("\\??\\".encode_utf16().collect(), None, None);
     }
-    let full_dos = super::environment::full_path_units(name, cwd);
+    let full_path = |name| {
+        super::full_path::full_path_name(name, cwd, &drive_directory)
+            .map_or_else(Vec::new, |full| full.path)
+    };
+    let full_dos = full_path(name);
     let nt_path = dos_path_name_to_nt_path_name(&full_dos).ok_or(NtPathPlanError::InvalidName)?;
     if dos_device_name(name).is_some() {
         // ReactOS clears the part name for a DOS device; it is never under the current directory.
         return finish(nt_path, None, None);
     }
     let relative_offset = if input_type == DosPathType::Relative && has_current_directory_handle {
-        let canonical_cwd = super::environment::full_path_units(&[b'.' as u16], cwd);
+        let canonical_cwd = full_path(&[b'.' as u16]);
         let cwd_end = canonical_cwd
             .iter()
             .rposition(|unit| !is_sep(*unit))
@@ -536,7 +541,7 @@ pub fn relative_nt_path_plan(
     cwd: &[u16],
     has_current_directory_handle: bool,
 ) -> Option<RelativeNtPathPlan> {
-    try_relative_nt_path_plan(name, cwd, has_current_directory_handle).ok()
+    try_relative_nt_path_plan(name, cwd, has_current_directory_handle, |_| None).ok()
 }
 
 fn ordinary_part_offset(full_dos: &[u16]) -> Option<usize> {
@@ -751,7 +756,7 @@ mod tests {
             dos_path_name_to_nt_path_name(&u("?:\\pagefile.sys")).map(|v| s(&v)),
             Some(std::string::String::from("\\??\\?:\\pagefile.sys"))
         );
-        let plan = try_relative_nt_path_plan(&u("?:\\pagefile.sys"), &u("C:\\Windows"), true)
+        let plan = try_relative_nt_path_plan(&u("?:\\pagefile.sys"), &u("C:\\Windows"), true, |_| None)
             .expect("smss page-file name converts");
         assert_eq!(s(&plan.nt_path), "\\??\\?:\\pagefile.sys");
     }
@@ -1000,7 +1005,7 @@ mod tests {
             ("\\\\?\\foo\\\\bar ", "\\??\\foo\\\\bar ", Some("bar ")),
             ("\\\\?\\foo\\", "\\??\\foo\\", None),
         ] {
-            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true).unwrap();
+            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true, |_| None).unwrap();
             assert_eq!(s(&plan.nt_path), expected);
             let actual_part = plan.part_offset.map(|offset| s(&plan.nt_path[offset..]));
             assert_eq!(actual_part.as_deref(), part);
@@ -1019,7 +1024,7 @@ mod tests {
             ("sub\\con", "\\??\\con"),
             ("COM1:", "\\??\\COM1"),
         ] {
-            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true).unwrap();
+            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true, |_| None).unwrap();
             assert_eq!(s(&plan.nt_path), expected, "{input}");
             assert_eq!(plan.relative_offset, None, "{input}");
             assert_eq!(plan.part_offset, None, "{input}");
@@ -1029,7 +1034,7 @@ mod tests {
     #[test]
     fn relative_nt_plan_handles_local_device_roots_and_unc_parts() {
         for input in ["\\\\.", "\\\\?", "\\\\.\\", "\\\\?\\"] {
-            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true).unwrap();
+            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true, |_| None).unwrap();
             assert_eq!(s(&plan.nt_path), "\\??\\");
             assert_eq!(plan.part_offset, None);
             assert_eq!(plan.relative_offset, None);
@@ -1041,7 +1046,7 @@ mod tests {
             ("\\\\server\\share\\file", Some("file")),
             ("\\\\server\\share\\dir\\file", Some("file")),
         ] {
-            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true).unwrap();
+            let plan = try_relative_nt_path_plan(&u(input), &u("C:\\Windows"), true, |_| None).unwrap();
             let actual_part = plan.part_offset.map(|offset| s(&plan.nt_path[offset..]));
             assert_eq!(actual_part.as_deref(), part);
         }
@@ -1052,7 +1057,7 @@ mod tests {
         let mut maximum = u("\\\\?\\");
         maximum.resize(32_766, b'x' as u16);
         assert_eq!(
-            try_relative_nt_path_plan(&maximum, &u("C:\\Windows"), false)
+            try_relative_nt_path_plan(&maximum, &u("C:\\Windows"), false, |_| None)
                 .unwrap()
                 .nt_path
                 .len(),
@@ -1061,11 +1066,11 @@ mod tests {
 
         maximum.push(b'x' as u16);
         assert_eq!(
-            try_relative_nt_path_plan(&maximum, &u("C:\\Windows"), false),
+            try_relative_nt_path_plan(&maximum, &u("C:\\Windows"), false, |_| None),
             Err(NtPathPlanError::NameTooLong)
         );
         assert_eq!(
-            try_relative_nt_path_plan(&[], &u("C:\\Windows"), false),
+            try_relative_nt_path_plan(&[], &u("C:\\Windows"), false, |_| None),
             Err(NtPathPlanError::InvalidName)
         );
     }
@@ -1186,5 +1191,21 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// `=D:` holds the directory of a drive that is not the current one.
+    #[test]
+    fn another_drives_relative_name_starts_at_that_drives_directory() {
+        let drive = |drive| (drive == b'D' as u16).then(|| u("D:\\work"));
+        for (name, nt_path) in [
+            ("D:foo.txt", "\\??\\D:\\work\\foo.txt"),
+            ("E:foo.txt", "\\??\\E:\\foo.txt"),
+            ("C:foo.txt", "\\??\\C:\\Windows\\foo.txt"),
+            ("D:\\foo.txt", "\\??\\D:\\foo.txt"),
+        ] {
+            let plan = try_relative_nt_path_plan(&u(name), &u("C:\\Windows"), true, drive).unwrap();
+            assert_eq!(s(&plan.nt_path), nt_path, "{name}");
+            assert_eq!(plan.relative_offset, None, "{name}");
+        }
     }
 }
