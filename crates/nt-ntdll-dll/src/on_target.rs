@@ -2127,24 +2127,22 @@ unsafe fn resolve_export_addr(
 
 /// Load a DLL by name or path and record it in `table` (the executive maps the image and assigns
 /// its base). Issues `NtOpenFile → NtCreateSection(SEC_IMAGE) → NtMapViewOfSection`; returns the
-/// mapped base (0 on failure). A name without a path is searched through the current load's
+/// mapped base. A name without a path is searched through the current load's
 /// [`crate::ldr_dll_search`] plan. The image is recorded with the full DOS path of its file.
 ///
 /// # Safety
 /// On-target hosted process under the loader lock; issues real syscalls the executive services.
 #[cfg(target_arch = "x86_64")]
-unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
+unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> Result<u64, u32> {
     use nt_ntdll::loader::dll_open_name::{self, OpenOutcome};
 
-    let Some(plan) = (unsafe { crate::ldr_dll_search::current_plan() }) else {
-        return 0;
-    };
+    let plan = unsafe { crate::ldr_dll_search::current_plan() }?;
     // NtOpenFile(image) -> NtCreateSection(SEC_IMAGE): rtlp_map_file opens by name, closes the
     // file, and returns the SEC_IMAGE handle until the map attempt consumes it. Each further
     // candidate is tried only after the previous open proved its file absent.
     let found = dll_open_name::search(name, &plan, |_, nt_path| {
         let Ok(length) = u16::try_from(nt_path.len() * 2) else {
-            return OpenOutcome::Failed;
+            return OpenOutcome::Failed(nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND);
         };
         let mut us = UnicodeString::default();
         us.length = length;
@@ -2153,33 +2151,27 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
         // SAFETY: on-target; us points at the candidate name, alive for the call.
         match unsafe { rtlp_map_file(core::ptr::addr_of!(us) as *const u8, 0x40) } {
             Ok(section) => OpenOutcome::Opened(section),
-            Err(error) if dll_open_name::is_definitive_miss(error.stage, error.status) => {
-                OpenOutcome::Absent
-            }
-            Err(_) => OpenOutcome::Failed,
+            Err(error) => OpenOutcome::of_failure(error.stage, error.status, || {
+                unsafe { crate::exports::object_name_exists(&us) }
+            }),
         }
-    });
-    let Some(found) = found else {
-        return 0;
-    };
+    })?;
     let section = found.opened;
     let key = found.path.iter().map(|&unit| crate::exports::nls_upcase_unit(unit)).collect();
     let load = match unsafe { dll_relocation::DllLoad::reserve(key) } {
         Ok(load) => load,
-        Err(_) => {
+        Err(status) => {
             unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
-            return 0;
+            return Err(status);
         }
     };
 
-    let Ok(base_address) = (unsafe { map_section(section, load, 0) }) else {
-        return 0;
-    };
+    let base_address = unsafe { map_section(section, load, 0) }?;
     if !unsafe { (&mut *table).push(&found.path, name.is_redirected(), base_address) } {
         unsafe { nt_unmap_view_of_section(base_address) };
-        return 0;
+        return Err(STATUS_NO_MEMORY as u32);
     }
-    base_address
+    Ok(base_address)
 }
 
 /// Map the image `nt_path` for data and code access, relocated to where it is. `zero_bits` limits
@@ -2309,21 +2301,19 @@ unsafe fn load_and_snap_dependency(
         if let Some(timing) = timing.as_deref_mut() {
             timing.end_dependency_work(DependencyPhase::Map, runtime_loader_trace::counter);
         }
-        if loaded == 0 {
-            name_redirection::report_load_failure(
-                name.name(),
-                name.name(),
-                nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND,
-            );
-            if out.status == 0 {
-                out.status = nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND;
+        match loaded {
+            Ok(loaded) => loaded,
+            Err(status) => {
+                name_redirection::report_load_failure(name.name(), name.name(), status);
+                if out.status == 0 {
+                    out.status = status;
+                }
+                return DependencySnap {
+                    base: 0,
+                    increment_existing_reference: false,
+                };
             }
-            return DependencySnap {
-                base: 0,
-                increment_existing_reference: false,
-            };
         }
-        loaded
     };
     if let Some(timing) = timing.as_deref_mut() {
         timing.begin_dependency_work(DependencyPhase::Prepare, runtime_loader_trace::counter);
@@ -2708,10 +2698,10 @@ pub unsafe fn snap_all_imports(image_base: u64, ntdll_base: u64) -> SnapResult {
         let table = core::ptr::addr_of_mut!(MODULE_TABLE);
         // The static imports search the process's default DLL path, computed once.
         match crate::ldr_dll_search::current_plan() {
-            Some(plan) => crate::ldr_dll_search::with_plan(plan, || {
+            Ok(plan) => crate::ldr_dll_search::with_plan(plan, || {
                 snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion, None)
             }),
-            None => snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion, None),
+            Err(status) => out.status = status,
         }
     }
     out
@@ -2916,7 +2906,9 @@ unsafe fn snap_module(
                         nt_ntdll::loader::resolve::BAD_IAT_VALUE,
                     );
                     out.missing += 1;
-                    out.status = nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND;
+                    if out.status == 0 {
+                        out.status = nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND;
+                    }
                     return;
                 }
                 desc += 20;
@@ -3526,7 +3518,7 @@ unsafe fn unicode_load_name(us: *const c_void) -> Result<LoadName, u32> {
 }
 
 /// `LdrLoadDll` in-process driver — load `dll_name` (map + recursively snap its imports), record it in
-/// MODULE_TABLE, write its base to `*base_addr`. Returns STATUS_SUCCESS / STATUS_DLL_NOT_FOUND.
+/// MODULE_TABLE, write its base to `*base_addr`.
 ///
 /// # Safety
 /// On-target; `dll_name` a valid `UNICODE_STRING*`; `base_addr` writable.
@@ -3628,10 +3620,10 @@ unsafe fn ldr_load_dll_inner(
             } else {
                 let loaded = load_dependent_dll(name, table_ptr);
                 trace.map_done();
-                if loaded == 0 {
-                    return 0xC000_0135; // STATUS_DLL_NOT_FOUND
+                match loaded {
+                    Ok(loaded) => loaded,
+                    Err(status) => return status,
                 }
-                loaded
             };
             {
                 let status = add_runtime_ldr_module(loaded);

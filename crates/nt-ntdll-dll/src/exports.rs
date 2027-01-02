@@ -3562,28 +3562,35 @@ pub unsafe extern "system" fn rtl_does_file_exists_u(file_name: *const u16) -> u
             return 0;
         }
 
-        let oa = boot_status_object_attributes(&nt_name);
-        let mut file_basic_information = [0u8; 40];
-        // SAFETY: oa names the converted NT path; file_basic_information is writable for the
-        // FILE_BASIC_INFORMATION payload the executive fills.
-        let status = unsafe {
-            boot_nt_query_attributes_file(&oa, file_basic_information.as_mut_ptr() as *mut c_void)
-        };
+        // SAFETY: nt_name is the converted NT path.
+        let exists = unsafe { object_name_exists(&nt_name) };
         if nt_name.buffer != 0 {
             // SAFETY: the conversion buffer was allocated from the process heap.
             let _ =
                 unsafe { rtl_free_heap(core::ptr::null_mut(), 0, nt_name.buffer as *mut c_void) };
         }
-        u8::from(
-            status == STATUS_SUCCESS
-                || status == STATUS_SHARING_VIOLATION
-                || status == STATUS_ACCESS_DENIED,
-        )
+        u8::from(exists)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         0
     }
+}
+
+/// Whether the file system finds a file of this name, which the caller may not be able to open.
+///
+/// # Safety
+/// `name` is a valid NT path.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn object_name_exists(name: &UnicodeString) -> bool {
+    let oa = boot_status_object_attributes(name);
+    let mut information = [0u8; 40];
+    // SAFETY: `oa` holds the name, and `information` has room for a FILE_BASIC_INFORMATION.
+    let status = unsafe { boot_nt_query_attributes_file(&oa, information.as_mut_ptr().cast()) };
+    matches!(
+        status,
+        STATUS_SUCCESS | STATUS_SHARING_VIOLATION | STATUS_ACCESS_DENIED
+    )
 }
 
 /// The `RTL_QUERY_REGISTRY_ROUTINE` callback ABI (x64 system): `(ValueName, ValueType, ValueData,
