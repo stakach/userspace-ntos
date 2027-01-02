@@ -8983,6 +8983,22 @@ pub(crate) unsafe fn ldr_prepare_entry_activation_context(entry: u64) -> NtStatu
     status
 }
 
+/// Give back the activation context of a loader entry that is going away.
+///
+/// # Safety
+/// `entry` is a loader entry no list holds any more.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn ldr_release_entry_activation_context(entry: u64) {
+    let slot = (entry + 0x88) as *mut *mut c_void;
+    let context = unsafe { core::ptr::read_unaligned(slot) };
+    if !context.is_null() {
+        unsafe {
+            core::ptr::write_unaligned(slot, core::ptr::null_mut());
+            rtl_release_activation_context(context);
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn ldr_entry_activation_context_for_base(base: u64) -> *mut c_void {
     let entry = unsafe { find_ldr_entry_for_base(base) };

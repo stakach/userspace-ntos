@@ -107,6 +107,9 @@ EXPORTS
     RtlCaptureContext
     RtlLookupFunctionEntry
     RtlVirtualUnwind
+    LdrLoadDll
+    LdrUnloadDll
+    LdrGetDllHandle
     LdrGetProcedureAddress
     RtlFindExportedRoutineByName
     RtlNormalizeString

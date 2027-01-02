@@ -111,6 +111,9 @@ IMPORT void *RtlAllocateHeap(void *, uint32_t, size_t);
 IMPORT uint32_t RtlGetProcessHeaps(uint32_t, void **);
 IMPORT NTSTATUS RtlEnumProcessHeaps(NTSTATUS (*)(void *, void *), void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
+IMPORT NTSTATUS LdrLoadDll(const uint16_t *, uint32_t *, UNICODE_STRING *, void **);
+IMPORT NTSTATUS LdrUnloadDll(void *);
+IMPORT NTSTATUS LdrGetDllHandle(const uint16_t *, uint32_t *, UNICODE_STRING *, void **);
 IMPORT NTSTATUS LdrGetProcedureAddress(void *, const ANSI_STRING *, uint32_t, void **);
 IMPORT void *RtlFindExportedRoutineByName(void *, const char *);
 IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
@@ -1779,6 +1782,8 @@ static void unicode_file_name_case(void)
         record[20 + unit * 2] = (unsigned char)u"\u03a9.Log"[unit];
         record[21 + unit * 2] = (unsigned char)(u"\u03a9.Log"[unit] >> 8);
     }
+    for (unsigned byte = 0; byte != 8; ++byte)
+        record[8 + byte] = (unsigned char)((uint64_t)(uintptr_t)directory >> byte * 8);
     status("unicode-rename", NtSetInformationFile(file, &iosb, record, 32, 10), SUCCESS);
     listed_as("unicode-renamed", directory, u"\u03c9.?og", u"\u03a9.Log");
     status("unicode-old-name", open_wide(directory, u"\u00c4rger \u65e5\u672c.TXT", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
@@ -3060,6 +3065,111 @@ static void library_case(void)
     ++completed;
 }
 
+/* A module is known by the whole path of its file and by its real base name. A request without a
+   path names the first module with that base name, a request with one names that file only. */
+static uint16_t module_text[3][400], module_library[8192];
+static UNICODE_STRING joined(int slot, const uint16_t *first, const uint16_t *then)
+{
+    uint16_t *text = module_text[slot]; size_t n = 0;
+    while (*first) text[n++] = *first++;
+    while (*then) text[n++] = *then++;
+    text[n] = 0;
+    UNICODE_STRING result = {(uint16_t)(n * 2), (uint16_t)(n * 2 + 2), text}; return result;
+}
+#define MODULE_LONG u"\\ntos-M\u00f6dule-\u0424\u0430\u0439\u043b\u044b-012345678901234567890123456789012345678901234567"
+static const uint16_t *const module_directories[] = {
+    MODULE_LONG, MODULE_LONG MODULE_LONG, MODULE_LONG MODULE_LONG MODULE_LONG};
+static const uint16_t *const module_files[] = {
+    MODULE_LONG MODULE_LONG MODULE_LONG u"\\\u00dcbung.dll", MODULE_LONG u"\\\u00fcbung.dll",
+    MODULE_LONG u"\\ntos-plain.drv"};
+static NTSTATUS module_open(const uint16_t *name, HANDLE *file, uint32_t access, uint32_t disposition, uint32_t options)
+{
+    UNICODE_STRING path = joined(0, u"\\SystemRoot", name); IO_STATUS_BLOCK iosb;
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    return NtCreateFile(file, access | SYNC, &oa, &iosb, 0, 0x80, 7, disposition, options | SYNC_NONALERT, 0, 0);
+}
+static UNICODE_STRING module_path(int slot, const uint16_t *name)
+{ return joined(slot, (const uint16_t *)0x7ffe0030, name); }
+static int same_text(const UNICODE_STRING *text, const uint16_t *expected)
+{
+    size_t n = 0; while (expected[n]) ++n;
+    return text->Length == n * 2 && same(text->Buffer, expected, n * 2);
+}
+/* The record of `module` in the load-order list of the PEB. */
+static const unsigned char *module_entry(const void *module)
+{
+    const unsigned char *peb; __asm__("movq %%gs:0x60, %0" : "=r"(peb));
+    const unsigned char *head = *(unsigned char *const *)(peb + 0x18) + 0x10;
+    const unsigned char *entry = *(unsigned char *const *)head;
+    while (entry != head && *(void *const *)(entry + 0x30) != module) entry = *(unsigned char *const *)entry;
+    if (entry == head) fail();
+    return entry;
+}
+static void module_named(const char *record, const void *module, const uint16_t *path, const uint16_t *base)
+{
+    const unsigned char *entry = module_entry(module);
+    eq(record, "path", same_text((const UNICODE_STRING *)(entry + 0x48), path), 1);
+    eq(record, "base", same_text((const UNICODE_STRING *)(entry + 0x58), base), 1);
+}
+static void *module_load(const char *record, UNICODE_STRING name)
+{ void *module = 0; status(record, LdrLoadDll(0, 0, &name, &module), SUCCESS); return module; }
+static void *module_handle(const char *record, UNICODE_STRING name, NTSTATUS expected)
+{ void *module = 0; status(record, LdrGetDllHandle(0, 0, &name, &module), expected); return module; }
+static void module_name_case(void)
+{
+    HANDLE file = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0;
+    status("module-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("module-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("module-source-close", NtClose(file), SUCCESS);
+    unsigned made = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (module_open(module_directories[i], &file, 1, 2, DIRECTORY)) break;
+        NtClose(file); ++made;
+    }
+    for (int i = 0; i < 3; ++i) {
+        IO_STATUS_BLOCK written;
+        if (module_open(module_files[i], &file, 2, 2, NON_DIRECTORY)) break;
+        if (!NtWriteFile(file, 0, 0, 0, &written, module_library, (uint32_t)iosb.Information, &start, 0)) ++made;
+        NtClose(file);
+    }
+    eq("module-files", "made", made, 6);
+
+    void *first = module_load("module-long", module_path(1, module_files[0]));
+    module_named("module-long", first, module_text[1], u"\u00dcbung.dll");
+    eq("module-base", "same", module_handle("module-base", joined(2, u"\u00fcBUNG", u""), SUCCESS) == first, 1);
+    module_handle("module-other-before", module_path(1, module_files[1]), (NTSTATUS)0xc0000135u);
+    void *other = module_load("module-other", module_path(1, module_files[1]));
+    eq("module-other", "new", other != first, 1);
+    module_named("module-other", other, module_text[1], u"\u00fcbung.dll");
+    eq("module-again", "same", module_load("module-again", module_path(1, module_files[0])) == first, 1);
+    eq("module-dots", "same", module_load("module-dots",
+        joined(1, module_path(2, module_directories[0]).Buffer, u"\\x\\..\\\u00dcBUNG.DLL")) == other, 1);
+    void *driver = module_load("module-extension", module_path(1, module_files[2]));
+    module_named("module-extension", driver, module_text[1], u"ntos-plain.drv");
+
+    void *ntdll = module_handle("module-system", joined(1, u"NTDLL", u""), SUCCESS);
+    module_named("module-system", ntdll, module_path(1, u"\\System32\\ntdll.dll").Buffer, u"ntdll.dll");
+    const unsigned char *program = module_entry(&__ImageBase);
+    eq("module-program", "base", name_ends_with(*(unsigned char *const *)(program + 0x60),
+        *(const uint16_t *)(program + 0x58), "file_acceptance.exe"), 1);
+    eq("module-program", "same", module_handle("module-program", joined(1, u"FILE_acceptance.exe", u""), SUCCESS)
+        == (void *)&__ImageBase, 1);
+
+    status("module-dots-unload", LdrUnloadDll(other), SUCCESS);
+    status("module-other-unload", LdrUnloadDll(other), SUCCESS);
+    module_handle("module-other-after", module_path(1, module_files[1]), (NTSTATUS)0xc0000135u);
+    status("module-again-unload", LdrUnloadDll(first), SUCCESS);
+    status("module-long-unload", LdrUnloadDll(first), SUCCESS);
+    status("module-extension-unload", LdrUnloadDll(driver), SUCCESS);
+    unsigned removed = 0;
+    for (int i = 2; i >= 0; --i)
+        if (!module_open(module_files[i], &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file)) ++removed;
+    for (int i = 2; i >= 0; --i)
+        if (!module_open(module_directories[i], &file, 0x10000, 1, DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file)) ++removed;
+    eq("module-files", "removed", removed, 6);
+    ++completed;
+}
+
 /* A process has as many heaps as it wants, and every list of them names them all. */
 enum { HEAPS = 40, HEAP_STOP = 20 };
 static struct { void *all[HEAPS + 8]; uint32_t count, stop; } enumerated;
@@ -3467,7 +3577,8 @@ void NtProcessStartup(void *peb)
     x86_run_case();
     x86_debug_case();
     timer_wait_case();
-    eq("PASS", "cases", completed, 63);
+    module_name_case();
+    eq("PASS", "cases", completed, 64);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
