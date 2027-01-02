@@ -1932,11 +1932,13 @@ unsafe fn recorded_frame_copyout_impl(pi: u64, process: Option<nt_memory_manager
         }
         let ok = with_recorded_frame_alias(pi, process, chunk.page_base, scratch_base, true,
             false, |alias| {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr().add(copied),
-                (alias + chunk.page_offset as u64) as *mut u8,
-                chunk.length,
-            );
+            let (from, to) = (src.as_ptr().add(copied), (alias + chunk.page_offset as u64) as *mut u8);
+            // Another thread of the client sees an aligned pointer change at once.
+            if chunk.length == 8 && to.cast::<u64>().is_aligned() {
+                to.cast::<u64>().write_volatile(from.cast::<u64>().read_unaligned());
+            } else {
+                core::ptr::copy_nonoverlapping(from, to, chunk.length);
+            }
         });
         if !ok {
             return false;

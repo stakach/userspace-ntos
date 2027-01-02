@@ -50,8 +50,7 @@ impl StaticTlsCatalog {
         }
     }
 
-    /// Return the fixed-index catalog backing. Entries whose `module_base` is zero are forgotten
-    /// unload tombstones; callers that walk this slice must skip them.
+    /// The entries by index. One whose `module_base` is zero is free.
     pub fn entries(&self) -> &[StaticTlsEntry] {
         &self.entries
     }
@@ -70,30 +69,18 @@ impl StaticTlsCatalog {
             .find(|entry| entry.module_base == module_base)
     }
 
-    /// Forget a module that has been unloaded while preserving all published TLS indexes. Existing
-    /// and future thread TLS vectors stay dense enough for later modules, but the unloaded image's
-    /// raw-data pointers are no longer visited after its view is unmapped.
-    pub fn forget_module_preserving_index(&mut self, module_base: u64) -> Option<StaticTlsEntry> {
-        let index = self
-            .entries()
-            .iter()
-            .position(|entry| entry.module_base == module_base)?;
-        let previous = self.entries[index];
-        self.entries[index] = StaticTlsEntry {
-            index: previous.index,
-            ..StaticTlsEntry::default()
-        };
-        Some(previous)
+    /// Forget a module that leaves, once no thread has a block for it. The other modules keep their
+    /// indexes, and its own one is free.
+    pub fn forget_module(&mut self, module_base: u64) -> Option<StaticTlsEntry> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| module_base != 0 && entry.module_base == module_base)?;
+        Some(core::mem::take(entry))
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-    }
-
-    /// Restore a previous catalog length. Callers use this to roll back a failed append before any
-    /// callbacks observe the new TLS slot.
-    pub fn truncate(&mut self, len: usize) {
-        self.entries.truncate(len);
     }
 
     pub fn add(
@@ -110,7 +97,12 @@ impl StaticTlsCatalog {
         if directory.address_of_index == 0 {
             return Err(StaticTlsError::MissingIndexAddress);
         }
-        let index = u32::try_from(self.entries.len()).map_err(|_| StaticTlsError::NoMemory)?;
+        let place = self
+            .entries
+            .iter()
+            .position(|entry| entry.module_base == 0)
+            .unwrap_or(self.entries.len());
+        let index = u32::try_from(place).map_err(|_| StaticTlsError::NoMemory)?;
         let raw_data_size = directory
             .end_address_of_raw_data
             .checked_sub(directory.start_address_of_raw_data)
@@ -131,10 +123,11 @@ impl StaticTlsCatalog {
             address_of_callbacks: directory.address_of_callbacks,
             index,
         };
-        if !try_push(&mut self.entries, entry) {
+        if place == self.entries.len() && !try_push(&mut self.entries, entry) {
             return Err(StaticTlsError::NoMemory);
         }
-        Ok(&self.entries[index as usize])
+        self.entries[place] = entry;
+        Ok(&self.entries[place])
     }
 }
 
@@ -203,43 +196,20 @@ mod tests {
     }
 
     #[test]
-    fn catalog_can_find_entries_and_rollback_append() {
+    fn a_free_index_goes_to_the_next_module() {
         let mut catalog = StaticTlsCatalog::new();
-        catalog
-            .add(0x1000, directory(0x2000, 0x2008, 0x3000, 0))
-            .unwrap();
-        let checkpoint = catalog.len();
-        catalog
-            .add(0x4000, directory(0x5000, 0x5010, 0x6000, 4))
-            .unwrap();
-
-        assert_eq!(catalog.entry_for_module(0x4000).unwrap().index, 1);
-        catalog.truncate(checkpoint);
-        assert_eq!(catalog.len(), 1);
+        for base in [0x1000, 0x4000, 0x7000] {
+            catalog.add(base, directory(0x2000, 0x2008, 0x3000, 0)).unwrap();
+        }
+        assert_eq!(catalog.forget_module(0x4000).unwrap().index, 1);
+        assert_eq!(catalog.forget_module(0x4000), None);
+        assert_eq!(catalog.forget_module(0), None);
         assert!(catalog.entry_for_module(0x4000).is_none());
-        assert_eq!(catalog.entry_for_module(0x1000).unwrap().index, 0);
-    }
-
-    #[test]
-    fn catalog_forgets_modules_without_reusing_or_renumbering_slots() {
-        let mut catalog = StaticTlsCatalog::new();
-        catalog
-            .add(0x1000, directory(0x2000, 0x2008, 0x3000, 0))
-            .unwrap();
-        catalog
-            .add(0x4000, directory(0x5000, 0x5010, 0x6000, 4))
-            .unwrap();
-
-        let removed = catalog.forget_module_preserving_index(0x1000).unwrap();
-        assert_eq!(removed.index, 0);
-        assert!(catalog.entry_for_module(0x1000).is_none());
-        assert_eq!(catalog.entry_for_module(0x4000).unwrap().index, 1);
-        assert_eq!(
-            catalog
-                .add(0x7000, directory(0x8000, 0x8004, 0x9000, 0))
-                .unwrap()
-                .index,
-            2
-        );
+        assert_eq!(catalog.entry_for_module(0x7000).unwrap().index, 2);
+        for (base, index) in [(0xa000, 1), (0xb000, 3)] {
+            let entry = catalog.add(base, directory(0x2000, 0x2008, 0x3000, 0)).unwrap();
+            assert_eq!((entry.module_base, entry.index), (base, index));
+        }
+        assert_eq!(catalog.len(), 4);
     }
 }

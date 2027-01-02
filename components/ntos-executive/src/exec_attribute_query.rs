@@ -188,21 +188,20 @@ impl ExecNtHandler {
         &mut self,
         name16: &[u16],
     ) -> Result<Option<nt_fs::FileMetadata>, u32> {
-        let folded = &mut *core::ptr::addr_of_mut!(NT_QUERY_ATTR_FOLDED_SCRATCH);
         let relative = &mut *core::ptr::addr_of_mut!(NT_QUERY_ATTR_RELATIVE_SCRATCH);
-        if let Some(length) = crate::writable_fs::writable_path_into(name16, folded, relative) {
+        if let Some(length) = crate::writable_fs::writable_path_into(name16, relative) {
             if let Some(info) = crate::writable_fs::query_metadata_relative(&relative[..length])? {
                 return Ok(Some(info));
             }
         }
-        if let Some(length) = crate::writable_fs::volume_path_into(name16, folded, relative) {
+        if let Some(length) = crate::writable_fs::volume_path_into(name16, relative) {
             if let Some(info) =
                 crate::writable_fs::query_metadata_relative_if_mounted(&relative[..length])?
             {
                 return Ok(Some(info));
             }
         }
-        Ok(crate::fs_loader::query_nt_path_metadata_into(name16, folded, relative))
+        Ok(crate::fs_loader::query_nt_path_metadata_into(name16, relative))
     }
 
     unsafe fn report_attributes_not_found(&self, name16: &[u16]) {

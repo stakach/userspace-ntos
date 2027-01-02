@@ -38,6 +38,23 @@ impl CreateAllocator {
         Ok(result)
     }
 
+    fn folded(&mut self, name: &str) -> Result<String, u32> {
+        self.checkpoint()?;
+        try_fold(name)
+    }
+
+    fn utf16(&mut self, name: &[u16]) -> Result<String, u32> {
+        self.checkpoint()?;
+        let mut result = String::new();
+        result
+            .try_reserve_exact(name.len().saturating_mul(3))
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        for character in char::decode_utf16(name.iter().copied()) {
+            result.push(character.map_err(|_| STATUS_OBJECT_NAME_INVALID)?);
+        }
+        Ok(result)
+    }
+
     fn reserve<T>(&mut self, values: &mut Vec<T>) -> Result<(), u32> {
         self.checkpoint()?;
         values
@@ -117,26 +134,30 @@ impl MemFs {
     pub(super) fn prepare_create_folded(
         &mut self,
         start: u64,
-        path: &[u8],
+        name: CreateName<'_>,
         disposition: u32,
         options: u32,
         attributes: u32,
         allocator: &mut CreateAllocator,
     ) -> Result<PreparedCreate, u32> {
         if let Some(plan) = self.existing_create(
-            self.lookup_folded_entry_from(start, path),
+            self.lookup_folded_entry_from(start, name.path),
             disposition,
             options,
         )? {
             return Ok(plan);
         }
         let (parent_path, leaf) =
-            Self::parent_and_leaf_bytes(path).ok_or(STATUS_INVALID_PARAMETER)?;
+            Self::parent_and_leaf_bytes(name.path).ok_or(STATUS_INVALID_PARAMETER)?;
         let parent = self
             .lookup_folded_from(start, parent_path)
             .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
         let leaf = core::str::from_utf8(leaf).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        self.prepare_create_child(parent, leaf, options, attributes, allocator)
+        let spelled = match name.leaf_spelling(leaf) {
+            Some(units) => allocator.utf16(units)?,
+            None => allocator.string(leaf)?,
+        };
+        self.prepare_create_named(parent, spelled, options, attributes, allocator)
     }
 
     pub(super) fn prepare_create_child(
@@ -147,6 +168,19 @@ impl MemFs {
         attributes: u32,
         allocator: &mut CreateAllocator,
     ) -> Result<PreparedCreate, u32> {
+        let created_name = allocator.string(leaf)?;
+        self.prepare_create_named(parent, created_name, options, attributes, allocator)
+    }
+
+    fn prepare_create_named(
+        &mut self,
+        parent: u64,
+        created_name: String,
+        options: u32,
+        attributes: u32,
+        allocator: &mut CreateAllocator,
+    ) -> Result<PreparedCreate, u32> {
+        let leaf = created_name.as_str();
         if !self.node(parent).is_some_and(|node| node.is_dir) {
             return Err(STATUS_OBJECT_PATH_NOT_FOUND);
         }
@@ -163,9 +197,7 @@ impl MemFs {
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let node_id = u64::try_from(self.nodes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let mut folded = allocator.string(leaf)?;
-        folded.make_ascii_lowercase();
-        let created_name = allocator.string(leaf)?;
+        let folded = allocator.folded(leaf)?;
         allocator.reserve(&mut self.nodes)?;
         allocator.reserve(&mut self.node_mut(parent).unwrap().children)?;
         let is_dir = options & FILE_DIRECTORY_FILE != 0;
@@ -367,7 +399,7 @@ impl FileSystem {
                     .and_then(|record_len| {
                         if !budget.owns(token) || token.file_id.is_some()
                             || token.create_charge != record_len
-                            || !opened_name.eq_ignore_ascii_case(&token.relative_path)
+                            || !eq_folded(&opened_name, &token.relative_path)
                         {
                             return Err(STATUS_DATA_ERROR);
                         }
