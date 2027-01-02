@@ -129,6 +129,7 @@ const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static NOW: AtomicU64 = AtomicU64::new(100);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
+mod component_call_rundown { pub unsafe fn redrive_before_receive(_: &mut crate::ExecNtHandler) -> bool { false } }
 mod allocator { pub fn enter_durable() {} }
 struct ResolvedPath { physical_path: String }
 fn config_manager_resolve_system_hive_path(path: &str) -> Result<ResolvedPath, ()> {

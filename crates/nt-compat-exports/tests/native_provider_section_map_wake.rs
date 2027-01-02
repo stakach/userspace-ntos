@@ -66,6 +66,7 @@ static mut DRIVEN: Vec<u64> = Vec::new();
 static mut PUBLISHED: Option<IrpId> = None;
 static mut NATIVE_READY: Option<IrpId> = None;
 fn monotonic_time_100ns() -> u64 { CLOCK.load(Ordering::Relaxed) }
+mod component_call_rundown { pub unsafe fn redrive_before_receive(_: &mut crate::ExecNtHandler) -> bool { false } }
 mod allocator { pub fn enter_durable() {} }
 mod completion_retry { pub fn row_deadline(deadline: u64) -> u64 { deadline } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] struct IrpId(u64);

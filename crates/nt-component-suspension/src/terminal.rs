@@ -144,7 +144,7 @@ pub struct RetiredNestedRestore<C, T> {
 pub(super) struct TerminalRecord<T> {
     identity: TerminalIdentity,
     payload: T,
-    phase: TerminalPhase,
+    pub(crate) phase: TerminalPhase,
     next_attempt: u64,
     pending_nested_callback: Option<PendingNestedCallback>,
 }

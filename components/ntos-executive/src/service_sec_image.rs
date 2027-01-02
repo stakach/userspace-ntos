@@ -4101,6 +4101,11 @@ pub(crate) unsafe fn provider_wait_cancel_client_thread(
     )
 }
 
+/// A call of thread `tid` that runs on a lane, or only has to get it back.
+pub(crate) unsafe fn component_client_call_ends_by_itself(tid: u64) -> bool {
+    (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).client_call_ends_by_itself(tid)
+}
+
 pub(crate) unsafe fn provider_wait_cancel_client_process(
     nt_handler: &mut ExecNtHandler,
     process_index: u8,
@@ -9312,6 +9317,7 @@ unsafe fn prepare_service_receive(
         crate::object_answer_wake::collect_before_receive();
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {
+                if crate::component_call_rundown::redrive_before_receive(handler) { continue; }
                 crate::section_pagein_work::refresh_published_read_wake();
                 crate::provider_section_map_work::refresh_published_read_wake();
                 crate::section_metadata_work::refresh_published_header_wake();
