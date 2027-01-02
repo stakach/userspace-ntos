@@ -8256,6 +8256,16 @@ pub(crate) unsafe fn acquire_loader_lock() -> Result<LoaderLockGuard, NtStatus> 
     }
 }
 
+/// The loader lock, unless another thread has it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_acquire_loader_lock() -> Option<LoaderLockGuard> {
+    use nt_ntdll::loader::lock::{DISPOSITION_LOCK_ACQUIRED, LOCK_FLAG_TRY_ONLY};
+    let (mut state, mut cookie) = (0, 0);
+    // SAFETY: both results are local.
+    let status = unsafe { ldr_lock_loader_lock(LOCK_FLAG_TRY_ONLY, &mut state, &mut cookie) };
+    (nt_success(status) && state == DISPOSITION_LOCK_ACQUIRED).then(|| LoaderLockGuard(cookie))
+}
+
 pub(crate) struct LoaderCalloutGuard(u64);
 
 impl Drop for LoaderCalloutGuard {

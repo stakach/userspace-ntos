@@ -1,5 +1,8 @@
 //! Static-image TLS catalog construction shared by process and thread loader initialization.
 
+use super::try_push;
+use alloc::vec::Vec;
+
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ImageTlsDirectory {
     pub start_address_of_raw_data: u64,
@@ -32,43 +35,33 @@ pub enum StaticTlsError {
     InvalidRawDataRange,
     MissingIndexAddress,
     AllocationTooLarge,
-    CapacityExceeded,
+    NoMemory,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StaticTlsCatalog<const N: usize> {
-    entries: [StaticTlsEntry; N],
-    len: usize,
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct StaticTlsCatalog {
+    entries: Vec<StaticTlsEntry>,
 }
 
-impl<const N: usize> StaticTlsCatalog<N> {
+impl StaticTlsCatalog {
     pub const fn new() -> Self {
         Self {
-            entries: [StaticTlsEntry {
-                module_base: 0,
-                raw_data_address: 0,
-                raw_data_size: 0,
-                zero_fill_size: 0,
-                address_of_index: 0,
-                address_of_callbacks: 0,
-                index: 0,
-            }; N],
-            len: 0,
+            entries: Vec::new(),
         }
     }
 
     /// Return the fixed-index catalog backing. Entries whose `module_base` is zero are forgotten
     /// unload tombstones; callers that walk this slice must skip them.
     pub fn entries(&self) -> &[StaticTlsEntry] {
-        &self.entries[..self.len]
+        &self.entries
     }
 
-    pub const fn len(&self) -> usize {
-        self.len
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn entry_for_module(&self, module_base: u64) -> Option<&StaticTlsEntry> {
@@ -93,17 +86,14 @@ impl<const N: usize> StaticTlsCatalog<N> {
         Some(previous)
     }
 
-    /// Forget the current process catalog without copying its fixed-capacity backing array.
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.entries.clear();
     }
 
     /// Restore a previous catalog length. Callers use this to roll back a failed append before any
     /// callbacks observe the new TLS slot.
     pub fn truncate(&mut self, len: usize) {
-        if len <= self.len {
-            self.len = len;
-        }
+        self.entries.truncate(len);
     }
 
     pub fn add(
@@ -120,9 +110,7 @@ impl<const N: usize> StaticTlsCatalog<N> {
         if directory.address_of_index == 0 {
             return Err(StaticTlsError::MissingIndexAddress);
         }
-        if self.len == N || self.len > u32::MAX as usize {
-            return Err(StaticTlsError::CapacityExceeded);
-        }
+        let index = u32::try_from(self.entries.len()).map_err(|_| StaticTlsError::NoMemory)?;
         let raw_data_size = directory
             .end_address_of_raw_data
             .checked_sub(directory.start_address_of_raw_data)
@@ -134,8 +122,7 @@ impl<const N: usize> StaticTlsCatalog<N> {
             .checked_add(zero_fill_size)
             .ok_or(StaticTlsError::AllocationTooLarge)?;
 
-        let index = self.len as u32;
-        self.entries[self.len] = StaticTlsEntry {
+        let entry = StaticTlsEntry {
             module_base,
             raw_data_address: directory.start_address_of_raw_data,
             raw_data_size,
@@ -144,14 +131,10 @@ impl<const N: usize> StaticTlsCatalog<N> {
             address_of_callbacks: directory.address_of_callbacks,
             index,
         };
-        self.len += 1;
-        Ok(&self.entries[self.len - 1])
-    }
-}
-
-impl<const N: usize> Default for StaticTlsCatalog<N> {
-    fn default() -> Self {
-        Self::new()
+        if !try_push(&mut self.entries, entry) {
+            return Err(StaticTlsError::NoMemory);
+        }
+        Ok(&self.entries[index as usize])
     }
 }
 
@@ -171,7 +154,7 @@ mod tests {
 
     #[test]
     fn catalog_assigns_stable_dense_indices_and_sizes() {
-        let mut catalog = StaticTlsCatalog::<2>::new();
+        let mut catalog = StaticTlsCatalog::new();
         assert_eq!(
             catalog
                 .add(0x1000, directory(0x2000, 0x2010, 0x3000, 8))
@@ -194,7 +177,7 @@ mod tests {
 
     #[test]
     fn catalog_rejects_malformed_directories_without_mutation() {
-        let mut catalog = StaticTlsCatalog::<2>::new();
+        let mut catalog = StaticTlsCatalog::new();
         assert_eq!(
             catalog.add(0, directory(1, 2, 3, 0)),
             Err(StaticTlsError::InvalidModule)
@@ -211,19 +194,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_reports_capacity_before_publishing_an_entry() {
-        let mut catalog = StaticTlsCatalog::<1>::new();
-        catalog.add(1, directory(2, 3, 4, 0)).unwrap();
-        assert_eq!(
-            catalog.add(5, directory(6, 7, 8, 0)),
-            Err(StaticTlsError::CapacityExceeded)
-        );
-        assert_eq!(catalog.len(), 1);
-    }
-
-    #[test]
     fn catalog_can_be_rebuilt_in_place() {
-        let mut catalog = StaticTlsCatalog::<2>::new();
+        let mut catalog = StaticTlsCatalog::new();
         catalog.add(1, directory(2, 3, 4, 0)).unwrap();
         catalog.clear();
         assert!(catalog.is_empty());
@@ -232,7 +204,7 @@ mod tests {
 
     #[test]
     fn catalog_can_find_entries_and_rollback_append() {
-        let mut catalog = StaticTlsCatalog::<3>::new();
+        let mut catalog = StaticTlsCatalog::new();
         catalog
             .add(0x1000, directory(0x2000, 0x2008, 0x3000, 0))
             .unwrap();
@@ -250,7 +222,7 @@ mod tests {
 
     #[test]
     fn catalog_forgets_modules_without_reusing_or_renumbering_slots() {
-        let mut catalog = StaticTlsCatalog::<3>::new();
+        let mut catalog = StaticTlsCatalog::new();
         catalog
             .add(0x1000, directory(0x2000, 0x2008, 0x3000, 0))
             .unwrap();

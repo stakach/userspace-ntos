@@ -901,7 +901,17 @@ REQUIRED = {
     ("module-program", "status"): 0,
     ("module-program", "same"): 1,
     ("module-files", "removed"): 6,
-    ("PASS", "cases"): 63,
+    ("many-source", "status"): 0,
+    ("many-source-read", "status"): 0,
+    ("many-source-close", "status"): 0,
+    ("many-files", "made"): 520,
+    ("many-modules", "loaded"): 520,
+    ("many-modules", "listed"): 520,
+    ("many-modules", "found"): 520,
+    ("many-modules", "freed"): 520,
+    ("many-modules", "left"): 0,
+    ("many-files", "removed"): 520,
+    ("PASS", "cases"): 64,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
