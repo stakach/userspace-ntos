@@ -54,6 +54,7 @@ nt-resource-manager
 nt-root-bus
 nt-smbios
 nt-rtl-timer-wait
+nt-slot-table
 nt-rtl-work-item
 nt-setupapi
 nt-shim-cache

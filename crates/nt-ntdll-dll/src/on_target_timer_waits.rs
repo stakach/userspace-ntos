@@ -5,13 +5,14 @@
 //! group and for its own wake event; callbacks run on the worker threads of the pool.
 
 use super::*;
+use crate::process_lock::with_room;
 use core::sync::atomic::AtomicPtr;
 use nt_rtl_timer_wait::{
     registered_wait::{
         earlier, Cleanup, Dispatch, Outcome, RegisteredWaits, WaitResult, WaitSet, WaitSpec, Work,
     },
-    timer::{CallbackTicket, CompletionEvents, DispatchKind, Next, Refusal, TimerQueues, TimerSpec},
-    CompletionMode, DeletePlan, Full, SlotTable, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
+    timer::{CallbackTicket, CompletionEvents, DispatchKind, Next, TimerQueues, TimerSpec},
+    CompletionMode, DeletePlan, Refusal, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
 };
 use nt_rtl_work_item::{nt_success, WorkItemFlags};
 
@@ -147,24 +148,6 @@ pub(super) unsafe fn reset_for_new_process() {
     SCHEDULER.next.store(core::ptr::null_mut(), Ordering::Release);
 }
 
-/// Call `make` until its table has room, which is allocated without the lock.
-fn with_room<M, T, R>(
-    lock: &ProcessLock<M>,
-    table: fn(&mut M) -> &mut SlotTable<T>,
-    mut make: impl FnMut(&mut M) -> Result<R, Refusal>,
-) -> Result<R, u32> {
-    loop {
-        let full = match make(&mut lock.lock()) {
-            Ok(made) => return Ok(made),
-            Err(Refusal::Status(status)) => return Err(status),
-            Err(Refusal::Full(full)) => full,
-        };
-        let room = Full::allocate(full).ok_or(STATUS_NO_MEMORY)?;
-        let unused = table(&mut lock.lock()).add_room(room);
-        drop(unused);
-    }
-}
-
 pub(super) unsafe fn set_event(handle: u64) {
     if handle != 0 {
         let _ = unsafe { nt_ntdll::trap_stubs::nt_set_event(handle, 0) };
@@ -258,7 +241,7 @@ pub unsafe fn rtl_create_timer_queue(timer_queue: *mut u64) -> u32 {
     if !nt_success(status) {
         return status;
     }
-    let made = with_room(&TIMERS, TimerQueues::queue_table, |timers| {
+    let made = with_room(&TIMERS, TimerQueues::queue_table, STATUS_NO_MEMORY, |timers| {
         timers.create_queue().map_err(Refusal::Full)
     });
     match made {
@@ -287,7 +270,7 @@ pub unsafe fn rtl_create_timer(
         return status;
     }
     let queue = match timer_queue {
-        0 => with_room(&TIMERS, TimerQueues::queue_table, |timers| {
+        0 => with_room(&TIMERS, TimerQueues::queue_table, STATUS_NO_MEMORY, |timers| {
             timers.default_queue().map_err(Refusal::Full)
         }),
         queue => Ok(queue),
@@ -298,7 +281,7 @@ pub unsafe fn rtl_create_timer(
     let spec = TimerSpec { callback, context, due_ms, period_ms, flags };
     let now_ms = unsafe { now_ms() };
     let made = queue.and_then(|queue| {
-        with_room(&TIMERS, TimerQueues::timer_table, |timers| {
+        with_room(&TIMERS, TimerQueues::timer_table, STATUS_NO_MEMORY, |timers| {
             // The program must know the timer before its callback runs.
             timers.create_timer(queue, now_ms, spec)
                 .inspect(|(token, _)| unsafe { timer.write(*token) })
@@ -408,7 +391,7 @@ pub unsafe fn rtl_register_wait(
 }
 
 unsafe fn register_wait(new_wait: *mut u64, spec: WaitSpec) -> u32 {
-    let reserved = with_room(&WAITS, RegisteredWaits::table, |waits| {
+    let reserved = with_room(&WAITS, RegisteredWaits::table, STATUS_NO_MEMORY, |waits| {
         waits.reserve(spec).map_err(Refusal::Full)
     });
     let (wait, group) = match reserved {

@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 nt-rtl-work-item.workspace = true
+nt-slot-table.workspace = true
 
 [lib]
 path = "src/lib.rs"

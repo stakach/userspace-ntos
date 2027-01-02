@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::process_lock::ProcessLock;
-use nt_ntdll::etw::{Guid, ProviderRegistry};
+use nt_ntdll::etw::{Guid, Provider, ProviderRegistry};
 use nt_ntdll::etw_classic::{
     self as classic, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
     ERROR_SUCCESS, INVALID_TRACE_HANDLE,
@@ -332,7 +332,14 @@ pub extern "system" fn etw_enable_trace(
 
 // ---- Notifications -----------------------------------------------------------------------------
 
-static NOTIFICATIONS: ProcessLock<ProviderRegistry<16>> = ProcessLock::new(ProviderRegistry::new());
+static NOTIFICATIONS: ProcessLock<ProviderRegistry> = ProcessLock::new(ProviderRegistry::new());
+
+/// # Safety
+/// The process has one thread, and nothing of ntdll has run in it yet.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn reset_for_new_process() {
+    unsafe { NOTIFICATIONS.reset(ProviderRegistry::new()) };
+}
 
 /// `EtwNotificationRegister(LPCGUID, ULONG Type, PETW_NOTIFICATION_CALLBACK, PVOID, PREGHANDLE)`:
 /// a real registration; no notification is ever delivered because nothing sends one.
@@ -348,7 +355,8 @@ pub unsafe extern "system" fn etw_notification_register(
         return ERROR_INVALID_PARAMETER;
     }
     let guid = unsafe { core::ptr::read_unaligned(guid) };
-    match NOTIFICATIONS.lock().register(guid, callback as usize, context as usize) {
+    let provider = Provider { guid, callback: callback as usize, context: context as usize };
+    match crate::exports::etw_register_in(&NOTIFICATIONS, provider) {
         Ok(handle) => {
             unsafe { core::ptr::write_unaligned(registration, handle) };
             ERROR_SUCCESS
