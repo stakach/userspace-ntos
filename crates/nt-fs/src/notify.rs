@@ -13,6 +13,8 @@ use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use nt_nls::case_fold::fold_char;
+
 use nt_fsrtl::notify::ChangeRecords;
 
 use crate::{
@@ -454,13 +456,14 @@ fn relative_name<'a>(directory: &str, full_path: &'a str, watch_tree: bool) -> O
     let suffix = if directory == "\\" {
         full_path.strip_prefix('\\')?
     } else {
-        if !full_path
-            .get(..directory.len())?
-            .eq_ignore_ascii_case(directory)
-        {
-            return None;
+        // The two spellings of a letter can have different lengths.
+        let mut rest = full_path.chars();
+        for expected in directory.chars() {
+            if fold_char(rest.next()?) != fold_char(expected) {
+                return None;
+            }
         }
-        full_path[directory.len()..].strip_prefix('\\')?
+        rest.as_str().strip_prefix('\\')?
     };
     if suffix.is_empty() || (!watch_tree && suffix.contains('\\')) {
         None

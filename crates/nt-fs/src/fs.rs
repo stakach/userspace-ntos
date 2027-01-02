@@ -10,13 +10,14 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nt_config_store::codec::{crc32c, crc32c_combine, Crc32c};
+use nt_nls::case_fold::{eq_folded, fold_char};
 
 use crate::directory::{
     query_directory_by_index, DirectoryEntry, DirectoryQueryResult, DirectoryQueryState,
     MAX_SHORT_NAME,
 };
 use crate::fat_directory::FileShortName;
-use crate::path::{normalize_separators, MountManager, MEMFS_VOLUME};
+use crate::path::{normalize_separators, CreateName, MountManager, MEMFS_VOLUME};
 use crate::snapshot_store::{
     SnapshotBlockDevice, SnapshotBlockStore, SnapshotBlockStoreError, SnapshotPayloadReader,
     SnapshotPayloadSink, StoredSnapshotMetadata, WalSnapshotManifest,
@@ -576,6 +577,22 @@ struct MemFsDirEntry {
     node_id: u64,
 }
 
+impl MemFsDirEntry {
+    /// Whether a folded path component names this entry. Only the system's own paths come here
+    /// with unfolded letters, and those are ASCII unless a caller's text was used as it was.
+    fn has_name(&self, name: &[u8]) -> bool {
+        let same = |folded: &str| {
+            if name.is_ascii() {
+                folded.as_bytes().eq_ignore_ascii_case(name)
+            } else {
+                core::str::from_utf8(name).is_ok_and(|name| eq_folded(folded, name))
+            }
+        };
+        same(&self.folded_name)
+            || (!self.folded_short_name.is_empty() && same(&self.folded_short_name))
+    }
+}
+
 /// All namespace checks and allocations for one rename, while the volume is unchanged.
 struct PreparedRename {
     source: u64,
@@ -617,8 +634,19 @@ pub struct MemFs {
     directory_moved: u64,
 }
 
-fn fold(s: &str) -> String {
-    s.to_ascii_lowercase()
+fn fold(name: &str) -> String {
+    name.chars().map(fold_char).collect()
+}
+
+/// The folded spelling can be longer than the name itself.
+fn try_fold(name: &str) -> Result<String, u32> {
+    let folded = name.chars().map(fold_char);
+    let mut result = String::new();
+    result
+        .try_reserve_exact(folded.clone().map(char::len_utf8).sum())
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    result.extend(folded);
+    Ok(result)
 }
 
 impl Default for MemFs {
@@ -2205,14 +2233,7 @@ impl MemFs {
         self.node(dir)?
             .children
             .iter()
-            .find(|entry| {
-                entry.folded_name.as_bytes().eq_ignore_ascii_case(name)
-                    || (!entry.folded_short_name.is_empty()
-                        && entry
-                            .folded_short_name
-                            .as_bytes()
-                            .eq_ignore_ascii_case(name))
-            })
+            .find(|entry| entry.has_name(name))
             .map(|entry| entry.node_id)
     }
 
@@ -2243,11 +2264,7 @@ impl MemFs {
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         self.next_entry_id.checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        let mut folded_name = String::new();
-        folded_name.try_reserve_exact(name.len())
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        folded_name.push_str(name);
-        folded_name.make_ascii_lowercase();
+        let folded_name = try_fold(name)?;
         let mut created_name = String::new();
         created_name.try_reserve_exact(name.len())
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
@@ -2519,9 +2536,8 @@ impl MemFs {
             folded.try_reserve_exact(MAX_SHORT_NAME * 4)
                 .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
             for unit in core::char::decode_utf16(name.units().iter().copied()) {
-                folded.push(unit.map_err(|_| STATUS_INVALID_PARAMETER)?);
+                folded.push(fold_char(unit.map_err(|_| STATUS_INVALID_PARAMETER)?));
             }
-            folded.make_ascii_lowercase();
             Ok::<_, u32>((name, folded))
         }).transpose()?;
         let effective_short_name = moved_short_name.as_ref()
@@ -2551,11 +2567,7 @@ impl MemFs {
                 }
             }
         }
-        let mut folded_name = String::new();
-        folded_name.try_reserve_exact(leaf.len())
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        folded_name.push_str(leaf);
-        folded_name.make_ascii_lowercase();
+        let folded_name = try_fold(leaf)?;
         let mut created_name = String::new();
         created_name.try_reserve_exact(leaf.len())
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
@@ -2912,14 +2924,7 @@ impl MemFs {
         let mut cur = start;
         let mut entry_id = 0;
         for comp in path.split(|byte| *byte == b'\\').filter(|c| !c.is_empty()) {
-            let entry = self.node(cur)?.children.iter().find(|entry| {
-                entry.folded_name.as_bytes().eq_ignore_ascii_case(comp)
-                    || (!entry.folded_short_name.is_empty()
-                        && entry
-                            .folded_short_name
-                            .as_bytes()
-                            .eq_ignore_ascii_case(comp))
-            })?;
+            let entry = self.node(cur)?.children.iter().find(|entry| entry.has_name(comp))?;
             cur = entry.node_id;
             entry_id = entry.id;
         }
@@ -5361,7 +5366,7 @@ impl FileSystem {
         let Some(rel) = self.to_relative(&normalize_separators(path)) else {
             return fail(STATUS_OBJECT_PATH_NOT_FOUND);
         };
-        if !rel.eq_ignore_ascii_case(&token.relative_path) {
+        if !eq_folded(&rel, &token.relative_path) {
             return fail(STATUS_INVALID_PARAMETER);
         }
         let result = self.zw_create_file_with_reservation(
@@ -5421,15 +5426,17 @@ impl FileSystem {
     ///
     /// This is the same create/open semantics as [`Self::zw_create_file`], but avoids allocating an
     /// NT path string and folded lookup strings on hot in-kernel writable-overlay paths.
-    pub fn zw_create_file_relative(
+    pub fn zw_create_file_relative<'a>(
         &mut self,
-        relative: &[u8],
+        name: impl Into<CreateName<'a>>,
         desired_access: u32,
         file_attributes: u32,
         share_access: u32,
         disposition: u32,
         options: u32,
     ) -> CreateResult {
+        let name = name.into();
+        let relative = name.path;
         let fail = |status| CreateResult {
             status,
             handle: INVALID_HANDLE,
@@ -5454,7 +5461,7 @@ impl FileSystem {
         }
         self.create_and_publish(options, share, None, |volume, allocator| {
             volume.prepare_create_folded(
-                0, relative, disposition, options, file_attributes, allocator,
+                0, name, disposition, options, file_attributes, allocator,
             )
         })
     }
@@ -5532,9 +5539,9 @@ impl FileSystem {
     /// has already proved `parent_path` against the immutable installed source and owns `bytes`.
     /// No backing-device I/O occurs here. A failed final CREATE removes only entries this call
     /// created; a pre-existing writable entry and its handles remain untouched.
-    pub fn create_prepared_overlay_relative(
+    pub fn create_prepared_overlay_relative<'a>(
         &mut self,
-        relative: &[u8],
+        name: impl Into<CreateName<'a>>,
         parent_path: Option<&[u8]>,
         import: Option<(FileMetadata, Vec<u8>)>,
         desired_access: u32,
@@ -5543,6 +5550,8 @@ impl FileSystem {
         disposition: u32,
         options: u32,
     ) -> CreateResult {
+        let name = name.into();
+        let relative = name.path;
         let first_entry = self.volume.next_entry_id;
         let first_file = self.volume.next_file_id;
         let first_node_len = self.volume.nodes.len();
@@ -5576,7 +5585,7 @@ impl FileSystem {
                     return fail(status);
                 }
             }
-            self.zw_create_file_relative(relative, desired_access, file_attributes,
+            self.zw_create_file_relative(name, desired_access, file_attributes,
                 share_access, disposition, options)
         })();
         if result.status == STATUS_SUCCESS {
@@ -5593,16 +5602,18 @@ impl FileSystem {
 
     /// Create or open a folded path beneath an existing directory FILE_OBJECT. The directory's
     /// node identity, rather than a reconstructed absolute string, is the parse root.
-    pub fn zw_create_file_relative_to_directory(
+    pub fn zw_create_file_relative_to_directory<'a>(
         &mut self,
         root_directory: u64,
-        relative: &[u8],
+        name: impl Into<CreateName<'a>>,
         desired_access: u32,
         file_attributes: u32,
         share_access: u32,
         disposition: u32,
         options: u32,
     ) -> CreateResult {
+        let name = name.into();
+        let relative = name.path;
         let fail = |status| CreateResult {
             status,
             handle: INVALID_HANDLE,
@@ -5639,7 +5650,7 @@ impl FileSystem {
         }
         self.create_and_publish(options, share, None, |volume, allocator| {
             volume.prepare_create_folded(
-                root_node, relative, disposition, options, file_attributes, allocator,
+                root_node, name, disposition, options, file_attributes, allocator,
             )
         })
     }
@@ -5953,7 +5964,7 @@ impl FileSystem {
         let Some(rel) = self.to_relative(&normalize_separators(path)) else {
             return Err((STATUS_OBJECT_PATH_NOT_FOUND, token));
         };
-        if !rel.eq_ignore_ascii_case(&token.relative_path) {
+        if !eq_folded(&rel, &token.relative_path) {
             return Err((STATUS_INVALID_PARAMETER, token));
         }
         let Some(node_id) = self.volume.lookup(&rel) else {
