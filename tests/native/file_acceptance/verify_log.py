@@ -920,7 +920,17 @@ REQUIRED = {
     ("kind-files", "removed"): 8,
     ("kind-directory-open", "status"): 0,
     ("kind-directory", "status"): 0xc0000020,
-    ("PASS", "cases"): 65,
+    ("many-source", "status"): 0,
+    ("many-source-read", "status"): 0,
+    ("many-source-close", "status"): 0,
+    ("many-files", "made"): 100,
+    ("many-modules", "loaded"): 100,
+    ("many-modules", "listed"): 100,
+    ("many-modules", "found"): 100,
+    ("many-modules", "freed"): 100,
+    ("many-modules", "left"): 0,
+    ("many-files", "removed"): 100,
+    ("PASS", "cases"): 66,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):

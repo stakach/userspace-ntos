@@ -35,6 +35,7 @@ pub mod file_map_failure;
 pub mod file_name_redirection;
 pub mod host;
 pub mod image_entry;
+pub mod image_ranges;
 pub mod ifeo;
 pub mod init;
 pub mod lifecycle;
@@ -50,6 +51,15 @@ pub mod shim_engine;
 pub mod snap_timing;
 pub mod thread;
 pub mod tls;
+
+/// Append `value`. False without memory.
+fn try_push<T>(list: &mut alloc::vec::Vec<T>, value: T) -> bool {
+    let room = list.try_reserve(1).is_ok();
+    if room {
+        list.push(value);
+    }
+    room
+}
 
 #[cfg(test)]
 mod tests;
