@@ -30,7 +30,7 @@ pub(crate) mod mounted_create_lookup;
 use mounted_create_lookup::{CreateLookupFound, CreateLookupQueue, ResolvedCreate};
 #[path = "mounted_directory_lookup.rs"]
 pub(crate) mod mounted_directory_lookup;
-use mounted_directory_lookup::DirectoryLookupQueue;
+use mounted_directory_lookup::{DirectoryLookupQueue, ResolvedDirectory};
 
 const RESIDENT_BUSY: NtStatus = NtStatus(0x8000_0011u32 as i32);
 
@@ -66,6 +66,8 @@ pub(crate) struct CapturedCreate {
     parameters: nt_io_manager::CreateParameters,
     /// `SL_OPEN_TARGET_DIRECTORY`: open the directory that holds `relative`'s final component.
     target_directory: bool,
+    /// How many entries the installed directory of this name has, once it was read.
+    installed_children: Option<u32>,
 }
 
 /// A request that needs the installed entry of a name before it can be decided.
@@ -86,13 +88,18 @@ impl LookupOwner {
 
 pub(crate) type MountedCreateQueue = Rc<RefCell<CreateLookupQueue<LookupOwner>>>;
 
-#[derive(Clone, Copy)]
+/// What an open in the writable layer takes from the installed one.
+#[derive(Clone, Copy, Default)]
 struct OverlayCreateSpec {
     installed: Option<FatOpenMetadata>,
     copy_action: Option<nt_fs::InstalledFileOpenAction>,
     materialize_parent: bool,
     is_directory: bool,
     target: Option<TargetDirectory>,
+    /// The installed directory that the opened one hides, if the open may delete it.
+    hidden_directory: Option<nt_fs::InstalledDirectory>,
+    /// Make the writable directory for an installed one that so far has none.
+    materialize_directory: bool,
 }
 
 enum CreateDecision {
@@ -118,7 +125,14 @@ pub(crate) struct CapturedDirectory {
     output: Vec<u8>,
 }
 
-pub(crate) type MountedDirectoryQueue = Rc<RefCell<DirectoryLookupQueue<CapturedDirectory>>>;
+/// A request that needs all entries of an installed directory.
+pub(crate) enum DirectoryOwner {
+    Query(CapturedDirectory),
+    /// A CREATE that may delete the directory needs to know how many entries it has.
+    Create(ResolvedCreate<CapturedCreate>),
+}
+
+pub(crate) type MountedDirectoryQueue = Rc<RefCell<DirectoryLookupQueue<DirectoryOwner>>>;
 
 struct CompletedDirectory {
     owner: CapturedDirectory,
@@ -215,14 +229,33 @@ pub(crate) struct MountedVolumeBackend {
     information_refusals: InformationRefusals,
 }
 
-/// The opened writable file hides the installed file that was found under the same name.
-fn note_hidden_file(overlay_file: u64, is_directory: bool, installed: Option<FatOpenMetadata>) {
-    if let Some(installed) = installed.filter(|_| !is_directory) {
-        let noted = unsafe {
+/// Whether the CREATE may delete this installed directory, so that it has to know whether the
+/// directory is empty. The root directory cannot be deleted.
+fn needs_installed_children(
+    source: &FatOpenMetadata,
+    relative: &[u8],
+    parameters: &nt_io_manager::CreateParameters,
+) -> bool {
+    source.metadata.is_directory && !relative.is_empty()
+        && nt_fs::directory_open_may_delete(
+            parameters.desired_access.bits(), parameters.create_options.bits(),
+        )
+}
+
+/// The opened writable entry hides the installed one that was found under the same name.
+fn note_hidden_entry(overlay_file: u64, spec: &OverlayCreateSpec) {
+    let noted = match (spec.hidden_directory, spec.installed) {
+        (Some(hidden), Some(installed)) => unsafe {
+            crate::writable_fs::note_installed_directory(
+                overlay_file, hidden, spec.materialize_directory.then_some(&installed.metadata),
+            )
+        },
+        (None, Some(installed)) if !spec.is_directory => unsafe {
             crate::writable_fs::note_installed_entry(overlay_file, installed.metadata.file_id)
-        };
-        assert_eq!(noted, nt_fs::STATUS_SUCCESS, "the File was opened just now");
-    }
+        },
+        _ => return,
+    };
+    assert_eq!(noted, nt_fs::STATUS_SUCCESS, "the File was opened just now");
 }
 
 impl MountedVolumeBackend {
@@ -427,7 +460,7 @@ impl MountedVolumeBackend {
             owned_relative.extend_from_slice(relative);
             let owner = CapturedCreate { irp: irp.irp_id, file: file_id,
                 name: owned_name, relative: owned_relative, parameters: *parameters,
-                target_directory };
+                target_directory, installed_children: None };
             let owner = LookupOwner::Create(owner);
             if volume_owned && route_kind == nt_fs::BlockSourceKind::Boot {
                 self.pending_creates.borrow_mut().capture_deferred_boot(
@@ -462,7 +495,7 @@ impl MountedVolumeBackend {
             self.create_target_directory(file_id.raw(), units, relative, installed_parent,
                 installed, parameters, false)?
         } else {
-            self.create_decided(file_id.raw(), units, relative, installed, parameters, false)?
+            self.create_decided(file_id.raw(), units, relative, installed, None, parameters, false)?
         };
         match decision {
             CreateDecision::Dispatch(outcome) => Ok(outcome),
@@ -524,6 +557,7 @@ impl MountedVolumeBackend {
         units: &[u16],
         relative: &[u8],
         installed: Option<FatOpenMetadata>,
+        installed_children: Option<u32>,
         parameters: &nt_io_manager::CreateParameters,
         resident_only: bool,
     ) -> Result<CreateDecision, NtStatus> {
@@ -546,6 +580,7 @@ impl MountedVolumeBackend {
                 units,
                 relative,
                 installed,
+                installed_children,
                 overlay,
                 parameters,
                 resident_only,
@@ -610,10 +645,12 @@ impl MountedVolumeBackend {
                 file_id,
                 units,
                 relative,
-                installed,
-                Some(action),
-                true,
-                false,
+                OverlayCreateSpec {
+                    installed,
+                    copy_action: Some(action),
+                    materialize_parent: true,
+                    ..OverlayCreateSpec::default()
+                },
                 parameters,
                 resident_only,
             ),
@@ -622,10 +659,11 @@ impl MountedVolumeBackend {
                 file_id,
                 units,
                 relative,
-                installed,
-                None,
-                matches!(decision, nt_fs::LayeredFileOpenDecision::CreateOverlay),
-                false,
+                OverlayCreateSpec {
+                    installed,
+                    materialize_parent: decision == nt_fs::LayeredFileOpenDecision::CreateOverlay,
+                    ..OverlayCreateSpec::default()
+                },
                 parameters,
                 resident_only,
             ),
@@ -739,6 +777,12 @@ impl MountedVolumeBackend {
             }
         };
         let owner = &resolved.payload;
+        if let Some(source) = installed.filter(|source| {
+            !deferred_boot && !owner.target_directory && owner.installed_children.is_none()
+                && needs_installed_children(source, &owner.relative, &owner.parameters)
+        }) {
+            return self.count_installed_children(resolved, source.first_cluster);
+        }
         let outcome = if owner.target_directory {
             let installed_parent = if deferred_boot {
                 self.boot_installed_parent(&owner.relative)
@@ -746,6 +790,8 @@ impl MountedVolumeBackend {
                 Ok(resolved.final_container().map(|container| match container {
                     nt_fs::FatPathContainer::Start => crate::fs_loader::fat_root_metadata(&self.fs),
                     nt_fs::FatPathContainer::Directory(record) => FatOpenMetadata::from_record(record),
+                }).filter(|parent| {
+                    !crate::writable_fs::installed_entry_removed(parent.metadata.file_id)
                 }))
             };
             installed_parent.and_then(|installed_parent| self.create_target_directory(
@@ -753,7 +799,7 @@ impl MountedVolumeBackend {
                 &owner.parameters, !deferred_boot))
         } else {
             self.create_decided(owner.file.raw(), &owner.name, &owner.relative,
-                installed, &owner.parameters, !deferred_boot)
+                installed, owner.installed_children, &owner.parameters, !deferred_boot)
         };
         if let Ok(CreateDecision::Prepare(spec)) = &outcome {
                 let mut spec = *spec;
@@ -915,7 +961,7 @@ impl MountedVolumeBackend {
         };
         match terminal {
             Ok((overlay_file, information)) => {
-                note_hidden_file(overlay_file, captured.spec.is_directory, captured.spec.installed);
+                note_hidden_entry(overlay_file, &captured.spec);
                 let information = captured.spec.target
                     .map_or(information, |target| u64::from(target.information));
                 self.opens.finish(context, file,
@@ -974,9 +1020,12 @@ impl MountedVolumeBackend {
         }
         let parent = relative.iter().rposition(|byte| *byte == b'\\')
             .filter(|_| spec.materialize_parent).map(|end| &relative[..end]);
-        if parent.is_some() && inputs.parent.is_none() {
+        if parent.is_some() && inputs.parent.is_none_or(|parent| {
+            crate::writable_fs::installed_entry_removed(parent.entry.file_id)
+        }) {
             return Err(NtStatus::OBJECT_PATH_NOT_FOUND);
         }
+        let parent = if spec.materialize_directory { Some(relative) } else { parent };
         let import = match (spec.installed, copy) {
             (Some(source), nt_fs::OverlayCopyPlan::Contents { .. }) =>
                 Some((source.metadata, inputs.contents)),
@@ -1000,11 +1049,85 @@ impl MountedVolumeBackend {
         Ok((opened.expect("successful prepared CREATE owns File"), information))
     }
 
+    /// Read how many entries the installed directory has, then go on with the CREATE.
+    fn count_installed_children(
+        &mut self,
+        resolved: ResolvedCreate<CapturedCreate>,
+        first_cluster: u32,
+    ) -> usize {
+        let Ok(lookup) = nt_fs::FatDirectoryLookup::new(self.geometry(), first_cluster) else {
+            self.complete_failed_create(resolved.payload, NtStatus::INSUFFICIENT_RESOURCES);
+            return 1;
+        };
+        let (irp, mount) = (resolved.irp, resolved.mount);
+        let captured = self.pending_directories.borrow_mut()
+            .capture(irp, mount, DirectoryOwner::Create(resolved), lookup);
+        match captured {
+            Ok(()) => crate::service_sec_image::request_mounted_native_timer_rearm(),
+            Err((_, DirectoryOwner::Create(resolved))) => {
+                self.complete_failed_create(resolved.payload, NtStatus::INSUFFICIENT_RESOURCES);
+            }
+            Err((_, DirectoryOwner::Query(_))) => unreachable!("a CREATE was captured"),
+        }
+        1
+    }
+
+    /// [`Self::count_installed_children`] on the boot route, which reads inline.
+    fn boot_installed_children(&self, first_cluster: u32) -> Result<u32, NtStatus> {
+        let mut children = 0;
+        let end = unsafe {
+            fat_visit_directory_checked(&self.fs, first_cluster, |entry, _| {
+                children += u32::from(!entry.is_dot());
+                true
+            })
+        }
+        .map_err(status)?;
+        if end != nt_fs::FatDirectoryWalkEnd::Complete {
+            return Err(status(nt_fs::STATUS_DATA_ERROR));
+        }
+        Ok(children)
+    }
+
     fn service_resolved_directory(&mut self) -> usize {
-        let Some(mut resolved) = self.pending_directories.borrow_mut().take_resolved() else { return 0; };
+        let Some(resolved) = self.pending_directories.borrow_mut().take_resolved() else { return 0; };
+        if matches!(resolved.payload, DirectoryOwner::Create(_)) {
+            return self.service_counted_create(resolved);
+        }
+        self.service_resolved_query(resolved.map(|owner| match owner {
+            DirectoryOwner::Query(query) => query,
+            DirectoryOwner::Create(_) => unreachable!("matched a query"),
+        }))
+    }
+
+    /// The entries of the installed directory that a CREATE may delete are read.
+    fn service_counted_create(&mut self, resolved: ResolvedDirectory<DirectoryOwner>) -> usize {
+        if self.create_completions.try_reserve(1).is_err() {
+            self.restore_directory(resolved);
+            return 0;
+        }
+        let DirectoryOwner::Create(mut create) = resolved.payload else {
+            unreachable!("the caller selected a CREATE");
+        };
+        match resolved.result {
+            Ok(entries) => {
+                let children = entries.iter().filter(|entry| !entry.is_dot()).count();
+                create.payload.installed_children = Some(children as u32);
+                self.service_resolved_create(create);
+            }
+            Err(error) => self.complete_failed_create(create.payload, error.status()),
+        }
+        1
+    }
+
+    /// Put a directory request back. Its owner, identity and entries are unchanged.
+    fn restore_directory(&self, resolved: ResolvedDirectory<DirectoryOwner>) {
+        self.pending_directories.borrow_mut().restore_resolved(resolved)
+            .expect("removed directory lookup retains queue capacity");
+    }
+
+    fn service_resolved_query(&mut self, mut resolved: ResolvedDirectory<CapturedDirectory>) -> usize {
         if self.directory_completions.try_reserve(1).is_err() {
-            self.pending_directories.borrow_mut().restore_resolved(resolved)
-                .expect("removed directory lookup retains queue capacity");
+            self.restore_directory(resolved.map(DirectoryOwner::Query));
             return 0;
         }
         let outcome = match &mut resolved.result {
@@ -1038,8 +1161,7 @@ impl MountedVolumeBackend {
             }
         };
         if matches!(outcome, Err(RESIDENT_BUSY)) {
-            self.pending_directories.borrow_mut().restore_resolved(resolved)
-                .expect("removed directory lookup retains queue capacity");
+            self.restore_directory(resolved.map(DirectoryOwner::Query));
             return 0;
         }
         let (status, information) = match outcome {
@@ -1060,6 +1182,7 @@ impl MountedVolumeBackend {
         units: &[u16],
         relative: &[u8],
         installed: Option<FatOpenMetadata>,
+        installed_children: Option<u32>,
         overlay: Option<nt_fs::FileMetadata>,
         parameters: &nt_io_manager::CreateParameters,
         resident_only: bool,
@@ -1074,14 +1197,40 @@ impl MountedVolumeBackend {
             options,
             relative.is_empty(),
         ).map_err(status)?;
+        let hidden_directory = match installed.filter(|source| {
+            needs_installed_children(source, relative, parameters)
+        }) {
+            Some(source) => Some(nt_fs::InstalledDirectory {
+                id: source.metadata.file_id,
+                first_cluster: source.first_cluster,
+                children: match installed_children {
+                    Some(children) => children,
+                    None if !resident_only => self.boot_installed_children(source.first_cluster)?,
+                    None => unreachable!("a retained CREATE reads the directory first"),
+                },
+            }),
+            None => None,
+        };
         match decision {
+            // A directory that may be deleted needs its entry in the writable layer, like a file.
+            nt_fs::LayeredDirectoryOpenDecision::Installed if hidden_directory.is_some() => {
+                let source = installed.expect("directory policy selected installed backing");
+                self.directories
+                    .check_share(relative, source.metadata, access, share)
+                    .map_err(status)?;
+                self.create_overlay(
+                    file_id, units, relative,
+                    OverlayCreateSpec {
+                        installed, is_directory: true, hidden_directory,
+                        materialize_directory: true, ..OverlayCreateSpec::default()
+                    },
+                    parameters, resident_only,
+                )
+            }
             nt_fs::LayeredDirectoryOpenDecision::Installed => {
                 let source = installed.expect("directory policy selected installed backing");
                 // Directory ADD_FILE/ADD_SUBDIRECTORY grants apply to layered children, not writes
-                // to immutable FAT bytes. Deleting a lower entry still requires whiteout support.
-                if options & nt_fs::FILE_DELETE_ON_CLOSE != 0 {
-                    return Err(NtStatus::NOT_SUPPORTED);
-                }
+                // to immutable FAT bytes.
                 self.create_installed_directory(
                     file_id, units, relative, source, access, share, options,
                 ).map(CreateDecision::Dispatch)
@@ -1093,11 +1242,20 @@ impl MountedVolumeBackend {
                         .map_err(status)?;
                 }
                 self.create_overlay(
-                    file_id, units, relative, installed, None, false, true, parameters, resident_only,
+                    file_id, units, relative,
+                    OverlayCreateSpec {
+                        installed, is_directory: true, hidden_directory,
+                        ..OverlayCreateSpec::default()
+                    },
+                    parameters, resident_only,
                 )
             }
             nt_fs::LayeredDirectoryOpenDecision::CreateOverlay => self.create_overlay(
-                file_id, units, relative, None, None, true, true, parameters, resident_only,
+                file_id, units, relative,
+                OverlayCreateSpec {
+                    materialize_parent: true, is_directory: true, ..OverlayCreateSpec::default()
+                },
+                parameters, resident_only,
             ),
         }
     }
@@ -1243,19 +1401,16 @@ impl MountedVolumeBackend {
         file_id: u64,
         units: &[u16],
         relative: &[u8],
-        installed: Option<FatOpenMetadata>,
-        copy_action: Option<nt_fs::InstalledFileOpenAction>,
-        materialize_parent: bool,
-        is_directory: bool,
+        spec: OverlayCreateSpec,
         parameters: &nt_io_manager::CreateParameters,
         resident_only: bool,
     ) -> Result<CreateDecision, NtStatus> {
         // Native CREATE owns its immutable inputs in OverlayPreparations. This backend turn
         // must not enter lower FAT or snapshot I/O while the I/O Manager is borrowed.
         if resident_only {
-            return Ok(CreateDecision::Prepare(OverlayCreateSpec { installed, copy_action,
-                materialize_parent, is_directory, target: None }));
+            return Ok(CreateDecision::Prepare(spec));
         }
+        let OverlayCreateSpec { installed, copy_action, materialize_parent, is_directory, .. } = spec;
         let context = self.reserve_open_context(file_id, units)?;
         let access = parameters.desired_access.bits();
         let share = parameters.share_access.bits();
@@ -1285,6 +1440,10 @@ impl MountedVolumeBackend {
                     unsafe { crate::writable_fs::ensure_installed_directory_relative(parent) }
                         .map_err(status)?;
                 }
+            }
+            if spec.materialize_directory {
+                unsafe { crate::writable_fs::ensure_installed_directory_relative(relative) }
+                    .map_err(status)?;
             }
             if let (Some(source), Some(action)) = (installed, copy_action) {
                 let mode = match action {
@@ -1323,7 +1482,7 @@ impl MountedVolumeBackend {
         })();
         let (overlay_file, information) = match result {
             Ok(result) => {
-                note_hidden_file(result.0, is_directory, installed);
+                note_hidden_entry(result.0, &spec);
                 result
             }
             Err(error) => {

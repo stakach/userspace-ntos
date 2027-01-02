@@ -80,6 +80,11 @@ impl Default for DirectoryEntry {
 }
 
 impl DirectoryEntry {
+    /// The entry for the directory itself or for its parent.
+    pub fn is_dot(&self) -> bool {
+        matches!(self.name(), [46] | [46, 46])
+    }
+
     pub fn set_name(&mut self, name: &[u16]) -> bool {
         if name.len() > self.name.len() {
             return false;

@@ -3,8 +3,7 @@
 //!
 //! The writable filesystem owns every mutation and validates each class for its own Files. This
 //! module only decides what the layering adds: a File the installed image backs cannot change.
-//! Deleting a writable file also removes the installed one it hides; a directory the installed
-//! image also holds cannot be deleted yet, because its installed children would have to be counted.
+//! Deleting a writable entry also removes the installed one it hides.
 
 use crate::{
     BasicInformationChange, FILE_ALLOCATION_INFORMATION, FILE_BASIC_INFORMATION,
@@ -69,10 +68,8 @@ pub fn layered_set_information_decision(
         (FILE_DISPOSITION_INFORMATION, backing) => {
             let delete = payload[0] != 0;
             match (delete, backing) {
+                // An open that may delete is made in the writable layer.
                 (true, Installed) => Err(STATUS_NOT_SUPPORTED),
-                (true, _) if request.is_directory && request.shadows_installed => {
-                    Err(STATUS_NOT_SUPPORTED)
-                }
                 // An installed File is never delete-pending.
                 (false, Installed) => Ok(Action::Unchanged),
                 _ => Ok(Action::Writable),
@@ -213,33 +210,24 @@ mod tests {
     }
 
     #[test]
-    fn the_writable_copy_of_an_installed_file_can_be_deleted() {
-        assert_eq!(
-            layered_set_information_decision(
-                LayeredSetInformation {
-                    shadows_installed: true,
-                    ..request(FILE_DISPOSITION_INFORMATION, Writable)
-                },
-                &[1],
-            ),
-            Ok(Action::Writable)
-        );
+    fn a_writable_entry_that_hides_an_installed_one_can_be_deleted() {
+        for is_directory in [false, true] {
+            assert_eq!(
+                layered_set_information_decision(
+                    LayeredSetInformation {
+                        is_directory,
+                        shadows_installed: true,
+                        ..request(FILE_DISPOSITION_INFORMATION, Writable)
+                    },
+                    &[1],
+                ),
+                Ok(Action::Writable)
+            );
+        }
     }
 
     #[test]
     fn deleting_what_the_installed_image_backs_is_refused_not_faked() {
-        // A directory materialised over an installed one, whose children may still show.
-        assert_eq!(
-            layered_set_information_decision(
-                LayeredSetInformation {
-                    is_directory: true,
-                    shadows_installed: true,
-                    ..request(FILE_DISPOSITION_INFORMATION, Writable)
-                },
-                &[1],
-            ),
-            Err(STATUS_NOT_SUPPORTED)
-        );
         assert_eq!(
             layered_set_information_decision(request(FILE_DISPOSITION_INFORMATION, Installed), &[1]),
             Err(STATUS_NOT_SUPPORTED)

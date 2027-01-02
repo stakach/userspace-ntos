@@ -128,6 +128,87 @@ fn a_refused_rename_and_a_change_of_case_remove_nothing() {
     assert!(fs.installed_entry_removed(INSTALLED));
 }
 
+/// An installed directory with the two installed files `INSTALLED` and `OTHER`.
+const DIRECTORY: InstalledDirectory = InstalledDirectory { id: (2 << 32) | 64, first_cluster: 7, children: 2 };
+
+fn open_directory(fs: &mut FileSystem, options: u32) -> u64 {
+    assert!(fs.provision_directory(r"\??\C:\Fonts"));
+    let opened = fs.zw_create_file(r"\??\C:\Fonts", DELETE | SYNCHRONIZE, 0, 7, FILE_OPEN,
+        FILE_DIRECTORY_FILE | options);
+    assert_eq!(opened.status, STATUS_SUCCESS);
+    assert_eq!(fs.note_installed_directory(opened.handle, DIRECTORY, None), STATUS_SUCCESS);
+    opened.handle
+}
+
+fn delete_child(fs: &mut FileSystem, name: &str, installed: u64) {
+    assert!(fs.provision_file(name, b"copy"));
+    let file = open(fs, name, FILE_DELETE_ON_CLOSE);
+    assert_eq!(fs.note_installed_entry(file, installed), STATUS_SUCCESS);
+    assert_eq!(fs.zw_close(file), STATUS_SUCCESS);
+}
+
+#[test]
+fn a_directory_is_empty_once_all_its_installed_children_are_removed() {
+    let mut fs = volume();
+    let directory = open_directory(&mut fs, 0);
+    let delete = |fs: &mut FileSystem| {
+        fs.zw_set_information_file(directory, FILE_DISPOSITION_INFORMATION, &[1])
+    };
+    assert_eq!(delete(&mut fs), STATUS_DIRECTORY_NOT_EMPTY);
+    delete_child(&mut fs, r"\??\C:\Fonts\a.ttf", INSTALLED);
+    assert_eq!(delete(&mut fs), STATUS_DIRECTORY_NOT_EMPTY);
+    delete_child(&mut fs, r"\??\C:\Fonts\b.ttf", OTHER);
+    // A file that only the writable layer has counts too.
+    assert!(fs.provision_file(r"\??\C:\Fonts\new.ttf", b"new"));
+    assert_eq!(delete(&mut fs), STATUS_DIRECTORY_NOT_EMPTY);
+    let file = open(&mut fs, r"\??\C:\Fonts\new.ttf", FILE_DELETE_ON_CLOSE);
+    assert_eq!(fs.zw_close(file), STATUS_SUCCESS);
+    assert_eq!(delete(&mut fs), STATUS_SUCCESS);
+    assert_eq!(fs.zw_close(directory), STATUS_SUCCESS);
+    assert!(fs.query_metadata(r"\??\C:\Fonts").is_none());
+    assert_eq!(fs.volume.removed_installed.ids(), [DIRECTORY.id, OTHER, INSTALLED]);
+}
+
+#[test]
+fn delete_on_close_keeps_a_directory_with_installed_children() {
+    let mut fs = volume();
+    let directory = open_directory(&mut fs, FILE_DELETE_ON_CLOSE);
+    delete_child(&mut fs, r"\??\C:\Fonts\a.ttf", INSTALLED);
+    assert_eq!(fs.zw_close(directory), STATUS_SUCCESS);
+    assert!(fs.query_metadata(r"\??\C:\Fonts").is_some());
+    assert!(!fs.installed_entry_removed(DIRECTORY.id));
+
+    let directory = open_directory(&mut fs, FILE_DELETE_ON_CLOSE);
+    delete_child(&mut fs, r"\??\C:\Fonts\b.ttf", OTHER);
+    assert_eq!(fs.zw_close(directory), STATUS_SUCCESS);
+    assert!(fs.query_metadata(r"\??\C:\Fonts").is_none());
+    assert!(fs.installed_entry_removed(DIRECTORY.id));
+}
+
+#[test]
+fn a_directory_made_for_the_open_looks_like_the_installed_one() {
+    let mut fs = volume();
+    let directory = open_directory(&mut fs, 0);
+    let installed = FileMetadata {
+        creation_time: 11, last_access_time: 12, last_write_time: 13, change_time: 14,
+        attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN,
+        ..fs.query_metadata(r"\??\C:\Fonts").unwrap()
+    };
+    assert_eq!(fs.note_installed_directory(directory, DIRECTORY, Some(&installed)), STATUS_SUCCESS);
+    assert_eq!(fs.query_metadata(r"\??\C:\Fonts"), Some(installed));
+}
+
+#[test]
+fn only_removals_from_the_directory_itself_are_counted() {
+    let mut removed = RemovedInstalled::default();
+    removed.reserve(5).unwrap();
+    for id in [(6 << 32) | 0xffff_ffe0, 7 << 32, (7 << 32) | 0xffff_ffe0, 8 << 32, 1 << 32] {
+        removed.insert(id);
+    }
+    assert_eq!([6, 7, 8, 9].map(|cluster| removed.count_in(cluster)), [1, 2, 1, 0]);
+    assert_eq!(removed.count_in(u32::MAX), 0);
+}
+
 #[test]
 fn both_writers_and_both_readers_agree() {
     let mut volume = MemFs::new();

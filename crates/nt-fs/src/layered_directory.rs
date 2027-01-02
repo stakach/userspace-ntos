@@ -30,10 +30,6 @@ fn aliases_overlap(left: &DirectoryEntry, right: &DirectoryEntry) -> bool {
         })
 }
 
-fn is_dot(entry: &DirectoryEntry) -> bool {
-    matches!(entry.name(), [46] | [46, 46])
-}
-
 fn is_self_dot(entry: &DirectoryEntry) -> bool {
     entry.name() == [46]
 }
@@ -55,7 +51,7 @@ pub fn merge_layered_directory_entries(
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     merged.extend_from_slice(installed);
     for entry in overlay {
-        if is_dot(entry) {
+        if entry.is_dot() {
             if !merged
                 .iter()
                 .any(|existing| same_name(existing.name(), entry.name()))

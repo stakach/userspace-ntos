@@ -1932,6 +1932,51 @@ static void installed_file_case(void)
     ++completed;
 }
 
+static NTSTATUS open_to_delete(const uint16_t *name, HANDLE *file, uint32_t options)
+{
+    uint16_t bytes = (uint16_t)(units_in(name) * 2); IO_STATUS_BLOCK iosb;
+    UNICODE_STRING path = {bytes, bytes, (uint16_t *)name};
+    OBJECT_ATTRIBUTES oa = attributes(0, &path);
+    return NtCreateFile(file, 0x00010001 | SYNC, &oa, &iosb, 0, 0, 7, 1, options | SYNC_NONALERT, 0, 0);
+}
+/* Delete a directory of the installed image that holds one file. As above, the first boot does it. */
+static void installed_directory_case(void)
+{
+    HANDLE directory = 0, file = 0, other = 0; uint64_t made = 0;
+    static const uint16_t folder[] = u"\\SystemRoot\\3rdParty", only[] = u"\\SystemRoot\\3rdParty\\mesa-licenses.zip";
+    const NTSTATUS missing = (NTSTATUS)0xc0000034u, not_empty = (NTSTATUS)0xc0000101u;
+    status("folder-marker", open_wide(0, u"\\SystemRoot\\ntos-folder.tmp", &other, 3, NON_DIRECTORY, &made), SUCCESS);
+    emit("folder-marker", "earlier-boot", made == 1, made == 1);
+    (void)NtClose(other);
+    if (made == 2) {
+        /* It is kept as long as it holds a file. */
+        status("folder-on-close", open_to_delete(folder, &directory, DIRECTORY | 0x1000), SUCCESS);
+        (void)NtClose(directory);
+        status("folder-kept", open_to_delete(folder, &directory, DIRECTORY), SUCCESS);
+        status("folder-full", set_delete(directory), not_empty);
+        listed_as("folder-file", directory, u"*.zip", u"mesa-licenses.zip");
+        status("folder-file-open", open_to_delete(only, &file, NON_DIRECTORY | 0x1000), SUCCESS);
+        (void)NtClose(file);
+        status("folder-delete", set_delete(directory), SUCCESS);
+        (void)NtClose(directory);
+    }
+    status("folder-gone", open_to_delete(folder, &directory, DIRECTORY), missing);
+    status("folder-file-gone", open_to_delete(only, &file, NON_DIRECTORY), (NTSTATUS)0xc000003au);
+    status("folder-no-path", open_wide(0, only, &file, 2, NON_DIRECTORY, 0), (NTSTATUS)0xc000003au);
+    status("folder-parent", open_wide(0, u"\\SystemRoot", &other, 1, DIRECTORY, 0), SUCCESS);
+    not_listed("folder-listed", other, u"3rdParty");
+    (void)NtClose(other);
+    /* A new directory of that name doesn't bring the file back, and it can be deleted at once. */
+    status("folder-again", open_wide(0, folder, &directory, 2, DIRECTORY, 0), SUCCESS);
+    not_listed("folder-again-empty", directory, u"*.zip");
+    (void)NtClose(directory);
+    status("folder-again-open", open_to_delete(folder, &directory, DIRECTORY), SUCCESS);
+    status("folder-again-delete", set_delete(directory), SUCCESS);
+    (void)NtClose(directory);
+    status("folder-at-last", open_to_delete(folder, &directory, DIRECTORY), missing);
+    ++completed;
+}
+
 /* A control set `Select` names. */
 static NTSTATUS selected_set(const char *name, uint32_t *number)
 {
@@ -4161,6 +4206,7 @@ void NtProcessStartup(void *peb)
     unicode_file_name_case();
     simple_rename_case();
     installed_file_case();
+    installed_directory_case();
     process_table_case();
     last_known_good_case();
     process_list_case();
@@ -4185,7 +4231,7 @@ void NtProcessStartup(void *peb)
     module_failure_case();
     module_undo_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 73);
+    eq("PASS", "cases", completed, 74);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

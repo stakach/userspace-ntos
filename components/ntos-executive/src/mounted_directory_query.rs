@@ -43,10 +43,10 @@ impl MountedVolumeBackend {
                 let lookup = nt_fs::FatDirectoryLookup::new(geometry, cluster)
                     .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
                 self.pending_directories.borrow_mut().capture(irp.irp_id.raw(),
-                    physical_mount.value(), CapturedDirectory {
+                    physical_mount.value(), DirectoryOwner::Query(CapturedDirectory {
                         irp: irp.irp_id, file: file_id, context, relative: source.relative,
                         overlay_file: source.overlay_file, request, output,
-                    }, lookup).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+                    }), lookup).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
                 if route_kind == nt_fs::BlockSourceKind::Native {
                     crate::service_sec_image::mounted_installer_file_trace::ingress(
                         irp.irp_id.raw(), file_id.raw(), physical_mount.value(), irp.major);

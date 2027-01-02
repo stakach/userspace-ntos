@@ -12,6 +12,16 @@ use super::*;
 /// The bytes one removed entry takes in a saved volume.
 const REMOVED_INSTALLED_LEN: usize = 8;
 
+/// A directory of the installed layer that an open writable directory hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstalledDirectory {
+    /// The id of its entry.
+    pub id: u64,
+    pub first_cluster: u32,
+    /// How many entries the installed layer has in it, without `.` and `..`. This never changes.
+    pub children: u32,
+}
+
 /// A sorted set of installed entry ids.
 #[derive(Default)]
 pub(super) struct RemovedInstalled(Vec<u64>);
@@ -23,6 +33,13 @@ impl RemovedInstalled {
 
     pub(super) fn ids(&self) -> &[u64] {
         &self.0
+    }
+
+    /// How many entries of the directory that starts at this cluster are removed. The upper half
+    /// of an id is the cluster of its directory.
+    pub(super) fn count_in(&self, first_cluster: u32) -> usize {
+        let before = |cluster: u64| self.0.partition_point(|id| id >> 32 < cluster);
+        before(u64::from(first_cluster) + 1) - before(u64::from(first_cluster))
     }
 
     /// Make room, so that the removals a request leads to cannot fail for memory later on.
@@ -53,6 +70,14 @@ impl RemovedInstalled {
 }
 
 impl MemFs {
+    /// Whether the directory has no entry in either layer. An installed entry that a writable
+    /// one hides is in the writable directory as well.
+    pub(super) fn directory_is_empty(&self, node: &MemFsNode) -> bool {
+        node.children.is_empty() && node.installed_directory.is_none_or(|installed| {
+            self.removed_installed.count_in(installed.first_cluster) >= installed.children as usize
+        })
+    }
+
     /// Room for the deletion of every node there is, and for both names of a rename. Every
     /// request that can end in a removal asks for it, so the removals of the requests admitted
     /// so far always fit.
@@ -90,6 +115,35 @@ impl FileSystem {
         self.volume.nodes[parent as usize].as_mut().expect("located parent")
             .children[index].installed = Some(installed);
         STATUS_SUCCESS
+    }
+
+    /// [`Self::note_installed_entry`] for an open directory. From now on it counts as empty only
+    /// when the installed entries in it are removed too. A directory that was made only for this
+    /// open takes the times and attributes of the installed one, `made_from`.
+    pub fn note_installed_directory(
+        &mut self,
+        handle: u64,
+        installed: InstalledDirectory,
+        made_from: Option<&FileMetadata>,
+    ) -> u32 {
+        let Some(node_id) = self.obj(handle).map(|object| object.node_id) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        match self.volume.nodes[node_id as usize].as_mut() {
+            Some(node) if node.is_dir => {
+                node.installed_directory = Some(installed);
+                if let Some(original) = made_from {
+                    node.creation_time = original.creation_time;
+                    node.last_access_time = original.last_access_time;
+                    node.last_write_time = original.last_write_time;
+                    node.change_time = original.change_time;
+                    node.attributes =
+                        original.attributes & FILE_ATTRIBUTE_SETTABLE | FILE_ATTRIBUTE_DIRECTORY;
+                }
+            }
+            _ => return STATUS_NOT_A_DIRECTORY,
+        }
+        self.note_installed_entry(handle, installed.id)
     }
 
     /// Whether the installed entry was deleted or renamed away.

@@ -217,8 +217,13 @@ impl MountedVolumeBackend {
                         .map_err(status)?;
                 }
                 self.create_overlay(
-                    file_id, units, parent, installed_parent, None, false, true, &directory,
-                    resident_only,
+                    file_id, units, parent,
+                    OverlayCreateSpec {
+                        installed: installed_parent,
+                        is_directory: true,
+                        ..OverlayCreateSpec::default()
+                    },
+                    &directory, resident_only,
                 )?
             }
             nt_fs::LayeredDirectoryOpenDecision::CreateOverlay => {

@@ -66,6 +66,7 @@ mod delete_disposition;
 
 #[path = "removed_installed.rs"]
 mod removed_installed;
+pub use removed_installed::InstalledDirectory;
 use removed_installed::RemovedInstalled;
 
 #[path = "file_sections.rs"]
@@ -566,6 +567,8 @@ struct MemFsNode {
     valid_data_length: u64,
     data: FileData,
     children: Vec<MemFsDirEntry>,
+    /// The installed directory this one hides, once an open has found it. Not saved.
+    installed_directory: Option<InstalledDirectory>,
     /// Positions in the volume's order of changes, not saved: the last change of this node, and
     /// the last time an entry left this directory.
     changed: u64,
@@ -695,6 +698,7 @@ impl MemFs {
             valid_data_length: 0,
             data: FileData::empty(),
             children: Vec::new(),
+            installed_directory: None,
             changed: 0,
             entry_left: 0,
         }));
@@ -2476,7 +2480,7 @@ impl MemFs {
             .entry_location(entry_id)
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         let node = self.node(node_id).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-        if node.is_dir && !node.children.is_empty() {
+        if node.is_dir && !self.directory_is_empty(node) {
             return Err(STATUS_DIRECTORY_NOT_EMPTY);
         }
         let parent_node = self.node_mut(parent).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
@@ -2847,7 +2851,7 @@ impl MemFs {
         if !ignore_readonly && node.attributes & FILE_ATTRIBUTE_READONLY != 0 {
             return STATUS_CANNOT_DELETE;
         }
-        if node.is_dir && !node.children.is_empty() {
+        if node.is_dir && !self.directory_is_empty(node) {
             return STATUS_DIRECTORY_NOT_EMPTY;
         }
         STATUS_SUCCESS
@@ -3868,11 +3872,9 @@ impl FileShareAccess {
     }
 
     pub fn new(desired_access: u32, share_access: u32) -> Self {
-        const GENERIC_ALL: u32 = 0x1000_0000;
         const GENERIC_EXECUTE: u32 = 0x2000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const GENERIC_READ: u32 = 0x8000_0000;
-        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
         let all = desired_access & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0;
         Self {
@@ -4054,12 +4056,9 @@ pub fn installed_file_open_action(
 ) -> Result<InstalledFileOpenAction, u32> {
     const FILE_WRITE_EA: u32 = 0x0000_0010;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-    const DELETE: u32 = 0x0001_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const WRITE_OWNER: u32 = 0x0008_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
     const MUTATING_ACCESS: u32 = FILE_WRITE_DATA
         | FILE_APPEND_DATA
         | FILE_WRITE_EA

@@ -132,7 +132,7 @@ impl FileSystem {
         if still_open {
             return false;
         }
-        if self.volume.node(node_id).is_some_and(|node| node.is_dir && !node.children.is_empty()) {
+        if self.volume.node(node_id).is_some_and(|node| node.is_dir && !self.volume.directory_is_empty(node)) {
             self.mark_entry_delete_pending(entry_id, node_id, false);
             return false;
         }

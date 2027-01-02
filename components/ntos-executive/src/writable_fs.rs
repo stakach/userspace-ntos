@@ -1326,6 +1326,19 @@ pub(crate) unsafe fn note_installed_entry(file_id: u64, installed: u64) -> u32 {
     }
 }
 
+/// [`note_installed_entry`] for a directory. `made_from` is given when the writable directory was
+/// made just now: it takes the times and attributes of the installed one.
+pub(crate) unsafe fn note_installed_directory(
+    file_id: u64,
+    installed: nt_fs::InstalledDirectory,
+    made_from: Option<&nt_fs::FileMetadata>,
+) -> u32 {
+    match writable_fs() {
+        Ok(fs) => fs.note_installed_directory(file_id, installed, made_from),
+        Err(status) => status,
+    }
+}
+
 /// A non-mounting admission check for prepared Native CREATEs. The queue retains their
 /// source bytes while another owner restores or exclusively uses the writable volume.
 pub(crate) unsafe fn prepared_overlay_resident() -> Result<bool, u32> {

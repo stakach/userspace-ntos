@@ -318,7 +318,7 @@ impl FileSystem {
             if node.link_count == 0 {
                 return Err(STATUS_DATA_ERROR);
             }
-            if node.is_dir && !node.children.is_empty() {
+            if node.is_dir && !self.volume.directory_is_empty(node) {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY);
             }
             Some(self.volume.try_opened_name(entry_id)?)

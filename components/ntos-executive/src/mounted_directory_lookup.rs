@@ -21,6 +21,19 @@ pub(crate) struct ResolvedDirectory<P> {
     lookup: FatDirectoryLookup,
 }
 
+impl<P> ResolvedDirectory<P> {
+    /// The same resolved request with its owner replaced by what `convert` makes of it.
+    pub fn map<Q>(self, convert: impl FnOnce(P) -> Q) -> ResolvedDirectory<Q> {
+        ResolvedDirectory {
+            irp: self.irp,
+            mount: self.mount,
+            payload: convert(self.payload),
+            result: self.result,
+            lookup: self.lookup,
+        }
+    }
+}
+
 struct Entry<P> {
     irp: u64,
     mount: u64,
@@ -42,16 +55,20 @@ impl<P> DirectoryLookupQueue<P> {
             && entry.result.is_none() && entry.lookup.request().is_some())
     }
 
+    /// A refusal returns the owner, which may hold a request that still has to be completed.
     pub fn capture(&mut self, irp: u64, mount: u64, payload: P,
-        lookup: FatDirectoryLookup) -> Result<(), DirectoryLookupError>
+        lookup: FatDirectoryLookup) -> Result<(), (DirectoryLookupError, P)>
     {
-        if irp == 0 || mount == 0 || lookup.request().is_none() {
-            return Err(DirectoryLookupError::Invalid);
-        }
-        if self.entries.iter().any(|entry| entry.irp == irp) {
-            return Err(DirectoryLookupError::Duplicate);
-        }
-        self.entries.try_reserve(1).map_err(|_| DirectoryLookupError::NoCapacity)?;
+        let refusal = if irp == 0 || mount == 0 || lookup.request().is_none() {
+            Some(DirectoryLookupError::Invalid)
+        } else if self.entries.iter().any(|entry| entry.irp == irp) {
+            Some(DirectoryLookupError::Duplicate)
+        } else if self.entries.try_reserve(1).is_err() {
+            Some(DirectoryLookupError::NoCapacity)
+        } else {
+            None
+        };
+        if let Some(error) = refusal { return Err((error, payload)); }
         self.entries.push(Entry { irp, mount, payload: Some(payload), lookup,
             claimed: None, result: None });
         Ok(())
