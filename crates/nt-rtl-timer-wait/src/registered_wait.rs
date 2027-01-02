@@ -5,8 +5,7 @@
 //! took from an object is never lost to another thread.
 
 use crate::{
-    slots::{Full, SlotTable},
-    CompletionMode, STATUS_INVALID_HANDLE, STATUS_PENDING, STATUS_SUCCESS,
+    CompletionMode, Full, SlotTable, STATUS_INVALID_HANDLE, STATUS_PENDING, STATUS_SUCCESS,
 };
 use nt_rtl_work_item::WorkItemFlags;
 

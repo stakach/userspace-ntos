@@ -9,10 +9,9 @@
 extern crate alloc;
 
 pub mod registered_wait;
-mod slots;
 pub mod timer;
 
-pub use slots::{Full, Room, SlotTable};
+pub use nt_slot_table::{Full, Refusal, Room, SlotTable};
 
 pub const STATUS_SUCCESS: u32 = 0;
 pub const STATUS_PENDING: u32 = 0x0000_0103;

@@ -1,5 +1,9 @@
 //! Host-tested ETW provider registration and disabled-session semantics.
 
+use nt_slot_table::{Refusal, SlotTable};
+
+const PROVIDER_KIND: u8 = 6;
+
 pub const ERROR_SUCCESS: u32 = 0;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -70,96 +74,64 @@ pub fn control_activity_id(
     ERROR_SUCCESS
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ProviderSlot {
-    active: bool,
-    generation: u32,
-    provider: Guid,
-    callback: usize,
-    context: usize,
+/// The providers that one process can register (the documented limit of `EventRegister`).
+pub const MAX_PROVIDERS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider {
+    pub guid: Guid,
+    pub callback: usize,
+    pub context: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderRegistry<const N: usize> {
-    slots: [ProviderSlot; N],
+/// The registrations of a process. Classic and manifest providers share one registry.
+pub struct ProviderRegistry {
+    providers: SlotTable<Provider>,
+    count: usize,
 }
 
-impl<const N: usize> ProviderRegistry<N> {
+impl ProviderRegistry {
     pub const fn new() -> Self {
         Self {
-            slots: [ProviderSlot {
-                active: false,
-                generation: 0,
-                provider: Guid {
-                    data1: 0,
-                    data2: 0,
-                    data3: 0,
-                    data4: [0; 8],
-                },
-                callback: 0,
-                context: 0,
-            }; N],
+            providers: SlotTable::new(PROVIDER_KIND),
+            count: 0,
         }
     }
 
-    pub fn register(
-        &mut self,
-        provider: Guid,
-        callback: usize,
-        context: usize,
-    ) -> Result<u64, u32> {
-        let Some((index, slot)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| !slot.active)
-        else {
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
-        };
-        slot.generation = slot.generation.wrapping_add(1).max(1);
-        slot.active = true;
-        slot.provider = provider;
-        slot.callback = callback;
-        slot.context = context;
-        Ok(make_handle(index, slot.generation))
+    /// The table that [`Self::register`] needs room in.
+    pub fn table(&mut self) -> &mut SlotTable<Provider> {
+        &mut self.providers
+    }
+
+    pub fn register(&mut self, provider: Provider) -> Result<u64, Refusal> {
+        if self.count == MAX_PROVIDERS {
+            return Err(Refusal::Status(ERROR_NOT_ENOUGH_MEMORY));
+        }
+        let handle = self
+            .providers
+            .insert_with(|_| provider)
+            .map_err(Refusal::Full)?;
+        self.count += 1;
+        Ok(handle)
     }
 
     pub fn unregister(&mut self, handle: u64) -> u32 {
-        let Some(index) = self.resolve(handle) else {
+        if self.providers.remove(handle).is_none() {
             return ERROR_INVALID_HANDLE;
-        };
-        self.slots[index].active = false;
-        self.slots[index].provider = Guid::default();
-        self.slots[index].callback = 0;
-        self.slots[index].context = 0;
+        }
+        self.count -= 1;
         ERROR_SUCCESS
     }
 
     pub fn contains(&self, handle: u64) -> bool {
-        self.resolve(handle).is_some()
-    }
-
-    pub fn enabled(&self, handle: u64) -> bool {
-        self.contains(handle) && false
-    }
-
-    fn resolve(&self, handle: u64) -> Option<usize> {
-        let low = handle as u32;
-        let generation = (handle >> 32) as u32;
-        let index = usize::try_from(low.checked_sub(1)?).ok()?;
-        let slot = self.slots.get(index)?;
-        (slot.active && slot.generation == generation).then_some(index)
+        self.providers.get(handle).is_some()
     }
 }
 
-impl<const N: usize> Default for ProviderRegistry<N> {
+impl Default for ProviderRegistry {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn make_handle(index: usize, generation: u32) -> u64 {
-    (u64::from(generation) << 32) | (index as u64 + 1)
 }
 
 pub fn validate_event_write(
@@ -210,25 +182,49 @@ mod tests {
         }
     }
 
+    fn register(registry: &mut ProviderRegistry, value: u32) -> Result<u64, u32> {
+        let provider = Provider {
+            guid: guid(value),
+            callback: 0x1000,
+            context: 0x2000,
+        };
+        loop {
+            match registry.register(provider) {
+                Ok(handle) => return Ok(handle),
+                Err(Refusal::Status(status)) => return Err(status),
+                Err(Refusal::Full(full)) => {
+                    assert!(registry.table().add_room(full.allocate().unwrap()).is_none());
+                }
+            }
+        }
+    }
+
     #[test]
-    fn provider_handles_are_nonzero_unique_and_generation_checked() {
-        let mut registry = ProviderRegistry::<2>::new();
-        let first = registry.register(guid(1), 0x1000, 0x2000).unwrap();
-        let second = registry.register(guid(2), 0, 0).unwrap();
+    fn provider_handles_are_nonzero_and_name_one_registration() {
+        let mut registry = ProviderRegistry::new();
+        let first = register(&mut registry, 1).unwrap();
+        let second = register(&mut registry, 2).unwrap();
         assert_ne!(first, 0);
         assert_ne!(first, second);
         assert!(registry.contains(first));
-        assert!(!registry.enabled(first));
-        assert_eq!(
-            registry.register(guid(3), 0, 0),
-            Err(ERROR_NOT_ENOUGH_MEMORY)
-        );
         assert_eq!(registry.unregister(first), ERROR_SUCCESS);
         assert_eq!(registry.unregister(first), ERROR_INVALID_HANDLE);
-        let replacement = registry.register(guid(3), 0, 0).unwrap();
+        let replacement = register(&mut registry, 3).unwrap();
         assert_ne!(replacement, first);
         assert!(!registry.contains(first));
         assert!(registry.contains(replacement));
+    }
+
+    #[test]
+    fn a_process_registers_as_many_providers_as_documented() {
+        let mut registry = ProviderRegistry::new();
+        let handles: alloc::vec::Vec<u64> = (0..1024)
+            .map(|value| register(&mut registry, value).unwrap())
+            .collect();
+        assert_eq!(register(&mut registry, 1024), Err(ERROR_NOT_ENOUGH_MEMORY));
+        assert!(handles.iter().all(|&handle| registry.contains(handle)));
+        assert_eq!(registry.unregister(handles[500]), ERROR_SUCCESS);
+        assert!(register(&mut registry, 1024).is_ok());
     }
 
     #[test]

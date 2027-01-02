@@ -5290,6 +5290,8 @@ pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
         SEH_SELFTEST_DONE = false;
         LDR_STATE = LdrState::new();
 
+        crate::exports::reset_tables_for_new_process();
+        crate::etw_classic_exports::reset_for_new_process();
         timer_waits::reset_for_new_process();
         WORK_POOL.reset(WorkPool::new());
     }

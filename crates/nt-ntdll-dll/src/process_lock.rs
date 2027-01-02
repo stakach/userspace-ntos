@@ -10,6 +10,7 @@ use nt_ntdll::rtl::secure_memory::SecureMemoryCallbacks;
 use nt_ntdll::rtl::section_lock::{SectionGuard, SectionLock};
 use nt_ntdll::rtl::vectored_handler::VectoredHandlers;
 use nt_ntdll::rtl::wait_address::AddressWaitTable;
+use nt_slot_table::{Refusal, SlotTable};
 
 use crate::exports::{
     rtl_enter_critical_section, rtl_leave_critical_section, rtl_raise_status,
@@ -99,6 +100,26 @@ impl<T> DerefMut for ProcessLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: this guard's thread holds the section.
         unsafe { &mut *self.value }
+    }
+}
+
+/// Call `make` until its table has room, which is allocated without the lock. Fails with what
+/// `make` refuses with, or with `no_memory`.
+pub(crate) fn with_room<M, T, R>(
+    lock: &ProcessLock<M>,
+    table: fn(&mut M) -> &mut SlotTable<T>,
+    no_memory: u32,
+    mut make: impl FnMut(&mut M) -> Result<R, Refusal>,
+) -> Result<R, u32> {
+    loop {
+        let full = match make(&mut lock.lock()) {
+            Ok(made) => return Ok(made),
+            Err(Refusal::Status(status)) => return Err(status),
+            Err(Refusal::Full(full)) => full,
+        };
+        let room = full.allocate().ok_or(no_memory)?;
+        let unused = table(&mut lock.lock()).add_room(room);
+        drop(unused);
     }
 }
 
