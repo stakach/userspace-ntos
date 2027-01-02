@@ -94,6 +94,11 @@ EXPORTS
     NtWaitForDebugEvent
     NtDebugContinue
     NtReadVirtualMemory
+    RtlCreateHeap
+    RtlDestroyHeap
+    RtlAllocateHeap
+    RtlGetProcessHeaps
+    RtlEnumProcessHeaps
     RtlCaptureContext
     RtlLookupFunctionEntry
     RtlVirtualUnwind
