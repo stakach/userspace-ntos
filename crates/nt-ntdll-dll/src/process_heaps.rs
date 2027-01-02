@@ -5,50 +5,32 @@
 
 use crate::{exports, on_target};
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use nt_ntdll::heap::{
     process_heap_segment_size, reallocate_in_process_segments, take_redundant_empty_peer, Heap,
-    HeapPeerRegistry, HeapRegistry, HeapRemoval, HeapUserInfo, HeapWalkError, HeapWalkOutcome,
-    RtlHeapWalkEntry,
+    HeapListStorage, HeapRefusal, HeapUserInfo, HeapWalkError, HeapWalkOutcome, RtlHeapWalkEntry,
 };
 
-/// The process heap backing type installed at Step 4.B (a real `NtAllocateVirtualMemory` region).
+/// One part of a heap, in memory from `NtAllocateVirtualMemory` or from the creator of the heap.
 type ProcessHeap = Heap<on_target::HeapBacking>;
 
-/// The executive reserves sixteen PEB heap-list slots: one process heap and fifteen private heaps.
-const PRIVATE_HEAP_CAPACITY: usize = 15;
-
-type ProcessHeapRegistry = HeapRegistry<on_target::HeapBacking, PRIVATE_HEAP_CAPACITY>;
-
-/// VM-backed peers belong to one registered heap handle. Walk ordinals are one byte, so each
-/// logical heap can expose at most 255 peers in addition to its stable primary segment.
+/// `RtlWalkHeap` numbers the segments of a heap in one byte.
 const HEAP_SEGMENT_CAPACITY: usize = u8::MAX as usize;
 
-type RegisteredHeapPeers = HeapPeerRegistry<
-    'static,
-    on_target::HeapBacking,
-    { PRIVATE_HEAP_CAPACITY + 1 },
-    HEAP_SEGMENT_CAPACITY,
->;
+type HeapSegments = [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY];
+type RegisteredHeap =
+    nt_ntdll::heap::RegisteredHeap<'static, on_target::HeapBacking, HEAP_SEGMENT_CAPACITY>;
+type HeapRegistry =
+    nt_ntdll::heap::HeapRegistry<'static, on_target::HeapBacking, HEAP_SEGMENT_CAPACITY>;
+pub(crate) type HeapRemoval =
+    nt_ntdll::heap::HeapRemoval<'static, on_target::HeapBacking, HEAP_SEGMENT_CAPACITY>;
 
-/// The **real process heap** installed in-process by `LdrpInitialize` (Step 4.B). `None` until
-/// initialization; all later access is covered by [`PROCESS_HEAP_REGISTRY_LOCK`] so hosted worker
-/// threads cannot alias its mutable state. A global-alloc call before installation returns null.
-///
-/// NOTE: the heap type is target-gated (`HeapBacking` is target-only), so this cell only exists on
-/// x86_64; on the host build the allocator is a no-op abort cell (there is no live allocation off
-/// target anyway).
-static mut PROCESS_HEAPS: MaybeUninit<ProcessHeapRegistry> = MaybeUninit::uninit();
+/// All heaps of the process. Only the holder of [`PROCESS_HEAP_REGISTRY_LOCK`] may use the list,
+/// and it must not allocate meanwhile.
+static mut PROCESS_HEAPS: HeapRegistry = HeapRegistry::new();
 
-static mut PROCESS_HEAPS_INITIALIZED: bool = false;
-
-static mut HEAP_PEERS: RegisteredHeapPeers = RegisteredHeapPeers::new();
-
-unsafe fn allocate_heap_peer_slots(
-) -> Option<&'static mut [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY]> {
-    let bytes = core::mem::size_of::<[Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY]>();
-    let base = unsafe { on_target::nt_allocate_virtual_memory(bytes) };
+unsafe fn allocate_heap_segments() -> Option<&'static mut HeapSegments> {
+    let base = unsafe { on_target::nt_allocate_virtual_memory(size_of::<HeapSegments>()) };
     if base == 0 {
         return None;
     }
@@ -56,7 +38,7 @@ unsafe fn allocate_heap_peer_slots(
     for index in 0..HEAP_SEGMENT_CAPACITY {
         unsafe { slot.add(index).write(None) };
     }
-    Some(unsafe { &mut *(base as *mut [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY]) })
+    Some(unsafe { &mut *(base as *mut HeapSegments) })
 }
 
 pub(crate) fn current_thread_id() -> u64 {
@@ -92,7 +74,6 @@ unsafe fn critical_section_is_idle(lock: *mut c_void) -> bool {
 const HEAP_LOCK_FREE: u8 = 0;
 const HEAP_LOCK_LIVE: u8 = 1;
 const HEAP_LOCK_RETIRED: u8 = 2;
-const HEAP_LOCK_CAPACITY: usize = PRIVATE_HEAP_CAPACITY + 1;
 const HEAP_NO_SERIALIZE: u32 = 0x0000_0001;
 
 #[repr(C, align(8))]
@@ -150,7 +131,11 @@ fn lock_process_heap() -> ProcessHeapLockGuard {
     ProcessHeapLockGuard
 }
 
+/// The lock of a heap. Its users hold a pointer to it, so a record keeps its place, and one that
+/// is free again waits for the next heap.
 struct HeapLockRecord {
+    /// The next record of the process.
+    next: *mut HeapLockRecord,
     state: u8,
     handle: u64,
     serialized: bool,
@@ -162,6 +147,7 @@ struct HeapLockRecord {
 impl HeapLockRecord {
     const fn new() -> Self {
         Self {
+            next: core::ptr::null_mut(),
             state: HEAP_LOCK_FREE,
             handle: 0,
             serialized: true,
@@ -182,18 +168,55 @@ impl HeapLockRecord {
     }
 }
 
-static mut HEAP_LOCKS: [HeapLockRecord; HEAP_LOCK_CAPACITY] =
-    [const { HeapLockRecord::new() }; HEAP_LOCK_CAPACITY];
+/// The lock of the process heap, with which the records of the other heaps start.
+static mut HEAP_LOCKS: HeapLockRecord = HeapLockRecord::new();
+
+/// Memory for the lock of one more heap.
+struct SpareHeapLock(*mut HeapLockRecord);
+
+impl SpareHeapLock {
+    const NONE: Self = Self(core::ptr::null_mut());
+
+    /// The process heap has it, so this must not run under the lock of the registry.
+    fn allocate() -> Option<Self> {
+        // SAFETY: a plain allocation, which the record then fills.
+        let record = unsafe { process_heap_alloc(size_of::<HeapLockRecord>()) };
+        let record = record.cast::<HeapLockRecord>();
+        if record.is_null() {
+            return None;
+        }
+        // SAFETY: the allocation has the size and alignment of a record.
+        unsafe { record.write(HeapLockRecord::new()) };
+        Some(Self(record))
+    }
+}
+
+impl Drop for SpareHeapLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: nobody else knows the record.
+            unsafe { process_heap_free(self.0.cast()) };
+        }
+    }
+}
+
+/// The records of all locks. The caller holds the lock of the registry.
+fn heap_lock_records() -> impl Iterator<Item = *mut HeapLockRecord> {
+    let first = core::ptr::addr_of_mut!(HEAP_LOCKS);
+    // SAFETY: a record of the chain lives as long as the process.
+    core::iter::successors(Some(first), |record| unsafe {
+        (!(**record).next.is_null()).then_some((**record).next)
+    })
+}
 
 pub(crate) unsafe fn reset_process_heap_state_for_new_process() {
     // A mapped ntdll has private writable state in each process. Make that process boundary
     // explicit so a reused image slot can never observe a prior process's heap registry.
     unsafe {
         PROCESS_HEAP_REGISTRY_LOCK = HeapCriticalSection::new();
-        PROCESS_HEAPS = MaybeUninit::uninit();
-        PROCESS_HEAPS_INITIALIZED = false;
-        heap_peers_locked().reset();
-        HEAP_LOCKS = [const { HeapLockRecord::new() }; HEAP_LOCK_CAPACITY];
+        // The old list is in the memory of that process: forget it, and do not free it.
+        core::ptr::addr_of_mut!(PROCESS_HEAPS).write(HeapRegistry::new());
+        HEAP_LOCKS = HeapLockRecord::new();
     }
 }
 
@@ -204,41 +227,45 @@ unsafe fn heap_lock_record_locked(
     if handle.is_null() {
         return None;
     }
-    let records = core::ptr::addr_of_mut!(HEAP_LOCKS).cast::<HeapLockRecord>();
-    for index in 0..HEAP_LOCK_CAPACITY {
-        let record = unsafe { &mut *records.add(index) };
-        if record.handle == handle as u64
-            && (record.state == HEAP_LOCK_LIVE
-                || (allow_retired && record.state == HEAP_LOCK_RETIRED))
-        {
-            return Some(record);
-        }
-    }
-    None
+    heap_lock_records()
+        .map(|record| unsafe { &mut *record })
+        .find(|record| {
+            record.handle == handle as u64
+                && (record.state == HEAP_LOCK_LIVE
+                    || (allow_retired && record.state == HEAP_LOCK_RETIRED))
+        })
 }
 
-unsafe fn register_heap_lock_locked(handle: *mut u8, serialized: bool, custom_lock: u64) -> bool {
-    let records = core::ptr::addr_of_mut!(HEAP_LOCKS).cast::<HeapLockRecord>();
-    for index in 0..HEAP_LOCK_CAPACITY {
-        let record = unsafe { &*records.add(index) };
-        if record.state != HEAP_LOCK_FREE && record.handle == handle as u64 {
-            return false;
-        }
+/// Give the heap a lock: a free record, or the spare one. Fails while threads still use the lock of
+/// a destroyed heap that had this handle.
+unsafe fn register_heap_lock_locked(
+    handle: *mut u8,
+    serialized: bool,
+    custom_lock: u64,
+    spare: &mut SpareHeapLock,
+) -> bool {
+    if unsafe { heap_lock_record_locked(handle, true) }.is_some() {
+        return false;
     }
-    for index in 0..HEAP_LOCK_CAPACITY {
-        let record = unsafe { &mut *records.add(index) };
-        if record.state != HEAP_LOCK_FREE {
-            continue;
+    let free = heap_lock_records().find(|record| unsafe { (**record).state } == HEAP_LOCK_FREE);
+    let record = match free {
+        Some(record) => record,
+        None if spare.0.is_null() => return false,
+        None => {
+            let record = core::mem::replace(&mut spare.0, core::ptr::null_mut());
+            let last = heap_lock_records().last().expect("the first record is static");
+            unsafe { (*last).next = record };
+            record
         }
-        record.critical_section.reset_preserving_wait_handle();
-        record.handle = handle as u64;
-        record.serialized = serialized;
-        record.custom_lock = custom_lock;
-        record.active_users = 0;
-        record.state = HEAP_LOCK_LIVE;
-        return true;
-    }
-    false
+    };
+    let record = unsafe { &mut *record };
+    record.critical_section.reset_preserving_wait_handle();
+    record.handle = handle as u64;
+    record.serialized = serialized;
+    record.custom_lock = custom_lock;
+    record.active_users = 0;
+    record.state = HEAP_LOCK_LIVE;
+    true
 }
 
 struct HeapOperationGuard {
@@ -304,22 +331,14 @@ fn lock_heap_operation(
     Some(HeapOperationGuard { record, lock })
 }
 
-/// Access the registry while [`PROCESS_HEAP_LOCK`] is held, initializing its allocation-free
-/// storage on first use.
-unsafe fn process_heaps_locked() -> &'static mut ProcessHeapRegistry {
-    let initialized = core::ptr::addr_of_mut!(PROCESS_HEAPS_INITIALIZED);
-    let registry = core::ptr::addr_of_mut!(PROCESS_HEAPS);
-    if !unsafe { *initialized } {
-        unsafe {
-            (*registry).write(ProcessHeapRegistry::new());
-            *initialized = true;
-        }
-    }
-    unsafe { (*registry).assume_init_mut() }
+/// The list of heaps. The caller holds [`PROCESS_HEAP_REGISTRY_LOCK`].
+unsafe fn process_heaps_locked() -> &'static mut HeapRegistry {
+    unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_HEAPS) }
 }
 
-/// Mirror the registry into the fixed PEB process-heap array maintained by the executive.
-unsafe fn publish_process_heaps_locked(registry: &ProcessHeapRegistry) {
+/// Show the list in the PEB. The executive gives a new process a short one, which is replaced when
+/// the registry has a list of its own.
+unsafe fn publish_process_heaps_locked(registry: &mut HeapRegistry) {
     let peb: *mut u8;
     unsafe {
         core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags));
@@ -327,128 +346,158 @@ unsafe fn publish_process_heaps_locked(registry: &ProcessHeapRegistry) {
     if peb.is_null() {
         return;
     }
-    let maximum = unsafe { core::ptr::read_unaligned(peb.add(0xEC) as *const u32) } as usize;
-    let list = unsafe { core::ptr::read_unaligned(peb.add(0xF0) as *const *mut *mut u8) };
-    if list.is_null() || maximum == 0 {
-        return;
-    }
-    let output = unsafe { core::slice::from_raw_parts_mut(list, maximum) };
-    let total = registry.copy_handles(output);
-    unsafe { core::ptr::write_unaligned(peb.add(0xE8) as *mut u32, total as u32) };
-}
-
-/// Install the process heap (called once by `LdrpInitialize` after `NtAllocateVirtualMemory`).
-///
-/// # Safety
-/// Called once, single-threaded, during process load before any concurrent allocation.
-pub(crate) fn install_process_heap(heap: ProcessHeap) -> bool {
-    let _guard = lock_process_heap();
-    // SAFETY: the process-heap guard excludes every reader and writer.
+    let number = peb.wrapping_add(0xE8).cast::<u32>();
+    let maximum = peb.wrapping_add(0xEC).cast::<u32>();
+    let list = peb.wrapping_add(0xF0).cast::<*mut *mut u8>();
     unsafe {
-        let Some(slots) = allocate_heap_peer_slots() else {
-            release_owned_heap(heap);
-            return false;
-        };
-        let slots_base = slots.as_ptr() as u64;
-        let registry = process_heaps_locked();
-        let handle = match registry.install_process(heap) {
-            Ok(handle) => handle,
-            Err(heap) => {
-                release_owned_heap(heap);
-                let _ = on_target::nt_release_virtual_memory(slots_base);
-                return false;
-            }
-        };
-        let peers_registered = heap_peers_locked().register(handle, true, Some(slots));
-        let registered = peers_registered && register_heap_lock_locked(handle, true, 0);
-        if registered {
-            publish_process_heaps_locked(registry);
-        } else {
-            if peers_registered {
-                let _ = heap_peers_locked().unregister(handle);
-            }
-            let _ = on_target::nt_release_virtual_memory(slots_base);
-            if let Some(heap) = registry.take_unpublished_process(handle) {
-                release_owned_heap(heap);
-            }
+        if let Some((handles, room)) = registry.publish() {
+            list.write_volatile(handles.as_ptr().cast_mut());
+            maximum.write_volatile(room as u32);
+            number.write_volatile(handles.len() as u32);
+        } else if let (Some(handle), false) = (registry.process_handle(), (*list).is_null()) {
+            (*list).write(handle);
+            number.write_volatile(1);
         }
-        registered
     }
 }
 
-/// Register a newly formatted private heap and return its stable backing-base handle.
+/// Install the process heap. Returns false if that failed, and then the heap is gone.
+pub(crate) fn install_process_heap(heap: ProcessHeap) -> bool {
+    let Some(segments) = (unsafe { allocate_heap_segments() }) else {
+        unsafe { release_part(heap) };
+        return false;
+    };
+    let heap = RegisteredHeap { primary: heap, segments: Some(segments) };
+    let _guard = lock_process_heap();
+    // SAFETY: the guard excludes every other user of the list.
+    unsafe {
+        let registry = process_heaps_locked();
+        let refused = match registry.install_process(heap) {
+            Ok(handle) => {
+                if register_heap_lock_locked(handle, true, 0, &mut SpareHeapLock::NONE) {
+                    publish_process_heaps_locked(registry);
+                    return true;
+                }
+                registry.take_unpublished_process(handle)
+            }
+            Err(heap) => Some(heap),
+        };
+        if let Some(heap) = refused {
+            release_part(release_segments(heap));
+        }
+        false
+    }
+}
+
+/// Add a heap that the program created, and return its handle: the base of its memory.
 pub(crate) fn install_private_heap(
     heap: ProcessHeap,
     serialized: bool,
     custom_lock: u64,
     growable: bool,
 ) -> Result<*mut u8, ProcessHeap> {
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        let slots = if growable {
-            let Some(slots) = allocate_heap_peer_slots() else {
-                return Err(heap);
-            };
-            Some(slots)
-        } else {
-            None
+    let Some(mut spare) = SpareHeapLock::allocate() else {
+        return Err(heap);
+    };
+    let segments = match growable {
+        true => match unsafe { allocate_heap_segments() } {
+            Some(segments) => Some(segments),
+            None => return Err(heap),
+        },
+        false => None,
+    };
+    let mut heap = RegisteredHeap { primary: heap, segments };
+    loop {
+        let inserted = {
+            let _guard = lock_process_heap();
+            // SAFETY: the guard excludes every other user of the list.
+            unsafe {
+                let registry = process_heaps_locked();
+                let handle = heap.handle();
+                if heap_lock_record_locked(handle, true).is_some() {
+                    Err(HeapRefusal::Duplicate(heap))
+                } else {
+                    registry.insert_private(heap).inspect(|_| {
+                        let locked =
+                            register_heap_lock_locked(handle, serialized, custom_lock, &mut spare);
+                        debug_assert!(locked, "no lock has this handle, and there is a spare one");
+                        publish_process_heaps_locked(registry);
+                    })
+                }
+            }
         };
-        let slots_base = slots.as_ref().map(|slots| slots.as_ptr() as u64);
-        match registry.insert_private(heap) {
-            Ok(handle) => {
-                let peers_registered = heap_peers_locked().register(handle, growable, slots);
-                if peers_registered && register_heap_lock_locked(handle, serialized, custom_lock) {
-                    publish_process_heaps_locked(registry);
-                    return Ok(handle);
-                }
-                if peers_registered {
-                    let _ = heap_peers_locked().unregister(handle);
-                }
-                if let Some(base) = slots_base {
-                    let _ = on_target::nt_release_virtual_memory(base);
-                }
-                if let HeapRemoval::Removed(heap) = registry.remove_private(handle) {
-                    return Err(heap);
-                }
-                unreachable!();
+        let (back, wanted) = match inserted {
+            Ok(handle) => return Ok(handle),
+            Err(HeapRefusal::Duplicate(heap)) => return Err(unsafe { release_segments(heap) }),
+            Err(HeapRefusal::Full { heap, wanted }) => (heap, wanted),
+        };
+        let Some(storage) = HeapListStorage::for_heaps(wanted) else {
+            return Err(unsafe { release_segments(back) });
+        };
+        let unused = {
+            let _guard = lock_process_heap();
+            // SAFETY: as above.
+            unsafe {
+                let registry = process_heaps_locked();
+                let unused = registry.adopt(storage);
+                // The PEB must not show the list that is freed next.
+                publish_process_heaps_locked(registry);
+                unused
             }
-            Err(heap) => {
-                if let Some(base) = slots_base {
-                    let _ = on_target::nt_release_virtual_memory(base);
-                }
-                Err(heap)
-            }
-        }
+        };
+        drop(unused);
+        heap = back;
     }
 }
 
-/// Unregister a private heap, releasing its owned peers before returning the primary backing.
-pub(crate) fn remove_private_heap(handle: *mut u8) -> HeapRemoval<on_target::HeapBacking> {
+/// Take a heap off the list. The result has no segments any more.
+pub(crate) fn remove_private_heap(handle: *mut u8) -> HeapRemoval {
     let Some(_heap_guard) = lock_heap_operation(handle, false, false) else {
         return HeapRemoval::NotFound;
     };
     let _guard = lock_process_heap();
     unsafe {
         let registry = process_heaps_locked();
-        let result = registry.remove_private(handle);
-        if matches!(&result, HeapRemoval::Removed(_)) {
-            let peers = heap_peers_locked();
-            let slots_base = peers.peers(handle).map(|slots| slots.as_ptr() as u64);
-            while let Some(peer) = peers.take_owned_peer(handle) {
-                release_owned_heap(peer);
+        match registry.remove_private(handle) {
+            HeapRemoval::Removed(heap) => {
+                if let Some(record) = heap_lock_record_locked(handle, false) {
+                    record.state = HEAP_LOCK_RETIRED;
+                }
+                publish_process_heaps_locked(registry);
+                let primary = release_segments(heap);
+                HeapRemoval::Removed(RegisteredHeap { primary, segments: None })
             }
-            debug_assert!(peers.unregister(handle));
-            if let Some(base) = slots_base {
-                let _ = on_target::nt_release_virtual_memory(base);
-            }
-            if let Some(record) = heap_lock_record_locked(handle, false) {
-                record.state = HEAP_LOCK_RETIRED;
-            }
-            publish_process_heaps_locked(registry);
+            kept => kept,
         }
-        result
     }
+}
+
+/// Free the segments of a heap that nobody uses, and return the rest of it.
+unsafe fn release_segments(heap: RegisteredHeap) -> ProcessHeap {
+    if let Some(segments) = heap.segments {
+        for segment in segments.iter_mut().filter_map(Option::take) {
+            unsafe { release_part(segment) };
+        }
+        unsafe { on_target::nt_release_virtual_memory(segments.as_ptr() as u64) };
+    }
+    heap.primary
+}
+
+/// Call `visit` with each heap until it returns an error, and return that (`RtlEnumProcessHeaps`).
+/// No other thread creates or destroys a heap meanwhile.
+pub(crate) fn enumerate_process_heaps(mut visit: impl FnMut(*mut u8) -> u32) -> u32 {
+    let _guard = lock_process_heap();
+    let (mut index, mut status) = (0, 0);
+    // SAFETY: the guard excludes other threads, and no reference lives across the visit, which may
+    // use heaps itself.
+    while let Some(handle) = unsafe { process_heaps_locked().handle(index) } {
+        status = visit(handle);
+        if (status as i32) < 0 {
+            break;
+        }
+        index += 1;
+    }
+    status
 }
 
 /// Copy registered heap handles, returning the total count even when `output` is shorter.
@@ -462,30 +511,28 @@ pub(crate) unsafe fn copy_process_heap_handles(output: &mut [*mut u8]) -> usize 
 /// Every heap mutation also takes `PROCESS_HEAP_LOCK`, after its optional native heap lock, so this
 /// guard provides a stable allocation-free snapshot without recursively entering every heap lock.
 pub(crate) struct ProcessHeapDebugSnapshot<'a> {
-    registry: &'a ProcessHeapRegistry,
+    registry: &'a HeapRegistry,
 }
 
 impl ProcessHeapDebugSnapshot<'_> {
-    pub(crate) fn copy_handles(&self, output: &mut [*mut u8]) -> usize {
-        self.registry.copy_handles(output)
+    pub(crate) fn handles(&self) -> impl Iterator<Item = *mut u8> + '_ {
+        (0..).map_while(|index| self.registry.handle(index))
     }
 
     pub(crate) fn summary(&self, handle: *mut u8) -> Option<nt_ntdll::heap::HeapDebugSummary> {
-        let heap = self.registry.find(handle)?;
-        let mut summary = heap.debug_summary()?;
-        if let Some(segments) = unsafe { heap_segments_view_locked(handle) } {
-            for heap in segments.iter().filter_map(Option::as_ref) {
-                let segment = heap.debug_summary()?;
-                summary.bytes_committed = summary
-                    .bytes_committed
-                    .checked_add(segment.bytes_committed)?;
-                summary.bytes_allocated = summary
-                    .bytes_allocated
-                    .checked_add(segment.bytes_allocated)?;
-                summary.number_of_entries = summary
-                    .number_of_entries
-                    .checked_add(segment.number_of_entries)?;
-            }
+        let mut parts = self.registry.find(handle)?.parts();
+        let mut summary = parts.next()?.debug_summary()?;
+        for part in parts {
+            let segment = part.debug_summary()?;
+            summary.bytes_committed = summary
+                .bytes_committed
+                .checked_add(segment.bytes_committed)?;
+            summary.bytes_allocated = summary
+                .bytes_allocated
+                .checked_add(segment.bytes_allocated)?;
+            summary.number_of_entries = summary
+                .number_of_entries
+                .checked_add(segment.number_of_entries)?;
         }
         Some(summary)
     }
@@ -505,7 +552,8 @@ impl ProcessHeapDebugSnapshot<'_> {
         handle: *mut u8,
         entry: &mut RtlHeapWalkEntry,
     ) -> Result<HeapWalkOutcome, HeapWalkError> {
-        heap_walk_locked(self.registry, handle, entry)
+        let heap = self.registry.find(handle).ok_or(HeapWalkError::InvalidParameter)?;
+        heap_walk_locked(heap, entry)
     }
 }
 
@@ -522,43 +570,12 @@ pub(crate) fn with_process_heap_debug_snapshot<R>(
 /// Validate the complete physical chain of every registered process heap.
 pub(crate) fn validate_process_heaps() -> bool {
     let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        if !registry.validate_all() {
-            return false;
-        }
-        let mut handles = [core::ptr::null_mut(); PRIVATE_HEAP_CAPACITY + 1];
-        let count = registry.copy_handles(&mut handles);
-        handles[..count].iter().all(|handle| {
-            heap_segments_view_locked(*handle).is_none_or(|segments| {
-                segments
-                    .iter()
-                    .filter_map(Option::as_ref)
-                    .all(|heap| heap.validate(None))
-            })
-        })
-    }
+    unsafe { process_heaps_locked() }.validate_all()
 }
 
 fn process_heap_handle() -> Option<*mut u8> {
     let _guard = lock_process_heap();
     unsafe { process_heaps_locked().process_handle() }
-}
-
-unsafe fn heap_peers_locked() -> &'static mut RegisteredHeapPeers {
-    unsafe { &mut *core::ptr::addr_of_mut!(HEAP_PEERS) }
-}
-
-unsafe fn heap_segments_locked(
-    handle: *mut u8,
-) -> Option<&'static mut [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY]> {
-    unsafe { heap_peers_locked().peers_mut(handle) }
-}
-
-unsafe fn heap_segments_view_locked(
-    handle: *mut u8,
-) -> Option<&'static [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY]> {
-    unsafe { heap_peers_locked().peers(handle) }
 }
 
 unsafe fn create_heap_segment(size: usize) -> Option<ProcessHeap> {
@@ -578,18 +595,17 @@ unsafe fn create_heap_segment(size: usize) -> Option<ProcessHeap> {
     Some(heap)
 }
 
-unsafe fn release_owned_heap(heap: ProcessHeap) {
+/// Free the memory of a part, unless it is the program's.
+unsafe fn release_part(heap: ProcessHeap) {
     let backing = heap.destroy();
     if backing.owned {
         unsafe { on_target::nt_release_virtual_memory(backing.base as u64) };
     }
 }
 
-unsafe fn retire_empty_heap_segments(
-    segments: &mut [Option<ProcessHeap>; HEAP_SEGMENT_CAPACITY],
-) {
+unsafe fn retire_empty_heap_segments(segments: &mut HeapSegments) {
     while let Some(heap) = take_redundant_empty_peer(segments) {
-        unsafe { release_owned_heap(heap) };
+        unsafe { release_part(heap) };
     }
 }
 
@@ -630,15 +646,12 @@ fn heap_walk_next_segment(
 }
 
 fn heap_walk_locked(
-    registry: &ProcessHeapRegistry,
-    handle: *mut u8,
+    heap: &RegisteredHeap,
     entry: &mut RtlHeapWalkEntry,
 ) -> Result<HeapWalkOutcome, HeapWalkError> {
-    let heap = registry
-        .find(handle)
-        .ok_or(HeapWalkError::InvalidParameter)?;
     let segments: &[Option<ProcessHeap>] =
-        unsafe { heap_segments_view_locked(handle) }.map_or(&[], |segments| segments);
+        heap.segments.as_deref().map_or(&[], |segments| segments);
+    let heap = &heap.primary;
     if entry.data_address.is_null() {
         return match heap_walk_one(heap, 0, entry)? {
             HeapWalkOutcome::Entry => Ok(HeapWalkOutcome::Entry),
@@ -709,91 +722,80 @@ pub(crate) fn unlock_registered_heap(handle: *mut u8) -> bool {
 pub(crate) fn heap_compatibility(handle: *mut u8) -> Option<u32> {
     let _heap_guard = lock_heap_operation(handle, false, false)?;
     let _guard = lock_process_heap();
-    unsafe {
-        process_heaps_locked()
-            .find(handle)
-            .map(Heap::compatibility_mode)
-    }
+    unsafe { process_heaps_locked() }
+        .find(handle)
+        .map(|heap| heap.primary.compatibility_mode())
 }
 
 /// Enable low-fragmentation compatibility mode on one registered heap.
 pub(crate) fn heap_enable_low_fragmentation(handle: *mut u8) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, false) else {
-        return false;
-    };
+    with_heap(handle, 0, |heap| heap.primary.enable_low_fragmentation()).is_some()
+}
+
+/// Run `operation` on the heap named by `handle`, under its lock unless `flags` leave that to the
+/// caller. `None` if there is no such heap.
+fn with_heap<R>(
+    handle: *mut u8,
+    flags: u32,
+    operation: impl FnOnce(&mut RegisteredHeap) -> R,
+) -> Option<R> {
+    let _heap_guard = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)?;
     let _guard = lock_process_heap();
-    unsafe {
-        process_heaps_locked()
-            .find_mut(handle)
-            .map(|heap| heap.enable_low_fragmentation())
-            .is_some()
-    }
+    // SAFETY: the guard excludes every other user of the list.
+    unsafe { process_heaps_locked() }.find_mut(handle).map(operation)
+}
+
+/// A new segment for a heap of `heap_size` bytes that has to hold `size` bytes more, and its index
+/// in `segments`.
+unsafe fn new_segment(
+    segments: &HeapSegments,
+    size: usize,
+    heap_size: usize,
+) -> Option<(usize, ProcessHeap)> {
+    let index = segments.iter().position(Option::is_none)?;
+    let segment = unsafe { create_heap_segment(process_heap_segment_size(size, heap_size)?) }?;
+    Some((index, segment))
 }
 
 /// Allocate from the heap named by `handle`.
 pub(crate) unsafe fn heap_alloc_with_flags(handle: *mut u8, size: usize, flags: u32) -> *mut u8 {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return core::ptr::null_mut();
-    };
-    let _guard = lock_process_heap();
-    let registry = unsafe { process_heaps_locked() };
-    if let Some(ptr) = registry
-        .find_mut(handle)
-        .and_then(|heap| heap.allocate_with_flags(size, flags))
-    {
-        return ptr;
-    }
-    unsafe {
-        let Some(segments) = heap_segments_locked(handle) else {
-            return core::ptr::null_mut();
-        };
-        for heap in segments.iter_mut().filter_map(Option::as_mut) {
-            if let Some(ptr) = heap.allocate_with_flags(size, flags) {
-                return ptr;
-            }
+    with_heap(handle, flags, |heap| {
+        if let Some(block) = heap
+            .parts_mut()
+            .find_map(|part| part.allocate_with_flags(size, flags))
+        {
+            return Some(block);
         }
-        let Some(slot_index) = segments.iter().position(Option::is_none) else {
-            return core::ptr::null_mut();
+        let heap_size = heap.size();
+        let segments = heap.segments.as_deref_mut()?;
+        let (index, mut segment) = unsafe { new_segment(segments, size, heap_size) }?;
+        let Some(block) = segment.allocate_with_flags(size, flags) else {
+            unsafe { release_part(segment) };
+            return None;
         };
-        let Some(segment_size) = process_heap_segment_size(size) else {
-            return core::ptr::null_mut();
-        };
-        let Some(mut heap) = create_heap_segment(segment_size) else {
-            return core::ptr::null_mut();
-        };
-        let Some(ptr) = heap.allocate_with_flags(size, flags) else {
-            release_owned_heap(heap);
-            return core::ptr::null_mut();
-        };
-        segments[slot_index] = Some(heap);
-        ptr
-    }
+        segments[index] = Some(segment);
+        Some(block)
+    })
+    .flatten()
+    .unwrap_or(core::ptr::null_mut())
 }
 
 /// Free from the exact heap named by `handle`.
 pub(crate) unsafe fn heap_free(handle: *mut u8, ptr: *mut u8, flags: u32) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return false;
-    };
-    let _guard = lock_process_heap();
-    let registry = unsafe { process_heaps_locked() };
-    if unsafe { registry.find_mut(handle).is_some_and(|heap| heap.free(ptr)) } {
-        return true;
-    }
-    unsafe {
-        let Some(segments) = heap_segments_locked(handle) else {
+    with_heap(handle, flags, |heap| unsafe {
+        if heap.primary.free(ptr) {
+            return true;
+        }
+        let Some(segments) = heap.segments.as_deref_mut() else {
             return false;
         };
-        for index in 0..segments.len() {
-            if segments[index].as_mut().is_some_and(|heap| heap.free(ptr)) {
-                retire_empty_heap_segments(segments);
-                return true;
-            }
+        let freed = segments.iter_mut().flatten().any(|segment| segment.free(ptr));
+        if freed {
+            retire_empty_heap_segments(segments);
         }
-        false
-    }
+        freed
+    })
+    .unwrap_or(false)
 }
 
 /// Reallocate within the exact heap named by `handle`.
@@ -804,22 +806,14 @@ pub(crate) unsafe fn heap_realloc_with_flags(
     flags: u32,
     in_place_only: bool,
 ) -> *mut u8 {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return core::ptr::null_mut();
-    };
-    let _guard = lock_process_heap();
-    let registry = unsafe { process_heaps_locked() };
-    let Some(base_heap) = registry.find_mut(handle) else {
-        return core::ptr::null_mut();
-    };
-    let Some(segments) = (unsafe { heap_segments_locked(handle) }) else {
-        return unsafe { base_heap.reallocate_with_flags(ptr, new_size, flags, in_place_only) }
-            .unwrap_or(core::ptr::null_mut());
-    };
-    unsafe {
+    with_heap(handle, flags, |heap| unsafe {
+        let heap_size = heap.size();
+        let RegisteredHeap { primary, segments } = heap;
+        let Some(segments) = segments.as_deref_mut() else {
+            return primary.reallocate_with_flags(ptr, new_size, flags, in_place_only);
+        };
         if let Some(result) = reallocate_in_process_segments(
-            base_heap,
+            primary,
             segments,
             ptr,
             new_size,
@@ -827,150 +821,57 @@ pub(crate) unsafe fn heap_realloc_with_flags(
             in_place_only,
         ) {
             retire_empty_heap_segments(segments);
-            return result;
+            return Some(result);
         }
-        if in_place_only
-            || (base_heap.size_of(ptr).is_none()
-                && !segments
-                .iter()
-                .filter_map(Option::as_ref)
-                .any(|heap| heap.size_of(ptr).is_some()))
-        {
-            return core::ptr::null_mut();
+        if in_place_only {
+            return None;
         }
-
-        let Some(slot_index) = segments.iter().position(Option::is_none) else {
-            return core::ptr::null_mut();
+        let owner = core::iter::once(primary)
+            .chain(segments.iter_mut().flatten())
+            .position(|part| part.size_of(ptr).is_some())?;
+        let (index, mut segment) = new_segment(segments, new_size, heap_size)?;
+        let owner = heap.parts_mut().nth(owner)?;
+        let Some(result) = owner.relocate_to(&mut segment, ptr, new_size, flags) else {
+            release_part(segment);
+            return None;
         };
-        let Some(segment_size) = process_heap_segment_size(new_size) else {
-            return core::ptr::null_mut();
-        };
-        let Some(mut heap) = create_heap_segment(segment_size) else {
-            return core::ptr::null_mut();
-        };
-        let result = if base_heap.size_of(ptr).is_some() {
-            base_heap.relocate_to(&mut heap, ptr, new_size, flags)
-        } else {
-            segments
-                .iter_mut()
-                .filter_map(Option::as_mut)
-                .find_map(|owner| owner.relocate_to(&mut heap, ptr, new_size, flags))
-        };
-        let Some(result) = result else {
-            release_owned_heap(heap);
-            return core::ptr::null_mut();
-        };
-        segments[slot_index] = Some(heap);
+        let segments = heap.segments.as_deref_mut()?;
+        segments[index] = Some(segment);
         retire_empty_heap_segments(segments);
-        result
-    }
+        Some(result)
+    })
+    .flatten()
+    .unwrap_or(core::ptr::null_mut())
 }
 
 /// Size a live allocation from the exact heap named by `handle`.
 pub(crate) unsafe fn heap_size(handle: *mut u8, ptr: *mut u8, flags: u32) -> Option<usize> {
-    let _heap_guard = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)?;
-    let _guard = lock_process_heap();
-    let registry = unsafe { process_heaps_locked() };
-    if let Some(size) = unsafe { registry.find(handle).and_then(|heap| heap.size_of(ptr)) } {
-        return Some(size);
-    }
-    unsafe {
-        heap_segments_view_locked(handle)?
-            .iter()
-            .filter_map(Option::as_ref)
-            .find_map(|heap| heap.size_of(ptr))
-    }
+    with_heap(handle, flags, |heap| heap.parts().find_map(|part| unsafe { part.size_of(ptr) }))?
 }
 
 /// Validate the complete physical chain or one exact live block on the named heap.
 pub(crate) fn heap_validate(handle: *mut u8, ptr: Option<*const u8>, flags: u32) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return false;
-    };
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        if let Some(heap) = registry.find(handle) {
-            if ptr.is_some() {
-                if heap.validate(ptr) {
-                    return true;
-                }
-            } else if !heap.validate(None) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-        if let Some(ptr) = ptr {
-            heap_segments_view_locked(handle).is_some_and(|segments| {
-                segments
-                    .iter()
-                    .filter_map(Option::as_ref)
-                    .any(|heap| heap.validate(Some(ptr)))
-            })
-        } else {
-            heap_segments_view_locked(handle).is_none_or(|segments| {
-                segments
-                    .iter()
-                    .filter_map(Option::as_ref)
-                    .all(|heap| heap.validate(None))
-            })
-        }
-    }
+    with_heap(handle, flags, |heap| match ptr {
+        Some(_) => heap.parts().any(|part| part.validate(ptr)),
+        None => heap.parts().all(|part| part.validate(None)),
+    })
+    .unwrap_or(false)
 }
 
 /// Compact a registered heap and return its largest free payload extent.
 pub(crate) fn heap_compact(handle: *mut u8, flags: u32) -> Option<usize> {
-    let _heap_guard = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)?;
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        let mut largest = registry.find(handle)?.compact()?;
-        if let Some(segments) = heap_segments_view_locked(handle) {
-            for heap in segments.iter().filter_map(Option::as_ref) {
-                largest = largest.max(heap.compact()?);
-            }
-        }
-        Some(largest)
-    }
+    with_heap(handle, flags, |heap| {
+        heap.parts().try_fold(0, |largest: usize, part| Some(largest.max(part.compact()?)))
+    })?
 }
 
 /// Zero free payload bytes in a registered heap.
 pub(crate) fn heap_zero_free_blocks(handle: *mut u8, flags: u32) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return false;
-    };
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        let Some(heap) = registry.find(handle) else {
-            return false;
-        };
-        if !heap.validate(None) {
-            return false;
-        }
-        if !heap_segments_view_locked(handle).is_none_or(|segments| {
-            segments
-                .iter()
-                .filter_map(Option::as_ref)
-                .all(|heap| heap.validate(None))
-        }) {
-            return false;
-        }
-        let ok = registry
-            .find_mut(handle)
-            .is_some_and(|heap| heap.zero_free_blocks());
-        ok && heap_segments_locked(handle)
-            .map(|segments| {
-                segments
-                    .iter_mut()
-                    .filter_map(Option::as_mut)
-                    .all(|heap| heap.zero_free_blocks())
-            })
-            .unwrap_or(true)
-    }
+    with_heap(handle, flags, |heap| {
+        heap.parts().all(|part| part.validate(None))
+            && heap.parts_mut().all(|part| part.zero_free_blocks())
+    })
+    .unwrap_or(false)
 }
 
 /// Advance a native heap-walk cursor on the exact registered heap.
@@ -978,13 +879,8 @@ pub(crate) fn heap_walk(
     handle: *mut u8,
     entry: &mut RtlHeapWalkEntry,
 ) -> Result<HeapWalkOutcome, HeapWalkError> {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, false) else {
-        return Err(HeapWalkError::InvalidParameter);
-    };
-    let _guard = lock_process_heap();
-    unsafe {
-        heap_walk_locked(process_heaps_locked(), handle, entry)
-    }
+    with_heap(handle, 0, |heap| heap_walk_locked(heap, entry))
+        .unwrap_or(Err(HeapWalkError::InvalidParameter))
 }
 
 /// Read per-allocation user metadata from the exact heap named by `handle`.
@@ -993,18 +889,7 @@ pub(crate) unsafe fn heap_user_info(
     ptr: *mut u8,
     flags: u32,
 ) -> Option<HeapUserInfo> {
-    let _heap_guard = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)?;
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        if let Some(info) = registry.find(handle).and_then(|heap| heap.user_info(ptr)) {
-            return Some(info);
-        }
-        heap_segments_view_locked(handle)?
-            .iter()
-            .filter_map(Option::as_ref)
-            .find_map(|heap| heap.user_info(ptr))
-    }
+    with_heap(handle, flags, |heap| heap.parts().find_map(|part| unsafe { part.user_info(ptr) }))?
 }
 
 /// Store a user value on an allocation from the exact heap named by `handle`.
@@ -1014,25 +899,10 @@ pub(crate) unsafe fn heap_set_user_value(
     value: usize,
     flags: u32,
 ) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return false;
-    };
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        if registry
-            .find_mut(handle)
-            .is_some_and(|heap| heap.set_user_value(ptr, value))
-        {
-            return true;
-        }
-        heap_segments_locked(handle)
-            .is_some_and(|segments| segments
-                .iter_mut()
-                .filter_map(Option::as_mut)
-                .any(|heap| heap.set_user_value(ptr, value)))
-    }
+    with_heap(handle, flags, |heap| {
+        heap.parts_mut().any(|part| unsafe { part.set_user_value(ptr, value) })
+    })
+    .unwrap_or(false)
 }
 
 /// Store user flags on an allocation from the exact heap named by `handle`.
@@ -1043,25 +913,10 @@ pub(crate) unsafe fn heap_set_user_flags(
     set: u32,
     flags: u32,
 ) -> bool {
-    let Some(_heap_guard) = lock_heap_operation(handle, false, flags & HEAP_NO_SERIALIZE != 0)
-    else {
-        return false;
-    };
-    let _guard = lock_process_heap();
-    unsafe {
-        let registry = process_heaps_locked();
-        if registry
-            .find_mut(handle)
-            .is_some_and(|heap| heap.set_user_flags(ptr, reset, set))
-        {
-            return true;
-        }
-        heap_segments_locked(handle)
-            .is_some_and(|segments| segments
-                .iter_mut()
-                .filter_map(Option::as_mut)
-                .any(|heap| heap.set_user_flags(ptr, reset, set)))
-    }
+    with_heap(handle, flags, |heap| {
+        heap.parts_mut().any(|part| unsafe { part.set_user_flags(ptr, reset, set) })
+    })
+    .unwrap_or(false)
 }
 
 /// `RtlAllocateHeap` core — allocate `size` payload bytes from the installed process heap handle.
@@ -1089,71 +944,18 @@ pub(crate) unsafe fn process_heap_alloc_with_flags(size: usize, flags: u32) -> *
 /// Returns `true` if the block was freed. A null `ptr` or a not-live pointer returns `false`.
 ///
 /// # Safety
-/// `ptr` must have come from [`process_heap_alloc`]/[`process_heap_realloc`] (the real `RtlFreeHeap`
+/// `ptr` must have come from [`process_heap_alloc`] (the real `RtlFreeHeap`
 /// trusts the caller's pointer identically). Access is serialized by the process-heap guard.
 pub(crate) unsafe fn process_heap_free(ptr: *mut u8) -> bool {
     process_heap_handle().is_some_and(|handle| unsafe { heap_free(handle, ptr, 0) })
-}
-
-/// `RtlReAllocateHeap` core — grow/shrink `ptr` to `new_size` in the process heap (in-place when
-/// possible, else allocate-copy-free, preserving the original on OOM — the Windows contract). Returns
-/// the (possibly relocated) pointer, or null on OOM / before the heap is installed.
-///
-/// # Safety
-/// `ptr` must have come from [`process_heap_alloc`]/`process_heap_realloc`.
-pub(crate) unsafe fn process_heap_realloc(ptr: *mut u8, new_size: usize) -> *mut u8 {
-    unsafe { process_heap_realloc_with_flags(ptr, new_size, 0, false) }
-}
-
-/// Reallocate a process-heap block with user metadata and in-place-only semantics.
-///
-/// # Safety
-/// `ptr` must be a live process-heap allocation.
-pub(crate) unsafe fn process_heap_realloc_with_flags(
-    ptr: *mut u8,
-    new_size: usize,
-    flags: u32,
-    in_place_only: bool,
-) -> *mut u8 {
-    let Some(handle) = process_heap_handle() else {
-        return core::ptr::null_mut();
-    };
-    unsafe { heap_realloc_with_flags(handle, ptr, new_size, flags, in_place_only) }
 }
 
 /// `RtlSizeHeap` core — the payload size of a live block (from [`process_heap_alloc`]). Returns
 /// `None` for a null / not-live pointer.
 ///
 /// # Safety
-/// `ptr` must have come from [`process_heap_alloc`]/[`process_heap_realloc`].
+/// `ptr` must have come from [`process_heap_alloc`].
 pub(crate) unsafe fn process_heap_size(ptr: *mut u8) -> Option<usize> {
     let handle = process_heap_handle()?;
     unsafe { heap_size(handle, ptr, 0) }
-}
-
-/// Read per-allocation user metadata from a live process-heap block.
-///
-/// # Safety
-/// `ptr` must be a live process-heap allocation or an invalid pointer to reject.
-pub(crate) unsafe fn process_heap_user_info(ptr: *mut u8) -> Option<HeapUserInfo> {
-    let handle = process_heap_handle()?;
-    unsafe { heap_user_info(handle, ptr, 0) }
-}
-
-/// Store a process-heap allocation's optional user value.
-///
-/// # Safety
-/// `ptr` must be a live process-heap allocation or an invalid pointer to reject.
-pub(crate) unsafe fn process_heap_set_user_value(ptr: *mut u8, value: usize) -> bool {
-    process_heap_handle()
-        .is_some_and(|handle| unsafe { heap_set_user_value(handle, ptr, value, 0) })
-}
-
-/// Update a process-heap allocation's three settable user flags.
-///
-/// # Safety
-/// `ptr` must be a live process-heap allocation or an invalid pointer to reject.
-pub(crate) unsafe fn process_heap_set_user_flags(ptr: *mut u8, reset: u32, set: u32) -> bool {
-    process_heap_handle()
-        .is_some_and(|handle| unsafe { heap_set_user_flags(handle, ptr, reset, set, 0) })
 }
