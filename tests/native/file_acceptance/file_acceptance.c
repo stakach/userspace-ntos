@@ -3184,7 +3184,8 @@ static void make_tls_library(unsigned char *file)
     store(at + TLS_DIRECTORY, base + TLS_TEMPLATE, 8);
     store(at + TLS_DIRECTORY + 8, base + TLS_INDEX, 8);
     store(at + TLS_DIRECTORY + 16, base + TLS_INDEX, 8);
-    store(at + TLS_DIRECTORY + 32, 16, 4);
+    store(at + TLS_DIRECTORY + 24, 0, 8);
+    store(at + TLS_DIRECTORY + 32, 16, 4); store(at + TLS_DIRECTORY + 36, 0, 4);
     store(at + TLS_TEMPLATE, 0x0123456789abcdefull, 8); store(at + TLS_TEMPLATE + 8, 77, 8);
     store(at + TLS_INDEX, ~0u, 4);
     unsigned char *added = file + u32(relocations + 20) + u32(relocations + 8);
