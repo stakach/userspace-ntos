@@ -104,6 +104,11 @@ IMPORT NTSTATUS NtDebugContinue(HANDLE, CLIENT_ID *, NTSTATUS);
 IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t *);
 IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
+IMPORT void *RtlCreateHeap(uint32_t, void *, size_t, size_t, void *, void *);
+IMPORT void *RtlDestroyHeap(void *);
+IMPORT void *RtlAllocateHeap(void *, uint32_t, size_t);
+IMPORT uint32_t RtlGetProcessHeaps(uint32_t, void **);
+IMPORT NTSTATUS RtlEnumProcessHeaps(NTSTATUS (*)(void *, void *), void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
 IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
 IMPORT int __C_specific_handler(void *, void *, void *, void *);
@@ -2936,6 +2941,60 @@ static void library_case(void)
     ++completed;
 }
 
+/* A process has as many heaps as it wants, and every list of them names them all. */
+enum { HEAPS = 40, HEAP_STOP = 20 };
+static struct { void *all[HEAPS + 8]; uint32_t count, stop; } enumerated;
+static NTSTATUS enumerate_heap(void *heap, void *context)
+{
+    if (context != &enumerated || enumerated.count == HEAPS + 8) fail();
+    enumerated.all[enumerated.count++] = heap;
+    return enumerated.count == enumerated.stop ? BAD_PARAMETER : SUCCESS;
+}
+static uint64_t same_heaps(void **first, void **second, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) if (first[i] != second[i]) return 0;
+    return 1;
+}
+static void heap_list_case(void)
+{
+    const unsigned char *peb; __asm__("movq %%gs:0x60, %0" : "=r"(peb));
+    void *heaps[HEAPS], *all[HEAPS + 8]; uint32_t *blocks[HEAPS];
+    uint32_t before = RtlGetProcessHeaps(0, 0);
+    if (before > 8) fail();
+    uint64_t made = 0, listed = 0, kept = 0, destroyed = 0;
+    for (uint32_t i = 0; i < HEAPS; ++i) {
+        heaps[i] = RtlCreateHeap(2, 0, 0, 0, 0, 0);
+        blocks[i] = heaps[i] ? RtlAllocateHeap(heaps[i], 0, 64) : 0;
+        if (!blocks[i]) break;
+        *blocks[i] = i; ++made;
+    }
+    eq("heap-list", "made", made, HEAPS);
+    eq("heap-list", "count", RtlGetProcessHeaps(HEAPS + 8, all) - before, HEAPS);
+    eq("heap-list", "process-heap", all[0] == *(void *const *)(peb + 0x30), 1);
+    for (uint32_t i = 0; i < HEAPS; ++i) {
+        for (uint32_t j = 0; j < before + HEAPS; ++j) listed += all[j] == heaps[i];
+        kept += *blocks[i] == i;
+    }
+    eq("heap-list", "listed", listed, HEAPS);
+    eq("heap-list", "kept", kept, HEAPS);
+    eq("heap-list", "peb-count", u32(peb + 0xe8) - before, HEAPS);
+    eq("heap-list", "peb-room", u32(peb + 0xec) >= u32(peb + 0xe8), 1);
+    eq("heap-list", "peb-same", same_heaps(all, *(void **const *)(peb + 0xf0), before + HEAPS), 1);
+    status("heap-enumerate", RtlEnumProcessHeaps(enumerate_heap, &enumerated), SUCCESS);
+    eq("heap-enumerate", "count", enumerated.count - before, HEAPS);
+    eq("heap-enumerate", "same", same_heaps(all, enumerated.all, before + HEAPS), 1);
+    enumerated.count = 0; enumerated.stop = HEAP_STOP;
+    status("heap-enumerate-stop", RtlEnumProcessHeaps(enumerate_heap, &enumerated), BAD_PARAMETER);
+    eq("heap-enumerate-stop", "count", enumerated.count, HEAP_STOP);
+    for (uint32_t i = 0; i < HEAPS; i += 2) destroyed += RtlDestroyHeap(heaps[i]) == 0;
+    for (uint32_t i = 1; i < HEAPS; i += 2) {
+        destroyed += RtlAllocateHeap(heaps[i], 0, 64) != 0 && *blocks[i] == i
+            && RtlDestroyHeap(heaps[i]) == 0;
+    }
+    eq("heap-list-empty", "destroyed", destroyed, HEAPS);
+    eq("heap-list-empty", "count", RtlGetProcessHeaps(0, 0), before);
+}
+
 /* A private namespace is found by its boundary alone, by callers inside that boundary, until it is
    deleted or its last handle closes. */
 static uint32_t *boundary(const char *text, unsigned char *sid)
@@ -3192,6 +3251,7 @@ void NtProcessStartup(void *peb)
     segment_case();
     private_security_case();
     library_case();
+    heap_list_case();
     thread_context_case();
     unwind_case();
     directory_ex_case();
