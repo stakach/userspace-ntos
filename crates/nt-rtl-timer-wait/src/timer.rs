@@ -1,8 +1,8 @@
 //! The timer queues of a process.
 
 use crate::{
-    slots::{Full, SlotTable},
-    CompletionMode, DeletePlan, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    CompletionMode, DeletePlan, Full, Refusal, SlotTable, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER,
 };
 use nt_rtl_work_item::WorkItemFlags;
 
@@ -21,14 +21,6 @@ pub struct TimerSpec {
     pub due_ms: u32,
     pub period_ms: u32,
     pub flags: WorkItemFlags,
-}
-
-/// Why no timer was created.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Refusal {
-    /// The table of timers needs more room first.
-    Full(Full),
-    Status(u32),
 }
 
 /// Whether the scheduler sleeps past the deadline of the timer.

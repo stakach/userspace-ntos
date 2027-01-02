@@ -650,6 +650,7 @@ dependencies = [
  "nt-printf",
  "nt-rtl",
  "nt-security",
+ "nt-slot-table",
  "nt-syscall-abi",
  "nt-thread-start",
  "nt-unwind",
@@ -831,6 +832,7 @@ name = "nt-rtl-timer-wait"
 version = "0.1.0"
 dependencies = [
  "nt-rtl-work-item",
+ "nt-slot-table",
 ]
 
 [[package]]
@@ -861,6 +863,10 @@ version = "0.1.0"
 dependencies = [
  "nt-register-access",
 ]
+
+[[package]]
+name = "nt-slot-table"
+version = "0.1.0"
 
 [[package]]
 name = "nt-smbios"
