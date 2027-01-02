@@ -105,6 +105,10 @@ IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t
 IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
+IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
+IMPORT NTSTATUS RtlIsNormalizedString(uint32_t, const uint16_t *, int32_t, unsigned char *);
+IMPORT NTSTATUS RtlIdnToAscii(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
+IMPORT NTSTATUS RtlIdnToUnicode(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
 IMPORT int __C_specific_handler(void *, void *, void *, void *);
 IMPORT void RtlUserThreadStart(void *, void *);
@@ -2419,6 +2423,31 @@ static void io_counters_case(void)
     ++completed;
 }
 
+/* An "e" and its accent join, and a name takes the form that a name server knows. */
+static void unicode_normalization_case(void)
+{
+    static const uint16_t apart[] = {'e', 0x301, 0}, joined[] = {0xe9, 0};
+    static const uint16_t name[] = {'b', 0xfc, 'c', 'h', 'e', 'r', '.', 'd', 'e', 0};
+    static const uint16_t ascii[] = {'x','n','-','-','b','c','h','e','r','-','k','v','a','.','d','e',0};
+    uint16_t text[32]; int32_t length = 0; unsigned char normal = 9;
+    status("normalize-length", RtlNormalizeString(1, apart, -1, 0, &length), SUCCESS);
+    eq("normalize-length", "units", (uint32_t)length, 9);
+    status("normalize", RtlNormalizeString(1, apart, -1, text, &length), SUCCESS);
+    eq("normalize", "text", length == 2 && same(text, joined, sizeof(joined)), 1);
+    status("normalized-not", RtlIsNormalizedString(1, apart, -1, &normal), SUCCESS);
+    eq("normalized-not", "normal", normal, 0);
+    status("normalized", RtlIsNormalizedString(1, joined, -1, &normal), SUCCESS);
+    eq("normalized", "normal", normal, 1);
+    status("normalize-form", RtlNormalizeString(3, apart, -1, text, &length), (NTSTATUS)0xc0000034u);
+    length = 32;
+    status("name-to-ascii", RtlIdnToAscii(0, name, -1, text, &length), SUCCESS);
+    eq("name-to-ascii", "text", length == 17 && same(text, ascii, sizeof(ascii)), 1);
+    length = 32;
+    status("name-to-unicode", RtlIdnToUnicode(0, ascii, -1, text, &length), SUCCESS);
+    eq("name-to-unicode", "text", length == 10 && same(text, name, sizeof(name)), 1);
+    ++completed;
+}
+
 static void mapped_file_case(void)
 {
     const char *name = "\\SystemRoot\\Fonts\\ntos-mapped.tmp";
@@ -3198,6 +3227,7 @@ void NtProcessStartup(void *peb)
     last_known_good_case();
     process_list_case();
     io_counters_case();
+    unicode_normalization_case();
     processor_topology_case();
     processor_time_case();
     handle_list_case();
@@ -3209,7 +3239,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 60);
+    eq("PASS", "cases", completed, 61);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

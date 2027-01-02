@@ -97,6 +97,10 @@ EXPORTS
     RtlCaptureContext
     RtlLookupFunctionEntry
     RtlVirtualUnwind
+    RtlNormalizeString
+    RtlIsNormalizedString
+    RtlIdnToAscii
+    RtlIdnToUnicode
     RtlUnwindEx
     __C_specific_handler
     RtlUserThreadStart

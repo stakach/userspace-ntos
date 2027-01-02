@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod locale;
+pub mod normalization;
 pub mod oem;
 
 /// Default ANSI code page used during the current NT bootstrap.
