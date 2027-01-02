@@ -3,6 +3,10 @@
 //! A table never allocates: whoever needs more room allocates it before they lock the table. Ntdll
 //! allocates from the process heap, whose lock another thread can hold while it waits for the table.
 
+#![no_std]
+
+extern crate alloc;
+
 use alloc::{boxed::Box, vec::Vec};
 
 /// The slots of the first block. Each further block doubles the table.
@@ -31,6 +35,14 @@ pub struct Room<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Full {
     block: usize,
+}
+
+/// Why a table got no new entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// It needs more room first.
+    Full(Full),
+    Status(u32),
 }
 
 impl Full {
