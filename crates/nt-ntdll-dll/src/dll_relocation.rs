@@ -14,8 +14,7 @@ const IMAGE_MACHINE_TYPE_MISMATCH: u32 = 0x4000_000e;
 
 struct ViewOwner {
     next: *mut ViewOwner,
-    name: [u8; 180],
-    name_len: usize,
+    name: Vec<u16>,
     base: u64,
     size: u64,
     protections: Vec<ProtectionChange>,
@@ -30,16 +29,11 @@ pub(super) struct DllLoad {
 }
 
 impl DllLoad {
-    pub(super) unsafe fn reserve(name: &[u8]) -> Result<Self, u32> {
-        if name.len() > 180 {
-            return Err(INVALID_IMAGE);
-        }
+    /// `name` is the image's path, in one case.
+    pub(super) unsafe fn reserve(name: Vec<u16>) -> Result<Self, u32> {
         let mut cursor = unsafe { VIEWS };
         while !cursor.is_null() {
-            let matches = unsafe {
-                (*cursor).name_len == name.len() && (&(*cursor).name)[..name.len()] == *name
-            };
-            if matches {
+            if unsafe { (*cursor).name == name } {
                 return Err(CONFLICT);
             }
             cursor = unsafe { (*cursor).next };
@@ -49,15 +43,12 @@ impl DllLoad {
         if owner.is_null() {
             return Err(NO_MEMORY);
         }
-        let mut captured_name = [0; 180];
-        captured_name[..name.len()].copy_from_slice(name);
         unsafe {
             ptr::write(
                 owner,
                 ViewOwner {
                     next: VIEWS,
-                    name: captured_name,
-                    name_len: name.len(),
+                    name,
                     base: 0,
                     size: 0,
                     protections: Vec::new(),

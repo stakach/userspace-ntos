@@ -76,6 +76,25 @@ fn ascii(text: &[u8]) -> impl Iterator<Item = u16> + '_ {
     text.iter().map(|&byte| u16::from(byte))
 }
 
+/// The start of a name: a record has room for two.
+fn bounded(name: &[u16]) -> impl Iterator<Item = u16> + '_ {
+    name.iter().copied().take(96)
+}
+
+/// The module of `path` as the records name it: lowercase, without `.dll`. Returns its length.
+pub fn module_stem(path: &[u16], stem: &mut [u8]) -> usize {
+    let name = super::file_name_redirection::file_name(path);
+    let mut length = 0;
+    for (slot, &unit) in stem.iter_mut().zip(name) {
+        *slot = u8::try_from(unit).unwrap_or(b'?').to_ascii_lowercase();
+        length += 1;
+    }
+    if length == name.len() && stem[..length].ends_with(b".dll") {
+        length -= 4;
+    }
+    length
+}
+
 fn finish(mut record: FailureRecord, status: u32) -> FailureRecord {
     let _ = core::write!(&mut record, " status=0x{status:08x}\n");
     record
@@ -105,33 +124,33 @@ pub fn record_procedure_miss(
 }
 
 /// A DLL that could not be loaded: the name asked for and the name file-name redirection opened.
-pub fn record_load_failure(requested: &[u8], opened: &[u8], status: u32) -> FailureRecord {
+pub fn record_load_failure(requested: &[u16], opened: &[u16], status: u32) -> FailureRecord {
     let mut record = FailureRecord::new();
     record.push_bytes(b"[ldr-load-failed] name=");
-    push_quoted(&mut record, ascii(requested));
+    push_quoted(&mut record, bounded(requested));
     if opened != requested {
         record.push_bytes(b" open=");
-        push_quoted(&mut record, ascii(opened));
+        push_quoted(&mut record, bounded(opened));
     }
     finish(record, status)
 }
 
 /// A DLL name that file-name redirection sent to another image, and how its load ended.
-pub fn record_redirected_load(requested: &[u8], opened: &[u8], status: u32, base: u64) -> FailureRecord {
+pub fn record_redirected_load(requested: &[u16], opened: &[u16], status: u32, base: u64) -> FailureRecord {
     let mut record = FailureRecord::new();
     record.push_bytes(b"[ldr-redirect] name=");
-    push_quoted(&mut record, ascii(requested));
+    push_quoted(&mut record, bounded(requested));
     record.push_bytes(b" open=");
-    push_quoted(&mut record, ascii(opened));
+    push_quoted(&mut record, bounded(opened));
     let _ = core::write!(&mut record, " base=0x{base:x}");
     finish(record, status)
 }
 
 /// A module loaded from a redirected path was unloaded.
-pub fn record_redirected_unload(path: &[u8], base: u64, status: u32) -> FailureRecord {
+pub fn record_redirected_unload(path: &[u16], base: u64, status: u32) -> FailureRecord {
     let mut record = FailureRecord::new();
     record.push_bytes(b"[ldr-unload-redirected] path=");
-    push_quoted(&mut record, ascii(path));
+    push_quoted(&mut record, bounded(path));
     let _ = core::write!(&mut record, " base=0x{base:x}");
     finish(record, status)
 }
@@ -140,13 +159,30 @@ pub fn record_redirected_unload(path: &[u8], base: u64, status: u32) -> FailureR
 pub fn record_section_lookup_failure(section_id: u32, key: &[u16], status: u32) -> FailureRecord {
     let mut record = FailureRecord::new();
     let _ = core::write!(&mut record, "[actctx-lookup-failed] section={section_id} key=");
-    push_quoted(&mut record, key.iter().copied().take(96));
+    push_quoted(&mut record, bounded(key));
     finish(record, status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wide(text: &str) -> alloc::vec::Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_module_is_named_by_its_stem() {
+        let mut stem = [0u8; 12];
+        let mut name = |path: &str| {
+            let length = module_stem(&wide(path), &mut stem);
+            alloc::string::String::from_utf8(stem[..length].to_vec()).unwrap()
+        };
+        assert_eq!(name("C:\\Windows\\System32\\USER32.dll"), "user32");
+        assert_eq!(name("C:\\a\\winspool.drv"), "winspool.drv");
+        assert_eq!(name("C:\\a\\\u{416}.dll"), "?");
+        assert_eq!(name("C:\\a\\0123456789abcd.dll"), "0123456789ab");
+    }
 
     #[test]
     fn names_the_module_and_export_of_a_failed_procedure_lookup() {
@@ -164,15 +200,15 @@ mod tests {
     fn names_the_requested_and_opened_dll_of_a_failed_load() {
         assert_eq!(
             record_load_failure(
-                b"api-ms-win-composition-windowmanager-l1-1-0.dll",
-                b"udwm.dll",
+                &wide("api-ms-win-composition-windowmanager-l1-1-0.dll"),
+                &wide("udwm.dll"),
                 0xc000_0135
             )
             .bytes(),
             &b"[ldr-load-failed] name=\"api-ms-win-composition-windowmanager-l1-1-0.dll\" open=\"udwm.dll\" status=0xc0000135\n"[..]
         );
         assert_eq!(
-            record_load_failure(b"system32\\nfs41_np.dll", b"system32\\nfs41_np.dll", 0xc000_0135)
+            record_load_failure(&wide("system32\\nfs41_np.dll"), &wide("system32\\nfs41_np.dll"), 0xc000_0135)
                 .bytes(),
             &b"[ldr-load-failed] name=\"system32\\nfs41_np.dll\" status=0xc0000135\n"[..]
         );
@@ -181,7 +217,7 @@ mod tests {
     #[test]
     fn names_the_redirected_image_and_its_base() {
         assert_eq!(
-            record_redirected_load(b"comctl32.dll", b"c:\\w\\winsxs\\a\\comctl32.dll", 0, 0x7ff0_0000).bytes(),
+            record_redirected_load(&wide("comctl32.dll"), &wide("c:\\w\\winsxs\\a\\comctl32.dll"), 0, 0x7ff0_0000).bytes(),
             &b"[ldr-redirect] name=\"comctl32.dll\" open=\"c:\\w\\winsxs\\a\\comctl32.dll\" base=0x7ff00000 status=0x00000000\n"[..]
         );
     }
@@ -189,7 +225,7 @@ mod tests {
     #[test]
     fn names_an_unloaded_redirected_module() {
         assert_eq!(
-            record_redirected_unload(b"c:\\a\\x.dll", 0x10000, 0).bytes(),
+            record_redirected_unload(&wide("c:\\a\\x.dll"), 0x10000, 0).bytes(),
             &b"[ldr-unload-redirected] path=\"c:\\a\\x.dll\" base=0x10000 status=0x00000000\n"[..]
         );
     }
@@ -205,9 +241,12 @@ mod tests {
 
     #[test]
     fn a_long_name_is_truncated_not_dropped() {
-        let record = record_load_failure(&[b'a'; 400], &[b'a'; 400], 0xc000_0135);
-        assert_eq!(record.bytes().len(), 320);
+        let name = [b'a' as u16; 400];
+        let record = record_load_failure(&name, &name, 0xc000_0135);
         assert!(record.bytes().starts_with(b"[ldr-load-failed] name=\"aaaa"));
+        assert!(record.bytes().ends_with(b"a\" status=0xc0000135\n"));
+        let record = record_procedure_miss(&[b'a'; 400], None, 1, 0xc000_0135);
+        assert_eq!(record.bytes().len(), 320);
     }
 
     #[test]

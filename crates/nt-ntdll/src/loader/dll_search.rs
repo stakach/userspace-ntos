@@ -242,8 +242,6 @@ impl DllSearchState {
     }
 }
 
-/// The object name the loader opens System32 images under.
-const SYSTEM32_NT: &[u8] = b"\\SystemRoot\\System32\\";
 const BACKSLASH: u16 = b'\\' as u16;
 const SEPARATOR: u16 = b';' as u16;
 
@@ -251,21 +249,10 @@ const SEPARATOR: u16 = b';' as u16;
 /// links to, and `\SystemRoot\...` is under the Windows directory.
 fn application_image_path(context: &ProcessSearchContext<'_>) -> Vec<u16> {
     let image = context.image_path;
-    let strip = |prefix: &[u8]| {
-        (image.len() >= prefix.len()
-            && eq_ignore_ascii_case(
-                &image[..prefix.len()],
-                &prefix
-                    .iter()
-                    .map(|&byte| u16::from(byte))
-                    .collect::<Vec<u16>>(),
-            ))
-        .then(|| &image[prefix.len()..])
-    };
-    if let Some(rest) = strip(b"\\??\\") {
+    if let Some(rest) = strip_ascii_prefix(image, b"\\??\\") {
         return rest.to_vec();
     }
-    if let Some(rest) = strip(b"\\SystemRoot\\") {
+    if let Some(rest) = strip_ascii_prefix(image, b"\\SystemRoot\\") {
         let mut path = system_directory(context.system_root, b"\\");
         path.extend_from_slice(rest);
         return path;
@@ -280,7 +267,31 @@ fn opaque_cookie(issued: u64) -> u64 {
     issued.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-fn system_directory(system_root: &[u16], leaf: &[u8]) -> Vec<u16> {
+/// What follows the ASCII `prefix` of `path`, in any case.
+pub(super) fn strip_ascii_prefix<'a>(path: &'a [u16], prefix: &[u8]) -> Option<&'a [u16]> {
+    let (head, rest) = path.split_at_checked(prefix.len())?;
+    head.iter()
+        .zip(prefix)
+        .all(|(&unit, byte)| unit < 0x80 && (unit as u8).eq_ignore_ascii_case(byte))
+        .then_some(rest)
+}
+
+/// The object name of the full DOS path `path`. A file of the Windows directory is opened under
+/// `\SystemRoot`, which exists before the drive letters do.
+pub(super) fn object_name(path: &[u16], system_root: &[u16]) -> Option<Vec<u16>> {
+    let windows = system_directory(system_root, b"\\");
+    if windows.len() > 1
+        && path.len() > windows.len()
+        && eq_ignore_ascii_case(&path[..windows.len()], &windows)
+    {
+        let mut name: Vec<u16> = b"\\SystemRoot\\".iter().map(|&byte| byte.into()).collect();
+        name.extend_from_slice(&path[windows.len()..]);
+        return Some(name);
+    }
+    dos_path_name_to_nt_path_name(path)
+}
+
+pub(super) fn system_directory(system_root: &[u16], leaf: &[u8]) -> Vec<u16> {
     let mut root = system_root;
     while let Some((&last, rest)) = root.split_last() {
         if last != BACKSLASH && last != b'/' as u16 {
@@ -304,47 +315,21 @@ impl Default for DllSearchState {
     }
 }
 
-/// One directory a relative DLL name is tried in.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SearchDirectory {
-    /// NT object-name prefix, with a trailing separator.
-    nt: Vec<u16>,
-    /// Full DOS path with a trailing separator; empty for a system directory, whose images keep
-    /// their `\SystemRoot` identity.
-    dos: Vec<u16>,
-}
-
-impl SearchDirectory {
-    pub fn nt_prefix(&self) -> &[u16] {
-        &self.nt
-    }
-
-    /// The DOS directory of an image found here, or `None` for a system directory.
-    pub fn dos_prefix(&self) -> Option<&[u16]> {
-        (!self.dos.is_empty()).then_some(&self.dos[..])
-    }
-}
-
 /// The ordered directories a load searches. Nested loads can retain the same immutable plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchPlan {
-    directories: Arc<[SearchDirectory]>,
+    /// Full DOS paths, each with a trailing separator.
+    directories: Arc<[Vec<u16>]>,
+    system_root: Arc<[u16]>,
 }
 
 impl SearchPlan {
-    /// Parse a `;`-separated DLL search path. Entries resolve against `current_directory`; the
-    /// System32, System and Windows directories of `system_root` become their `\SystemRoot`
-    /// names; a directory listed twice is searched once.
+    /// Parse a `;`-separated DLL search path. Entries resolve against `current_directory`; a
+    /// directory listed twice is searched once, and the system directories have one spelling.
     pub fn from_dll_path(path: &[u16], current_directory: &[u16], system_root: &[u16]) -> Self {
-        let system: [(Vec<u16>, &[u8]); 3] = [
-            (system_directory(system_root, b"\\system32"), SYSTEM32_NT),
-            (
-                system_directory(system_root, b"\\system"),
-                b"\\SystemRoot\\System\\",
-            ),
-            (system_directory(system_root, b""), b"\\SystemRoot\\"),
-        ];
-        let mut directories: Vec<SearchDirectory> = Vec::new();
+        let system = [&b"\\System32"[..], b"\\System", b""]
+            .map(|leaf| system_directory(system_root, leaf));
+        let mut directories: Vec<Vec<u16>> = Vec::new();
         for entry in path
             .split(|&unit| unit == SEPARATOR)
             .filter(|entry| !entry.is_empty())
@@ -352,55 +337,38 @@ impl SearchPlan {
             let Some(full) = full_path_name(entry, current_directory, |_| None) else {
                 continue;
             };
-            let mut dos = full.path;
-            while dos.len() > 3 && dos.last() == Some(&BACKSLASH) {
-                dos.pop();
+            let mut directory = full.path;
+            while directory.len() > 3 && directory.last() == Some(&BACKSLASH) {
+                directory.pop();
             }
-            let directory = match system.iter().find(|(directory, _)| {
-                !system_root.is_empty() && eq_ignore_ascii_case(&dos, directory)
-            }) {
-                Some((_, nt)) => SearchDirectory {
-                    nt: nt.iter().map(|&byte| u16::from(byte)).collect(),
-                    dos: Vec::new(),
-                },
-                None => {
-                    let Some(mut nt) = dos_path_name_to_nt_path_name(&dos) else {
-                        continue;
-                    };
-                    if dos.last() != Some(&BACKSLASH) {
-                        dos.push(BACKSLASH);
-                    }
-                    if nt.last() != Some(&BACKSLASH) {
-                        nt.push(BACKSLASH);
-                    }
-                    SearchDirectory { nt, dos }
-                }
-            };
+            if let Some(known) = system
+                .iter()
+                .find(|known| !system_root.is_empty() && eq_ignore_ascii_case(&directory, known))
+            {
+                directory.clone_from(known);
+            }
+            if directory.last() != Some(&BACKSLASH) {
+                directory.push(BACKSLASH);
+            }
             if !directories
                 .iter()
-                .any(|known| eq_ignore_ascii_case(&known.nt, &directory.nt))
+                .any(|known| eq_ignore_ascii_case(known, &directory))
             {
                 directories.push(directory);
             }
         }
         Self {
             directories: directories.into(),
+            system_root: system_root.into(),
         }
     }
 
-    /// System32 alone: where a name redirected to a System32 image (an API-set host or a
-    /// side-by-side System32 redirection) is opened, whatever the load's search path.
-    pub fn system32() -> Self {
-        Self {
-            directories: Arc::from([SearchDirectory {
-                nt: SYSTEM32_NT.iter().map(|&byte| u16::from(byte)).collect(),
-                dos: Vec::new(),
-            }]),
-        }
-    }
-
-    pub fn directories(&self) -> &[SearchDirectory] {
+    pub fn directories(&self) -> &[Vec<u16>] {
         &self.directories
+    }
+
+    pub(super) fn system_root(&self) -> &[u16] {
+        &self.system_root
     }
 }
 
@@ -410,6 +378,7 @@ mod tests {
 
     use super::*;
     use crate::loader::dll_open_name::{search, OpenOutcome};
+    use crate::loader::file_name_redirection::LoadName;
     use std::collections::BTreeSet;
     use std::string::String;
 
@@ -454,7 +423,8 @@ mod tests {
 
     /// Resolve `name` through `plan` over a file system holding `files` (NT names, any case).
     fn resolve(name: &str, plan: &SearchPlan, files: &BTreeSet<String>) -> Option<String> {
-        search(name.as_bytes(), plan, |nt_path| {
+        let name = LoadName::from_requested(name.encode_utf16()).unwrap();
+        search(&name, plan, |_, nt_path| {
             if files.contains(&text(nt_path).to_ascii_lowercase()) {
                 OpenOutcome::Opened(text(nt_path))
             } else {
@@ -488,11 +458,9 @@ mod tests {
             Some("\\??\\C:\\plugins\\codec.dll")
         );
         assert_eq!(resolve("codec.dll", &system_only(&process), &disk), None);
-        let found = search(b"codec.dll", &plan, |_| OpenOutcome::Opened(())).unwrap();
-        assert_eq!(
-            found.dos_path.map(|path| text(&path)).as_deref(),
-            Some("C:\\plugins\\codec.dll")
-        );
+        let name = LoadName::from_requested(units("codec")).unwrap();
+        let found = search(&name, &plan, |_, _| OpenOutcome::Opened(())).unwrap();
+        assert_eq!(text(&found.path), "C:\\plugins\\codec.dll");
     }
 
     #[test]
@@ -513,42 +481,34 @@ mod tests {
             core::ptr::eq(enclosing.directories(), retained.directories()),
             "cloning the immutable load plan must share its directory storage"
         );
-        let first = &enclosing.directories()[0];
-        let retained_first = &retained.directories()[0];
-        assert!(core::ptr::eq(first.nt_prefix(), retained_first.nt_prefix()));
-        assert!(core::ptr::eq(
-            first.dos_prefix().unwrap(),
-            retained_first.dos_prefix().unwrap()
-        ));
         drop(enclosing);
         assert_eq!(
             resolve("codec.dll", &retained, &disk).as_deref(),
             Some("\\??\\C:\\plugins\\codec.dll")
         );
         assert_eq!(retained.directories().len(), 2);
-        assert!(retained.directories()[1].dos_prefix().is_none());
+        assert_eq!(text(&retained.directories()[1]), "C:\\Windows\\System32\\");
     }
 
     #[test]
-    fn system_directories_keep_their_systemroot_names_in_any_spelling() {
+    fn system_directories_have_one_spelling() {
         let process = Process::new("C:\\apps\\tool.exe");
         let plan = process.plan(&units(
             "c:/windows/SYSTEM32/;C:\\Windows\\System;c:\\windows\\;C:\\Windows\\system32",
         ));
-        let prefixes: Vec<String> = plan
-            .directories()
-            .iter()
-            .map(|d| text(d.nt_prefix()))
-            .collect();
+        let directories: Vec<String> = plan.directories().iter().map(|d| text(d)).collect();
         assert_eq!(
-            prefixes,
-            [
-                "\\SystemRoot\\System32\\",
-                "\\SystemRoot\\System\\",
-                "\\SystemRoot\\"
-            ]
+            directories,
+            ["C:\\Windows\\System32\\", "C:\\Windows\\System\\", "C:\\Windows\\"]
         );
-        assert!(plan.directories().iter().all(|d| d.dos_prefix().is_none()));
+    }
+
+    #[test]
+    fn a_file_of_the_windows_directory_is_opened_under_systemroot() {
+        let name = |path: &str| text(&object_name(&units(path), &units("C:\\Windows")).unwrap());
+        assert_eq!(name("c:\\WINDOWS\\System32\\x.dll"), "\\SystemRoot\\System32\\x.dll");
+        assert_eq!(name("C:\\Windows.old\\x.dll"), "\\??\\C:\\Windows.old\\x.dll");
+        assert_eq!(name("\\\\server\\share\\x.dll"), "\\??\\UNC\\server\\share\\x.dll");
     }
 
     /// Boot pin: under the default order (image directory first) and under the path the ReactOS
@@ -630,8 +590,8 @@ mod tests {
             .dll_path(None, 0, &smss.context())
             .unwrap();
         assert_eq!(
-            text(smss.plan(&default_path).directories()[0].nt_prefix()),
-            "\\SystemRoot\\System32\\"
+            text(&smss.plan(&default_path).directories()[0]),
+            "C:\\Windows\\System32\\"
         );
     }
 
@@ -854,22 +814,19 @@ mod tests {
         assert_eq!(state.default_flags, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     }
 
+    /// An api-set contract becomes the full path of its host, which no directory can shadow.
     #[test]
-    fn a_system32_redirection_opens_only_in_system32() {
-        let disk = files(&[
-            "\\??\\C:\\apps\\kernelbase.dll",
-            "\\SystemRoot\\System32\\kernelbase.dll",
-        ]);
+    fn a_full_path_opens_only_that_file() {
+        let process = Process::new("C:\\apps\\tool.exe");
+        let plan = process.plan(&units("C:\\apps;C:\\Windows"));
+        let host = "C:\\Windows\\System32\\kernelbase.dll";
+        let shadow = "\\??\\C:\\apps\\kernelbase.dll";
         assert_eq!(
-            resolve("kernelbase.dll", &SearchPlan::system32(), &disk).as_deref(),
+            resolve(host, &plan, &files(&[shadow, "\\SystemRoot\\System32\\kernelbase.dll"])).as_deref(),
             Some("\\SystemRoot\\System32\\kernelbase.dll")
         );
         assert_eq!(
-            resolve(
-                "rshell.dll",
-                &SearchPlan::system32(),
-                &files(&["\\SystemRoot\\rshell.dll"])
-            ),
+            resolve(host, &plan, &files(&[shadow, "\\SystemRoot\\kernelbase.dll"])),
             None
         );
     }

@@ -104,7 +104,7 @@ pub(super) struct SnapTimingSample {
 }
 
 impl RuntimeLoadTrace {
-    pub(super) fn begin(name: &[u8]) -> Self {
+    pub(super) fn begin(name: &[u16]) -> Self {
         let ordinal = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         let sampled = ordinal <= FIRST_CALLS || ordinal.is_power_of_two();
         let entered = sampled.then(counter).flatten();
@@ -118,7 +118,13 @@ impl RuntimeLoadTrace {
             at = append(&mut message, at, b" qpc=0x");
             at = crate::write_u64_hex(&mut message, at, tick);
             at = append(&mut message, at, b" name=\"");
-            at = append(&mut message, at, &name[..name.len().min(96)]);
+            for &unit in name.iter().take(96) {
+                let byte = match unit {
+                    0x20..=0x7e => unit as u8,
+                    _ => b'?',
+                };
+                at = append(&mut message, at, &[byte]);
+            }
             at = append(&mut message, at, b"\"\n");
             emit(&message[..at]);
         }
