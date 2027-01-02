@@ -13,10 +13,12 @@ try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
     from .ci_kvm_console_text import CELL_WIDTH, read_cells
     from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
+    from .ci_kvm_label import NETWORK_CONNECTION, shows_label
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
     from ci_kvm_console_text import CELL_WIDTH, read_cells
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
+    from ci_kvm_label import NETWORK_CONNECTION, shows_label
 
 
 # `\w` counts the underscore as a letter; OCR reads a console's left edge as one.
@@ -118,12 +120,14 @@ LOOPBACK_ADDRESS = "127.0.0.1"
 GATEWAY_ADDRESS = "10.0.2.2"
 # The same on the network of the second card.
 SECOND_GATEWAY_ADDRESS = "10.0.3.2"
-# A name that the public name servers keep for such uses.
+# Programs that once took the desktop with them when taskkill ended them.
+KILLED_PROGRAMS = ("taskmgr11", "sndvol32", "eventvwr")
 # The programs that the `programs` profile starts, one after the other, from two command lines.
 PROGRAM_GROUPS = (
     ("notepad", "calc", "regedit", "taskmgr", "winmine", "charmap"),
     ("mspaint", "wordpad", "winver", "sol", "devmgmt", "msinfo32"),
 )
+# A name that the public name servers keep for such uses.
 LOOKUP_NAME = "example.com"
 # OCR can read the zero of `Lost 0 (0% loss)` as a letter or a symbol, but not as another digit.
 DAYTIME = re.compile(
@@ -253,6 +257,18 @@ def contains_process_list(text, names):
 def contains_run_dialog(text):
     """Require the prompt of Explorer's Run dialog."""
     return re.search(r"(?i)name\s+of\s+a\s+program", text) is not None
+
+
+def contains_control_panel(text):
+    """Require the category view of the Control Panel: its heading and most of its categories.
+
+    The window draws its frame and heading first, and it can lose the last letters of a name.
+    """
+    categories = ("system and security", "user accounts and fam", "network and internet",
+                  "appearance and person", "hardware and sound", "clock, language", "ease of access")
+    words = " ".join(text.lower().split())
+    return (re.search(r"adjust your computer\W?s settings", words) is not None and
+            sum(category in words for category in categories) >= 5)
 
 
 def contains_new_notepad(text):
@@ -1760,6 +1776,25 @@ def prove_process_list(image, names):
 def prove_run_dialog(image):
     """Require that the Run dialog is on the screen."""
     return _prove_image(image, contains_run_dialog, "Run dialog not visible")
+
+
+def prove_control_panel(image):
+    """Require the Control Panel with its categories."""
+    return _prove_image(image, contains_control_panel, "Control Panel categories not visible")
+
+
+def prove_network_connections(image):
+    """Require an adapter in the Network Connections folder."""
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        passed = shows_label(*read_ppm(image), NETWORK_CONNECTION)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"network folder framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    return VisualProof(passed, "Network Connection" if passed else "",
+                       "" if passed else "adapter in Network Connections not visible",
+                       image_name=image.name, image_sha256=digest)
 
 
 def prove_new_notepad(image):
