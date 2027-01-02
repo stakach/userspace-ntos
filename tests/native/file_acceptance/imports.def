@@ -111,6 +111,8 @@ EXPORTS
     LdrUnloadDll
     LdrGetDllHandle
     LdrGetProcedureAddress
+    LdrRegisterDllNotification
+    LdrUnregisterDllNotification
     RtlFindExportedRoutineByName
     RtlNormalizeString
     RtlIsNormalizedString

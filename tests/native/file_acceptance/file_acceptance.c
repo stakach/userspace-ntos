@@ -115,6 +115,8 @@ IMPORT NTSTATUS LdrLoadDll(const uint16_t *, uint32_t *, UNICODE_STRING *, void 
 IMPORT NTSTATUS LdrUnloadDll(void *);
 IMPORT NTSTATUS LdrGetDllHandle(const uint16_t *, uint32_t *, UNICODE_STRING *, void **);
 IMPORT NTSTATUS LdrGetProcedureAddress(void *, const ANSI_STRING *, uint32_t, void **);
+IMPORT NTSTATUS LdrRegisterDllNotification(uint32_t, void *, void *, void **);
+IMPORT NTSTATUS LdrUnregisterDllNotification(void *);
 IMPORT void *RtlFindExportedRoutineByName(void *, const char *);
 IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT NTSTATUS RtlIsNormalizedString(uint32_t, const uint16_t *, int32_t, unsigned char *);
@@ -3171,6 +3173,40 @@ static void store(unsigned char *at, uint64_t value, unsigned bytes)
 {
     while (bytes--) { *at++ = (unsigned char)value; value >>= 8; }
 }
+/* Change the copy of kbdbu.dll in `module_library`: it imports the first function of `first` and, if
+   given, `second`. With `forward` its own first function is that one of another DLL. */
+static void change_library(const char *first, const char *second, const char *forward)
+{
+    const char *const names[] = {first, second, forward};
+    unsigned char *image = (unsigned char *)module_library, *pe = image + u32(image + 0x3c);
+    unsigned char *data = pe + 24 + (pe[20] | pe[21] << 8) + 40, *at = image + u32(data + 20) - u32(data + 12);
+    store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
+    for (int n = 0; n < 0xa0; ++n) at[0x2d20 + n] = 0;
+    store(at + 0x2d60, 1ull << 63 | 1, 8);
+    for (int n = 0; n < 3; ++n) {
+        for (int unit = 0; names[n] && names[n][unit]; ++unit) at[0x2d90 + n * 16 + unit] = (unsigned char)names[n][unit];
+        if (n == 2 || !names[n]) continue;
+        unsigned char *descriptor = at + 0x2d20 + n * 20;
+        store(descriptor, 0x2d60, 4); store(descriptor + 12, 0x2d90 + n * 16, 4); store(descriptor + 16, 0x2d70 + n * 16, 4);
+        store(at + 0x2d70 + n * 16, 1ull << 63 | 1, 8);
+    }
+    store(pe + 0x88 + 8, first ? 0x2d20 : 0, 4); store(pe + 0x8c + 8, first ? 60 : 0, 4);
+    /* An export inside the export directory is a forwarder. */
+    store(pe + 0x8c, 0x4e8, 4); store(at + 0x294a, forward ? 0x2db0 : 0x2cf0, 4);
+}
+static unsigned write_library(const uint16_t *name, uint32_t bytes)
+{
+    HANDLE file = 0; IO_STATUS_BLOCK written; int64_t start = 0;
+    if (module_open(name, &file, 2, 5, NON_DIRECTORY)) return 0;
+    unsigned made = !NtWriteFile(file, 0, 0, 0, &written, module_library, bytes, &start, 0);
+    (void)NtClose(file);
+    return made;
+}
+static unsigned remove_library(const uint16_t *name)
+{
+    HANDLE file = 0;
+    return !module_open(name, &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+}
 /* LdrLoadDll says why it can't load a DLL, also when another one imports it. */
 static NTSTATUS load_failure(UNICODE_STRING name)
 {
@@ -3180,34 +3216,17 @@ static NTSTATUS load_failure(UNICODE_STRING name)
 }
 static void module_failure_case(void)
 {
-    /* The loader keeps a DLL mapped whose imports failed, so the last two files stay. */
     static const uint16_t *const files[] = {
         u"\\ntos-cut.dll", u"\\ntos-held.dll", u"\\ntos-wants-cut.dll", u"\\ntos-wants-none.dll"};
     HANDLE file = 0, held = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0; unsigned made = 0, removed = 0;
     status("load-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
     status("load-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
     status("load-source-close", NtClose(file), SUCCESS);
-    unsigned char *image = (unsigned char *)module_library, *pe = image + u32(image + 0x3c);
-    unsigned char *data = pe + 24 + (pe[20] | pe[21] << 8) + 40, *at = image + u32(data + 20) - u32(data + 12);
-    for (int i = 0; i < 4; ++i) {
-        IO_STATUS_BLOCK written;
-        if (i == 2) {
-            /* One function of one DLL, by its number. */
-            store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
-            store(pe + 0x88 + 8, 0x2d20, 4); store(pe + 0x8c + 8, 40, 4);
-            for (int n = 0; n < 0xa0; ++n) at[0x2d20 + n] = 0;
-            store(at + 0x2d20, 0x2d50, 4); store(at + 0x2d2c, 0x2d80, 4); store(at + 0x2d30, 0x2d60, 4);
-            store(at + 0x2d50, 1ull << 63 | 1, 8); store(at + 0x2d60, 1ull << 63 | 1, 8);
-        }
-        if (i >= 2) {
-            const char *import = i == 2 ? "ntos-cut.dll" : "ntos-none.dll";
-            for (int n = 0; n < 16; ++n) at[0x2d80 + n] = 0;
-            for (int n = 0; import[n]; ++n) at[0x2d80 + n] = (unsigned char)import[n];
-        }
-        if (module_open(files[i], &file, 2, 5, NON_DIRECTORY)) break;
-        made += !NtWriteFile(file, 0, 0, 0, &written, module_library, i ? (uint32_t)iosb.Information : 0x200, &start, 0);
-        NtClose(file);
-    }
+    made += write_library(files[0], 0x200) + write_library(files[1], (uint32_t)iosb.Information);
+    change_library("ntos-cut.dll", 0, 0);
+    made += write_library(files[2], (uint32_t)iosb.Information);
+    change_library("ntos-none.dll", 0, 0);
+    made += write_library(files[3], (uint32_t)iosb.Information);
     eq("load-files", "made", made, 4);
     status("load-none", load_failure(joined(1, u"ntos-none", u"")), (NTSTATUS)0xc0000135u);
     status("load-none-there", load_failure(module_path(1, u"\\ntos-none.dll")), (NTSTATUS)0xc0000135u);
@@ -3223,9 +3242,69 @@ static void module_failure_case(void)
     status("load-free", load_failure(module_path(1, files[1])), SUCCESS);
     status("load-import-cut", load_failure(module_path(1, files[2])), (NTSTATUS)0xc000007bu);
     status("load-import-none", load_failure(module_path(1, files[3])), (NTSTATUS)0xc0000135u);
-    for (int i = 0; i < 2; ++i)
-        removed += !module_open(files[i], &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
-    eq("load-files", "removed", removed, 2);
+    for (int i = 0; i < 4; ++i) removed += remove_library(files[i]);
+    eq("load-files", "removed", removed, 4);
+    ++completed;
+}
+/* The order of a load's calls: 1 loaded, 2 unloaded, 3 process attach, 4 process detach. */
+static uint32_t load_calls; static int load_refused;
+static int library_main(void *module, uint32_t reason, void *reserved)
+{
+    (void)module; (void)reserved;
+    if (reason < 2) load_calls = load_calls << 4 | (reason ? 3 : 4);
+    return !load_refused;
+}
+static void library_notification(uint32_t reason, const unsigned char *data, void *context)
+{
+    (void)context;
+    load_calls = load_calls << 4 | reason;
+    /* A DLL's entry point is the one in its loader entry. */
+    if (reason == 1) *(void **)(module_entry(*(void *const *)(data + 0x18)) + 0x38) = (void *)library_main;
+}
+/* A load that fails takes back all it did. */
+static void module_undo_case(void)
+{
+    static const uint16_t *const files[] = {
+        u"\\ntos-needed.dll", u"\\ntos-undone.dll", u"\\ntos-target.dll", u"\\ntos-forward.dll"};
+    HANDLE file = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0; void *cookie = 0, *found = 0;
+    unsigned made, removed = 0, before = listed_modules();
+    status("undo-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("undo-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("undo-source-close", NtClose(file), SUCCESS);
+    uint32_t bytes = (uint32_t)iosb.Information;
+    made = write_library(files[0], bytes) + write_library(files[2], bytes);
+    change_library("ntos-needed.dll", "ntos-none.dll", 0);
+    made += write_library(files[1], bytes);
+    change_library(0, 0, "ntos-target.#1");
+    made += write_library(files[3], bytes);
+    eq("undo-files", "made", made, 4);
+
+    status("undo-import", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000135u);
+    eq("undo-import", "listed", listed_modules() - before, 0);
+    void *needed = module_load("undo-needed", module_path(1, files[0]));
+    status("undo-import-again", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000135u);
+    eq("undo-import-again", "listed", listed_modules() - before, 1);
+    status("undo-needed-unload", LdrUnloadDll(needed), SUCCESS);
+    (void)module_handle("undo-needed-gone", module_path(1, files[0]), (NTSTATUS)0xc0000135u);
+
+    status("undo-register", LdrRegisterDllNotification(0, (void *)library_notification, 0, &cookie), SUCCESS);
+    load_calls = 0; load_refused = 1;
+    status("undo-refused", load_failure(module_path(1, files[0])), (NTSTATUS)0xc0000142u);
+    eq("undo-refused", "calls", load_calls, 0x1342);
+    eq("undo-refused", "listed", listed_modules() - before, 0);
+
+    load_calls = 0; load_refused = 0;
+    void *forward = module_load("forward-load", module_path(1, files[3]));
+    status("forward-address", LdrGetProcedureAddress(forward, 0, 1, &found), SUCCESS);
+    eq("forward-address", "calls", load_calls, 0x1313);
+    void *target = module_handle("forward-target", module_path(1, files[2]), SUCCESS);
+    eq("forward-address", "offset", (uint64_t)((unsigned char *)found - (unsigned char *)target), 0x2cf0);
+    status("forward-unload", LdrUnloadDll(forward), SUCCESS);
+    status("forward-target-unload", LdrUnloadDll(target), SUCCESS);
+    status("undo-unregister", LdrUnregisterDllNotification(cookie), SUCCESS);
+    eq("undo-files", "listed", listed_modules() - before, 0);
+    for (int i = 0; i < 4; ++i) removed += remove_library(files[i]);
+    eq("undo-files", "removed", removed, 4);
     ++completed;
 }
 
@@ -3814,8 +3893,9 @@ void NtProcessStartup(void *peb)
     module_name_case();
     module_count_case();
     module_failure_case();
+    module_undo_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 66);
+    eq("PASS", "cases", completed, 67);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
