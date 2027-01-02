@@ -1444,9 +1444,8 @@ pub unsafe fn snap_smss_imports(smss_base: u64, ntdll_base: u64) -> SnapResult {
                         // IMAGE_IMPORT_BY_NAME at RVA (thunk & 0x7fffffff): Hint(2) + NUL-term name.
                         let ibn_rva = (thunk & 0x7fff_ffff) as u32;
                         let name_ptr_rva = ibn_rva + 2; // skip the 2-byte Hint
-                        let mut namebuf = [0u8; 96];
-                        let nlen = read_cstr(smss_base, name_ptr_rva, &mut namebuf);
-                        let export_rva = export_rva_by_name(ntdll_base, &namebuf[..nlen]);
+                        let name = image_string(smss_base, name_ptr_rva);
+                        let export_rva = export_rva_by_name(ntdll_base, name);
                         let iat_slot_rva = (iat - smss_base) as u32;
                         if export_rva != 0 {
                             let addr = ntdll_base + export_rva as u64;
@@ -1475,38 +1474,21 @@ pub unsafe fn snap_smss_imports(smss_base: u64, ntdll_base: u64) -> SnapResult {
 /// # Safety
 /// `smss_base + name_rva` must point at a mapped, NUL-terminated ASCII string.
 unsafe fn import_desc_is_ntdll(smss_base: u64, name_rva: u32) -> bool {
-    let mut buf = [0u8; 64];
     // SAFETY: caller contract.
-    let n = unsafe { read_cstr(smss_base, name_rva, &mut buf) };
-    let name = &buf[..n];
-    // Lowercase-compare against "ntdll" or "ntdll.dll".
-    let mut lower = [0u8; 64];
-    for (i, &b) in name.iter().enumerate() {
-        lower[i] = b.to_ascii_lowercase();
-    }
-    let l = &lower[..n];
-    l == b"ntdll.dll" || l == b"ntdll"
+    let name = unsafe { image_string(smss_base, name_rva) };
+    name.eq_ignore_ascii_case(b"ntdll.dll") || name.eq_ignore_ascii_case(b"ntdll")
 }
 
-/// Read a NUL-terminated ASCII string at `base + rva` into `buf`; returns the byte length (excl NUL).
+/// The NUL-terminated string at `base + rva`, where it lies in the image. Names have no largest
+/// length: a C++ compiler makes some of several hundred characters.
 ///
 /// # Safety
-/// `base + rva` must point at a mapped, NUL-terminated ASCII string.
-unsafe fn read_cstr(base: u64, rva: u32, buf: &mut [u8]) -> usize {
+/// `base + rva` must point at a mapped, NUL-terminated string. The image must stay mapped while the
+/// result is used, as the loader lock ensures.
+unsafe fn image_string<'image>(base: u64, rva: u32) -> &'image [u8] {
     // SAFETY: caller contract.
-    unsafe {
-        let p = (base + rva as u64) as *const u8;
-        let mut i = 0usize;
-        while i < buf.len() {
-            let c = core::ptr::read_volatile(p.add(i));
-            if c == 0 {
-                break;
-            }
-            buf[i] = c;
-            i += 1;
-        }
-        i
-    }
+    unsafe { core::ffi::CStr::from_ptr((base + u64::from(rva)) as *const core::ffi::c_char) }
+        .to_bytes()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2306,10 +2288,9 @@ pub unsafe fn seh_lookup_function(pc: u64) -> Option<(u64, u32, u32, u32)> {
 /// `base` is a mapped PE image and `name_rva` one of its import descriptors' `Name` fields.
 #[cfg(target_arch = "x86_64")]
 unsafe fn import_load_name(base: u64, name_rva: u32) -> Result<LoadName, u32> {
-    let mut raw = [0u8; MODULE_PATH_CAP + 1];
     // SAFETY: caller contract.
-    let n = unsafe { read_cstr(base, name_rva, &mut raw) };
-    LoadName::from_requested(raw[..n].iter().map(|&byte| u16::from(byte)))
+    let name = unsafe { image_string(base, name_rva) };
+    LoadName::from_requested(name.iter().map(|&byte| u16::from(byte)))
 }
 
 /// The loaded module `importer`'s import descriptor number `descriptor` is bound to (0 if none):
@@ -2372,12 +2353,10 @@ unsafe fn snap_descriptor_against(
                 // by name: IMAGE_IMPORT_BY_NAME RVA = thunk & 0x7fffffff; +2 skips the Hint.
                 let ibn_rva = (thunk & 0x7fff_ffff) as u32;
                 touch_rva_range(image_base, ibn_rva, 2);
-                let mut namebuf = [0u8; 96];
-                let nlen = read_cstr(image_base, ibn_rva + 2, &mut namebuf);
                 resolve_export_addr(
                     dep_base,
                     false,
-                    &namebuf[..nlen],
+                    image_string(image_base, ibn_rva + 2),
                     0,
                     table,
                     &mut out.status,
@@ -2485,6 +2464,18 @@ unsafe fn is_forwarder(base: u64, rva: u32) -> bool {
     edir_sz != 0 && rva >= edir_rva && rva < edir_rva + edir_sz
 }
 
+/// The address of the export `name` if the image at `base` has it itself, and does not forward it.
+///
+/// # Safety
+/// `base` must be a mapped PE image.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn own_export_address(base: u64, name: &[u8]) -> Option<u64> {
+    // SAFETY: caller contract.
+    let rva = unsafe { export_rva_by_name(base, name) };
+    // SAFETY: as above.
+    (rva != 0 && !unsafe { is_forwarder(base, rva) }).then(|| base + u64::from(rva))
+}
+
 /// Resolve an imported symbol (by name or by ordinal) in the module at `dep_base` to its FINAL
 /// ABSOLUTE virtual address, **following forwarders** (`kernel32!GetLastError` → the forwarder string
 /// `"ntdll.RtlGetLastWin32Error"` → the concrete `ntdll` export). This is the on-target equivalent of
@@ -2531,9 +2522,7 @@ unsafe fn resolve_export_addr(
         }
         // FORWARDER: the RVA points at an ASCII `"TARGETDLL.func"` / `"TARGETDLL.#ordinal"` string.
         // Split on the LAST '.' (api-set names can contain dots; ReactOS ones don't, but be exact).
-        let mut fbuf = [0u8; 128];
-        let flen = read_cstr(dep_base, rva, &mut fbuf);
-        let fwd = &fbuf[..flen];
+        let fwd = image_string(dep_base, rva);
         let dot = match fwd.iter().rposition(|&c| c == b'.') {
             Some(d) => d,
             None => {
@@ -4764,16 +4753,11 @@ pub unsafe fn ldr_get_procedure_address(
             if buffer == 0 || length == 0 {
                 0
             } else {
-                let mut nb = [0u8; 96];
-                let l = length.min(96);
-                for i in 0..l {
-                    nb[i] = core::ptr::read_unaligned((buffer as *const u8).add(i));
-                }
                 let mut load_status = 0;
                 let address = resolve_export_addr(
                     base,
                     false,
-                    &nb[..l],
+                    core::slice::from_raw_parts(buffer as *const u8, length),
                     0,
                     table,
                     &mut load_status,

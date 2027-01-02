@@ -99,9 +99,16 @@ EXPORTS
     RtlDeleteTimerQueueEx
     RtlRegisterWait
     RtlDeregisterWaitEx
+    RtlCreateHeap
+    RtlDestroyHeap
+    RtlAllocateHeap
+    RtlGetProcessHeaps
+    RtlEnumProcessHeaps
     RtlCaptureContext
     RtlLookupFunctionEntry
     RtlVirtualUnwind
+    LdrGetProcedureAddress
+    RtlFindExportedRoutineByName
     RtlNormalizeString
     RtlIsNormalizedString
     RtlIdnToAscii

@@ -17944,34 +17944,27 @@ unsafe fn rtl_query_process_heap_information_impl(
 
     unsafe { (*buffer).heaps = core::ptr::null_mut() };
 
-    const MAX_PROCESS_HEAPS: usize = 16;
     let start_offset = unsafe { (*buffer).offset_free };
     let include_entries = unsafe { (*buffer).flags } & QUERY_HEAP_BLOCKS != 0;
     let specific_heap = unsafe { (*buffer).specific_heap };
 
     let status = crate::with_process_heap_debug_snapshot(|snapshot| {
-        let mut handles = [core::ptr::null_mut(); MAX_PROCESS_HEAPS];
-        let number_of_heaps = snapshot.copy_handles(&mut handles);
-        if number_of_heaps > handles.len() {
-            return STATUS_NO_MEMORY;
-        }
-
-        let mut summaries = [None; MAX_PROCESS_HEAPS];
-        let mut number_of_entries = 0usize;
-        for index in 0..number_of_heaps {
-            let Some(summary) = snapshot.summary(handles[index]) else {
+        let is_selected = |handle: *mut u8| {
+            include_entries && (specific_heap.is_null() || specific_heap.cast::<u8>() == handle)
+        };
+        let (mut number_of_heaps, mut number_of_entries) = (0usize, 0usize);
+        for handle in snapshot.handles() {
+            let Some(summary) = snapshot.summary(handle) else {
                 return STATUS_UNSUCCESSFUL;
             };
-            if include_entries
-                && (specific_heap.is_null() || specific_heap.cast::<u8>() == handles[index])
-            {
+            number_of_heaps += 1;
+            if is_selected(handle) {
                 let Some(total) = number_of_entries.checked_add(summary.number_of_entries as usize)
                 else {
                     return STATUS_NO_MEMORY;
                 };
                 number_of_entries = total;
             }
-            summaries[index] = Some(summary);
         }
 
         let Some(plan) = plan_heap_snapshot(number_of_heaps, number_of_entries) else {
@@ -17999,16 +17992,17 @@ unsafe fn rtl_query_process_heap_information_impl(
             (*heaps)._padding = 0;
         }
 
-        for index in 0..number_of_heaps {
-            let summary = summaries[index].expect("summary populated during preflight");
-            let selected = include_entries
-                && (specific_heap.is_null() || specific_heap.cast::<u8>() == handles[index]);
+        for (index, handle) in snapshot.handles().enumerate() {
+            let Some(summary) = snapshot.summary(handle) else {
+                return STATUS_UNSUCCESSFUL;
+            };
+            let selected = is_selected(handle);
             let entry_count = if selected {
                 summary.number_of_entries
             } else {
                 0
             };
-            let flags = match snapshot.flags(handles[index]) {
+            let flags = match snapshot.flags(handle) {
                 Some(flags) => flags,
                 None => return STATUS_UNSUCCESSFUL,
             };
@@ -18039,7 +18033,7 @@ unsafe fn rtl_query_process_heap_information_impl(
                 let mut walk = RtlHeapWalkEntry::restart();
                 let mut written = 0u32;
                 loop {
-                    match snapshot.walk(handles[index], &mut walk) {
+                    match snapshot.walk(handle, &mut walk) {
                         Ok(HeapWalkOutcome::Entry) => {
                             let Some(entry) = heap_entry_from_walk(&walk) else {
                                 return STATUS_UNSUCCESSFUL;
@@ -22720,16 +22714,14 @@ pub unsafe extern "system" fn rtl_destroy_heap(heap: *mut c_void) -> *mut c_void
     #[cfg(target_arch = "x86_64")]
     {
         match crate::remove_private_heap(heap as *mut u8) {
-            nt_ntdll::heap::HeapRemoval::Removed(removed) => {
-                let backing = removed.destroy();
+            crate::HeapRemoval::Removed(removed) => {
+                let backing = removed.primary.destroy();
                 if backing.owned {
                     unsafe { crate::on_target::nt_release_virtual_memory(backing.base as u64) };
                 }
                 core::ptr::null_mut()
             }
-            nt_ntdll::heap::HeapRemoval::ProcessHeap | nt_ntdll::heap::HeapRemoval::NotFound => {
-                heap
-            }
+            crate::HeapRemoval::ProcessHeap | crate::HeapRemoval::NotFound => heap,
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -22760,8 +22752,8 @@ pub unsafe extern "system" fn rtl_get_process_heap() -> *mut c_void {
     }
 }
 
-/// `RtlGetProcessHeaps(ULONG Count, PVOID* Heaps) -> ULONG` — enumerate the process's heaps. We have
-/// one (the process heap = `Peb->ProcessHeap` @ gs:[0x60]->0x30).
+/// `RtlGetProcessHeaps(ULONG Count, PVOID* Heaps) -> ULONG`: copy the handles that fit, the process
+/// heap first, and return how many heaps there are.
 ///
 /// # Safety
 /// `heaps` writable for `count` entries.
