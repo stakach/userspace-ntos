@@ -955,7 +955,6 @@ REQUIRED = {
     ("many-modules", "freed"): 520,
     ("many-modules", "left"): 0,
     ("many-files", "removed"): 520,
-    ("many-files", "removed"): 100,
     ("tls-go", "status"): 0,
     ("tls-done", "status"): 0,
     ("tls-never", "status"): 0,
