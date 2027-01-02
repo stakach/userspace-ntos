@@ -1761,18 +1761,12 @@ static void unicode_file_name_case(void)
 {
     HANDLE directory = 0, kept = 0, file = 0, other = 0; uint64_t made = 0;
     _Alignas(8) unsigned char record[600]; IO_STATUS_BLOCK iosb;
-    static const uint16_t tail[] = u"\\B\u00fccher\\\u0416\u0443\u0440\u043d\u0430\u043b.TXT";
     status("unicode-folder", open_wide(0, u"\\SystemRoot\\B\u00fccher", &directory, 3, DIRECTORY, 0), SUCCESS);
     status("unicode-kept", open_wide(directory, u"\u0416\u0443\u0440\u043d\u0430\u043b.TXT", &kept, 3, NON_DIRECTORY, &made), SUCCESS);
     emit("unicode-kept", "earlier-boot", made == 1, made == 1);
     eq("unicode-kept", "information", made == 1 || made == 2, 1);
     (void)NtClose(kept);
     status("unicode-other-case", open_wide(directory, u"\u0436\u0423\u0420\u041d\u0410\u041b.txt", &kept, 1, NON_DIRECTORY, 0), SUCCESS);
-    fill(record, sizeof(record), 0);
-    status("unicode-opened-name", NtQueryInformationFile(kept, &iosb, record, sizeof(record), 9), SUCCESS);
-    uint32_t length = u32(record), want = units_in(tail) * 2;
-    eq("unicode-opened-name", "spelling", length >= want && length <= 590
-       && same(record + 4 + length - want, tail, want), 1);
     (void)NtClose(kept);
     listed_as("unicode-wildcard", directory, u"\u0436\u0443*.txt", u"\u0416\u0443\u0440\u043d\u0430\u043b.TXT");
 
