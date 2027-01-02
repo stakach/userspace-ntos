@@ -1708,6 +1708,7 @@ static void unwind_case(void)
     ++completed;
 }
 
+static NTSTATUS set_delete(HANDLE file);
 #define DATA_FILES 300u
 #define PROVIDERS 1024u
 static void process_table_case(void)
@@ -1774,6 +1775,70 @@ static void directory_ex_case(void)
     status("directory-ex-position", next_name(directory, 4, second), BAD_PARAMETER);
     status("directory-ex-notify-class", NtNotifyChangeDirectoryFileEx(directory, 0, 0, 0, &iosb,
            second, 600, 1, 0, 9), (NTSTATUS)0xc0000003u);
+    (void)NtClose(directory);
+    ++completed;
+}
+
+static uint32_t units_in(const uint16_t *text)
+{ uint32_t count = 0; while (text[count]) ++count; return count; }
+static NTSTATUS open_wide(HANDLE root, const uint16_t *name, HANDLE *file, uint32_t disposition,
+                          uint32_t options, uint64_t *information)
+{
+    uint16_t bytes = (uint16_t)(units_in(name) * 2); IO_STATUS_BLOCK iosb = untouched();
+    UNICODE_STRING path = {bytes, bytes, (uint16_t *)name};
+    OBJECT_ATTRIBUTES oa = attributes(root, &path);
+    /* A rename opens its directory without sharing deletion. */
+    uint32_t access = options & DIRECTORY ? 3 : 0x00010003;
+    NTSTATUS result = NtCreateFile(file, access | SYNC, &oa, &iosb, 0, 0x80, 7, disposition,
+                                   options | SYNC_NONALERT, 0, 0);
+    if (information) *information = iosb.Information;
+    return result;
+}
+/* The one name in the directory that `pattern` finds is `expected`, to the letter. */
+static void listed_as(const char *name, HANDLE directory, const uint16_t *pattern, const uint16_t *expected)
+{
+    _Alignas(8) unsigned char record[600]; IO_STATUS_BLOCK iosb;
+    uint16_t bytes = (uint16_t)(units_in(pattern) * 2);
+    UNICODE_STRING expression = {bytes, bytes, (uint16_t *)pattern};
+    fill(record, sizeof(record), 0);
+    status(name, NtQueryDirectoryFileEx(directory, 0, 0, 0, &iosb, record, sizeof(record), 12, 3,
+           &expression), SUCCESS);
+    bytes = (uint16_t)(units_in(expected) * 2);
+    eq(name, "spelling", u32(record + 8) == bytes && same(record + 12, expected, bytes), 1);
+}
+/* The directory and the first file stay, so the second boot finds them. */
+static void unicode_file_name_case(void)
+{
+    HANDLE directory = 0, kept = 0, file = 0, other = 0; uint64_t made = 0;
+    _Alignas(8) unsigned char record[600]; IO_STATUS_BLOCK iosb;
+    status("unicode-folder", open_wide(0, u"\\SystemRoot\\B\u00fccher", &directory, 3, DIRECTORY, 0), SUCCESS);
+    status("unicode-kept", open_wide(directory, u"\u0416\u0443\u0440\u043d\u0430\u043b.TXT", &kept, 3, NON_DIRECTORY, &made), SUCCESS);
+    emit("unicode-kept", "earlier-boot", made == 1, made == 1);
+    eq("unicode-kept", "information", made == 1 || made == 2, 1);
+    (void)NtClose(kept);
+    status("unicode-other-case", open_wide(directory, u"\u0436\u0423\u0420\u041d\u0410\u041b.txt", &kept, 1, NON_DIRECTORY, 0), SUCCESS);
+    (void)NtClose(kept);
+    listed_as("unicode-wildcard", directory, u"\u0436\u0443*.txt", u"\u0416\u0443\u0440\u043d\u0430\u043b.TXT");
+
+    status("unicode-create", open_wide(directory, u"\u00c4rger \u65e5\u672c.TXT", &file, 5, NON_DIRECTORY, 0), SUCCESS);
+    status("unicode-collision", open_wide(directory, u"\u00e4RGER \u65e5\u672c.txt", &other, 2, NON_DIRECTORY, 0), (NTSTATUS)0xc0000035u);
+    listed_as("unicode-listed", directory, u"\u00e4rger*", u"\u00c4rger \u65e5\u672c.TXT");
+    status("unicode-ascii-letter", open_wide(directory, u"Arger \u65e5\u672c.TXT", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
+    fill(record, sizeof(record), 0); record[16] = 10;
+    for (uint32_t unit = 0; unit != 5; ++unit) {
+        record[20 + unit * 2] = (unsigned char)u"\u03a9.Log"[unit];
+        record[21 + unit * 2] = (unsigned char)(u"\u03a9.Log"[unit] >> 8);
+    }
+    for (unsigned byte = 0; byte != 8; ++byte)
+        record[8 + byte] = (unsigned char)((uint64_t)(uintptr_t)directory >> byte * 8);
+    status("unicode-rename", NtSetInformationFile(file, &iosb, record, 32, 10), SUCCESS);
+    listed_as("unicode-renamed", directory, u"\u03c9.?og", u"\u03a9.Log");
+    status("unicode-old-name", open_wide(directory, u"\u00c4rger \u65e5\u672c.TXT", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
+    status("unicode-delete", set_delete(file), SUCCESS);
+    (void)NtClose(file);
+    status("unicode-deleted", open_wide(directory, u"\u03a9.Log", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
+    const uint16_t half[] = {0xd800, 0};
+    status("unicode-half-pair", open_wide(directory, half, &other, 3, NON_DIRECTORY, 0), (NTSTATUS)0xc0000033u);
     (void)NtClose(directory);
     ++completed;
 }
@@ -3058,11 +3123,11 @@ static UNICODE_STRING joined(int slot, const uint16_t *first, const uint16_t *th
     text[n] = 0;
     UNICODE_STRING result = {(uint16_t)(n * 2), (uint16_t)(n * 2 + 2), text}; return result;
 }
-#define MODULE_LONG u"\\ntos-Module-Files-012345678901234567890123456789012345678901234567"
+#define MODULE_LONG u"\\ntos-M\u00f6dule-\u0424\u0430\u0439\u043b\u044b-012345678901234567890123456789012345678901234567"
 static const uint16_t *const module_directories[] = {
     MODULE_LONG, MODULE_LONG MODULE_LONG, MODULE_LONG MODULE_LONG MODULE_LONG};
 static const uint16_t *const module_files[] = {
-    MODULE_LONG MODULE_LONG MODULE_LONG u"\\Exercise.dll", MODULE_LONG u"\\exercise.dll",
+    MODULE_LONG MODULE_LONG MODULE_LONG u"\\\u00dcbung.dll", MODULE_LONG u"\\\u00fcbung.dll",
     MODULE_LONG u"\\ntos-plain.drv"};
 static NTSTATUS module_open(const uint16_t *name, HANDLE *file, uint32_t access, uint32_t disposition, uint32_t options)
 {
@@ -3117,15 +3182,15 @@ static void module_name_case(void)
     eq("module-files", "made", made, 6);
 
     void *first = module_load("module-long", module_path(1, module_files[0]));
-    module_named("module-long", first, module_text[1], u"Exercise.dll");
-    eq("module-base", "same", module_handle("module-base", joined(2, u"eXERCISE", u""), SUCCESS) == first, 1);
+    module_named("module-long", first, module_text[1], u"\u00dcbung.dll");
+    eq("module-base", "same", module_handle("module-base", joined(2, u"\u00fcBUNG", u""), SUCCESS) == first, 1);
     module_handle("module-other-before", module_path(1, module_files[1]), (NTSTATUS)0xc0000135u);
     void *other = module_load("module-other", module_path(1, module_files[1]));
     eq("module-other", "new", other != first, 1);
-    module_named("module-other", other, module_text[1], u"exercise.dll");
+    module_named("module-other", other, module_text[1], u"\u00fcbung.dll");
     eq("module-again", "same", module_load("module-again", module_path(1, module_files[0])) == first, 1);
     eq("module-dots", "same", module_load("module-dots",
-        joined(1, module_path(2, module_directories[0]).Buffer, u"\\x\\..\\EXERCISE.DLL")) == other, 1);
+        joined(1, module_path(2, module_directories[0]).Buffer, u"\\x\\..\\\u00dcBUNG.DLL")) == other, 1);
     void *driver = module_load("module-extension", module_path(1, module_files[2]));
     module_named("module-extension", driver, module_text[1], u"ntos-plain.drv");
 
@@ -3599,6 +3664,7 @@ void NtProcessStartup(void *peb)
     thread_context_case();
     unwind_case();
     directory_ex_case();
+    unicode_file_name_case();
     process_table_case();
     last_known_good_case();
     process_list_case();
@@ -3618,7 +3684,7 @@ void NtProcessStartup(void *peb)
     timer_wait_case();
     module_name_case();
     module_count_case();
-    eq("PASS", "cases", completed, 65);
+    eq("PASS", "cases", completed, 66);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

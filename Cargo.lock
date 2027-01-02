@@ -443,6 +443,7 @@ dependencies = [
  "nt-fsrtl",
  "nt-hive-core",
  "nt-io-completion",
+ "nt-nls",
  "nt-status",
 ]
 

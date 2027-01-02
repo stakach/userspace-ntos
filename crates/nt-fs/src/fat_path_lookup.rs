@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use nt_nls::case_fold::fold_char;
+
 use crate::{FatDirectoryDecoder, FatDirectoryRecord, FatDirectorySlot};
 
 const FAT_EOC_MIN: u32 = 0x0fff_fff8;
@@ -74,7 +76,8 @@ impl FatPathLookup {
             || start_cluster < 2
             || !valid_cluster(geometry, start_cluster)
             || path.last().is_some_and(|byte| *byte == b'\\' || *byte == b'/')
-            || path.iter().any(|byte| *byte > 0x7f || *byte == 0)
+            || path.contains(&0)
+            || core::str::from_utf8(path).is_err()
         {
             return Err(FatPathError::Invalid);
         }
@@ -233,8 +236,15 @@ fn next_component(path: &[u8], after: usize) -> Option<(usize, usize)> {
 }
 
 fn name_matches(name: &[u16], wanted: &[u8]) -> bool {
-    name.len() == wanted.len() && name.iter().zip(wanted).all(|(unit, byte)|
-        *unit <= 0x7f && (*unit as u8).eq_ignore_ascii_case(byte))
+    if wanted.is_ascii() {
+        return name.len() == wanted.len() && name.iter().zip(wanted).all(|(unit, byte)|
+            *unit <= 0x7f && (*unit as u8).eq_ignore_ascii_case(byte));
+    }
+    core::str::from_utf8(wanted).is_ok_and(|wanted| {
+        char::decode_utf16(name.iter().copied())
+            .map(|character| character.ok().map(fold_char))
+            .eq(wanted.chars().map(|character| Some(fold_char(character))))
+    })
 }
 
 fn valid_cluster(geometry: FatPathGeometry, cluster: u32) -> bool {
