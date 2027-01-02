@@ -51,7 +51,7 @@ unsafe fn find_file(name: &mut LoadName) {
     if name.is_absolute() {
         return;
     }
-    let Some(plan) = (unsafe { crate::ldr_dll_search::current_plan() }) else {
+    let Ok(plan) = (unsafe { crate::ldr_dll_search::current_plan() }) else {
         return;
     };
     let found = dll_open_name::search(name, &plan, |_, object_name| {
@@ -60,7 +60,7 @@ unsafe fn find_file(name: &mut LoadName) {
             _ => OpenOutcome::Absent,
         }
     });
-    if let Some(found) = found {
+    if let Ok(found) = found {
         name.is_file(found.path);
     }
 }

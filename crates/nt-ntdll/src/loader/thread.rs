@@ -7,7 +7,7 @@ pub const LDRP_PROCESS_ATTACH_CALLED: u32 = 0x0008_0000;
 /// What the loader knows of a module in the attach order.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ThreadModuleState {
-    pub entry_point_rva: u32,
+    pub has_entry_point: bool,
     /// The flags of its loader entry.
     pub flags: u32,
     pub is_ntdll: bool,
@@ -16,7 +16,7 @@ pub struct ThreadModuleState {
 impl ThreadModuleState {
     pub fn gets_thread_calls(&self) -> bool {
         let required = LDRP_IMAGE_DLL | LDRP_PROCESS_ATTACH_CALLED;
-        self.entry_point_rva != 0
+        self.has_entry_point
             && !self.is_ntdll
             && self.flags & (required | LDRP_DONT_CALL_FOR_THREADS) == required
     }
@@ -29,14 +29,14 @@ mod tests {
     #[test]
     fn an_attached_dll_with_an_entry_point_gets_thread_calls() {
         let module = ThreadModuleState {
-            entry_point_rva: 0x100,
+            has_entry_point: true,
             flags: LDRP_IMAGE_DLL | LDRP_PROCESS_ATTACH_CALLED,
             is_ntdll: false,
         };
         assert!(module.gets_thread_calls());
         for other in [
             ThreadModuleState {
-                entry_point_rva: 0,
+                has_entry_point: false,
                 ..module
             },
             ThreadModuleState {

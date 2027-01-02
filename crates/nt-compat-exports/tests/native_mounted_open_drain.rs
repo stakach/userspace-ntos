@@ -53,7 +53,7 @@ fn released_journal_restores_overlay_precedence_for_an_installed_dll() {
 #[test]
 fn native_resolved_writable_create_has_a_continuation_beyond_resident_busy() {
     let backend = include_str!("../../../components/ntos-executive/src/mounted_volume_backend.rs");
-    let service = backend.split_once("fn service_resolved_create(&mut self) -> usize")
+    let service = backend.split_once("fn service_resolved_create(&mut self, resolved")
         .expect("actual mounted CREATE service").1
         .split_once("fn service_resolved_directory(&mut self)")
         .expect("CREATE service boundary").0;
@@ -64,7 +64,7 @@ fn native_resolved_writable_create_has_a_continuation_beyond_resident_busy() {
         "native resolved CREATE currently enters the resident-only decision");
     assert!(overlay.contains("OverlayCreateSpec") && !overlay.contains("if resident_only { return Err(RESIDENT_BUSY); }"),
         "native writable CREATE must capture a typed preparation decision");
-    assert!(service.contains("restore_resolved(resolved)"),
+    assert!(service.contains("restore_create(resolved)"),
         "a busy resident dependency must retain the exact CREATE owner");
 
     // Exercise the production queue with a bootstat-like writable File owner. Its resolved

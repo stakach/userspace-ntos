@@ -5,8 +5,8 @@
 
 use crate::{
     LayeredDirectoryOpenDecision, FILE_DOES_NOT_EXIST, FILE_EXISTS, STATUS_ACCESS_DENIED,
-    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_PATH_NOT_FOUND,
+    join_layered_relative_name_into, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
 };
 
 /// Split a canonical volume-relative name into the directory that holds its final component and
@@ -33,6 +33,30 @@ pub fn rename_target_parent_units(name: &[u16]) -> Result<(&[u16], &[u16]), u32>
         Some(separator) => (&name[..separator], &name[separator + 1..]),
         None => (&[], name),
     })
+}
+
+/// The volume-relative name a simple rename gives its source: `new_name` in the directory that
+/// holds `source`. A simple rename is a `FILE_RENAME_INFORMATION` with no `RootDirectory` and no
+/// path in its name.
+pub fn simple_rename_name_into(
+    source: &[u16],
+    new_name: &[u16],
+    output: &mut [u16],
+) -> Result<usize, u32> {
+    const SEPARATOR: u16 = b'\\' as u16;
+    const DOT: u16 = b'.' as u16;
+    // The longest name of one directory entry.
+    const COMPONENT_UNITS: usize = 255;
+    if new_name.is_empty()
+        || new_name.len() > COMPONENT_UNITS
+        || new_name.contains(&SEPARATOR)
+        || matches!(new_name, [DOT] | [DOT, DOT])
+    {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    let (_, leaf) = rename_target_parent_units(source)?;
+    let named = source.strip_suffix(&[SEPARATOR]).unwrap_or(source);
+    join_layered_relative_name_into(&named[..named.len() - leaf.len()], new_name, output)
 }
 
 /// Result of an `SL_OPEN_TARGET_DIRECTORY` CREATE: which layer backs the opened parent, and the
@@ -141,6 +165,32 @@ mod tests {
             Ok((&[][..], &wide("NTUSER.bak")[..]))
         );
         assert_eq!(rename_target_parent_units(&wide("\\")), Err(STATUS_INVALID_PARAMETER));
+    }
+
+    #[test]
+    fn a_simple_rename_stays_in_its_directory() {
+        let wide = |text: &str| text.encode_utf16().collect::<alloc::vec::Vec<u16>>();
+        let renamed = |source: &str, name: &str| {
+            let mut output = [0u16; 1024];
+            simple_rename_name_into(&wide(source), &wide(name), &mut output)
+                .map(|length| alloc::string::String::from_utf16(&output[..length]).unwrap())
+        };
+        for (source, name, expected) in [
+            ("\\Users\\Default\\Old.txt", "New.TXT", "\\Users\\Default\\New.TXT"),
+            ("Users\\Old.txt", "New.txt", "Users\\New.txt"),
+            ("\\Old.txt", "New.txt", "\\New.txt"),
+            ("Old.txt", "New.txt", "New.txt"),
+            ("\\Users\\Folder\\", "Other", "\\Users\\Other"),
+            ("\\B\u{fc}cher\\a", "\u{416}.log", "\\B\u{fc}cher\\\u{416}.log"),
+        ] {
+            assert_eq!(renamed(source, name).as_deref(), Ok(expected), "{source} to {name}");
+        }
+        for name in ["", ".", "..", "a\\b", "\\a", &"x".repeat(256)] {
+            assert_eq!(renamed("\\Users\\Old.txt", name), Err(STATUS_OBJECT_NAME_INVALID), "{name:?}");
+        }
+        assert!(renamed("\\Users\\Old.txt", &"x".repeat(255)).is_ok());
+        // The root directory has no name to change.
+        assert_eq!(renamed("\\", "New.txt"), Err(STATUS_INVALID_PARAMETER));
     }
 
     #[test]

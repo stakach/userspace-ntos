@@ -5,8 +5,10 @@ use alloc::vec::Vec;
 use super::dll_search::{object_name, SearchPlan};
 use super::file_map_failure::FileMapFailureStage;
 use super::file_name_redirection::LoadName;
+use super::resolve::STATUS_DLL_NOT_FOUND;
 use crate::rtl::full_path::full_path_name;
 
+const STATUS_OBJECT_NAME_INVALID: u32 = 0xc000_0033;
 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
 
@@ -35,23 +37,34 @@ fn candidates(name: &LoadName, plan: &SearchPlan) -> Vec<Vec<u16>> {
         .collect()
 }
 
-/// Only an open that proved the file or a directory on its path absent may move to the next
-/// candidate; any other failure is the answer for this name.
-pub fn is_definitive_miss(stage: FileMapFailureStage, status: u32) -> bool {
-    matches!(stage, FileMapFailureStage::Open)
-        && matches!(
-            status,
-            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
-        )
-}
-
 /// How one candidate open ended.
 pub enum OpenOutcome<T> {
     Opened(T),
-    /// The open proved the file absent ([`is_definitive_miss`]); the search moves on.
+    /// There is no such file; the search moves on.
     Absent,
     /// Any other failure, which ends the search.
-    Failed,
+    Failed(u32),
+}
+
+impl<T> OpenOutcome<T> {
+    /// What a failure to open a candidate or to make a section of it means. A file that can't be
+    /// opened is absent unless `exists` finds it, as on a drive without a disc.
+    pub fn of_failure(
+        stage: FileMapFailureStage,
+        status: u32,
+        exists: impl FnOnce() -> bool,
+    ) -> Self {
+        let absent = matches!(stage, FileMapFailureStage::Open)
+            && (matches!(
+                status,
+                STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
+            ) || !exists());
+        if absent {
+            Self::Absent
+        } else {
+            Self::Failed(status)
+        }
+    }
 }
 
 /// A file the search opened.
@@ -61,21 +74,22 @@ pub struct Found<T> {
     pub path: Vec<u16>,
 }
 
-/// Open `name` through `plan`: each candidate in order until one opens or a failure other than
-/// a proven absence ends the search. `open` gets the DOS path and the object name.
+/// Open `name` through `plan`: each candidate in order until one opens or can't be opened although
+/// it is there. `open` gets the DOS path and the object name.
 pub fn search<T>(
     name: &LoadName,
     plan: &SearchPlan,
     mut open: impl FnMut(&[u16], &[u16]) -> OpenOutcome<T>,
-) -> Option<Found<T>> {
+) -> Result<Found<T>, u32> {
     for path in candidates(name, plan) {
-        match open(&path, &object_name(&path, plan.system_root())?) {
-            OpenOutcome::Opened(opened) => return Some(Found { opened, path }),
+        let object = object_name(&path, plan.system_root()).ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        match open(&path, &object) {
+            OpenOutcome::Opened(opened) => return Ok(Found { opened, path }),
             OpenOutcome::Absent => continue,
-            OpenOutcome::Failed => return None,
+            OpenOutcome::Failed(status) => return Err(status),
         }
     }
-    None
+    Err(STATUS_DLL_NOT_FOUND)
 }
 
 #[cfg(test)]
@@ -100,12 +114,12 @@ mod tests {
         name.resolve(&cwd, &root);
         let mut names = Vec::new();
         let mut last = String::new();
-        assert!(search(&name, &plan, |dos, object| {
+        let found = search(&name, &plan, |dos, object| {
             names.push(String::from_utf16(object).unwrap());
             last = String::from_utf16(dos).unwrap();
             OpenOutcome::<()>::Absent
-        })
-        .is_none());
+        });
+        assert_eq!(found.err(), Some(STATUS_DLL_NOT_FOUND));
         (names, last)
     }
 
@@ -165,21 +179,43 @@ mod tests {
         assert_eq!(names.len(), 4);
     }
 
+    fn of_failure(stage: FileMapFailureStage, status: u32, exists: bool) -> Option<u32> {
+        match OpenOutcome::<()>::of_failure(stage, status, || exists) {
+            OpenOutcome::Failed(status) => Some(status),
+            OpenOutcome::Absent => None,
+            OpenOutcome::Opened(()) => panic!("a failure"),
+        }
+    }
+
     #[test]
-    fn only_a_proven_absence_moves_on() {
-        assert!(is_definitive_miss(FileMapFailureStage::Open, 0xc000_0034));
-        assert!(is_definitive_miss(FileMapFailureStage::Open, 0xc000_003a));
-        for status in [0, 0xc000_0022, 0xc000_007b, 0xc000_0043] {
-            assert!(
-                !is_definitive_miss(FileMapFailureStage::Open, status),
-                "{status:#x}"
-            );
+    fn a_file_that_is_there_and_fails_is_the_answer() {
+        for status in [STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND] {
+            assert_eq!(of_failure(FileMapFailureStage::Open, status, true), None);
+            // A section fails because of the file, not because there is none.
+            let status_of_section = of_failure(FileMapFailureStage::CreateSection, status, false);
+            assert_eq!(status_of_section, Some(status));
         }
-        for stage in [
-            FileMapFailureStage::CreateSection,
-            FileMapFailureStage::MapView,
-        ] {
-            assert!(!is_definitive_miss(stage, 0xc000_0034));
+        // Access denied, sharing violation, a directory.
+        for status in [0xc000_0022, 0xc000_0043, 0xc000_00ba] {
+            assert_eq!(of_failure(FileMapFailureStage::Open, status, true), Some(status));
         }
+        // No disc in the drive.
+        assert_eq!(of_failure(FileMapFailureStage::Open, 0xc000_0013, false), None);
+    }
+
+    #[test]
+    fn the_first_failure_ends_the_search() {
+        let root = wide("C:\\Windows");
+        let plan = SearchPlan::from_dll_path(&wide("C:\\one;C:\\two;C:\\three"), &root, &root);
+        let name = LoadName::from_requested("x.dll".encode_utf16()).unwrap();
+        let mut tried = 0;
+        let found = search(&name, &plan, |_, _| {
+            tried += 1;
+            match tried {
+                1 => OpenOutcome::<()>::Absent,
+                _ => OpenOutcome::Failed(0xc000_007b),
+            }
+        });
+        assert_eq!((found.err(), tried), (Some(0xc000_007b), 2));
     }
 }

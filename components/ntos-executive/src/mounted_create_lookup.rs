@@ -28,6 +28,18 @@ pub(crate) struct ResolvedCreate<P> {
 }
 
 impl<P> ResolvedCreate<P> {
+    /// The same resolved request with its owner replaced by what `convert` makes of it.
+    pub fn map<Q>(self, convert: impl FnOnce(P) -> Q) -> ResolvedCreate<Q> {
+        ResolvedCreate {
+            irp: self.irp,
+            mount: self.mount,
+            payload: convert(self.payload),
+            result: self.result,
+            attribution: self.attribution,
+            lookup: self.lookup,
+        }
+    }
+
     /// The installed directory that holds the looked-up name's final component, from the walk
     /// this CREATE retained. `None` when that directory is absent, or no walk was needed.
     pub fn final_container(&self) -> Option<nt_fs::FatPathContainer> {
