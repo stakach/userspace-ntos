@@ -154,12 +154,18 @@ impl ImageProtection {
 /// these.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PeError {
+    /// The file is empty.
+    EmptyFile,
     /// A read ran past the end of the buffer.
     Truncated,
-    /// The DOS `MZ` signature is missing.
+    /// The DOS `MZ` signature is missing, or the file is shorter than a DOS header.
     BadDosSignature,
-    /// The PE `PE\0\0` signature is missing.
+    /// The DOS header points at no known signature, or outside the file: a DOS program.
     BadNtSignature,
+    /// An `NE` program for 16-bit Windows.
+    Win16Program,
+    /// Another `NE` program, such as one for OS/2.
+    NeProgram,
     /// The machine type is not one the caller takes.
     UnsupportedMachine(u16),
     /// An AMD64 image's optional header is not `PE32+`.
@@ -190,6 +196,21 @@ pub enum PeError {
     PatchOutOfBounds,
     /// A checked relocation plan could not reserve its owned storage.
     InsufficientResources,
+}
+
+impl PeError {
+    /// What creating an image section from the file returns.
+    pub const fn section_status(self) -> u32 {
+        match self {
+            Self::EmptyFile => 0xc000_0020, // STATUS_INVALID_FILE_FOR_SECTION
+            Self::BadDosSignature => 0xc000_012f, // STATUS_INVALID_IMAGE_NOT_MZ
+            Self::BadNtSignature => 0xc000_0130, // STATUS_INVALID_IMAGE_PROTECT
+            Self::Win16Program => 0xc000_0131, // STATUS_INVALID_IMAGE_WIN_16
+            Self::NeProgram => 0xc000_011b, // STATUS_INVALID_IMAGE_NE_FORMAT
+            Self::InsufficientResources => 0xc000_009a, // STATUS_INSUFFICIENT_RESOURCES
+            _ => 0xc000_007b,               // STATUS_INVALID_IMAGE_FORMAT
+        }
+    }
 }
 
 /// Which PE directory prevented a loader-writable page classification.

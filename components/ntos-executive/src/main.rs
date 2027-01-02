@@ -10778,7 +10778,7 @@ pub(crate) unsafe fn mapped_section_writeback_selftest(scratch_base: u64) {
         };
 
     let (create_status, created_file, _info) = crate::writable_fs::create(
-        RELATIVE_PATH,
+        RELATIVE_PATH.into(),
         nt_fs::FILE_READ_DATA | nt_fs::FILE_WRITE_DATA,
         0,
         0,

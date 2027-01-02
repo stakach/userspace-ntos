@@ -68,7 +68,7 @@ fn both_pebs_say_that_the_process_is_debugged() {
 fn each_loader_stops_for_the_debugger_before_the_program_starts() {
     let native = names(include_str!("../../nt-ntdll-dll/src/on_target.rs"), "ldrp_drive");
     let stop = native.position("stop_for_debugger");
-    assert!(native.position("initialize_process_static_tls") < stop);
+    assert!(native.position("initialize_process") < stop);
     assert!(stop < native.position("run_process_attach"));
     assert!(native.position("is_wow64") < stop, "a WOW64 process stops after wow64.dll is ready");
     let wow64 = names(include_str!("../../nt-ntdll-dll/src/wow64_process.rs"), "initialize");

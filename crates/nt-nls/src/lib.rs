@@ -6,6 +6,7 @@
 
 #![no_std]
 
+pub mod case_fold;
 pub mod locale;
 pub mod normalization;
 pub mod oem;

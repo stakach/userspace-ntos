@@ -4,9 +4,11 @@ use super::*;
 
 impl FileSystem {
     fn optional_relative_node(&self, relative: &[u8]) -> Result<Option<u64>, u32> {
-        if relative.iter().any(|byte| {
-            !byte.is_ascii() || byte.is_ascii_uppercase() || matches!(byte, 0 | b'/' | b':')
-        }) || (!relative.is_empty()
+        let folded = core::str::from_utf8(relative).is_ok_and(|path| {
+            path.chars()
+                .all(|character| fold_char(character) == character && !matches!(character, '\0' | '/' | ':'))
+        });
+        if !folded || (!relative.is_empty()
             && relative
                 .split(|byte| *byte == b'\\')
                 .any(|component| component.is_empty() || component == b"." || component == b".."))
@@ -31,7 +33,7 @@ impl FileSystem {
         Ok(Some(id))
     }
 
-    /// Query a canonical lowercase ASCII volume-relative path. A missing leaf or intermediate
+    /// Query a canonical folded volume-relative path. A missing leaf or intermediate
     /// directory returns None for union lookup, but an existing non-directory parent is an error.
     /// The empty path names the volume root. Invalid backing cannot masquerade as shorter metadata.
     pub fn try_query_metadata_relative(

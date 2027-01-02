@@ -306,10 +306,9 @@ fn canonical_hive_source_path_names_the_same_primary_and_sidecar() {
     assert!(fs.provision_file(LOG, b"journal"));
     for source in [r"\??\C:\.\Config\HIVE", r"\DosDevices\C:\Config\.\HIVE"] {
         let name: Vec<u16> = source.encode_utf16().collect();
-        let mut folded = [0; 128];
         let mut relative = [0; 128];
         let len =
-            crate::nt_path_to_volume_relative_into(&name, b"reactos", &mut folded, &mut relative)
+            crate::nt_path_to_volume_relative_into(&name, b"reactos", &mut relative)
                 .unwrap();
         let relative = &relative[..len];
         let mut destination = [0; 7];

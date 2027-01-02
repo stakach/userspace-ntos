@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use nt_nls::case_fold::fold_unit;
+
 use crate::{
     STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
@@ -603,17 +605,9 @@ pub fn directory_query_minimum_length(class: u32) -> Option<usize> {
     record_layout(class).map(|layout| layout.minimum_size)
 }
 
-pub(crate) fn fold(value: u16) -> u16 {
-    if value <= 0x7f {
-        (value as u8).to_ascii_uppercase() as u16
-    } else {
-        value
-    }
-}
-
 fn wildcard_match(pattern: &[u16], name: &[u16]) -> bool {
     nt_fsrtl::name_expression::is_name_in_expression(pattern, name, |expected, unit| {
-        fold(expected) == fold(unit)
+        fold_unit(expected) == fold_unit(unit)
     })
 }
 
