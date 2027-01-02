@@ -3819,7 +3819,7 @@ fn writable_volume_hardlinks_share_nodes_and_retain_exact_entries() {
     );
 
     let snapshot = fs.export_volume_snapshot().unwrap();
-    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 7);
+    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 8);
     let mut restored = FileSystem::from_volume_snapshot(&snapshot).unwrap();
     assert!(!restored.initialize_timestamps(300));
     let restored_alias = restored.zw_create_file(
@@ -3956,7 +3956,7 @@ fn file_allocation_information_is_distinct_from_end_of_file_and_persists() {
     assert_eq!(preallocated.allocation_size, 16384);
 
     let snapshot = fs.export_volume_snapshot().unwrap();
-    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 7);
+    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 8);
     let mut restored = FileSystem::from_volume_snapshot(&snapshot).unwrap();
     let reopened = restored.zw_create_file(
         r"\??\C:\allocation\state.bin",
@@ -4082,7 +4082,7 @@ fn valid_data_length_is_privileged_monotonic_node_state_and_persists() {
     }
 
     let snapshot = fs.export_volume_snapshot().unwrap();
-    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 7);
+    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 8);
     let mut restored = FileSystem::from_volume_snapshot(&snapshot).unwrap();
     let reopened = restored.zw_create_file(
         r"\??\C:\vdl\state.bin",
@@ -4270,7 +4270,7 @@ fn short_names_are_entry_owned_collision_checked_enumerated_and_persisted() {
     );
 
     let snapshot = fs.export_volume_snapshot().unwrap();
-    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 7);
+    assert_eq!(MemFs::snapshot_info(&snapshot).unwrap().version, 8);
     let mut restored = FileSystem::from_volume_snapshot(&snapshot).unwrap();
     let restored_alias = restored.zw_create_file(
         r"\??\C:\aliases\LONGDO~1.TXT",
@@ -4371,7 +4371,7 @@ fn memfs_snapshot_v6_reader_accepts_version_five_without_short_name_storage() {
         MemFs::snapshot_info(&fs.export_volume_snapshot().unwrap())
             .unwrap()
             .version,
-        7
+        8
     );
 }
 

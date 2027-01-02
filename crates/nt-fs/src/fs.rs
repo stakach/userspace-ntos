@@ -64,6 +64,10 @@ mod file_create;
 #[path = "delete_disposition.rs"]
 mod delete_disposition;
 
+#[path = "removed_installed.rs"]
+mod removed_installed;
+use removed_installed::RemovedInstalled;
+
 #[path = "file_sections.rs"]
 mod file_sections;
 pub use file_sections::{
@@ -113,7 +117,9 @@ const MEMFS_SNAPSHOT_VERSION_V4: u16 = 4;
 const MEMFS_SNAPSHOT_VERSION_V5: u16 = 5;
 const MEMFS_SNAPSHOT_VERSION_V6: u16 = 6;
 // V7 stores the allocator high-water in the root record's otherwise unused node key.
-const MEMFS_SNAPSHOT_VERSION: u16 = 7;
+const MEMFS_SNAPSHOT_VERSION_V7: u16 = 7;
+// V8 lists the removed installed entries after the root record, which counts them as extents.
+const MEMFS_SNAPSHOT_VERSION: u16 = 8;
 const MEMFS_SNAPSHOT_HEADER_LEN: usize = 32;
 const SNAP_SHORT_NAME_STORAGE_LEN: usize = 1 + MAX_SHORT_NAME * 2;
 const SNAP_RECORD_FIXED_LEN: usize = 77 + SNAP_SHORT_NAME_STORAGE_LEN;
@@ -575,6 +581,8 @@ struct MemFsDirEntry {
     folded_short_name: String,
     short_name: FileShortName,
     node_id: u64,
+    /// The installed entry this one hides, once an open has found it. Not saved.
+    installed: Option<u64>,
 }
 
 impl MemFsDirEntry {
@@ -606,6 +614,8 @@ struct PreparedRename {
     folded_name: String,
     created_name: String,
     moved_short_name: Option<(FileShortName, String)>,
+    /// The installed entry that holds the new name, which the move replaces.
+    installed_target: Option<u64>,
 }
 
 /// A fully allocated directory entry, ready to attach without a fallible operation.
@@ -632,6 +642,7 @@ pub struct MemFs {
     current_time_100ns: u64,
     changes: u64,
     directory_moved: u64,
+    removed_installed: RemovedInstalled,
 }
 
 fn fold(name: &str) -> String {
@@ -668,6 +679,7 @@ impl MemFs {
             current_time_100ns: 0,
             changes: 0,
             directory_moved: 0,
+            removed_installed: RemovedInstalled::default(),
         };
         fs.nodes.push(Some(MemFsNode {
             file_id: 0,
@@ -864,6 +876,7 @@ impl MemFs {
                 | MEMFS_SNAPSHOT_VERSION_V4
                 | MEMFS_SNAPSHOT_VERSION_V5
                 | MEMFS_SNAPSHOT_VERSION_V6
+                | MEMFS_SNAPSHOT_VERSION_V7
                 | MEMFS_SNAPSHOT_VERSION
         ) {
             return Err(MemFsSnapshotError::UnsupportedVersion);
@@ -938,6 +951,8 @@ impl MemFs {
         let mut measured_files = Vec::new();
         let payload_len = self
             .snapshot_record_len("", root, false, FileShortName::EMPTY)?
+            .checked_add(self.removed_installed.encoded_len())
+            .ok_or(MemFsSnapshotError::InvalidRecord)?
             .checked_add(self.measure_snapshot_children(
                 0,
                 path,
@@ -1049,12 +1064,12 @@ impl MemFs {
                 if info.version < MEMFS_SNAPSHOT_VERSION_V3
                     || seen != 0
                     || kind != SNAP_REC_DIR
-                    || (info.version >= MEMFS_SNAPSHOT_VERSION && node_key == 0)
-                    || (info.version < MEMFS_SNAPSHOT_VERSION && node_key != 0)
+                    || (info.version >= MEMFS_SNAPSHOT_VERSION_V7 && node_key == 0)
+                    || (info.version < MEMFS_SNAPSHOT_VERSION_V7 && node_key != 0)
                     || logical_len != 0
                     || allocation_size != 0
                     || valid_data_length != 0
-                    || extent_count != 0
+                    || (info.version < MEMFS_SNAPSHOT_VERSION && extent_count != 0)
                     || !short_name.units().is_empty()
                 {
                     return Err(MemFsSnapshotError::InvalidRecord);
@@ -1065,8 +1080,11 @@ impl MemFs {
                 root.last_access_time = times[1];
                 root.last_write_time = times[2];
                 root.change_time = times[3];
-                if info.version >= MEMFS_SNAPSHOT_VERSION {
+                if info.version >= MEMFS_SNAPSHOT_VERSION_V7 {
                     next_file_id = Some(node_key);
+                }
+                for _ in 0..extent_count {
+                    fs.removed_installed.restore(r.u64()?)?;
                 }
                 seen = 1;
                 continue;
@@ -1220,12 +1238,12 @@ impl MemFs {
                 if header.info.version < MEMFS_SNAPSHOT_VERSION_V3
                     || seen != 0
                     || kind != SNAP_REC_DIR
-                    || (header.info.version >= MEMFS_SNAPSHOT_VERSION && node_key == 0)
-                    || (header.info.version < MEMFS_SNAPSHOT_VERSION && node_key != 0)
+                    || (header.info.version >= MEMFS_SNAPSHOT_VERSION_V7 && node_key == 0)
+                    || (header.info.version < MEMFS_SNAPSHOT_VERSION_V7 && node_key != 0)
                     || logical_len != 0
                     || allocation_size != 0
                     || valid_data_length != 0
-                    || extent_count != 0
+                    || (header.info.version < MEMFS_SNAPSHOT_VERSION && extent_count != 0)
                     || !short_name.units().is_empty()
                 {
                     return Err(SnapshotBlockStoreError::Corrupt);
@@ -1236,8 +1254,11 @@ impl MemFs {
                 root.last_access_time = times[1];
                 root.last_write_time = times[2];
                 root.change_time = times[3];
-                if header.info.version >= MEMFS_SNAPSHOT_VERSION {
+                if header.info.version >= MEMFS_SNAPSHOT_VERSION_V7 {
                     next_file_id = Some(node_key);
+                }
+                for _ in 0..extent_count {
+                    fs.removed_installed.restore(r.u64()?).map_err(snapshot_error_to_store_error)?;
                 }
                 seen = 1;
                 continue;
@@ -1641,7 +1662,10 @@ impl MemFs {
         } else {
             node.valid_data_length
         };
-        let extent_count = if node.is_dir || link_only {
+        let extent_count = if path.is_empty() {
+            u32::try_from(self.removed_installed.ids().len())
+                .map_err(|_| MemFsSnapshotError::InvalidRecord)?
+        } else if node.is_dir || link_only {
             0
         } else {
             u32::try_from(Self::snapshot_extent_count(&node.data))
@@ -1674,7 +1698,11 @@ impl MemFs {
         put_u32(out, extent_count);
         write_snapshot_short_name(short_name, out);
         out.extend_from_slice(path.as_bytes());
-        if !node.is_dir && !link_only {
+        if path.is_empty() {
+            for id in self.removed_installed.ids() {
+                put_u64(out, *id);
+            }
+        } else if !node.is_dir && !link_only {
             self.write_snapshot_file_data(&node.data, out)?;
         }
         Ok(())
@@ -1705,7 +1733,10 @@ impl MemFs {
         } else {
             node.valid_data_length
         };
-        let extent_count = if node.is_dir || link_only {
+        let extent_count = if path.is_empty() {
+            u32::try_from(self.removed_installed.ids().len())
+                .map_err(|_| SnapshotBlockStoreError::Corrupt)?
+        } else if node.is_dir || link_only {
             0
         } else {
             u32::try_from(Self::snapshot_extent_count(&node.data))
@@ -1740,7 +1771,11 @@ impl MemFs {
         write_snapshot_short_name_at(short_name, &mut header[77..]);
         sink.write_all(&header)?;
         sink.write_all(path.as_bytes())?;
-        if !node.is_dir && !link_only {
+        if path.is_empty() {
+            for id in self.removed_installed.ids() {
+                sink.write_all(&id.to_le_bytes())?;
+            }
+        } else if !node.is_dir && !link_only {
             self.write_snapshot_file_data_to_sink(&node.data, sink)?;
         }
         Ok(())
@@ -2286,6 +2321,7 @@ impl MemFs {
             folded_short_name: String::new(),
             short_name: FileShortName::EMPTY,
             node_id,
+            installed: None,
         } })
     }
 
@@ -2444,7 +2480,10 @@ impl MemFs {
             return Err(STATUS_DIRECTORY_NOT_EMPTY);
         }
         let parent_node = self.node_mut(parent).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-        parent_node.children.remove(index);
+        let installed = parent_node.children.remove(index).installed;
+        if let Some(installed) = installed {
+            self.removed_installed.insert(installed);
+        }
         self.note_entry_left(parent);
         let node = self.node_mut(node_id).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         node.link_count = node.link_count.saturating_sub(1);
@@ -2567,6 +2606,7 @@ impl MemFs {
                 }
             }
         }
+        self.reserve_installed_removals()?;
         let folded_name = try_fold(leaf)?;
         let mut created_name = String::new();
         created_name.try_reserve_exact(leaf.len())
@@ -2585,6 +2625,7 @@ impl MemFs {
             replacement_entry: existing.filter(|(entry, _)| *entry != source_entry)
                 .map(|(entry, _)| entry),
             source_is_dir, same_entry, folded_name, created_name, moved_short_name,
+            installed_target: None,
         })
     }
 
@@ -2592,7 +2633,7 @@ impl MemFs {
         let PreparedRename {
             source, source_entry, source_parent, source_index, target_parent,
             replacement_entry, source_is_dir, same_entry, folded_name, created_name,
-            moved_short_name,
+            moved_short_name, installed_target,
         } = plan;
         self.note_entry_left(source_parent);
         if source_is_dir { self.directory_moved = self.note_change(); }
@@ -2628,6 +2669,9 @@ impl MemFs {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         };
         let mut entry = old_parent.children.remove(old_index);
+        for installed in entry.installed.take().into_iter().chain(installed_target) {
+            self.removed_installed.insert(installed);
+        }
 
         let Some(source_node) = self.node_mut(source) else {
             return STATUS_INVALID_HANDLE;
@@ -5000,6 +5044,7 @@ impl FileSystem {
         target: &str,
         replace_if_exists: bool,
         open_target: OpenReplaceTarget,
+        installed_target: Option<u64>,
     ) -> u32 {
         let Some((source, source_entry)) = self
             .obj(handle)
@@ -5062,7 +5107,7 @@ impl FileSystem {
         let plan = match self.volume.prepare_rename_relative(
             source, source_entry, start, target, replace_if_exists,
         ) {
-            Ok(plan) => plan,
+            Ok(plan) => PreparedRename { installed_target, ..plan },
             Err(status) => return status,
         };
         if plan.replacement_entry.is_some_and(|entry| {
@@ -5101,7 +5146,14 @@ impl FileSystem {
             let Some(old) = old_paths.checked_add(replacement) else {
                 return STATUS_DATA_ERROR;
             };
-            match budget.project(old, new_paths) {
+            let removed = if plan.same_entry { 0 } else {
+                self.volume.removals_len([
+                    self.volume.hidden_installed(source_entry),
+                    plan.replacement_entry.and_then(|entry| self.volume.hidden_installed(entry)),
+                    plan.installed_target,
+                ])
+            };
+            match budget.project(old, new_paths + removed) {
                 Ok(next) => Some(next),
                 Err(status) => return status,
             }
@@ -5186,11 +5238,26 @@ impl FileSystem {
         target_name: &[u8],
         replace_if_exists: bool,
     ) -> u32 {
+        self.zw_rename_file_over_installed(handle, root, target_name, replace_if_exists, None)
+    }
+
+    /// [`Self::zw_rename_file`], where the installed entry `installed_target` holds the new name
+    /// and the caller decided that the file may replace it.
+    pub fn zw_rename_file_over_installed(
+        &mut self,
+        handle: u64,
+        root: FileRenameRoot,
+        target_name: &[u8],
+        replace_if_exists: bool,
+        installed_target: Option<u64>,
+    ) -> u32 {
         let target = match Self::decode_utf16_name(target_name) {
             Ok(target) => normalize_separators(&target),
             Err(status) => return status,
         };
-        self.rename_file_decoded(handle, root, &target, replace_if_exists, OpenReplaceTarget::Deny)
+        self.rename_file_decoded(
+            handle, root, &target, replace_if_exists, OpenReplaceTarget::Deny, installed_target,
+        )
     }
 
     fn link_file_decoded(
@@ -6414,6 +6481,7 @@ impl FileSystem {
                             &target,
                             replace_if_exists,
                             OpenReplaceTarget::Allow,
+                            None,
                         )
                     } else if target.starts_with('\\') {
                         STATUS_NOT_SAME_DEVICE
@@ -6424,6 +6492,7 @@ impl FileSystem {
                             &target,
                             replace_if_exists,
                             OpenReplaceTarget::Allow,
+                            None,
                         )
                     }
                 } else {
@@ -6433,6 +6502,7 @@ impl FileSystem {
                         &target,
                         replace_if_exists,
                         OpenReplaceTarget::Allow,
+                        None,
                     )
                 }
             }

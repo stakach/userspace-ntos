@@ -417,11 +417,13 @@ impl MountedVolumeBackend {
             self.opens
                 .rename(context, file.raw(), new_name.name)
                 .expect("the renamed File's published context and a name of admitted length");
-            // The File now lives under the target name, which the installed layer may hold too.
+            // An installed entry of the new name is removed, unless it is the very one the File
+            // hid before: then only the spelling changed.
             self.bindings[index]
                 .as_mut()
                 .expect("the renamed File's published binding")
-                .installed_file_id = new_name.installed.map(|metadata| metadata.file_id);
+                .installed_file_id = new_name.installed.map(|metadata| metadata.file_id)
+                .filter(|installed| Some(*installed) == binding.installed_file_id);
         }
         trace_profile_hive_rename(
             &source_name, new_name.name, new_name.replace_if_exists, terminal,
@@ -480,6 +482,8 @@ impl MountedVolumeBackend {
                 nt_fs::FileRenameRoot::VolumeRoot,
                 &name,
                 replace_if_exists,
+                // Also one that a writable file hid until now: this rename replaces both.
+                new_name.installed.map(|metadata| metadata.file_id),
             )
         }))
     }

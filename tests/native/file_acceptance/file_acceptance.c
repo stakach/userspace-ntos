@@ -1880,6 +1880,58 @@ static void simple_rename_case(void)
     ++completed;
 }
 
+/* No name in the directory fits `pattern`. */
+static void not_listed(const char *name, HANDLE directory, const uint16_t *pattern)
+{
+    _Alignas(8) unsigned char record[600]; IO_STATUS_BLOCK iosb;
+    uint16_t bytes = (uint16_t)(units_in(pattern) * 2);
+    UNICODE_STRING expression = {bytes, bytes, (uint16_t *)pattern};
+    status(name, NtQueryDirectoryFileEx(directory, 0, 0, 0, &iosb, record, sizeof(record), 12, 3,
+           &expression), (NTSTATUS)0xc000000fu);
+}
+/* Delete and rename files of the installed image. The first boot does it, and both boots see the
+   result; `ntos-gone.tmp` stays and tells the second boot. */
+static void installed_file_case(void)
+{
+    HANDLE directory = 0, marker = 0, file = 0, other = 0; uint64_t made = 0;
+    const NTSTATUS missing = (NTSTATUS)0xc0000034u;
+    status("gone-folder", open_wide(0, u"\\SystemRoot\\System32", &directory, 1, DIRECTORY, 0), SUCCESS);
+    status("gone-marker", open_wide(directory, u"ntos-gone.tmp", &marker, 3, NON_DIRECTORY, &made), SUCCESS);
+    emit("gone-marker", "earlier-boot", made == 1, made == 1);
+    (void)NtClose(marker);
+    if (made == 2) {
+        listed_as("gone-before", directory, u"kbdth0.*", u"kbdth0.dll");
+        status("gone-open", open_wide(directory, u"kbdth0.dll", &file, 1, NON_DIRECTORY, 0), SUCCESS);
+        status("gone-delete", set_delete(file), SUCCESS);
+        (void)NtClose(file);
+        /* Deleted when its handle closes. */
+        status("gone-on-close", open_wide(directory, u"KBDTH1.DLL", &file, 1, NON_DIRECTORY | 0x1000, 0), SUCCESS);
+        (void)NtClose(file);
+        status("gone-move-open", open_wide(directory, u"kbdth2.dll", &file, 1, NON_DIRECTORY, 0), SUCCESS);
+        status("gone-move", rename_in_place(file, u"Ntos-Moved.tmp", 0), SUCCESS);
+        (void)NtClose(file);
+        /* A new file takes the place of an installed one and is then deleted. */
+        status("gone-over-open", open_wide(directory, u"ntos-over.tmp", &file, 5, NON_DIRECTORY, 0), SUCCESS);
+        status("gone-over", rename_in_place(file, u"kbdth3.dll", 1), SUCCESS);
+        status("gone-over-delete", set_delete(file), SUCCESS);
+        (void)NtClose(file);
+    }
+    status("gone-deleted", open_wide(directory, u"kbdth0.dll", &other, 1, NON_DIRECTORY, 0), missing);
+    status("gone-closed", open_wide(directory, u"kbdth1.dll", &other, 1, NON_DIRECTORY, 0), missing);
+    status("gone-old-name", open_wide(directory, u"kbdth2.dll", &other, 1, NON_DIRECTORY, 0), missing);
+    status("gone-replaced", open_wide(directory, u"kbdth3.dll", &other, 1, NON_DIRECTORY, 0), missing);
+    not_listed("gone-listed", directory, u"kbdth?.dll");
+    listed_as("gone-moved", directory, u"ntos-moved.*", u"Ntos-Moved.tmp");
+    /* The name is free again, and a new file of that name hides nothing. */
+    status("gone-again", open_wide(directory, u"kbdth0.dll", &file, 2, NON_DIRECTORY, &made), SUCCESS);
+    eq("gone-again", "information", made, 2);
+    status("gone-again-delete", set_delete(file), SUCCESS);
+    (void)NtClose(file);
+    status("gone-at-last", open_wide(directory, u"kbdth0.dll", &other, 1, NON_DIRECTORY, 0), missing);
+    (void)NtClose(directory);
+    ++completed;
+}
+
 /* A control set `Select` names. */
 static NTSTATUS selected_set(const char *name, uint32_t *number)
 {
@@ -4108,6 +4160,7 @@ void NtProcessStartup(void *peb)
     directory_ex_case();
     unicode_file_name_case();
     simple_rename_case();
+    installed_file_case();
     process_table_case();
     last_known_good_case();
     process_list_case();
@@ -4132,7 +4185,7 @@ void NtProcessStartup(void *peb)
     module_failure_case();
     module_undo_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 72);
+    eq("PASS", "cases", completed, 73);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

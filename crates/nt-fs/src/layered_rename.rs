@@ -109,11 +109,14 @@ pub struct LayeredRename {
     pub replace_if_exists: bool,
 }
 
-/// Decide a rename against the installed layer. Moving a name away from an installed entry would
-/// need a whiteout to keep it hidden; without one the old name would reappear, so it is refused
-/// rather than reported as moved. Target statuses match the writable filesystem's own.
+/// Decide a rename against the installed layer. A writable file that leaves its name removes the
+/// installed one it hid. A directory the installed layer also holds would have to take its
+/// installed contents along, so that is refused rather than reported as moved. Target statuses
+/// match the writable filesystem's own.
 pub fn layered_rename_decision(rename: LayeredRename) -> Result<(), u32> {
-    if !rename.source_in_overlay || rename.source_shadows_installed {
+    if !rename.source_in_overlay
+        || (rename.source_is_directory && rename.source_shadows_installed)
+    {
         return Err(STATUS_NOT_SUPPORTED);
     }
     let Some(target_is_directory) = rename.installed_target else {
@@ -280,7 +283,17 @@ mod tests {
     }
 
     #[test]
-    fn a_name_held_by_the_installed_layer_cannot_be_moved_away() {
+    fn the_writable_copy_of_an_installed_file_can_be_moved_away() {
+        let copy = LayeredRename { source_shadows_installed: true, ..overlay_file() };
+        assert_eq!(layered_rename_decision(copy), Ok(()));
+        assert_eq!(
+            layered_rename_decision(LayeredRename { installed_target: Some(false), ..copy }),
+            Err(STATUS_OBJECT_NAME_COLLISION)
+        );
+    }
+
+    #[test]
+    fn a_directory_held_by_the_installed_layer_cannot_be_moved_away() {
         assert_eq!(
             layered_rename_decision(LayeredRename { source_in_overlay: false, ..overlay_file() }),
             Err(STATUS_NOT_SUPPORTED)
@@ -288,6 +301,7 @@ mod tests {
         assert_eq!(
             layered_rename_decision(LayeredRename {
                 source_shadows_installed: true,
+                source_is_directory: true,
                 replace_if_exists: true,
                 ..overlay_file()
             }),

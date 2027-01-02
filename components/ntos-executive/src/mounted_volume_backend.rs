@@ -215,6 +215,16 @@ pub(crate) struct MountedVolumeBackend {
     information_refusals: InformationRefusals,
 }
 
+/// The opened writable file hides the installed file that was found under the same name.
+fn note_hidden_file(overlay_file: u64, is_directory: bool, installed: Option<FatOpenMetadata>) {
+    if let Some(installed) = installed.filter(|_| !is_directory) {
+        let noted = unsafe {
+            crate::writable_fs::note_installed_entry(overlay_file, installed.metadata.file_id)
+        };
+        assert_eq!(noted, nt_fs::STATUS_SUCCESS, "the File was opened just now");
+    }
+}
+
 impl MountedVolumeBackend {
     pub(crate) fn new(fs: crate::Fat32, pending_creates: MountedCreateQueue,
         pending_overlays: MountedOverlayQueue, read_completions: MountedReadQueue,
@@ -686,7 +696,9 @@ impl MountedVolumeBackend {
         relative: &[u8],
     ) -> Result<Option<FatOpenMetadata>, NtStatus> {
         Ok(match result.map_err(|error| error.status())? {
-            CreateLookupFound::Path(record) => record.map(FatOpenMetadata::from_record),
+            CreateLookupFound::Path(record) => record
+                .filter(|record| !crate::writable_fs::installed_entry_removed(record.entry.file_id))
+                .map(FatOpenMetadata::from_record),
             CreateLookupFound::DeferredBoot if !relative.is_empty() => unsafe {
                 fat_open_path_metadata_from(&self.fs, self.fs.root_cl, relative)
             },
@@ -903,6 +915,7 @@ impl MountedVolumeBackend {
         };
         match terminal {
             Ok((overlay_file, information)) => {
+                note_hidden_file(overlay_file, captured.spec.is_directory, captured.spec.installed);
                 let information = captured.spec.target
                     .map_or(information, |target| u64::from(target.information));
                 self.opens.finish(context, file,
@@ -994,9 +1007,10 @@ impl MountedVolumeBackend {
                 .expect("removed directory lookup retains queue capacity");
             return 0;
         }
-        let outcome = match &resolved.result {
+        let outcome = match &mut resolved.result {
             Err(error) => Err(error.status()),
             Ok(installed) => {
+                crate::writable_fs::retain_present_installed(installed);
                 let owner = &mut resolved.payload;
                 let overlay = unsafe {
                     if let Some(file) = owner.overlay_file {
@@ -1308,7 +1322,10 @@ impl MountedVolumeBackend {
             ))
         })();
         let (overlay_file, information) = match result {
-            Ok(result) => result,
+            Ok(result) => {
+                note_hidden_file(result.0, is_directory, installed);
+                result
+            }
             Err(error) => {
                 self.note_create_capacity_failure(b"overlay", file_id, error);
                 self.opens

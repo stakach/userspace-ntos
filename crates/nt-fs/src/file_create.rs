@@ -235,6 +235,7 @@ impl MemFs {
                 folded_short_name: String::new(),
                 short_name: FileShortName::EMPTY,
                 node_id,
+                installed: None,
             },
         })
     }

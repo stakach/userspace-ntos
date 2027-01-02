@@ -1175,8 +1175,14 @@ pub(crate) unsafe fn fat_open_path_metadata(fs: &Fat32, path: &[u8]) -> Option<F
     if path.is_empty() {
         Some(fat_root_metadata(fs))
     } else {
-        fat_open_path_metadata_inner(fs, fs.root_cl, path, true)
+        fat_open_path_metadata_inner(fs, fs.root_cl, path, true).and_then(present)
     }
+}
+
+/// The entry, unless the writable layer records that it was deleted or renamed away. Only the
+/// executive may ask; the isolated storage host uses the `_uncached` lookups.
+fn present(entry: FatOpenMetadata) -> Option<FatOpenMetadata> {
+    (!crate::writable_fs::installed_entry_removed(entry.metadata.file_id)).then_some(entry)
 }
 
 pub(crate) unsafe fn fat_open_path_metadata_from(
@@ -1187,7 +1193,7 @@ pub(crate) unsafe fn fat_open_path_metadata_from(
     if path.is_empty() {
         (start_cluster == fs.root_cl).then(|| fat_root_metadata(fs))
     } else {
-        fat_open_path_metadata_inner(fs, start_cluster, path, false)
+        fat_open_path_metadata_inner(fs, start_cluster, path, false).and_then(present)
     }
 }
 

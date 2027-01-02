@@ -41,11 +41,14 @@ impl FileSystem {
     /// delete-pending directory no new entry; a read-only file cannot be asked to delete itself.
     /// `FILE_CREATE` of an existing name has already collided before this is asked.
     pub(super) fn check_create_delete_state(
-        &self,
+        &mut self,
         plan: &PreparedCreate,
         options: u32,
     ) -> Result<(), u32> {
         let delete_on_close = options & FILE_DELETE_ON_CLOSE != 0;
+        if delete_on_close {
+            self.volume.reserve_installed_removals()?;
+        }
         match plan {
             PreparedCreate::Existing { node, entry, .. } => {
                 if self.entry_delete_pending(*entry, *node) {
@@ -90,6 +93,9 @@ impl FileSystem {
             }
             if !self.free_for_delete(node_id) {
                 return STATUS_CANNOT_DELETE;
+            }
+            if let Err(status) = self.volume.reserve_installed_removals() {
+                return status;
             }
         }
         self.mark_entry_delete_pending(entry_id, node_id, delete);
