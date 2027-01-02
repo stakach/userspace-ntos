@@ -1,6 +1,8 @@
 //! Count planning over the actual loaded import graph; no loader state is mutated here.
 
 use super::lifecycle::{ImportReferenceLedger, ReferenceReleaseLedger};
+use super::try_push;
+use alloc::vec::Vec;
 
 const NO_MEMORY: u32 = 0xc000_0017;
 
@@ -9,125 +11,95 @@ pub trait ReferenceGraph {
     fn dependency_at(&mut self, base: u64, ordinal: usize) -> Result<Option<u64>, u32>;
 }
 
-/// Expansion state belongs to one load operation, including its recursive fresh snaps.
-pub struct ReferenceExpansion<const N: usize> {
-    visited: [u64; N],
-    count: usize,
+/// The modules whose imports were counted. It belongs to one load operation, including its
+/// recursive fresh snaps.
+#[derive(Debug, Default)]
+pub struct ReferenceExpansion {
+    visited: Vec<u64>,
 }
 
-impl<const N: usize> ReferenceExpansion<N> {
+impl ReferenceExpansion {
     pub const fn new() -> Self {
         Self {
-            visited: [0; N],
-            count: 0,
+            visited: Vec::new(),
         }
     }
 
     pub fn mark_snapped(&mut self, base: u64) -> Result<(), u32> {
-        if self.visited[..self.count].contains(&base) {
-            return Ok(());
+        self.visit(base).map(|_| ())
+    }
+
+    /// Whether `base` is new.
+    fn visit(&mut self, base: u64) -> Result<bool, u32> {
+        if self.visited.contains(&base) {
+            return Ok(false);
         }
-        if self.count == N {
+        if !try_push(&mut self.visited, base) {
             return Err(NO_MEMORY);
         }
-        self.visited[self.count] = base;
-        self.count += 1;
-        Ok(())
+        Ok(true)
     }
 
     pub fn collect_imports(
         &mut self,
         graph: &mut impl ReferenceGraph,
-        imports: &ImportReferenceLedger<N>,
-        ledger: &mut ReferenceReleaseLedger<N>,
+        imports: &ImportReferenceLedger,
+        ledger: &mut ReferenceReleaseLedger,
     ) -> Result<(), u32> {
-        collect_import_reference_acquisitions(
-            graph,
-            imports,
-            ledger,
-            &mut self.visited,
-            &mut self.count,
-        )
-    }
-}
-
-pub fn collect_import_reference_acquisitions<const N: usize>(
-    graph: &mut impl ReferenceGraph,
-    imports: &ImportReferenceLedger<N>,
-    ledger: &mut ReferenceReleaseLedger<N>,
-    visited: &mut [u64; N],
-    visited_count: &mut usize,
-) -> Result<(), u32> {
-    for edge in imports.as_slice() {
-        // A newly mapped dependency already owns its initial count and snapped imports.
-        if edge.increment_existing {
-            collect_reference_acquisitions(graph, edge.base, ledger, visited, visited_count)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn collect_reference_acquisitions<const N: usize>(
-    graph: &mut impl ReferenceGraph,
-    base: u64,
-    ledger: &mut ReferenceReleaseLedger<N>,
-    visited: &mut [u64; N],
-    visited_count: &mut usize,
-) -> Result<(), u32> {
-    if !ledger.record(base) {
-        return Err(NO_MEMORY);
-    }
-    collect_reference_weights(graph, base, ledger, visited, visited_count)
-}
-
-pub fn collect_reference_releases<const N: usize>(
-    graph: &mut impl ReferenceGraph,
-    base: u64,
-    ledger: &mut ReferenceReleaseLedger<N>,
-    visited: &mut [u64; N],
-    visited_count: &mut usize,
-) -> Result<(), u32> {
-    collect_reference_weights(graph, base, ledger, visited, visited_count)
-}
-
-fn collect_reference_weights<const N: usize>(
-    graph: &mut impl ReferenceGraph,
-    base: u64,
-    ledger: &mut ReferenceReleaseLedger<N>,
-    visited: &mut [u64; N],
-    visited_count: &mut usize,
-) -> Result<(), u32> {
-    if visited[..*visited_count].contains(&base) {
-        return Ok(());
-    }
-    if *visited_count >= N {
-        return Err(NO_MEMORY);
-    }
-    visited[*visited_count] = base;
-    *visited_count += 1;
-    // Preserve the importing module's existing unique-descriptor policy independently of
-    // recursive expansion. An already-expanded dependency still owns this incoming edge.
-    let mut dependencies = [0; N];
-    let mut count = 0;
-    let mut ordinal = 0;
-    while let Some(dependency) = graph.dependency_at(base, ordinal)? {
-        if dependency >= 0x1_0000 && !dependencies[..count].contains(&dependency) {
-            if count == N {
-                return Err(NO_MEMORY);
+        for edge in imports.as_slice() {
+            // A newly mapped dependency already owns its initial count and snapped imports.
+            if edge.increment_existing {
+                self.collect_acquisitions(graph, edge.base, ledger)?;
             }
-            dependencies[count] = dependency;
-            count += 1;
         }
-        ordinal = ordinal.checked_add(1).ok_or(NO_MEMORY)?;
+        Ok(())
     }
-    for &dependency in &dependencies[..count] {
-        if !ledger.record(dependency) {
+
+    /// Count one more reference to `base`, and to what it imports.
+    pub fn collect_acquisitions(
+        &mut self,
+        graph: &mut impl ReferenceGraph,
+        base: u64,
+        ledger: &mut ReferenceReleaseLedger,
+    ) -> Result<(), u32> {
+        if !ledger.record(base) {
             return Err(NO_MEMORY);
         }
-        // NT5 LdrpUpdateLoadCount3 adjusts the edge before its recursion guard.
-        collect_reference_weights(graph, dependency, ledger, visited, visited_count)?;
+        self.collect_dependencies(graph, base, ledger)
     }
-    Ok(())
+
+    /// Count the references that `base` has to what it imports.
+    pub fn collect_dependencies(
+        &mut self,
+        graph: &mut impl ReferenceGraph,
+        base: u64,
+        ledger: &mut ReferenceReleaseLedger,
+    ) -> Result<(), u32> {
+        if !self.visit(base)? {
+            return Ok(());
+        }
+        // Preserve the importing module's existing unique-descriptor policy independently of
+        // recursive expansion. An already-expanded dependency still owns this incoming edge.
+        let mut dependencies = Vec::new();
+        let mut ordinal = 0;
+        while let Some(dependency) = graph.dependency_at(base, ordinal)? {
+            if dependency >= 0x1_0000
+                && !dependencies.contains(&dependency)
+                && !try_push(&mut dependencies, dependency)
+            {
+                return Err(NO_MEMORY);
+            }
+            ordinal = ordinal.checked_add(1).ok_or(NO_MEMORY)?;
+        }
+        for dependency in dependencies {
+            if !ledger.record(dependency) {
+                return Err(NO_MEMORY);
+            }
+            // The edge counts before the recursion guard, so a cycle counts each edge once.
+            self.collect_dependencies(graph, dependency, ledger)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -166,15 +138,16 @@ mod tests {
         }
     }
 
-    fn balanced(graph: &mut impl ReferenceGraph) -> ReferenceReleaseLedger<4> {
+    fn balanced(graph: &mut impl ReferenceGraph) -> ReferenceReleaseLedger {
         let mut acquired = ReferenceReleaseLedger::new();
-        let mut visited = [0; 4];
-        let mut count = 0;
-        collect_reference_acquisitions(graph, A, &mut acquired, &mut visited, &mut count).unwrap();
+        ReferenceExpansion::new()
+            .collect_acquisitions(graph, A, &mut acquired)
+            .unwrap();
         let mut released = ReferenceReleaseLedger::new();
         assert!(released.record(A));
-        count = 0;
-        collect_reference_releases(graph, A, &mut released, &mut visited, &mut count).unwrap();
+        ReferenceExpansion::new()
+            .collect_dependencies(graph, A, &mut released)
+            .unwrap();
         assert_eq!(acquired, released);
         for row in acquired.as_slice() {
             let count = plan_reference_add_many(1, false, row.releases);
@@ -214,13 +187,13 @@ mod tests {
     }
 
     #[test]
-    fn capacity_and_late_graph_errors_leave_counts_unpublished() {
-        fn publish<const N: usize>(
+    fn late_graph_errors_leave_counts_unpublished() {
+        fn publish(
             graph: &mut impl ReferenceGraph,
             counts: &mut [u16; 4],
         ) -> Result<(), u32> {
-            let mut plan = ReferenceReleaseLedger::<N>::new();
-            collect_reference_acquisitions(graph, A, &mut plan, &mut [0; N], &mut 0)?;
+            let mut plan = ReferenceReleaseLedger::new();
+            ReferenceExpansion::new().collect_acquisitions(graph, A, &mut plan)?;
             let mut next = *counts;
             for row in plan.as_slice() {
                 let index = [A, B, C, D]
@@ -234,8 +207,6 @@ mod tests {
         }
         let original = [1u16; 4];
         let mut published = original;
-        assert_eq!(publish::<2>(&mut Diamond, &mut published), Err(NO_MEMORY));
-        assert_eq!(published, original);
         struct LateError;
         impl ReferenceGraph for LateError {
             fn dependency_at(&mut self, base: u64, ordinal: usize) -> Result<Option<u64>, u32> {
@@ -247,7 +218,7 @@ mod tests {
             }
         }
         assert_eq!(
-            publish::<4>(&mut LateError, &mut published),
+            publish(&mut LateError, &mut published),
             Err(0xc000_0135)
         );
         assert_eq!(published, original);
@@ -255,10 +226,10 @@ mod tests {
 
     #[test]
     fn deferred_weight_overflow_refuses_before_any_publication() {
-        let mut pending = ReferenceReleaseLedger::<4>::new();
+        let mut pending = ReferenceReleaseLedger::new();
         assert!(pending.record_many(D, u32::MAX));
-        let original = pending.clone();
-        let mut candidate = pending.clone();
+        let original = pending.try_clone().unwrap();
+        let mut candidate = pending.try_clone().unwrap();
         assert!(!candidate.record_many(D, 2));
         assert_eq!(candidate, original);
         assert_eq!(pending, original);
@@ -266,19 +237,14 @@ mod tests {
 
     #[test]
     fn initial_imports_consume_new_counts_and_weight_existing_edges() {
-        let mut imports = ImportReferenceLedger::<4>::new();
+        let mut imports = ImportReferenceLedger::new();
         assert!(imports.record(B, false));
         assert!(imports.record(C, true));
         let mut acquired = ReferenceReleaseLedger::new();
-        collect_import_reference_acquisitions(
-            &mut Diamond,
-            &imports,
-            &mut acquired,
-            &mut [0; 4],
-            &mut 0,
-        )
-        .unwrap();
-        assert!(!acquired.contains(B));
+        ReferenceExpansion::new()
+            .collect_imports(&mut Diamond, &imports, &mut acquired)
+            .unwrap();
+        assert!(acquired.as_slice().iter().all(|row| row.base != B));
         // B's fresh snap already acquired D once. C's existing subtree adds another.
         let mut counts = [(A, 1u16), (B, 1), (C, 1), (D, 2)];
         for row in acquired.as_slice() {
@@ -291,7 +257,9 @@ mod tests {
         }
         let mut released = ReferenceReleaseLedger::new();
         assert!(released.record(A));
-        collect_reference_releases(&mut Diamond, A, &mut released, &mut [0; 4], &mut 0).unwrap();
+        ReferenceExpansion::new()
+            .collect_dependencies(&mut Diamond, A, &mut released)
+            .unwrap();
         let d = released
             .as_slice()
             .iter()
@@ -318,7 +286,7 @@ mod tests {
         // E owns one preexisting reference. B's fresh D snap acquires E once;
         // C then snaps an existing D, exactly as native recursive publication does.
         let mut e_count = 1;
-        let mut expansion = ReferenceExpansion::<5>::new();
+        let mut expansion = ReferenceExpansion::new();
         expansion.mark_snapped(A).unwrap();
         expansion.mark_snapped(B).unwrap();
         expansion.mark_snapped(D).unwrap();
@@ -331,7 +299,7 @@ mod tests {
             (A, &[(B, false), (C, false)][..]),
         ] {
             expansion.mark_snapped(module).unwrap();
-            let mut imports = ImportReferenceLedger::<5>::new();
+            let mut imports = ImportReferenceLedger::new();
             for &(base, existing) in edges {
                 assert!(imports.record(base, existing));
             }
@@ -347,7 +315,9 @@ mod tests {
         }
         let mut released = ReferenceReleaseLedger::new();
         assert!(released.record(A));
-        collect_reference_releases(&mut graph, A, &mut released, &mut [0; 5], &mut 0).unwrap();
+        ReferenceExpansion::new()
+            .collect_dependencies(&mut graph, A, &mut released)
+            .unwrap();
         let e = released
             .as_slice()
             .iter()
@@ -362,12 +332,12 @@ mod tests {
     #[test]
     fn diamond_add_then_release_preserves_preexisting_dependency_reference() {
         let mut graph = Diamond;
-        let mut visited = [0; 4];
-        let mut count = 0;
-        let mut acquisitions = ReferenceReleaseLedger::<4>::new();
-        collect_reference_acquisitions(&mut graph, A, &mut acquisitions, &mut visited, &mut count)
+        let mut expansion = ReferenceExpansion::new();
+        let mut acquisitions = ReferenceReleaseLedger::new();
+        expansion
+            .collect_acquisitions(&mut graph, A, &mut acquisitions)
             .unwrap();
-        assert_eq!(visited[..count], [A, B, D, C]);
+        assert_eq!(expansion.visited, [A, B, D, C]);
         let original_d = 1;
         let mut retained_d = original_d;
         for reference in acquisitions.as_slice() {
@@ -375,10 +345,11 @@ mod tests {
                 retained_d = plan_reference_add_many(retained_d, false, reference.releases);
             }
         }
-        let mut releases = ReferenceReleaseLedger::<4>::new();
+        let mut releases = ReferenceReleaseLedger::new();
         assert!(releases.record(A));
-        count = 0;
-        collect_reference_releases(&mut graph, A, &mut releases, &mut visited, &mut count).unwrap();
+        ReferenceExpansion::new()
+            .collect_dependencies(&mut graph, A, &mut releases)
+            .unwrap();
         let release_d = releases
             .as_slice()
             .iter()
