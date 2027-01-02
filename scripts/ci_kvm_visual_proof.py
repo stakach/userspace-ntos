@@ -500,6 +500,14 @@ def _console_text_origins(width, height, pixels):
             zip(pixels[offset:offset + 3],
                 pixels[offset + width * 3:offset + width * 3 + 3])))
 
+    def hidden(x, y):
+        """Whether one character covers the seam here, with a whole cell of it on either side."""
+        left = next((d for d in gap if begins(x - d, y)), None)
+        right = next((d for d in gap if begins(x + d, y)), None)
+        return (left is not None and right is not None and left + right <= gap.stop and
+                all(begins(x - left - d, y) and begins(x + right + d, y)
+                    for d in range(CELL_WIDTH)))
+
     origins = []
     stride = 16
     gap = range(1, CELL_WIDTH + 4)
@@ -507,8 +515,7 @@ def _console_text_origins(width, height, pixels):
         run = 0
         for x in range(0, width, stride):
             # A character of the first row can touch the title bar and hide the seam there.
-            seen = begins(x, y) or run and any(begins(x + d, y) for d in gap)
-            run = run + 1 if seen else 0
+            run = run + 1 if begins(x, y) or run and hidden(x, y) else 0
             if run < _CONSOLE_SEAM_WIDTH // stride:
                 continue
             left = right = x - (run - 1) * stride
@@ -519,6 +526,10 @@ def _console_text_origins(width, height, pixels):
             bottom = y + 1 - _CONSOLE_TEXT_ORIGIN[1] + _CONSOLE_SIZE[1]
             # The taskbar's top edge is such a step too, but no console fits below it.
             if right - left <= _CONSOLE_TEXT_WIDTH and bottom <= height:
+                # The top edge of a window is one as well: its own seam follows below it.
+                origins = [(other, top) for other, top in origins
+                           if abs(other - left) > _CONSOLE_TEXT_ORIGIN[0]
+                           or y + 1 - top > _CONSOLE_TEXT_ORIGIN[1]]
                 origins.append((left, y + 1))
             break
     return tuple(origins)
