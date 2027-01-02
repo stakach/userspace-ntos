@@ -898,6 +898,8 @@ REQUIRED = {
     ("module-system", "path"): 1,
     ("module-system", "base"): 1,
     ("module-program", "base"): 1,
+    ("module-program", "status"): 0,
+    ("module-program", "same"): 1,
     ("module-files", "removed"): 6,
     ("PASS", "cases"): 63,
     ("EXIT-REQUEST", "status"): 0,

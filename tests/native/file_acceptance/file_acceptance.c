@@ -3089,6 +3089,8 @@ static void module_name_case(void)
     const unsigned char *program = module_entry(&__ImageBase);
     eq("module-program", "base", name_ends_with(*(unsigned char *const *)(program + 0x60),
         *(const uint16_t *)(program + 0x58), "file_acceptance.exe"), 1);
+    eq("module-program", "same", module_handle("module-program", joined(1, u"FILE_acceptance.exe", u""), SUCCESS)
+        == (void *)&__ImageBase, 1);
 
     status("module-dots-unload", LdrUnloadDll(other), SUCCESS);
     status("module-other-unload", LdrUnloadDll(other), SUCCESS);

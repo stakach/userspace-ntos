@@ -1,87 +1,38 @@
-//! Name candidates for a DLL file open through a [`SearchPlan`]. The first candidate always
-//! preserves the caller's name.
+//! The files a DLL name may mean, in the order the loader tries to open them.
 
 use alloc::vec::Vec;
 
-use super::dll_search::SearchPlan;
+use super::dll_search::{object_name, SearchPlan};
 use super::file_map_failure::FileMapFailureStage;
+use super::file_name_redirection::LoadName;
+use crate::rtl::full_path::full_path_name;
 
 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
-const NT_DRIVE_PREFIX: &[u16] = &[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
 
-fn leaf(name: &[u8]) -> &[u8] {
-    let start = name
+/// The full DOS path of every candidate for `name` under `plan`. A full path has one; any other
+/// name is tried in each directory of the plan, with every one of its [`LoadName::files`] in a
+/// directory before the next.
+fn candidates(name: &LoadName, plan: &SearchPlan) -> Vec<Vec<u16>> {
+    let files = name.files();
+    if name.is_absolute() {
+        return files.collect();
+    }
+    let files: Vec<_> = files.collect();
+    plan.directories()
         .iter()
-        .rposition(|byte| matches!(byte, b'\\' | b'/'))
-        .map_or(0, |index| index + 1);
-    &name[start..]
-}
-
-fn has_extension(name: &[u8]) -> bool {
-    leaf(name).contains(&b'.')
-}
-
-fn explicit_image_extension(name: &[u8]) -> bool {
-    let leaf = leaf(name);
-    [
-        b"dll".as_slice(),
-        b"drv",
-        b"ocx",
-        b"exe",
-        b"cpl",
-        b"sys",
-        b"scr",
-        b"mui",
-    ]
-    .iter()
-    .any(|suffix| {
-        leaf.len() > suffix.len()
-            && leaf[leaf.len() - suffix.len() - 1] == b'.'
-            && leaf[leaf.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    })
-}
-
-/// `name` is relative: neither an NT path nor a DOS drive path.
-fn is_relative(name: &[u8]) -> bool {
-    name.first() != Some(&b'\\') && name.get(1) != Some(&b':')
-}
-
-/// One file name to try for a requested DLL name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Candidate {
-    /// Index into the plan's directories; ignored for an absolute name.
-    directory: usize,
-    /// Try the name with `.dll` appended.
-    dll_fallback: bool,
-}
-
-/// Every candidate for `name` under `plan`, in the order the loader tries them. The first
-/// preserves the caller's spelling (with `.dll` added only when the leaf has no extension). A
-/// dotted module stem is retried as `<stem>.dll` in the same directory, and a relative name moves
-/// to the plan's next directory, each only after a definitive miss ([`is_definitive_miss`]).
-pub fn candidates(name: &[u8], plan: &SearchPlan) -> impl Iterator<Item = Candidate> {
-    let directories = if is_relative(name) {
-        plan.directories().len()
-    } else {
-        1
-    };
-    let dll_retry = !name.is_empty()
-        && !name.contains(&b'\\')
-        && !name.contains(&b'/')
-        && !name.contains(&b':')
-        && has_extension(name)
-        && !name.ends_with(b".")
-        && !explicit_image_extension(name);
-    (0..directories).flat_map(move |directory| {
-        [false, true]
-            .into_iter()
-            .filter(move |dll_fallback| !dll_fallback || dll_retry)
-            .map(move |dll_fallback| Candidate {
-                directory,
-                dll_fallback,
+        .flat_map(|directory| {
+            files.iter().filter_map(|file| {
+                let mut path = directory.clone();
+                path.extend_from_slice(file);
+                if name.is_file_name() {
+                    Some(path)
+                } else {
+                    Some(full_path_name(&path, directory, |_| None)?.path)
+                }
             })
-    })
+        })
+        .collect()
 }
 
 /// Only an open that proved the file or a directory on its path absent may move to the next
@@ -94,32 +45,6 @@ pub fn is_definitive_miss(stage: FileMapFailureStage, status: u32) -> bool {
         )
 }
 
-fn compose(prefix: &[u16], name: &[u8], candidate: Candidate) -> Vec<u16> {
-    let append_dll = candidate.dll_fallback || !has_extension(name);
-    let mut path = Vec::with_capacity(prefix.len() + name.len() + 4);
-    path.extend_from_slice(prefix);
-    path.extend(name.iter().map(|&byte| u16::from(byte)));
-    if append_dll {
-        path.extend(b".dll".iter().map(|&byte| u16::from(byte)));
-    }
-    path
-}
-
-/// The exact NT path `NtOpenFile` receives for one of [`candidates`]`(name, plan)`.
-pub fn build_candidate(name: &[u8], candidate: Candidate, plan: &SearchPlan) -> Option<Vec<u16>> {
-    if name.is_empty() {
-        return None;
-    }
-    let prefix: &[u16] = if name.first() == Some(&b'\\') {
-        &[]
-    } else if name.get(1) == Some(&b':') {
-        NT_DRIVE_PREFIX
-    } else {
-        plan.directories().get(candidate.directory)?.nt_prefix()
-    };
-    Some(compose(prefix, name, candidate))
-}
-
 /// How one candidate open ended.
 pub enum OpenOutcome<T> {
     Opened(T),
@@ -129,30 +54,23 @@ pub enum OpenOutcome<T> {
     Failed,
 }
 
-/// A name the search opened.
+/// A file the search opened.
 pub struct Found<T> {
     pub opened: T,
-    /// The DOS path of an image found in a plan directory outside the system directories.
-    pub dos_path: Option<Vec<u16>>,
+    /// Its full DOS path.
+    pub path: Vec<u16>,
 }
 
 /// Open `name` through `plan`: each candidate in order until one opens or a failure other than
-/// a proven absence ends the search.
+/// a proven absence ends the search. `open` gets the DOS path and the object name.
 pub fn search<T>(
-    name: &[u8],
+    name: &LoadName,
     plan: &SearchPlan,
-    mut open: impl FnMut(&[u16]) -> OpenOutcome<T>,
+    mut open: impl FnMut(&[u16], &[u16]) -> OpenOutcome<T>,
 ) -> Option<Found<T>> {
-    for candidate in candidates(name, plan) {
-        let path = build_candidate(name, candidate, plan)?;
-        match open(&path) {
-            OpenOutcome::Opened(opened) => {
-                let dos_path = is_relative(name)
-                    .then(|| plan.directories()[candidate.directory].dos_prefix())
-                    .flatten()
-                    .map(|prefix| compose(prefix, name, candidate));
-                return Some(Found { opened, dos_path });
-            }
+    for path in candidates(name, plan) {
+        match open(&path, &object_name(&path, plan.system_root())?) {
+            OpenOutcome::Opened(opened) => return Some(Found { opened, path }),
             OpenOutcome::Absent => continue,
             OpenOutcome::Failed => return None,
         }
@@ -164,31 +82,38 @@ pub fn search<T>(
 mod tests {
     use super::*;
     use alloc::string::String;
-    use alloc::vec::Vec;
 
-    /// The directories the loader searched before it took a search plan.
-    fn system_plan() -> SearchPlan {
-        let path: Vec<u16> = "C:\\Windows\\system32;C:\\Windows\\system;C:\\Windows"
-            .encode_utf16()
-            .collect();
-        let cwd: Vec<u16> = "C:\\Windows\\system32\\".encode_utf16().collect();
-        let root: Vec<u16> = "C:\\Windows".encode_utf16().collect();
-        SearchPlan::from_dll_path(&path, &cwd, &root)
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
     }
 
-    fn paths(name: &[u8]) -> Vec<String> {
-        let plan = system_plan();
-        candidates(name, &plan)
-            .map(|candidate| {
-                String::from_utf16(&build_candidate(name, candidate, &plan).unwrap()).unwrap()
-            })
-            .collect()
+    /// The object names tried for `name`, and the DOS path of the last of them.
+    fn tried(name: &str) -> (Vec<String>, String) {
+        let root = wide("C:\\Windows");
+        let cwd = wide("C:\\Windows\\system32\\");
+        let plan = SearchPlan::from_dll_path(
+            &wide("C:\\Windows\\system32;C:\\Windows\\system;C:\\Windows;D:\\app"),
+            &cwd,
+            &root,
+        );
+        let mut name = LoadName::from_requested(name.encode_utf16()).unwrap();
+        name.resolve(&cwd, &root);
+        let mut names = Vec::new();
+        let mut last = String::new();
+        assert!(search(&name, &plan, |dos, object| {
+            names.push(String::from_utf16(object).unwrap());
+            last = String::from_utf16(dos).unwrap();
+            OpenOutcome::<()>::Absent
+        })
+        .is_none());
+        (names, last)
     }
 
     #[test]
-    fn dotted_module_stem_retries_with_dll_in_each_directory() {
+    fn dotted_module_name_retries_with_dll_in_each_directory() {
+        let (names, last) = tried("windows.storage");
         assert_eq!(
-            paths(b"windows.storage"),
+            names,
             [
                 r"\SystemRoot\System32\windows.storage",
                 r"\SystemRoot\System32\windows.storage.dll",
@@ -196,48 +121,48 @@ mod tests {
                 r"\SystemRoot\System\windows.storage.dll",
                 r"\SystemRoot\windows.storage",
                 r"\SystemRoot\windows.storage.dll",
+                r"\??\D:\app\windows.storage",
+                r"\??\D:\app\windows.storage.dll",
             ]
         );
+        assert_eq!(last, r"D:\app\windows.storage.dll");
     }
 
     #[test]
     fn a_relative_path_is_found_under_the_windows_directory() {
         // mpr loads a network provider by its registered ProviderPath, `System32\nfs41_np.dll`.
-        let found = paths(br"system32\nfs41_np.dll");
-        assert_eq!(
-            found.last().map(String::as_str),
-            Some(r"\SystemRoot\system32\nfs41_np.dll")
-        );
-        assert_eq!(found.len(), 3, "a path keeps its spelling: no .dll retry");
+        let (names, _) = tried(r"system32\nfs41_np.dll");
+        assert_eq!(names[2], r"\SystemRoot\system32\nfs41_np.dll");
+        assert_eq!(names.len(), 4, "a path keeps its spelling: no .dll retry");
+        // The name of an object has no `..`.
+        assert_eq!(tried(r"..\lib\x").0[3], r"\??\D:\lib\x.dll");
     }
 
     #[test]
-    fn explicit_extensions_and_absolute_paths_retain_exact_names() {
-        assert_eq!(
-            paths(b"winspool.drv")[0],
-            r"\SystemRoot\System32\winspool.drv"
-        );
-        assert!(paths(b"winspool.drv")
+    fn explicit_extensions_and_full_paths_keep_their_names() {
+        assert_eq!(tried("winspool.drv").0[0], r"\SystemRoot\System32\winspool.drv");
+        assert!(tried("winspool.drv")
+            .0
             .iter()
             .all(|path| path.ends_with("winspool.drv")));
         assert_eq!(
-            paths(br"c:\windows\system32\custom.dll"),
-            [r"\??\c:\windows\system32\custom.dll"]
+            tried(r"c:\windows\system32\custom.dll"),
+            (
+                alloc::vec![String::from(r"\SystemRoot\system32\custom.dll")],
+                String::from(r"c:\windows\system32\custom.dll")
+            )
         );
         assert_eq!(
-            paths(br"\SystemRoot\System32\x.dll"),
-            [r"\SystemRoot\System32\x.dll"]
+            tried("D:\\\u{416}\\\u{dc}bung").0,
+            ["\\??\\D:\\\u{416}\\\u{dc}bung.dll"]
         );
     }
 
     #[test]
-    fn extensionless_name_gets_default_extension_on_first_open() {
-        assert_eq!(paths(b"kernel32")[0], r"\SystemRoot\System32\kernel32.dll");
-        assert_eq!(
-            paths(b"kernel32").len(),
-            3,
-            "the default extension is not retried"
-        );
+    fn a_name_without_extension_is_tried_once_in_each_directory() {
+        let (names, _) = tried("kernel32");
+        assert_eq!(names[0], r"\SystemRoot\System32\kernel32.dll");
+        assert_eq!(names.len(), 4);
     }
 
     #[test]
