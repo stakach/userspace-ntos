@@ -40,22 +40,26 @@ unsafe fn process_heap_free(_: *mut u8) -> bool {
     true
 }
 
+fn name(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
 // The loader lock serializes the module's list of views, so one test drives it.
 #[test]
 fn a_view_of_another_machines_dll_is_given_back() {
     unsafe {
-        let load = dll_relocation::DllLoad::reserve(b"other.dll").unwrap();
+        let load = dll_relocation::DllLoad::reserve(name("other.dll")).unwrap();
         assert_eq!(load.finish(0x1000_0000, 0x4000, MACHINE_TYPE_MISMATCH), Err(INVALID_IMAGE_FORMAT));
         assert_eq!(UNMAPPED.take(), [0x1000_0000]);
         // Nothing of it is kept: the same name can be loaded again.
-        let again = dll_relocation::DllLoad::reserve(b"other.dll").ok().expect("a free name");
+        let again = dll_relocation::DllLoad::reserve(name("other.dll")).ok().expect("a free name");
         assert_eq!(again.finish(0x1000_0000, 0x4000, 0), Ok(()));
         assert!(UNMAPPED.take().is_empty());
 
         // A failure still leaves the view with its owner.
-        let failed = dll_relocation::DllLoad::reserve(b"failed.dll").ok().expect("a free name");
+        let failed = dll_relocation::DllLoad::reserve(name("failed.dll")).ok().expect("a free name");
         assert_eq!(failed.finish(0, 0, IN_PAGE_ERROR), Err(IN_PAGE_ERROR));
         assert!(UNMAPPED.take().is_empty());
-        assert!(dll_relocation::DllLoad::reserve(b"failed.dll").is_err());
+        assert!(dll_relocation::DllLoad::reserve(name("failed.dll")).is_err());
     }
 }

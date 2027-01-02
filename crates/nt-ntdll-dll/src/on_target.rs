@@ -684,7 +684,8 @@ unsafe fn run_process_attach(table: *mut ModuleTable, startup_reserved: u64) -> 
         let mut attached_count = 0usize;
         // A Win32 process initializes kernel32's dependency closure first, as NT loads it first.
         let preloaded = nt_ntdll::loader::order::win32_preloaded_module(current_image_subsystem())
-            .map_or(0, |name| (*table).find(name.as_bytes()));
+            .and_then(|name| LoadName::from_requested(name.encode_utf16()).ok())
+            .map_or(0, |name| (*table).find_load(&name));
         let table_bases = (0..count).map(|index| unsafe { (*table).mods[index].base });
         for b in core::iter::once(preloaded).chain(table_bases) {
             if b >= 0x1_0000 {
@@ -1299,10 +1300,10 @@ pub unsafe fn ldr_shutdown_thread(teb: u64, process_shutdown: bool) -> u32 {
     0
 }
 
-/// True if `base` is our own ntdll (matched by the table's `b"ntdll"` entry) — it has no C DllMain.
+/// True if `base` is our own ntdll — it has no C DllMain.
 #[cfg(target_arch = "x86_64")]
 fn is_ntdll_base(table: &ModuleTable, base: u64) -> bool {
-    table.find(b"ntdll") == base
+    table.ntdll == base
 }
 
 /// Compare `want` with a NUL-terminated ASCII export name at `base + name_rva`.
@@ -1530,15 +1531,11 @@ const MODULE_GRAPH_DEPTH_LIMIT: usize = 64;
 const _: () = assert!(MODULE_GRAPH_DEPTH_LIMIT <= MODULE_TABLE_CAP);
 #[cfg(target_arch = "x86_64")]
 use nt_ntdll::loader::file_name_redirection::LoadName;
-#[cfg(target_arch = "x86_64")]
-const MODULE_KEY_CAP: usize = nt_ntdll::loader::file_name_redirection::KEY_CAPACITY;
-#[cfg(target_arch = "x86_64")]
-const MODULE_PATH_CAP: usize = nt_ntdll::loader::file_name_redirection::OPEN_CAPACITY;
-const _: () = assert!(MODULE_KEY_CAP <= u8::MAX as usize && MODULE_PATH_CAP <= u8::MAX as usize);
 
-/// An import descriptor that file-name redirection bound to a module other than the first one
-/// with the imported base name. Recorded when the import is snapped, because the activation
-/// context that redirected it is not the one active when the edge is walked again.
+/// An import descriptor that file-name redirection bound to a module other than the one its own
+/// name finds: a side-by-side copy, or the host of an api-set contract. Recorded when the import
+/// is snapped, because the activation context that redirected it is not the one active when the
+/// edge is walked again.
 #[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone)]
 struct RedirectedImport {
@@ -1546,24 +1543,17 @@ struct RedirectedImport {
     descriptor: u16,
     dependency: u64,
 }
-#[cfg(target_arch = "x86_64")]
-const REDIRECTED_IMPORT_CAP: usize = 256;
 
-/// A loaded dependent module: its lowercased base name (`.dll` stripped), the path it was loaded
-/// from when that is not System32, and its mapped base.
+/// A loaded dependent module: the full DOS path of its file, which identifies it, and its mapped
+/// base.
 #[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone)]
 struct LoadedMod {
-    /// Lowercased base name bytes (no path, no NUL) — e.g. `b"csrsrv"` / `b"ntdll"`.
-    name: [u8; MODULE_KEY_CAP],
-    /// Byte length of `name`.
-    nlen: u8,
-    /// Lowercased DOS path of an image an activation context redirected outside System32 (a
-    /// WinSxS assembly's DLL). Empty for every System32 image. Two modules may share `name` when
-    /// their paths differ.
-    path: [u8; MODULE_PATH_CAP],
-    /// Byte length of `path`.
-    plen: u8,
+    /// The path, NUL-terminated in a process-heap block the module's loader entry shares.
+    path: *mut u16,
+    path_units: usize,
+    /// An activation context chose the file.
+    redirected: bool,
     /// The module's mapped base VA (0 = empty slot).
     base: u64,
     /// Process-attach lifecycle persisted across static initialization and runtime LdrLoadDll calls.
@@ -1585,10 +1575,9 @@ struct LoadedMod {
 impl LoadedMod {
     const fn empty() -> Self {
         Self {
-            name: [0u8; MODULE_KEY_CAP],
-            nlen: 0,
-            path: [0u8; MODULE_PATH_CAP],
-            plen: 0,
+            path: core::ptr::null_mut(),
+            path_units: 0,
+            redirected: false,
             base: 0,
             attached: false,
             attaching: false,
@@ -1598,6 +1587,27 @@ impl LoadedMod {
             attach_failed: false,
         }
     }
+
+    fn path(&self) -> &[u16] {
+        if self.path.is_null() {
+            return &[];
+        }
+        // SAFETY: the block holds `path_units` units until the module leaves the table.
+        unsafe { core::slice::from_raw_parts(self.path, self.path_units) }
+    }
+}
+
+/// A NUL-terminated process-heap copy of `text` (null without memory).
+#[cfg(target_arch = "x86_64")]
+unsafe fn heap_text(text: &[u16]) -> *mut u16 {
+    let copy = unsafe { crate::process_heap_alloc((text.len() + 1) * 2) }.cast::<u16>();
+    if !copy.is_null() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(text.as_ptr(), copy, text.len());
+            core::ptr::write(copy.add(text.len()), 0);
+        }
+    }
+    copy
 }
 
 /// The per-drive module table (single-threaded loader; a process's LdrpInitialize runs once, on one
@@ -1607,8 +1617,9 @@ impl LoadedMod {
 struct ModuleTable {
     mods: [LoadedMod; MODULE_TABLE_CAP],
     count: usize,
-    redirected_imports: [RedirectedImport; REDIRECTED_IMPORT_CAP],
-    redirected_import_count: usize,
+    /// The base of ntdll.
+    ntdll: u64,
+    redirected_imports: alloc::vec::Vec<RedirectedImport>,
     attach_order: nt_ntdll::loader::lifecycle::AttachLedger<MODULE_TABLE_CAP>,
 }
 
@@ -1618,12 +1629,8 @@ impl ModuleTable {
         Self {
             mods: [const { LoadedMod::empty() }; MODULE_TABLE_CAP],
             count: 0,
-            redirected_imports: [RedirectedImport {
-                importer: 0,
-                descriptor: 0,
-                dependency: 0,
-            }; REDIRECTED_IMPORT_CAP],
-            redirected_import_count: 0,
+            ntdll: 0,
+            redirected_imports: alloc::vec::Vec::new(),
             attach_order: nt_ntdll::loader::lifecycle::AttachLedger::new(),
         }
     }
@@ -1933,61 +1940,55 @@ unsafe fn initialize_process_static_tls(exe_base: u64, table: *const ModuleTable
 
 #[cfg(target_arch = "x86_64")]
 impl ModuleTable {
-    /// Insert a System32 module `(name, base)` (name already lowercased, no `.dll` suffix).
-    /// Ignores overflow + dups.
-    fn insert(&mut self, name: &[u8], base: u64) {
-        if self.find_any(name) != 0 {
-            return; // already present
+    /// Enter ntdll, which the kernel mapped. False without memory.
+    fn insert_ntdll(&mut self, base: u64) -> bool {
+        if self.index_by_base(base).is_some() {
+            return true;
         }
-        self.push(name, &[], base);
+        // SAFETY: KUSER_SHARED_DATA is mapped in every process.
+        let mut path = unsafe { crate::exports::isolation_system_root() };
+        path.extend("\\System32\\ntdll.dll".encode_utf16());
+        self.ntdll = base;
+        self.push(&path, false, base)
     }
 
-    /// Insert the image `name` was resolved to. Ignores overflow + dups.
-    fn push(&mut self, name: &[u8], path: &[u8], base: u64) {
-        if self.count >= MODULE_TABLE_CAP
-            || name.len() > MODULE_KEY_CAP
-            || path.len() > MODULE_PATH_CAP
-        {
-            return;
+    /// Enter the image mapped at `base` from the file `path`. False without room for it.
+    fn push(&mut self, path: &[u16], redirected: bool, base: u64) -> bool {
+        if self.count >= MODULE_TABLE_CAP {
+            return false;
         }
-        let mut m = LoadedMod::empty();
-        m.base = base;
-        m.name[..name.len()].copy_from_slice(name);
-        m.nlen = name.len() as u8;
-        m.path[..path.len()].copy_from_slice(path);
-        m.plen = path.len() as u8;
-        self.mods[self.count] = m;
+        // SAFETY: the process heap exists before the loader runs.
+        let copy = unsafe { heap_text(path) };
+        if copy.is_null() {
+            return false;
+        }
+        self.mods[self.count] = LoadedMod {
+            path: copy,
+            path_units: path.len(),
+            redirected,
+            base,
+            ..LoadedMod::empty()
+        };
         self.count += 1;
+        true
     }
 
-    /// Find the loaded module `name` refers to after file-name redirection (0 if absent):
-    /// `LdrpCheckForLoadedDll` matches a redirected name by path and any other by base name.
+    /// The loaded module `name` refers to after file-name redirection (0 if absent).
     fn find_load(&self, name: &LoadName) -> u64 {
-        for m in &self.mods[..self.count] {
-            if (!m.imports_failed || m.imports_in_progress)
-                && name.is_loaded_module(&m.name[..m.nlen as usize], &m.path[..m.plen as usize])
-            {
-                return m.base;
-            }
-        }
-        0
+        self.find_module(name, |module| !module.imports_failed || module.imports_in_progress)
     }
 
     fn find_any_load(&self, name: &LoadName) -> u64 {
-        for m in &self.mods[..self.count] {
-            if name.is_loaded_module(&m.name[..m.nlen as usize], &m.path[..m.plen as usize]) {
-                return m.base;
-            }
-        }
-        0
+        self.find_module(name, |_| true)
     }
 
-    /// The redirected path `base` was loaded from; empty for a System32 image.
-    fn path_for_base(&self, base: u64) -> &[u8] {
-        match self.index_by_base(base) {
-            Some(index) => &self.mods[index].path[..self.mods[index].plen as usize],
-            None => &[],
-        }
+    fn find_module(&self, name: &LoadName, admit: impl Fn(&LoadedMod) -> bool) -> u64 {
+        let modules = self.mods[..self.count]
+            .iter()
+            .filter(|module| admit(module))
+            .map(|module| (module.path(), module.base));
+        name.find_module(modules, crate::exports::nls_upcase_unit)
+            .unwrap_or(0)
     }
 
     /// Remember that `importer`'s import descriptor `descriptor` is bound to `dependency`.
@@ -1995,56 +1996,30 @@ impl ModuleTable {
         let Ok(descriptor) = u16::try_from(descriptor) else {
             return false;
         };
-        let recorded = &mut self.redirected_imports[..self.redirected_import_count];
-        if let Some(entry) = recorded
+        if let Some(entry) = self
+            .redirected_imports
             .iter_mut()
             .find(|entry| entry.importer == importer && entry.descriptor == descriptor)
         {
             entry.dependency = dependency;
             return true;
         }
-        if self.redirected_import_count == REDIRECTED_IMPORT_CAP {
+        if self.redirected_imports.try_reserve(1).is_err() {
             return false;
         }
-        self.redirected_imports[self.redirected_import_count] = RedirectedImport {
+        self.redirected_imports.push(RedirectedImport {
             importer,
             descriptor,
             dependency,
-        };
-        self.redirected_import_count += 1;
+        });
         true
     }
 
     fn redirected_import(&self, importer: u64, descriptor: usize) -> Option<u64> {
-        if self.redirected_import_count == 0 {
-            return None;
-        }
-        self.redirected_imports[..self.redirected_import_count]
+        self.redirected_imports
             .iter()
             .find(|entry| entry.importer == importer && entry.descriptor as usize == descriptor)
             .map(|entry| entry.dependency)
-    }
-
-    /// Find a loaded module by lowercased base name; returns its base (0 if absent).
-    fn find(&self, name: &[u8]) -> u64 {
-        for m in &self.mods[..self.count] {
-            if (!m.imports_failed || m.imports_in_progress)
-                && m.nlen as usize == name.len()
-                && &m.name[..name.len()] == name
-            {
-                return m.base;
-            }
-        }
-        0
-    }
-
-    fn find_any(&self, name: &[u8]) -> u64 {
-        for m in &self.mods[..self.count] {
-            if m.nlen as usize == name.len() && &m.name[..name.len()] == name {
-                return m.base;
-            }
-        }
-        0
     }
 
     fn index_by_base(&self, base: u64) -> Option<usize> {
@@ -2097,6 +2072,8 @@ impl ModuleTable {
         let Some(index) = self.index_by_base(base) else {
             return false;
         };
+        // SAFETY: the module's loader entry, which shared the block, is gone.
+        unsafe { crate::process_heap_free(self.mods[index].path.cast()) };
         let mut cursor = index + 1;
         while cursor < self.count {
             self.mods[cursor - 1] = self.mods[cursor];
@@ -2104,15 +2081,8 @@ impl ModuleTable {
         }
         self.count -= 1;
         self.mods[self.count] = LoadedMod::empty();
-        let mut kept = 0;
-        for index in 0..self.redirected_import_count {
-            let entry = self.redirected_imports[index];
-            if entry.importer != base && entry.dependency != base {
-                self.redirected_imports[kept] = entry;
-                kept += 1;
-            }
-        }
-        self.redirected_import_count = kept;
+        self.redirected_imports
+            .retain(|entry| entry.importer != base && entry.dependency != base);
         true
     }
 }
@@ -2162,9 +2132,7 @@ pub unsafe fn seh_image_name(base: u64, out: &mut [u8]) -> usize {
         let table = &*core::ptr::addr_of!(MODULE_TABLE);
         for m in &table.mods[..table.count.min(MODULE_TABLE_CAP)] {
             if m.base == base {
-                let len = usize::from(m.nlen).min(out.len());
-                out[..len].copy_from_slice(&m.name[..len]);
-                return len;
+                return nt_ntdll::loader::failure_trace::module_stem(m.path(), out);
             }
         }
     }
@@ -2294,8 +2262,8 @@ unsafe fn import_load_name(base: u64, name_rva: u32) -> Result<LoadName, u32> {
 }
 
 /// The loaded module `importer`'s import descriptor number `descriptor` is bound to (0 if none):
-/// the binding file-name redirection made when the import was snapped, or else the first module
-/// with the imported base name.
+/// the binding file-name redirection made when the import was snapped, or else the module its
+/// name finds.
 ///
 /// # Safety
 /// As [`import_load_name`].
@@ -2310,7 +2278,7 @@ unsafe fn import_dependency_base(
         return dependency;
     }
     match unsafe { import_load_name(importer, name_rva) } {
-        Ok(name) => table.find(name.key()),
+        Ok(name) => table.find_load(&name),
         Err(_) => 0,
     }
 }
@@ -2569,7 +2537,7 @@ unsafe fn resolve_export_addr(
             };
             let loaded = load_and_snap_dependency(
                 &target,
-                (&*table).find(b"ntdll"),
+                (&*table).ntdll,
                 table,
                 &mut sink,
                 depth + 1,
@@ -2638,34 +2606,22 @@ unsafe fn resolve_export_addr(
 
 /// Load a DLL by name or path and record it in `table` (the executive maps the image and assigns
 /// its base). Issues `NtOpenFile → NtCreateSection(SEC_IMAGE) → NtMapViewOfSection`; returns the
-/// mapped base (0 on failure). A relative name is searched through the current load's
-/// [`crate::ldr_dll_search`] plan; a name redirected to System32 opens only there. An image found
-/// outside the system directories is recorded with its DOS path, its `FullDllName`. The default
-/// extension is added only when the final component has none, preserving names such as
-/// `winspool.drv`.
+/// mapped base (0 on failure). A name without a path is searched through the current load's
+/// [`crate::ldr_dll_search`] plan. The image is recorded with the full DOS path of its file.
 ///
 /// # Safety
 /// On-target hosted process under the loader lock; issues real syscalls the executive services.
 #[cfg(target_arch = "x86_64")]
 unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
     use nt_ntdll::loader::dll_open_name::{self, OpenOutcome};
-    use nt_ntdll::loader::dll_search::SearchPlan;
-    use nt_ntdll::loader::file_name_redirection::ModuleIdentity;
 
-    let open_name_lc = name.open_name();
-    let plan = match name.identity() {
-        ModuleIdentity::System32 => SearchPlan::system32(),
-        ModuleIdentity::BaseName | ModuleIdentity::Path => {
-            match unsafe { crate::ldr_dll_search::current_plan() } {
-                Some(plan) => plan,
-                None => return 0,
-            }
-        }
+    let Some(plan) = (unsafe { crate::ldr_dll_search::current_plan() }) else {
+        return 0;
     };
     // NtOpenFile(image) -> NtCreateSection(SEC_IMAGE): rtlp_map_file opens by name, closes the
     // file, and returns the SEC_IMAGE handle until the map attempt consumes it. Each further
     // candidate is tried only after the previous open proved its file absent.
-    let found = dll_open_name::search(open_name_lc, &plan, |nt_path| {
+    let found = dll_open_name::search(name, &plan, |_, nt_path| {
         let Ok(length) = u16::try_from(nt_path.len() * 2) else {
             return OpenOutcome::Failed;
         };
@@ -2686,28 +2642,8 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
         return 0;
     };
     let section = found.opened;
-    // The module table keeps identities as lowercase ASCII; a found path it cannot hold fails
-    // the load rather than recording the image under another name.
-    let mut module_path = [0u8; MODULE_PATH_CAP];
-    let module_path_len = match &found.dos_path {
-        Some(dos_path) if name.identity() == ModuleIdentity::BaseName => {
-            if dos_path.len() > MODULE_PATH_CAP || dos_path.iter().any(|&unit| unit > 0x7f) {
-                unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
-                return 0;
-            }
-            for (slot, &unit) in module_path.iter_mut().zip(dos_path) {
-                *slot = (unit as u8).to_ascii_lowercase();
-            }
-            dos_path.len()
-        }
-        _ => {
-            let path = name.module_path();
-            module_path[..path.len()].copy_from_slice(path);
-            path.len()
-        }
-    };
-
-    let load = match unsafe { dll_relocation::DllLoad::reserve(open_name_lc) } {
+    let key = found.path.iter().map(|&unit| crate::exports::nls_upcase_unit(unit)).collect();
+    let load = match unsafe { dll_relocation::DllLoad::reserve(key) } {
         Ok(load) => load,
         Err(_) => {
             unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
@@ -2718,24 +2654,27 @@ unsafe fn load_dependent_dll(name: &LoadName, table: *mut ModuleTable) -> u64 {
     let Ok(base_address) = (unsafe { map_section(section, load, 0) }) else {
         return 0;
     };
-    unsafe { (&mut *table).push(name.key(), &module_path[..module_path_len], base_address) };
+    if !unsafe { (&mut *table).push(&found.path, name.is_redirected(), base_address) } {
+        unsafe { nt_unmap_view_of_section(base_address) };
+        return 0;
+    }
     base_address
 }
 
 /// Map the image `nt_path` for data and code access, relocated to where it is. `zero_bits` limits
-/// that address. The image does not become a loaded module; `key` names its view.
+/// that address. The image does not become a loaded module.
 ///
 /// # Safety
 /// On-target hosted process under the loader lock or before a second thread exists.
 #[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn map_image(nt_path: &[u16], key: &[u8], zero_bits: u64) -> Result<u64, u32> {
+pub(crate) unsafe fn map_image(nt_path: &[u16], zero_bits: u64) -> Result<u64, u32> {
     let mut name = UnicodeString::default();
     name.length = (nt_path.len() * 2) as u16;
     name.maximum_length = name.length;
     name.buffer = nt_path.as_ptr() as u64;
     let section = unsafe { rtlp_map_file(core::ptr::addr_of!(name) as *const u8, 0x40) }
         .map_err(|error| error.status)?;
-    match unsafe { dll_relocation::DllLoad::reserve(key) } {
+    match unsafe { dll_relocation::DllLoad::reserve(nt_path.to_vec()) } {
         Ok(load) => unsafe { map_section(section, load, zero_bits) },
         Err(status) => {
             unsafe { syscall4(SSN_NT_CLOSE, section, 0, 0, 0) };
@@ -2871,8 +2810,8 @@ unsafe fn load_and_snap_dependency(
         }
         if loaded == 0 {
             name_redirection::report_load_failure(
-                name.open_name(),
-                name.open_name(),
+                name.name(),
+                name.name(),
                 nt_ntdll::loader::resolve::STATUS_DLL_NOT_FOUND,
             );
             if out.status == 0 {
@@ -2888,7 +2827,7 @@ unsafe fn load_and_snap_dependency(
     if let Some(timing) = timing.as_deref_mut() {
         timing.begin_dependency_work(DependencyPhase::Prepare, runtime_loader_trace::counter);
     }
-    let status = unsafe { add_runtime_ldr_module(base, name.key()) };
+    let status = unsafe { add_runtime_ldr_module(base) };
     if let Some(timing) = timing.as_deref_mut() {
         timing.end_dependency_work(DependencyPhase::Prepare, runtime_loader_trace::counter);
     }
@@ -3193,9 +3132,12 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
     // SAFETY: single-threaded loader; MODULE_TABLE holds mapped images; the process heap is installed.
     let ldr_status = unsafe {
         let table = core::ptr::addr_of_mut!(MODULE_TABLE);
-        (&mut *table).insert(b"ntdll", ntdll_base);
-        (&mut *table).set_imports_ready(ntdll_base);
-        build_peb_ldr(table, image_base)
+        if (&mut *table).insert_ntdll(ntdll_base) {
+            (&mut *table).set_imports_ready(ntdll_base);
+            build_peb_ldr(table, image_base)
+        } else {
+            STATUS_NO_MEMORY as u32
+        }
     };
     if ldr_status != 0 {
         drop(_loader_lock);
@@ -3285,8 +3227,6 @@ pub unsafe fn snap_all_imports(image_base: u64, ntdll_base: u64) -> SnapResult {
     // LdrpInitialize runs (no other thread exists yet). The recursive helper honours the contract.
     unsafe {
         let table = core::ptr::addr_of_mut!(MODULE_TABLE);
-        (&mut *table).insert(b"ntdll", ntdll_base);
-        (&mut *table).set_imports_ready(ntdll_base);
         // The static imports search the process's default DLL path, computed once.
         match crate::ldr_dll_search::current_plan() {
             Some(plan) => crate::ldr_dll_search::with_plan(plan, || {
@@ -3380,17 +3320,17 @@ unsafe fn snap_module(
                 // activation context (LdrpLoadImportModule), so an api-set contract names its
                 // host and a side-by-side assembly's DLL names its WinSxS copy.
                 let imported = import_load_name(image_base, name_rva);
-                let dep_name = imported.and_then(|mut name| match name_redirection::apply(&mut name) {
+                let dep_name = imported.clone().and_then(|mut name| match name_redirection::apply(&mut name) {
                     0 => Ok(name),
                     status => Err(status),
                 });
                 let dep_name = match dep_name {
                     Ok(name) => name,
                     Err(status) => {
-                        if let Ok(imported) = imported {
+                        if let Ok(imported) = &imported {
                             name_redirection::report_load_failure(
-                                imported.open_name(),
-                                imported.open_name(),
+                                imported.name(),
+                                imported.name(),
                                 status,
                             );
                         }
@@ -3427,11 +3367,11 @@ unsafe fn snap_module(
                     }
                     dep_base = edge.base;
                     if out.status != 0 {
-                        if let Ok(imported) = imported {
-                            if imported.open_name() != dep_name.open_name() {
+                        if let Ok(imported) = &imported {
+                            if imported.name() != dep_name.name() {
                                 name_redirection::report_load_failure(
-                                    imported.open_name(),
-                                    dep_name.open_name(),
+                                    imported.name(),
+                                    dep_name.name(),
                                     out.status,
                                 );
                             }
@@ -3445,19 +3385,20 @@ unsafe fn snap_module(
                     }
                 }
                 if newly_redirected {
-                    if let Ok(imported) = imported {
+                    if let Ok(imported) = &imported {
                         name_redirection::report_redirected_load(
-                            imported.open_name(),
-                            dep_name.open_name(),
+                            imported.name(),
+                            dep_name.name(),
                             out.status,
                             dep_base,
                         );
                     }
                 }
-                // Remember a binding the base name alone would not reproduce (a second module
-                // with the same base name was loaded first).
+                // Remember a binding the imported name alone would not reproduce.
                 if dep_base != 0
-                    && (&*table).find(dep_name.key()) != dep_base
+                    && imported
+                        .as_ref()
+                        .is_ok_and(|imported| (&*table).find_load(imported) != dep_base)
                     && !(&mut *table).record_redirected_import(image_base, descriptor, dep_base)
                 {
                     core::ptr::write_unaligned(
@@ -3656,6 +3597,9 @@ struct LdrState {
     entry_vas: [u64; LDR_MAX_ENTRIES],
     /// Number of entries threaded.
     count: usize,
+    /// The entries of unloaded modules, each holding the next one's VA in its first field. Their
+    /// memory stays mapped for a walk that began before the unload.
+    spare: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3670,6 +3614,7 @@ impl LdrState {
             ldr_va: 0,
             entry_vas: [0u64; LDR_MAX_ENTRIES],
             count: 0,
+            spare: 0,
         }
     }
 }
@@ -3692,6 +3637,23 @@ unsafe fn ldr_bump(n: u64) -> u64 {
     }
 }
 
+/// Memory for a loader entry: an unloaded module's, or a new one's (0 on exhaustion).
+///
+/// # Safety
+/// As [`ldr_bump`].
+#[cfg(target_arch = "x86_64")]
+unsafe fn take_ldr_entry() -> u64 {
+    unsafe {
+        let state = &mut *core::ptr::addr_of_mut!(LDR_STATE);
+        let spare = state.spare;
+        if spare == 0 {
+            return ldr_bump(LDR_ENTRY_SIZE);
+        }
+        state.spare = core::ptr::read_unaligned(spare as *const u64);
+        spare
+    }
+}
+
 /// The `SizeOfImage` (OptionalHeader+56) of a mapped PE at `base` (0 if unreadable).
 ///
 /// # Safety
@@ -3706,122 +3668,45 @@ unsafe fn size_of_image(base: u64) -> u32 {
     }
 }
 
-/// Materialize ONE `LDR_DATA_TABLE_ENTRY` at a freshly-bumped VA for the module `base` with base name
-/// `name_lc` (lowercased, no `.dll`). Fills DllBase / EntryPoint / SizeOfImage / LoadCount / a
-/// `FullDllName` resolved from the process image path or current System32 loader root, plus a
-/// `BaseDllName` pointing at a persistent UTF-16 `<name>.dll`.
-/// The `LIST_ENTRY` links are left zero here (threaded by [`thread_ldr_lists`]). Returns the entry VA
-/// (0 on region exhaustion).
+/// Materialize the `LDR_DATA_TABLE_ENTRY` of the module `base`: DllBase, EntryPoint, SizeOfImage,
+/// LoadCount, and the names. `FullDllName` is the path in its module record, or for the
+/// executable the process's `ImagePathName`; `BaseDllName` is the last part of it. The
+/// `LIST_ENTRY` links are left zero here (threaded by [`thread_ldr_lists`]). Returns the entry VA
+/// (0 without memory).
 ///
 /// # Safety
 /// On-target; `base` a mapped PE image; the Ldr region is reserved.
 #[cfg(target_arch = "x86_64")]
-unsafe fn build_ldr_entry(base: u64, name_lc: &[u8]) -> u64 {
+unsafe fn build_ldr_entry(base: u64) -> u64 {
     // SAFETY: bump-alloc + raw writes into the reserved process-lifetime region.
     unsafe {
-        let entry = ldr_bump(LDR_ENTRY_SIZE);
+        let table = &*core::ptr::addr_of!(MODULE_TABLE);
+        let module = table.index_by_base(base).map(|index| &table.mods[index]);
+        let (path, path_units) = match module {
+            Some(module) => (module.path, module.path_units),
+            None => match crate::exports::process_image_path_name() {
+                Ok((path, _)) if !path.is_empty() => (heap_text(&path), path.len()),
+                _ => return 0,
+            },
+        };
+        if path.is_null() {
+            return 0;
+        }
+        let entry = take_ldr_entry();
         if entry == 0 {
+            if module.is_none() {
+                crate::process_heap_free(path.cast());
+            }
             return 0;
         }
         // Zero the entry struct.
         for i in 0..(LDR_ENTRY_SIZE / 8) {
             core::ptr::write_unaligned((entry + i * 8) as *mut u64, 0);
         }
-        // Build a UTF-16 "<name>.dll" base-name buffer in the region (persistent).
-        let nchars = name_lc.len() + 4; // + ".dll"
-        let name_bytes = (nchars * 2) as u64;
-        let namebuf = ldr_bump(name_bytes + 2); // + NUL
-        if namebuf == 0 {
-            return 0;
-        }
-        let mut w = 0u64;
-        for &c in name_lc {
-            core::ptr::write_unaligned((namebuf + w) as *mut u16, c as u16);
-            w += 2;
-        }
-        for &c in b".dll" {
-            core::ptr::write_unaligned((namebuf + w) as *mut u16, c as u16);
-            w += 2;
-        }
-        core::ptr::write_unaligned((namebuf + w) as *mut u16, 0); // NUL
-
-        // The root image already has its exact path in ProcessParameters.ImagePathName. Every DLL
-        // this loader currently maps is resolved by the executive from System32, so materialize that
-        // resolved loader path rather than publishing the base-name leaf as FullDllName.
-        let mut image_path_buffer = 0u64;
-        let mut image_path_units = 0usize;
-        if base == EXE_BASE {
-            let peb: u64;
-            core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, preserves_flags));
-            if peb != 0 {
-                let parameters = core::ptr::read_unaligned((peb + 0x20) as *const u64);
-                if parameters != 0 {
-                    const RTL_USER_PROCESS_PARAMETERS_NORMALIZED: u32 = 0x0000_0001;
-                    let flags = core::ptr::read_unaligned((parameters + 0x08) as *const u32);
-                    let length = core::ptr::read_unaligned((parameters + 0x60) as *const u16);
-                    let maximum = core::ptr::read_unaligned((parameters + 0x62) as *const u16);
-                    let raw_buffer = core::ptr::read_unaligned((parameters + 0x68) as *const u64);
-                    let buffer = if flags & RTL_USER_PROCESS_PARAMETERS_NORMALIZED != 0 {
-                        raw_buffer
-                    } else {
-                        parameters.checked_add(raw_buffer).unwrap_or(0)
-                    };
-                    if length & 1 == 0
-                        && length != 0
-                        && length <= maximum
-                        && length <= u16::MAX - 2
-                        && buffer != 0
-                    {
-                        image_path_buffer = buffer;
-                        image_path_units = length as usize / 2;
-                    }
-                }
-            }
-            if image_path_units == 0 {
-                return 0;
-            }
-        }
-        const SYSTEM32_PREFIX: &[u8] = b"\\SystemRoot\\System32\\";
-        // An image that file-name redirection loaded from outside System32 (a WinSxS assembly's
-        // DLL) is published under that path: it is the module's identity for a later redirected
-        // lookup, and a second module may carry the same base name.
-        let mut redirected_path = [0u8; MODULE_PATH_CAP];
-        let redirected_len = {
-            let path = (&*core::ptr::addr_of!(MODULE_TABLE)).path_for_base(base);
-            redirected_path[..path.len()].copy_from_slice(path);
-            path.len()
-        };
-        let redirected_path = &redirected_path[..redirected_len];
-        let full_units = if image_path_units != 0 {
-            image_path_units
-        } else if !redirected_path.is_empty() {
-            redirected_path.len()
-        } else {
-            SYSTEM32_PREFIX.len() + nchars
-        };
-        let full_bytes = (full_units * 2) as u64;
-        let fullbuf = ldr_bump(full_bytes + 2);
-        if fullbuf == 0 {
-            return 0;
-        }
-        if image_path_units != 0 {
-            core::ptr::copy_nonoverlapping(
-                image_path_buffer as *const u16,
-                fullbuf as *mut u16,
-                image_path_units,
-            );
-        } else if !redirected_path.is_empty() {
-            for (offset, &unit) in redirected_path.iter().enumerate() {
-                core::ptr::write_unaligned((fullbuf as *mut u16).add(offset), unit as u16);
-            }
-        } else {
-            let mut offset = 0usize;
-            for &unit in SYSTEM32_PREFIX.iter().chain(name_lc).chain(b".dll") {
-                core::ptr::write_unaligned((fullbuf as *mut u16).add(offset), unit as u16);
-                offset += 1;
-            }
-        }
-        core::ptr::write_unaligned((fullbuf as *mut u16).add(full_units), 0);
+        let base_units = nt_ntdll::loader::file_name_redirection::file_name(
+            core::slice::from_raw_parts(path, path_units),
+        )
+        .len();
 
         core::ptr::write_unaligned((entry + 0x30) as *mut u64, base); // DllBase
         // LdrpInitializeProcess publishes the executable's own entry; any other image keeps
@@ -3832,19 +3717,18 @@ unsafe fn build_ldr_entry(base: u64, name_lc: &[u8]) -> u64 {
         core::ptr::write_unaligned((entry + 0x40) as *mut u32, size_of_image(base)); // SizeOfImage
 
         // FullDllName @0x48, BaseDllName @0x58 — both UNICODE_STRING{Length,MaxLength,_,Buffer}.
-        core::ptr::write_unaligned((entry + 0x48) as *mut u16, full_bytes as u16);
-        core::ptr::write_unaligned((entry + 0x4A) as *mut u16, (full_bytes + 2) as u16);
-        core::ptr::write_unaligned((entry + 0x50) as *mut u64, fullbuf);
-        core::ptr::write_unaligned((entry + 0x58) as *mut u16, name_bytes as u16);
-        core::ptr::write_unaligned((entry + 0x5A) as *mut u16, (name_bytes + 2) as u16);
-        core::ptr::write_unaligned((entry + 0x60) as *mut u64, namebuf);
-        let load_count = if base == EXE_BASE || name_lc.eq_ignore_ascii_case(b"ntdll") {
+        for (string, units) in [(entry + 0x48, path_units), (entry + 0x58, base_units)] {
+            core::ptr::write_unaligned(string as *mut u16, (units * 2) as u16);
+            core::ptr::write_unaligned((string + 2) as *mut u16, (units * 2 + 2) as u16);
+            core::ptr::write_unaligned((string + 8) as *mut u64, path.add(path_units - units) as u64);
+        }
+        let load_count = if base == EXE_BASE || is_ntdll_base(table, base) {
             nt_ntdll::loader::lifecycle::LOAD_COUNT_PINNED
         } else {
             1
         };
         core::ptr::write_unaligned((entry + 0x6C) as *mut u16, load_count);
-        if !redirected_path.is_empty() {
+        if module.is_some_and(|module| module.redirected) {
             const LDRP_REDIRECTED: u32 = 0x1000_0000;
             core::ptr::write_unaligned((entry + 0x68) as *mut u32, LDRP_REDIRECTED);
         }
@@ -3990,9 +3874,8 @@ unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
             st.ldr_va = ldr_va;
         }
 
-        // Entry 0 = the EXE (its base name from its own PE export dir isn't reliable; derive a leaf
-        // from a fixed "image" tag — GetModuleFileNameW(NULL) matches by DllBase, not by name).
-        if add_ldr_module(exe_base, b"image") == 0 {
+        // Entry 0 = the EXE.
+        if add_ldr_module(exe_base) == 0 {
             return STATUS_NO_MEMORY as u32;
         }
 
@@ -4000,7 +3883,7 @@ unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
         let table_count = (&*table).count.min(MODULE_TABLE_CAP);
         for m in &(&*table).mods[..table_count] {
             if m.base >= 0x1_0000 && m.base != exe_base {
-                if add_ldr_module(m.base, &m.name[..m.nlen as usize]) == 0 {
+                if add_ldr_module(m.base) == 0 {
                     return STATUS_NO_MEMORY as u32;
                 }
             }
@@ -4060,7 +3943,7 @@ unsafe fn ldr_entry_for_base(base: u64) -> u64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn add_ldr_module(base: u64, name_lc: &[u8]) -> u64 {
+unsafe fn add_ldr_module(base: u64) -> u64 {
     // SAFETY: single-threaded loader; region reserved.
     unsafe {
         let existing = ldr_entry_for_base(base);
@@ -4071,7 +3954,7 @@ unsafe fn add_ldr_module(base: u64, name_lc: &[u8]) -> u64 {
         if count >= LDR_MAX_ENTRIES {
             return 0;
         }
-        let entry = build_ldr_entry(base, name_lc);
+        let entry = build_ldr_entry(base);
         if entry == 0 {
             return 0;
         }
@@ -4092,6 +3975,7 @@ unsafe fn remove_ldr_module(base: u64) -> bool {
         }) else {
             return false;
         };
+        let entry = state.entry_vas[index];
         let mut cursor = index + 1;
         while cursor < count {
             state.entry_vas[cursor - 1] = state.entry_vas[cursor];
@@ -4099,16 +3983,22 @@ unsafe fn remove_ldr_module(base: u64) -> bool {
         }
         state.count = count - 1;
         state.entry_vas[state.count] = 0;
-        true
+        entry
     };
-    if removed && unsafe { (&*core::ptr::addr_of!(LDR_STATE)).ldr_va } != 0 {
+    if unsafe { (&*core::ptr::addr_of!(LDR_STATE)).ldr_va } != 0 {
         unsafe { thread_ldr_lists() };
     }
-    removed
+    unsafe {
+        crate::exports::ldr_release_entry_activation_context(removed);
+        let state = &mut *core::ptr::addr_of_mut!(LDR_STATE);
+        core::ptr::write_unaligned(removed as *mut u64, state.spare);
+        state.spare = removed;
+    }
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn add_runtime_ldr_module(base: u64, name_lc: &[u8]) -> u32 {
+unsafe fn add_runtime_ldr_module(base: u64) -> u32 {
     if unsafe { (&*core::ptr::addr_of!(LDR_STATE)).ldr_va } == 0 {
         return 0;
     }
@@ -4117,7 +4007,7 @@ unsafe fn add_runtime_ldr_module(base: u64, name_lc: &[u8]) -> u32 {
     let entry = if existing != 0 {
         existing
     } else {
-        unsafe { add_ldr_module(base, name_lc) }
+        unsafe { add_ldr_module(base) }
     };
     if entry == 0 {
         unsafe { (&mut *core::ptr::addr_of_mut!(MODULE_TABLE)).set_imports_failed(base) };
@@ -4175,9 +4065,7 @@ unsafe fn set_ldr_process_attached(base: u64, attached: bool) {
 // walker, over the process-wide MODULE_TABLE.
 // ---------------------------------------------------------------------------------------------
 
-/// Read a `UNICODE_STRING`'s wide `Buffer` as the loader's name for a DLL: lowercased, with the
-/// caller's path kept for the file open and the base name (trailing `.dll` stripped) as the
-/// MODULE_TABLE/PEB->Ldr key.
+/// Read a `UNICODE_STRING` as the loader's name for a DLL.
 ///
 /// # Safety
 /// `us` a valid `UNICODE_STRING*` (Length @0 u16, Buffer @8 ptr).
@@ -4211,10 +4099,10 @@ pub unsafe fn ldr_load_dll(dll_name: *const c_void, base_addr: *mut *mut c_void)
         Ok(requested) => requested,
         Err(status) => return status,
     };
-    let mut trace = runtime_loader_trace::RuntimeLoadTrace::begin(requested.open_name());
+    let mut trace = runtime_loader_trace::RuntimeLoadTrace::begin(requested.name());
     // LdrLoadDll -> LdrpApplyFileNameRedirection: an api-set contract or a side-by-side
     // redirection decides which image the name loads before any loaded module is matched.
-    let mut name = requested;
+    let mut name = requested.clone();
     let mut status = unsafe { name_redirection::apply(&mut name) };
     if status == 0 {
         status = unsafe { ldr_load_dll_inner(&name, base_addr, &mut trace) };
@@ -4224,17 +4112,35 @@ pub unsafe fn ldr_load_dll(dll_name: *const c_void, base_addr: *mut *mut c_void)
             unsafe { core::ptr::read_unaligned(base_addr) as u64 }
         };
         name_redirection::report_redirected_load(
-            requested.open_name(),
-            name.open_name(),
+            requested.name(),
+            name.name(),
             status,
             base,
         );
     }
     if (status as i32) < 0 {
-        name_redirection::report_load_failure(requested.open_name(), name.open_name(), status);
+        name_redirection::report_load_failure(requested.name(), name.name(), status);
     }
     trace.finish(status);
     status
+}
+
+/// Whether `name` is the process's executable, which has a loader entry but no module record.
+///
+/// # Safety
+/// The caller holds the loader lock.
+#[cfg(target_arch = "x86_64")]
+unsafe fn names_the_executable(name: &LoadName) -> bool {
+    unsafe {
+        let entry = ldr_entry_for_base(EXE_BASE);
+        if entry == 0 {
+            return false;
+        }
+        let units = core::ptr::read_unaligned((entry + 0x48) as *const u16) as usize / 2;
+        let path = core::ptr::read_unaligned((entry + 0x50) as *const *const u16);
+        let path = core::slice::from_raw_parts(path, units);
+        name.find_module([(path, ())], crate::exports::nls_upcase_unit).is_some()
+    }
 }
 
 /// Run one loader transaction while its caller owns the loader lock.
@@ -4247,10 +4153,16 @@ unsafe fn ldr_load_dll_inner(
     base_addr: *mut *mut c_void,
     trace: &mut runtime_loader_trace::RuntimeLoadTrace,
 ) -> u32 {
-    let dep = name.key();
     // SAFETY: single-threaded loader; MODULE_TABLE touched only here + snap.
     unsafe {
         let table_ptr = core::ptr::addr_of_mut!(MODULE_TABLE);
+        if names_the_executable(name) {
+            // It stays loaded as long as the process.
+            if !base_addr.is_null() {
+                core::ptr::write_unaligned(base_addr, EXE_BASE as *mut c_void);
+            }
+            return 0;
+        }
         // Already loaded? Return its base.
         let existing = (&*table_ptr).find_load(name);
         let retained = (&*table_ptr).find_any_load(name);
@@ -4284,12 +4196,12 @@ unsafe fn ldr_load_dll_inner(
                 loaded
             };
             {
-                let status = add_runtime_ldr_module(loaded, dep);
+                let status = add_runtime_ldr_module(loaded);
                 if status != 0 {
                     return status;
                 }
                 // Snap the freshly-loaded DLL's own imports (ntdll + any deps) so it can run.
-                let ntdll_base = (&*table_ptr).find(b"ntdll");
+                let ntdll_base = (&*table_ptr).ntdll;
                 let mut out = SnapResult::default();
                 let mut expansion = nt_ntdll::loader::reference_graph::ReferenceExpansion::new();
                 let mut timing = trace.begin_snap();
@@ -4317,7 +4229,7 @@ unsafe fn ldr_load_dll_inner(
                 while i < table.count.min(MODULE_TABLE_CAP) {
                     let m = table.mods[i];
                     if m.base >= 0x1_0000 {
-                        add_ldr_module(m.base, &m.name[..m.nlen as usize]);
+                        add_ldr_module(m.base);
                     }
                     i += 1;
                 }
@@ -4530,13 +4442,10 @@ unsafe fn teardown_unreferenced_modules(teardown: &[u64]) -> u32 {
         unsafe { forget_unloaded_module_static_tls(base) };
         let status = unsafe { nt_unmap_view_of_section(base) };
         {
-            let mut path = [0u8; MODULE_PATH_CAP];
-            let length = {
-                let recorded = unsafe { (&*table).path_for_base(base) };
-                path[..recorded.len()].copy_from_slice(recorded);
-                recorded.len()
-            };
-            name_redirection::report_redirected_unload(&path[..length], base, status);
+            let table = unsafe { &*table };
+            if let Some(index) = table.index_by_base(base).filter(|&i| table.mods[i].redirected) {
+                name_redirection::report_redirected_unload(table.mods[index].path(), base, status);
+            }
         }
         if (status as i32) < 0 {
             return status;
@@ -4648,7 +4557,10 @@ pub unsafe fn ldr_get_dll_handle(dll_name: *const c_void, dll_handle: *mut *mut 
     // SAFETY: single-threaded loader table read.
     let base = unsafe {
         let table = &*core::ptr::addr_of!(MODULE_TABLE);
-        table.find_load(&name)
+        match table.find_load(&name) {
+            0 if names_the_executable(&name) => EXE_BASE,
+            base => base,
+        }
     };
     if base == 0 {
         return 0xC000_0135; // STATUS_DLL_NOT_FOUND
@@ -4795,8 +4707,13 @@ pub unsafe fn ldr_get_procedure_address(
 #[cfg(target_arch = "x86_64")]
 unsafe fn report_procedure_miss(base: u64, name: *const c_void, ordinal: u32, status: u32) {
     let table = unsafe { &*core::ptr::addr_of!(MODULE_TABLE) };
+    let mut stem = [0u8; 64];
     let module = match table.index_by_base(base) {
-        Some(index) => &table.mods[index].name[..table.mods[index].nlen as usize],
+        Some(index) => {
+            let path = table.mods[index].path();
+            let length = nt_ntdll::loader::failure_trace::module_stem(path, &mut stem);
+            &stem[..length]
+        }
         None if base == unsafe { EXE_BASE } => &b"<image>"[..],
         None => &b"<unlisted>"[..],
     };

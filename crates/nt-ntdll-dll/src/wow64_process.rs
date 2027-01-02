@@ -119,7 +119,7 @@ fn cpu_area() -> *mut CpuArea {
 unsafe fn map_guest_ntdll() -> Result<u64, u32> {
     let name: Vec<u16> = NTDLL_NAME.encode_utf16().collect();
     // SAFETY: the current process maps the image into itself.
-    let base = unsafe { on_target::map_image(&name, b"syswow64\\ntdll", ADDRESS_MASK) }?;
+    let base = unsafe { on_target::map_image(&name, ADDRESS_MASK) }?;
     // SAFETY: a mapped image has at least its header page.
     let page = unsafe { core::slice::from_raw_parts(base as *const u8, 0x1000) };
     let headers = Headers::parse(page).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
