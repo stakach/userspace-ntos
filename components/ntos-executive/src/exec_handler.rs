@@ -687,7 +687,6 @@ static SETUP_PROVISION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 // The hosted syscall lane is single-dispatch today; keep overlay copy chunks out of the bump heap.
 pub(crate) const LOCAL_FILE_TRANSFER_CAP: usize = 64 * 1024;
 static mut SETUP_UNATTEND_SCRATCH: [u8; 4096] = [0; 4096];
-static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 1024] = [0; 1024];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; FILE_VOLUME_RELATIVE_CAP] =
     [0; FILE_VOLUME_RELATIVE_CAP];
 type ExecServiceHandler = unsafe extern "C" fn(*mut ExecNtHandler, *const u64, usize) -> u32;
@@ -6782,13 +6781,11 @@ impl ExecNtHandler {
             Ok(name) => name,
             Err(status) => return status,
         };
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         // Any file on the mounted volume can back a hive: where a profile lives is the caller's
         // choice (`ProfileList\<sid>\ProfileImagePath`), not this service's.
         let Some(relative_len) = crate::writable_fs::volume_path_into(
             &file16,
-            &mut folded,
             &mut relative,
         ) else {
             print_str(b"[cm-load] NtLoadKey: source is not a file on the mounted volume\n");
@@ -10425,10 +10422,9 @@ impl ExecNtHandler {
         disposition: u32,
         options: u32,
     ) -> (u32, u64, u64) {
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_OBJECT_NAME_CAP];
         let relative_len =
-            match Self::capture_relative_file_path(name16, &mut folded, &mut relative) {
+            match Self::capture_relative_file_path(name16, &mut relative) {
                 Ok(length) => length,
                 Err(status) => return (status, 0, 0),
             };
@@ -24294,10 +24290,9 @@ impl ExecNtHandler {
 
     fn capture_relative_file_path(
         name: &[u16],
-        folded: &mut [u8],
         relative: &mut [u8],
     ) -> Result<usize, u32> {
-        nt_fs::nt_file_relative_path_into(name, folded, relative).ok_or(STATUS_OBJECT_NAME_INVALID)
+        nt_fs::nt_file_relative_path_into(name, relative).ok_or(STATUS_OBJECT_NAME_INVALID)
     }
 
     fn decode_set_file_name_units(file_name: &[u8], output: &mut [u16]) -> Result<usize, u32> {
@@ -24367,9 +24362,8 @@ impl ExecNtHandler {
                 ))
             }
             FileParseRoot::Absolute => {
-                let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
                 let mut relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
-                let length = crate::writable_fs::volume_path_into(name, &mut folded, &mut relative)
+                let length = crate::writable_fs::volume_path_into(name, &mut relative)
                     .ok_or(nt_fs::STATUS_NOT_SAME_DEVICE)?;
                 let encoded = Self::encode_ascii_path_utf16le(&relative[..length], output)?;
                 Ok((nt_fs::FileRenameRoot::VolumeRoot, encoded))
@@ -24409,9 +24403,8 @@ impl ExecNtHandler {
         root: FileParseRoot,
         name: &[u16],
     ) -> Result<nt_fs::FileMetadata, u32> {
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_OBJECT_NAME_CAP];
-        let relative_len = Self::capture_relative_file_path(name, &mut folded, &mut relative)?;
+        let relative_len = Self::capture_relative_file_path(name, &mut relative)?;
         let relative = &relative[..relative_len];
         match root {
             FileParseRoot::OverlayFile(root_file_id) => unsafe {
@@ -32348,10 +32341,9 @@ impl ExecNtHandler {
                 true, Some(status), None, name16);
             return status;
         }
-        let mut path_folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut path_relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         if let Some(relative_len) =
-            crate::writable_fs::writable_path_into(name16, &mut path_folded, &mut path_relative)
+            crate::writable_fs::writable_path_into(name16, &mut path_relative)
         {
             let relative = &path_relative[..relative_len];
             let (mut status, file_id, information) = crate::writable_fs::create(
@@ -32424,7 +32416,7 @@ impl ExecNtHandler {
             }
         }
         let volume_relative_len =
-            crate::writable_fs::volume_path_into(name16, &mut path_folded, &mut path_relative);
+            crate::writable_fs::volume_path_into(name16, &mut path_relative);
         if let Some(relative_len) = volume_relative_len {
             let relative = &path_relative[..relative_len];
             let overlay_hit = match crate::writable_fs::query_metadata_relative_if_mounted(relative) {

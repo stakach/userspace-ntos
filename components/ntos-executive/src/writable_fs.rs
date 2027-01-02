@@ -1775,13 +1775,12 @@ pub(crate) fn take_runtime_dirty() -> bool {
 
 pub(crate) fn writable_path_into(
     name: &[u16],
-    folded: &mut [u8],
     relative: &mut [u8],
 ) -> Option<usize> {
     if !WRITABLE_OVERLAY_MOUNTED {
         return None;
     }
-    nt_fs::writable_mount_relative_into(name, crate::installed_layout::ROOT, WRITABLE_PREFIXES, folded, relative)
+    nt_fs::writable_mount_relative_into(name, crate::installed_layout::ROOT, WRITABLE_PREFIXES, relative)
 }
 
 /// Classify an NT object name into the local fixed C: volume without allocating. Unlike
@@ -1789,13 +1788,12 @@ pub(crate) fn writable_path_into(
 /// layer while an absent entry remains visible through the installed read-only FAT source.
 pub(crate) fn volume_path_into(
     name: &[u16],
-    folded: &mut [u8],
     relative: &mut [u8],
 ) -> Option<usize> {
     if !WRITABLE_OVERLAY_MOUNTED {
         return None;
     }
-    nt_fs::nt_path_to_volume_relative_into(name, crate::installed_layout::ROOT, folded, relative)
+    nt_fs::nt_path_to_volume_relative_into(name, crate::installed_layout::ROOT, relative)
 }
 
 /// `NtCreateFile` / `NtOpenFile` against the writable volume. Returns

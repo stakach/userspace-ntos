@@ -203,37 +203,56 @@ pub fn named_pipe_root_name(path: &[u16]) -> Option<&[u16]> {
         .then(|| &rest[..rest.len().min(1)])
 }
 
-/// Translate the local NT/DOS path forms used by user-mode file opens into a lowercase,
-/// root-relative path for the executive's mounted FAT volume.
-fn push_relative_component(out: &mut [u8], len: &mut usize, component: &[u8]) -> Option<()> {
-    if component.is_empty() || component == b"." {
-        return Some(());
-    }
-    if component == b".." || component.contains(&b':') {
-        return None;
-    }
-    if *len != 0 {
-        if *len >= out.len() {
-            return None;
-        }
-        out[*len] = b'\\';
-        *len += 1;
-    }
-    if out.len().saturating_sub(*len) < component.len() {
-        return None;
-    }
-    for &byte in component {
-        out[*len] = byte.to_ascii_lowercase();
-        *len += 1;
-    }
-    Some(())
+/// A volume-relative path being built: folded components with one separator between two of them.
+struct VolumePath<'a> {
+    out: &'a mut [u8],
+    len: usize,
 }
 
-fn push_relative_suffix(out: &mut [u8], len: &mut usize, suffix: &[u8]) -> Option<()> {
-    for component in suffix.split(|byte| *byte == b'\\') {
-        push_relative_component(out, len, component)?;
+impl VolumePath<'_> {
+    fn push_byte(&mut self, byte: u8) -> Option<()> {
+        *self.out.get_mut(self.len)? = byte;
+        self.len += 1;
+        Some(())
     }
-    Some(())
+
+    /// `.` names the directory it is in. There is no way up, and no stream or drive.
+    fn push(&mut self, component: &[u16]) -> Option<()> {
+        let is = |text: &[u8]| component.iter().copied().eq(text.iter().map(|&b| u16::from(b)));
+        if component.is_empty() || is(b".") {
+            return Some(());
+        }
+        if is(b"..") || component.contains(&u16::from(b':')) {
+            return None;
+        }
+        if self.len != 0 {
+            self.push_byte(b'\\')?;
+        }
+        for &unit in component {
+            let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
+            self.push_byte(byte.to_ascii_lowercase())?;
+        }
+        Some(())
+    }
+
+    fn push_system_root(&mut self, system_root: &[u8]) -> Option<()> {
+        for &byte in system_root {
+            self.push_byte(byte.to_ascii_lowercase())?;
+        }
+        Some(())
+    }
+}
+
+fn is_separator(unit: &u16) -> bool {
+    *unit == u16::from(b'\\') || *unit == u16::from(b'/')
+}
+
+fn is_ascii_name(component: &[u16], name: &[u8]) -> bool {
+    component.len() == name.len()
+        && component
+            .iter()
+            .zip(name)
+            .all(|(&unit, byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(byte))
 }
 
 fn dos_drive_index(prefix: &str) -> Option<usize> {
@@ -253,10 +272,14 @@ fn dos_drive_index(prefix: &str) -> Option<usize> {
     None
 }
 
+/// Translate the local NT/DOS path forms used by user-mode file opens into a folded,
+/// root-relative path of the executive's mounted volume.
+///
+/// The hosted PEB exposes the canonical DOS SystemRoot as C:\Windows while the tree may be mounted
+/// under another name, `system_root`. Both spellings name the same directory.
 pub fn nt_path_to_volume_relative_into(
     path: &[u16],
     system_root: &[u8],
-    folded: &mut [u8],
     out: &mut [u8],
 ) -> Option<usize> {
     if system_root.is_empty()
@@ -266,131 +289,67 @@ pub fn nt_path_to_volume_relative_into(
     {
         return None;
     }
-    if folded.len() < path.len() {
-        return None;
-    }
-    let mut folded_len = 0usize;
-    let mut previous_separator = false;
-    for &unit in path {
-        if unit > 0x7f {
+    let mut components = path
+        .split(is_separator)
+        .filter(|component| !component.is_empty())
+        .peekable();
+    let mut volume_path = VolumePath { out, len: 0 };
+    let first = components.next()?;
+    if path.first().is_some_and(is_separator) {
+        if is_ascii_name(first, b"systemroot") {
+            volume_path.push_system_root(system_root)?;
+        } else {
+            if !is_ascii_name(first, b"??") && !is_ascii_name(first, b"dosdevices")
+                || !is_ascii_name(components.next()?, b"c:")
+            {
+                return None;
+            }
+            push_windows(&mut components, system_root, &mut volume_path)?;
+        }
+    } else {
+        // A drive without a separator names the current directory of that drive.
+        if !is_ascii_name(first, b"c:") || !path.get(first.len()).is_some_and(is_separator) {
             return None;
         }
-        let mut byte = (unit as u8).to_ascii_lowercase();
-        if byte == b'/' {
-            byte = b'\\';
-        }
-        if byte == b'\\' {
-            if previous_separator {
-                continue;
-            }
-            previous_separator = true;
-        } else {
-            previous_separator = false;
-        }
-        folded[folded_len] = byte;
-        folded_len += 1;
+        push_windows(&mut components, system_root, &mut volume_path)?;
     }
-    let folded = &folded[..folded_len];
+    for component in components {
+        volume_path.push(component)?;
+    }
+    Some(volume_path.len)
+}
 
-    let system_prefix = b"\\systemroot";
-    let dos_root = b"\\??\\c:";
-    let dos_prefix = b"\\??\\c:\\";
-    let dos_devices_root = b"\\dosdevices\\c:";
-    let dos_devices_prefix = b"\\dosdevices\\c:\\";
-    let drive_prefix = b"c:\\";
-
-    let mut out_len = 0usize;
-    if folded.starts_with(system_prefix)
-        && folded
-            .get(system_prefix.len())
-            .is_none_or(|byte| *byte == b'\\')
+fn push_windows<'a>(
+    components: &mut core::iter::Peekable<impl Iterator<Item = &'a [u16]>>,
+    system_root: &[u8],
+    volume_path: &mut VolumePath<'_>,
+) -> Option<()> {
+    if components
+        .next_if(|component| is_ascii_name(component, b"windows"))
+        .is_some()
     {
-        push_relative_component(out, &mut out_len, system_root)?;
-        push_relative_suffix(out, &mut out_len, &folded[system_prefix.len()..])?;
-    } else if folded == dos_root {
-    } else if folded.starts_with(dos_prefix) {
-        push_drive_relative_into(system_root, &folded[dos_prefix.len()..], out, &mut out_len)?;
-    } else if folded == dos_devices_root {
-    } else if folded.starts_with(dos_devices_prefix) {
-        push_drive_relative_into(
-            system_root,
-            &folded[dos_devices_prefix.len()..],
-            out,
-            &mut out_len,
-        )?;
-    } else if folded.starts_with(drive_prefix) {
-        push_drive_relative_into(
-            system_root,
-            &folded[drive_prefix.len()..],
-            out,
-            &mut out_len,
-        )?;
-    } else {
-        return None;
+        volume_path.push_system_root(system_root)?;
     }
-    Some(out_len)
+    Some(())
 }
 
 /// Canonicalize a caller's file name for parsing beneath an existing directory FILE_OBJECT.
 /// The result is lowercase ASCII, uses `\\` separators, drops `.` and repeated separators, and
 /// rejects absolute names, parent traversal, drive prefixes, and output overflow.
-pub fn nt_file_relative_path_into(
-    path: &[u16],
-    folded: &mut [u8],
-    out: &mut [u8],
-) -> Option<usize> {
-    if path.is_empty()
-        || matches!(path.first(), Some(unit) if *unit == b'\\' as u16 || *unit == b'/' as u16)
-        || folded.len() < path.len()
-    {
+pub fn nt_file_relative_path_into(path: &[u16], out: &mut [u8]) -> Option<usize> {
+    if path.first().is_none_or(is_separator) {
         return None;
     }
-    let mut folded_len = 0usize;
-    let mut previous_separator = false;
-    for &unit in path {
-        if unit > 0x7f {
-            return None;
-        }
-        let mut byte = (unit as u8).to_ascii_lowercase();
-        if byte == b'/' {
-            byte = b'\\';
-        }
-        if byte == b'\\' {
-            if previous_separator {
-                continue;
-            }
-            previous_separator = true;
-        } else {
-            previous_separator = false;
-        }
-        folded[folded_len] = byte;
-        folded_len += 1;
+    let mut relative = VolumePath { out, len: 0 };
+    for component in path.split(is_separator) {
+        relative.push(component)?;
     }
-    let mut out_len = 0usize;
-    push_relative_suffix(out, &mut out_len, &folded[..folded_len])?;
-    (out_len != 0).then_some(out_len)
-}
-
-fn push_drive_relative_into(
-    system_root: &[u8],
-    relative: &[u8],
-    out: &mut [u8],
-    out_len: &mut usize,
-) -> Option<()> {
-    // The hosted PEB exposes the canonical DOS SystemRoot as C:\Windows while the ReactOS tree is
-    // mounted under system_root on the FAT volume. Resolve both spellings to the same directory.
-    if relative == b"windows" || relative.starts_with(b"windows\\") {
-        push_relative_component(out, out_len, system_root)?;
-        push_relative_suffix(out, out_len, &relative[b"windows".len()..])
-    } else {
-        push_relative_suffix(out, out_len, relative)
-    }
+    (relative.len != 0).then_some(relative.len)
 }
 
 pub fn nt_path_to_volume_relative(path: &[u16], system_root: &[u8]) -> Option<Vec<u8>> {
-    let mut folded = alloc::vec![0u8; path.len()];
     let mut out = alloc::vec![0u8; path.len().saturating_add(system_root.len())];
-    let len = nt_path_to_volume_relative_into(path, system_root, &mut folded, &mut out)?;
+    let len = nt_path_to_volume_relative_into(path, system_root, &mut out)?;
     out.truncate(len);
     Some(out)
 }
@@ -431,10 +390,9 @@ pub fn writable_mount_relative_into(
     path: &[u16],
     system_root: &[u8],
     prefixes: &[&[u8]],
-    folded: &mut [u8],
     out: &mut [u8],
 ) -> Option<usize> {
-    let len = nt_path_to_volume_relative_into(path, system_root, folded, out)?;
+    let len = nt_path_to_volume_relative_into(path, system_root, out)?;
     is_under_prefix(&out[..len], prefixes).then_some(len)
 }
 

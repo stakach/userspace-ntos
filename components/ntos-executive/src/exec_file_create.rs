@@ -369,18 +369,14 @@ impl ExecNtHandler {
         let mut info = 0u64;
         let mut opened_handle = 0;
         let mut pending_pipe_create = false;
-        let mut volume_folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut volume_relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         let volume_relative_len = crate::writable_fs::volume_path_into(
             name16,
-            &mut volume_folded,
             &mut volume_relative,
         );
-        let mut writable_folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut writable_relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         let writable_relative_len = crate::writable_fs::writable_path_into(
             name16,
-            &mut writable_folded,
             &mut writable_relative,
         );
         if let Some(length) = writable_relative_len {

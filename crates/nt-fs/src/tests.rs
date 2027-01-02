@@ -972,9 +972,8 @@ fn query_attributes_by_path_no_handle() {
 #[test]
 fn path_to_volume_relative_into_matches_allocating_api() {
     let path = wide(r"\??\C:\Windows\System32\Config\SYSTEM");
-    let mut folded = [0u8; 128];
     let mut out = [0u8; 128];
-    let len = nt_path_to_volume_relative_into(&path, b"reactos", &mut folded, &mut out)
+    let len = nt_path_to_volume_relative_into(&path, b"reactos", &mut out)
         .expect("path should resolve");
     assert_eq!(&out[..len], b"reactos\\system32\\config\\system");
     assert_eq!(
@@ -983,7 +982,7 @@ fn path_to_volume_relative_into_matches_allocating_api() {
     );
 
     let root = wide(r"\??\C:\");
-    let len = nt_path_to_volume_relative_into(&root, b"reactos", &mut folded, &mut out)
+    let len = nt_path_to_volume_relative_into(&root, b"reactos", &mut out)
         .expect("drive root should resolve");
     assert_eq!(&out[..len], b"");
 }
@@ -991,24 +990,22 @@ fn path_to_volume_relative_into_matches_allocating_api() {
 #[test]
 fn file_relative_path_into_is_bounded_and_canonical() {
     let path = wide(r"Profiles//.\Administrator\NTUSER.DAT");
-    let mut folded = [0u8; 64];
     let mut out = [0u8; 64];
-    let len = nt_file_relative_path_into(&path, &mut folded, &mut out).unwrap();
+    let len = nt_file_relative_path_into(&path, &mut out).unwrap();
     assert_eq!(&out[..len], b"profiles\\administrator\\ntuser.dat");
-    assert!(nt_file_relative_path_into(&wide(r"\absolute"), &mut folded, &mut out).is_none());
-    assert!(nt_file_relative_path_into(&wide(r"..\escape"), &mut folded, &mut out).is_none());
-    assert!(nt_file_relative_path_into(&wide(r"c:leaf"), &mut folded, &mut out).is_none());
-    assert!(nt_file_relative_path_into(&[], &mut folded, &mut out).is_none());
-    assert!(nt_file_relative_path_into(&wide("toolong"), &mut [0u8; 4], &mut out).is_none());
+    assert!(nt_file_relative_path_into(&wide(r"\absolute"), &mut out).is_none());
+    assert!(nt_file_relative_path_into(&wide(r"..\escape"), &mut out).is_none());
+    assert!(nt_file_relative_path_into(&wide(r"c:leaf"), &mut out).is_none());
+    assert!(nt_file_relative_path_into(&[], &mut out).is_none());
+    assert!(nt_file_relative_path_into(&wide("toolong"), &mut [0u8; 4]).is_none());
 }
 
 #[test]
 fn writable_mount_relative_into_and_relative_query_are_canonical() {
     const PREFIXES: &[&[u8]] = &[b"profiles"];
     let path = wide(r"\DosDevices\C:\PROFILES\Administrator\ntuser.dat");
-    let mut folded = [0u8; 128];
     let mut relative = [0u8; 128];
-    let len = writable_mount_relative_into(&path, b"reactos", PREFIXES, &mut folded, &mut relative)
+    let len = writable_mount_relative_into(&path, b"reactos", PREFIXES, &mut relative)
         .expect("path should resolve under writable prefix");
     assert_eq!(&relative[..len], b"profiles\\administrator\\ntuser.dat");
 

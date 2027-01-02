@@ -359,12 +359,11 @@ impl MountedVolumeBackend {
         // The retained full name is device-relative; the bounded FAT canonicalizer is only used
         // for lookup and sharing, not to replace the child's FILE_OBJECT spelling.
         let relative_name = units.strip_prefix(&[b'\\' as u16]).unwrap_or(units);
-        let mut folded = [0; PATH_CAP];
         let mut relative = [0; PATH_CAP];
         let length = if relative_name.is_empty() {
             0
         } else {
-            nt_fs::nt_file_relative_path_into(relative_name, &mut folded, &mut relative)
+            nt_fs::nt_file_relative_path_into(relative_name, &mut relative)
                 .ok_or(NtStatus::OBJECT_NAME_INVALID)?
         };
         let relative = &relative[..length];

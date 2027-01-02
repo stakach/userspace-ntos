@@ -1278,10 +1278,9 @@ pub(crate) unsafe fn sys32_exists(leaf: &[u8]) -> bool {
 
 pub(crate) unsafe fn query_nt_path_metadata_into(
     name: &[u16],
-    folded: &mut [u8],
     relative: &mut [u8],
 ) -> Option<nt_fs::FileMetadata> {
-    let len = nt_fs::nt_path_to_volume_relative_into(name, crate::installed_layout::ROOT, folded, relative)?;
+    let len = nt_fs::nt_path_to_volume_relative_into(name, crate::installed_layout::ROOT, relative)?;
     let fs = exec_fs()?;
     fat_open_path_metadata(&fs, &relative[..len]).map(|entry| entry.metadata)
 }

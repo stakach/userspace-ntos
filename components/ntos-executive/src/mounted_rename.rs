@@ -311,9 +311,8 @@ impl MountedVolumeBackend {
         replace_if_exists: bool,
     ) -> Result<NtStatus, NtStatus> {
         let relative_name = target_name.strip_prefix(&[b'\\' as u16]).unwrap_or(target_name);
-        let mut folded = [0; PATH_CAP];
         let mut relative = [0; PATH_CAP];
-        let length = nt_fs::nt_file_relative_path_into(relative_name, &mut folded, &mut relative)
+        let length = nt_fs::nt_file_relative_path_into(relative_name, &mut relative)
             .ok_or(NtStatus::OBJECT_NAME_INVALID)?;
         let relative = &relative[..length];
         let (parent, _) = nt_fs::rename_target_parent(relative).map_err(status)?;
