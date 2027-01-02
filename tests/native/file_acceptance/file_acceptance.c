@@ -3274,6 +3274,189 @@ static void module_count_case(void)
     ++completed;
 }
 
+/* A DLL with static TLS can be loaded at any time, and then every thread has its own copy of the
+   data. kbdbu.dll has none, so its copies here get a TLS directory and an entry point. */
+enum { TLS_DIRECTORY = 0x2d20, TLS_TEMPLATE = 0x2d50, TLS_INDEX = 0x2d60, TLS_LIBRARIES = 20 };
+static void store(unsigned char *at, uint64_t value, unsigned bytes)
+{
+    while (bytes--) { *at++ = (unsigned char)value; value >>= 8; }
+}
+static void make_tls_library(unsigned char *file)
+{
+    unsigned char *pe = file + u32(file + 0x3c), *sections = pe + 24 + (pe[20] | pe[21] << 8);
+    unsigned char *data = sections + 40, *relocations = sections + 120;
+    unsigned char *at = file + u32(data + 20) - u32(data + 12);
+    uint64_t base = *(uint64_t *)(pe + 0x30);
+    store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
+    store(pe + 0x28, 0x2d10, 4); store(pe + 0x58, 0, 4);
+    store(at + 0x2d10, 0xc300000001b8ull, 6);
+    store(pe + 0x88 + 9 * 8, TLS_DIRECTORY, 4); store(pe + 0x8c + 9 * 8, 40, 4);
+    store(at + TLS_DIRECTORY, base + TLS_TEMPLATE, 8);
+    store(at + TLS_DIRECTORY + 8, base + TLS_INDEX, 8);
+    store(at + TLS_DIRECTORY + 16, base + TLS_INDEX, 8);
+    store(at + TLS_DIRECTORY + 24, 0, 8);
+    store(at + TLS_DIRECTORY + 32, 16, 4); store(at + TLS_DIRECTORY + 36, 0, 4);
+    store(at + TLS_TEMPLATE, 0x0123456789abcdefull, 8); store(at + TLS_TEMPLATE + 8, 77, 8);
+    store(at + TLS_INDEX, ~0u, 4);
+    unsigned char *added = file + u32(relocations + 20) + u32(relocations + 8);
+    store(added, 0x2000, 4); store(added + 4, 16, 4);
+    store(added + 8, 0xad30ad28ad20ull, 8);
+    store(relocations + 8, u32(relocations + 8) + 16, 4);
+    store(pe + 0x8c + 5 * 8, u32(pe + 0x8c + 5 * 8) + 16, 4);
+}
+static void *tls_modules[TLS_LIBRARIES];
+/* The block of the current thread for a module. */
+static uint64_t *tls_block(unsigned module)
+{
+    uint64_t **vector; __asm__ volatile("movq %%gs:0x58, %0" : "=r"(vector));
+    return vector ? vector[u32((unsigned char *)tls_modules[module] + TLS_INDEX)] : 0;
+}
+static uint64_t tls_is_new(unsigned module)
+{
+    const uint64_t *block = tls_block(module);
+    return block && block[0] == 0x0123456789abcdefull && block[1] == 77 && !block[2] && !block[3];
+}
+static uint64_t tls_new_in(unsigned first, unsigned end)
+{
+    uint64_t count = 0; for (; first < end; ++first) count += tls_is_new(first); return count;
+}
+static HANDLE tls_go, tls_done, tls_never;
+static uint64_t tls_seen[6];
+static void tls_step(void)
+{
+    if (NtSetEvent(tls_done, 0) || NtWaitForSingleObject(tls_go, 0, 0)) fail();
+}
+static NTSTATUS tls_worker(void *opaque)
+{
+    (void)opaque;
+    tls_step();
+    tls_seen[0] = tls_is_new(0); uint64_t *first = tls_block(0);
+    if (first) first[2] = 1234;
+    tls_step();
+    tls_seen[1] = tls_new_in(1, 12); tls_seen[2] = first && tls_block(0) == first && first[2] == 1234;
+    tls_step();
+    tls_seen[3] = !tls_block(0);
+    tls_step();
+    tls_seen[4] = tls_is_new(0);
+    tls_step();
+    tls_seen[5] = tls_new_in(0, TLS_LIBRARIES);
+    if (NtSetEvent(tls_done, 0)) fail();
+    RtlExitUserThread(0);
+    return 0;
+}
+static NTSTATUS tls_stuck(void *opaque)
+{
+    (void)opaque;
+    if (NtSetEvent(tls_done, 0)) fail();
+    (void)NtWaitForSingleObject(tls_never, 0, 0);
+    return 0;
+}
+static NTSTATUS tls_late(void *opaque)
+{
+    *(uint64_t *)opaque = tls_new_in(0, TLS_LIBRARIES);
+    RtlExitUserThread(0);
+    return 0;
+}
+static NTSTATUS tls_await(HANDLE object)
+{
+    int64_t limit = -300000000ll; return NtWaitForSingleObject(object, 0, &limit);
+}
+static void tls_turn(const char *record)
+{
+    if (NtSetEvent(tls_go, 0)) fail();
+    status(record, tls_await(tls_done), SUCCESS);
+}
+static uint64_t tls_load(unsigned first, unsigned end)
+{
+    uint64_t loaded = 0;
+    for (; first < end; ++first) {
+        UNICODE_STRING path = many_path(1, first);
+        loaded += !LdrLoadDll(0, 0, &path, &tls_modules[first]);
+    }
+    return loaded;
+}
+static void static_tls_case(void)
+{
+    static uint16_t name[24];
+    HANDLE file = 0, worker = 0, stuck = 0, late = 0; IO_STATUS_BLOCK iosb = untouched(); CLIENT_ID id;
+    int64_t start = 0; uint64_t made = 0, freed = 0, removed = 0, all = 0;
+    status("tls-go", NtCreateEvent(&tls_go, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-done", NtCreateEvent(&tls_done, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-never", NtCreateEvent(&tls_never, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("tls-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("tls-source-close", NtClose(file), SUCCESS);
+    make_tls_library((unsigned char *)module_library);
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) {
+        IO_STATUS_BLOCK written; UNICODE_STRING path = many_path(0, i);
+        for (size_t n = 0; n <= path.Length / 2; ++n) name[n] = path.Buffer[n];
+        if (module_open(name, &file, 2, 5, NON_DIRECTORY)) break;
+        made += !NtWriteFile(file, 0, 0, 0, &written, module_library, (uint32_t)iosb.Information, &start, 0);
+        NtClose(file);
+    }
+    eq("tls-files", "made", made, TLS_LIBRARIES);
+    status("tls-worker", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_worker, 0, &worker, &id), SUCCESS);
+    status("tls-worker-ready", tls_await(tls_done), SUCCESS);
+
+    eq("tls-first", "loaded", tls_load(0, 1), 1);
+    eq("tls-first", "own", tls_is_new(0), 1);
+    uint64_t *first = tls_block(0); uint32_t index = u32((unsigned char *)tls_modules[0] + TLS_INDEX);
+    first[2] = 99;
+    tls_turn("tls-first-worker");
+    eq("tls-first", "worker", tls_seen[0], 1);
+    eq("tls-first", "kept", first[2], 99);
+
+    /* More than the vector of a thread had room for. */
+    eq("tls-more", "loaded", tls_load(1, 12), 11);
+    eq("tls-more", "own", tls_new_in(1, 12), 11);
+    eq("tls-more", "own-first", tls_block(0) == first && first[2] == 99, 1);
+    tls_turn("tls-more-worker");
+    eq("tls-more", "worker", tls_seen[1], 11);
+    eq("tls-more", "worker-first", tls_seen[2], 1);
+
+    /* An index is free again once its DLL is gone. */
+    void *unloaded = tls_modules[0]; static unsigned char index_only[TLS_INDEX + 4];
+    store(index_only + TLS_INDEX, index, 4);
+    status("tls-unload", LdrUnloadDll(unloaded), SUCCESS);
+    tls_modules[0] = index_only;
+    eq("tls-unload", "own", !tls_block(0), 1);
+    tls_turn("tls-unload-worker");
+    eq("tls-unload", "worker", tls_seen[3], 1);
+    eq("tls-again", "loaded", tls_load(0, 1), 1);
+    eq("tls-again", "index", u32((unsigned char *)tls_modules[0] + TLS_INDEX) == index, 1);
+    eq("tls-again", "own", tls_is_new(0), 1);
+    tls_turn("tls-again-worker");
+    eq("tls-again", "worker", tls_seen[4], 1);
+
+    /* A terminated thread did not tell the loader. */
+    status("tls-stuck", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_stuck, 0, &stuck, &id), SUCCESS);
+    status("tls-stuck-ready", tls_await(tls_done), SUCCESS);
+    status("tls-stuck-end", NtTerminateThread(stuck, 0), SUCCESS);
+    status("tls-stuck-ended", tls_await(stuck), SUCCESS);
+    status("tls-stuck-close", NtClose(stuck), SUCCESS);
+    eq("tls-all", "loaded", tls_load(12, TLS_LIBRARIES), TLS_LIBRARIES - 12);
+    eq("tls-all", "own", tls_new_in(0, TLS_LIBRARIES), TLS_LIBRARIES);
+    tls_turn("tls-all-worker");
+    eq("tls-all", "worker", tls_seen[5], TLS_LIBRARIES);
+    status("tls-worker-ended", tls_await(worker), SUCCESS);
+    status("tls-worker-close", NtClose(worker), SUCCESS);
+    status("tls-late", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_late, &all, &late, &id), SUCCESS);
+    status("tls-late-ended", tls_await(late), SUCCESS);
+    status("tls-late-close", NtClose(late), SUCCESS);
+    eq("tls-all", "late", all, TLS_LIBRARIES);
+
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) freed += !LdrUnloadDll(tls_modules[i]);
+    eq("tls-all", "freed", freed, TLS_LIBRARIES);
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) {
+        UNICODE_STRING path = many_path(0, i);
+        for (size_t n = 0; n <= path.Length / 2; ++n) name[n] = path.Buffer[n];
+        removed += !module_open(name, &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+    }
+    eq("tls-files", "removed", removed, TLS_LIBRARIES);
+    (void)NtClose(tls_go); (void)NtClose(tls_done); (void)NtClose(tls_never);
+    ++completed;
+}
+
 /* A process has as many heaps as it wants, and every list of them names them all. */
 enum { HEAPS = 40, HEAP_STOP = 20 };
 static struct { void *all[HEAPS + 8]; uint32_t count, stop; } enumerated;
@@ -3684,7 +3867,8 @@ void NtProcessStartup(void *peb)
     timer_wait_case();
     module_name_case();
     module_count_case();
-    eq("PASS", "cases", completed, 66);
+    static_tls_case();
+    eq("PASS", "cases", completed, 67);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
