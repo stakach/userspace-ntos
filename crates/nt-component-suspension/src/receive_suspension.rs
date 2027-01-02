@@ -1,4 +1,8 @@
 //! A parent Receive remains fenced until its exact retained child Call has settled.
+//!
+//! The root loop serves the child, so an admitted parent's frames leave the root stack and it leaves
+//! the newest-first restore order. The child may need an older parent, such as the disk driver that
+//! a page fault waits for (#1590).
 
 use crate::*;
 
@@ -149,6 +153,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             child,
             restored: false,
         });
+        lane.nested_off_stack = true;
         Ok(core::mem::replace(&mut frame.continuation, continuation))
     }
 
@@ -385,6 +390,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             child,
             restored: false,
         });
+        lane.nested_off_stack = true;
         Ok(())
     }
 
