@@ -225,6 +225,7 @@ impl MemFs {
                 valid_data_length: 0,
                 data: FileData::empty(),
                 children: Vec::new(),
+                installed_directory: None,
                 changed: 0,
                 entry_left: 0,
             },
@@ -235,6 +236,7 @@ impl MemFs {
                 folded_short_name: String::new(),
                 short_name: FileShortName::EMPTY,
                 node_id,
+                installed: None,
             },
         })
     }

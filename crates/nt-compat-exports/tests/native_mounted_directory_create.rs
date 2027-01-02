@@ -38,13 +38,19 @@ impl<'ast> Visit<'ast> for PolicyWiring {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let true_literal = |expression: Option<&Expr>| matches!(expression,
-            Some(Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. })) if value.value);
         if self.create_overlay_depth != 0 && call.method == "create_overlay" {
-            assert_eq!(call.args.len(), 9, "retain the canonical overlay CREATE and resident admission contract");
-            assert!(true_literal(call.args.iter().nth(5)), "materialize the real installed parent");
-            assert!(true_literal(call.args.iter().nth(6)), "publish a real directory open context");
-            assert!(matches!(call.args.iter().nth(8), Some(Expr::Path(path))
+            assert_eq!(call.args.len(), 6, "retain the canonical overlay CREATE and resident admission contract");
+            let Some(Expr::Struct(spec)) = call.args.iter().nth(3) else {
+                panic!("the directory CREATE names what it takes from the installed layer");
+            };
+            let is_true = |name: &str| spec.fields.iter().any(|field| {
+                matches!(&field.member, syn::Member::Named(member) if member == name)
+                    && matches!(&field.expr, Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(value), .. })
+                        if value.value)
+            });
+            assert!(is_true("materialize_parent"), "materialize the real installed parent");
+            assert!(is_true("is_directory"), "publish a real directory open context");
+            assert!(matches!(call.args.iter().nth(5), Some(Expr::Path(path))
                 if path.path.is_ident("resident_only")),
                 "preserve resident-only admission on overlay creation");
             self.real_create = true;

@@ -2,8 +2,8 @@
 //! volume, for the classes vfatfs serves besides rename (`layered_rename` decides that one).
 //!
 //! The writable filesystem owns every mutation and validates each class for its own Files. This
-//! module only decides what the layering adds: a File the installed image backs cannot change,
-//! and a name the installed image also holds cannot be deleted without a whiteout.
+//! module only decides what the layering adds: a File the installed image backs cannot change.
+//! Deleting a writable entry also removes the installed one it hides.
 
 use crate::{
     BasicInformationChange, FILE_ALLOCATION_INFORMATION, FILE_BASIC_INFORMATION,
@@ -68,10 +68,8 @@ pub fn layered_set_information_decision(
         (FILE_DISPOSITION_INFORMATION, backing) => {
             let delete = payload[0] != 0;
             match (delete, backing) {
-                // Deleting the writable entry would let the installed one reappear.
-                (true, _) if request.shadows_installed || backing == Installed => {
-                    Err(STATUS_NOT_SUPPORTED)
-                }
+                // An open that may delete is made in the writable layer.
+                (true, Installed) => Err(STATUS_NOT_SUPPORTED),
                 // An installed File is never delete-pending.
                 (false, Installed) => Ok(Action::Unchanged),
                 _ => Ok(Action::Writable),
@@ -212,8 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_name_the_installed_image_holds_is_refused_not_faked() {
-        // The writable copy of an installed file, and a directory materialised over one.
+    fn a_writable_entry_that_hides_an_installed_one_can_be_deleted() {
         for is_directory in [false, true] {
             assert_eq!(
                 layered_set_information_decision(
@@ -224,9 +221,13 @@ mod tests {
                     },
                     &[1],
                 ),
-                Err(STATUS_NOT_SUPPORTED)
+                Ok(Action::Writable)
             );
         }
+    }
+
+    #[test]
+    fn deleting_what_the_installed_image_backs_is_refused_not_faked() {
         assert_eq!(
             layered_set_information_decision(request(FILE_DISPOSITION_INFORMATION, Installed), &[1]),
             Err(STATUS_NOT_SUPPORTED)

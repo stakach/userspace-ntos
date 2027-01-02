@@ -318,7 +318,7 @@ impl FileSystem {
             if node.link_count == 0 {
                 return Err(STATUS_DATA_ERROR);
             }
-            if node.is_dir && !node.children.is_empty() {
+            if node.is_dir && !self.volume.directory_is_empty(node) {
                 return Err(STATUS_DIRECTORY_NOT_EMPTY);
             }
             Some(self.volume.try_opened_name(entry_id)?)
@@ -338,7 +338,7 @@ impl FileSystem {
                     .map_err(|_| STATUS_DATA_ERROR)?
             } else { 0 };
             let old = entry_cost.checked_add(data_cost).ok_or(STATUS_DATA_ERROR)?;
-            Some(budget.project(old, 0)?)
+            Some(budget.project(old, self.volume.removals_len([self.volume.hidden_installed(entry_id)]))?)
         } else { None };
         if deleted_name.is_some() {
             self.volume.unlink_entry(entry_id)?;

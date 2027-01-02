@@ -124,3 +124,17 @@ fn selected_overlay_directory_supports_real_relative_child_and_sharing_lifetime(
     assert_eq!(absent_parent.status, STATUS_OBJECT_PATH_NOT_FOUND);
     assert!(fs.query_metadata_relative(b"absent\\child").is_none());
 }
+
+#[test]
+fn only_an_open_that_may_delete_needs_the_directory_in_the_writable_layer() {
+    for (access, options, expected) in [
+        (nt_fs::DELETE, 0, true),
+        (nt_fs::MAXIMUM_ALLOWED, 0, true),
+        (nt_fs::GENERIC_ALL, 0, true),
+        (0, FILE_DELETE_ON_CLOSE, true),
+        (nt_fs::FILE_READ_DATA | nt_fs::SYNCHRONIZE, FILE_DIRECTORY_FILE, false),
+        (nt_fs::FILE_WRITE_DATA | nt_fs::FILE_APPEND_DATA, 0, false),
+    ] {
+        assert_eq!(nt_fs::directory_open_may_delete(access, options), expected, "{access:#x}");
+    }
+}

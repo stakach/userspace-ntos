@@ -95,7 +95,7 @@ impl MountedVolumeBackend {
         };
         let class = parameters.info_class;
         let outcome = if class == nt_fs::FILE_RENAME_INFORMATION {
-            self.rename(irp, context, binding, parameters)
+            self.rename(ctx, irp, context, binding, parameters)
         } else {
             self.set_file_information(ctx, irp, context, binding, parameters)
         };

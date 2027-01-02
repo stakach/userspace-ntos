@@ -1,11 +1,17 @@
 //! Directory source selection in the installed-plus-writable namespace.
 
 use crate::{
+    DELETE, GENERIC_ALL, MAXIMUM_ALLOWED,
     FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
     FILE_OPEN, FILE_OPEN_IF, FILE_VALID_OPTION_FLAGS, STATUS_CANNOT_DELETE,
     STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
 };
+
+/// Whether an open with this access can go on to delete the directory.
+pub const fn directory_open_may_delete(access: u32, options: u32) -> bool {
+    access & (DELETE | MAXIMUM_ALLOWED | GENERIC_ALL) != 0 || options & FILE_DELETE_ON_CLOSE != 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayeredDirectoryOpenDecision {

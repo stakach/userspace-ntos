@@ -115,7 +115,7 @@ pub use fs::{
     parse_move_cluster_information, parse_set_file_name_information, parse_short_name_information,
     validate_file_create_parameters, CreateResult, FileCleanupEffects, FileIoState, FileMetadata,
     FileObjectInformation, FileOpenPrivileges, FileRenameRoot, FileShareAccess, FileSystem,
-    InstalledFileOpenAction, LayeredFileOpenDecision, MemFs, MemFsBlobCompactError,
+    InstalledDirectory, InstalledFileOpenAction, LayeredFileOpenDecision, MemFs, MemFsBlobCompactError,
     MemFsBlobCompaction, MemFsSnapshotError, SnapshotCapacityReservation,
     MemFsSnapshotInfo, MoveClusterInformation, PreparedBasicInformation, VolumeSnapshotCaptureProof,
     SetFileNameInformation, SetInformationEffect,
@@ -126,7 +126,9 @@ pub use fs::{
 pub use hive_provider::NtFileHiveIoProvider;
 pub use installation_root::*;
 pub use layered_directory::merge_layered_directory_entries;
-pub use layered_directory_open::{layered_directory_open_decision, LayeredDirectoryOpenDecision};
+pub use layered_directory_open::{
+    directory_open_may_delete, layered_directory_open_decision, LayeredDirectoryOpenDecision,
+};
 pub use layered_rename::*;
 pub use layered_set_information::*;
 pub use layered_watch::*;

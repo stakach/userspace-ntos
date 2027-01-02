@@ -1302,6 +1302,55 @@ unsafe fn mounted_namespace_fs() -> Result<Option<&'static mut nt_fs::FileSystem
     }
 }
 
+/// Whether the entry of the installed layer was deleted or renamed away. Until the writable
+/// volume is restored nobody knows, and the installed layer alone describes the volume.
+pub(crate) fn installed_entry_removed(installed: u64) -> bool {
+    unsafe { (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).as_ref() }
+        .is_some_and(|fs| fs.installed_entry_removed(installed))
+}
+
+/// A retained FAT walk does not see directory deletions in the writable layer.
+pub(crate) fn check_installed_parent(installed: u64, relative: &[u8]) -> Result<(), u32> {
+    if !installed_entry_removed(installed) {
+        return Ok(());
+    }
+    // SAFETY: called in the serialized mounted CREATE turn. The borrow ends before dispatch.
+    if let Some(fs) = unsafe { mounted_namespace_fs()? } {
+        fs.check_installed_parent(installed, relative)?;
+    }
+    Ok(())
+}
+
+/// Leave out the entries of one installed directory that were deleted or renamed away.
+pub(crate) fn retain_present_installed(entries: &mut alloc::vec::Vec<nt_fs::DirectoryEntry>) {
+    let fs = unsafe { (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).as_ref() };
+    if let Some(fs) = fs.filter(|fs| fs.any_installed_entry_removed()) {
+        entries.retain(|entry| !fs.installed_entry_removed(entry.file_id));
+    }
+}
+
+/// Record which installed entry an opened writable file hides, so that deleting or renaming the
+/// file removes both.
+pub(crate) unsafe fn note_installed_entry(file_id: u64, installed: u64) -> u32 {
+    match writable_fs() {
+        Ok(fs) => fs.note_installed_entry(file_id, installed),
+        Err(status) => status,
+    }
+}
+
+/// [`note_installed_entry`] for a directory. `made_from` is given when the writable directory was
+/// made just now: it takes the times and attributes of the installed one.
+pub(crate) unsafe fn note_installed_directory(
+    file_id: u64,
+    installed: nt_fs::InstalledDirectory,
+    made_from: Option<&nt_fs::FileMetadata>,
+) -> u32 {
+    match writable_fs() {
+        Ok(fs) => fs.note_installed_directory(file_id, installed, made_from),
+        Err(status) => status,
+    }
+}
+
 /// A non-mounting admission check for prepared Native CREATEs. The queue retains their
 /// source bytes while another owner restores or exclusively uses the writable volume.
 pub(crate) unsafe fn prepared_overlay_resident() -> Result<bool, u32> {
@@ -2737,12 +2786,15 @@ pub(crate) unsafe fn rename(
     root: nt_fs::FileRenameRoot,
     target_name: &[u8],
     replace_if_exists: bool,
+    installed_target: Option<u64>,
 ) -> u32 {
     let fs = match writable_fs() {
         Ok(fs) => fs,
         Err(status) => return status,
     };
-    let status = fs.zw_rename_file(file_id, root, target_name, replace_if_exists);
+    let status = fs.zw_rename_file_over_installed(
+        file_id, root, target_name, replace_if_exists, installed_target,
+    );
     if status == nt_fs::STATUS_SUCCESS {
         OVERLAY_SET_INFO.fetch_add(1, Ordering::Relaxed);
         mark_snapshot_dirty();

@@ -150,4 +150,6 @@ pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
 pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
 pub const FILE_EXECUTE: u32 = 0x0000_0020;
 pub const DELETE: u32 = 0x0001_0000;
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+pub const GENERIC_ALL: u32 = 0x1000_0000;
 pub const SYNCHRONIZE: u32 = 0x0010_0000;

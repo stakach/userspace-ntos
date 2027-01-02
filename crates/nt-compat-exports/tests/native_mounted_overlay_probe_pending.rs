@@ -8,8 +8,8 @@ fn mounted_overlay_probe_accepts_a_pending_basic_completion() {
     let start = source.find("#[derive(Clone, Copy)]\nenum OverlaySetPhase").unwrap();
     let end = source.find("pub(crate) unsafe fn run_overlay(").unwrap();
     let finish = source.split_once("unsafe fn finish_overlay_probe_file(").unwrap().1
-        .split_once("\npub(crate) unsafe fn run_copy_up(").unwrap().0;
-    let fixture = format!("{SUPPORT}\n{}\nunsafe fn finish_overlay_probe_file({finish}\n{CASES}", &source[start..end]);
+        .split_once("\n}\n").unwrap().0;
+    let fixture = format!("{SUPPORT}\n{}\nunsafe fn finish_overlay_probe_file({finish}\n}}\n{CASES}", &source[start..end]);
     let directory = std::env::temp_dir().join(format!("nt-overlay-probe-pending-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let input = directory.join("fixture.rs");
