@@ -50,6 +50,7 @@ pub mod shim_engine;
 pub mod snap_timing;
 pub mod thread;
 pub mod tls;
+pub mod tls_vector;
 
 /// Append `value`. False without memory.
 fn try_push<T>(list: &mut alloc::vec::Vec<T>, value: T) -> bool {
