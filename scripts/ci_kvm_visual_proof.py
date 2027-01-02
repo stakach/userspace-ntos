@@ -13,10 +13,12 @@ try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
     from .ci_kvm_console_text import CELL_WIDTH, read_cells
     from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
+    from .ci_kvm_label import NETWORK_CONNECTION, shows_label
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
     from ci_kvm_console_text import CELL_WIDTH, read_cells
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
+    from ci_kvm_label import NETWORK_CONNECTION, shows_label
 
 
 # `\w` counts the underscore as a letter; OCR reads a console's left edge as one.
@@ -267,13 +269,6 @@ def contains_control_panel(text):
     words = " ".join(text.lower().split())
     return (re.search(r"adjust your computer\W?s settings", words) is not None and
             sum(category in words for category in categories) >= 5)
-
-
-def contains_network_connections(text):
-    """Require the Network Connections folder, and below its toolbar the icon of an adapter."""
-    toolbar = re.search(r"(?i)\bNetwork\s+Connections\b(?=.*\bFavorites\b)", text, re.DOTALL)
-    return (toolbar is not None and
-            re.search(r"(?i)\bNetwork\s+Connection\b", text[toolbar.end():]) is not None)
 
 
 def contains_new_notepad(text):
@@ -1777,9 +1772,17 @@ def prove_control_panel(image):
 
 
 def prove_network_connections(image):
-    """Require the Network Connections folder with an adapter in it."""
-    return _prove_image(image, contains_network_connections,
-                        "adapter in Network Connections not visible")
+    """Require an adapter in the Network Connections folder."""
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        passed = shows_label(*read_ppm(image), NETWORK_CONNECTION)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"network folder framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    return VisualProof(passed, "Network Connection" if passed else "",
+                       "" if passed else "adapter in Network Connections not visible",
+                       image_name=image.name, image_sha256=digest)
 
 
 def prove_new_notepad(image):

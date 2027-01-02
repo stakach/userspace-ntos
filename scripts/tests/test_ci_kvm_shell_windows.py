@@ -1,12 +1,15 @@
+import gzip
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (KILLED_PROGRAMS, contains_control_panel,
-                                          contains_network_connections)
+                                          prove_network_connections)
 
 ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = Path(__file__).parent / "fixtures" / "network_connections_53219435524"
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_shell_windows_interaction_steps.json")
 # Read by tesseract 5.3.4 from KVM 53214136682.
 PANEL = """Control Panel
@@ -43,11 +46,19 @@ class ShellWindowsTests(unittest.TestCase):
         self.assertFalse(contains_control_panel("C:\\Users\\User>start control11\n"))
 
     def test_the_network_folder_needs_an_adapter(self):
-        folder = "Network Connections\nFile Edit View Favorites Tools Help\nAddress\n"
-        bar = "Network Connections\nGo\n"
-        self.assertTrue(contains_network_connections(f"{folder}{bar}Network\nConnection\n"))
-        self.assertFalse(contains_network_connections(f"{folder}{bar}0 Objects\n"))
-        self.assertFalse(contains_network_connections("My\nNetwork\nPlaces\nNetwork\nConnection\n"))
+        data = gzip.decompress((FIXTURES / "adapter.ppm.gz").read_bytes())
+        # The same picture with the second half of the label wiped out.
+        empty = bytearray(data)
+        row = 160 * 3
+        empty[-row * 30:-row * 12] = bytes(row * 18)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "folder.ppm"
+            image.write_bytes(data)
+            self.assertTrue(prove_network_connections(image).passed)
+            image.write_bytes(empty)
+            proof = prove_network_connections(image)
+            self.assertFalse(proof.passed or proof.fatal)
+            self.assertTrue(prove_network_connections(Path(directory) / "missing.ppm").fatal)
 
     def test_the_workflow_offers_the_profile(self):
         workflow = (ROOT / ".github/workflows/native-kvm-smoke.yml").read_text()

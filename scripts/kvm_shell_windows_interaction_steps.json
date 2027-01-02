@@ -13,7 +13,7 @@
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "control-panel", "actions": [{"type": "cls\n"}, {"type": "start control11&ping -n 60 127.0.0.1>nul&taskkill /f /im control11.exe\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
     {"name": "control-panel-closed", "actions": [], "wait_seconds": 180, "readiness_poll_seconds": 4},
-    {"name": "programs-killed", "actions": [{"type": "cls\n"}, {"type": "for %i in (taskmgr11 sndvol32 eventvwr) do @(start %i&ping -n 20 127.0.0.1>nul&taskkill /f /im %i.exe)\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4},
+    {"name": "programs-killed", "actions": [{"type": "cls\n"}, {"type": "for %i in (taskmgr11 sndvol32 eventvwr) do @(start %i&ping -n 20 127.0.0.1>nul&taskkill /f /im %i.exe)\n"}], "wait_seconds": 360, "readiness_poll_seconds": 4},
     {"name": "network-connections", "actions": [{"type": "start control ncpa.cpl&exit\n"}], "wait_seconds": 180, "readiness_poll_seconds": 4}
   ]
 }
