@@ -1309,6 +1309,18 @@ pub(crate) fn installed_entry_removed(installed: u64) -> bool {
         .is_some_and(|fs| fs.installed_entry_removed(installed))
 }
 
+/// A retained FAT walk does not see directory deletions in the writable layer.
+pub(crate) fn check_installed_parent(installed: u64, relative: &[u8]) -> Result<(), u32> {
+    if !installed_entry_removed(installed) {
+        return Ok(());
+    }
+    // SAFETY: called in the serialized mounted CREATE turn. The borrow ends before dispatch.
+    if let Some(fs) = unsafe { mounted_namespace_fs()? } {
+        fs.check_installed_parent(installed, relative)?;
+    }
+    Ok(())
+}
+
 /// Leave out the entries of one installed directory that were deleted or renamed away.
 pub(crate) fn retain_present_installed(entries: &mut alloc::vec::Vec<nt_fs::DirectoryEntry>) {
     let fs = unsafe { (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).as_ref() };

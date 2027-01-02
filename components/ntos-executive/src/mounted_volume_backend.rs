@@ -783,6 +783,22 @@ impl MountedVolumeBackend {
         }) {
             return self.count_installed_children(resolved, source.first_cluster);
         }
+        // A deleted leaf is still visible to FAT. Distinguish a missing parent
+        // before FILE_OPEN can report a missing leaf and skip parent preparation.
+        if !owner.target_directory {
+            if let Some(nt_fs::FatPathContainer::Directory(parent)) = resolved.final_container() {
+                if let Err(raw) = crate::writable_fs::check_installed_parent(
+                    parent.entry.file_id, &owner.relative,
+                ) {
+                    if status(raw) == RESIDENT_BUSY {
+                        self.restore_create(resolved);
+                        return 0;
+                    }
+                    self.complete_failed_create(resolved.payload, status(raw));
+                    return 1;
+                }
+            }
+        }
         let outcome = if owner.target_directory {
             let installed_parent = if deferred_boot {
                 self.boot_installed_parent(&owner.relative)

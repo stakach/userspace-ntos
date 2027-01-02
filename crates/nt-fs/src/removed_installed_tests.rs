@@ -250,3 +250,21 @@ fn a_saved_list_out_of_order_is_refused() {
     assert_eq!(removed.restore(OTHER), Err(MemFsSnapshotError::InvalidRecord));
     removed.restore(INSTALLED).unwrap();
 }
+
+#[test]
+fn removed_parent_precedes_a_missing_leaf_until_the_directory_is_recreated() {
+    let mut fs = volume();
+    assert_eq!(fs.check_installed_parent(DIRECTORY.id, br"fonts\a.ttf"), Ok(()));
+    let directory = open_directory(&mut fs, FILE_DELETE_ON_CLOSE);
+    delete_child(&mut fs, r"\??\C:\Fonts\a.ttf", INSTALLED);
+    delete_child(&mut fs, r"\??\C:\Fonts\b.ttf", OTHER);
+    assert_eq!(fs.zw_close(directory), STATUS_SUCCESS);
+    let mut restored = saved(&fs);
+    for volume in [&mut fs, &mut restored] {
+        assert_eq!(volume.check_installed_parent(DIRECTORY.id, br"fonts\a.ttf"),
+            Err(STATUS_OBJECT_PATH_NOT_FOUND));
+        assert!(volume.provision_directory(r"\??\C:\Fonts"));
+        assert_eq!(volume.check_installed_parent(DIRECTORY.id, br"fonts\a.ttf"), Ok(()));
+        assert!(volume.installed_entry_removed(INSTALLED));
+    }
+}

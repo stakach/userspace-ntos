@@ -151,6 +151,22 @@ impl FileSystem {
         self.volume.removed_installed.contains(installed)
     }
 
+    /// The installed walk can still reach a deleted directory. A new writable
+    /// directory at that name restores the path, but not the old children.
+    pub fn check_installed_parent(&self, installed: u64, relative: &[u8]) -> Result<(), u32> {
+        if !self.installed_entry_removed(installed) {
+            return Ok(());
+        }
+        let Some(end) = relative.iter().rposition(|byte| *byte == b'\\') else {
+            return Ok(());
+        };
+        match self.try_query_metadata_relative(&relative[..end])? {
+            Some(parent) if parent.is_directory => Ok(()),
+            Some(_) => Err(STATUS_NOT_A_DIRECTORY),
+            None => Err(STATUS_OBJECT_PATH_NOT_FOUND),
+        }
+    }
+
     /// Whether any installed entry was removed, so a listing can skip the check for each one.
     pub fn any_installed_entry_removed(&self) -> bool {
         !self.volume.removed_installed.ids().is_empty()
