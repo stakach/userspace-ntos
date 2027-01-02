@@ -22,6 +22,7 @@ nt-printf = { workspace = true }
 nt-compat-exports = { workspace = true }
 nt-kernel-exec = { workspace = true }
 nt-nls = { workspace = true }
+nt-slot-table = { workspace = true }
 nt-rtl = { path = "../nt-rtl" }
 nt-wow64 = { path = "../nt-wow64" }
 nt-security = { workspace = true }

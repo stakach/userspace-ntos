@@ -106,6 +106,11 @@ IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t
 IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
 IMPORT void *RtlCreateHeap(uint32_t, void *, size_t, size_t, void *, void *);
+IMPORT int32_t LdrAddLoadAsDataTable(void *, const uint16_t *, size_t, void *);
+IMPORT int32_t LdrGetFileNameFromLoadAsDataTable(void *, uint16_t **);
+IMPORT int32_t LdrRemoveLoadAsDataTable(void *, void **, size_t *, uint32_t);
+IMPORT uint32_t EtwEventRegister(const void *, void *, void *, uint64_t *);
+IMPORT uint32_t EtwEventUnregister(uint64_t);
 IMPORT void *RtlDestroyHeap(void *);
 IMPORT void *RtlAllocateHeap(void *, uint32_t, size_t);
 IMPORT uint32_t RtlGetProcessHeaps(uint32_t, void **);
@@ -1703,6 +1708,46 @@ static void unwind_case(void)
     ++completed;
 }
 
+#define DATA_FILES 300u
+#define PROVIDERS 1024u
+static void process_table_case(void)
+{
+    static uint64_t providers[PROVIDERS];
+    uint16_t name[8] = {'d', '0', '0', '0', 0}; uint32_t added = 0, named = 0, removed = 0;
+    for (uint32_t file = 1; file <= DATA_FILES; ++file) {
+        name[1] = (uint16_t)('0' + file / 100); name[2] = (uint16_t)('0' + file / 10 % 10);
+        name[3] = (uint16_t)('0' + file % 10);
+        if (LdrAddLoadAsDataTable((void *)((uintptr_t)file << 16 | 1), name, file, 0) == SUCCESS) ++added;
+    }
+    eq("data-file", "added", added, DATA_FILES);
+    for (uint32_t file = 1; file <= DATA_FILES; ++file) {
+        uint16_t *found = 0;
+        if (LdrGetFileNameFromLoadAsDataTable((void *)((uintptr_t)file << 16 | 1), &found) == SUCCESS
+            && found[1] == '0' + file / 100 && found[2] == '0' + file / 10 % 10
+            && found[3] == '0' + file % 10 && found[4] == 0) ++named;
+    }
+    eq("data-file", "named", named, DATA_FILES);
+    for (uint32_t file = 1; file <= DATA_FILES; ++file) {
+        void *base = 0; size_t size = 0;
+        if (LdrRemoveLoadAsDataTable((void *)((uintptr_t)file << 16 | 1), &base, &size, 0) == SUCCESS
+            && (uintptr_t)base == (uintptr_t)file << 16 && size == file) ++removed;
+    }
+    eq("data-file", "removed", removed, DATA_FILES);
+    status("data-file-gone", LdrRemoveLoadAsDataTable((void *)0x10001, 0, 0, 0), NOT_FOUND);
+
+    uint32_t guid[4] = {0x1568, 0, 0, 0}, registered = 0, unregistered = 0; uint64_t extra = 0;
+    for (; registered != PROVIDERS; ++registered) {
+        guid[3] = registered;
+        if (EtwEventRegister(guid, 0, 0, &providers[registered]) != 0) break;
+    }
+    eq("provider", "registered", registered, PROVIDERS);
+    eq("provider", "one-too-many", EtwEventRegister(guid, 0, 0, &extra), 8);
+    for (uint32_t provider = 0; provider != PROVIDERS; ++provider)
+        if (EtwEventUnregister(providers[provider]) == 0) ++unregistered;
+    eq("provider", "unregistered", unregistered, PROVIDERS);
+    ++completed;
+}
+
 /* One name at a time: with the handle's position, or apart from it. */
 static NTSTATUS next_name(HANDLE directory, uint32_t flags, unsigned char *record)
 {
@@ -3213,7 +3258,8 @@ static void module_failure_case(void)
     status("load-none-there", load_failure(module_path(1, u"\\ntos-none.dll")), (NTSTATUS)0xc0000135u);
     status("load-cut", load_failure(module_path(1, files[0])), (NTSTATUS)0xc000007bu);
     status("load-cut-found", load_failure(joined(1, u"ntos-cut", u"")), (NTSTATUS)0xc000007bu);
-    status("load-wrong-machine", load_failure(module_path(1, u"\\SysWOW64\\lz32.dll")), (NTSTATUS)0xc000007bu);
+    /* A DLL of another machine is refused only if it has code; lz32.dll has none. */
+    status("load-wrong-machine", load_failure(module_path(1, u"\\SysWOW64\\version.dll")), (NTSTATUS)0xc000007bu);
     status("load-directory", load_failure(module_path(1, u"\\System32\\drivers.")), (NTSTATUS)0xc00000bau);
     { UNICODE_STRING path = joined(0, u"\\SystemRoot", files[1]); OBJECT_ATTRIBUTES oa = attributes(0, &path);
       IO_STATUS_BLOCK opened;
@@ -3795,6 +3841,7 @@ void NtProcessStartup(void *peb)
     thread_context_case();
     unwind_case();
     directory_ex_case();
+    process_table_case();
     last_known_good_case();
     process_list_case();
     io_counters_case();
@@ -3815,7 +3862,7 @@ void NtProcessStartup(void *peb)
     module_count_case();
     module_failure_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 66);
+    eq("PASS", "cases", completed, 67);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
