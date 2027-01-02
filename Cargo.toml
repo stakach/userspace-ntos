@@ -106,6 +106,7 @@ members = [
     "crates/nt-thread-start",
     "crates/nt-rtl-work-item",
     "crates/nt-rtl-timer-wait",
+    "crates/nt-slot-table",
     "crates/nt-user-callback",
     "crates/nt-component-suspension",
     "crates/nt-provider-wait",
@@ -199,6 +200,7 @@ nt-driver-test-fixtures = { path = "crates/nt-driver-test-fixtures" }
 nt-time = { path = "crates/nt-time" }
 nt-delay-execution = { path = "crates/nt-delay-execution" }
 nt-thread-start = { path = "crates/nt-thread-start" }
+nt-slot-table = { path = "crates/nt-slot-table" }
 nt-rtl-work-item = { path = "crates/nt-rtl-work-item" }
 nt-user-callback = { path = "crates/nt-user-callback" }
 nt-component-suspension = { path = "crates/nt-component-suspension" }
