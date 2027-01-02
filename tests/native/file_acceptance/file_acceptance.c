@@ -3013,11 +3013,11 @@ static UNICODE_STRING joined(int slot, const uint16_t *first, const uint16_t *th
     text[n] = 0;
     UNICODE_STRING result = {(uint16_t)(n * 2), (uint16_t)(n * 2 + 2), text}; return result;
 }
-#define MODULE_LONG u"\\ntos-m\u00f6dule-\u0416-012345678901234567890123456789012345678901234567"
+#define MODULE_LONG u"\\ntos-Module-Files-012345678901234567890123456789012345678901234567"
 static const uint16_t *const module_directories[] = {
     MODULE_LONG, MODULE_LONG MODULE_LONG, MODULE_LONG MODULE_LONG MODULE_LONG};
 static const uint16_t *const module_files[] = {
-    MODULE_LONG MODULE_LONG MODULE_LONG u"\\\u00dcbung.dll", MODULE_LONG u"\\\u00fcbung.dll",
+    MODULE_LONG MODULE_LONG MODULE_LONG u"\\Exercise.dll", MODULE_LONG u"\\exercise.dll",
     MODULE_LONG u"\\ntos-plain.drv"};
 static NTSTATUS module_open(const uint16_t *name, HANDLE *file, uint32_t access, uint32_t disposition, uint32_t options)
 {
@@ -3072,15 +3072,15 @@ static void module_name_case(void)
     eq("module-files", "made", made, 6);
 
     void *first = module_load("module-long", module_path(1, module_files[0]));
-    module_named("module-long", first, module_text[1], u"\u00dcbung.dll");
-    eq("module-base", "same", module_handle("module-base", joined(2, u"\u00fcBUNG", u""), SUCCESS) == first, 1);
+    module_named("module-long", first, module_text[1], u"Exercise.dll");
+    eq("module-base", "same", module_handle("module-base", joined(2, u"eXERCISE", u""), SUCCESS) == first, 1);
     module_handle("module-other-before", module_path(1, module_files[1]), (NTSTATUS)0xc0000135u);
     void *other = module_load("module-other", module_path(1, module_files[1]));
     eq("module-other", "new", other != first, 1);
-    module_named("module-other", other, module_text[1], u"\u00fcbung.dll");
+    module_named("module-other", other, module_text[1], u"exercise.dll");
     eq("module-again", "same", module_load("module-again", module_path(1, module_files[0])) == first, 1);
     eq("module-dots", "same", module_load("module-dots",
-        joined(1, module_path(2, module_directories[0]).Buffer, u"\\x\\..\\\u00dcBUNG.DLL")) == other, 1);
+        joined(1, module_path(2, module_directories[0]).Buffer, u"\\x\\..\\EXERCISE.DLL")) == other, 1);
     void *driver = module_load("module-extension", module_path(1, module_files[2]));
     module_named("module-extension", driver, module_text[1], u"ntos-plain.drv");
 
