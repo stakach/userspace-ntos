@@ -193,6 +193,7 @@ mod dispatcher_signal;
 mod file_reference_retirement;
 mod hosted_termination;
 mod hosted_thread_dependents;
+mod component_call_rundown;
 mod parked_reply;
 mod root_reply_park;
 mod root_stack_room;
@@ -19523,6 +19524,10 @@ unsafe fn terminate_hosted_thread_mechanism(
             return false;
         }
     };
+    if component_call_rundown::hold(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"win32k-call", tcb);
+        return false;
+    }
     // A Parked CALLS timer is cancelled exactly; a Due, Claimed or Prepared one refuses until
     // its owner settles it and retries this termination (reconcile_timer_caller_termination).
     if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
@@ -19698,6 +19703,7 @@ unsafe fn terminate_hosted_process_mechanisms(
     // A refusal leaves all semantic rows intact for the next teardown attempt.
     let thread_count = handler.pm.process(pid)
         .map_or(0, |process| process.threads.len());
+    let mut held = false;
     for index in 0..thread_count {
         let Some(tid) = handler.pm.process(pid)
             .and_then(|process| process.threads.get(index))
@@ -19712,6 +19718,10 @@ unsafe fn terminate_hosted_process_mechanisms(
         let Some(tcb) = handler.hosted_thread_tcb(tid).filter(|tcb| *tcb > 1) else {
             continue;
         };
+        if component_call_rundown::hold(handler, tid) {
+            held = true;
+            continue;
+        }
         if spawn_hosts::shared_ingress::owner::runtime::cancel_parked_processor_for_thread(tcb).is_err()
             || spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid)
             || spawn_hosts::shared_ingress::owner::runtime::cancel_parked_timer_for_thread(tcb).is_err()
@@ -19725,6 +19735,9 @@ unsafe fn terminate_hosted_process_mechanisms(
             return 0;
         }
         handler.registry_notify_thread_exited(tid);
+    }
+    if held {
+        return 0;
     }
     if spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_process(
         process_index as usize, preserve_tid,

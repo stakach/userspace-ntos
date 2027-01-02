@@ -237,6 +237,7 @@ fn arm_root_receive(_: &ExecNtHandler, _: ReceiveArm) -> bool {
 }
 fn delay_timer_interrupt(_: &mut ExecNtHandler) { unreachable!() }
 fn request_committed_report_poll_at_ordinary_receive() {}
+mod component_call_rundown { pub unsafe fn redrive_before_receive(_: &mut crate::ExecNtHandler) -> bool { false } }
 mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
 mod process_image_snapshot_work { pub unsafe fn refresh_published_read_wake() {} }
 mod native_image_pagein_work { pub unsafe fn refresh_published_read_wake() {} }

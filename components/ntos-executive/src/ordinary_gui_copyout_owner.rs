@@ -252,6 +252,12 @@ pub(crate) unsafe fn pending_dispatch() -> Option<u64> {
     })
 }
 
+/// Whether a row finishes a call of thread `tid`. A stopped row does not.
+pub(crate) unsafe fn has_client_call(tid: u64) -> bool {
+    (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|slot| matches!(slot,
+        Slot::Retained(row) if row.snapshot.client.tid == tid && !row.reply_gate.quarantined()))
+}
+
 pub(crate) unsafe fn lane_dispatch(
     ticket: Ticket,
 ) -> Option<nt_component_suspension::LaneDispatchIdentity> {
