@@ -27,7 +27,7 @@ use mounted_installed_read::ReadCompletions;
 pub(crate) type MountedReadQueue = Rc<RefCell<ReadCompletions>>;
 #[path = "mounted_create_lookup.rs"]
 pub(crate) mod mounted_create_lookup;
-use mounted_create_lookup::{CreateLookupFound, CreateLookupQueue};
+use mounted_create_lookup::{CreateLookupFound, CreateLookupQueue, ResolvedCreate};
 #[path = "mounted_directory_lookup.rs"]
 pub(crate) mod mounted_directory_lookup;
 use mounted_directory_lookup::DirectoryLookupQueue;
@@ -39,6 +39,7 @@ static CREATE_BUSY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[path = "mounted_rename.rs"]
 mod mounted_rename;
+pub(crate) use mounted_rename::CapturedRename;
 use mounted_rename::{RenameTarget, TargetDirectory};
 #[path = "mounted_set_information.rs"]
 mod mounted_set_information;
@@ -51,8 +52,8 @@ use mounted_paging_file::PagingFiles;
 mod mounted_basic_set;
 use mounted_basic_set::MountedBasicSet;
 
+/// The terminal result of a request that waited for an installed path walk.
 struct CompletedCreate {
-    owner: CapturedCreate,
     completion: DriverCompletion,
     published: bool,
 }
@@ -67,7 +68,23 @@ pub(crate) struct CapturedCreate {
     target_directory: bool,
 }
 
-pub(crate) type MountedCreateQueue = Rc<RefCell<CreateLookupQueue<CapturedCreate>>>;
+/// A request that needs the installed entry of a name before it can be decided.
+pub(crate) enum LookupOwner {
+    Create(CapturedCreate),
+    Rename(CapturedRename),
+}
+
+impl LookupOwner {
+    /// The volume-relative name the walk looks up.
+    fn relative(&self) -> &[u8] {
+        match self {
+            Self::Create(create) => &create.relative,
+            Self::Rename(rename) => &rename.relative,
+        }
+    }
+}
+
+pub(crate) type MountedCreateQueue = Rc<RefCell<CreateLookupQueue<LookupOwner>>>;
 
 #[derive(Clone, Copy)]
 struct OverlayCreateSpec {
@@ -401,6 +418,7 @@ impl MountedVolumeBackend {
             let owner = CapturedCreate { irp: irp.irp_id, file: file_id,
                 name: owned_name, relative: owned_relative, parameters: *parameters,
                 target_directory };
+            let owner = LookupOwner::Create(owner);
             if volume_owned && route_kind == nt_fs::BlockSourceKind::Boot {
                 self.pending_creates.borrow_mut().capture_deferred_boot(
                     irp.irp_id.raw(), physical_mount.value(), owner)
@@ -604,68 +622,107 @@ impl MountedVolumeBackend {
         }
     }
 
-    /// This is called only by the outer I/O service turn, never from completion polling.
-    fn service_resolved_create(&mut self) -> usize {
-        let Some(mut resolved) = self.pending_creates.borrow_mut().take_resolved() else { return 0; };
-        let deferred_boot = matches!(resolved.result, Ok(CreateLookupFound::DeferredBoot));
-        if deferred_boot {
-            if crate::writable_fs::volume_owner::owns_volume() {
-                self.pending_creates.borrow_mut().restore_resolved(resolved)
-                    .expect("volume-owned CREATE retains its exact pending owner");
-                return 0;
+    /// A request that was captured while the journal owned the boot-route volume: once the
+    /// journal returned it, either the inline boot read answers it now, or its walk starts on the
+    /// native route. `Err` is the progress made when the request went back to the queue.
+    fn settle_deferred_boot(
+        &mut self,
+        mut resolved: ResolvedCreate<LookupOwner>,
+    ) -> Result<ResolvedCreate<LookupOwner>, usize> {
+        if !matches!(resolved.result, Ok(CreateLookupFound::DeferredBoot)) {
+            return Ok(resolved);
+        }
+        if crate::writable_fs::volume_owner::owns_volume() {
+            self.restore_lookup(resolved);
+            return Err(0);
+        }
+        let route = unsafe { crate::fs_loader::exec_fs_mount_identity() }
+            .filter(|mount| mount.value() == resolved.mount)
+            .and_then(crate::fs_loader::exec_block_route_kind);
+        match route {
+            // An unavailable mount retains its exact pending request.
+            None => {
+                self.restore_lookup(resolved);
+                return Err(0);
             }
-            let route = unsafe { crate::fs_loader::exec_fs_mount_identity() }
-                .filter(|mount| mount.value() == resolved.mount)
-                .and_then(crate::fs_loader::exec_block_route_kind);
-            let Some(route) = route else {
-                self.pending_creates.borrow_mut().restore_resolved(resolved)
-                    .expect("unavailable mount retains its exact pending CREATE");
-                return 0;
-            };
-            if route != nt_fs::BlockSourceKind::Boot {
-                if resolved.payload.relative.is_empty() {
-                    resolved.result = Ok(CreateLookupFound::Root);
-                    self.pending_creates.borrow_mut().restore_resolved(resolved)
-                        .expect("pending root CREATE retains its owner across route change");
-                } else {
-                    let lookup = match self.create_lookup(&resolved.payload.relative) {
-                        Ok(lookup) => lookup,
-                        Err(_) => {
-                            resolved.result = Err(nt_fs::FatPathError::NoCapacity.into());
-                            self.pending_creates.borrow_mut().restore_resolved(resolved)
-                                .expect("failed lookup admission retains terminal CREATE");
-                            return 1;
-                        }
-                    };
-                    let irp = resolved.irp;
-                    let mount = resolved.mount;
-                    self.pending_creates.borrow_mut().restore_resolved(resolved)
-                        .expect("pending CREATE retains its owner across route change");
-                    self.pending_creates.borrow_mut().activate_deferred_boot(irp, mount, lookup)
-                        .expect("restored deferred CREATE can activate only its exact lookup");
-                    crate::service_sec_image::request_mounted_native_timer_rearm();
-                }
-                return 1;
+            Some(nt_fs::BlockSourceKind::Boot) => return Ok(resolved),
+            Some(_) => {}
+        }
+        if resolved.payload.relative().is_empty() {
+            resolved.result = Ok(CreateLookupFound::Root);
+            self.restore_lookup(resolved);
+            return Err(1);
+        }
+        match self.create_lookup(resolved.payload.relative()) {
+            Err(_) => {
+                resolved.result = Err(nt_fs::FatPathError::NoCapacity.into());
+                self.restore_lookup(resolved);
+            }
+            Ok(lookup) => {
+                let (irp, mount) = (resolved.irp, resolved.mount);
+                self.restore_lookup(resolved);
+                self.pending_creates.borrow_mut().activate_deferred_boot(irp, mount, lookup)
+                    .expect("restored deferred request can activate only its exact lookup");
+                crate::service_sec_image::request_mounted_native_timer_rearm();
             }
         }
+        Err(1)
+    }
+
+    /// Put a resolved request back. Its owner, identity and walk are unchanged.
+    fn restore_lookup(&self, resolved: ResolvedCreate<LookupOwner>) {
+        self.pending_creates.borrow_mut().restore_resolved(resolved)
+            .expect("a removed queue entry retains its allocation");
+    }
+
+    fn restore_create(&self, resolved: ResolvedCreate<CapturedCreate>) {
+        self.restore_lookup(resolved.map(LookupOwner::Create));
+    }
+
+    /// The installed entry a resolved walk found, or what the boot route reads inline.
+    fn resolved_installed(
+        &self,
+        result: Result<CreateLookupFound, nt_fs::MountedSectorError>,
+        relative: &[u8],
+    ) -> Result<Option<FatOpenMetadata>, NtStatus> {
+        Ok(match result.map_err(|error| error.status())? {
+            CreateLookupFound::Path(record) => record.map(FatOpenMetadata::from_record),
+            CreateLookupFound::DeferredBoot if !relative.is_empty() => unsafe {
+                fat_open_path_metadata_from(&self.fs, self.fs.root_cl, relative)
+            },
+            CreateLookupFound::Root | CreateLookupFound::DeferredBoot => {
+                Some(crate::fs_loader::fat_root_metadata(&self.fs))
+            }
+        })
+    }
+
+    /// This is called only by the outer I/O service turn, never from completion polling.
+    fn service_resolved_lookup(&mut self) -> usize {
+        let Some(resolved) = self.pending_creates.borrow_mut().take_resolved() else { return 0; };
+        let resolved = match self.settle_deferred_boot(resolved) {
+            Ok(resolved) => resolved,
+            Err(progress) => return progress,
+        };
         if self.create_completions.try_reserve(1).is_err() {
-            self.pending_creates.borrow_mut().restore_resolved(resolved)
-                .expect("a removed queue entry retains its allocation");
+            self.restore_lookup(resolved);
             return 0;
         }
-        let installed = match resolved.result {
-            Ok(CreateLookupFound::Path(record)) => record.map(FatOpenMetadata::from_record),
-            Ok(CreateLookupFound::Root) => Some(crate::fs_loader::fat_root_metadata(&self.fs)),
-            Ok(CreateLookupFound::DeferredBoot) => {
-                if resolved.payload.relative.is_empty() {
-                    Some(crate::fs_loader::fat_root_metadata(&self.fs))
-                } else {
-                    unsafe { fat_open_path_metadata_from(&self.fs, self.fs.root_cl,
-                        &resolved.payload.relative) }
-                }
-            },
+        match resolved.payload {
+            LookupOwner::Create(_) => self.service_resolved_create(resolved.map(|owner| match owner {
+                LookupOwner::Create(create) => create,
+                LookupOwner::Rename(_) => unreachable!("matched a CREATE"),
+            })),
+            LookupOwner::Rename(_) => self.service_resolved_rename(resolved),
+        }
+    }
+
+    /// A CREATE whose installed entry is known. The caller reserved its completion slot.
+    fn service_resolved_create(&mut self, resolved: ResolvedCreate<CapturedCreate>) -> usize {
+        let deferred_boot = matches!(resolved.result, Ok(CreateLookupFound::DeferredBoot));
+        let installed = match self.resolved_installed(resolved.result, &resolved.payload.relative) {
+            Ok(installed) => installed,
             Err(error) => {
-                self.complete_create(resolved.payload, error.status(), 0, None);
+                self.complete_create(resolved.payload, error, 0, None);
                 return 1;
             }
         };
@@ -707,8 +764,7 @@ impl MountedVolumeBackend {
                         }
                         Ok(None) => {},
                         Err(raw) if status(raw) == RESIDENT_BUSY => {
-                            self.pending_creates.borrow_mut().restore_resolved(resolved)
-                                .expect("busy parent lookup retains exact CREATE");
+                            self.restore_create(resolved);
                             return 0;
                         }
                         Err(raw) => {
@@ -774,8 +830,7 @@ impl MountedVolumeBackend {
                 crate::print_u64(crate::writable_fs::volume_owner::owns_volume() as u64);
                 crate::print_str(b"\n");
             }
-            self.pending_creates.borrow_mut().restore_resolved(resolved)
-                .expect("a removed queue entry retains its allocation");
+            self.restore_create(resolved);
             return 0;
         }
         let (status, information, file_context) = match outcome {
@@ -804,7 +859,7 @@ impl MountedVolumeBackend {
             owner.target_directory, status, information);
         self.create_completions.push(CompletedCreate {
             completion: DriverCompletion { irp_id: owner.irp, status, information, file_context },
-            owner, published: false,
+            published: false,
         });
     }
 
@@ -1906,7 +1961,7 @@ impl DriverDispatchBackend for MountedVolumeBackend {
     }
 
     fn service_pending(&mut self) -> usize {
-        let mut progress = self.service_resolved_create();
+        let mut progress = self.service_resolved_lookup();
         progress += self.service_prepared_overlay();
         progress += self.service_resolved_directory();
         progress += self.service_basic();
@@ -1982,7 +2037,7 @@ impl DriverDispatchBackend for MountedVolumeBackend {
     }
 
     fn acknowledge_completion(&mut self, irp_id: IrpId) -> Result<(), NtStatus> {
-        if let Some(index) = self.create_completions.iter().position(|item| item.owner.irp == irp_id) {
+        if let Some(index) = self.create_completions.iter().position(|item| item.completion.irp_id == irp_id) {
             self.create_completions.swap_remove(index);
             return Ok(());
         }

@@ -1843,6 +1843,40 @@ static void unicode_file_name_case(void)
     ++completed;
 }
 
+/* Rename `file` by a bare name: no RootDirectory, and no path in the name. */
+static NTSTATUS rename_in_place(HANDLE file, const uint16_t *name, int replace)
+{
+    _Alignas(8) unsigned char record[128]; IO_STATUS_BLOCK iosb; uint32_t units = units_in(name);
+    fill(record, sizeof(record), 0); record[0] = (unsigned char)replace; record[16] = (unsigned char)(units * 2);
+    for (uint32_t unit = 0; unit != units; ++unit) {
+        record[20 + unit * 2] = (unsigned char)name[unit];
+        record[21 + unit * 2] = (unsigned char)(name[unit] >> 8);
+    }
+    return NtSetInformationFile(file, &iosb, record, 20 + units * 2, 10);
+}
+static void simple_rename_case(void)
+{
+    HANDLE directory = 0, file = 0, other = 0;
+    status("rename-folder", open_wide(0, u"\\SystemRoot\\System32", &directory, 1, DIRECTORY, 0), SUCCESS);
+    status("rename-file", open_wide(directory, u"ntos-rename-a.tmp", &file, 5, NON_DIRECTORY, 0), SUCCESS);
+    status("rename-bare", rename_in_place(file, u"Ntos-Rename-B.tmp", 0), SUCCESS);
+    listed_as("rename-listed", directory, u"ntos-rename-?.tmp", u"Ntos-Rename-B.tmp");
+    status("rename-old-name", open_wide(directory, u"ntos-rename-a.tmp", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
+    status("rename-taken", open_wide(directory, u"ntos-rename-c.tmp", &other, 5, NON_DIRECTORY, 0), SUCCESS);
+    (void)NtClose(other);
+    status("rename-collision", rename_in_place(file, u"NTOS-rename-C.tmp", 0), (NTSTATUS)0xc0000035u);
+    status("rename-replace", rename_in_place(file, u"NTOS-rename-C.tmp", 1), SUCCESS);
+    listed_as("rename-replaced", directory, u"ntos-rename-?.tmp", u"NTOS-rename-C.tmp");
+    /* This file is in the installed image, which nobody has written to. */
+    status("rename-installed", rename_in_place(file, u"KBDBU.dll", 0), (NTSTATUS)0xc0000035u);
+    status("rename-path", rename_in_place(file, u"drivers\\ntos.tmp", 0), (NTSTATUS)0xc0000033u);
+    status("rename-delete", set_delete(file), SUCCESS);
+    (void)NtClose(file);
+    status("rename-deleted", open_wide(directory, u"ntos-rename-c.tmp", &other, 1, NON_DIRECTORY, 0), (NTSTATUS)0xc0000034u);
+    (void)NtClose(directory);
+    ++completed;
+}
+
 /* A control set `Select` names. */
 static NTSTATUS selected_set(const char *name, uint32_t *number)
 {
@@ -3608,6 +3642,7 @@ void NtProcessStartup(void *peb)
     unwind_case();
     directory_ex_case();
     unicode_file_name_case();
+    simple_rename_case();
     process_table_case();
     last_known_good_case();
     process_list_case();
@@ -3626,7 +3661,7 @@ void NtProcessStartup(void *peb)
     x86_debug_case();
     timer_wait_case();
     module_name_case();
-    eq("PASS", "cases", completed, 65);
+    eq("PASS", "cases", completed, 66);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
