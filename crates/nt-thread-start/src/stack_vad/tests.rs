@@ -1,7 +1,8 @@
+use nt_address_space::shared_list::{GlobalMemory, LimitedMemory};
 use super::*;
 use nt_address_space::{MEM_DECOMMIT, MEM_RELEASE, PAGE_READONLY};
 
-type Map = VmRegionMap<24>;
+type Map = VmRegionMap;
 const BASE: u64 = 0x10_0000;
 const TOP: u64 = BASE + 16 * PAGE_SIZE;
 const OTHER: u64 = 0x20_0000;
@@ -17,10 +18,10 @@ fn empty() -> Map {
 #[test]
 fn plan_size_does_not_embed_vad_tables() {
     assert_eq!(
-        core::mem::size_of::<StackVadPlan<'static, 1>>(),
-        core::mem::size_of::<StackVadPlan<'static, 4096>>()
+        core::mem::size_of::<StackVadPlan<'static, LimitedMemory<1>>>(),
+        core::mem::size_of::<StackVadPlan<'static, GlobalMemory>>()
     );
-    assert!(core::mem::size_of::<StackVadPlan<'static, 4096>>() <= 128);
+    assert!(core::mem::size_of::<StackVadPlan<'static, GlobalMemory>>() <= 128);
 }
 
 fn geometry(guard_page: u64) -> StackGeometry {
@@ -35,7 +36,7 @@ fn geometry(guard_page: u64) -> StackGeometry {
 fn initialized(geometry: StackGeometry, protection: u32) -> Map {
     let before = empty();
     let mut scratch = empty();
-    let mut current = before;
+    let mut current = before.clone();
     prepare_initial_into(&before, &mut scratch, geometry, protection, u64::MAX)
         .unwrap()
         .apply_exact(&mut current)
@@ -54,7 +55,7 @@ fn initial_reservation_suffix_and_guard_have_exact_charge() {
             PAGE_READONLY,
         )
         .unwrap();
-    let original = before;
+    let original = before.clone();
     let mut scratch = empty();
     let shape = geometry(11);
     let plan =
@@ -77,7 +78,7 @@ fn initial_reservation_suffix_and_guard_have_exact_charge() {
     );
     assert_eq!(plan.candidate().protection_at(OTHER), Some(PAGE_READONLY));
     assert!(before == original);
-    let mut current = before;
+    let mut current = before.clone();
     plan.apply_exact(&mut current).unwrap();
     assert_eq!(current.committed_bytes(), 6 * PAGE_SIZE);
 }
@@ -159,7 +160,7 @@ fn initial_collision_and_commit_limit_do_not_authorize_candidate() {
     before
         .allocate(Some(BASE), PAGE_SIZE, MEM_RESERVE, PAGE_READWRITE)
         .unwrap();
-    let original = before;
+    let original = before.clone();
     let mut scratch = empty();
     assert!(matches!(
         prepare_initial_into(
@@ -200,7 +201,7 @@ fn guard_growth_consumes_exact_guard_preserves_other_pages_and_charges_one_page(
             PAGE_READONLY,
         )
         .unwrap();
-    let original = before;
+    let original = before.clone();
     let mut scratch = empty();
     let plan = prepare_guard_growth_into(&before, &mut scratch, shape, guard + 123, RW, PAGE_SIZE)
         .unwrap();
@@ -222,7 +223,7 @@ fn guard_growth_consumes_exact_guard_preserves_other_pages_and_charges_one_page(
     );
     assert_eq!(plan.candidate().protection_at(OTHER), Some(PAGE_READONLY));
     assert!(before == original);
-    let mut current = before;
+    let mut current = before.clone();
     plan.apply_exact(&mut current).unwrap();
     assert_eq!(
         current.committed_bytes(),
@@ -241,15 +242,15 @@ fn csrss_loader_growth_publishes_writable_consumed_guards_and_preserves_next_gua
         stack_limit: 0x3011_f000,
         guard_base: Some(0x3011_e000),
     };
-    let mut current = VmRegionMap::<24>::new(PAGE_SIZE, 0x4000_0000);
-    let mut candidate = current;
-    let before = current;
+    let mut current = <VmRegionMap>::new(PAGE_SIZE, 0x4000_0000);
+    let mut candidate = current.clone();
+    let before = current.clone();
     prepare_initial_into(&before, &mut candidate, shape, PAGE_READWRITE, u64::MAX)
         .unwrap().apply_exact(&mut current).unwrap();
 
     for old_guard in [0x3011_e000, 0x3011_d000, 0x3011_c000] {
         assert_eq!(shape.guard_base, Some(old_guard));
-        let before = current;
+        let before = current.clone();
         let committed_before = before.committed_bytes();
         let plan = prepare_guard_growth_into(
             &before, &mut candidate, shape, old_guard + 0xa8, RW, PAGE_SIZE,
@@ -355,7 +356,7 @@ fn last_growth_then_emergency_page_is_terminal_and_bottom_stays_reserved() {
     .unwrap();
     assert_eq!(plan.changes().outcome, StackVadOutcome::Grown);
     let next = plan.changes().geometry;
-    let mut current = before;
+    let mut current = before.clone();
     plan.apply_exact(&mut current).unwrap();
     let before = current;
     let plan = prepare_guard_growth_into(
@@ -429,7 +430,7 @@ fn repeated_fault_wrong_page_and_consumed_guard_are_rejected() {
         PAGE_SIZE,
     )
     .unwrap();
-    let mut current = before;
+    let mut current = before.clone();
     plan.apply_exact(&mut current).unwrap();
     assert!(matches!(
         prepare_guard_growth_into(
@@ -449,7 +450,7 @@ fn changed_allocation_holes_and_extra_commit_are_not_stack_growth() {
     let shape = geometry(11);
     let original = initialized(shape, PAGE_READWRITE);
     for change in 0..3 {
-        let mut before = original;
+        let mut before = original.clone();
         match change {
             0 => {
                 before
@@ -508,7 +509,7 @@ fn insufficient_growth_commitment_consumes_guard_with_exact_overflow_limit() {
     for guard_page in [2, 11] {
         let shape = geometry(guard_page);
         let before = initialized(shape, PAGE_READWRITE);
-        let original = before;
+        let original = before.clone();
         let mut scratch = empty();
         let plan = prepare_guard_growth_into(
             &before,
@@ -551,7 +552,7 @@ fn insufficient_growth_commitment_consumes_guard_with_exact_overflow_limit() {
             before.protection_at(shape.guard_base.unwrap()),
             Some(PAGE_READWRITE | PAGE_GUARD)
         );
-        let mut current = before;
+        let mut current = before.clone();
         plan.apply_exact(&mut current).unwrap();
         assert_eq!(
             current.protection_at(shape.guard_base.unwrap()),
@@ -586,7 +587,7 @@ fn exact_apply_rejects_unrelated_vad_or_protection_changes() {
             PAGE_SIZE,
         )
         .unwrap();
-        let mut current = before;
+        let mut current = before.clone();
         if change == 0 {
             current
                 .allocate(Some(OTHER), PAGE_SIZE, MEM_RESERVE, PAGE_READWRITE)
@@ -596,7 +597,7 @@ fn exact_apply_rejects_unrelated_vad_or_protection_changes() {
                 .protect(TOP - PAGE_SIZE, PAGE_SIZE, PAGE_READONLY)
                 .unwrap();
         }
-        let changed = current;
+        let changed = current.clone();
         assert_eq!(plan.apply_exact(&mut current), Err(StackVadError::StaleMap));
         assert!(current == changed);
     }
@@ -604,8 +605,8 @@ fn exact_apply_rejects_unrelated_vad_or_protection_changes() {
 
 #[test]
 fn insufficient_vad_capacity_cannot_publish_partial_initial_reservation() {
-    let before = VmRegionMap::<1>::new(PAGE_SIZE, 0x100_0000);
-    let mut scratch = before;
+    let before = VmRegionMap::<LimitedMemory<1>>::new(PAGE_SIZE, 0x100_0000);
+    let mut scratch = before.clone();
     assert!(matches!(
         prepare_initial_into(
             &before,
@@ -641,7 +642,7 @@ fn existing_stack_derives_actual_guard_and_preserves_all_metadata() {
             PAGE_READONLY,
         )
         .unwrap();
-        let original = map;
+        let original = map.clone();
         let commitment = map.committed_bytes();
         assert_eq!(
             validate_existing(&map, initial_teb(shape), TOP - 1),
@@ -729,7 +730,7 @@ fn existing_released_stack_accepts_three_guard_pages_below_initial_limit() {
         stack_base: TOP,
         stack_limit: TOP - PAGE_SIZE,
     };
-    let original = map;
+    let original = map.clone();
     assert!(validate_existing(&map, teb, TOP - 8).is_ok());
     assert!(map == original);
 }
@@ -764,7 +765,7 @@ fn released_precommitted_guards_grow_without_recharging_then_commit() {
     let committed = current.committed_bytes();
     for expected_charge in [0, 0, PAGE_SIZE] {
         let fault = shape.guard_base.unwrap();
-        let before = current;
+        let before = current.clone();
         let mut scratch = empty();
         let plan = prepare_guard_growth_into(&before, &mut scratch, shape, fault + 8, RW, PAGE_SIZE)
             .unwrap();
@@ -881,7 +882,7 @@ fn existing_stack_requires_writable_non_guard_rsp_page() {
     ] {
         let mut map = initialized(shape, PAGE_READWRITE);
         map.protect(TOP - PAGE_SIZE, PAGE_SIZE, protection).unwrap();
-        let original = map;
+        let original = map.clone();
         for rsp in [TOP - 8, TOP] {
             assert_eq!(
                 validate_existing(&map, initial_teb(shape), rsp),

@@ -36,6 +36,7 @@ pub fn untouched_image_page_protection(base: u64, page: &VmBasicInformation) -> 
 
 #[cfg(test)]
 mod tests {
+    use crate::shared_list::LimitedMemory;
     use super::*;
     use crate::{
         VmCommittedRange, VmCommittedRangeTable, MEM_MAPPED, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
@@ -57,7 +58,7 @@ mod tests {
         );
     }
 
-    fn table(protect: u32, type_: u32) -> VmCommittedRangeTable<4> {
+    fn table(protect: u32, type_: u32) -> VmCommittedRangeTable<LimitedMemory<4>> {
         let mut table = VmCommittedRangeTable::new();
         table
             .register(VmCommittedRange {

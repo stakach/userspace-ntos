@@ -5,6 +5,7 @@
 //! work and publish the resulting TEB fields in one externally serialized transaction. A plan
 //! is not a durable rollback owner; discard it if that transaction cannot finish.
 
+use nt_address_space::shared_list::TableMemory;
 use nt_address_space::{
     VmExtentState, VmRegionMap, ALLOCATION_GRANULARITY, MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE,
     PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, PAGE_SIZE,
@@ -91,28 +92,28 @@ pub struct StackVadChanges {
 ///
 /// This only authenticates the VAD contents, not a process identity, physical mappings, charges,
 /// or an ABA change outside the externally serialized transaction.
-pub struct StackVadPlan<'a, const N: usize> {
-    before: &'a VmRegionMap<N>,
-    candidate: &'a VmRegionMap<N>,
+pub struct StackVadPlan<'a, M: TableMemory> {
+    before: &'a VmRegionMap<M>,
+    candidate: &'a VmRegionMap<M>,
     changes: StackVadChanges,
 }
 
-impl<const N: usize> StackVadPlan<'_, N> {
+impl<M: TableMemory> StackVadPlan<'_, M> {
     pub fn changes(&self) -> StackVadChanges {
         self.changes
     }
 
-    pub fn candidate(&self) -> &VmRegionMap<N> {
+    pub fn candidate(&self) -> &VmRegionMap<M> {
         self.candidate
     }
 
     /// Publish only this validated candidate, after the caller's physical/accounting preflight.
     /// On rejection the live table is unchanged; there are no owned resources in this plan.
-    pub fn apply_exact(self, current: &mut VmRegionMap<N>) -> Result<(), StackVadError> {
+    pub fn apply_exact(self, current: &mut VmRegionMap<M>) -> Result<(), StackVadError> {
         if *current != *self.before {
             return Err(StackVadError::StaleMap);
         }
-        *current = *self.candidate;
+        *current = self.candidate.clone();
         Ok(())
     }
 }
@@ -128,13 +129,13 @@ fn check_protection(protection: u32) -> Result<(), StackVadError> {
 /// Reserve the entire supplied stack and commit its suffix (including the optional guard).
 /// The available commitment is an input preflight, not a reservation of accounting authority.
 /// On error only scratch storage may have changed, and no plan authorizes its publication.
-pub fn prepare_initial_into<'a, const N: usize>(
-    before: &'a VmRegionMap<N>,
-    candidate: &'a mut VmRegionMap<N>,
+pub fn prepare_initial_into<'a, M: TableMemory>(
+    before: &'a VmRegionMap<M>,
+    candidate: &'a mut VmRegionMap<M>,
     geometry: StackGeometry,
     protection: u32,
     available_commit: u64,
-) -> Result<StackVadPlan<'a, N>, StackVadError> {
+) -> Result<StackVadPlan<'a, M>, StackVadError> {
     geometry.validate()?;
     check_protection(protection)?;
     let commit_base = geometry.committed_base();
@@ -142,7 +143,7 @@ pub fn prepare_initial_into<'a, const N: usize>(
     if commit_bytes > available_commit {
         return Err(StackVadError::CommitLimit);
     }
-    *candidate = *before;
+    *candidate = before.clone();
     let reservation = candidate
         .allocate(
             Some(geometry.allocation_base),
@@ -182,8 +183,8 @@ pub fn prepare_initial_into<'a, const N: usize>(
 // A newly created user stack can have several committed guard pages below the INITIAL_TEB
 // StackLimit. Validate the whole committed prefix for both admission and later guard growth.
 // Protection overrides on usable pages are preserved; only the faulted guard is consumed.
-fn check_existing_allocation<const N: usize>(
-    map: &VmRegionMap<N>,
+fn check_existing_allocation<M: TableMemory>(
+    map: &VmRegionMap<M>,
     geometry: StackGeometry,
 ) -> Result<(), StackVadError> {
     let mut address = geometry.allocation_base;
@@ -245,8 +246,8 @@ fn check_existing_allocation<const N: usize>(
 /// guard is reported in the returned geometry. Initial RSP may equal StackBase before the first push, provided the top byte is
 /// writable. Other committed-page protections are preserved. This validates the supplied map;
 /// the caller still owns process identity, physical mapping and concurrent-mutation checks.
-pub fn validate_existing<const N: usize>(
-    map: &VmRegionMap<N>,
+pub fn validate_existing<M: TableMemory>(
+    map: &VmRegionMap<M>,
     initial_teb: crate::InitialTeb64,
     rsp: u64,
 ) -> Result<StackGeometry, StackVadError> {
@@ -287,14 +288,14 @@ pub fn validate_existing<const N: usize>(
 /// Known insufficient commitment likewise produces a zero-new-charge overflow plan that
 /// consumes the old guard. Initial reservation, in contrast, rejects insufficient commitment.
 /// Which of a WOW64 thread's two stacks the fault is on is the caller's to find out.
-pub fn prepare_guard_growth_into<'a, const N: usize>(
-    before: &'a VmRegionMap<N>,
-    candidate: &'a mut VmRegionMap<N>,
+pub fn prepare_guard_growth_into<'a, M: TableMemory>(
+    before: &'a VmRegionMap<M>,
+    candidate: &'a mut VmRegionMap<M>,
     geometry: StackGeometry,
     fault_address: u64,
     policy: StackGrowthPolicy,
     available_commit: u64,
-) -> Result<StackVadPlan<'a, N>, StackVadError> {
+) -> Result<StackVadPlan<'a, M>, StackVadError> {
     geometry.validate()?;
     check_protection(policy.protection)?;
     let guard = geometry.guard_base.ok_or(StackVadError::NotStackGuard)?;
@@ -340,7 +341,7 @@ pub fn prepare_guard_growth_into<'a, const N: usize>(
         newly_committed = None;
         commit_bytes = 0;
     }
-    *candidate = *before;
+    *candidate = before.clone();
     candidate
         .protect(guard, PAGE_SIZE, policy.protection)
         .map_err(StackVadError::Vm)?;

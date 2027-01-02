@@ -3,12 +3,13 @@ const MEMORY_PROCESS: nt_memory_manager::MemoryLifetime =
         pid: 1,
         generation: nt_memory_manager::ProcessGeneration::Hosted(1),
     });
+use crate::shared_list::LimitedMemory;
 use super::*;
 use nt_memory_manager::{
     private_backing_pages, ClientFrameRegistry, PagefilePage, PagefileStore, ProcessCommitLedger,
 };
 
-fn table(protect: u32, type_: u32) -> VmCommittedRangeTable<8> {
+fn table(protect: u32, type_: u32) -> VmCommittedRangeTable {
     let mut table = VmCommittedRangeTable::new();
     table
         .register(VmCommittedRange {
@@ -115,7 +116,7 @@ fn admission_consumes_existing_reservation_or_requires_one_new_charge() {
 }
 
 fn charge(
-    mapping: &VmCommittedRangeTable<8>,
+    mapping: &VmCommittedRangeTable,
     frames: &ClientFrameRegistry,
     pages: &PagefileStore,
 ) -> u64 {
@@ -164,7 +165,7 @@ fn actual_owner_union_survives_pageout_failed_restore_and_unmap() {
         private_backing_pages(1, &frames, &pages),
     );
     frames.take(1, 0x1000).unwrap();
-    mapping.unregister_allocation_base(0x1000);
+    mapping.unregister_allocation_base(0x1000).unwrap();
     assert_eq!(release, PAGE_SIZE);
     assert_eq!(charge(&mapping, &frames, &pages), 0);
 }
@@ -212,13 +213,13 @@ fn reprotection_admission_counts_only_unowned_pages_and_preserves_old_state_on_f
     let mut ledger = ProcessCommitLedger::new();
     ledger.register_with_limit(1, PAGE_SIZE, 0x3000).unwrap();
     let before = mapping.process_commit_bytes_with_private_pages([0x2000]);
-    let mut proposed = mapping;
+    let mut proposed = mapping.clone();
     proposed.protect(0x1000, 0x4000, PAGE_READWRITE).unwrap();
     let after = proposed.process_commit_bytes_with_private_pages([0x2000]);
     assert_eq!(after - before, 0x3000);
     assert!(ledger.prepare_charge(1, after - before).is_err());
     assert_eq!(mapping.query_basic(0x2000).unwrap().protect, PAGE_READONLY);
-    proposed = mapping;
+    proposed = mapping.clone();
     proposed.protect(0x1000, 0x2000, PAGE_READWRITE).unwrap();
     let added = proposed.process_commit_bytes_with_private_pages([0x2000]) - before;
     assert_eq!(added, PAGE_SIZE);
@@ -233,7 +234,7 @@ fn reprotection_admission_counts_only_unowned_pages_and_preserves_old_state_on_f
 
 #[test]
 fn sparse_backing_does_not_require_walking_the_virtual_reservation() {
-    let mut mapping = VmCommittedRangeTable::<1>::new();
+    let mut mapping = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     mapping
         .register(VmCommittedRange::mapped(PAGE_SIZE, 1 << 40, PAGE_READONLY))
         .unwrap();

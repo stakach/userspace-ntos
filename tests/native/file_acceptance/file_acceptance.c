@@ -228,6 +228,7 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define NON_DIRECTORY 0x40u
 #define SYNC_NONALERT 0x20u
 #define DELETE_ON_CLOSE 0x1000u
+#define PAGE_R 2u
 #define PAGE_RW 4u
 #define PAGE_NOACCESS 1u
 #define PAGE_GUARD 0x100u
@@ -3253,8 +3254,58 @@ static void image_kind_case(void)
     ++completed;
 }
 
+/* A process has as many allocations and page protections as its memory allows (#1581). */
+#define REGIONS 2000
+static void *region[REGIONS];
+
+static void region_count_case(void) {
+    uint64_t count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        size_t size = 0x1000;
+        region[i] = 0;
+        if (NtAllocateVirtualMemory(CURRENT_PROCESS, &region[i], 0, &size, 0x3000, PAGE_RW) != SUCCESS) break;
+        *(volatile uint32_t *)region[i] = i + 1;
+        ++count;
+    }
+    eq("many-regions", "made", count, REGIONS);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) count += *(volatile uint32_t *)region[i] == i + 1;
+    eq("many-regions", "kept", count, REGIONS);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        size_t size = 0;
+        count += NtFreeVirtualMemory(CURRENT_PROCESS, &region[i], &size, 0x8000) == SUCCESS;
+    }
+    eq("many-regions", "freed", count, REGIONS);
+
+    void *pages = 0;
+    size_t bytes = REGIONS * 0x1000;
+    status("many-protections", NtAllocateVirtualMemory(CURRENT_PROCESS, &pages, 0, &bytes, 0x3000, PAGE_RW), SUCCESS);
+    /* Every second page is read-only, then every page is made so and says what it was. */
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; i += 2) {
+        void *page = (char *)pages + i * 0x1000;
+        size_t size = 0x1000;
+        uint32_t old = 0;
+        count += NtProtectVirtualMemory(CURRENT_PROCESS, &page, &size, PAGE_R, &old) == SUCCESS && old == PAGE_RW;
+    }
+    eq("many-protections", "set", count, REGIONS / 2);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        void *page = (char *)pages + i * 0x1000;
+        size_t size = 0x1000;
+        uint32_t old = 0;
+        count += NtProtectVirtualMemory(CURRENT_PROCESS, &page, &size, PAGE_R, &old) == SUCCESS
+            && old == (i % 2 == 0 ? PAGE_R : PAGE_RW);
+    }
+    eq("many-protections", "kept", count, REGIONS);
+    bytes = 0;
+    status("many-protections-free", NtFreeVirtualMemory(CURRENT_PROCESS, &pages, &bytes, 0x8000), SUCCESS);
+    ++completed;
+}
+
 /* A process loads any number of modules, and each leaves when it is freed. */
-enum { MODULES = 100 }; /* The address space has no room for 520 yet: #1581. */
+enum { MODULES = 520 };
 static UNICODE_STRING many_path(int slot, unsigned module)
 {
     static uint16_t name[] = u"\\ntos-many-000.dll";
@@ -3902,10 +3953,11 @@ void NtProcessStartup(void *peb)
     x86_debug_case();
     timer_wait_case();
     module_name_case();
+    region_count_case();
     image_kind_case();
     module_count_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 68);
+    eq("PASS", "cases", completed, 69);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

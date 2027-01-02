@@ -20,10 +20,10 @@ const STACK32: (u64, u64) = (0x20_0000, 0x30_0000);
 const GUARD: u64 = 0x2f_0000;
 
 thread_local! {
-    static MAP: RefCell<Option<&'static VmRegionMap<64>>> = const { RefCell::new(None) };
+    static MAP: RefCell<Option<&'static VmRegionMap>> = const { RefCell::new(None) };
 }
 
-unsafe fn process_vm_region_map(_: usize) -> Option<&'static VmRegionMap<64>> {
+unsafe fn process_vm_region_map(_: usize) -> Option<&'static VmRegionMap> {
     MAP.with_borrow(|map| *map)
 }
 
@@ -79,7 +79,7 @@ impl ExecNtHandler {
 }
 
 fn world() -> ExecNtHandler {
-    let mut map = VmRegionMap::<64>::new(0x1_0000, 0x7fff_0000);
+    let mut map = <VmRegionMap>::new(0x1_0000, 0x7fff_0000);
     let mut commit = |base, size, protection| {
         map.allocate(Some(base), size, MEM_RESERVE | MEM_COMMIT, protection).unwrap();
     };

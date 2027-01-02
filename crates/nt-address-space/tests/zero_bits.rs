@@ -58,7 +58,7 @@ fn only_a_chosen_address_is_limited() {
 #[test]
 fn a_32_bit_process_gets_low_addresses_and_may_name_high_ones() {
     const RESERVE: u32 = nt_address_space::MEM_RESERVE;
-    let mut map = nt_address_space::VmRegionMap::<8>::new(0, 0x800_0000_0000);
+    let mut map = <nt_address_space::VmRegionMap>::new(0, 0x800_0000_0000);
     let anywhere = VmPlacement::below(0x800_0000_0000);
     assert_eq!(map.automatic_placement(anywhere), anywhere);
     map.limit_automatic_placement(0x7fff_0000);

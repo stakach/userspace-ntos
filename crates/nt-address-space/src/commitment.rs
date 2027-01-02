@@ -19,7 +19,7 @@ pub fn private_backing_admission_bytes(info: VmBasicInformation, already_private
     }
 }
 
-impl<const N: usize> VmCommittedRangeTable<N> {
+impl<M: shared_list::TableMemory> VmCommittedRangeTable<M> {
     /// Include retained private backing outside current COW reservations. Pages must be unique,
     /// process-local addresses supplied by the backing owner, including nonresident transitions.
     pub fn process_commit_bytes_with_private_pages(

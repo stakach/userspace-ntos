@@ -32,7 +32,7 @@ fn every_page_effect_enters_the_retained_prefix_before_publication() {
     let apply = source.find("hosted_private_allocation_prefix::apply(").unwrap();
     let fail = source.find("hosted_private_allocation_prefix::fail(self, map_status)").unwrap();
     let commit = source.find("hosted_private_allocation_prefix::commit();").unwrap();
-    let publish = source.find("*vm_map = *after;").unwrap();
+    let publish = source.find("*vm_map = after.clone();").unwrap();
     assert!(admit < begin && begin < apply && apply < fail && fail < commit && commit < publish);
     assert_eq!(source.matches("vm_map_private_page(").count(), 1);
     assert_eq!(source.matches("vm_reprotect_private_page(").count(), 1);

@@ -1,3 +1,4 @@
+use crate::shared_list::LimitedMemory;
 use super::*;
 
 fn mapping(base: u64, size: u64, allocation: u64, protect: u32, type_: u32) -> VmCommittedRange {
@@ -18,7 +19,7 @@ fn mixed_private_pages_split_native_queries_but_not_view_policy() {
             (PAGE_WRITECOPY, PAGE_READWRITE),
             (PAGE_EXECUTE_WRITECOPY, PAGE_EXECUTE_READWRITE),
         ] {
-            let mut table = VmCommittedRangeTable::<4>::new();
+            let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
             table
                 .register(mapping(0x1000, 0x6000, 0x1000, copy, type_))
                 .unwrap();
@@ -57,7 +58,7 @@ fn mixed_private_pages_split_native_queries_but_not_view_policy() {
 
 #[test]
 fn query_coalesces_different_view_policies_with_equal_effective_protection() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     for (base, protect) in [
         (0x1000, PAGE_READWRITE),
         (0x2000, PAGE_WRITECOPY),
@@ -93,7 +94,7 @@ fn query_stops_at_holes_and_allocation_or_mapping_identity_boundaries() {
             ..mapping(0x2000, PAGE_SIZE, 0x1000, PAGE_WRITECOPY, MEM_IMAGE)
         },
     ] {
-        let mut table = VmCommittedRangeTable::<4>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
         table
             .register(mapping(
                 0x1000,
@@ -115,7 +116,7 @@ fn query_stops_at_holes_and_allocation_or_mapping_identity_boundaries() {
 
 #[test]
 fn duplicate_and_irrelevant_backing_records_do_not_change_region_size() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     table
         .register(mapping(0x1000, 0x4000, 0x1000, PAGE_WRITECOPY, MEM_IMAGE))
         .unwrap();
@@ -157,7 +158,7 @@ fn guard_and_noncopy_policies_are_preserved() {
             PAGE_EXECUTE_READ,
             PAGE_READWRITE,
         ] {
-            let mut table = VmCommittedRangeTable::<4>::new();
+            let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
             table
                 .register(mapping(0x1000, 0x2000, 0x1000, protect, type_))
                 .unwrap();
@@ -177,7 +178,7 @@ fn guard_and_noncopy_policies_are_preserved() {
             );
         }
     }
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     table
         .register(VmCommittedRange::private(0x1000, 0x3000, PAGE_READWRITE))
         .unwrap();
@@ -196,7 +197,7 @@ fn guard_and_noncopy_policies_are_preserved() {
 #[test]
 fn private_query_survives_reprotection_and_reports_first_page_old_protection() {
     for type_ in [MEM_IMAGE, MEM_MAPPED] {
-        let mut table = VmCommittedRangeTable::<4>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
         table
             .register(mapping(0x1000, 0x3000, 0x1000, PAGE_WRITECOPY, type_))
             .unwrap();
@@ -238,7 +239,7 @@ fn private_query_survives_reprotection_and_reports_first_page_old_protection() {
 
 #[test]
 fn query_uses_sparse_backing_not_a_virtual_page_walk() {
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     let size = 1u64 << 40;
     table
         .register(mapping(0x1000, size, 0x1000, PAGE_WRITECOPY, MEM_MAPPED))
@@ -264,7 +265,7 @@ fn query_uses_sparse_backing_not_a_virtual_page_walk() {
 
 #[test]
 fn independent_process_backing_and_unmap_do_not_leak_private_state() {
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     let range = mapping(0x1000, 0x2000, 0x1000, PAGE_WRITECOPY, MEM_IMAGE);
     table.register(range).unwrap();
     assert_eq!(
@@ -283,7 +284,7 @@ fn independent_process_backing_and_unmap_do_not_leak_private_state() {
             .protect,
         PAGE_WRITECOPY
     );
-    table.unregister_allocation_base(0x1000);
+    table.unregister_allocation_base(0x1000).unwrap();
     assert_eq!(
         table
             .query_basic_with_private_pages(0x1000, [0x1000])
@@ -327,7 +328,7 @@ fn sparse_projection_matches_a_pagewise_oracle_for_every_ownership_mask() {
                 PAGE_EXECUTE_WRITECOPY,
             ],
         ] {
-            let mut table = VmCommittedRangeTable::<8>::new();
+            let mut table = <VmCommittedRangeTable>::new();
             for (index, protect) in policies.into_iter().enumerate() {
                 table
                     .register(mapping(
