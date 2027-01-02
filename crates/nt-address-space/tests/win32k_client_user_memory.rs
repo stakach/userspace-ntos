@@ -4,6 +4,7 @@
 //! and `DIB_CreateDIBSection` then secures the bits with `MmSecureVirtualMemory`. The executive
 //! answers the secure request from the client's own VADs, so the allocation must be made there.
 
+use nt_address_space::shared_list::{LimitedMemory, TableMemory};
 use nt_address_space::secure_range::{secure_access_for_protection, validate_secure_range};
 use nt_address_space::*;
 
@@ -12,12 +13,12 @@ const CLIENT: u64 = 8;
 /// The address the provider-private arena returned for winlogon's DIB in boot 44038636280.
 const ARENA_DIB_BITS: u64 = 0x0000_0100_0c05_0000;
 
-fn client_map() -> VmRegionMap<16> {
+fn client_map() -> VmRegionMap {
     VmRegionMap::new(0x1_0000, USER_LIMIT)
 }
 
 fn secure(
-    map: &VmRegionMap<16>,
+    map: &VmRegionMap,
     address: u64,
     size: u64,
     protection: u32,
@@ -73,7 +74,7 @@ fn eng_alloc_user_mem_in_the_client_can_be_secured_and_is_fenced_until_unsecured
         .unwrap();
 
     // EngFreeUserMem: MEM_RELEASE with a zero size cannot retire a secured allocation.
-    let mut after = map;
+    let mut after = map.clone();
     let release = after.free(bits.base, 0, MEM_RELEASE).unwrap();
     assert!(!leases.permits_free(CLIENT, &map, release));
     leases.unsecure(CLIENT, handle).unwrap();
@@ -108,7 +109,7 @@ fn gdi_pool_section_secures_only_its_committed_pages() {
 
 /// Fill a client's VAD table with distinct allocations, as image views, stacks and heap segments
 /// occupy a GUI process before win32k allocates in it.
-fn occupy<const N: usize>(map: &mut VmRegionMap<N>, extents: usize) {
+fn occupy<M: TableMemory>(map: &mut VmRegionMap<M>, extents: usize) {
     for index in 0..extents as u64 {
         map.allocate(
             Some(0x1000_0000 + index * 0x2_0000),
@@ -125,7 +126,7 @@ fn occupy<const N: usize>(map: &mut VmRegionMap<N>, extents: usize) {
 fn a_full_client_vad_table_refuses_eng_alloc_user_mem_with_insufficient_resources() {
     // Explorer during tray setup (boot 44235934294): every EngAllocUserMem failed and the next
     // DLL view failed with 0xc000009a, once the 96-extent table was full.
-    let mut explorer = VmRegionMap::<96>::new(0x1_0000, USER_LIMIT);
+    let mut explorer = VmRegionMap::<LimitedMemory<96>>::new(0x1_0000, USER_LIMIT);
     occupy(&mut explorer, 96);
     assert_eq!(
         explorer.allocate(None, 0x80, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE),
@@ -135,7 +136,7 @@ fn a_full_client_vad_table_refuses_eng_alloc_user_mem_with_insufficient_resource
 
 #[test]
 fn a_client_with_that_load_still_gets_securable_win32k_memory_at_executive_capacity() {
-    let mut explorer = VmRegionMap::<256>::new(0x1_0000, USER_LIMIT);
+    let mut explorer = <VmRegionMap>::new(0x1_0000, USER_LIMIT);
     occupy(&mut explorer, 96);
     // GDI attribute pool sections, each a reserve with its first page committed.
     for _ in 0..8 {

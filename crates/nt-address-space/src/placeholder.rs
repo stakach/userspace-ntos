@@ -5,6 +5,7 @@
 //! A free placeholder is one reserved allocation. Splitting and coalescing change which
 //! allocation a page belongs to, never which pages are held.
 
+use crate::shared_list::TableMemory;
 use crate::view_space::UnmappedSpace;
 use crate::{
     VmAllocatePlan, VmExtent, VmExtentState, VmFreePlan, VmRegionMap, MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE,
@@ -57,14 +58,17 @@ impl PlaceholderUse {
     }
 }
 
-impl<const N: usize> VmRegionMap<N> {
+impl<M: TableMemory> VmRegionMap<M> {
     /// Make the reservation just placed at `base` a free placeholder.
-    pub fn mark_placeholder(&mut self, base: u64) {
-        for extent in self.extents.iter_mut().flatten() {
-            if extent.allocation_base == base {
-                extent.placeholder = Placeholder::Free;
-            }
-        }
+    pub fn mark_placeholder(&mut self, base: u64) -> Result<(), u32> {
+        let end = self.allocation_end(base).ok_or(STATUS_MEMORY_NOT_ALLOCATED)?;
+        let mark = |extent| {
+            Some(VmExtent {
+                placeholder: Placeholder::Free,
+                ..extent
+            })
+        };
+        self.rewrite(base, end, None, mark, |extent| extent)
     }
 
     /// Replace the free placeholder that is exactly the named pages with memory of `type_`.
@@ -89,16 +93,14 @@ impl<const N: usize> VmRegionMap<N> {
         } else {
             VmExtentState::Reserved
         };
-        self.rewrite_range(base, end, None)?;
-        self.insert(VmExtent {
+        let added = VmExtent {
             state,
             protection,
             type_,
             placeholder: Placeholder::Replaced,
             ..Self::free_placeholder(base, end)
-        })?;
-        self.normalize();
-        self.clear_protection_overrides(base, end);
+        };
+        self.rewrite(base, end, Some(added), |_| None, |extent| extent)?;
         Ok(VmAllocatePlan { base, size: end - base })
     }
 
@@ -120,7 +122,8 @@ impl<const N: usize> VmRegionMap<N> {
             UnmappedSpace::Free | UnmappedSpace::Placeholder => self.unmap_mapped(address)?,
         };
         if space == UnmappedSpace::Placeholder {
-            self.insert(Self::free_placeholder(plan.base, plan.base + plan.size))?;
+            let (base, end) = (plan.base, plan.base + plan.size);
+            self.rewrite(base, end, Some(Self::free_placeholder(base, end)), |_| None, |extent| extent)?;
         }
         Ok(plan)
     }
@@ -162,16 +165,13 @@ impl<const N: usize> VmRegionMap<N> {
             Placeholder::Free if whole => return Err(STATUS_CONFLICTING_ADDRESSES),
             Placeholder::Free | Placeholder::Replaced => {}
         }
-        self.rewrite_range(base, end, None)?;
-        self.insert(Self::free_placeholder(base, end))?;
-        for extent in self.extents.iter_mut().flatten() {
-            if extent.allocation_base == allocation && extent.base >= end {
-                extent.allocation_base = end;
-            }
-        }
-        self.normalize();
-        self.clear_protection_overrides(base, end);
-        Ok(())
+        self.rewrite(
+            base,
+            end,
+            Some(Self::free_placeholder(base, end)),
+            |_| None,
+            |extent| extent.rebased(allocation, end),
+        )
     }
 
     /// Join two or more adjacent free placeholders that are exactly `[base, end)`.
@@ -191,13 +191,13 @@ impl<const N: usize> VmRegionMap<N> {
         if count < 2 || position != end {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
-        for extent in self.extents.iter_mut().flatten() {
-            if extent.base >= base && extent.end() <= end {
-                extent.allocation_base = base;
-            }
-        }
-        self.normalize();
-        Ok(())
+        let join = |extent| {
+            Some(VmExtent {
+                allocation_base: base,
+                ..extent
+            })
+        };
+        self.rewrite(base, end, None, join, |extent| extent)
     }
 
     fn free_placeholder(base: u64, end: u64) -> VmExtent {

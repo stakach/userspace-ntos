@@ -2064,7 +2064,7 @@ fn choose_first_fixed_overlap(
 }
 
 unsafe fn registered_frame_first_overlap_unowned_private_vad(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2090,7 +2090,7 @@ unsafe fn registered_frame_first_overlap_unowned_private_vad(
 }
 
 unsafe fn fixed_mapping_authority_first_overlap(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2120,7 +2120,7 @@ unsafe fn fixed_mapping_authority_first_overlap(
 }
 
 unsafe fn fixed_mapping_authority_range_overlaps(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2154,15 +2154,12 @@ pub(crate) struct PreparedProcessCommitCharge {
 
 pub(crate) struct PreparedHostedThreadCommitment {
     charge: PreparedProcessCommitCharge,
-    /// The prepared replacement table. It moves with the spawn through several frames, so it
-    /// lives on the heap rather than in each of them (#703).
-    mappings: alloc::boxed::Box<
-        nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
-    >,
+    /// The prepared replacement table.
+    mappings: ProcessViewRanges,
 }
 
 fn allocate_vad_between(
-    map: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    map: &mut ProcessRegions,
     kind: VmVadKind,
     requested_base: Option<u64>,
     requested_size: u64,
@@ -2227,8 +2224,8 @@ fn check_free_range(base: u64, size: u64) -> Result<(), u32> {
 }
 
 unsafe fn allocate_vad_avoiding_fixed_authorities(
-    before: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
-    after: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    before: &ProcessRegions,
+    after: &mut ProcessRegions,
     kind: VmVadKind,
     target_pi: usize,
     requested_base: Option<u64>,
@@ -2239,7 +2236,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
     let auto_placement = requested_base.is_none();
     if !auto_placement {
-        *after = *before;
+        *after = before.clone();
         let plan = allocate_vad_between(
             after,
             kind,
@@ -2291,8 +2288,8 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
-    before: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
-    after: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    before: &ProcessRegions,
+    after: &mut ProcessRegions,
     kind: VmVadKind,
     target_pi: usize,
     requested_size: u64,
@@ -2300,14 +2297,13 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
     protection: u32,
     mut placement: VmPlacement,
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
-    const FIXED_AUTHORITY_PLACEMENT_RETRY_LIMIT: usize =
-        VM_REGION_CAPACITY + PROCESS_COMMITTED_MAPPING_CAPACITY + 64;
     if placement.lowest >= placement.limit {
         return Err(nt_address_space::STATUS_NO_MEMORY);
     }
     let top_down = allocation_type & nt_address_space::MEM_TOP_DOWN != 0;
-    for _ in 0..=FIXED_AUTHORITY_PLACEMENT_RETRY_LIMIT {
-        *after = *before;
+    // Every refused place makes the range smaller, so the search ends.
+    loop {
+        *after = before.clone();
         let plan = allocate_vad_between(
             after,
             kind,
@@ -2339,7 +2335,6 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
             return Err(nt_address_space::STATUS_NO_MEMORY);
         }
     }
-    Err(nt_address_space::STATUS_NO_MEMORY)
 }
 
 impl RegistryKeyStats {
@@ -16589,7 +16584,8 @@ impl ExecNtHandler {
         let pid = self
             .pm_pid_for_pi(pi)
             .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-        let mut mappings = process_committed_mapping_prepared_copy(pi as u64)?;
+        let mut mappings = process_committed_mapping_snapshot(pi as u64)
+            .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         // Transport geometry must not replace any caller VAD, including reserved pages.
         let vad = process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         for range in layout.ranges() {
@@ -16626,7 +16622,7 @@ impl ExecNtHandler {
     ) {
         assert!(process_committed_mapping_replace(
             pi as u64,
-            &prepared.mappings
+            prepared.mappings
         ));
         self.commit_process_commit_charge(prepared.charge);
     }
@@ -16644,7 +16640,7 @@ impl ExecNtHandler {
         let Some(before) = process_committed_mapping_snapshot(resources.client_pi as u64) else {
             return;
         };
-        let mut after = before;
+        let mut after = before.clone();
         let stack_size = resources.stack_frames() * nt_address_space::PAGE_SIZE;
         let stack_removed = stack_size != 0 && after
             .unregister_range(resources.stack_base(), stack_size)
@@ -16660,7 +16656,7 @@ impl ExecNtHandler {
             .saturating_sub(after.process_commit_bytes());
         assert!(process_committed_mapping_replace(
             resources.client_pi as u64,
-            &after
+            after
         ));
         self.release_process_commit(pid, released);
     }
@@ -17523,12 +17519,9 @@ impl ExecNtHandler {
         let Some(vm_map) = process_vm_region_map_mut(target_pi) else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
-        // STATIC scratch, not stack — see the matching note in the free path.
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let plan = if placeholder == PlaceholderUse::Replace {
-            *after = *before;
             after.replace_placeholder(
                 base_in, want, allocation_type, protection, nt_address_space::MEM_PRIVATE)?
         } else {
@@ -17545,7 +17538,7 @@ impl ExecNtHandler {
             )?
         };
         if placeholder == PlaceholderUse::Reserve {
-            after.mark_placeholder(plan.base);
+            after.mark_placeholder(plan.base)?;
         }
         if let Err(status) = hosted_thread_memory_access(target_pi as u64, plan.base, plan.size) {
             return Err(status);
@@ -17737,7 +17730,7 @@ impl ExecNtHandler {
             return Err(outcome.status());
         }
         hosted_private_allocation_prefix::commit();
-        *vm_map = *after;
+        *vm_map = after.clone();
         self.commit_process_commit_charge(prepared_commit);
         Ok((plan, created_vad))
     }
@@ -18091,16 +18084,8 @@ impl ExecNtHandler {
         let Some(vm_map) = process_vm_region_map_mut(target_pi) else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
-        // ★ The before/after snapshots live in STATIC scratch, never on the stack. The executive's
-        // rootserver stack floats immediately after its loaded image and is only a few pages; a
-        // whole `VmRegionMap` is kilobytes, so taking two copies per call overflowed straight into
-        // the guard page the moment [`VM_REGION_CAPACITY`] was raised (measured: a `#PF err=6` in
-        // the executive at `.bss_end + 0x898`, one page past the mapped image, during smss' spawn).
-        // Single-threaded executive, and neither scratch outlives this call.
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
-        *after = *before;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let plan = match after.free(base, size, free_type) {
             Ok(plan) => plan,
             Err(status) => return Err(status),
@@ -18141,7 +18126,7 @@ impl ExecNtHandler {
             }
             page += 0x1000;
         }
-        *vm_map = *after;
+        *vm_map = after.clone();
         if released_commit != 0 {
             self.release_process_commit(target_pid, released_commit);
         }
@@ -30702,9 +30687,8 @@ impl ExecNtHandler {
         let rounded = bytes.checked_add(0xfff)
             .ok_or(nt_address_space::STATUS_INSUFFICIENT_RESOURCES)? & !0xfff;
         let map = process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *map;
+        let before = &map.clone();
+        let after = &mut before.clone();
         let plan = allocate_vad_avoiding_fixed_authorities(
             before, after, VmVadKind::Mapped, pi, None, rounded,
             nt_address_space::MEM_RESERVE | nt_address_space::MEM_COMMIT,
@@ -30717,7 +30701,7 @@ impl ExecNtHandler {
         {
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
-        *map = *after;
+        *map = after.clone();
         Ok((pi, process, pml4, plan.base, plan.size))
     }
 
@@ -30732,8 +30716,7 @@ impl ExecNtHandler {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
         let map = process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_SECTION_RETIREMENT);
-        *after = *map;
+        let mut after = map.clone();
         let released = after.unmap_mapped(base)?;
         if released.base != base || released.size != size {
             return Err(nt_process::STATUS_INVALID_HANDLE);
@@ -30741,7 +30724,7 @@ impl ExecNtHandler {
         if !process_committed_mapping_unregister_allocation(pi as u64, base) {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        *map = *after;
+        *map = after;
         Ok(())
     }
 
@@ -30811,14 +30794,12 @@ impl ExecNtHandler {
         }
         let vm_map =
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let vad_type = nt_address_space::MEM_RESERVE
             | nt_address_space::MEM_COMMIT
             | (allocation_type & nt_address_space::MEM_TOP_DOWN);
         let plan = if space.replaces_placeholder() {
-            *after = *before;
             after.replace_placeholder(
                 base_in, map_size, vad_type, view_protection, nt_address_space::MEM_MAPPED)?
         } else {
@@ -30852,7 +30833,6 @@ impl ExecNtHandler {
             plan.size,
             section_offset,
         ) {
-            *vm_map = *before;
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
         if !process_committed_mapping_register(
@@ -30867,10 +30847,9 @@ impl ExecNtHandler {
                     let _ = generic_sections.unmap_view_identity(view);
                 }
             }
-            *vm_map = *before;
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
-        *vm_map = *after;
+        *vm_map = after.clone();
         self.commit_process_commit_charge(prepared_commit);
         crate::note_high_water(&crate::VM_REGION_HW, after.extent_count() as u64);
         Ok(generic_sections
@@ -30934,16 +30913,14 @@ impl ExecNtHandler {
         }
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
 
-        // Stage exact VAD and committed-range removal before writeback. Neither scratch table is
-        // held across provider I/O; the coordinator revalidates it before final publication.
+        // Prepare the exact VAD and committed-range removal before writeback. Neither table is held
+        // across provider I/O; the coordinator prepares them again before final publication.
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
             space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
         if self.secured_virtual_memory.conflicts_with_delete(
@@ -30982,8 +30959,6 @@ impl ExecNtHandler {
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
         let _ = vm_page_lock_retire_range(target_pi as u64, view.base, view.size);
@@ -30998,8 +30973,6 @@ impl ExecNtHandler {
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(target_pi)
                 .ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         self.release_process_commit(target_pid, mapped_commit);
         Ok(true)
@@ -31065,16 +31038,12 @@ impl ExecNtHandler {
             self.ensure_process_commit_owner(target_pid, view.pi)?;
         }
         let ctx = self.loop_ctx.ok_or(STATUS_UNSUCCESSFUL)?;
-        let vad_scratch = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        let committed_scratch = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
             UnmappedSpace::Free,
             &*ctx.generic_sections,
             process_vm_region_map(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            vad_scratch,
-            committed_scratch,
         )?;
         let access = retirement_memory_access::Access::Process {
             process,
@@ -31097,8 +31066,6 @@ impl ExecNtHandler {
             &mut *ctx.generic_sections,
             process_vm_region_map_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            vad_scratch,
-            committed_scratch,
         )?;
         self.release_process_commit(target_pid, mapped_commit);
         Ok(())

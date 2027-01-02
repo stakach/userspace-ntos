@@ -10,7 +10,7 @@ pub fn page_protection(mapping_type: u32, protection: u32, private: bool) -> u32
     }
 }
 
-impl<const N: usize> VmCommittedRangeTable<N> {
+impl<M: shared_list::TableMemory> VmCommittedRangeTable<M> {
     /// Query effective protection using a sparse snapshot of privately owned backing addresses.
     /// The caller supplies both resident and nonresident pages for this process, without side
     /// effects during the query. Raw view metadata and backing residency are never changed.
@@ -27,12 +27,7 @@ impl<const N: usize> VmCommittedRangeTable<N> {
         }
         let start = result.base_address;
         let allocation_end = self
-            .ranges
-            .iter()
-            .flatten()
-            .filter(|range| range.allocation_base == result.allocation_base)
-            .map(|range| range.end())
-            .max()
+            .allocation_end_at(start)
             .expect("the queried allocation contains its first range");
 
         // Index only relevant COW pages, not the virtual span. Sorting also unifies resident and

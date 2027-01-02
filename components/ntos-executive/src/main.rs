@@ -221,6 +221,8 @@ mod hosted_routed_section_capture;
 mod routed_section_io;
 mod section_metadata_work;
 mod process_creation_trace;
+mod process_address_tables;
+use process_address_tables::{ProcessRegions, ProcessViewRanges};
 mod process_image_snapshot_work;
 mod hosted_spawn_uncertainty;
 mod provider_process_termination;
@@ -1301,16 +1303,6 @@ const _: () = assert!(MAX_PI <= nt_exe_image::DYNAMIC_PROCESS_PI_LIMIT);
 /// consume additional transient records before winlogon reaches the shell. Keep this independent of
 /// `MAX_PI`; process indices are still bounded by `MAX_PI` when dynamic images are admitted.
 pub(crate) const HOSTED_PROCESS_IMAGE_CAP: usize = MAX_PI * 4;
-/// Per-process VAD extents. A real NT process's VAD is an unbounded AVL tree; ours is a fixed slot
-/// array, and `insert` returns STATUS_INSUFFICIENT_RESOURCES once it is full.
-///
-/// Every image view, section view, stack and heap segment of a process is an extent here, and so
-/// is the user memory win32k allocates in a GUI client (GDI attribute pool sections, DIB bits,
-/// window-station and desktop buffers). 96 extents ran Explorer out during tray setup: its DIB
-/// allocations and its next DLL view both failed with STATUS_INSUFFICIENT_RESOURCES (#406). No
-/// `VmRegionMap` of this capacity lives on the bounded rootserver stack; snapshots use the static
-/// scratch below.
-const VM_REGION_CAPACITY: usize = 256;
 /// The VAD authority covers the complete user-address domain. Automatic private allocations retain
 /// [`SMSS_ALLOC_VA`] as their preferred floor in the syscall policy layer; explicit reservations may
 /// occupy lower addresses when normal NT rounding admits them.
@@ -1322,21 +1314,15 @@ const _: () = assert!(
         && nt_syscall::system_information::HIGHEST_USER_ADDRESS + 1 == USER_ADDRESS_LIMIT
 );
 static PROCESS_VM_REGION_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
-static mut PROCESS_VM_REGIONS: alloc::vec::Vec<nt_address_space::VmRegionMap<VM_REGION_CAPACITY>> =
+static mut PROCESS_VM_REGIONS: alloc::vec::Vec<ProcessRegions> =
     alloc::vec::Vec::new();
 /// Non-private committed mappings owned outside the private VAD allocator.
 ///
-/// This covers process-lifetime runtime pages plus mapped section/image views. Image views are
-/// tracked at section-protection granularity, so each loaded module contributes several committed
-/// ranges under one allocation base. Keep the table precharged for explorer's post-desktop DLL set
-/// without allocating in the syscall-reset window.
-const PROCESS_COMMITTED_MAPPING_CAPACITY: usize = 512;
+/// This covers process-lifetime runtime pages plus mapped section/image views.
 static PROCESS_COMMITTED_MAPPING_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
-static mut PROCESS_COMMITTED_MAPPINGS: alloc::vec::Vec<
-    nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
-> = alloc::vec::Vec::new();
+static mut PROCESS_COMMITTED_MAPPINGS: alloc::vec::Vec<ProcessViewRanges> = alloc::vec::Vec::new();
 
-const fn new_process_vm_region_map() -> nt_address_space::VmRegionMap<VM_REGION_CAPACITY> {
+const fn new_process_vm_region_map() -> ProcessRegions {
     nt_address_space::VmRegionMap::new(PRIVATE_VM_DOMAIN_BASE, USER_ADDRESS_LIMIT)
 }
 
@@ -1355,13 +1341,13 @@ pub(crate) unsafe fn reset_process_vm_region_maps(slots: usize) -> bool {
 
 pub(crate) unsafe fn process_vm_region_map_mut(
     pi: usize,
-) -> Option<&'static mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>> {
+) -> Option<&'static mut ProcessRegions> {
     (&mut *core::ptr::addr_of_mut!(PROCESS_VM_REGIONS)).get_mut(pi)
 }
 
 pub(crate) unsafe fn process_vm_region_map(
     pi: usize,
-) -> Option<&'static nt_address_space::VmRegionMap<VM_REGION_CAPACITY>> {
+) -> Option<&'static ProcessRegions> {
     (&*core::ptr::addr_of!(PROCESS_VM_REGIONS)).get(pi)
 }
 
@@ -1379,21 +1365,21 @@ pub(crate) unsafe fn reset_process_committed_mappings(slots: usize) -> bool {
         return false;
     }
     while mappings.len() < slots {
-        mappings.push(nt_address_space::VmCommittedRangeTable::new());
+        mappings.push(ProcessViewRanges::new());
     }
     true
 }
 
 unsafe fn process_committed_mapping_table_mut(
     pi: usize,
-) -> Option<&'static mut nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>>
+) -> Option<&'static mut ProcessViewRanges>
 {
     (&mut *core::ptr::addr_of_mut!(PROCESS_COMMITTED_MAPPINGS)).get_mut(pi)
 }
 
 unsafe fn process_committed_mapping_table(
     pi: usize,
-) -> Option<&'static nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>> {
+) -> Option<&'static ProcessViewRanges> {
     (&*core::ptr::addr_of!(PROCESS_COMMITTED_MAPPINGS)).get(pi)
 }
 
@@ -1444,33 +1430,14 @@ pub(crate) unsafe fn process_committed_mapping_reset(pi: usize) {
     write_watch::retire_process(pi);
     process_working_set_clear_metadata(pi);
     if let Some(table) = process_committed_mapping_table_mut(pi) {
-        *table = nt_address_space::VmCommittedRangeTable::new();
+        *table = ProcessViewRanges::new();
     }
 }
 
 pub(crate) unsafe fn process_committed_mapping_snapshot(
     pi: u64,
-) -> Option<nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>> {
-    process_committed_mapping_table(pi as usize).copied()
-}
-
-/// A durable heap copy of one process's committed-range table, for a prepared replacement
-/// that moves through several frames before it is committed. The table is ~24.5 KiB, so it
-/// is never carried by value (#703). The copy is allocated fallibly before any effect.
-pub(crate) unsafe fn process_committed_mapping_prepared_copy(
-    pi: u64,
-) -> Result<Box<nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>>, u32> {
-    type Table = nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>;
-    let table = process_committed_mapping_table(pi as usize)
-        .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-    // A prepared spawn commitment outlives the transient scope that prepared it.
-    let _durable = allocator::enter_durable();
-    let pointer = alloc(core::alloc::Layout::new::<Table>()).cast::<Table>();
-    if pointer.is_null() {
-        return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
-    }
-    core::ptr::copy_nonoverlapping(table, pointer, 1);
-    Ok(Box::from_raw(pointer))
+) -> Option<ProcessViewRanges> {
+    process_committed_mapping_table(pi as usize).cloned()
 }
 
 pub(crate) unsafe fn process_committed_mapping_commit_bytes(pi: u64) -> Option<u64> {
@@ -1500,12 +1467,12 @@ pub(crate) unsafe fn process_committed_allocation_commit_bytes(
 
 pub(crate) unsafe fn process_committed_mapping_replace(
     pi: u64,
-    replacement: &nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
+    replacement: ProcessViewRanges,
 ) -> bool {
     let Some(table) = process_committed_mapping_table_mut(pi as usize) else {
         return false;
     };
-    *table = *replacement;
+    *table = replacement;
     note_high_water(&VM_COMMITTED_MAPPING_HW, table.range_count() as u64);
     true
 }
@@ -1530,7 +1497,7 @@ pub(crate) unsafe fn process_committed_mapping_unregister_allocation(
     let Some(table) = process_committed_mapping_table_mut(pi as usize) else {
         return false;
     };
-    table.unregister_allocation_base(allocation_base) != 0
+    table.unregister_allocation_base(allocation_base).is_ok_and(|removed| removed != 0)
 }
 
 pub(crate) unsafe fn process_committed_mapping_basic_information(
@@ -1583,33 +1550,6 @@ fn process_committed_mapping_stats() -> (usize, usize, u64) {
     }
 }
 
-/// Read-modify-write scratch for `NtAllocateVirtualMemory` / `NtFreeVirtualMemory`. A whole
-/// `VmRegionMap` is KILOBYTES, and the executive's rootserver stack floats immediately after its
-/// loaded image — two on-stack copies per call overflowed it into the guard page as soon as
-/// [`VM_REGION_CAPACITY`] grew. Static (the executive is single-threaded and neither snapshot
-/// outlives its call), so the frame cost is a pointer.
-pub(crate) static mut VM_MAP_BEFORE: nt_address_space::VmRegionMap<VM_REGION_CAPACITY> =
-    new_process_vm_region_map();
-pub(crate) static mut VM_MAP_AFTER: nt_address_space::VmRegionMap<VM_REGION_CAPACITY> =
-    new_process_vm_region_map();
-/// Guard-page growth snapshots. Growth can map pages and admit working-set changes between its
-/// snapshot and its exact apply, so it keeps its own scratch rather than sharing the pair above.
-pub(crate) static mut VM_MAP_STACK_GROWTH_BEFORE: nt_address_space::VmRegionMap<
-    VM_REGION_CAPACITY,
-> = new_process_vm_region_map();
-pub(crate) static mut VM_MAP_STACK_GROWTH_CANDIDATE: nt_address_space::VmRegionMap<
-    VM_REGION_CAPACITY,
-> = new_process_vm_region_map();
-/// Candidate map for retiring a win32k Section projection from its client process.
-pub(crate) static mut VM_MAP_SECTION_RETIREMENT: nt_address_space::VmRegionMap<
-    VM_REGION_CAPACITY,
-> = new_process_vm_region_map();
-pub(crate) static mut COMMITTED_MAP_BEFORE: nt_address_space::VmCommittedRangeTable<
-    PROCESS_COMMITTED_MAPPING_CAPACITY,
-> = nt_address_space::VmCommittedRangeTable::new();
-pub(crate) static mut COMMITTED_MAP_AFTER: nt_address_space::VmCommittedRangeTable<
-    PROCESS_COMMITTED_MAPPING_CAPACITY,
-> = nt_address_space::VmCommittedRangeTable::new();
 static mut PROCESS_USER_PAGE_TABLES: nt_address_space::VmPageTableOwnership =
     nt_address_space::VmPageTableOwnership::new();
 static mut VM_FREE_FRAMES: nt_address_space::RecycledFramePool =
@@ -5111,10 +5051,7 @@ fn vm_pool_headroom_spec(passed: &mut u64) {
     let frame_registry = client_frame_registry_stats();
     let fsd_exports = fsd_export_registry_stats();
     let win32k_exports = win32k_subsystem::export_registry_stats();
-    let vad = VM_REGION_HW.load(Ordering::Relaxed);
-    let committed_mappings = VM_COMMITTED_MAPPING_HW.load(Ordering::Relaxed);
     let committed_mapping_fails = VM_COMMITTED_MAPPING_REGISTRATION_FAILS.load(Ordering::Relaxed);
-    let protection_overrides = VM_PROTECTION_OVERRIDE_HW.load(Ordering::Relaxed);
     let free_frame_store_failures = vm_free_frame_stats().allocation_failures;
     let page_locks = vm_page_lock_stats();
     print_pool_census(b"gate");
@@ -5132,10 +5069,6 @@ fn vm_pool_headroom_spec(passed: &mut u64) {
             // quarters of its capacity. The client-frame registry is growable metadata, so only
             // allocation or key-consistency failures are meaningful here.
             && slots_total != 0
-            && vad * 4 < VM_REGION_CAPACITY as u64 * 3
-            && committed_mappings * 4 < PROCESS_COMMITTED_MAPPING_CAPACITY as u64 * 3
-            && protection_overrides * 4
-                < nt_address_space::VM_PROTECTION_OVERRIDE_CAPACITY as u64 * 3
             // ROOT-CSPACE SLOTS ARE THE BINDING CONSTRAINT. Measure real availability: slots left in
             // the bump range plus deleted root slots returned through the recycle stack.
             && slots_available >= 2048
@@ -9048,12 +8981,12 @@ pub(crate) static VM_FAIL_FRAME: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VM_FAIL_MAP: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VM_FAIL_ALIAS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VM_FAIL_REGISTRY: AtomicU64 = AtomicU64::new(0);
-/// High-water of the per-process VAD extent count (`VM_REGION_CAPACITY`).
+/// High-water of the per-process VAD extent count.
 pub(crate) static VM_REGION_HW: AtomicU64 = AtomicU64::new(0);
 /// High-water of per-process committed mappings outside the private VAD allocator.
 pub(crate) static VM_COMMITTED_MAPPING_HW: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VM_COMMITTED_MAPPING_REGISTRATION_FAILS: AtomicU64 = AtomicU64::new(0);
-/// High-water of private per-page protection overrides.
+/// High-water of the runs of private pages with a protection of their own.
 pub(crate) static VM_PROTECTION_OVERRIDE_HW: AtomicU64 = AtomicU64::new(0);
 /// User stack VADs released by thread teardown (`TEB.FreeStackOnTermination` semantics).
 pub(crate) static USER_STACK_VAD_RELEASES: AtomicU64 = AtomicU64::new(0);
@@ -9740,18 +9673,12 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_u64(free_frames.allocation_failures);
     print_str(b" vad=");
     print_u64(VM_REGION_HW.load(Ordering::Relaxed));
-    print_str(b"/");
-    print_u64(VM_REGION_CAPACITY as u64);
     print_str(b" committed-map=");
     print_u64(VM_COMMITTED_MAPPING_HW.load(Ordering::Relaxed));
-    print_str(b"/");
-    print_u64(PROCESS_COMMITTED_MAPPING_CAPACITY as u64);
     print_str(b" committed-map-fails=");
     print_u64(VM_COMMITTED_MAPPING_REGISTRATION_FAILS.load(Ordering::Relaxed));
     print_str(b" prot-ovr=");
     print_u64(VM_PROTECTION_OVERRIDE_HW.load(Ordering::Relaxed));
-    print_str(b"/");
-    print_u64(nt_address_space::VM_PROTECTION_OVERRIDE_CAPACITY as u64);
     print_str(b" stack-vad-free=");
     print_u64(USER_STACK_VAD_RELEASES.load(Ordering::Relaxed));
     print_str(b"/");
@@ -10510,8 +10437,8 @@ fn vm_cross_authority_placement_retry_selftest() -> (u64, u64, u64) {
     const PAGE: u64 = 0x1000;
     let mut proof = 0u64;
 
-    let before = nt_address_space::VmRegionMap::<4>::new(LOWER, UPPER);
-    let mut fixed = nt_address_space::VmCommittedRangeTable::<4>::new();
+    let before = ProcessRegions::new(LOWER, UPPER);
+    let mut fixed = ProcessViewRanges::new();
     if fixed
         .register(nt_address_space::VmCommittedRange::mapped(
             LOWER,
@@ -10526,7 +10453,7 @@ fn vm_cross_authority_placement_retry_selftest() -> (u64, u64, u64) {
     let mut bottom_selected = 0u64;
     let mut lower_bound = 0u64;
     for _ in 0..4 {
-        let mut after = before;
+        let mut after = before.clone();
         let Ok(plan) = after.allocate_between(
             None,
             PAGE,
@@ -10558,7 +10485,7 @@ fn vm_cross_authority_placement_retry_selftest() -> (u64, u64, u64) {
         proof |= VM_CROSS_AUTH_RETRY_BOTTOM_UP;
     }
 
-    let mut top_fixed = nt_address_space::VmCommittedRangeTable::<4>::new();
+    let mut top_fixed = ProcessViewRanges::new();
     if top_fixed
         .register(nt_address_space::VmCommittedRange::mapped(
             0xf_0000,
@@ -10572,7 +10499,7 @@ fn vm_cross_authority_placement_retry_selftest() -> (u64, u64, u64) {
     let mut top_selected = 0u64;
     let mut upper_bound = UPPER;
     for _ in 0..4 {
-        let mut after = before;
+        let mut after = before.clone();
         let Ok(plan) = after.allocate_between(
             None,
             PAGE,
@@ -10601,7 +10528,7 @@ fn vm_cross_authority_placement_retry_selftest() -> (u64, u64, u64) {
         proof |= VM_CROSS_AUTH_RETRY_TOP_DOWN;
     }
 
-    let mut explicit = before;
+    let mut explicit = before.clone();
     if explicit
         .allocate_between(
             Some(LOWER),
