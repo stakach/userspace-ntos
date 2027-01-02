@@ -5,6 +5,7 @@
 typedef int32_t NTSTATUS;
 typedef void *HANDLE;
 typedef struct { uint16_t Length, MaximumLength; uint16_t *Buffer; } UNICODE_STRING;
+typedef struct { uint16_t Length, MaximumLength; const char *Buffer; } ANSI_STRING;
 typedef struct {
     uint32_t Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName;
     uint32_t Attributes; void *SecurityDescriptor; void *SecurityQualityOfService;
@@ -110,6 +111,12 @@ IMPORT void *RtlAllocateHeap(void *, uint32_t, size_t);
 IMPORT uint32_t RtlGetProcessHeaps(uint32_t, void **);
 IMPORT NTSTATUS RtlEnumProcessHeaps(NTSTATUS (*)(void *, void *), void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
+IMPORT NTSTATUS LdrGetProcedureAddress(void *, const ANSI_STRING *, uint32_t, void **);
+IMPORT void *RtlFindExportedRoutineByName(void *, const char *);
+IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
+IMPORT NTSTATUS RtlIsNormalizedString(uint32_t, const uint16_t *, int32_t, unsigned char *);
+IMPORT NTSTATUS RtlIdnToAscii(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
+IMPORT NTSTATUS RtlIdnToUnicode(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
 IMPORT int __C_specific_handler(void *, void *, void *, void *);
 IMPORT void RtlUserThreadStart(void *, void *);
@@ -2424,6 +2431,31 @@ static void io_counters_case(void)
     ++completed;
 }
 
+/* An "e" and its accent join, and a name takes the form that a name server knows. */
+static void unicode_normalization_case(void)
+{
+    static const uint16_t apart[] = {'e', 0x301, 0}, joined[] = {0xe9, 0};
+    static const uint16_t name[] = {'b', 0xfc, 'c', 'h', 'e', 'r', '.', 'd', 'e', 0};
+    static const uint16_t ascii[] = {'x','n','-','-','b','c','h','e','r','-','k','v','a','.','d','e',0};
+    uint16_t text[32]; int32_t length = 0; unsigned char normal = 9;
+    status("normalize-length", RtlNormalizeString(1, apart, -1, 0, &length), SUCCESS);
+    eq("normalize-length", "units", (uint32_t)length, 9);
+    status("normalize", RtlNormalizeString(1, apart, -1, text, &length), SUCCESS);
+    eq("normalize", "text", length == 2 && same(text, joined, sizeof(joined)), 1);
+    status("normalized-not", RtlIsNormalizedString(1, apart, -1, &normal), SUCCESS);
+    eq("normalized-not", "normal", normal, 0);
+    status("normalized", RtlIsNormalizedString(1, joined, -1, &normal), SUCCESS);
+    eq("normalized", "normal", normal, 1);
+    status("normalize-form", RtlNormalizeString(3, apart, -1, text, &length), (NTSTATUS)0xc0000034u);
+    length = 32;
+    status("name-to-ascii", RtlIdnToAscii(0, name, -1, text, &length), SUCCESS);
+    eq("name-to-ascii", "text", length == 17 && same(text, ascii, sizeof(ascii)), 1);
+    length = 32;
+    status("name-to-unicode", RtlIdnToUnicode(0, ascii, -1, text, &length), SUCCESS);
+    eq("name-to-unicode", "text", length == 10 && same(text, name, sizeof(name)), 1);
+    ++completed;
+}
+
 static void mapped_file_case(void)
 {
     const char *name = "\\SystemRoot\\Fonts\\ntos-mapped.tmp";
@@ -2910,8 +2942,29 @@ static uint64_t bits(double value)
     union { double value; uint64_t bits; } both = {value};
     return both.bits;
 }
+/* Two names as long as a C++ compiler makes them, which differ in the last character alone. */
+#define TWENTY "abcdefghij0123456789"
+#define LONG_NAME TWENTY TWENTY TWENTY TWENTY TWENTY TWENTY TWENTY
+__declspec(dllexport) int long_name_a(void) __asm__(LONG_NAME "a");
+__declspec(dllexport) int long_name_b(void) __asm__(LONG_NAME "b");
+int long_name_a(void) { return 1; }
+int long_name_b(void) { return 2; }
+__asm__(".section .drectve,\"yn\"\n.ascii \" /EXPORT:forwarded_close=ntdll.NtClose\"\n.text");
+extern char __ImageBase;
+static void export_name(const char *record, const char *text, const void *address, const void *own)
+{
+    size_t length = 0; while (text[length]) ++length;
+    ANSI_STRING name = {(uint16_t)length, (uint16_t)(length + 1), text}; void *found = 0;
+    status(record, LdrGetProcedureAddress(&__ImageBase, &name, 0, &found), SUCCESS);
+    eq(record, "address", found == address, 1);
+    eq(record, "own", RtlFindExportedRoutineByName(&__ImageBase, text) == own, 1);
+}
 static void library_case(void)
 {
+    export_name("library-long-name-a", LONG_NAME "a", (void *)long_name_a, (void *)long_name_a);
+    export_name("library-long-name-b", LONG_NAME "b", (void *)long_name_b, (void *)long_name_b);
+    export_name("library-forwarded", "forwarded_close", (void *)NtClose, 0);
+
     eq("library-math", "sin", bits(sin(3.0)), 0x3fc210386db6d55b);
     eq("library-math", "cos", bits(cos(100.0)), 0x3feb981dbf665fdf);
     eq("library-math", "floor", bits(floor(1e300)), 0x7e37e43c8800759c);
@@ -3258,6 +3311,7 @@ void NtProcessStartup(void *peb)
     last_known_good_case();
     process_list_case();
     io_counters_case();
+    unicode_normalization_case();
     processor_topology_case();
     processor_time_case();
     handle_list_case();
@@ -3269,7 +3323,7 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 60);
+    eq("PASS", "cases", completed, 61);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

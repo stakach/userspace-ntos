@@ -1,102 +1,136 @@
-//! UTF-16 normalization and IDN entries used by the released kernelbase.
+//! UTF-16 normalization and international domain names, as kernelbase calls them.
+//!
+//! The work is in `nt_ntdll::rtl::{normalization, domain_name}`. Here are the tables, which each
+//! process maps when it first needs one, and the pointers of the callers.
+
+extern crate alloc;
+
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use nt_nls::normalization::NormalizationTable;
+use nt_ntdll::rtl::domain_name;
+use nt_ntdll::rtl::normalization::{self, Refusal, FORM_IDNA};
 
 type NtStatus = u32;
 const STATUS_SUCCESS: NtStatus = 0;
 const STATUS_INVALID_PARAMETER: NtStatus = 0xc000_000d;
 const STATUS_BUFFER_TOO_SMALL: NtStatus = 0xc000_0023;
-const STATUS_NOT_SUPPORTED: NtStatus = 0xc000_00bb;
-const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xc000_0034;
-const STATUS_INVALID_IDN_NORMALIZATION: NtStatus = 0xc000_0716;
 const STATUS_NO_UNICODE_TRANSLATION: NtStatus = 0xc000_0717;
 
-const IDN_ALLOW_UNASSIGNED: u32 = 1;
-const IDN_USE_STD3_ASCII_RULES: u32 = 2;
-const MAX_NUL_TERMINATED_UNITS: usize = 1 << 20;
-const MAX_IDN_UNITS: usize = 256;
+const NLS_SECTION_NORMALIZE: u64 = 12;
+const FORMS: usize = FORM_IDNA as usize + 1;
 
-fn check_form(form: u32) -> Result<(), NtStatus> {
-    match form {
-        1 | 2 | 5 | 6 | 13 => Ok(()),
-        0 => Err(STATUS_INVALID_PARAMETER),
-        _ => Err(STATUS_OBJECT_NAME_NOT_FOUND),
-    }
-}
+/// The mapped table of each form and its size. A table stays mapped until the process ends.
+static TABLES: [(AtomicPtr<c_void>, AtomicUsize); FORMS] =
+    [const { (AtomicPtr::new(core::ptr::null_mut()), AtomicUsize::new(0)) }; FORMS];
 
-/// Convert the NT signed UTF-16 length to a bounded slice. A `-1` length includes the terminal
-/// NUL for copying APIs, while the normalized predicate ignores it (a final NUL is invariant).
-///
-/// # Safety
-/// `src` must be readable through the stated count or a terminal NUL. The pointer contract is
-/// inherited from the native caller; a user-mode DLL cannot validate arbitrary mapped memory.
-unsafe fn source<'a>(src: *const u16, len: i32, include_nul: bool) -> Result<&'a [u16], NtStatus> {
-    if src.is_null() || len < -1 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let count = if len == -1 {
-        let mut i = 0;
-        while i < MAX_NUL_TERMINATED_UNITS {
-            // SAFETY: the caller promises a NUL-terminated UTF-16 string.
-            if unsafe { *src.add(i) } == 0 {
-                return Ok(unsafe {
-                    core::slice::from_raw_parts(src, i + usize::from(include_nul))
-                });
-            }
-            i += 1;
+/// The table of `form`, mapped on first use.
+fn table(form: u32) -> Result<NormalizationTable<'static>, NtStatus> {
+    let form = normalization::check_form(form)?;
+    let (address, size) = &TABLES[form as usize];
+    if address.load(Ordering::Acquire).is_null() {
+        let (mapped, length) = map(form)?;
+        // Every mapping of the file has this size, whichever thread publishes its own.
+        size.store(length, Ordering::Relaxed);
+        if address
+            .compare_exchange(core::ptr::null_mut(), mapped, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            unmap(mapped);
         }
-        return Err(STATUS_INVALID_PARAMETER);
-    } else {
-        len as usize
-    };
-    if count > MAX_NUL_TERMINATED_UNITS {
-        return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: the caller provides `count` readable UTF-16 units.
-    Ok(unsafe { core::slice::from_raw_parts(src, count) })
+    let bytes = (address.load(Ordering::Acquire) as *const u8, size.load(Ordering::Relaxed));
+    // SAFETY: a published table is a read-only view of that size that nobody unmaps.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes.0, bytes.1) };
+    NormalizationTable::new(bytes, form as u16).ok_or(STATUS_INVALID_PARAMETER)
 }
 
-/// Exact copy after validating all status conditions. A zero capacity is the NT size query.
+/// Map the table file of `form` and check that it is one.
+fn map(form: u32) -> Result<(*mut c_void, usize), NtStatus> {
+    let (mut address, mut size) = (core::ptr::null_mut::<c_void>(), 0usize);
+    // SAFETY: both results are writable locals.
+    let status = unsafe {
+        nt_ntdll::trap_stubs::nt_get_nls_section_ptr(
+            NLS_SECTION_NORMALIZE,
+            u64::from(form),
+            0,
+            &raw mut address as u64,
+            &raw mut size as u64,
+        )
+    } as u32;
+    if status != STATUS_SUCCESS {
+        return Err(status);
+    }
+    // SAFETY: the service returned a readable view of `size` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, size) };
+    if NormalizationTable::new(bytes, form as u16).is_none() {
+        unmap(address);
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok((address, size))
+}
+
+fn unmap(view: *mut c_void) {
+    // SAFETY: the caller gives up a view that it mapped and did not publish.
+    let _ = unsafe { nt_ntdll::trap_stubs::nt_unmap_view_of_section(u64::MAX, view as u64) };
+}
+
+/// The text of a caller. A length of -1 stands for everything up to the terminator, which
+/// belongs to the text if `with_terminator` says so.
 ///
 /// # Safety
-/// `dst_len` must be writable; a nonzero capacity requires `dst` to be writable for that count.
-unsafe fn copy_result(src: &[u16], dst: *mut u16, dst_len: *mut i32) -> NtStatus {
-    if dst_len.is_null() {
-        return STATUS_INVALID_PARAMETER;
+/// `text` is readable for its length, or up to its terminator.
+unsafe fn source<'a>(
+    text: *const u16,
+    length: i32,
+    with_terminator: bool,
+) -> Result<&'a [u16], NtStatus> {
+    if text.is_null() || length < -1 {
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: `dst_len` is writable by the caller's contract.
-    let capacity = unsafe { *dst_len };
-    if capacity < 0 || (capacity != 0 && dst.is_null()) || src.len() > i32::MAX as usize {
-        return STATUS_INVALID_PARAMETER;
+    let length = if length == -1 {
+        // SAFETY: caller contract.
+        let end = (0..).find(|at| unsafe { *text.add(*at) } == 0).unwrap_or(0);
+        end + usize::from(with_terminator)
+    } else {
+        length as usize
+    };
+    // SAFETY: caller contract.
+    Ok(unsafe { core::slice::from_raw_parts(text, length) })
+}
+
+/// The units that the caller's buffer holds.
+///
+/// # Safety
+/// `length` is null or readable.
+unsafe fn capacity(buffer: *mut u16, length: *mut i32) -> Result<usize, NtStatus> {
+    if length.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: `dst_len` is writable. NT returns required UTF-16 units, not bytes.
-    unsafe { *dst_len = src.len() as i32 };
+    // SAFETY: caller contract.
+    let capacity = usize::try_from(unsafe { *length }).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    if capacity != 0 && buffer.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(capacity)
+}
+
+/// Give `result` and its length to the caller. Without a buffer only the length is asked for.
+///
+/// # Safety
+/// `buffer` is writable for `capacity` units, and `length` is writable.
+unsafe fn give(result: &[u16], buffer: *mut u16, capacity: usize, length: *mut i32) -> NtStatus {
+    // SAFETY: caller contract.
+    unsafe { *length = result.len() as i32 };
     if capacity == 0 {
         return STATUS_SUCCESS;
     }
-    if (capacity as usize) < src.len() {
+    if capacity < result.len() {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    // SAFETY: caller owns the writable `capacity` units. `ptr::copy` permits overlapping ranges.
-    unsafe { core::ptr::copy(src.as_ptr(), dst, src.len()) };
+    // SAFETY: caller contract; the result is a buffer of its own.
+    unsafe { core::ptr::copy_nonoverlapping(result.as_ptr(), buffer, result.len()) };
     STATUS_SUCCESS
-}
-
-fn ascii_only(src: &[u16]) -> Result<(), NtStatus> {
-    // Full Unicode normalization needs the NT normalization table for each form. ASCII is
-    // invariant under all supported forms and can be handled without a partial Unicode table.
-    if src.iter().any(|&ch| ch >= 0x80) {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
-    if src
-        .iter()
-        .enumerate()
-        .any(|(i, &ch)| ch == 0 && i + 1 != src.len())
-    {
-        return Err(STATUS_NO_UNICODE_TRANSLATION);
-    }
-    if src.iter().any(|&ch| ch < 0x20 && ch != 0) {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
-    Ok(())
 }
 
 /// `RtlNormalizeString(NORM_FORM, PCWSTR, INT, PWSTR, PINT)`.
@@ -111,25 +145,34 @@ pub unsafe extern "system" fn rtl_normalize_string(
     dst: *mut u16,
     dst_len: *mut i32,
 ) -> NtStatus {
-    if let Err(status) = check_form(form) {
-        return status;
-    }
-    // Form 13 is Nameprep: even ASCII may undergo case mapping. The separate IDN entry has
-    // Wine's literal ASCII fast path, but this general entry needs the normalization table.
-    if form == 13 {
-        return STATUS_NOT_SUPPORTED;
-    }
-    if dst_len.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let src = match unsafe { source(src, src_len, true) } {
-        Ok(src) => src,
-        Err(status) => return status,
+    let normalize = || -> Result<NtStatus, NtStatus> {
+        let table = table(form)?;
+        // SAFETY: caller contract.
+        let (text, capacity) =
+            unsafe { (source(src, src_len, true)?, capacity(dst, dst_len)?) };
+        if capacity == 0 {
+            // SAFETY: `capacity` refused a null pointer.
+            unsafe { *dst_len = normalization::estimated_length(&table, text.len()) as i32 };
+            return Ok(STATUS_SUCCESS);
+        }
+        match normalization::normalize(&table, text, capacity) {
+            // SAFETY: caller contract.
+            Ok(result) => Ok(unsafe { give(&result, dst, capacity, dst_len) }),
+            Err(Refusal::TooSmall { needed }) => {
+                // SAFETY: as above.
+                unsafe { *dst_len = needed as i32 };
+                Err(STATUS_BUFFER_TOO_SMALL)
+            }
+            Err(Refusal::NoText { at }) => {
+                // The position counts the first half of a pair as read.
+                let read = at + usize::from((0xd800..0xdc00).contains(&text[at]));
+                // SAFETY: as above.
+                unsafe { *dst_len = read as i32 };
+                Err(STATUS_NO_UNICODE_TRANSLATION)
+            }
+        }
     };
-    if let Err(status) = ascii_only(src) {
-        return status;
-    }
-    unsafe { copy_result(src, dst, dst_len) }
+    normalize().unwrap_or_else(|status| status)
 }
 
 /// `RtlIsNormalizedString(NORM_FORM, PCWSTR, INT, PBOOLEAN)`.
@@ -143,119 +186,46 @@ pub unsafe extern "system" fn rtl_is_normalized_string(
     src_len: i32,
     result: *mut u8,
 ) -> NtStatus {
-    if let Err(status) = check_form(form) {
-        return status;
-    }
-    if form == 13 {
-        return STATUS_NOT_SUPPORTED;
-    }
-    if result.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let src = match unsafe { source(src, src_len, false) } {
-        Ok(src) => src,
-        Err(status) => return status,
+    let check = || {
+        let table = table(form)?;
+        if result.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        // SAFETY: caller contract.
+        let text = unsafe { source(src, src_len, false)? };
+        normalization::is_normalized(&table, text).map_err(|_| STATUS_NO_UNICODE_TRANSLATION)
     };
-    if let Err(status) = ascii_only(src) {
-        return status;
-    }
-    unsafe { *result = 1 };
-    STATUS_SUCCESS
-}
-
-fn check_ascii_domain(src: &[u16], flags: u32, reject_ace: bool) -> Result<(), NtStatus> {
-    if flags & !(IDN_ALLOW_UNASSIGNED | IDN_USE_STD3_ASCII_RULES) != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    if src.is_empty() || src.len() > MAX_IDN_UNITS {
-        return Err(STATUS_INVALID_IDN_NORMALIZATION);
-    }
-    if src.iter().any(|&ch| ch >= 0x80) {
-        return Err(STATUS_NOT_SUPPORTED);
-    }
-    let logical_len = if src.last() == Some(&0) {
-        src.len() - 1
-    } else {
-        src.len()
-    };
-    if logical_len == 0 || src[..logical_len].contains(&0) {
-        return Err(STATUS_INVALID_IDN_NORMALIZATION);
-    }
-    let mut start = 0;
-    for end in 0..=logical_len {
-        if end != logical_len && src[end] != b'.' as u16 {
-            continue;
+    match check() {
+        Ok(normalized) => {
+            // SAFETY: caller contract; null was refused.
+            unsafe { *result = u8::from(normalized) };
+            STATUS_SUCCESS
         }
-        let label = &src[start..end];
-        if label.is_empty() && end != logical_len {
-            return Err(STATUS_INVALID_IDN_NORMALIZATION);
-        }
-        if label.len() > 63 {
-            return Err(STATUS_INVALID_IDN_NORMALIZATION);
-        }
-        if !label.is_empty() {
-            if flags & IDN_USE_STD3_ASCII_RULES != 0 {
-                if label[0] == b'-' as u16
-                    || label[label.len() - 1] == b'-' as u16
-                    || label
-                        .iter()
-                        .any(|&ch| !ch.is_ascii_alphanumeric_u16() && ch != b'-' as u16)
-                {
-                    return Err(STATUS_INVALID_IDN_NORMALIZATION);
-                }
-            }
-            if reject_ace
-                && label.len() >= 4
-                && label[0].eq_ignore_ascii_case_u16(b'x')
-                && label[1].eq_ignore_ascii_case_u16(b'n')
-                && label[2] == b'-' as u16
-                && label[3] == b'-' as u16
-            {
-                return Err(STATUS_NOT_SUPPORTED);
-            }
-        }
-        start = end + 1;
-    }
-    Ok(())
-}
-
-trait AsciiUnit {
-    fn is_ascii_alphanumeric_u16(self) -> bool;
-    fn eq_ignore_ascii_case_u16(self, other: u8) -> bool;
-}
-
-impl AsciiUnit for u16 {
-    fn is_ascii_alphanumeric_u16(self) -> bool {
-        (b'a' as u16..=b'z' as u16).contains(&self)
-            || (b'A' as u16..=b'Z' as u16).contains(&self)
-            || (b'0' as u16..=b'9' as u16).contains(&self)
-    }
-    fn eq_ignore_ascii_case_u16(self, other: u8) -> bool {
-        self == other as u16 || self == (other as char).to_ascii_uppercase() as u16
+        Err(status) => status,
     }
 }
 
-/// The common ASCII-only IDN path. Non-ASCII labels require Nameprep normalization data and
-/// Punycode; returning an error protects callers from incorrectly encoded DNS names.
-unsafe fn idn_ascii(
+type Convert = fn(&NormalizationTable, u32, &[u16]) -> Result<alloc::vec::Vec<u16>, NtStatus>;
+
+/// # Safety
+/// Pointers follow the NT caller contract.
+unsafe fn convert_name(
+    convert: Convert,
     flags: u32,
     src: *const u16,
     src_len: i32,
     dst: *mut u16,
     dst_len: *mut i32,
-    reject_ace: bool,
 ) -> NtStatus {
-    if dst_len.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let src = match unsafe { source(src, src_len, true) } {
-        Ok(src) => src,
-        Err(status) => return status,
+    let run = || {
+        // SAFETY: caller contract.
+        let (name, capacity) =
+            unsafe { (source(src, src_len, true)?, capacity(dst, dst_len)?) };
+        let result = convert(&table(FORM_IDNA)?, flags, name)?;
+        // SAFETY: caller contract.
+        Ok(unsafe { give(&result, dst, capacity, dst_len) })
     };
-    if let Err(status) = check_ascii_domain(src, flags, reject_ace) {
-        return status;
-    }
-    unsafe { copy_result(src, dst, dst_len) }
+    run().unwrap_or_else(|status: NtStatus| status)
 }
 
 /// `RtlIdnToNameprepUnicode(DWORD, PCWSTR, INT, PWSTR, PINT)`.
@@ -270,7 +240,11 @@ pub unsafe extern "system" fn rtl_idn_to_nameprep_unicode(
     dst: *mut u16,
     dst_len: *mut i32,
 ) -> NtStatus {
-    unsafe { idn_ascii(flags, src, src_len, dst, dst_len, false) }
+    if let Err(status) = domain_name::check_flags(flags) {
+        return status;
+    }
+    // SAFETY: caller contract.
+    unsafe { convert_name(domain_name::prepare, flags, src, src_len, dst, dst_len) }
 }
 
 /// `RtlIdnToAscii(DWORD, PCWSTR, INT, PWSTR, PINT)`.
@@ -285,7 +259,11 @@ pub unsafe extern "system" fn rtl_idn_to_ascii(
     dst: *mut u16,
     dst_len: *mut i32,
 ) -> NtStatus {
-    unsafe { idn_ascii(flags, src, src_len, dst, dst_len, false) }
+    if let Err(status) = domain_name::check_flags(flags) {
+        return status;
+    }
+    // SAFETY: caller contract.
+    unsafe { convert_name(domain_name::to_ascii, flags, src, src_len, dst, dst_len) }
 }
 
 /// `RtlIdnToUnicode(DWORD, PCWSTR, INT, PWSTR, PINT)`.
@@ -300,7 +278,8 @@ pub unsafe extern "system" fn rtl_idn_to_unicode(
     dst: *mut u16,
     dst_len: *mut i32,
 ) -> NtStatus {
-    unsafe { idn_ascii(flags, src, src_len, dst, dst_len, true) }
+    // SAFETY: caller contract.
+    unsafe { convert_name(domain_name::to_unicode, flags, src, src_len, dst, dst_len) }
 }
 
 #[used]
@@ -318,125 +297,4 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_idn_to_ascii as *const () as usize,
         rtl_idn_to_unicode as *const () as usize,
     ]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ascii_normalization_respects_explicit_and_terminated_lengths() {
-        let src = [b'A' as u16, b'.' as u16, 0, b'Z' as u16];
-        let mut dst = [0u16; 4];
-        let mut len = 2;
-        assert_eq!(
-            unsafe { rtl_normalize_string(1, src.as_ptr(), -1, dst.as_mut_ptr(), &mut len) },
-            STATUS_BUFFER_TOO_SMALL
-        );
-        assert_eq!(len, 3);
-        len = 3;
-        assert_eq!(
-            unsafe { rtl_normalize_string(1, src.as_ptr(), -1, dst.as_mut_ptr(), &mut len) },
-            STATUS_SUCCESS
-        );
-        assert_eq!((&dst[..3], len), (&src[..3], 3));
-        let mut normalized = 0u8;
-        assert_eq!(
-            unsafe { rtl_is_normalized_string(1, src.as_ptr(), -1, &mut normalized) },
-            STATUS_SUCCESS
-        );
-        assert_eq!(normalized, 1);
-        len = 2;
-        assert_eq!(
-            unsafe { rtl_normalize_string(2, src.as_ptr(), 2, dst.as_mut_ptr(), &mut len) },
-            STATUS_SUCCESS
-        );
-        assert_eq!(&dst[..2], &src[..2]);
-    }
-
-    #[test]
-    fn normalization_rejects_unsupported_unicode_without_touching_output() {
-        let composed = [0x00e9u16];
-        let mut dst = [0xaaaau16];
-        let mut len = 1;
-        assert_eq!(
-            unsafe { rtl_normalize_string(1, composed.as_ptr(), 1, dst.as_mut_ptr(), &mut len) },
-            STATUS_NOT_SUPPORTED
-        );
-        assert_eq!((dst[0], len), (0xaaaa, 1));
-        let mut normalized = 0x55u8;
-        assert_eq!(
-            unsafe { rtl_is_normalized_string(1, composed.as_ptr(), 1, &mut normalized) },
-            STATUS_NOT_SUPPORTED
-        );
-        assert_eq!(normalized, 0x55);
-        assert_eq!(
-            unsafe { rtl_normalize_string(0, composed.as_ptr(), 1, dst.as_mut_ptr(), &mut len) },
-            STATUS_INVALID_PARAMETER
-        );
-        let ascii = [b'A' as u16];
-        assert_eq!(
-            unsafe { rtl_normalize_string(13, ascii.as_ptr(), 1, dst.as_mut_ptr(), &mut len) },
-            STATUS_NOT_SUPPORTED
-        );
-    }
-
-    #[test]
-    fn ascii_idn_validates_labels_and_buffer_contract() {
-        let domain: Vec<u16> = "example.com".encode_utf16().collect();
-        let mut dst = [0u16; 16];
-        let mut len = 0;
-        assert_eq!(
-            unsafe {
-                rtl_idn_to_nameprep_unicode(
-                    2,
-                    domain.as_ptr(),
-                    domain.len() as i32,
-                    core::ptr::null_mut(),
-                    &mut len,
-                )
-            },
-            STATUS_SUCCESS
-        );
-        assert_eq!(len, domain.len() as i32);
-        len = 5;
-        assert_eq!(
-            unsafe {
-                rtl_idn_to_ascii(
-                    2,
-                    domain.as_ptr(),
-                    domain.len() as i32,
-                    dst.as_mut_ptr(),
-                    &mut len,
-                )
-            },
-            STATUS_BUFFER_TOO_SMALL
-        );
-        assert_eq!(len, domain.len() as i32);
-        len = dst.len() as i32;
-        assert_eq!(
-            unsafe {
-                rtl_idn_to_unicode(
-                    2,
-                    domain.as_ptr(),
-                    domain.len() as i32,
-                    dst.as_mut_ptr(),
-                    &mut len,
-                )
-            },
-            STATUS_SUCCESS
-        );
-        assert_eq!(&dst[..len as usize], &domain);
-
-        let bad = [b'-' as u16, b'a' as u16];
-        assert_eq!(
-            unsafe { rtl_idn_to_ascii(2, bad.as_ptr(), 2, dst.as_mut_ptr(), &mut len) },
-            STATUS_INVALID_IDN_NORMALIZATION
-        );
-        let unicode = [0x00e9u16];
-        assert_eq!(
-            unsafe { rtl_idn_to_ascii(0, unicode.as_ptr(), 1, dst.as_mut_ptr(), &mut len) },
-            STATUS_NOT_SUPPORTED
-        );
-    }
 }
