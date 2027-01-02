@@ -111,6 +111,11 @@ IMPORT NTSTATUS RtlIdnToAscii(uint32_t, const uint16_t *, int32_t, uint16_t *, i
 IMPORT NTSTATUS RtlIdnToUnicode(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT void RtlUnwindEx(void *, void *, void *, void *, void *, void *);
 IMPORT int __C_specific_handler(void *, void *, void *, void *);
+IMPORT NTSTATUS RtlCreateTimerQueue(HANDLE *);
+IMPORT NTSTATUS RtlCreateTimer(HANDLE, HANDLE *, void (*)(void *, uint8_t), void *, uint32_t, uint32_t, uint32_t);
+IMPORT NTSTATUS RtlDeleteTimerQueueEx(HANDLE, HANDLE);
+IMPORT NTSTATUS RtlRegisterWait(HANDLE *, HANDLE, void (*)(void *, uint8_t), void *, uint32_t, uint32_t);
+IMPORT NTSTATUS RtlDeregisterWaitEx(HANDLE, HANDLE);
 IMPORT void RtlUserThreadStart(void *, void *);
 IMPORT void RtlExitUserThread(NTSTATUS);
 IMPORT void *RtlAddVectoredExceptionHandler(uint32_t, void *);
@@ -3110,6 +3115,82 @@ static void restore_key(const char *path)
     eq("restore-refused", "unchanged", stored_number(key), 1);
     (void)NtClose(writer); (void)NtClose(file); (void)NtClose(other); (void)NtClose(key);
 }
+/* A process has as many timer queues, timers and registered waits as it wants. One thread can wait
+   for 63 objects besides its own event, so the waits need two. */
+enum { QUEUES = 6, CALLBACKS = 100, ONLY_ONCE = 8 };
+static struct { HANDLE done; unsigned calls, wanted, timed_out; unsigned char of[CALLBACKS]; } called;
+static void count_call(void *context, uint8_t timed_out)
+{
+    __atomic_add_fetch(&called.of[(uintptr_t)context], 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&called.timed_out, timed_out, __ATOMIC_SEQ_CST);
+    if (__atomic_add_fetch(&called.calls, 1, __ATOMIC_SEQ_CST) == called.wanted) (void)NtSetEvent(called.done, 0);
+}
+static void expect_calls(unsigned wanted)
+{
+    fill((unsigned char *)called.of, sizeof(called.of), 0);
+    called.calls = called.timed_out = 0; called.wanted = wanted;
+}
+static void calls_made(const char *name, unsigned contexts, unsigned each)
+{
+    int64_t timeout = -600000000ll; unsigned exact = 0;
+    status(name, NtWaitForSingleObject(called.done, 0, &timeout), SUCCESS);
+    for (unsigned i = 0; i < contexts; ++i) exact += called.of[i] == each;
+    eq(name, "exact", exact, contexts);
+}
+static void timer_wait_case(void)
+{
+    HANDLE queues[QUEUES], timer, objects[CALLBACKS], waits[CALLBACKS];
+    unsigned made = 0, ended = 0;
+    status("timer-done-event", NtCreateEvent(&called.done, 0x001f0003, 0, 1, 0), SUCCESS);
+    for (int i = 0; i < QUEUES; ++i) made += RtlCreateTimerQueue(&queues[i]) == SUCCESS;
+    eq("timer-queues", "made", made, QUEUES);
+    expect_calls(CALLBACKS); made = 0;
+    for (uintptr_t i = 0; i < CALLBACKS; ++i) {
+        made += RtlCreateTimer(queues[i < 40 ? 0 : i % QUEUES], &timer, count_call, (void *)i, 1 + i % 7, 0, 0) == SUCCESS;
+    }
+    eq("timers", "made", made, CALLBACKS);
+    calls_made("timers", CALLBACKS, 1);
+    for (int i = 1; i < QUEUES; ++i) ended += RtlDeleteTimerQueueEx(queues[i], (HANDLE)-1) == SUCCESS;
+    eq("timer-queues", "deleted", ended, QUEUES - 1);
+
+    expect_calls(5);
+    status("timer-period", RtlCreateTimer(queues[0], &timer, count_call, 0, 0, 1, 0), SUCCESS);
+    int64_t timeout = -600000000ll;
+    status("timer-period-wait", NtWaitForSingleObject(called.done, 0, &timeout), SUCCESS);
+    status("timer-period-delete", RtlDeleteTimerQueueEx(queues[0], (HANDLE)-1), SUCCESS);
+    unsigned calls = __atomic_load_n(&called.calls, __ATOMIC_SEQ_CST);
+    timeout = -200000;
+    status("timer-period-after", NtWaitForSingleObject(CURRENT_PROCESS, 0, &timeout), (NTSTATUS)0x102);
+    eq("timer-period-after", "calls", __atomic_load_n(&called.calls, __ATOMIC_SEQ_CST) - calls, 0);
+    status("timer-queue-again", RtlDeleteTimerQueueEx(queues[0], 0), (NTSTATUS)0xc0000008u);
+
+    expect_calls(CALLBACKS); made = 0;
+    for (uintptr_t i = 0; i < CALLBACKS; ++i) {
+        made += NtCreateEvent(&objects[i], 0x001f0003, 0, 1, 0) == SUCCESS
+            && RtlRegisterWait(&waits[i], objects[i], count_call, (void *)i, UINT32_MAX, 0) == SUCCESS;
+    }
+    eq("waits", "made", made, CALLBACKS);
+    for (int i = CALLBACKS; i--;) (void)NtSetEvent(objects[i], 0);
+    calls_made("waits", CALLBACKS, 1);
+    expect_calls(CALLBACKS);
+    for (int i = 0; i < CALLBACKS; ++i) (void)NtSetEvent(objects[i], 0);
+    calls_made("waits-again", CALLBACKS, 1);
+    eq("waits-again", "timed-out", called.timed_out, 0);
+    ended = 0;
+    for (int i = 0; i < CALLBACKS; ++i) ended += RtlDeregisterWaitEx(waits[i], (HANDLE)-1) == SUCCESS;
+    eq("waits-again", "ended", ended, CALLBACKS);
+    status("wait-ended", RtlDeregisterWaitEx(waits[99], 0), (NTSTATUS)0xc0000008u);
+
+    expect_calls(1);
+    status("wait-timeout", RtlRegisterWait(&waits[0], objects[0], count_call, 0, 10, ONLY_ONCE), SUCCESS);
+    calls_made("wait-timeout-call", 1, 1);
+    eq("wait-timeout-call", "timed-out", called.timed_out, 1);
+    status("wait-timeout-end", RtlDeregisterWaitEx(waits[0], (HANDLE)-1), SUCCESS);
+    for (int i = 0; i < CALLBACKS; ++i) (void)NtClose(objects[i]);
+    (void)NtClose(called.done);
+    ++completed;
+}
+
 static void restore_key_case(void)
 {
     restore_key("\\Registry\\Machine\\System\\ntos-restore");
@@ -3239,7 +3320,8 @@ void NtProcessStartup(void *peb)
     x86_process_case();
     x86_run_case();
     x86_debug_case();
-    eq("PASS", "cases", completed, 61);
+    timer_wait_case();
+    eq("PASS", "cases", completed, 62);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
