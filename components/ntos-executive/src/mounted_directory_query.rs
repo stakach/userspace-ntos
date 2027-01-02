@@ -82,6 +82,7 @@ impl MountedVolumeBackend {
                 if end != nt_fs::FatDirectoryWalkEnd::Complete {
                     return Err(status(nt_fs::STATUS_DATA_ERROR));
                 }
+                crate::writable_fs::retain_present_installed(&mut installed);
             }
             let overlay = match record.source {
                 nt_fs::LayeredOpenSource::Volume => return Err(NtStatus::INVALID_DEVICE_REQUEST),

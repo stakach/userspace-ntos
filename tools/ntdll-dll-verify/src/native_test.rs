@@ -89,6 +89,8 @@ const FILE_IMPORTS: &[&str] = &[
     "LdrUnloadDll",
     "LdrGetDllHandle",
     "LdrGetProcedureAddress",
+    "LdrRegisterDllNotification",
+    "LdrUnregisterDllNotification",
     "RtlFindExportedRoutineByName",
     "RtlNormalizeString",
     "RtlIsNormalizedString",

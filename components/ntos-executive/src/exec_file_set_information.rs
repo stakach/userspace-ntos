@@ -252,6 +252,7 @@ impl ExecNtHandler {
                 root,
                 &target[..target_len],
                 set_name.replace_if_exists,
+                None,
             )
         } else {
             crate::writable_fs::link(
