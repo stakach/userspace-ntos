@@ -44,6 +44,8 @@ mod resource_wait_trace;
 mod source_irp;
 #[path = "win32k_source_irp_aux.rs"]
 mod source_irp_aux;
+#[path = "win32k_subsystem/short_lock.rs"]
+mod short_lock;
 #[path = "win32k_subsystem/push_lock.rs"]
 mod push_lock;
 #[path = "win32k_subsystem/large_pool.rs"]
@@ -261,8 +263,9 @@ const PROVIDER_ARENA_LARGE_POOL_ID: u64 = 4;
 const PROVIDER_ARENA_FIRST_HOSTED_HEAP_ID: u64 = 5;
 static PROVIDER_ARENA_NEXT_HOSTED_HEAP_ID: AtomicU64 =
     AtomicU64::new(PROVIDER_ARENA_FIRST_HOSTED_HEAP_ID);
-static PROVIDER_METADATA_BUSY: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static PROVIDER_METADATA: short_lock::ShortLock = short_lock::ShortLock::new(b"provider-metadata");
+/// The lock of win32k's own heap, in the image and not in the heap: root reads it.
+static WIN32K_HEAP_LOCK: AtomicU64 = AtomicU64::new(nt_hosted_runtime::HOSTED_POOL_LOCK_FREE);
 static mut WIN32K_PROVIDER_ALLOCATIONS: Option<nt_provider_wait::ProviderAllocationCatalog> = None;
 static mut WIN32K_SOURCE_IRPS: Option<nt_io_manager::provider_source_irp::ProviderSourceIrpLedger> = None;
 static mut WIN32K_HOSTED_HEAP_ARENAS: Option<Vec<HostedHeapArena>> = None;
@@ -359,24 +362,11 @@ impl LockPoll {
     }
 }
 
-struct ProviderMetadataGuard;
+struct ProviderMetadataGuard(#[allow(dead_code)] short_lock::ShortLockGuard);
 
 impl ProviderMetadataGuard {
     fn acquire() -> Self {
-        let mut poll = LockPoll::new(b"provider-metadata");
-        while PROVIDER_METADATA_BUSY
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            poll.yield_once();
-        }
-        Self
-    }
-}
-
-impl Drop for ProviderMetadataGuard {
-    fn drop(&mut self) {
-        PROVIDER_METADATA_BUSY.store(false, Ordering::Release);
+        Self(PROVIDER_METADATA.acquire())
     }
 }
 
@@ -2098,7 +2088,8 @@ unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, Provid
 /// Root's view of the locks a win32k lane waits for by yielding. A holder needs only the
 /// processor to release them, so root lets it run before it stops the lane.
 pub(crate) unsafe fn short_lock_held() -> bool {
-    PROVIDER_METADATA_BUSY.load(Ordering::Acquire)
+    short_lock::any_held()
+        || WIN32K_HEAP_LOCK.load(Ordering::Acquire) != nt_hosted_runtime::HOSTED_POOL_LOCK_FREE
         || provider_pool_ready()
             && (&*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64))
                 .load(Ordering::Acquire) != nt_hosted_runtime::HOSTED_POOL_LOCK_FREE
@@ -4905,7 +4896,7 @@ extern "win64" fn s_ob_reference_object(object: u64) -> u64 {
     }
     if provider_pool_contains(object) {
         unsafe {
-            let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+            let _guard = WIN32K_SECTION_LIST.acquire();
             if registered_section_descriptor(object) {
                 return retain_section(object as *mut u8)
                     .unwrap_or_else(|| panic!("retired session Section pointer retained"));
@@ -5048,7 +5039,7 @@ extern "win64" fn s_ob_dereference_object(object: u64) -> u64 {
     if provider_pool_contains(object) {
         unsafe {
             let released = {
-                let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+                let _guard = WIN32K_SECTION_LIST.acquire();
                 registered_section_descriptor(object).then(|| {
                     let remaining = release_section(object as *mut u8)
                         .unwrap_or_else(|| panic!("session Section pointer reference underflow"));
@@ -7365,35 +7356,15 @@ extern "win64" fn s_rtl_multibyte_to_unicode_size(
 }
 
 const WIN32K_EX_WORK_CAPACITY: usize = 64;
-static WIN32K_EX_WORK_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static WIN32K_EX_WORK: short_lock::ShortLock = short_lock::ShortLock::new(b"ex-work");
 static mut WIN32K_EX_WORK_QUEUE: nt_kernel_exec::ExWorkQueue<WIN32K_EX_WORK_CAPACITY> =
     nt_kernel_exec::ExWorkQueue::new();
-
-struct Win32kExWorkGuard;
-
-impl Win32kExWorkGuard {
-    fn acquire() -> Self {
-        while WIN32K_EX_WORK_BUSY
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self
-    }
-}
-
-impl Drop for Win32kExWorkGuard {
-    fn drop(&mut self) {
-        WIN32K_EX_WORK_BUSY.store(false, Ordering::Release);
-    }
-}
 
 extern "win64" fn s_ex_queue_work_item(work_item: u64, queue_type: u32) {
     assert_ne!(work_item, 0, "ExQueueWorkItem null item");
     let routine = unsafe { read_unaligned((work_item + 0x10) as *const u64) };
     let parameter = unsafe { read_unaligned((work_item + 0x18) as *const u64) };
-    let _guard = Win32kExWorkGuard::acquire();
+    let _guard = WIN32K_EX_WORK.acquire();
     unsafe { (&mut *core::ptr::addr_of_mut!(WIN32K_EX_WORK_QUEUE)).enqueue(work_item, routine, parameter, queue_type) }
         .unwrap_or_else(|error| panic!("ExQueueWorkItem admission failed: {error:?}"));
 }
@@ -7406,7 +7377,7 @@ unsafe fn drain_win32k_ex_work() {
     }
     for _ in 0..WIN32K_EX_WORK_CAPACITY {
         let work = {
-            let _guard = Win32kExWorkGuard::acquire();
+            let _guard = WIN32K_EX_WORK.acquire();
             (&mut *core::ptr::addr_of_mut!(WIN32K_EX_WORK_QUEUE)).take_ready()
         };
         let Some(work) = work else { break; };
@@ -10263,31 +10234,9 @@ use nt_kernel_exec::session_section::{
 
 const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
 static WIN32K_SECTION_LIST_HEAD: AtomicU64 = AtomicU64::new(0);
-static WIN32K_SECTION_LIST_BUSY: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static WIN32K_SECTION_LIST: short_lock::ShortLock = short_lock::ShortLock::new(b"section-list");
 
-struct SectionListGuard;
-
-impl Drop for SectionListGuard {
-    fn drop(&mut self) {
-        WIN32K_SECTION_LIST_BUSY.store(false, Ordering::Release);
-    }
-}
-
-fn lock_section_descriptors() -> Option<SectionListGuard> {
-    for _ in 0..1_000_000 {
-        if WIN32K_SECTION_LIST_BUSY
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Some(SectionListGuard);
-        }
-        core::hint::spin_loop();
-    }
-    None
-}
-
-/// Caller holds `SectionListGuard`. Membership and exact pool generation are both required;
+/// Caller holds `WIN32K_SECTION_LIST`. Membership and exact pool generation are both required;
 /// a copied magic field or recycled allocation cannot authorize an object pointer.
 unsafe fn registered_section_descriptor(desc: u64) -> bool {
     if desc == 0 { return false; }
@@ -10308,7 +10257,7 @@ unsafe fn registered_section_descriptor(desc: u64) -> bool {
     false
 }
 
-/// Caller holds `SectionListGuard`; the descriptor is freed only after unlinking.
+/// Caller holds `WIN32K_SECTION_LIST`; the descriptor is freed only after unlinking.
 unsafe fn unlink_section_descriptor(desc: u64) -> bool {
     let mut previous = 0u64;
     let mut current = WIN32K_SECTION_LIST_HEAD.load(Ordering::Acquire);
@@ -10332,7 +10281,7 @@ unsafe fn unlink_section_descriptor(desc: u64) -> bool {
 }
 
 unsafe fn register_section_descriptor(desc: u64) {
-    let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+    let _guard = WIN32K_SECTION_LIST.acquire();
     let identity = provider_pool_allocation_identity(desc)
         .expect("session Section descriptor lacks exact pool allocation");
     assert!(bind_section_allocation_generation(desc as *mut u8, identity.allocation_generation));
@@ -10349,7 +10298,7 @@ unsafe fn try_unmap_section_view_addr(addr: u64) -> Option<i32> {
     }
     let backing_addr = win32k_heap_client_to_server(addr).unwrap_or(addr);
     let retired = {
-        let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+        let _guard = WIN32K_SECTION_LIST.acquire();
         let mut section = WIN32K_SECTION_LIST_HEAD.load(Ordering::Acquire);
         let mut scanned = 0usize;
         while section != 0 && scanned < 4096 {
@@ -10410,7 +10359,7 @@ unsafe fn unmap_section_view_addr(addr: u64) -> i32 {
 /// backing generation)`.
 unsafe fn session_section_for_view(base: u64, bytes: u64) -> Option<(u64, u64)> {
     let end = base.checked_add(bytes)?;
-    let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+    let _guard = WIN32K_SECTION_LIST.acquire();
     let mut section = WIN32K_SECTION_LIST_HEAD.load(Ordering::Acquire);
     let mut scanned = 0usize;
     while section != 0 && scanned < 4096 {
@@ -10432,7 +10381,7 @@ unsafe fn session_section_for_view(base: u64, bytes: u64) -> Option<(u64, u64)> 
 /// instead of receiving a synthetic private mapping.
 unsafe fn try_section_view(section: u64) -> Option<(u64, u64)> {
     let size = {
-        let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+        let _guard = WIN32K_SECTION_LIST.acquire();
         if !registered_section_descriptor(section)
             || section_reference_count(section as *const u8) == 0
         {
@@ -10448,7 +10397,7 @@ unsafe fn try_section_view(section: u64) -> Option<(u64, u64)> {
     let Some((base, generation)) = session_view::reserve(size) else {
         return Some((0, size));
     };
-    let _guard = lock_section_descriptors().expect("session Section list lock unavailable");
+    let _guard = WIN32K_SECTION_LIST.acquire();
     if registered_section_descriptor(section)
         && section_reference_count(section as *const u8) != 0
         && bind_section_backing(section as *mut u8, base, generation)
@@ -17431,6 +17380,8 @@ pub unsafe extern "C" fn win32k_subsystem_entry(heap_frames: u64) -> ! {
     if !unsafe { allocator::initialize_reserved_heap(heap_frames) } {
         park();
     }
+    // The lanes of win32k have one priority, so the holder runs when a waiter yields.
+    unsafe { allocator::share_heap_lock(&WIN32K_HEAP_LOCK, |_| crate::yield_now()) };
     if !provider_pool_ready() {
         print_str(b"[win32k-host] ERROR: provider pool metadata is not initialized\n");
         park();

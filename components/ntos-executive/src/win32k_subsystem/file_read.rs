@@ -1,7 +1,7 @@
 //! Pending kernel-mode reads issued by win32k's raw-input thread.
 
+use super::short_lock::ShortLock;
 use super::*;
-use core::sync::atomic::AtomicBool;
 use nt_io_manager::win32k_async_read_wire::{self as wire, AsyncReadRequest, AsyncReadResponse};
 use nt_io_manager::ReadWriteParameters;
 use nt_provider_wait::ProviderStackLanePin;
@@ -15,31 +15,11 @@ struct PendingRead {
     output_pin: Option<ProviderStackLanePin>,
 }
 
-static READS_BUSY: AtomicBool = AtomicBool::new(false);
+static READS: ShortLock = ShortLock::new(b"pending-reads");
 const MAX_PENDING_READS: usize = 64;
 static mut PENDING_READS: [Option<PendingRead>; MAX_PENDING_READS] =
     [const { None }; MAX_PENDING_READS];
 static mut NEXT_READ_ID: u64 = 1;
-
-struct ReadsGuard;
-
-impl ReadsGuard {
-    fn acquire() -> Self {
-        while READS_BUSY
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self
-    }
-}
-
-impl Drop for ReadsGuard {
-    fn drop(&mut self) {
-        READS_BUSY.store(false, Ordering::Release);
-    }
-}
 
 unsafe fn release_pin(pin: ProviderStackLanePin) {
     let released = {
@@ -62,7 +42,7 @@ unsafe fn reserve_read(
     output: u64,
     length: u32,
 ) -> Result<u64, i32> {
-    let _guard = ReadsGuard::acquire();
+    let _guard = READS.acquire();
     let reads = &mut *core::ptr::addr_of_mut!(PENDING_READS);
     let slot = reads
         .iter()
@@ -106,7 +86,7 @@ unsafe fn reserve_read(
 }
 
 unsafe fn retire_read(local_id: u64) {
-    let _guard = ReadsGuard::acquire();
+    let _guard = READS.acquire();
     let reads = &mut *core::ptr::addr_of_mut!(PENDING_READS);
     let Some(index) = reads
         .iter()
@@ -124,7 +104,7 @@ unsafe fn retire_read(local_id: u64) {
 }
 
 unsafe fn release_pins(local_id: u64) {
-    let _guard = ReadsGuard::acquire();
+    let _guard = READS.acquire();
     let reads = &mut *core::ptr::addr_of_mut!(PENDING_READS);
     let Some(read) = reads
         .iter_mut()
@@ -144,7 +124,7 @@ unsafe fn release_pins(local_id: u64) {
 }
 
 unsafe fn retain_token(local_id: u64, token: u64) {
-    let _guard = ReadsGuard::acquire();
+    let _guard = READS.acquire();
     let reads = &mut *core::ptr::addr_of_mut!(PENDING_READS);
     let Some(read) = reads
         .iter_mut()
@@ -163,7 +143,7 @@ unsafe fn release_completed(activation: ProviderStackEventActivation, handle: Op
     let mut cursor = 0;
     loop {
         let next = {
-            let _guard = ReadsGuard::acquire();
+            let _guard = READS.acquire();
             (&*core::ptr::addr_of!(PENDING_READS))
                 .iter()
                 .filter_map(Option::as_ref)
