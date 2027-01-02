@@ -143,3 +143,8 @@ EXPORTS
     NtSetValueKey
     NtSaveKey
     NtRestoreKey
+    LdrAddLoadAsDataTable
+    LdrGetFileNameFromLoadAsDataTable
+    LdrRemoveLoadAsDataTable
+    EtwEventRegister
+    EtwEventUnregister

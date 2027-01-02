@@ -867,7 +867,14 @@ REQUIRED = {
     ("wait-timeout-call", "exact"): 1,
     ("wait-timeout-call", "timed-out"): 1,
     ("wait-timeout-end", "status"): 0,
-    ("PASS", "cases"): 62,
+    ("data-file", "added"): 300,
+    ("data-file", "named"): 300,
+    ("data-file", "removed"): 300,
+    ("data-file-gone", "status"): 0xC0000225,
+    ("provider", "registered"): 1024,
+    ("provider", "one-too-many"): 8,
+    ("provider", "unregistered"): 1024,
+    ("PASS", "cases"): 63,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
