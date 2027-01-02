@@ -25,6 +25,19 @@ fn parameter_index(function: &syn::ItemFn, name: &str) -> usize {
         .expect("native loader parameter")
 }
 
+/// `expansion`, or `Some` of a reborrow of it.
+fn names_the_expansion(argument: &syn::Expr) -> bool {
+    struct Named(bool);
+    impl<'ast> Visit<'ast> for Named {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            self.0 |= path.path.is_ident("expansion");
+        }
+    }
+    let mut named = Named(false);
+    named.visit_expr(argument);
+    named.0
+}
+
 #[derive(Default)]
 struct Calls(Vec<(String, Vec<syn::Expr>)>);
 impl<'ast> Visit<'ast> for Calls {
@@ -70,8 +83,7 @@ fn recursive_snap_and_forwarders_retain_one_caller_owned_expansion_context() {
             {
                 let expansion_index = parameter_index(&function(&callee), "expansion");
                 assert!(
-                    matches!(arguments.get(expansion_index), Some(syn::Expr::Path(path))
-                    if path.path.is_ident("expansion")),
+                    arguments.get(expansion_index).is_some_and(names_the_expansion),
                     "{name} must forward the actual shared context to {callee}"
                 );
             }
