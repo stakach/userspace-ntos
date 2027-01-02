@@ -1453,6 +1453,52 @@ fn an_older_parent_does_not_wait_for_the_parent_of_a_receive_child() {
     assert_eq!(f.lanes.running(), Some(dispatch.lane()));
 }
 
+/// The same holds when a resumed Receive is armed again with its next child (#1590).
+#[test]
+fn an_older_parent_does_not_wait_for_a_receive_that_is_armed_again() {
+    let mut f = Fixture::new();
+    let (disk, disk_dispatch) = f.parent(1);
+    let mut older = f
+        .receiver
+        .suspend_for_nested_execution(disk, disk_dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    let (route, dispatch) = f.parent(2);
+    let owner = receive_owner(dispatch);
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    f.lanes.reserve_receive_capacity(dispatch.lane(), reply, owner).unwrap();
+    let mut first = f
+        .receiver
+        .suspend_for_nested_execution(route, dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    let receipt = child_settlement();
+    let key = crate::SuspensionKey::receive(1);
+    f.lanes.admit_receive_owned(&first, key, 1, owner, receipt.admission_key(), 123).unwrap();
+    f.lanes.begin_receive_restore(&first, key, owner, &receipt, 0).unwrap();
+    f.receiver
+        .resume_nested_execution(&mut first, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+
+    f.lanes.reserve_receive_rearm_capacity(dispatch.lane(), reply, key, owner).unwrap();
+    let again = f
+        .receiver
+        .suspend_for_nested_execution(route, dispatch, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(
+        f.receiver.resume_nested_execution(&mut older, &mut f.lanes, &f.peers, no_query),
+        Err(NestedExecutionError::Busy),
+        "parked again, it is on the root stack again"
+    );
+    let next = child_settlement();
+    let next_key = crate::SuspensionKey::receive(next.admission_key().admission_sequence());
+    f.lanes
+        .rearm_receive_owned(&again, key, next_key, 2, owner, next.admission_key(), 456)
+        .unwrap();
+    f.receiver
+        .resume_nested_execution(&mut older, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+    assert_eq!(f.lanes.running(), Some(disk_dispatch.lane()));
+}
+
 /// The mark belongs to one stay. A parent that is parked again is on the root stack again.
 #[test]
 fn a_parent_that_is_parked_again_takes_its_place_in_the_order() {
