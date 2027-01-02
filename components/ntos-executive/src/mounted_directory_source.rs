@@ -29,9 +29,9 @@ pub(crate) fn capture_directory_source(
             // that exact captured name and retain the upper open File for the later callback.
             let name = opened_name.strip_prefix(&[b'\\' as u16]).unwrap_or(opened_name);
             let mut relative = Vec::new();
-            relative.try_reserve_exact(name.len())
+            relative.try_reserve_exact(nt_fs::volume_path_capacity(name))
                 .map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
-            relative.resize(name.len(), 0);
+            relative.resize(nt_fs::volume_path_capacity(name), 0);
             let length = if name.is_empty() {
                 0
             } else {

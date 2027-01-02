@@ -523,7 +523,7 @@ impl ExecNtHandler {
             // through to a REAL file system: a create that cannot be satisfied still fails
             // with the correct NTSTATUS, and no handle is fabricated.
             let (st, file_id, information) = crate::writable_fs::create(
-                relative,
+                nt_fs::CreateName::spelled(relative, name16),
                 desired_access,
                 file_attributes,
                 share_access,
@@ -599,7 +599,7 @@ impl ExecNtHandler {
                     }
                 }
                 let (st, file_id, information) = crate::writable_fs::create(
-                    relative,
+                    nt_fs::CreateName::spelled(relative, name16),
                     desired_access,
                     file_attributes,
                     share_access,

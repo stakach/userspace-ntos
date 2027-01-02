@@ -923,7 +923,8 @@ impl MountedVolumeBackend {
         };
         let parameters = &owner.parameters;
         let (status, opened, information) = unsafe {
-            crate::writable_fs::create_prepared_overlay_relative_if_mounted(relative, parent,
+            crate::writable_fs::create_prepared_overlay_relative_if_mounted(
+                nt_fs::CreateName::spelled(relative, &owner.name), parent,
                 import, parameters.desired_access.bits(), parameters.file_attributes,
                 parameters.share_access.bits(), disposition, options)
         };
@@ -1235,7 +1236,7 @@ impl MountedVolumeBackend {
             }
             let (result, opened, information) = unsafe {
                 crate::writable_fs::create(
-                    relative,
+                    nt_fs::CreateName::spelled(relative, units),
                     access,
                     parameters.file_attributes,
                     share,

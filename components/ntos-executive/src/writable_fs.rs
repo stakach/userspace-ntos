@@ -1799,7 +1799,7 @@ pub(crate) fn volume_path_into(
 /// `NtCreateFile` / `NtOpenFile` against the writable volume. Returns
 /// `(status, Some(volume file-object id), information)`.
 pub(crate) unsafe fn create(
-    relative: &[u8],
+    name: nt_fs::CreateName<'_>,
     desired_access: u32,
     file_attributes: u32,
     share_access: u32,
@@ -1811,7 +1811,7 @@ pub(crate) unsafe fn create(
         Err(status) => return (status, None, 0),
     };
     let result = fs.zw_create_file_relative(
-        relative,
+        name,
         desired_access,
         file_attributes,
         share_access,
@@ -1847,7 +1847,7 @@ pub(crate) unsafe fn create(
 /// Complete a lower-layer CREATE using only the already mounted, resident namespace.
 /// Native FAT reads and snapshot restoration belong to their retained outer owners.
 pub(crate) unsafe fn create_prepared_overlay_relative_if_mounted(
-    relative: &[u8], parent: Option<&[u8]>, import: Option<(nt_fs::FileMetadata, alloc::vec::Vec<u8>)>,
+    name: nt_fs::CreateName<'_>, parent: Option<&[u8]>, import: Option<(nt_fs::FileMetadata, alloc::vec::Vec<u8>)>,
     desired_access: u32, file_attributes: u32, share_access: u32, disposition: u32,
     options: u32,
 ) -> (u32, Option<u64>, u64) {
@@ -1857,7 +1857,7 @@ pub(crate) unsafe fn create_prepared_overlay_relative_if_mounted(
         Err(status) => return (status, None, 0),
     };
     let imported = import.is_some();
-    let result = fs.create_prepared_overlay_relative(relative, parent, import,
+    let result = fs.create_prepared_overlay_relative(name, parent, import,
         desired_access, file_attributes, share_access, disposition, options);
     if result.status != nt_fs::STATUS_SUCCESS {
         return (result.status, None, 0);
@@ -1882,7 +1882,7 @@ pub(crate) unsafe fn create_prepared_overlay_relative_if_mounted(
 /// Resolution starts from the filesystem's parent node identity; no absolute path is synthesized.
 pub(crate) unsafe fn create_relative_to_directory(
     root_file_id: u64,
-    relative: &[u8],
+    name: nt_fs::CreateName<'_>,
     desired_access: u32,
     file_attributes: u32,
     share_access: u32,
@@ -1895,7 +1895,7 @@ pub(crate) unsafe fn create_relative_to_directory(
     };
     let result = fs.zw_create_file_relative_to_directory(
         root_file_id,
-        relative,
+        name,
         desired_access,
         file_attributes,
         share_access,

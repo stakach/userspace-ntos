@@ -6,6 +6,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use nt_nls::case_fold::fold_char;
+
 /// The v0.1 volume device (spec §6.3).
 pub const MEMFS_VOLUME: &str = r"\Device\MemFsVolume0";
 pub const DOS_DRIVE_FIXED: u8 = 3;
@@ -203,7 +205,71 @@ pub fn named_pipe_root_name(path: &[u16]) -> Option<&[u16]> {
         .then(|| &rest[..rest.len().min(1)])
 }
 
+/// The name for a CREATE, and how the caller spelled it.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateName<'a> {
+    /// The folded path that finds the file.
+    pub path: &'a [u8],
+    /// The caller's name, with or without its directories. A new entry takes its last component.
+    spelling: &'a [u16],
+}
+
+impl<'a> CreateName<'a> {
+    pub const fn spelled(path: &'a [u8], spelling: &'a [u16]) -> Self {
+        Self { path, spelling }
+    }
+
+    /// The path as UTF-16LE for an information buffer, with the caller's spelling of its last
+    /// component. `None` if it does not fit.
+    pub fn encode_utf16le(&self, output: &mut [u8]) -> Option<usize> {
+        let path = core::str::from_utf8(self.path).ok()?;
+        let leaf = path.rfind('\\').map_or(0, |separator| separator + 1);
+        let (parent, leaf) = path.split_at(leaf);
+        let mut length = 0;
+        let mut push = |unit: u16| -> Option<()> {
+            output
+                .get_mut(length..length + 2)?
+                .copy_from_slice(&unit.to_le_bytes());
+            length += 2;
+            Some(())
+        };
+        parent.encode_utf16().try_for_each(&mut push)?;
+        match self.leaf_spelling(leaf) {
+            Some(spelling) => spelling.iter().copied().try_for_each(&mut push)?,
+            None => leaf.encode_utf16().try_for_each(&mut push)?,
+        }
+        Some(length)
+    }
+
+    /// The caller's spelling of `leaf`, the last component of the folded path. The caller can have
+    /// used another name of the same directory, as `C:\Windows` is one for the installed root.
+    pub(crate) fn leaf_spelling(&self, leaf: &str) -> Option<&'a [u16]> {
+        let spelling = self
+            .spelling
+            .rsplit(is_separator)
+            .find(|component| !component.is_empty() && **component != [u16::from(b'.')])?;
+        char::decode_utf16(spelling.iter().copied())
+            .map(|character| character.ok().map(fold_char))
+            .eq(leaf.chars().map(|character| Some(fold_char(character))))
+            .then_some(spelling)
+    }
+}
+
+/// A file that no caller named, such as one the system makes for itself: its name is the path's.
+impl<'a> From<&'a [u8]> for CreateName<'a> {
+    fn from(path: &'a [u8]) -> Self {
+        Self::spelled(path, &[])
+    }
+}
+
+impl<'a, const LENGTH: usize> From<&'a [u8; LENGTH]> for CreateName<'a> {
+    fn from(path: &'a [u8; LENGTH]) -> Self {
+        Self::spelled(path, &[])
+    }
+}
+
 /// A volume-relative path being built: folded components with one separator between two of them.
+/// It is UTF-8, in which no byte of a longer character is a separator.
 struct VolumePath<'a> {
     out: &'a mut [u8],
     len: usize,
@@ -228,9 +294,11 @@ impl VolumePath<'_> {
         if self.len != 0 {
             self.push_byte(b'\\')?;
         }
-        for &unit in component {
-            let byte = u8::try_from(unit).ok().filter(u8::is_ascii)?;
-            self.push_byte(byte.to_ascii_lowercase())?;
+        for character in char::decode_utf16(component.iter().copied()) {
+            let mut encoded = [0; 4];
+            for &byte in fold_char(character.ok()?).encode_utf8(&mut encoded).as_bytes() {
+                self.push_byte(byte)?;
+            }
         }
         Some(())
     }
@@ -347,8 +415,13 @@ pub fn nt_file_relative_path_into(path: &[u16], out: &mut [u8]) -> Option<usize>
     (relative.len != 0).then_some(relative.len)
 }
 
+/// Room for the folded UTF-8 of any name of this length: one UTF-16 unit takes three bytes at most.
+pub const fn volume_path_capacity(name: &[u16]) -> usize {
+    name.len().saturating_mul(3)
+}
+
 pub fn nt_path_to_volume_relative(path: &[u16], system_root: &[u8]) -> Option<Vec<u8>> {
-    let mut out = alloc::vec![0u8; path.len().saturating_add(system_root.len())];
+    let mut out = alloc::vec![0u8; volume_path_capacity(path).saturating_add(system_root.len())];
     let len = nt_path_to_volume_relative_into(path, system_root, &mut out)?;
     out.truncate(len);
     Some(out)
