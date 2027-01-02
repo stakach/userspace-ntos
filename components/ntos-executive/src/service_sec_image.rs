@@ -7084,9 +7084,7 @@ unsafe fn service_private_guard_page_fault(
     let Some(vm_map) = process_vm_region_map_mut(pi) else {
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     };
-    let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-    let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-    *before = *vm_map;
+    let before = vm_map.clone();
     let Some(extent) = before.extent_at(page) else {
         return Ok(false);
     };
@@ -7101,7 +7099,7 @@ unsafe fn service_private_guard_page_fault(
     else {
         return Ok(false);
     };
-    *after = *before;
+    let mut after = before;
     let plan = after.protect(page, nt_address_space::PAGE_SIZE, new_protection)?;
     let map_result = if resident.is_some() {
         vm_reprotect_private_page(
@@ -7123,7 +7121,7 @@ unsafe fn service_private_guard_page_fault(
         )
     };
     map_result?;
-    *vm_map = *after;
+    *vm_map = after;
 
     let mut teb_write_ok = false;
     if nt_handler
@@ -9092,8 +9090,6 @@ pub(crate) unsafe fn service_win32k_mm_request(
         print_hex(status);
         print_str(b" vad=");
         print_u64(process_vm_region_map(pi).map_or(0, |map| map.extent_count() as u64));
-        print_str(b"/");
-        print_u64(crate::VM_REGION_CAPACITY as u64);
         print_str(b"\n");
     };
 

@@ -65,17 +65,15 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_HANDLE);
         }
         let vm_map = process_vm_region_map_mut(runtime.pi).ok_or(STATUS_INVALID_HANDLE)?;
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
-        *after = *before;
+        let before = vm_map.clone();
+        let mut after = before.clone();
         let plan = after.free(
             request.deallocation_stack(),
             0,
             nt_address_space::MEM_RELEASE,
         )?;
         let (ownership_base, ownership_size) = plan
-            .ownership_range(before)
+            .ownership_range(&before)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         hosted_thread_memory_retirement_access(runtime.pi as u64, ownership_base, ownership_size)?;
         let released_commit = before
@@ -94,7 +92,7 @@ impl ExecNtHandler {
             page += nt_address_space::PAGE_SIZE;
         }
         self.release_process_commit(runtime.process.pid, released_commit);
-        *vm_map = *after;
+        *vm_map = after;
         USER_STACK_VAD_RELEASES.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

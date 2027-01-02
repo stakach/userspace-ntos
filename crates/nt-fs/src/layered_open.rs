@@ -17,9 +17,8 @@ pub fn join_layered_relative_name_into(
     child: &[u16],
     output: &mut [u16],
 ) -> Result<usize, u32> {
-    let mut folded = [0u8; LAYERED_OPEN_NAME_CAP];
     let mut relative = [0u8; LAYERED_OPEN_NAME_CAP];
-    super::path::nt_file_relative_path_into(child, &mut folded, &mut relative)
+    super::path::nt_file_relative_path_into(child, &mut relative)
         .ok_or(STATUS_OBJECT_NAME_INVALID)?;
     let separator = usize::from(!parent.is_empty() && parent.last() != Some(&(b'\\' as u16)));
     let length = parent

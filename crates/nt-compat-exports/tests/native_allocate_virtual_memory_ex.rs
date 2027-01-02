@@ -32,7 +32,7 @@ fn placeholders_use_the_prepared_region_map() {
     let body = &HANDLER[start..];
     let body = &body[..body.find("\n    }\n").unwrap()];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
-    let snapshot = at("*before = *vm_map;");
+    let snapshot = at("let after = &mut before.clone();");
     let replace = at("after.replace_placeholder(");
     let mark = at("after.mark_placeholder(");
     let commit = at("prepare_process_commit_charge(");
@@ -52,8 +52,8 @@ fn views_replace_placeholders_in_the_prepared_region_map() {
     let start = HANDLER.find("unsafe fn map_generic_section_view_internal(").unwrap();
     let body = &HANDLER[start..];
     let body = &body[..body.find("\n    }\n").unwrap()];
-    let snapshot = body.find("*before = *vm_map;").unwrap();
+    let snapshot = body.find("let after = &mut before.clone();").unwrap();
     let replace = body.find("after.replace_placeholder(").unwrap();
-    let commit = body.find("*vm_map = *after;").unwrap();
+    let commit = body.find("*vm_map = after.clone();").unwrap();
     assert!(snapshot < replace && replace < commit);
 }

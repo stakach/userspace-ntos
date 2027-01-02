@@ -62,18 +62,12 @@ impl IncrementalImageLayoutCapture {
     /// parse error leaves the stage unchanged, so no later window is accidentally authorized.
     pub fn complete_window(&mut self, bytes: &[u8]) -> Result<Option<PeLayout>, PeError> {
         let request = self.next_window().ok_or(PeError::Truncated)?;
-        if request.length == 0 || bytes.len() != request.length {
+        if bytes.len() != request.length {
             return Err(PeError::Truncated);
         }
         match &self.stage {
             CaptureStage::Initial => {
-                let nt_offset = Headers::capture_nt_offset(bytes)?;
-                if (nt_offset as u64)
-                    .checked_add(24)
-                    .is_none_or(|end| end > self.file_size)
-                {
-                    return Err(PeError::Truncated);
-                }
+                let nt_offset = Headers::capture_nt_offset(bytes, self.file_size)?;
                 match Headers::parse_nt_window(bytes, nt_offset, nt_offset, self.file_size) {
                     Ok(headers) if table_end(&headers)? <= bytes.len() => {
                         let layout = PeLayout::from_headers(bytes, headers)?;
@@ -160,7 +154,7 @@ fn read_window<E>(
     let available = file_size.checked_sub(offset).ok_or(PeError::Truncated)?;
     let length = available.min(buffer.len() as u64) as usize;
     if length == 0 {
-        return Err(PeError::Truncated.into());
+        return Ok(0);
     }
     let actual = read(offset, &mut buffer[..length]).map_err(ImageHeaderCaptureError::Read)?;
     if actual != length {

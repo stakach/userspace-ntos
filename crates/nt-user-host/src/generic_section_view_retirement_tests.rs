@@ -42,7 +42,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
     ));
     let view = sections.view_for_page(2, BASE + 0x1000).unwrap().1;
 
-    let mut vad = VmRegionMap::<8>::new(BASE, 0x100000);
+    let mut vad = <VmRegionMap>::new(BASE, 0x100000);
     let allocation = vad
         .allocate_mapped_between(
             Some(BASE),
@@ -54,12 +54,10 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
         )
         .unwrap();
     assert_eq!((allocation.base, allocation.size), (BASE, SIZE));
-    let mut committed = VmCommittedRangeTable::<8>::new();
+    let mut committed = <VmCommittedRangeTable>::new();
     committed
         .register(VmCommittedRange::mapped(BASE, SIZE, PAGE_READWRITE))
         .unwrap();
-    let mut vad_scratch = vad;
-    let mut committed_scratch = committed;
 
     let mut attempted = [0u64; 3];
     let mut count = 0usize;
@@ -70,9 +68,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
             &sections,
             &vad,
             &committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
-        ),
+        ).map(drop),
         Ok(())
     );
     let failed = (BASE..BASE + SIZE)
@@ -100,9 +96,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
             &sections,
             &vad,
             &committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
-        ),
+        ).map(drop),
         Ok(())
     );
     for _ in (BASE..BASE + SIZE).step_by(0x1000) {
@@ -119,8 +113,6 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
             &mut sections,
             &mut vad,
             &mut committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
         ),
         Ok(())
     );
@@ -150,17 +142,15 @@ fn stale_generic_section_view_cannot_retire_replacement_at_same_base() {
         2, MemoryLifetime::Process(process), section, BASE, SIZE, 0,
     ));
     let stale = sections.view_for_page(2, BASE).unwrap().1;
-    let mut vad = VmRegionMap::<8>::new(BASE, 0x100000);
+    let mut vad = <VmRegionMap>::new(BASE, 0x100000);
     vad.allocate_mapped_between(
         Some(BASE), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, BASE, 0x100000,
     )
     .unwrap();
-    let mut committed = VmCommittedRangeTable::<8>::new();
+    let mut committed = <VmCommittedRangeTable>::new();
     committed
         .register(VmCommittedRange::mapped(BASE, SIZE, PAGE_READWRITE))
         .unwrap();
-    let mut vad_scratch = vad;
-    let mut committed_scratch = committed;
 
     assert_eq!(
         prepare_generic_section_view_retirement(
@@ -169,9 +159,7 @@ fn stale_generic_section_view_cannot_retire_replacement_at_same_base() {
             &sections,
             &vad,
             &committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
-        ),
+        ).map(drop),
         Ok(())
     );
     assert_eq!(sections.unmap_view_identity(stale), Some(stale));
@@ -187,8 +175,6 @@ fn stale_generic_section_view_cannot_retire_replacement_at_same_base() {
             &mut sections,
             &mut vad,
             &mut committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
         ),
         Err(nt_memory_manager::STATUS_NOT_MAPPED_VIEW)
     );
@@ -218,14 +204,12 @@ fn missing_committed_record_fails_before_detach() {
         2, MemoryLifetime::Process(process), section, BASE, SIZE, 0,
     ));
     let view = sections.view_for_page(2, BASE).unwrap().1;
-    let mut vad = VmRegionMap::<8>::new(BASE, 0x100000);
+    let mut vad = <VmRegionMap>::new(BASE, 0x100000);
     vad.allocate_mapped_between(
         Some(BASE), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, BASE, 0x100000,
     )
     .unwrap();
-    let mut committed = VmCommittedRangeTable::<8>::new();
-    let mut vad_scratch = vad;
-    let mut committed_scratch = committed;
+    let mut committed = <VmCommittedRangeTable>::new();
 
     assert_eq!(
         prepare_generic_section_view_retirement(
@@ -234,9 +218,7 @@ fn missing_committed_record_fails_before_detach() {
             &sections,
             &vad,
             &committed,
-            &mut vad_scratch,
-            &mut committed_scratch,
-        ),
+        ).map(drop),
         Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES)
     );
     assert_eq!(sections.view_for_page(2, BASE).unwrap().1, view);

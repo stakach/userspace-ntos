@@ -444,10 +444,8 @@ impl ExecNtHandler {
         )?;
 
         if process_committed_mapping_basic_information(pi as u64, page).is_some() {
-            let before = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_BEFORE);
-            let after = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
-            *before = process_committed_mapping_snapshot(pi as u64).ok_or(STATUS_INVALID_HANDLE)?;
-            *after = *before;
+            let mut after =
+                process_committed_mapping_snapshot(pi as u64).ok_or(STATUS_INVALID_HANDLE)?;
             let change = after.clear_guard(page)?;
             debug_assert_eq!(change.new_protection, plan.protection);
             let mut new = old;
@@ -482,8 +480,7 @@ impl ExecNtHandler {
             );
         } else {
             let map = process_vm_region_map_mut(pi).ok_or(STATUS_INVALID_HANDLE)?;
-            let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-            *after = *map;
+            let mut after = map.clone();
             after.protect(page, PAGE_SIZE, plan.protection)?;
             if resident.is_some() {
                 vm_reprotect_private_page(
@@ -495,7 +492,7 @@ impl ExecNtHandler {
                     target.pml4,
                 )?;
             }
-            *map = *after;
+            *map = after;
         }
         if let Some(transition) = transition {
             pagefile

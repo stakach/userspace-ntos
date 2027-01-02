@@ -28,18 +28,14 @@ pub(crate) fn capture_directory_source(
             // It has no installed DirectoryOpen; reconstruct only the lower lookup key from
             // that exact captured name and retain the upper open File for the later callback.
             let name = opened_name.strip_prefix(&[b'\\' as u16]).unwrap_or(opened_name);
-            let mut folded = Vec::new();
-            folded.try_reserve_exact(name.len())
-                .map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
-            folded.resize(name.len(), 0);
             let mut relative = Vec::new();
-            relative.try_reserve_exact(name.len())
+            relative.try_reserve_exact(nt_fs::volume_path_capacity(name))
                 .map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
-            relative.resize(name.len(), 0);
+            relative.resize(nt_fs::volume_path_capacity(name), 0);
             let length = if name.is_empty() {
                 0
             } else {
-                nt_fs::nt_file_relative_path_into(name, &mut folded, &mut relative)
+                nt_fs::nt_file_relative_path_into(name, &mut relative)
                     .ok_or(nt_fs::STATUS_OBJECT_NAME_INVALID)?
             };
             relative.truncate(length);

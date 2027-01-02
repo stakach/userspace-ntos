@@ -17,7 +17,7 @@ const PREFERRED: u64 = 0x0000_07ff_b600_0000;
 const IMAGE_SIZE: u64 = 0x2b_1000;
 const ALLOCATION: u32 = MEM_RESERVE | MEM_COMMIT;
 
-fn occupied_process(upper: u64, low_size: u64) -> VmRegionMap<8> {
+fn occupied_process(upper: u64, low_size: u64) -> VmRegionMap {
     let mut map = VmRegionMap::new(0, upper);
     map.allocate_between(
         Some(AUTO_FLOOR),
@@ -42,7 +42,7 @@ fn request() -> ImageViewPlacementRequest {
     }
 }
 
-fn place(map: &mut VmRegionMap<8>) -> ImageViewPlacement {
+fn place(map: &mut VmRegionMap) -> ImageViewPlacement {
     let allocation = match map.allocate_mapped_between(
         Some(PREFERRED),
         IMAGE_SIZE,
@@ -110,7 +110,7 @@ fn real_conflict_still_relocates_but_explicit_conflicting_view_does_not() {
         USER_LIMIT,
     )
     .unwrap();
-    let before = map;
+    let before = map.clone();
     assert_eq!(
         map.allocate_mapped_between(
             Some(PREFERRED),
@@ -134,7 +134,7 @@ fn real_conflict_still_relocates_but_explicit_conflicting_view_does_not() {
 #[test]
 fn wider_vad_authority_does_not_expand_private_policy_or_ignore_zero_bits() {
     let mut map = occupied_process(USER_LIMIT, 0x18_0000);
-    let before = map;
+    let before = map.clone();
     assert_eq!(
         map.allocate_between(
             Some(PREFERRED),

@@ -1,3 +1,6 @@
+use crate::committed_ranges::VM_COMMITTED_QUERY_INSPECTIONS;
+use crate::region_map::VM_BASIC_EXTENT_INSPECTIONS;
+use crate::shared_list::LimitedMemory;
 use super::*;
 
 #[test]
@@ -47,7 +50,7 @@ fn secured_virtual_memory_handles_do_not_alias_and_owner_retirement_is_exact() {
 
 #[test]
 fn secured_recommit_preserves_access_and_reset_ignores_protection() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x10_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -62,7 +65,7 @@ fn secured_recommit_preserves_access_and_reset_ignores_protection() {
         .unwrap();
 
     for protection in [PAGE_READONLY, PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
-        let mut after = map;
+        let mut after = map.clone();
         let plan = after
             .allocate(Some(allocation.base + 0x1001), 1, MEM_COMMIT, protection)
             .unwrap();
@@ -100,7 +103,7 @@ fn secured_recommit_preserves_access_and_reset_ignores_protection() {
 
 #[test]
 fn secured_release_checks_whole_allocation_but_decommit_only_checks_its_pages() {
-    let mut before = VmRegionMap::<8>::new(0x10000, 0x10_0000);
+    let mut before = <VmRegionMap>::new(0x10000, 0x10_0000);
     let allocation = before
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -115,13 +118,13 @@ fn secured_release_checks_whole_allocation_but_decommit_only_checks_its_pages() 
         .unwrap();
 
     for offset in [0, 0x1000, 0x2000] {
-        let mut after = before;
+        let mut after = before.clone();
         let plan = after
             .free(allocation.base + offset, PAGE_SIZE, MEM_RELEASE)
             .unwrap();
         assert!(!secured.permits_free(4, &before, plan));
         assert!(secured.permits_free(8, &before, plan));
-        let mut after = before;
+        let mut after = before.clone();
         let plan = after
             .free(allocation.base + offset, PAGE_SIZE, MEM_DECOMMIT)
             .unwrap();
@@ -130,7 +133,7 @@ fn secured_release_checks_whole_allocation_but_decommit_only_checks_its_pages() 
     assert!(!secured.conflicts_with_delete(4, allocation.base + 0x2004, 0));
     assert!(secured.permits_protection(4, allocation.base + 0x2004, 0, PAGE_NOACCESS));
     secured.retire_owner(4);
-    let mut after = before;
+    let mut after = before.clone();
     let plan = after.free(allocation.base, 0, MEM_RELEASE).unwrap();
     assert!(secured.permits_free(4, &before, plan));
 }
@@ -633,7 +636,7 @@ fn mdl_probe_lock_unlock() {
 
 #[test]
 fn fixed_vm_map_reserves_commits_and_reuses_without_allocation() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x10_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x10_0000);
     let first = map
         .allocate(None, 0x2800, MEM_RESERVE, PAGE_READWRITE)
         .unwrap();
@@ -672,7 +675,7 @@ fn fixed_vm_map_reserves_commits_and_reuses_without_allocation() {
 
 #[test]
 fn fixed_vm_map_keeps_mapped_views_out_of_private_commitment() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x20_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x20_0000);
     let private = map
         .allocate(None, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -709,7 +712,7 @@ fn fixed_vm_map_keeps_mapped_views_out_of_private_commitment() {
 
 #[test]
 fn fixed_vm_map_decommit_and_partial_release_split_vad() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x20_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(
             Some(0x23456),
@@ -750,7 +753,7 @@ fn fixed_vm_map_decommit_and_partial_release_split_vad() {
 
 #[test]
 fn fixed_vm_map_partial_decommit_queries_rejects_protect_and_recommits() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x20_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(None, 0x5000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -768,7 +771,7 @@ fn fixed_vm_map_partial_decommit_queries_rejects_protect_and_recommits() {
             free_type: MEM_DECOMMIT,
         }
     );
-    assert_eq!(map.protection_override_count(), 0);
+    assert_eq!(map.protected_run_count(), 0);
     assert_eq!(
         map.query_basic(allocation.base + 0x1000, 0x20_0000)
             .unwrap(),
@@ -815,7 +818,7 @@ fn fixed_vm_map_partial_decommit_queries_rejects_protect_and_recommits() {
 
 #[test]
 fn fixed_vm_map_partial_decommit_capacity_failure_preserves_state() {
-    let mut map = VmRegionMap::<1>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<1>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -832,7 +835,7 @@ fn fixed_vm_map_partial_decommit_capacity_failure_preserves_state() {
 
 #[test]
 fn fixed_vm_map_preserves_failure_state_and_reactos_statuses() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -859,7 +862,7 @@ fn fixed_vm_map_preserves_failure_state_and_reactos_statuses() {
 
 #[test]
 fn fixed_vm_map_zero_size_free_accepts_first_page_address() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -870,7 +873,7 @@ fn fixed_vm_map_zero_size_free_accepts_first_page_address() {
 
 #[test]
 fn fixed_vm_map_front_release_rebases_surviving_vad() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -882,7 +885,7 @@ fn fixed_vm_map_front_release_rebases_surviving_vad() {
 
 #[test]
 fn fixed_vm_map_middle_release_rebases_queries_and_reuses_gap() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x80_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x80_0000);
     let allocation = map
         .allocate(
             Some(0x20000),
@@ -974,7 +977,7 @@ fn fixed_vm_map_middle_release_rebases_queries_and_reuses_gap() {
 
 #[test]
 fn fixed_vm_map_middle_release_capacity_failure_preserves_state() {
-    let mut map = VmRegionMap::<1>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<1>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -991,7 +994,7 @@ fn fixed_vm_map_middle_release_capacity_failure_preserves_state() {
 
 #[test]
 fn fixed_vm_map_null_commit_reserves_and_commit_updates_protection() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let implicit = map
         .allocate(None, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE)
         .unwrap();
@@ -1037,7 +1040,7 @@ fn fixed_vm_map_null_commit_reserves_and_commit_updates_protection() {
 
 #[test]
 fn fixed_vm_map_normalizes_during_capacity_bounded_rewrite() {
-    let mut map = VmRegionMap::<2>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<2>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1056,7 +1059,7 @@ fn fixed_vm_map_normalizes_during_capacity_bounded_rewrite() {
 
 #[test]
 fn fixed_vm_map_recommit_changes_subrange_protection() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1076,7 +1079,7 @@ fn fixed_vm_map_recommit_changes_subrange_protection() {
 
 #[test]
 fn fixed_vm_map_idempotent_recommit_coalesces_at_exact_capacity() {
-    let mut map = VmRegionMap::<1>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<1>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1092,7 +1095,7 @@ fn fixed_vm_map_idempotent_recommit_coalesces_at_exact_capacity() {
 
 #[test]
 fn fixed_vm_map_allocate_validation_matches_native_precedence() {
-    let mut map = VmRegionMap::<2>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<2>>::new(0x10000, 0x10_0000);
     assert_eq!(map.allocate(None, 0, 0, 0), Err(STATUS_INVALID_PARAMETER_5));
     assert_eq!(
         map.allocate(None, 0, MEM_COMMIT, 0),
@@ -1146,7 +1149,7 @@ fn fixed_vm_allocate_argument_validation_matches_reactos_order() {
 
 #[test]
 fn fixed_vm_map_places_top_down_and_honors_zero_bits_ceiling() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let first = map
         .allocate(
             None,
@@ -1179,7 +1182,7 @@ fn fixed_vm_map_places_top_down_and_honors_zero_bits_ceiling() {
 
 #[test]
 fn fixed_vm_map_top_down_skips_conflicts_and_reports_high_gap() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x20_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x20_0000);
     map.allocate(
         Some(0x1f_0000),
         0x10000,
@@ -1230,7 +1233,7 @@ fn fixed_vm_map_top_down_skips_conflicts_and_reports_high_gap() {
 
 #[test]
 fn fixed_vm_map_auto_placement_honors_retry_bounds() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x20_0000);
     let bottom_up = map
         .allocate_between(
             None,
@@ -1283,7 +1286,7 @@ fn fixed_vm_map_auto_placement_honors_retry_bounds() {
 fn fixed_vm_map_separates_low_explicit_domain_from_high_auto_preference() {
     const AUTO_FLOOR: u64 = 0x0100_3000_0000;
     const LIMIT: u64 = 0x0100_4000_0000;
-    let mut map = VmRegionMap::<4>::new(0, LIMIT);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0, LIMIT);
 
     let low = map
         .allocate_between(
@@ -1332,7 +1335,7 @@ fn fixed_vm_map_separates_low_explicit_domain_from_high_auto_preference() {
 
 #[test]
 fn fixed_vm_map_reset_preserves_existing_commit() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1354,7 +1357,7 @@ fn fixed_vm_map_reset_preserves_existing_commit() {
 
 #[test]
 fn fixed_vm_map_reset_matches_reactos_overlap_hack() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x30_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x30_0000);
     let allocation = map
         .allocate(None, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1385,7 +1388,7 @@ fn fixed_vm_map_reset_matches_reactos_overlap_hack() {
 
 #[test]
 fn fixed_vm_map_reports_committed_access_permissions() {
-    let mut map = VmRegionMap::<6>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<6>>::new(0x10000, 0x10_0000);
     let no_access = map
         .allocate(None, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS)
         .unwrap();
@@ -1458,7 +1461,7 @@ fn private_guard_fault_plan_rejects_non_guard_or_underlying_violation() {
 
 #[test]
 fn fixed_vm_map_protect_rounds_range_and_returns_old_protection() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1476,7 +1479,7 @@ fn fixed_vm_map_protect_rounds_range_and_returns_old_protection() {
         }
     );
     assert_eq!(map.extent_count(), 1);
-    assert_eq!(map.protection_override_count(), 1);
+    assert_eq!(map.protected_run_count(), 1);
     assert_eq!(map.protection_at(allocation.base), Some(PAGE_READONLY));
     assert_eq!(
         map.extent_at(allocation.base).unwrap().protection,
@@ -1489,7 +1492,7 @@ fn fixed_vm_map_protect_rounds_range_and_returns_old_protection() {
     assert_eq!(mixed.old_protection, PAGE_READONLY);
     assert_eq!(mixed.size, 0x2000);
     assert_eq!(map.extent_count(), 1);
-    assert_eq!(map.protection_override_count(), 2);
+    assert_eq!(map.protected_run_count(), 1);
     assert!(!map.permits_read(allocation.base));
     assert!(!map.permits_read(allocation.base + 0x1000));
     assert!(map.permits_write(allocation.base + 0x2000));
@@ -1497,7 +1500,7 @@ fn fixed_vm_map_protect_rounds_range_and_returns_old_protection() {
 
 #[test]
 fn fixed_vm_map_protect_rejects_uncommitted_and_cross_allocation_ranges() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let reserved = map
         .allocate(None, 0x2000, MEM_RESERVE, PAGE_NOACCESS)
         .unwrap();
@@ -1525,7 +1528,7 @@ fn fixed_vm_map_protect_rejects_uncommitted_and_cross_allocation_ranges() {
 
 #[test]
 fn fixed_vm_map_protect_validation_matches_reactos_private_path() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1549,53 +1552,45 @@ fn fixed_vm_map_protect_validation_matches_reactos_private_path() {
 
 #[test]
 fn fixed_vm_map_protect_capacity_failure_preserves_state() {
-    let mut map = VmRegionMap::<1>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<1>>::new(0x10000, 0x20_0000);
     let allocation = map
-        .allocate(
-            None,
-            (VM_PROTECTION_OVERRIDE_CAPACITY as u64 + 1) * PAGE_SIZE,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE,
-        )
+        .allocate(None, 0x5000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
+    map.protect(allocation.base, PAGE_SIZE, PAGE_READONLY).unwrap();
+    let before = map.clone();
 
     assert_eq!(
-        map.protect(
-            allocation.base,
-            (VM_PROTECTION_OVERRIDE_CAPACITY as u64 + 1) * PAGE_SIZE,
-            PAGE_READONLY,
-        ),
+        map.protect(allocation.base + 0x2000, PAGE_SIZE, PAGE_READONLY),
         Err(STATUS_INSUFFICIENT_RESOURCES)
     );
-    assert_eq!(map.protection_override_count(), 0);
-    assert!(map.permits_write(allocation.base));
-    assert!(
-        map.permits_write(allocation.base + (VM_PROTECTION_OVERRIDE_CAPACITY as u64) * PAGE_SIZE)
-    );
+    assert!(map == before);
+    assert_eq!(map.protected_run_count(), 1);
+    assert!(!map.permits_write(allocation.base));
+    assert!(map.permits_write(allocation.base + 0x2000));
 }
 
 #[test]
 fn fixed_vm_map_protect_clears_overrides_on_default_recommit_and_free() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x10_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x10_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
 
     map.protect(allocation.base, 0x2000, PAGE_READONLY).unwrap();
     assert_eq!(map.extent_count(), 1);
-    assert_eq!(map.protection_override_count(), 2);
+    assert_eq!(map.protected_run_count(), 1);
     assert!(!map.permits_write(allocation.base));
     assert!(!map.permits_write(allocation.base + 0x1000));
 
     map.protect(allocation.base, 0x1000, PAGE_READWRITE)
         .unwrap();
-    assert_eq!(map.protection_override_count(), 1);
+    assert_eq!(map.protected_run_count(), 1);
     assert!(map.permits_write(allocation.base));
     assert!(!map.permits_write(allocation.base + 0x1000));
 
     map.free(allocation.base + 0x1000, 0x1000, MEM_DECOMMIT)
         .unwrap();
-    assert_eq!(map.protection_override_count(), 0);
+    assert_eq!(map.protected_run_count(), 0);
     map.allocate(
         Some(allocation.base + 0x1000),
         0x1000,
@@ -1606,15 +1601,15 @@ fn fixed_vm_map_protect_clears_overrides_on_default_recommit_and_free() {
     assert!(map.permits_write(allocation.base + 0x1000));
 
     map.protect(allocation.base, 0x1000, PAGE_READONLY).unwrap();
-    assert_eq!(map.protection_override_count(), 1);
+    assert_eq!(map.protected_run_count(), 1);
     map.free(allocation.base, 0, MEM_RELEASE).unwrap();
     assert_eq!(map.extent_count(), 0);
-    assert_eq!(map.protection_override_count(), 0);
+    assert_eq!(map.protected_run_count(), 0);
 }
 
 #[test]
 fn fixed_vm_map_query_basic_reports_free_gap_to_next_vad() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x20_0000);
     map.allocate(
         Some(0x30000),
         0x2000,
@@ -1640,7 +1635,7 @@ fn fixed_vm_map_query_basic_reports_free_gap_to_next_vad() {
 
 #[test]
 fn fixed_vm_map_query_basic_reports_reserved_and_committed_private_regions() {
-    let mut map = VmRegionMap::<8>::new(0x10000, 0x20_0000);
+    let mut map = <VmRegionMap>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(None, 0x4000, MEM_RESERVE, PAGE_READWRITE)
         .unwrap();
@@ -1685,7 +1680,7 @@ fn fixed_vm_map_query_basic_reports_reserved_and_committed_private_regions() {
 
 #[test]
 fn fixed_vm_map_query_basic_splits_on_page_protection_override() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(None, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         .unwrap();
@@ -1729,7 +1724,7 @@ fn fixed_vm_map_query_basic_splits_on_page_protection_override() {
 fn fixed_vm_map_large_query_inspects_sparse_protection_boundaries() {
     const REGION_SIZE: u64 = 64 * 1024 * 1024;
     const OVERRIDE_OFFSET: u64 = 32 * 1024 * 1024;
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x1000_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x1000_0000);
     let allocation = map
         .allocate(
             Some(0x10000),
@@ -1768,7 +1763,7 @@ fn fixed_vm_map_large_query_inspects_sparse_protection_boundaries() {
 
 #[test]
 fn fixed_vm_map_query_basic_finds_unsorted_and_contiguous_protection_overrides() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(
             Some(0x10000),
@@ -1803,7 +1798,7 @@ fn fixed_vm_map_query_basic_finds_unsorted_and_contiguous_protection_overrides()
 
 #[test]
 fn fixed_vm_map_query_basic_reserved_extent_stops_at_address_ceiling() {
-    let mut map = VmRegionMap::<4>::new(0x10000, 0x20_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x10000, 0x20_0000);
     let allocation = map
         .allocate(Some(0x10000), 0x8000, MEM_RESERVE, PAGE_READWRITE)
         .unwrap();
@@ -1819,7 +1814,7 @@ fn fixed_vm_map_query_basic_reserved_extent_stops_at_address_ceiling() {
 
 #[test]
 fn committed_range_table_queries_and_coalesces_runtime_mappings() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     table
         .register(VmCommittedRange {
             base: 0x1600_0000,
@@ -1862,17 +1857,11 @@ fn committed_range_table_large_queries_inspect_bounded_candidates() {
     const BASE: u64 = 0x2000_0000;
     const STRIDE: u64 = 0x3000;
     const COUNT: usize = 400;
-    // Build the same sorted layout produced by registration and normalization without
-    // making this lookup regression depend on the cost of 400 insertions.
-    let mut ranges = [None; 512];
-    for (index, slot) in ranges.iter_mut().enumerate().take(COUNT) {
-        *slot = Some(VmCommittedRange::mapped(
-            BASE + index as u64 * STRIDE,
-            PAGE_SIZE,
-            PAGE_READONLY,
-        ));
+    let mut table = <VmCommittedRangeTable>::new();
+    for index in 0..COUNT as u64 {
+        let page = BASE + index * STRIDE;
+        table.register(VmCommittedRange::mapped(page, PAGE_SIZE, PAGE_READONLY)).unwrap();
     }
-    let table = VmCommittedRangeTable::<512> { ranges };
 
     let last = BASE + (COUNT as u64 - 1) * STRIDE;
     VM_COMMITTED_QUERY_INSPECTIONS.with(|count| count.set(0));
@@ -1893,48 +1882,32 @@ fn committed_range_table_large_queries_inspect_bounded_candidates() {
 }
 
 #[test]
-fn committed_range_table_normalizes_many_ranges_with_bounded_comparisons() {
+fn committed_range_table_sorts_and_joins_ranges_registered_in_any_order() {
     const BASE: u64 = 0x4000_0000;
-    const PAIRS: usize = 200;
-    // Include holes and reverse address order so normalization must both compact and sort.
-    // Each pair has a common allocation identity and must coalesce after sorting.
-    let mut ranges = [None; 512];
-    for index in 0..PAIRS * 2 {
-        let pair_base = BASE + (index / 2) as u64 * 3 * PAGE_SIZE;
-        ranges[511 - index] = Some(VmCommittedRange::image_region(
-            pair_base + (index % 2) as u64 * PAGE_SIZE,
-            PAGE_SIZE,
-            pair_base,
-            PAGE_READONLY,
-        ));
+    const PAIRS: u64 = 200;
+    let mut table = <VmCommittedRangeTable>::new();
+    for index in (0..PAIRS * 2).rev() {
+        let pair_base = BASE + (index / 2) * 3 * PAGE_SIZE;
+        table
+            .register(VmCommittedRange::image_region(
+                pair_base + (index % 2) * PAGE_SIZE,
+                PAGE_SIZE,
+                pair_base,
+                PAGE_READONLY,
+            ))
+            .unwrap();
     }
-    let mut table = VmCommittedRangeTable::<512> { ranges };
-    VM_COMMITTED_NORMALIZE_COMPARISONS.with(|count| count.set(0));
-    table.normalize();
-    let comparisons = VM_COMMITTED_NORMALIZE_COMPARISONS.with(|count| count.get());
-    assert!(
-        comparisons < 10_000,
-        "normalizing 400 ranges took {comparisons} comparisons"
-    );
-    assert_eq!(table.range_count(), PAIRS);
-    for (index, slot) in table.ranges.iter().enumerate() {
-        if index < PAIRS {
-            let range = slot.expect("sorted committed range prefix");
-            assert_eq!(range.base, BASE + index as u64 * 3 * PAGE_SIZE);
-            assert_eq!(range.size, 2 * PAGE_SIZE);
-            assert_eq!(range.allocation_base, range.base);
-        } else {
-            assert!(
-                slot.is_none(),
-                "normalization must clear the trailing slots"
-            );
-        }
+    assert_eq!(table.range_count(), PAIRS as usize);
+    for (index, range) in table.ranges.iter().enumerate() {
+        assert_eq!(range.base, BASE + index as u64 * 3 * PAGE_SIZE);
+        assert_eq!(range.size, 2 * PAGE_SIZE);
+        assert_eq!(range.allocation_base, range.base);
     }
 }
 
 #[test]
 fn committed_range_table_rejects_overlaps_and_tracks_next_base() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     table
         .register(VmCommittedRange::mapped(0x2000_0000, 0x2000, PAGE_READONLY))
         .unwrap();
@@ -1953,7 +1926,7 @@ fn committed_range_table_rejects_overlaps_and_tracks_next_base() {
 
 #[test]
 fn committed_range_table_reports_range_overlap_without_touching_adjacent_gaps() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     table
         .register(VmCommittedRange::mapped(0x2000_0000, 0x3000, PAGE_READONLY))
         .unwrap();
@@ -2000,7 +1973,7 @@ fn committed_range_table_reports_range_overlap_without_touching_adjacent_gaps() 
 
 #[test]
 fn committed_range_table_protect_capacity_failure_preserves_state() {
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     table
         .register(VmCommittedRange::mapped(0x2000_0000, 0x3000, PAGE_READONLY))
         .unwrap();
@@ -2026,7 +1999,7 @@ fn committed_range_table_protect_capacity_failure_preserves_state() {
 
 #[test]
 fn committed_range_table_reports_section_granular_image_views_and_unregisters_allocation() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     let headers = VmCommittedRange::image_region(0x8000_0000, 0x1000, 0x8000_0000, PAGE_READWRITE);
     let text = VmCommittedRange::image_region(0x8000_1000, 0x2000, 0x8000_0000, PAGE_EXECUTE_READ);
     table.register(headers).unwrap();
@@ -2120,22 +2093,22 @@ fn committed_range_table_reports_section_granular_image_views_and_unregisters_al
         table.query_basic(0x9000_0000).unwrap().protect,
         PAGE_READWRITE
     );
-    assert_eq!(table.unregister_base(0x8000_0000), Some(headers));
+    assert_eq!(table.unregister_range(0x8000_0000, headers.size), Ok(1));
     assert!(table.query_basic(0x8000_0123).is_none());
     assert_eq!(
         table.query_basic(0x8000_1000).unwrap().protect,
         PAGE_NOACCESS
     );
-    assert_eq!(table.unregister_allocation_base(0x8000_0000), 2);
+    assert_eq!(table.unregister_allocation_base(0x8000_0000), Ok(2));
     assert!(table.query_basic(0x8000_1000).is_none());
     assert_eq!(table.image_allocation_for_page(0x8000_1000), None);
     assert_eq!(table.range_count(), 1);
-    assert_eq!(table.unregister_base(0x8000_1000), None);
+    assert_eq!(table.unregister_allocation_base(0x8000_0000), Ok(0));
 }
 
 #[test]
 fn committed_range_table_unregister_range_splits_and_tears_down_views() {
-    let mut table = VmCommittedRangeTable::<6>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<6>>::new();
     table
         .register(VmCommittedRange::mapped(0x4000_0000, 0x4000, PAGE_READONLY))
         .unwrap();
@@ -2761,7 +2734,7 @@ fn image_view_shared_cacheable_only_accepts_immutable_image_pages() {
 
 #[test]
 fn committed_range_table_rejects_unbounded_or_unaligned_ranges() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     assert_eq!(
         table.register(VmCommittedRange::private(
             u64::MAX - 0xfff,
@@ -2783,7 +2756,7 @@ fn committed_range_table_rejects_unbounded_or_unaligned_ranges() {
 
 #[test]
 fn committed_range_table_reports_only_private_and_writecopy_commitment() {
-    let mut table = VmCommittedRangeTable::<8>::new();
+    let mut table = <VmCommittedRangeTable>::new();
     table
         .register(VmCommittedRange::private(
             0x1000_0000,

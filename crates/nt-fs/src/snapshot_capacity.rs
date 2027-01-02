@@ -92,7 +92,7 @@ impl SnapshotBudget {
         replacement_base_cost: usize,
     ) -> Result<SnapshotCapacityReservation, u32> {
         if self.reservations.iter().any(|row| {
-            row.relative_path.eq_ignore_ascii_case(&relative_path)
+            nt_nls::case_fold::eq_folded(&row.relative_path, &relative_path)
                 || (file_id.is_some() && row.file_id == file_id)
         }) {
             return Err(STATUS_ACCESS_DENIED);

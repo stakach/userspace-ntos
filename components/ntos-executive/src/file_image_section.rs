@@ -1,5 +1,6 @@
 //! Local image capture uses the opened File body, never reopens a guessed image path.
 
+use nt_memory_manager::data_section::STATUS_INVALID_FILE_FOR_SECTION;
 use crate::*;
 use alloc::vec::Vec;
 use nt_memory_manager::GenericSectionBacking;
@@ -43,9 +44,11 @@ pub(crate) unsafe fn submit_local_image_section(
                 let open = handler.readonly_file_opens.get(object_id)?;
                 if open.first_cluster != first_cluster
                     || open.size != size
-                    || open.metadata.is_directory
                 {
                     return Err(nt_fs::STATUS_INVALID_HANDLE);
+                }
+                if open.metadata.is_directory {
+                    return Err(STATUS_INVALID_FILE_FOR_SECTION);
                 }
                 let identity = exec_fs_file_identity(open.metadata.file_id)
                     .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
@@ -106,14 +109,17 @@ pub(crate) unsafe fn submit_local_image_section(
                                 nt_pe_loader::ImageHeaderCaptureError::ShortRead { .. } => {
                                     0xc000_0185
                                 }
-                                nt_pe_loader::ImageHeaderCaptureError::Parse(_) => 0xc000_007b,
+                                nt_pe_loader::ImageHeaderCaptureError::Parse(error) => {
+                                    error.section_status()
+                                }
                             })?,
                         );
                     }
                     LocalImageFile::Overlay { object_id } => {
                         let bytes = capture_overlay_snapshot(*object_id, backing.file_extent)?;
                         layout = Some(
-                            nt_pe_loader::PeLayout::parse(&bytes).map_err(|_| 0xc000_007bu32)?,
+                            nt_pe_loader::PeLayout::parse(&bytes)
+                                .map_err(nt_pe_loader::PeError::section_status)?,
                         );
                         contents =
                             crate::native_image_sections::NativeImageContents::Snapshot(bytes);

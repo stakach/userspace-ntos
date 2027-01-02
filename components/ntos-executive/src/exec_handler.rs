@@ -687,7 +687,6 @@ static SETUP_PROVISION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 // The hosted syscall lane is single-dispatch today; keep overlay copy chunks out of the bump heap.
 pub(crate) const LOCAL_FILE_TRANSFER_CAP: usize = 64 * 1024;
 static mut SETUP_UNATTEND_SCRATCH: [u8; 4096] = [0; 4096];
-static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 1024] = [0; 1024];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; FILE_VOLUME_RELATIVE_CAP] =
     [0; FILE_VOLUME_RELATIVE_CAP];
 type ExecServiceHandler = unsafe extern "C" fn(*mut ExecNtHandler, *const u64, usize) -> u32;
@@ -2064,7 +2063,7 @@ fn choose_first_fixed_overlap(
 }
 
 unsafe fn registered_frame_first_overlap_unowned_private_vad(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2090,7 +2089,7 @@ unsafe fn registered_frame_first_overlap_unowned_private_vad(
 }
 
 unsafe fn fixed_mapping_authority_first_overlap(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2120,7 +2119,7 @@ unsafe fn fixed_mapping_authority_first_overlap(
 }
 
 unsafe fn fixed_mapping_authority_range_overlaps(
-    vm_map: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    vm_map: &ProcessRegions,
     pi: usize,
     base: u64,
     size: u64,
@@ -2154,15 +2153,12 @@ pub(crate) struct PreparedProcessCommitCharge {
 
 pub(crate) struct PreparedHostedThreadCommitment {
     charge: PreparedProcessCommitCharge,
-    /// The prepared replacement table. It moves with the spawn through several frames, so it
-    /// lives on the heap rather than in each of them (#703).
-    mappings: alloc::boxed::Box<
-        nt_address_space::VmCommittedRangeTable<PROCESS_COMMITTED_MAPPING_CAPACITY>,
-    >,
+    /// The prepared replacement table.
+    mappings: ProcessViewRanges,
 }
 
 fn allocate_vad_between(
-    map: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    map: &mut ProcessRegions,
     kind: VmVadKind,
     requested_base: Option<u64>,
     requested_size: u64,
@@ -2227,8 +2223,8 @@ fn check_free_range(base: u64, size: u64) -> Result<(), u32> {
 }
 
 unsafe fn allocate_vad_avoiding_fixed_authorities(
-    before: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
-    after: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    before: &ProcessRegions,
+    after: &mut ProcessRegions,
     kind: VmVadKind,
     target_pi: usize,
     requested_base: Option<u64>,
@@ -2239,7 +2235,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
     let auto_placement = requested_base.is_none();
     if !auto_placement {
-        *after = *before;
+        *after = before.clone();
         let plan = allocate_vad_between(
             after,
             kind,
@@ -2291,8 +2287,8 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
-    before: &nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
-    after: &mut nt_address_space::VmRegionMap<VM_REGION_CAPACITY>,
+    before: &ProcessRegions,
+    after: &mut ProcessRegions,
     kind: VmVadKind,
     target_pi: usize,
     requested_size: u64,
@@ -2300,14 +2296,13 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
     protection: u32,
     mut placement: VmPlacement,
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
-    const FIXED_AUTHORITY_PLACEMENT_RETRY_LIMIT: usize =
-        VM_REGION_CAPACITY + PROCESS_COMMITTED_MAPPING_CAPACITY + 64;
     if placement.lowest >= placement.limit {
         return Err(nt_address_space::STATUS_NO_MEMORY);
     }
     let top_down = allocation_type & nt_address_space::MEM_TOP_DOWN != 0;
-    for _ in 0..=FIXED_AUTHORITY_PLACEMENT_RETRY_LIMIT {
-        *after = *before;
+    // Every refused place makes the range smaller, so the search ends.
+    loop {
+        *after = before.clone();
         let plan = allocate_vad_between(
             after,
             kind,
@@ -2339,7 +2334,6 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
             return Err(nt_address_space::STATUS_NO_MEMORY);
         }
     }
-    Err(nt_address_space::STATUS_NO_MEMORY)
 }
 
 impl RegistryKeyStats {
@@ -3138,15 +3132,14 @@ pub(crate) fn native_basic_system_information(
     }
 }
 
-fn ascii_volume_relative_name(path: &[u8]) -> Result<alloc::vec::Vec<u16>, u32> {
-    if path.iter().any(|byte| !byte.is_ascii()) {
-        return Err(nt_fs::STATUS_OBJECT_NAME_INVALID);
-    }
+/// The NT name of a file of the installed volume, which only the folded path that found it names.
+fn volume_relative_name(path: &[u8]) -> Result<alloc::vec::Vec<u16>, u32> {
+    let path = core::str::from_utf8(path).map_err(|_| nt_fs::STATUS_OBJECT_NAME_INVALID)?;
     let mut name = alloc::vec::Vec::new();
     name.try_reserve_exact(path.len().saturating_add(1))
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     name.push(b'\\' as u16);
-    name.extend(path.iter().map(|byte| *byte as u16));
+    name.extend(path.encode_utf16());
     Ok(name)
 }
 
@@ -6782,13 +6775,11 @@ impl ExecNtHandler {
             Ok(name) => name,
             Err(status) => return status,
         };
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         // Any file on the mounted volume can back a hive: where a profile lives is the caller's
         // choice (`ProfileList\<sid>\ProfileImagePath`), not this service's.
         let Some(relative_len) = crate::writable_fs::volume_path_into(
             &file16,
-            &mut folded,
             &mut relative,
         ) else {
             print_str(b"[cm-load] NtLoadKey: source is not a file on the mounted volume\n");
@@ -10323,7 +10314,7 @@ impl ExecNtHandler {
         options: u32,
     ) -> (u32, u64, u64) {
         let (mut status, file_id, information) = crate::writable_fs::create(
-            relative,
+            relative.into(),
             desired_access,
             file_attributes,
             share_access,
@@ -10425,10 +10416,9 @@ impl ExecNtHandler {
         disposition: u32,
         options: u32,
     ) -> (u32, u64, u64) {
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_OBJECT_NAME_CAP];
         let relative_len =
-            match Self::capture_relative_file_path(name16, &mut folded, &mut relative) {
+            match Self::capture_relative_file_path(name16, &mut relative) {
                 Ok(length) => length,
                 Err(status) => return (status, 0, 0),
             };
@@ -10452,7 +10442,7 @@ impl ExecNtHandler {
                 self,
                 crate::writable_fs::create_relative_to_directory(
                     root_file_id,
-                    relative,
+                    nt_fs::CreateName::spelled(relative, name16),
                     desired_access,
                     file_attributes,
                     share_access,
@@ -16589,7 +16579,8 @@ impl ExecNtHandler {
         let pid = self
             .pm_pid_for_pi(pi)
             .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-        let mut mappings = process_committed_mapping_prepared_copy(pi as u64)?;
+        let mut mappings = process_committed_mapping_snapshot(pi as u64)
+            .ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         // Transport geometry must not replace any caller VAD, including reserved pages.
         let vad = process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
         for range in layout.ranges() {
@@ -16626,7 +16617,7 @@ impl ExecNtHandler {
     ) {
         assert!(process_committed_mapping_replace(
             pi as u64,
-            &prepared.mappings
+            prepared.mappings
         ));
         self.commit_process_commit_charge(prepared.charge);
     }
@@ -16644,7 +16635,7 @@ impl ExecNtHandler {
         let Some(before) = process_committed_mapping_snapshot(resources.client_pi as u64) else {
             return;
         };
-        let mut after = before;
+        let mut after = before.clone();
         let stack_size = resources.stack_frames() * nt_address_space::PAGE_SIZE;
         let stack_removed = stack_size != 0 && after
             .unregister_range(resources.stack_base(), stack_size)
@@ -16660,7 +16651,7 @@ impl ExecNtHandler {
             .saturating_sub(after.process_commit_bytes());
         assert!(process_committed_mapping_replace(
             resources.client_pi as u64,
-            &after
+            after
         ));
         self.release_process_commit(pid, released);
     }
@@ -17523,12 +17514,9 @@ impl ExecNtHandler {
         let Some(vm_map) = process_vm_region_map_mut(target_pi) else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
-        // STATIC scratch, not stack — see the matching note in the free path.
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let plan = if placeholder == PlaceholderUse::Replace {
-            *after = *before;
             after.replace_placeholder(
                 base_in, want, allocation_type, protection, nt_address_space::MEM_PRIVATE)?
         } else {
@@ -17545,7 +17533,7 @@ impl ExecNtHandler {
             )?
         };
         if placeholder == PlaceholderUse::Reserve {
-            after.mark_placeholder(plan.base);
+            after.mark_placeholder(plan.base)?;
         }
         if let Err(status) = hosted_thread_memory_access(target_pi as u64, plan.base, plan.size) {
             return Err(status);
@@ -17737,7 +17725,7 @@ impl ExecNtHandler {
             return Err(outcome.status());
         }
         hosted_private_allocation_prefix::commit();
-        *vm_map = *after;
+        *vm_map = after.clone();
         self.commit_process_commit_charge(prepared_commit);
         Ok((plan, created_vad))
     }
@@ -18091,16 +18079,8 @@ impl ExecNtHandler {
         let Some(vm_map) = process_vm_region_map_mut(target_pi) else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
-        // ★ The before/after snapshots live in STATIC scratch, never on the stack. The executive's
-        // rootserver stack floats immediately after its loaded image and is only a few pages; a
-        // whole `VmRegionMap` is kilobytes, so taking two copies per call overflowed straight into
-        // the guard page the moment [`VM_REGION_CAPACITY`] was raised (measured: a `#PF err=6` in
-        // the executive at `.bss_end + 0x898`, one page past the mapped image, during smss' spawn).
-        // Single-threaded executive, and neither scratch outlives this call.
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
-        *after = *before;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let plan = match after.free(base, size, free_type) {
             Ok(plan) => plan,
             Err(status) => return Err(status),
@@ -18141,7 +18121,7 @@ impl ExecNtHandler {
             }
             page += 0x1000;
         }
-        *vm_map = *after;
+        *vm_map = after.clone();
         if released_commit != 0 {
             self.release_process_commit(target_pid, released_commit);
         }
@@ -24294,10 +24274,9 @@ impl ExecNtHandler {
 
     fn capture_relative_file_path(
         name: &[u16],
-        folded: &mut [u8],
         relative: &mut [u8],
     ) -> Result<usize, u32> {
-        nt_fs::nt_file_relative_path_into(name, folded, relative).ok_or(STATUS_OBJECT_NAME_INVALID)
+        nt_fs::nt_file_relative_path_into(name, relative).ok_or(STATUS_OBJECT_NAME_INVALID)
     }
 
     fn decode_set_file_name_units(file_name: &[u8], output: &mut [u16]) -> Result<usize, u32> {
@@ -24308,21 +24287,6 @@ impl ExecNtHandler {
             output[index] = u16::from_le_bytes([word[0], word[1]]);
         }
         Ok(file_name.len() / 2)
-    }
-
-    fn encode_ascii_path_utf16le(path: &[u8], output: &mut [u8]) -> Result<usize, u32> {
-        let length = path
-            .len()
-            .checked_mul(2)
-            .filter(|length| *length <= output.len())
-            .ok_or(nt_fs::STATUS_OBJECT_NAME_INVALID)?;
-        for (index, &byte) in path.iter().enumerate() {
-            if !byte.is_ascii() {
-                return Err(nt_fs::STATUS_OBJECT_NAME_INVALID);
-            }
-            output[index * 2..index * 2 + 2].copy_from_slice(&(byte as u16).to_le_bytes());
-        }
-        Ok(length)
     }
 
     unsafe fn resolve_local_set_file_name_target(
@@ -24367,11 +24331,12 @@ impl ExecNtHandler {
                 ))
             }
             FileParseRoot::Absolute => {
-                let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
                 let mut relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
-                let length = crate::writable_fs::volume_path_into(name, &mut folded, &mut relative)
+                let length = crate::writable_fs::volume_path_into(name, &mut relative)
                     .ok_or(nt_fs::STATUS_NOT_SAME_DEVICE)?;
-                let encoded = Self::encode_ascii_path_utf16le(&relative[..length], output)?;
+                let encoded = nt_fs::CreateName::spelled(&relative[..length], name)
+                    .encode_utf16le(output)
+                    .ok_or(nt_fs::STATUS_OBJECT_NAME_INVALID)?;
                 Ok((nt_fs::FileRenameRoot::VolumeRoot, encoded))
             }
             FileParseRoot::HostedFile { .. } => Err(nt_fs::STATUS_NOT_SAME_DEVICE),
@@ -24409,9 +24374,8 @@ impl ExecNtHandler {
         root: FileParseRoot,
         name: &[u16],
     ) -> Result<nt_fs::FileMetadata, u32> {
-        let mut folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut relative = [0u8; FILE_OBJECT_NAME_CAP];
-        let relative_len = Self::capture_relative_file_path(name, &mut folded, &mut relative)?;
+        let relative_len = Self::capture_relative_file_path(name, &mut relative)?;
         let relative = &relative[..relative_len];
         match root {
             FileParseRoot::OverlayFile(root_file_id) => unsafe {
@@ -29337,7 +29301,7 @@ impl ExecNtHandler {
                     _ => return Err(nt_fs::STATUS_INVALID_HANDLE),
                 };
                 let name = if include_opened_name {
-                    Some(ascii_volume_relative_name(open.volume_relative_path())?)
+                    Some(volume_relative_name(open.volume_relative_path())?)
                 } else {
                     None
                 };
@@ -30702,9 +30666,8 @@ impl ExecNtHandler {
         let rounded = bytes.checked_add(0xfff)
             .ok_or(nt_address_space::STATUS_INSUFFICIENT_RESOURCES)? & !0xfff;
         let map = process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *map;
+        let before = &map.clone();
+        let after = &mut before.clone();
         let plan = allocate_vad_avoiding_fixed_authorities(
             before, after, VmVadKind::Mapped, pi, None, rounded,
             nt_address_space::MEM_RESERVE | nt_address_space::MEM_COMMIT,
@@ -30717,7 +30680,7 @@ impl ExecNtHandler {
         {
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
-        *map = *after;
+        *map = after.clone();
         Ok((pi, process, pml4, plan.base, plan.size))
     }
 
@@ -30732,8 +30695,7 @@ impl ExecNtHandler {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
         let map = process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_SECTION_RETIREMENT);
-        *after = *map;
+        let mut after = map.clone();
         let released = after.unmap_mapped(base)?;
         if released.base != base || released.size != size {
             return Err(nt_process::STATUS_INVALID_HANDLE);
@@ -30741,7 +30703,7 @@ impl ExecNtHandler {
         if !process_committed_mapping_unregister_allocation(pi as u64, base) {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        *map = *after;
+        *map = after;
         Ok(())
     }
 
@@ -30811,14 +30773,12 @@ impl ExecNtHandler {
         }
         let vm_map =
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *vm_map;
+        let before = &vm_map.clone();
+        let after = &mut before.clone();
         let vad_type = nt_address_space::MEM_RESERVE
             | nt_address_space::MEM_COMMIT
             | (allocation_type & nt_address_space::MEM_TOP_DOWN);
         let plan = if space.replaces_placeholder() {
-            *after = *before;
             after.replace_placeholder(
                 base_in, map_size, vad_type, view_protection, nt_address_space::MEM_MAPPED)?
         } else {
@@ -30852,7 +30812,6 @@ impl ExecNtHandler {
             plan.size,
             section_offset,
         ) {
-            *vm_map = *before;
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
         if !process_committed_mapping_register(
@@ -30867,10 +30826,9 @@ impl ExecNtHandler {
                     let _ = generic_sections.unmap_view_identity(view);
                 }
             }
-            *vm_map = *before;
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
-        *vm_map = *after;
+        *vm_map = after.clone();
         self.commit_process_commit_charge(prepared_commit);
         crate::note_high_water(&crate::VM_REGION_HW, after.extent_count() as u64);
         Ok(generic_sections
@@ -30934,16 +30892,14 @@ impl ExecNtHandler {
         }
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
 
-        // Stage exact VAD and committed-range removal before writeback. Neither scratch table is
-        // held across provider I/O; the coordinator revalidates it before final publication.
+        // Prepare the exact VAD and committed-range removal before writeback. Neither table is held
+        // across provider I/O; the coordinator prepares them again before final publication.
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
             space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
         if self.secured_virtual_memory.conflicts_with_delete(
@@ -30982,8 +30938,6 @@ impl ExecNtHandler {
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         hosted_thread_memory_access(target_pi as u64, view.base, view.size)?;
         let _ = vm_page_lock_retire_range(target_pi as u64, view.base, view.size);
@@ -30998,8 +30952,6 @@ impl ExecNtHandler {
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(target_pi)
                 .ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER),
-            &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER),
         )?;
         self.release_process_commit(target_pid, mapped_commit);
         Ok(true)
@@ -31065,16 +31017,12 @@ impl ExecNtHandler {
             self.ensure_process_commit_owner(target_pid, view.pi)?;
         }
         let ctx = self.loop_ctx.ok_or(STATUS_UNSUCCESSFUL)?;
-        let vad_scratch = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        let committed_scratch = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
             UnmappedSpace::Free,
             &*ctx.generic_sections,
             process_vm_region_map(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            vad_scratch,
-            committed_scratch,
         )?;
         let access = retirement_memory_access::Access::Process {
             process,
@@ -31097,8 +31045,6 @@ impl ExecNtHandler {
             &mut *ctx.generic_sections,
             process_vm_region_map_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
-            vad_scratch,
-            committed_scratch,
         )?;
         self.release_process_commit(target_pid, mapped_commit);
         Ok(())
@@ -32348,14 +32294,13 @@ impl ExecNtHandler {
                 true, Some(status), None, name16);
             return status;
         }
-        let mut path_folded = [0u8; FILE_OBJECT_NAME_CAP];
         let mut path_relative = [0u8; FILE_VOLUME_RELATIVE_CAP];
         if let Some(relative_len) =
-            crate::writable_fs::writable_path_into(name16, &mut path_folded, &mut path_relative)
+            crate::writable_fs::writable_path_into(name16, &mut path_relative)
         {
             let relative = &path_relative[..relative_len];
             let (mut status, file_id, information) = crate::writable_fs::create(
-                relative,
+                nt_fs::CreateName::spelled(relative, name16),
                 desired_access,
                 0,
                 share_access,
@@ -32424,7 +32369,7 @@ impl ExecNtHandler {
             }
         }
         let volume_relative_len =
-            crate::writable_fs::volume_path_into(name16, &mut path_folded, &mut path_relative);
+            crate::writable_fs::volume_path_into(name16, &mut path_relative);
         if let Some(relative_len) = volume_relative_len {
             let relative = &path_relative[..relative_len];
             let overlay_hit = match crate::writable_fs::query_metadata_relative_if_mounted(relative) {

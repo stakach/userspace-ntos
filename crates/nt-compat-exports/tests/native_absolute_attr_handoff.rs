@@ -25,7 +25,6 @@ static NATIVE: AtomicBool = AtomicBool::new(false);
 static VOLUME_OWNS: AtomicBool = AtomicBool::new(false);
 static FAT_READS: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_ROUTES: AtomicUsize = AtomicUsize::new(0);
-static mut NT_QUERY_ATTR_FOLDED_SCRATCH: [u8; 512] = [0; 512];
 static mut NT_QUERY_ATTR_RELATIVE_SCRATCH: [u8; 512] = [0; 512];
 const NAMED_OBJECT_PATH_CAP: usize = 512;
 const FILE_OBJECT_NAME_CAP: usize = 512;
@@ -59,10 +58,10 @@ mod writable_fs {
             crate::VOLUME_OWNS.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
-    pub fn writable_path_into(_: &[u16], _: &mut [u8], _: &mut [u8]) -> Option<usize> {
+    pub fn writable_path_into(_: &[u16], _: &mut [u8]) -> Option<usize> {
         Some(0)
     }
-    pub fn volume_path_into(_: &[u16], _: &mut [u8], _: &mut [u8]) -> Option<usize> {
+    pub fn volume_path_into(_: &[u16], _: &mut [u8]) -> Option<usize> {
         Some(0)
     }
     pub fn query_metadata_relative(_: &[u8]) -> Result<Option<nt_fs::FileMetadata>, u32> {
@@ -78,7 +77,7 @@ mod writable_fs {
 mod fs_loader {
     use crate::{nt_fs, FAT_READS, NATIVE};
     use std::sync::atomic::Ordering;
-    pub fn query_nt_path_metadata_into(name: &[u16], _: &mut [u8], _: &mut [u8])
+    pub fn query_nt_path_metadata_into(name: &[u16], _: &mut [u8])
         -> Option<nt_fs::FileMetadata> {
         let expected: Vec<u16> = r"\??\C:\Windows\bin\autochk.exe".encode_utf16().collect();
         assert_eq!(name, expected, "the test must traverse the actual installed-file name");

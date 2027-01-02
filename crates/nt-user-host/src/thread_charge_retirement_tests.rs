@@ -22,8 +22,8 @@ struct Fixture {
     process: ProcessIdentity,
     thread: ThreadLifetime,
     id: ThreadRollbackId,
-    fixed: VmCommittedRangeTable<16>,
-    private: VmRegionMap<16>,
+    fixed: VmCommittedRangeTable,
+    private: VmRegionMap,
 }
 
 impl Fixture {

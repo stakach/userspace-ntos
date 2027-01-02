@@ -2,14 +2,20 @@
 
 use alloc::vec::Vec;
 
-use crate::{directory::fold, DirectoryEntry, STATUS_DATA_ERROR, STATUS_INSUFFICIENT_RESOURCES};
+use nt_nls::case_fold::fold_unit;
+
+use crate::{DirectoryEntry, STATUS_DATA_ERROR, STATUS_INSUFFICIENT_RESOURCES};
 
 fn same_name(left: &[u16], right: &[u16]) -> bool {
     left.len() == right.len()
         && left
             .iter()
             .zip(right)
-            .all(|(left, right)| fold(*left) == fold(*right))
+            .all(|(left, right)| fold_unit(*left) == fold_unit(*right))
+}
+
+fn is_folded(name: &[u16]) -> bool {
+    name.iter().all(|unit| fold_unit(*unit) == *unit)
 }
 
 fn aliases_overlap(left: &DirectoryEntry, right: &DirectoryEntry) -> bool {
@@ -75,7 +81,12 @@ pub fn merge_layered_directory_entries(
             }
         }
         if let Some(index) = shadow {
-            merged[index] = *entry;
+            let installed = core::mem::replace(&mut merged[index], *entry);
+            // A copy made for a write, and a directory made to hold one, get the folded name that
+            // found the installed entry. That is not a name somebody chose.
+            if is_folded(entry.name()) && same_name(installed.name(), entry.name()) {
+                merged[index].set_name(installed.name());
+            }
         } else {
             merged.push(*entry);
         }
@@ -118,7 +129,7 @@ mod tests {
         let merged = merge_layered_directory_entries(&installed, &overlay).unwrap();
         assert_eq!(
             names(&merged),
-            [".", "..", "a.txt", "C.TXT", "B.TXT"]
+            [".", "..", "A.TXT", "C.TXT", "B.TXT"]
                 .map(|name| name.encode_utf16().collect::<Vec<_>>())
         );
         assert_eq!(
