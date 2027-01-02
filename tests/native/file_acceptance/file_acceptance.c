@@ -5,6 +5,7 @@
 typedef int32_t NTSTATUS;
 typedef void *HANDLE;
 typedef struct { uint16_t Length, MaximumLength; uint16_t *Buffer; } UNICODE_STRING;
+typedef struct { uint16_t Length, MaximumLength; const char *Buffer; } ANSI_STRING;
 typedef struct {
     uint32_t Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName;
     uint32_t Attributes; void *SecurityDescriptor; void *SecurityQualityOfService;
@@ -105,6 +106,8 @@ IMPORT NTSTATUS NtReadVirtualMemory(HANDLE, const void *, void *, size_t, size_t
 IMPORT void RtlCaptureContext(void *);
 IMPORT void *RtlLookupFunctionEntry(uint64_t, uint64_t *, void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
+IMPORT NTSTATUS LdrGetProcedureAddress(void *, const ANSI_STRING *, uint32_t, void **);
+IMPORT void *RtlFindExportedRoutineByName(void *, const char *);
 IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT NTSTATUS RtlIsNormalizedString(uint32_t, const uint16_t *, int32_t, unsigned char *);
 IMPORT NTSTATUS RtlIdnToAscii(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
@@ -2934,8 +2937,29 @@ static uint64_t bits(double value)
     union { double value; uint64_t bits; } both = {value};
     return both.bits;
 }
+/* Two names as long as a C++ compiler makes them, which differ in the last character alone. */
+#define TWENTY "abcdefghij0123456789"
+#define LONG_NAME TWENTY TWENTY TWENTY TWENTY TWENTY TWENTY TWENTY
+__declspec(dllexport) int long_name_a(void) __asm__(LONG_NAME "a");
+__declspec(dllexport) int long_name_b(void) __asm__(LONG_NAME "b");
+int long_name_a(void) { return 1; }
+int long_name_b(void) { return 2; }
+__asm__(".section .drectve,\"yn\"\n.ascii \" /EXPORT:forwarded_close=ntdll.NtClose\"\n.text");
+extern char __ImageBase;
+static void export_name(const char *record, const char *text, const void *address, const void *own)
+{
+    size_t length = 0; while (text[length]) ++length;
+    ANSI_STRING name = {(uint16_t)length, (uint16_t)(length + 1), text}; void *found = 0;
+    status(record, LdrGetProcedureAddress(&__ImageBase, &name, 0, &found), SUCCESS);
+    eq(record, "address", found == address, 1);
+    eq(record, "own", RtlFindExportedRoutineByName(&__ImageBase, text) == own, 1);
+}
 static void library_case(void)
 {
+    export_name("library-long-name-a", LONG_NAME "a", (void *)long_name_a, (void *)long_name_a);
+    export_name("library-long-name-b", LONG_NAME "b", (void *)long_name_b, (void *)long_name_b);
+    export_name("library-forwarded", "forwarded_close", (void *)NtClose, 0);
+
     eq("library-math", "sin", bits(sin(3.0)), 0x3fc210386db6d55b);
     eq("library-math", "cos", bits(cos(100.0)), 0x3feb981dbf665fdf);
     eq("library-math", "floor", bits(floor(1e300)), 0x7e37e43c8800759c);

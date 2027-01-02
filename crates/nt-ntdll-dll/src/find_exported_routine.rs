@@ -1,15 +1,9 @@
 //! Lookup of a named export in a mapped image.
 
-use core::ffi::{c_char, c_void};
+use core::ffi::{c_char, c_void, CStr};
 
-#[repr(C)]
-struct AnsiString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *const c_char,
-}
-
-/// `RtlFindExportedRoutineByName(ImageBase, ExportName) -> PVOID`.
+/// `RtlFindExportedRoutineByName(ImageBase, ExportName) -> PVOID`. The image need not be one that
+/// the loader knows, so an export that it forwards to another module has no address here.
 ///
 /// # Safety
 /// `image_base` must name a mapped image and `export_name` a terminated ANSI string.
@@ -21,31 +15,11 @@ pub unsafe extern "system" fn rtl_find_exported_routine_by_name(
     if image_base.is_null() || export_name.is_null() {
         return core::ptr::null_mut();
     }
-    let mut length = 0usize;
-    // SAFETY: the caller supplies a NUL-terminated ANSI export name. The
-    // counted loader API cannot represent names longer than u16::MAX.
-    while length < u16::MAX as usize && unsafe { *export_name.add(length) } != 0 {
-        length += 1;
-    }
-    if length == u16::MAX as usize {
-        return core::ptr::null_mut();
-    }
-    let name = AnsiString {
-        length: length as u16,
-        maximum_length: (length + 1) as u16,
-        buffer: export_name,
-    };
-    let mut address = core::ptr::null_mut();
-    // SAFETY: both descriptors live across the loader's synchronous lookup.
-    let status = unsafe {
-        crate::exports::ldr_get_procedure_address(
-            image_base,
-            &name as *const AnsiString as *const c_void,
-            0,
-            &mut address,
-        )
-    };
-    if status & 0x8000_0000 == 0 { address } else { core::ptr::null_mut() }
+    // SAFETY: caller contract.
+    let name = unsafe { CStr::from_ptr(export_name) }.to_bytes();
+    // SAFETY: caller contract.
+    unsafe { crate::on_target::own_export_address(image_base as u64, name) }
+        .map_or(core::ptr::null_mut(), |address| address as *mut c_void)
 }
 
 #[used]

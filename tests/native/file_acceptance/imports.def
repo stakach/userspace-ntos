@@ -97,6 +97,8 @@ EXPORTS
     RtlCaptureContext
     RtlLookupFunctionEntry
     RtlVirtualUnwind
+    LdrGetProcedureAddress
+    RtlFindExportedRoutineByName
     RtlNormalizeString
     RtlIsNormalizedString
     RtlIdnToAscii
