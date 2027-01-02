@@ -1,4 +1,9 @@
 //! Host-testable module reference and callout metadata transitions.
+//!
+//! The lists grow on the process heap. The loader lock serializes them.
+
+use super::try_push;
+use alloc::vec::Vec;
 
 pub const LOAD_COUNT_PINNED: u16 = u16::MAX;
 
@@ -47,20 +52,15 @@ pub struct ReferenceRelease {
     pub releases: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReferenceReleaseLedger<const N: usize> {
-    entries: [ReferenceRelease; N],
-    len: usize,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReferenceReleaseLedger {
+    entries: Vec<ReferenceRelease>,
 }
 
-impl<const N: usize> ReferenceReleaseLedger<N> {
+impl ReferenceReleaseLedger {
     pub const fn new() -> Self {
         Self {
-            entries: [ReferenceRelease {
-                base: 0,
-                releases: 0,
-            }; N],
-            len: 0,
+            entries: Vec::new(),
         }
     }
 
@@ -68,49 +68,37 @@ impl<const N: usize> ReferenceReleaseLedger<N> {
         self.record_many(base, 1)
     }
 
+    /// Count `references` more for `base`. False without memory, or if the count overflows.
     pub fn record_many(&mut self, base: u64, references: u32) -> bool {
         if references == 0 {
             return false;
         }
-        if let Some(entry) = self.entries[..self.len]
-            .iter_mut()
-            .find(|entry| entry.base == base)
-        {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.base == base) {
             let Some(next) = entry.releases.checked_add(references) else {
                 return false;
             };
             entry.releases = next;
             return true;
         }
-        if self.len == N {
-            return false;
-        }
-        self.entries[self.len] = ReferenceRelease {
-            base,
-            releases: references,
-        };
-        self.len += 1;
-        true
+        try_push(
+            &mut self.entries,
+            ReferenceRelease {
+                base,
+                releases: references,
+            },
+        )
     }
 
     pub fn as_slice(&self) -> &[ReferenceRelease] {
-        &self.entries[..self.len]
+        &self.entries
     }
 
-    pub fn contains(&self, base: u64) -> bool {
-        self.entries[..self.len]
-            .iter()
-            .any(|entry| entry.base == base)
-    }
-
-    pub fn remaining_capacity(&self) -> usize {
-        N - self.len
-    }
-}
-
-impl<const N: usize> Default for ReferenceReleaseLedger<N> {
-    fn default() -> Self {
-        Self::new()
+    /// A copy to plan changes on. `None` without memory.
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.entries.len()).ok()?;
+        entries.extend_from_slice(&self.entries);
+        Some(Self { entries })
     }
 }
 
@@ -127,20 +115,15 @@ pub struct ImportReferenceEdge {
 /// repeated references inside the same importing module still publish only one edge. Delay-load
 /// descriptors are intentionally excluded; the runtime `LoadLibrary`/`LdrLoadDll` path owns their
 /// references when the delayed function is actually called.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportReferenceLedger<const N: usize> {
-    entries: [ImportReferenceEdge; N],
-    len: usize,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ImportReferenceLedger {
+    entries: Vec<ImportReferenceEdge>,
 }
 
-impl<const N: usize> ImportReferenceLedger<N> {
+impl ImportReferenceLedger {
     pub const fn new() -> Self {
         Self {
-            entries: [ImportReferenceEdge {
-                base: 0,
-                increment_existing: false,
-            }; N],
-            len: 0,
+            entries: Vec::new(),
         }
     }
 
@@ -148,31 +131,18 @@ impl<const N: usize> ImportReferenceLedger<N> {
         if base == 0 {
             return false;
         }
-        if self.entries[..self.len]
-            .iter()
-            .any(|entry| entry.base == base)
-        {
-            return true;
-        }
-        if self.len == N {
-            return false;
-        }
-        self.entries[self.len] = ImportReferenceEdge {
-            base,
-            increment_existing,
-        };
-        self.len += 1;
-        true
+        self.entries.iter().any(|entry| entry.base == base)
+            || try_push(
+                &mut self.entries,
+                ImportReferenceEdge {
+                    base,
+                    increment_existing,
+                },
+            )
     }
 
     pub fn as_slice(&self) -> &[ImportReferenceEdge] {
-        &self.entries[..self.len]
-    }
-}
-
-impl<const N: usize> Default for ImportReferenceLedger<N> {
-    fn default() -> Self {
-        Self::new()
+        &self.entries
     }
 }
 
@@ -189,62 +159,78 @@ pub fn plan_reference_release(load_count: u16, releases: u32) -> ReferenceReleas
     ReferenceReleasePlan::DecrementTo(load_count - releases as u16)
 }
 
-/// Persistent successful process-attach order, used in reverse for process shutdown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttachLedger<const N: usize> {
-    entries: [u64; N],
-    len: usize,
+/// A module whose process attach succeeded, and its place in the order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Attached {
+    pub base: u64,
+    /// Greater than the place of every module that attached earlier.
+    pub place: u64,
 }
 
-impl<const N: usize> AttachLedger<N> {
+/// The modules in the order in which their process attach succeeded.
+///
+/// Thread attach, thread detach and process shutdown walk it while callouts load and free modules.
+/// A walk therefore goes from place to place: it meets each module that is still there once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttachLedger {
+    entries: Vec<Attached>,
+    end: u64,
+}
+
+impl AttachLedger {
     pub const fn new() -> Self {
         Self {
-            entries: [0; N],
-            len: 0,
+            entries: Vec::new(),
+            end: 1,
         }
     }
 
     pub fn record(&mut self, base: u64) -> bool {
-        if self.as_slice().contains(&base) {
+        if self.entries.iter().any(|entry| entry.base == base) {
             return true;
         }
-        if self.len == N {
+        let place = self.end;
+        if !try_push(&mut self.entries, Attached { base, place }) {
             return false;
         }
-        self.entries[self.len] = base;
-        self.len += 1;
+        self.end += 1;
         true
     }
 
     pub fn remove(&mut self, base: u64) -> bool {
-        let Some(index) = self.as_slice().iter().position(|entry| *entry == base) else {
-            return false;
-        };
-        self.entries.copy_within(index + 1..self.len, index);
-        self.len -= 1;
-        self.entries[self.len] = 0;
-        true
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.base != base);
+        self.entries.len() != before
     }
 
-    /// Replace one observed corrupt entry without changing order or length.
-    pub fn replace_if(&mut self, index: usize, observed: u64, replacement: u64) -> bool {
-        if replacement == 0
-            || index >= self.len
-            || self.entries[index] != observed
-            || self.as_slice().contains(&replacement)
-        {
-            return false;
-        }
-        self.entries[index] = replacement;
-        true
+    /// The place behind every module that is in the order now.
+    pub const fn end(&self) -> u64 {
+        self.end
     }
 
-    pub fn as_slice(&self) -> &[u64] {
-        &self.entries[..self.len]
+    /// The first module behind `place`. Zero is before the first one.
+    pub fn after(&self, place: u64) -> Option<Attached> {
+        self.entries
+            .iter()
+            .find(|entry| entry.place > place)
+            .copied()
+    }
+
+    /// The last module before `place`.
+    pub fn before(&self, place: u64) -> Option<Attached> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.place < place)
+            .copied()
+    }
+
+    pub fn bases(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.entries.iter().map(|entry| entry.base)
     }
 }
 
-impl<const N: usize> Default for AttachLedger<N> {
+impl Default for AttachLedger {
     fn default() -> Self {
         Self::new()
     }
@@ -265,7 +251,7 @@ struct ThreadInitEntry {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ThreadInitError {
     InvalidTeb,
-    CapacityExceeded,
+    NoMemory,
     NotReserved,
 }
 
@@ -276,17 +262,16 @@ pub enum ThreadReserveOutcome {
     AlreadyCommitted,
 }
 
-/// Fixed-capacity ownership ledger balancing future thread-attach and thread-detach callouts.
-pub struct ThreadInitLedger<const N: usize> {
-    entries: [Option<ThreadInitEntry>; N],
-    len: usize,
+/// The threads whose attach callouts ran, so that each gets its detach callouts once.
+#[derive(Debug, Default)]
+pub struct ThreadInitLedger {
+    entries: Vec<ThreadInitEntry>,
 }
 
-impl<const N: usize> ThreadInitLedger<N> {
+impl ThreadInitLedger {
     pub const fn new() -> Self {
         Self {
-            entries: [None; N],
-            len: 0,
+            entries: Vec::new(),
         }
     }
 
@@ -294,24 +279,19 @@ impl<const N: usize> ThreadInitLedger<N> {
         if teb == 0 {
             return Err(ThreadInitError::InvalidTeb);
         }
-        if let Some(entry) = self.entries[..self.len]
-            .iter()
-            .flatten()
-            .find(|entry| entry.teb == teb)
-        {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.teb == teb) {
             return Ok(match entry.state {
                 ThreadInitState::Reserved => ThreadReserveOutcome::AlreadyReserved,
                 ThreadInitState::Committed => ThreadReserveOutcome::AlreadyCommitted,
             });
         }
-        if self.len == N {
-            return Err(ThreadInitError::CapacityExceeded);
-        }
-        self.entries[self.len] = Some(ThreadInitEntry {
+        let entry = ThreadInitEntry {
             teb,
             state: ThreadInitState::Reserved,
-        });
-        self.len += 1;
+        };
+        if !try_push(&mut self.entries, entry) {
+            return Err(ThreadInitError::NoMemory);
+        }
         Ok(ThreadReserveOutcome::Created)
     }
 
@@ -319,42 +299,32 @@ impl<const N: usize> ThreadInitLedger<N> {
         if teb == 0 {
             return Err(ThreadInitError::InvalidTeb);
         }
-        let Some(entry) = self.entries[..self.len]
+        let entry = self
+            .entries
             .iter_mut()
-            .flatten()
             .find(|entry| entry.teb == teb)
-        else {
-            return Err(ThreadInitError::NotReserved);
-        };
+            .ok_or(ThreadInitError::NotReserved)?;
         entry.state = ThreadInitState::Committed;
         Ok(())
     }
 
     pub fn cancel(&mut self, teb: u64) -> bool {
         self.remove_if_state(teb, ThreadInitState::Reserved)
-            .is_some()
     }
 
     pub fn take_committed_for_shutdown(&mut self, teb: u64) -> bool {
         self.remove_if_state(teb, ThreadInitState::Committed)
-            .is_some()
     }
 
-    fn remove_if_state(&mut self, teb: u64, state: ThreadInitState) -> Option<ThreadInitEntry> {
-        let index = self.entries[..self.len].iter().position(|entry| {
-            entry.is_some_and(|entry| entry.teb == teb && entry.state == state)
-        })?;
-        let removed = self.entries[index];
-        self.entries.copy_within(index + 1..self.len, index);
-        self.len -= 1;
-        self.entries[self.len] = None;
-        removed
-    }
-}
-
-impl<const N: usize> Default for ThreadInitLedger<N> {
-    fn default() -> Self {
-        Self::new()
+    fn remove_if_state(&mut self, teb: u64, state: ThreadInitState) -> bool {
+        let found = self
+            .entries
+            .iter()
+            .position(|entry| entry.teb == teb && entry.state == state);
+        if let Some(index) = found {
+            self.entries.swap_remove(index);
+        }
+        found.is_some()
     }
 }
 
@@ -518,7 +488,7 @@ mod tests {
 
     #[test]
     fn thread_init_ledger_balances_committed_threads_once() {
-        let mut ledger = ThreadInitLedger::<2>::new();
+        let mut ledger = ThreadInitLedger::new();
         assert_eq!(ledger.reserve(0x1000), Ok(ThreadReserveOutcome::Created));
         assert_eq!(
             ledger.reserve(0x1000),
@@ -537,13 +507,12 @@ mod tests {
     }
 
     #[test]
-    fn thread_init_ledger_handles_cancel_capacity_and_invalid_transitions() {
-        let mut ledger = ThreadInitLedger::<1>::new();
+    fn thread_init_ledger_handles_cancel_and_invalid_transitions() {
+        let mut ledger = ThreadInitLedger::new();
         assert_eq!(ledger.reserve(0), Err(ThreadInitError::InvalidTeb));
         assert_eq!(ledger.commit(0), Err(ThreadInitError::InvalidTeb));
         assert_eq!(ledger.commit(1), Err(ThreadInitError::NotReserved));
         assert_eq!(ledger.reserve(1), Ok(ThreadReserveOutcome::Created));
-        assert_eq!(ledger.reserve(2), Err(ThreadInitError::CapacityExceeded));
         assert!(ledger.cancel(1));
         assert!(!ledger.cancel(1));
         assert_eq!(ledger.reserve(2), Ok(ThreadReserveOutcome::Created));
@@ -581,14 +550,10 @@ mod tests {
 
     #[test]
     fn release_ledger_preserves_import_edge_multiplicity() {
-        let mut ledger = ReferenceReleaseLedger::<3>::new();
-        assert_eq!(ledger.remaining_capacity(), 3);
+        let mut ledger = ReferenceReleaseLedger::new();
         assert!(ledger.record(10));
         assert!(ledger.record(20));
         assert!(ledger.record(10));
-        assert!(ledger.contains(10));
-        assert!(!ledger.contains(40));
-        assert_eq!(ledger.remaining_capacity(), 1);
         assert_eq!(
             ledger.as_slice(),
             &[
@@ -602,13 +567,11 @@ mod tests {
                 }
             ]
         );
-        assert!(ledger.record(30));
-        assert!(!ledger.record(40));
     }
 
     #[test]
     fn import_reference_ledger_records_unique_edges() {
-        let mut ledger = ImportReferenceLedger::<3>::new();
+        let mut ledger = ImportReferenceLedger::new();
         assert!(ledger.record(0x1000, false));
         assert!(ledger.record(0x2000, true));
         assert!(ledger.record(0x1000, true));
@@ -625,43 +588,76 @@ mod tests {
                 }
             ]
         );
-        assert!(ledger.record(0x3000, true));
-        assert!(!ledger.record(0x4000, false));
         assert!(!ledger.record(0, false));
+    }
+
+    fn attached(bases: &[u64]) -> AttachLedger {
+        let mut ledger = AttachLedger::new();
+        for &base in bases {
+            assert!(ledger.record(base));
+        }
+        ledger
     }
 
     #[test]
     fn attach_ledger_preserves_success_order_and_deduplicates() {
-        let mut ledger = AttachLedger::<3>::new();
-        assert!(ledger.record(10));
-        assert!(ledger.record(20));
-        assert!(ledger.record(10));
-        assert_eq!(ledger.as_slice(), &[10, 20]);
-        assert!(ledger.record(30));
-        assert!(!ledger.record(40));
-    }
-
-    #[test]
-    fn attach_ledger_removes_rolled_back_modules() {
-        let mut ledger = AttachLedger::<4>::new();
-        ledger.record(10);
-        ledger.record(20);
-        ledger.record(30);
-        assert!(ledger.remove(20));
-        assert_eq!(ledger.as_slice(), &[10, 30]);
+        let mut ledger = attached(&[10, 20, 10]);
+        assert!(ledger.bases().eq([10, 20]));
+        assert!(ledger.remove(10));
         assert!(!ledger.remove(40));
+        assert!(ledger.record(10));
+        assert!(ledger.bases().eq([20, 10]));
     }
 
     #[test]
-    fn attach_ledger_repairs_only_the_observed_unique_slot() {
-        let mut ledger = AttachLedger::<4>::new();
-        ledger.record(10);
-        ledger.record(20);
-        ledger.record(30);
-        assert!(ledger.replace_if(1, 20, 40));
-        assert_eq!(ledger.as_slice(), &[10, 40, 30]);
-        assert!(!ledger.replace_if(1, 20, 50));
-        assert!(!ledger.replace_if(1, 40, 30));
-        assert!(!ledger.replace_if(3, 0, 50));
+    fn a_detach_walk_meets_each_remaining_module_once() {
+        let mut ledger = attached(&[10, 20, 30, 40, 50]);
+        let mut met = Vec::new();
+        let mut place = ledger.end();
+        while let Some(module) = ledger.before(place) {
+            place = module.place;
+            met.push(module.base);
+            if module.base == 40 {
+                // Its callout frees an earlier module, a later one and itself, and loads one.
+                for base in [20, 50, 40] {
+                    ledger.remove(base);
+                }
+                ledger.record(60);
+            }
+        }
+        assert_eq!(met, [50, 40, 30, 10]);
+    }
+
+    #[test]
+    fn an_attach_walk_leaves_out_what_its_callouts_load() {
+        let mut ledger = attached(&[10, 20, 30]);
+        let end = ledger.end();
+        let mut met = Vec::new();
+        let mut place = 0;
+        while let Some(module) = ledger.after(place).filter(|module| module.place < end) {
+            place = module.place;
+            met.push(module.base);
+            if module.base == 10 {
+                ledger.remove(20);
+                ledger.record(40);
+            }
+        }
+        assert_eq!(met, [10, 30]);
+    }
+
+    #[test]
+    fn a_process_has_any_number_of_modules_and_threads() {
+        let mut threads = ThreadInitLedger::new();
+        let mut modules = AttachLedger::new();
+        let mut references = ReferenceReleaseLedger::new();
+        for number in 1..=2000 {
+            assert_eq!(threads.reserve(number), Ok(ThreadReserveOutcome::Created));
+            assert_eq!(threads.commit(number), Ok(()));
+            assert!(modules.record(number));
+            assert!(references.record(number));
+        }
+        assert!((1..=2000).all(|number| threads.take_committed_for_shutdown(number)));
+        assert!(modules.bases().eq(1..=2000));
+        assert_eq!(references.try_clone(), Some(references));
     }
 }
