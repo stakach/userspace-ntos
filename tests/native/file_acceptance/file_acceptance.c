@@ -114,6 +114,8 @@ IMPORT uint32_t EtwEventUnregister(uint64_t);
 IMPORT void *RtlDestroyHeap(void *);
 IMPORT void *RtlAllocateHeap(void *, uint32_t, size_t);
 IMPORT uint32_t RtlGetProcessHeaps(uint32_t, void **);
+IMPORT NTSTATUS RtlWalkHeap(void *, void *);
+IMPORT unsigned char RtlDoesFileExists_U(const uint16_t *);
 IMPORT NTSTATUS RtlEnumProcessHeaps(NTSTATUS (*)(void *, void *), void *);
 IMPORT void *RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void *, void *, void **, uint64_t *, void *);
 IMPORT NTSTATUS LdrLoadDll(const uint16_t *, uint32_t *, UNICODE_STRING *, void **);
@@ -3696,6 +3698,29 @@ static uint64_t same_heaps(void **first, void **second, uint32_t count)
     for (uint32_t i = 0; i < count; ++i) if (first[i] != second[i]) return 0;
     return 1;
 }
+static uint32_t busy_blocks(void *heap)
+{
+    _Alignas(8) unsigned char entry[64]; uint32_t busy = 0;
+    fill(entry, sizeof(entry), 0);
+    while (!RtlWalkHeap(heap, entry)) busy += entry[18] & 1;
+    return busy;
+}
+/* Whether a file exists is all that the question leaves behind. */
+static void file_exists_case(void *heap)
+{
+    enum { LAST_ERROR = 1234 };
+    uint32_t found = 0, missing = 0, error = LAST_ERROR, before = busy_blocks(heap);
+    __asm__ volatile("movl %0, %%gs:0x68" : : "r"(error));
+    for (int i = 0; i < 10; ++i) {
+        found += RtlDoesFileExists_U(u"C:\\Windows\\System32\\ntdll.dll") != 0;
+        missing += RtlDoesFileExists_U(u"C:\\Windows\\System32\\ntos-none.dll") == 0;
+    }
+    __asm__ volatile("movl %%gs:0x68, %0" : "=r"(error));
+    eq("file-exists", "found", found, 10);
+    eq("file-exists", "missing", missing, 10);
+    eq("file-exists", "last-error", error, LAST_ERROR);
+    eq("file-exists", "kept-blocks", busy_blocks(heap) - before, 0);
+}
 static void heap_list_case(void)
 {
     const unsigned char *peb; __asm__("movq %%gs:0x60, %0" : "=r"(peb));
@@ -3734,6 +3759,7 @@ static void heap_list_case(void)
     }
     eq("heap-list-empty", "destroyed", destroyed, HEAPS);
     eq("heap-list-empty", "count", RtlGetProcessHeaps(0, 0), before);
+    file_exists_case(all[0]);
 }
 
 /* A private namespace is found by its boundary alone, by callers inside that boundary, until it is
