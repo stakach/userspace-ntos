@@ -80,6 +80,8 @@ const FILE_IMPORTS: &[&str] = &[
     "EtwEventUnregister",
     "RtlDestroyHeap",
     "RtlAllocateHeap",
+    "RtlWalkHeap",
+    "RtlDoesFileExists_U",
     "RtlGetProcessHeaps",
     "RtlEnumProcessHeaps",
     "RtlVirtualUnwind",
