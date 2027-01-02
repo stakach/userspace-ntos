@@ -23,9 +23,9 @@ pub fn has_wildcards(name: &[u16]) -> bool {
 const MAX_UNITS: usize = u16::MAX as usize / 2;
 
 /// The expression positions that the name read so far can have reached.
-struct Positions([u64; MAX_UNITS / 64 + 1]);
+struct Positions<const WORDS: usize>([u64; WORDS]);
 
-impl Positions {
+impl<const WORDS: usize> Positions<WORDS> {
     fn insert(&mut self, position: usize) {
         self.0[position / 64] |= 1 << (position % 64);
     }
@@ -52,11 +52,32 @@ pub fn is_name_in_expression<C: Copy + Into<u16>>(
     if expression.is_empty() || name.is_empty() {
         return expression.is_empty() && name.is_empty();
     }
-    if expression.len() > MAX_UNITS {
-        return false;
+    // Nearly every expression is short, and directory searches match one against every name.
+    match expression.len() {
+        0..=63 => matches::<_, 1>(expression, name, equal),
+        64..=MAX_UNITS => matches_long(expression, name, equal),
+        _ => false,
     }
+}
+
+/// Apart, so that only long expressions need the large set on the stack.
+#[inline(never)]
+fn matches_long<C: Copy + Into<u16>>(
+    expression: &[C],
+    name: &[C],
+    equal: impl Fn(u16, u16) -> bool,
+) -> bool {
+    matches::<_, { MAX_UNITS / 64 + 1 }>(expression, name, equal)
+}
+
+/// The set holds one bit more than the expression has units.
+fn matches<C: Copy + Into<u16>, const WORDS: usize>(
+    expression: &[C],
+    name: &[C],
+    equal: impl Fn(u16, u16) -> bool,
+) -> bool {
     let last_dot = name.iter().rposition(|unit| (*unit).into() == DOT);
-    let mut positions = Positions([0; MAX_UNITS / 64 + 1]);
+    let mut positions = Positions([0; WORDS]);
     positions.insert(0);
     for (index, &unit) in name.iter().enumerate() {
         let unit = unit.into();
@@ -91,8 +112,8 @@ pub fn is_name_in_expression<C: Copy + Into<u16>>(
 }
 
 /// Go past each wildcard that may match nothing before `unit`, or at the end of the name.
-fn skip_what_takes_nothing<C: Copy + Into<u16>>(
-    positions: &mut Positions,
+fn skip_what_takes_nothing<C: Copy + Into<u16>, const WORDS: usize>(
+    positions: &mut Positions<WORDS>,
     expression: &[C],
     unit: Option<u16>,
 ) {
