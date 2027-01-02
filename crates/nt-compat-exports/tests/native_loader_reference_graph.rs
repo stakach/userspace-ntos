@@ -37,6 +37,12 @@ impl<'ast> Visit<'ast> for Calls {
         }
         syn::visit::visit_expr_call(self, call);
     }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        syn::visit::visit_expr_method_call(self, call);
+        self.0
+            .push((call.method.to_string(), call.args.iter().cloned().collect()));
+    }
 }
 
 #[test]
@@ -133,9 +139,10 @@ fn native_acquisition_publication_consumes_weights_before_any_count_store() {
         let publish = calls
             .0
             .iter()
-            .position(|call| call.0 == "write_unaligned")
+            .position(|call| call.0 == "store")
             .unwrap();
         assert!(weighted < publish);
+        assert!(calls.0.iter().all(|call| call.0 != "write_unaligned"));
         assert!(calls
             .0
             .iter()
