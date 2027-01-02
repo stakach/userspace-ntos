@@ -612,46 +612,9 @@ pub(crate) fn fold(value: u16) -> u16 {
 }
 
 fn wildcard_match(pattern: &[u16], name: &[u16]) -> bool {
-    fn matches(pattern: &[u16], name: &[u16], pi: usize, ni: usize) -> bool {
-        if pi == pattern.len() {
-            return ni == name.len();
-        }
-        match pattern[pi] {
-            value if value == b'*' as u16 || value == b'<' as u16 => {
-                let mut next = ni;
-                loop {
-                    if matches(pattern, name, pi + 1, next) {
-                        return true;
-                    }
-                    if next == name.len() {
-                        return false;
-                    }
-                    next += 1;
-                }
-            }
-            value if value == b'?' as u16 => {
-                ni < name.len() && matches(pattern, name, pi + 1, ni + 1)
-            }
-            value if value == b'>' as u16 => {
-                matches(pattern, name, pi + 1, ni)
-                    || ni < name.len()
-                        && name[ni] != b'.' as u16
-                        && matches(pattern, name, pi + 1, ni + 1)
-            }
-            value if value == b'"' as u16 => {
-                matches(pattern, name, pi + 1, ni)
-                    || ni < name.len()
-                        && name[ni] == b'.' as u16
-                        && matches(pattern, name, pi + 1, ni + 1)
-            }
-            value => {
-                ni < name.len()
-                    && fold(value) == fold(name[ni])
-                    && matches(pattern, name, pi + 1, ni + 1)
-            }
-        }
-    }
-    matches(pattern, name, 0, 0)
+    nt_fsrtl::name_expression::is_name_in_expression(pattern, name, |expected, unit| {
+        fold(expected) == fold(unit)
+    })
 }
 
 fn entry_matches(pattern: &[u16], entry: &DirectoryEntry) -> bool {
@@ -873,6 +836,27 @@ mod tests {
 
     fn fat_short_name(name: &str) -> crate::FatShortName {
         crate::FatShortName::from_units(&name.encode_utf16().collect::<std::vec::Vec<_>>()).unwrap()
+    }
+
+    /// `<`, `>` and `"` are what the Win32 layer makes of `*`, `?` and `.` in a DOS search.
+    #[test]
+    fn dos_wildcards_keep_their_own_rules() {
+        let matching = |pattern: &str| {
+            ["README", "README.TXT", "A.B.TXT", "AB"]
+                .into_iter()
+                .filter(|name| {
+                    let name = name.encode_utf16().collect::<Vec<_>>();
+                    wildcard_match(&pattern.encode_utf16().collect::<Vec<_>>(), &name)
+                })
+                .collect::<Vec<_>>()
+        };
+        // `dir *.` lists the names without an extension.
+        assert_eq!(matching("<"), ["README", "AB"]);
+        assert_eq!(matching("<TXT"), ["README.TXT", "A.B.TXT"]);
+        assert_eq!(matching("A>>>"), ["AB"]);
+        assert_eq!(matching("A>B"), Vec::<&str>::new());
+        assert_eq!(matching("README\"*"), ["README", "README.TXT"]);
+        assert_eq!(matching("*"), ["README", "README.TXT", "A.B.TXT", "AB"]);
     }
 
     #[test]

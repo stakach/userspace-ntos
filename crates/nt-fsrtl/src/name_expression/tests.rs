@@ -253,3 +253,17 @@ fn names_in_bytes_match_the_same_way() {
     assert!(!matches(b"?.TXT", b"AB.TXT"));
     assert!(!matches(b"*.txt", b"A.TXT"));
 }
+
+/// Short and long expressions use sets of different sizes.
+#[test]
+fn an_expression_may_be_of_any_length() {
+    let same = |left, right| left == right;
+    for length in [62, 63, 64, 65, 127, 128, 1000] {
+        let name = std::vec![u16::from(b'a'); length];
+        assert!(is_name_in_expression(&name, &name, same), "{length}");
+        assert!(!is_name_in_expression(&name, &name[1..], same), "{length}");
+        let mut expression = name.clone();
+        expression[length - 1] = u16::from(b'*');
+        assert!(is_name_in_expression(&expression, &name, same), "{length}");
+    }
+}

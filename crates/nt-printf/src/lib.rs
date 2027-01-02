@@ -22,6 +22,17 @@ pub trait Arguments {
     /// # Safety
     /// The caller's format string must describe the actual variadic argument list.
     unsafe fn next(&mut self, kind: ArgumentKind) -> u64;
+
+    /// A UTF-16 unit of an argument's text for narrow output: the code page's byte, or its
+    /// replacement character. Latin-1 unless the source knows the process's code page.
+    fn narrow(&self, unit: u16) -> u8 {
+        u8::try_from(unit).unwrap_or(b'?')
+    }
+
+    /// A byte of an argument's text for UTF-16 output.
+    fn widen(&self, byte: u8) -> u16 {
+        u16::from(byte)
+    }
 }
 
 /// Output destination. Returning `false` reports a full bounded buffer.
@@ -38,18 +49,24 @@ struct Flags {
     zero: bool,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum Length {
-    Default,
-    Hh,
-    H,
-    L,
-    Ll,
-    W,
-    I,
-    I32,
-    I64,
-    Z,
+impl Flags {
+    /// An unsigned number has no sign to show.
+    fn unsigned(&mut self) {
+        self.plus = false;
+        self.space = false;
+    }
+}
+
+/// The size prefixes in front of a conversion. They can be repeated and combined: a double size
+/// wins over a short one.
+#[derive(Copy, Clone, Default)]
+struct Prefixes {
+    /// `ll`, `I64`, `j`, and `I`, `z` and `t` in front of an integer conversion.
+    double: bool,
+    /// `h`.
+    short: bool,
+    /// `w`, or an `l` that is not half of an `ll`.
+    wide: bool,
 }
 
 trait FormatInput {
@@ -83,7 +100,7 @@ pub unsafe fn format_narrow<A: Arguments, O: Output>(
     if format.is_null() {
         return Err(());
     }
-    unsafe { format_impl(NarrowFormat(format), false, true, args, output) }
+    unsafe { format_impl(NarrowFormat(format), false, false, args, output) }
 }
 
 /// Format a NUL-terminated UTF-16 format string.
@@ -103,8 +120,7 @@ pub unsafe fn format_wide<A: Arguments, O: Output>(
 
 /// Format an `RtlFormatMessage` insertion fragment.
 ///
-/// Message insertion fragments use the wide printf grammar, but unknown conversions omit the
-/// leading percent sign. `arguments_are_ansi` reverses the default `%s`/`%S` and `%c`/`%C`
+/// Message insertion fragments use the wide printf grammar. `arguments_are_ansi` reverses the default `%s`/`%S` and `%c`/`%C`
 /// interpretation in the same way as the native routine.
 ///
 /// # Safety
@@ -118,13 +134,13 @@ pub unsafe fn format_wide_message<A: Arguments, O: Output>(
     if format.is_null() {
         return Err(());
     }
-    unsafe { format_impl(WideFormat(format), !arguments_are_ansi, false, args, output) }
+    unsafe { format_impl(WideFormat(format), true, !arguments_are_ansi, args, output) }
 }
 
 unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
     format: F,
     wide_output: bool,
-    unknown_with_percent: bool,
+    wide_strings: bool,
     args: &mut A,
     output: &mut O,
 ) -> Result<usize, ()> {
@@ -200,17 +216,19 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
             }
         }
 
-        let (length, consumed) = unsafe { parse_length(&format, index) };
-        index += consumed;
-        let spec = unsafe { format.unit(index) } as u8;
-        if spec == 0 {
+        let (prefixes, conversion) = unsafe { parse_prefixes(&format, index) };
+        index = conversion;
+        let conversion = unsafe { format.unit(index) };
+        if conversion == 0 {
             return Ok(position);
         }
         index += 1;
 
+        // A unit above 0xff is no conversion.
+        let spec = u8::try_from(conversion).unwrap_or(0);
         match spec {
             b'd' | b'i' => {
-                let signed = unsafe { next_signed(args, length) };
+                let signed = unsafe { next_signed(args, prefixes) };
                 let negative = signed < 0;
                 let magnitude = if negative {
                     signed.wrapping_neg() as u64
@@ -227,11 +245,11 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
                     flags,
                     width,
                     precision,
-                    false,
                 )?;
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let value = unsafe { next_unsigned(args, length) };
+                flags.unsigned();
+                let value = unsafe { next_unsigned(args, prefixes) };
                 let base = if spec == b'o' {
                     8
                 } else if spec == b'u' {
@@ -249,45 +267,44 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
                     flags,
                     width,
                     precision,
-                    false,
                 )?;
             }
             b'p' => {
+                // Always all digits, in upper case; the width pads with spaces.
                 let value = unsafe { args.next(ArgumentKind::Pointer) };
-                if width == 0 {
-                    width = core::mem::size_of::<usize>() * 2;
-                    flags.zero = true;
-                }
+                flags.unsigned();
+                flags.zero = false;
                 emit_integer(
                     output,
                     &mut position,
                     value,
                     16,
-                    false,
+                    true,
                     false,
                     flags,
                     width,
-                    precision,
-                    true,
+                    Some(core::mem::size_of::<usize>() * 2),
                 )?;
             }
             b'c' | b'C' => {
-                let wide = string_is_wide(wide_output, spec == b'C', length);
+                let wide = string_is_wide(wide_strings, spec == b'C', prefixes);
                 let unit = unsafe { args.next(ArgumentKind::Int) } as u16;
-                let unit = if wide { unit } else { unit as u8 as u16 };
+                let unit = if wide { unit } else { unit & 0xff };
+                let unit = encode(args, unit, wide, wide_output);
                 emit_padded_units(output, &mut position, 1, width, flags.left, |out, pos| {
                     emit(out, pos, unit)
                 })?;
             }
             b's' | b'S' => {
                 let pointer = unsafe { args.next(ArgumentKind::Pointer) } as usize;
-                let wide = string_is_wide(wide_output, spec == b'S', length);
+                let wide = string_is_wide(wide_strings, spec == b'S', prefixes);
                 unsafe {
                     emit_string(
                         output,
                         &mut position,
                         pointer,
                         wide,
+                        |unit| encode(args, unit, wide, wide_output),
                         None,
                         width,
                         precision,
@@ -297,7 +314,7 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
             }
             b'Z' => {
                 let descriptor = unsafe { args.next(ArgumentKind::Pointer) } as usize;
-                let wide = length == Length::W || length == Length::L || wide_output;
+                let wide = string_is_wide(wide_strings, false, prefixes);
                 let (pointer, units) = unsafe { read_counted_string(descriptor, wide) };
                 unsafe {
                     emit_string(
@@ -305,6 +322,7 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
                         &mut position,
                         pointer,
                         wide,
+                        |unit| encode(args, unit, wide, wide_output),
                         Some(units),
                         width,
                         precision,
@@ -314,82 +332,101 @@ unsafe fn format_impl<F: FormatInput, A: Arguments, O: Output>(
             }
             b'n' => {
                 let pointer = unsafe { args.next(ArgumentKind::Pointer) } as usize;
-                unsafe { write_count(pointer, length, position) };
+                unsafe { write_count(pointer, prefixes, position) };
             }
             b'f' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                 let value = f64::from_bits(unsafe { args.next(ArgumentKind::Double) });
                 emit_float(output, &mut position, value, spec, flags, width, precision)?;
             }
-            other => {
-                if unknown_with_percent {
-                    emit(output, &mut position, b'%' as u16)?;
-                }
-                emit(output, &mut position, other as u16)?;
+            _ => {
+                // Only the character itself, without the percent sign.
+                emit(output, &mut position, conversion)?;
             }
         }
     }
 }
 
-unsafe fn parse_length<F: FormatInput>(format: &F, index: usize) -> (Length, usize) {
-    let first = unsafe { format.unit(index) } as u8;
-    match first {
-        b'h' => {
-            if unsafe { format.unit(index + 1) } == b'h' as u16 {
-                (Length::Hh, 2)
+unsafe fn parse_prefixes<F: FormatInput>(format: &F, mut index: usize) -> (Prefixes, usize) {
+    let mut prefixes = Prefixes::default();
+    loop {
+        // Never read past the terminator.
+        let first = unsafe { format.unit(index) };
+        let at = |offset: usize| unsafe { format.unit(index + offset) };
+        let integer = |unit: u16| b"diouxXn".iter().any(|&spec| u16::from(spec) == unit);
+        let is = |unit: u16, byte: u8| unit == u16::from(byte);
+        index += if is(first, b'l') {
+            if is(at(1), b'l') {
+                prefixes.double = true;
+                2
             } else {
-                (Length::H, 1)
+                prefixes.wide = true;
+                1
             }
-        }
-        b'l' => {
-            if unsafe { format.unit(index + 1) } == b'l' as u16 {
-                (Length::Ll, 2)
+        } else if is(first, b'h') {
+            prefixes.short = true;
+            1
+        } else if is(first, b'w') {
+            prefixes.wide = true;
+            1
+        } else if is(first, b'j') {
+            prefixes.double = true;
+            1
+        } else if is(first, b'L') || is(first, b'F') {
+            1
+        } else if is(first, b'I') {
+            let next = at(1);
+            if is(next, b'6') && is(at(2), b'4') {
+                prefixes.double = true;
+                3
+            } else if is(next, b'3') && is(at(2), b'2') {
+                3
+            } else if next == 0 || (u16::from(b'0')..=u16::from(b'9')).contains(&next) {
+                return (prefixes, index);
             } else {
-                (Length::L, 1)
+                prefixes.double |= integer(next);
+                1
             }
-        }
-        b'L' => (Length::L, 1),
-        b'F' => (Length::L, 1),
-        b'w' => (Length::W, 1),
-        b'I' => {
-            let second = unsafe { format.unit(index + 1) };
-            if second == b'3' as u16 && unsafe { format.unit(index + 2) } == b'2' as u16 {
-                (Length::I32, 3)
-            } else if second == b'6' as u16 && unsafe { format.unit(index + 2) } == b'4' as u16 {
-                (Length::I64, 3)
-            } else {
-                (Length::I, 1)
-            }
-        }
-        b'z' => (Length::Z, 1),
-        _ => (Length::Default, 0),
+        } else if (is(first, b'z') || is(first, b't')) && integer(at(1)) {
+            prefixes.double = true;
+            1
+        } else {
+            return (prefixes, index);
+        };
     }
 }
 
-unsafe fn next_signed<A: Arguments>(args: &mut A, length: Length) -> i64 {
-    match length {
-        Length::Ll | Length::I64 => (unsafe { args.next(ArgumentKind::I64) }) as i64,
-        Length::I | Length::Z => (unsafe { args.next(ArgumentKind::I64) }) as isize as i64,
-        Length::Hh => (unsafe { args.next(ArgumentKind::Int) }) as u32 as i8 as i64,
-        Length::H => (unsafe { args.next(ArgumentKind::Int) }) as u32 as i16 as i64,
-        _ => (unsafe { args.next(ArgumentKind::Int) }) as u32 as i32 as i64,
+unsafe fn next_signed<A: Arguments>(args: &mut A, prefixes: Prefixes) -> i64 {
+    if prefixes.double {
+        return (unsafe { args.next(ArgumentKind::I64) }) as i64;
     }
+    let value = (unsafe { args.next(ArgumentKind::Int) }) as i32;
+    i64::from(if prefixes.short {
+        i32::from(value as i16)
+    } else {
+        value
+    })
 }
 
-unsafe fn next_unsigned<A: Arguments>(args: &mut A, length: Length) -> u64 {
-    match length {
-        Length::Ll | Length::I64 => unsafe { args.next(ArgumentKind::U64) },
-        Length::I | Length::Z => (unsafe { args.next(ArgumentKind::U64) }) as usize as u64,
-        Length::Hh => (unsafe { args.next(ArgumentKind::UInt) }) as u8 as u64,
-        Length::H => (unsafe { args.next(ArgumentKind::UInt) }) as u16 as u64,
-        _ => (unsafe { args.next(ArgumentKind::UInt) }) as u32 as u64,
+unsafe fn next_unsigned<A: Arguments>(args: &mut A, prefixes: Prefixes) -> u64 {
+    if prefixes.double {
+        return unsafe { args.next(ArgumentKind::U64) };
     }
+    let value = (unsafe { args.next(ArgumentKind::UInt) }) as u32;
+    u64::from(if prefixes.short {
+        u32::from(value as u16)
+    } else {
+        value
+    })
 }
 
-fn string_is_wide(wide_output: bool, upper: bool, length: Length) -> bool {
-    match length {
-        Length::H | Length::Hh => false,
-        Length::L | Length::Ll | Length::W => true,
-        _ => wide_output ^ upper,
+/// Whether the text of a `%c` or `%s` is UTF-16. `default` is the function's own kind, which the
+/// upper-case conversions turn round, as `h` and `w` together do for both cases.
+fn string_is_wide(default: bool, upper: bool, prefixes: Prefixes) -> bool {
+    match (prefixes.short, prefixes.wide) {
+        (true, true) => !default,
+        (true, false) => false,
+        (false, true) => true,
+        (false, false) => default ^ upper,
     }
 }
 
@@ -402,20 +439,18 @@ unsafe fn read_counted_string(descriptor: usize, wide: bool) -> (usize, usize) {
     (pointer, if wide { length / 2 } else { length })
 }
 
-unsafe fn write_count(pointer: usize, length: Length, value: usize) {
+unsafe fn write_count(pointer: usize, prefixes: Prefixes, value: usize) {
     if pointer == 0 {
         return;
     }
-    match length {
-        Length::Hh => unsafe { core::ptr::write_unaligned(pointer as *mut i8, value as i8) },
-        Length::H => unsafe { core::ptr::write_unaligned(pointer as *mut i16, value as i16) },
-        Length::Ll | Length::I64 => unsafe {
-            core::ptr::write_unaligned(pointer as *mut i64, value as i64)
-        },
-        Length::I | Length::Z => unsafe {
-            core::ptr::write_unaligned(pointer as *mut isize, value as isize)
-        },
-        _ => unsafe { core::ptr::write_unaligned(pointer as *mut i32, value as i32) },
+    unsafe {
+        if prefixes.double {
+            core::ptr::write_unaligned(pointer as *mut i64, value as i64);
+        } else if prefixes.short {
+            core::ptr::write_unaligned(pointer as *mut i16, value as i16);
+        } else {
+            core::ptr::write_unaligned(pointer as *mut i32, value as i32);
+        }
     }
 }
 
@@ -447,11 +482,21 @@ unsafe fn string_length(
     length
 }
 
+/// A unit of an argument's text as the output holds it.
+fn encode<A: Arguments>(args: &A, unit: u16, wide: bool, wide_output: bool) -> u16 {
+    match (wide, wide_output) {
+        (true, false) => u16::from(args.narrow(unit)),
+        (false, true) => args.widen(unit as u8),
+        _ => unit,
+    }
+}
+
 unsafe fn emit_string<O: Output>(
     output: &mut O,
     position: &mut usize,
     pointer: usize,
     wide: bool,
+    encode: impl Fn(u16) -> u16,
     bounded: Option<usize>,
     width: usize,
     precision: Option<usize>,
@@ -463,9 +508,9 @@ unsafe fn emit_string<O: Output>(
             let unit = if pointer == 0 {
                 b"(null)"[index] as u16
             } else if wide {
-                unsafe { core::ptr::read_unaligned((pointer as *const u16).add(index)) }
+                encode(unsafe { core::ptr::read_unaligned((pointer as *const u16).add(index)) })
             } else {
-                unsafe { core::ptr::read((pointer as *const u8).add(index)) as u16 }
+                encode(unsafe { core::ptr::read((pointer as *const u8).add(index)) as u16 })
             };
             emit(out, pos, unit)?;
         }
@@ -776,11 +821,10 @@ fn emit_integer<O: Output>(
     flags: Flags,
     width: usize,
     precision: Option<usize>,
-    pointer: bool,
 ) -> Result<(), ()> {
     let mut digits = [0u16; 64];
     let mut digit_count = 0usize;
-    if value != 0 || precision != Some(0) || pointer {
+    if value != 0 || precision != Some(0) {
         let mut remaining = value;
         loop {
             let digit = (remaining % base) as u8;
@@ -960,9 +1004,10 @@ mod tests {
             ),
             Ok(b"+00042 0X00002A 7     002a -9".to_vec())
         );
+        // `hh` is `h` twice.
         assert_eq!(
-            render(b"%hhd %hu %p\0", &[0xff, 0x1_0001, 0x123]),
-            Ok(b"-1 1 0000000000000123".to_vec())
+            render(b"%hhd %hu %p\0", &[0xff, 0x1_0001, 0x12ab]),
+            Ok(b"255 1 00000000000012AB".to_vec())
         );
     }
 
@@ -1147,5 +1192,244 @@ mod tests {
     #[test]
     fn legacy_upper_f_is_a_modifier_and_does_not_consume_an_argument() {
         assert_eq!(render(b"%F\0", &[8.6f64.to_bits()]), Ok(Vec::new()));
+    }
+
+    /// What an argument of a row of Wine's table is.
+    enum Value {
+        None,
+        Number(u64),
+        /// Whether the text is narrow for the narrow function and for the wide one.
+        Text {
+            for_narrow: bool,
+            for_wide: bool,
+        },
+        Character {
+            narrow: u8,
+            wide: u16,
+        },
+    }
+
+    /// `test_printf_format` of Wine's ntdll tests, which Windows passes; each conversion is
+    /// followed by `|%s` and a string, to show that it took the right arguments.
+    #[test]
+    fn prefixes_combine_as_wines_table_says() {
+        use Value::*;
+        let text = |for_narrow, for_wide| Text {
+            for_narrow,
+            for_wide,
+        };
+        let own = || text(true, false);
+        let other = || text(false, true);
+        let always_narrow = || text(true, true);
+        let always_wide = || text(false, false);
+        let character = |narrow, wide| Character { narrow, wide };
+        let big = 0x10_0000_0010u64;
+        let rows = [
+            ("%qu", "qu", None),
+            ("%ll", "", None),
+            ("%lu", "65537", Number(65537)),
+            ("%llu", "10", Number(10)),
+            ("%lllllllu", "10", Number(10)),
+            ("%#lx", "0xa", Number(10)),
+            ("%#llx", "0x1000000000", Number(0x10_0000_0000)),
+            ("%#lllx", "0x1000000000", Number(0x10_0000_0000)),
+            ("%hu", "1", Number(65537)),
+            ("%hlu", "1", Number(65537)),
+            ("%hllx", "100000010", Number(0x1_0000_0010)),
+            ("%hlllx", "100000010", Number(0x1_0000_0010)),
+            ("%llhx", "100000010", Number(0x1_0000_0010)),
+            ("%lllhx", "100000010", Number(0x1_0000_0010)),
+            ("%lhu", "1", Number(65537)),
+            ("%hhu", "1", Number(65537)),
+            ("%hwu", "1", Number(65537)),
+            ("%whu", "1", Number(65537)),
+            ("%##lhllwlx", "0x1000000010", Number(big)),
+            ("%##lhlwlx", "0x10", Number(big)),
+            ("%04lhlwllx", "1000000010", Number(big)),
+            ("%s", "str", own()),
+            ("%S", "str", other()),
+            ("%ls", "str", always_wide()),
+            ("%lS", "str", always_wide()),
+            ("%lls", "str", own()),
+            ("%llS", "str", other()),
+            ("%llls", "str", always_wide()),
+            ("%lllS", "str", always_wide()),
+            ("%lllls", "str", own()),
+            ("%llllS", "str", other()),
+            ("%hs", "str", always_narrow()),
+            ("%hS", "str", always_narrow()),
+            ("%ws", "str", always_wide()),
+            ("%wS", "str", always_wide()),
+            ("%hhs", "str", always_narrow()),
+            ("%hhS", "str", always_narrow()),
+            ("%wws", "str", always_wide()),
+            ("%wwS", "str", always_wide()),
+            ("%wwws", "str", always_wide()),
+            ("%wwwS", "str", always_wide()),
+            ("%hws", "str", other()),
+            ("%hwS", "str", other()),
+            ("%whs", "str", other()),
+            ("%whS", "str", other()),
+            ("%hwls", "str", other()),
+            ("%hwlls", "str", other()),
+            ("%hwlS", "str", other()),
+            ("%hwllS", "str", other()),
+            ("%lhws", "str", other()),
+            ("%llhws", "str", other()),
+            ("%lhwS", "str", other()),
+            ("%llhwS", "str", other()),
+            ("%c", "", character(0xc8, 0x95c8)),
+            ("%lc", "", character(0x3f, 0x95c8)),
+            ("%llc", "", character(0xc8, 0x95c8)),
+            ("%lllc", "", character(0x3f, 0x95c8)),
+            ("%llllc", "", character(0xc8, 0x95c8)),
+            ("%lllllc", "", character(0x3f, 0x95c8)),
+            ("%C", "", character(0x3f, 0xc8)),
+            ("%lC", "", character(0x3f, 0x95c8)),
+            ("%llC", "", character(0x3f, 0xc8)),
+            ("%lllC", "", character(0x3f, 0x95c8)),
+            ("%llllC", "", character(0x3f, 0xc8)),
+            ("%lllllC", "", character(0x3f, 0x95c8)),
+            ("%hc", "", character(0xc8, 0xc8)),
+            ("%hhc", "", character(0xc8, 0xc8)),
+            ("%hhhc", "", character(0xc8, 0xc8)),
+            ("%wc", "", character(0x3f, 0x95c8)),
+            ("%wC", "", character(0x3f, 0x95c8)),
+            ("%hwc", "", character(0x3f, 0xc8)),
+            ("%whc", "", character(0x3f, 0xc8)),
+            ("%hwC", "", character(0x3f, 0xc8)),
+            ("%whC", "", character(0x3f, 0xc8)),
+            ("%I64u", "10", Number(10)),
+            ("%llI64u", "10", Number(10)),
+            ("%I64llu", "10", Number(10)),
+            ("%I64s", "str", own()),
+            ("%q%u", "q10", Number(10)),
+            ("%lhw%u", "%u", None),
+            ("%u% ", "10", Number(10)),
+            ("%u% %u", "10%u", Number(10)),
+            ("%  ll u", " u", None),
+            ("% llu", "10", Number(10)),
+            ("%# llx", "0xa", Number(10)),
+            ("%  #llx", "0xa", Number(10)),
+            // `test_snprintf` and `test_snwprintf`.
+            ("%Ls", "str", own()),
+            ("%zx", "1234567890", Number(0x12_3456_7890)),
+            ("%tx", "1234567890", Number(0x12_3456_7890)),
+            ("%jx", "1234567890", Number(0x12_3456_7890)),
+            ("%Ix", "1234567890", Number(0x12_3456_7890)),
+            ("%I32x", "123456", Number(0x12_3456)),
+            ("%hd", "4614", Number(987_654)),
+        ];
+        let utf16 = [
+            "str\0".encode_utf16().collect::<Vec<_>>(),
+            "end\0".encode_utf16().collect(),
+        ];
+        let address = |which: usize, narrow: bool| {
+            if narrow {
+                [b"str\0", b"end\0"][which].as_ptr() as u64
+            } else {
+                utf16[which].as_ptr() as u64
+            }
+        };
+        for (format, expected, value) in rows {
+            for wide in [false, true] {
+                let mut arguments = Vec::new();
+                let mut result = expected.encode_utf16().collect::<Vec<_>>();
+                match value {
+                    None => {}
+                    Number(number) => arguments.push(number),
+                    Text {
+                        for_narrow,
+                        for_wide,
+                    } => {
+                        arguments.push(address(0, if wide { for_wide } else { for_narrow }));
+                    }
+                    Character { narrow, wide: unit } => {
+                        arguments.push(0x95c8);
+                        result = [if wide { unit } else { u16::from(narrow) }].to_vec();
+                    }
+                }
+                arguments.push(address(1, !wide));
+                result.extend("|end".encode_utf16());
+                let format = alloc::format!("{format}|%s\0");
+                let rendered = if wide {
+                    render_wide(&format.encode_utf16().collect::<Vec<_>>(), &arguments)
+                } else {
+                    render(format.as_bytes(), &arguments)
+                        .map(|bytes| bytes.into_iter().map(u16::from).collect())
+                };
+                assert_eq!(rendered, Ok(result), "{format} wide={wide}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_shows_every_digit_and_its_width_pads_with_spaces() {
+        assert_eq!(
+            render(b"%018p|%-18p|%p\0", &[0xab, 0xab, 0]),
+            Ok(b"  00000000000000AB|00000000000000AB  |0000000000000000".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_signed_numbers_show_a_sign() {
+        assert_eq!(render(b"%+u % x %+d\0", &[7, 7, 7]), Ok(b"7 7 +7".to_vec()));
+    }
+
+    #[test]
+    fn a_lone_size_letter_is_an_unknown_conversion() {
+        assert_eq!(render(b"%z %I5 %I\0", &[]), Ok(b"z I5 I".to_vec()));
+    }
+
+    #[test]
+    fn text_is_converted_with_the_sources_code_page() {
+        struct CodePage(u64);
+        impl Arguments for CodePage {
+            unsafe fn next(&mut self, _kind: ArgumentKind) -> u64 {
+                self.0
+            }
+            fn narrow(&self, unit: u16) -> u8 {
+                if unit == 0x20ac {
+                    0x80
+                } else {
+                    b'?'
+                }
+            }
+            fn widen(&self, byte: u8) -> u16 {
+                if byte == 0x80 {
+                    0x20ac
+                } else {
+                    u16::from(byte)
+                }
+            }
+        }
+        let output = || TestOutput {
+            units: Vec::new(),
+            capacity: usize::MAX,
+        };
+        let wide = [0x20acu16, 0x0416, 0];
+        let mut rendered = output();
+        let format = b"%ws\0";
+        unsafe {
+            format_narrow(
+                format.as_ptr(),
+                &mut CodePage(wide.as_ptr() as u64),
+                &mut rendered,
+            )
+        }
+        .unwrap();
+        assert_eq!(rendered.units, [0x80, u16::from(b'?')]);
+        let mut rendered = output();
+        let format = "%hs\0".encode_utf16().collect::<Vec<_>>();
+        let narrow = [0x80u8, b'a', 0];
+        unsafe {
+            format_wide(
+                format.as_ptr(),
+                &mut CodePage(narrow.as_ptr() as u64),
+                &mut rendered,
+            )
+        }
+        .unwrap();
+        assert_eq!(rendered.units, [0x20ac, u16::from(b'a')]);
     }
 }

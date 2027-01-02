@@ -25,6 +25,12 @@ const INSERT_FORMAT_UNITS: usize = 32;
 /// Source of pointer-sized `RtlFormatMessage` argument slots.
 pub trait MessageArguments {
     fn next_slot(&mut self) -> Option<u64>;
+
+    /// A byte of an ANSI argument's text as UTF-16. Latin-1 unless the source knows the
+    /// process's code page.
+    fn widen(&self, byte: u8) -> u16 {
+        u16::from(byte)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +148,7 @@ pub fn format_message(
                         &format,
                         options.arguments_are_ansi,
                         values,
+                        |byte| arguments.widen(byte),
                     )?;
                 }
             } else {
@@ -263,16 +270,21 @@ fn write_insert_literal(
     Ok(())
 }
 
-struct FixedArguments {
+struct FixedArguments<F> {
+    widen: F,
     values: [u64; 3],
     position: usize,
 }
 
-impl crate::printf::Arguments for FixedArguments {
+impl<F: Fn(u8) -> u16> crate::printf::Arguments for FixedArguments<F> {
     unsafe fn next(&mut self, _kind: crate::printf::ArgumentKind) -> u64 {
         let value = self.values.get(self.position).copied().unwrap_or(0);
         self.position += 1;
         value
+    }
+
+    fn widen(&self, byte: u8) -> u16 {
+        (self.widen)(byte)
     }
 }
 
@@ -300,8 +312,10 @@ fn write_formatted_insert(
     format: &[u16; INSERT_FORMAT_UNITS],
     arguments_are_ansi: bool,
     values: [u64; 3],
+    widen: impl Fn(u8) -> u16,
 ) -> Result<(), u32> {
     let mut arguments = FixedArguments {
+        widen,
         values,
         position: 0,
     };

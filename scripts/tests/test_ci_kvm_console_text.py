@@ -81,6 +81,14 @@ class ConsoleTextTests(unittest.TestCase):
         self.assertIn("ATTRIB [+R | -R] [+A | -A] [+S | -S] [+H | -H] file ...\n", proof.ocr_text)
         self.assertNotIn(console_text.UNKNOWN, proof.ocr_text)
 
+    def test_a_character_touching_the_title_bar_does_not_hide_the_console(self):
+        # KVM 53217754375: such an underscore lies where the search looks for the seam.
+        image = self.image("console_glass_53217754375/attrib.ppm.gz")
+        self.assertEqual(visual._consoles_of(image), ((65, 64, 735, 504),))
+        text, = visual._console_texts(image)
+        self.assertTrue(text.startswith("CHILD_STDOUT_OK\n"), text)
+        self.assertTrue(text.rstrip().endswith("A          C:\\Users\\User\\basicproof.txt"), text)
+
     def test_a_covered_character_is_unknown(self):
         (left, top), = visual._console_text_origins(*visual.read_ppm(self.image(DIRECTORY)))
         # Something bright in the middle of the first line's "L".

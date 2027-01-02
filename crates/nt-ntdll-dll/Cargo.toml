@@ -33,6 +33,7 @@ rtl_wait_probe = []
 [dependencies]
 libm = { version = "=0.2.16", default-features = false }
 nt-alpc-abi = { path = "../nt-alpc-abi" }
+nt-fsrtl = { path = "../nt-fsrtl" }
 nt-nls = { path = "../nt-nls" }
 nt-ntdll = { path = "../nt-ntdll", default-features = false }
 nt-ntdll-layout = { path = "../nt-ntdll-layout" }
