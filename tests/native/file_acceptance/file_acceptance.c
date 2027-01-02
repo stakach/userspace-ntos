@@ -3216,6 +3216,42 @@ static void module_name_case(void)
     eq("module-files", "removed", removed, 6);
     ++completed;
 }
+/* An image section tells a DOS or 16-bit program, a broken image and any other file apart. */
+static void image_kind_case(void)
+{
+    static const struct { const char *name; uint16_t size, at; uint32_t magic, more; uint32_t expected; } kinds[] = {
+        {"kind-empty", 0, 0, 0, 0, 0xc0000020u},
+        {"kind-text", 0x200, 0, 0, 0, 0xc000012fu},
+        {"kind-short", 0x3f, 0x40, 0, 0, 0xc000012fu},
+        {"kind-dos", 0x200, 0x40, 0, 0, 0xc0000130u},
+        {"kind-outside", 0x200, 0x7000, 0, 0, 0xc0000130u},
+        {"kind-os2", 0x200, 0x40, 0x454e, 1, 0xc000011bu},
+        {"kind-win16", 0x200, 0x40, 0x454e, 2, 0xc0000131u},
+        {"kind-machine", 0x200, 0x40, 0x4550, 0, 0xc000007bu},
+    };
+    static unsigned char bytes[0x200];
+    unsigned made = 0, removed = 0, count = sizeof(kinds) / sizeof(*kinds);
+    for (unsigned i = 0; i < count; ++i) {
+        HANDLE file = 0, section = 0; IO_STATUS_BLOCK iosb; int64_t start = 0;
+        fill(bytes, sizeof(bytes), 0);
+        if (kinds[i].at) { bytes[0] = 'M'; bytes[1] = 'Z'; }
+        bytes[0x3c] = (unsigned char)kinds[i].at; bytes[0x3d] = (unsigned char)(kinds[i].at >> 8);
+        bytes[0x40] = (unsigned char)kinds[i].magic; bytes[0x41] = (unsigned char)(kinds[i].magic >> 8);
+        bytes[0x76] = (unsigned char)kinds[i].more;
+        made += !module_open(u"\\ntos-kind.bin", &file, 0x23, 5, NON_DIRECTORY)
+            && (!kinds[i].size || !NtWriteFile(file, 0, 0, 0, &iosb, bytes, kinds[i].size, &start, 0));
+        status(kinds[i].name, image_section(&section, file), (NTSTATUS)kinds[i].expected);
+        (void)NtClose(file);
+        removed += !module_open(u"\\ntos-kind.bin", &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+    }
+    eq("kind-files", "made", made, count);
+    eq("kind-files", "removed", removed, count);
+    HANDLE directory = 0, section = 0;
+    status("kind-directory-open", module_open(u"\\System32", &directory, 0x21, 1, DIRECTORY), SUCCESS);
+    status("kind-directory", image_section(&section, directory), (NTSTATUS)0xc0000020u);
+    (void)NtClose(directory);
+    ++completed;
+}
 
 /* A process loads any number of modules, and each leaves when it is freed. */
 enum { MODULES = 100 }; /* The address space has no room for 520 yet: #1581. */
@@ -3866,9 +3902,10 @@ void NtProcessStartup(void *peb)
     x86_debug_case();
     timer_wait_case();
     module_name_case();
+    image_kind_case();
     module_count_case();
     static_tls_case();
-    eq("PASS", "cases", completed, 67);
+    eq("PASS", "cases", completed, 68);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
