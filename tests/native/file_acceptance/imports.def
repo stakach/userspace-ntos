@@ -94,6 +94,11 @@ EXPORTS
     NtWaitForDebugEvent
     NtDebugContinue
     NtReadVirtualMemory
+    RtlCreateTimerQueue
+    RtlCreateTimer
+    RtlDeleteTimerQueueEx
+    RtlRegisterWait
+    RtlDeregisterWaitEx
     RtlCreateHeap
     RtlDestroyHeap
     RtlAllocateHeap
