@@ -102,6 +102,8 @@ EXPORTS
     RtlCreateHeap
     RtlDestroyHeap
     RtlAllocateHeap
+    RtlWalkHeap
+    RtlDoesFileExists_U
     RtlGetProcessHeaps
     RtlEnumProcessHeaps
     RtlCaptureContext
