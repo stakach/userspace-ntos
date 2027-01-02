@@ -677,30 +677,23 @@ unsafe fn run_process_attach(table: *mut ModuleTable, startup_reserved: u64) -> 
     // insertion order was WRONG (mpr-first → kernel32 uninitialized → crash).
     // SAFETY: single-threaded loader uniquely owns `table`; each base is a mapped, snapped image.
     unsafe {
-        let count = (*table).count.min(MODULE_TABLE_CAP);
-        let mut visited = [0u64; MODULE_TABLE_CAP];
-        let mut vn = 0usize;
-        let mut newly_attached = [0u64; MODULE_TABLE_CAP];
-        let mut attached_count = 0usize;
+        let mut newly_attached = alloc::vec::Vec::new();
         // A Win32 process initializes kernel32's dependency closure first, as NT loads it first.
         let preloaded = nt_ntdll::loader::order::win32_preloaded_module(current_image_subsystem())
             .and_then(|name| LoadName::from_requested(name.encode_utf16()).ok())
             .map_or(0, |name| (*table).find_load(&name));
-        let table_bases = (0..count).map(|index| unsafe { (*table).mods[index].base });
-        for b in core::iter::once(preloaded).chain(table_bases) {
-            if b >= 0x1_0000 {
-                let status = attach_dfs(
-                    table,
-                    b,
-                    &mut visited,
-                    &mut vn,
-                    &mut newly_attached,
-                    &mut attached_count,
-                    startup_reserved,
-                    0,
-                );
+        // The modules of the start only: what a callout loads, its own load attaches.
+        let count = (&(*table).mods).len();
+        for index in 0..=count {
+            let module = match index.checked_sub(1) {
+                None => Some(preloaded),
+                Some(index) => (&(*table).mods).get(index).map(|module| module.base),
+            };
+            if let Some(base) = module.filter(|&base| base >= 0x1_0000) {
+                let status =
+                    attach_dfs(table, base, &mut newly_attached, startup_reserved, 0);
                 if status != 0 {
-                    rollback_process_attach(table, &newly_attached[..attached_count]);
+                    rollback_process_attach(table, &newly_attached);
                     return status;
                 }
             }
@@ -712,30 +705,16 @@ unsafe fn run_process_attach(table: *mut ModuleTable, startup_reserved: u64) -> 
 #[cfg(target_arch = "x86_64")]
 unsafe fn run_process_attach_root(table: *mut ModuleTable, base: u64) -> u32 {
     let _callout = unsafe { crate::exports::enter_loader_callout() };
-    let mut visited = [0u64; MODULE_TABLE_CAP];
-    let mut visited_count = 0usize;
-    let mut newly_attached = [0u64; MODULE_TABLE_CAP];
-    let mut attached_count = 0usize;
-    let status = unsafe {
-        attach_dfs(
-            table,
-            base,
-            &mut visited,
-            &mut visited_count,
-            &mut newly_attached,
-            &mut attached_count,
-            0,
-            0,
-        )
-    };
+    let mut newly_attached = alloc::vec::Vec::new();
+    let status = unsafe { attach_dfs(table, base, &mut newly_attached, 0, 0) };
     if status != 0 {
-        unsafe { rollback_process_attach(table, &newly_attached[..attached_count]) };
+        unsafe { rollback_process_attach(table, &newly_attached) };
     }
     status
 }
 
-/// Recursively `DLL_PROCESS_ATTACH` `base`'s dependencies (post-order) then `base` itself. `visited`
-/// records already-attached bases (dedupe + cycle break). Skips our own ntdll (no C DllMain).
+/// Recursively `DLL_PROCESS_ATTACH` `base`'s dependencies (post-order) then `base` itself. A module
+/// that is attached or attaching is done (dedupe + cycle break). Skips our own ntdll (no C DllMain).
 ///
 /// # Safety
 /// On-target; `base` is a mapped, snapped PE image in this VSpace; `table` (a `*mut ModuleTable`
@@ -744,10 +723,7 @@ unsafe fn run_process_attach_root(table: *mut ModuleTable, base: u64) -> u32 {
 unsafe fn attach_dfs(
     table: *mut ModuleTable,
     base: u64,
-    visited: &mut [u64; MODULE_TABLE_CAP],
-    vn: &mut usize,
-    newly_attached: &mut [u64; MODULE_TABLE_CAP],
-    attached_count: &mut usize,
+    newly_attached: &mut alloc::vec::Vec<u64>,
     attach_reserved: u64,
     depth: u32,
 ) -> u32 {
@@ -756,29 +732,18 @@ unsafe fn attach_dfs(
     if base < 0x1_0000 || depth as usize >= MODULE_GRAPH_DEPTH_LIMIT {
         return 0xC000_0001; // STATUS_UNSUCCESSFUL
     }
-    let Some(module_index) = (unsafe { (*table).index_by_base(base) }) else {
+    let Some(module) = (unsafe { (*table).module(base) }) else {
         return 0xC000_0135; // STATUS_DLL_NOT_FOUND
     };
-    if unsafe { !(*table).mods[module_index].imports_ready } {
+    if !module.imports_ready {
         return 0xC000_0135; // never run module callouts over a partial or failed IAT
     }
-    if unsafe { (*table).mods[module_index].attached || (*table).mods[module_index].attaching } {
+    if module.attached || module.attaching {
         return 0;
-    }
-    // Already attached?
-    for &v in visited.iter().take(*vn) {
-        if v == base {
-            return 0;
-        }
-    }
-    // Mark visited BEFORE recursing (cycle break).
-    if *vn < MODULE_TABLE_CAP {
-        visited[*vn] = base;
-        *vn += 1;
     }
     // SAFETY: base is a mapped PE image; the import walk reads mapped headers; `table` uniquely owned.
     unsafe {
-        (*table).mods[module_index].attaching = true;
+        (*table).set_attaching(base, true);
         // Walk this module's imports; for each imported DLL found in the table, recurse first.
         let (idir_rva, _sz) = data_directory(base, 1);
         if idir_rva != 0 {
@@ -796,15 +761,12 @@ unsafe fn attach_dfs(
                     let status = attach_dfs(
                         table,
                         dep,
-                        visited,
-                        vn,
                         newly_attached,
-                        attached_count,
                         attach_reserved,
                         depth + 1,
                     );
                     if status != 0 {
-                        (*table).mods[module_index].attaching = false;
+                        (*table).set_attaching(base, false);
                         return status;
                     }
                 }
@@ -813,21 +775,21 @@ unsafe fn attach_dfs(
         }
         // Skip our own ntdll (no C DllMain).
         if is_ntdll_base(&*table, base) {
-            (*table).mods[module_index].attaching = false;
-            if !record_attached(table, base, newly_attached, attached_count) {
+            (*table).set_attaching(base, false);
+            if !record_attached(table, base, newly_attached) {
                 return 0xC000_0017; // STATUS_NO_MEMORY
             }
-            (*table).mods[module_index].attached = true;
+            (*table).set_attached(base, true);
             set_ldr_process_attached(base, true);
             return 0;
         }
         let epr = entry_point_rva(base);
         if epr == 0 {
-            (*table).mods[module_index].attaching = false;
-            if !record_attached(table, base, newly_attached, attached_count) {
+            (*table).set_attaching(base, false);
+            if !record_attached(table, base, newly_attached) {
                 return 0xC000_0017; // STATUS_NO_MEMORY
             }
-            (*table).mods[module_index].attached = true;
+            (*table).set_attached(base, true);
             set_ldr_process_attached(base, true);
             return 0; // resource-only DLL — nothing to run
         }
@@ -836,28 +798,27 @@ unsafe fn attach_dfs(
             match ModuleActivationContextGuard::enter(base, &mut activation_frame) {
                 Ok(guard) => guard,
                 Err(status) => {
-                    (*table).mods[module_index].attaching = false;
+                    (*table).set_attaching(base, false);
                     return status;
                 }
             };
         let tls_status = ensure_current_module_static_tls(base);
         if tls_status != 0 {
-            (*table).mods[module_index].attaching = false;
+            (*table).set_attaching(base, false);
             return tls_status;
         }
         call_tls_initializers(base, DLL_PROCESS_ATTACH);
         if call_dll_main(base, DLL_PROCESS_ATTACH, attach_reserved) == 0 {
-            (*table).mods[module_index].attaching = false;
+            (*table).set_attaching(base, false);
             return 0xC000_0142; // STATUS_DLL_INIT_FAILED
         }
-        if !record_attached(table, base, newly_attached, attached_count) {
+        if !record_attached(table, base, newly_attached) {
             call_tls_initializers(base, DLL_PROCESS_DETACH);
             let _ = call_dll_main(base, DLL_PROCESS_DETACH, 0);
-            (*table).mods[module_index].attaching = false;
+            (*table).set_attaching(base, false);
             return 0xC000_0017; // STATUS_NO_MEMORY
         }
-        (*table).mods[module_index].attaching = false;
-        (*table).mods[module_index].attached = true;
+        (*table).set_attached(base, true);
         set_ldr_process_attached(base, true);
         0
     }
@@ -867,30 +828,20 @@ unsafe fn attach_dfs(
 unsafe fn record_attached(
     table: *mut ModuleTable,
     base: u64,
-    newly_attached: &mut [u64; MODULE_TABLE_CAP],
-    attached_count: &mut usize,
+    newly_attached: &mut alloc::vec::Vec<u64>,
 ) -> bool {
-    if !unsafe { (*table).attach_order.record(base) } {
+    if newly_attached.try_reserve(1).is_err() || !unsafe { (*table).attach_order.record(base) } {
         return false;
     }
-    if *attached_count < MODULE_TABLE_CAP {
-        newly_attached[*attached_count] = base;
-        *attached_count += 1;
-        true
-    } else {
-        unsafe { (*table).attach_order.remove(base) };
-        false
-    }
+    newly_attached.push(base);
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn rollback_process_attach(table: *mut ModuleTable, attached: &[u64]) {
     const DLL_PROCESS_DETACH: u32 = 0;
     for &base in attached.iter().rev() {
-        let Some(index) = (unsafe { (*table).index_by_base(base) }) else {
-            continue;
-        };
-        if unsafe { !(*table).mods[index].attached } {
+        if !unsafe { (*table).is_attached(base) } {
             continue;
         }
         if unsafe { !is_ntdll_base(&*table, base) && entry_point_rva(base) != 0 } {
@@ -905,8 +856,7 @@ unsafe fn rollback_process_attach(table: *mut ModuleTable, attached: &[u64]) {
             }
         }
         unsafe {
-            (*table).mods[index].attached = false;
-            (*table).mods[index].attaching = false;
+            (*table).set_attached(base, false);
             (*table).attach_order.remove(base);
             set_ldr_process_attached(base, false);
         }
@@ -923,14 +873,11 @@ pub unsafe fn ldr_shutdown_process() -> u32 {
     // LdrShutdownProcess: tell the shim engine first.
     unsafe { crate::exports::shim_engine_process_dying() };
     let table = core::ptr::addr_of_mut!(MODULE_TABLE);
-    let mut index = unsafe { (*table).attach_order.as_slice().len() };
-    while index != 0 {
-        index -= 1;
-        let base = unsafe { (*table).attach_order.as_slice()[index] };
-        let Some(module_index) = (unsafe { (*table).index_by_base(base) }) else {
-            continue;
-        };
-        if unsafe { !(*table).mods[module_index].attached || is_ntdll_base(&*table, base) } {
+    let mut place = unsafe { (*table).attach_order.end() };
+    while let Some(attached) = unsafe { (*table).attach_order.before(place) } {
+        place = attached.place;
+        let base = attached.base;
+        if unsafe { !(*table).is_attached(base) || is_ntdll_base(&*table, base) } {
             continue;
         }
         if unsafe { entry_point_rva(base) } == 0 {
@@ -948,52 +895,6 @@ pub unsafe fn ldr_shutdown_process() -> u32 {
         }
     }
     0
-}
-
-/// Allocate static TLS and deliver balanced DLL_THREAD_ATTACH notifications for the current thread.
-///
-/// # Safety
-/// The process loader data is initialized and this is the current thread's one loader entry pass.
-#[cfg(target_arch = "x86_64")]
-unsafe fn report_invalid_thread_attach_base(index: usize, base: u64) {
-    let mut message = [0u8; 64];
-    let mut length = 0usize;
-    for &byte in b"[ldr-thread] invalid ledger index=" {
-        if length < message.len() {
-            message[length] = byte;
-            length += 1;
-        }
-    }
-    length = crate::write_u32_dec(&mut message, length, index as u32);
-    for &byte in b" base=0x" {
-        if length < message.len() {
-            message[length] = byte;
-            length += 1;
-        }
-    }
-    length = crate::write_u64_hex(&mut message, length, base);
-    unsafe { crate::dbg_print_bytes(message.as_ptr(), length) };
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn report_recovered_thread_attach_base(index: usize, base: u64) {
-    let mut message = [0u8; 64];
-    let mut length = 0usize;
-    for &byte in b"[ldr-thread] repaired ledger index=" {
-        if length < message.len() {
-            message[length] = byte;
-            length += 1;
-        }
-    }
-    length = crate::write_u32_dec(&mut message, length, index as u32);
-    for &byte in b" base=0x" {
-        if length < message.len() {
-            message[length] = byte;
-            length += 1;
-        }
-    }
-    length = crate::write_u64_hex(&mut message, length, base);
-    unsafe { crate::dbg_print_bytes(message.as_ptr(), length) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1032,28 +933,78 @@ unsafe fn report_thread_attach_committed(
     unsafe { crate::dbg_print_bytes(message.as_ptr(), length) };
 }
 
+/// Call `DLL_THREAD_ATTACH` or `DLL_THREAD_DETACH` of the attached module at `base`, if it gets
+/// such calls. Returns whether it did, or fails when its activation context does.
+///
+/// # Safety
+/// The loader lock is held.
 #[cfg(target_arch = "x86_64")]
-fn recover_missing_attached_base(table: &ModuleTable) -> Option<u64> {
-    let mut candidate = None;
-    for module in &table.mods[..table.count.min(MODULE_TABLE_CAP)] {
-        if !module.attached
-            || module.base == 0
-            || table.attach_order.as_slice().contains(&module.base)
-        {
-            continue;
-        }
-        if candidate.is_some() {
-            return None;
-        }
-        candidate = Some(module.base);
+unsafe fn call_module_for_thread(base: u64, reason: u32) -> Result<bool, u32> {
+    let entry = unsafe { ldr_entry_for_base(base) };
+    if entry == 0 {
+        return Ok(false);
     }
-    candidate
+    let module = nt_ntdll::loader::thread::ThreadModuleState {
+        entry_point_rva: unsafe { entry_point_rva(base) },
+        flags: unsafe { core::ptr::read_unaligned((entry + 0x68) as *const u32) },
+        is_ntdll: is_ntdll_base(unsafe { &*core::ptr::addr_of!(MODULE_TABLE) }, base),
+    };
+    if !module.gets_thread_calls() {
+        return Ok(false);
+    }
+    let mut activation_frame = [0u64; 7];
+    let _activation_context =
+        unsafe { ModuleActivationContextGuard::enter(base, &mut activation_frame) }?;
+    unsafe {
+        if has_static_tls(base) {
+            call_tls_initializers(base, reason);
+        }
+        let _ = call_dll_main(base, reason, 0);
+    }
+    Ok(true)
 }
 
+/// Call the TLS callbacks of the program itself for the thread, if it has any.
+///
+/// # Safety
+/// The loader lock is held.
+#[cfg(target_arch = "x86_64")]
+unsafe fn call_executable_for_thread(reason: u32) -> Result<bool, u32> {
+    let base = unsafe { EXE_BASE };
+    if base == 0 || !unsafe { has_static_tls(base) } {
+        return Ok(false);
+    }
+    let mut activation_frame = [0u64; 7];
+    let _activation_context =
+        unsafe { ModuleActivationContextGuard::enter(base, &mut activation_frame) }?;
+    unsafe { call_tls_initializers(base, reason) };
+    Ok(true)
+}
+
+/// Call `DLL_THREAD_DETACH` of the modules before `place`, the last one first.
+///
+/// # Safety
+/// The loader lock is held, and the thread had the attach calls of these modules.
+#[cfg(target_arch = "x86_64")]
+unsafe fn detach_thread_from_modules(mut place: u64) {
+    const DLL_THREAD_DETACH: u32 = 3;
+    let table = core::ptr::addr_of!(MODULE_TABLE);
+    while let Some(module) = unsafe { (*table).attach_order.before(place) } {
+        place = module.place;
+        // A module whose activation context fails gets no call, and the others still do.
+        let _ = unsafe { call_module_for_thread(module.base, DLL_THREAD_DETACH) };
+    }
+}
+
+/// Allocate static TLS and deliver balanced DLL_THREAD_ATTACH notifications for the current thread.
+///
+/// # Safety
+/// The process loader data is initialized and this is the current thread's one loader entry pass.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ldr_initialize_thread() -> u32 {
     const DLL_THREAD_ATTACH: u32 = 2;
     const DLL_THREAD_DETACH: u32 = 3;
+    const STATUS_PROCESS_IS_TERMINATING: u32 = 0xC000_010A;
     let _loader_lock = match unsafe { crate::exports::acquire_loader_lock() } {
         Ok(guard) => guard,
         Err(status) => return status,
@@ -1076,110 +1027,38 @@ pub unsafe fn ldr_initialize_thread() -> u32 {
         return tls_status;
     }
 
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(MODULE_TABLE) };
-    let mut modules = [nt_ntdll::loader::thread::ThreadModuleState::default(); MODULE_TABLE_CAP];
-    let mut count = 0usize;
-    let ledger_len = table.attach_order.as_slice().len();
-    for ledger_index in 0..ledger_len {
-        if count == modules.len() {
-            unsafe { free_current_thread_static_tls() };
-            unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).cancel(teb) };
-            return STATUS_NO_MEMORY as u32;
-        }
-        let observed = table.attach_order.as_slice()[ledger_index];
-        let mut base = observed;
-        let valid_module = base >= 0x1_0000
-            && table
-                .index_by_base(base)
-                .is_some_and(|index| table.mods[index].attached);
-        if !valid_module {
-            unsafe { report_invalid_thread_attach_base(ledger_index, base) };
-            let Some(recovered) = recover_missing_attached_base(table) else {
-                continue;
-            };
-            if !table
-                .attach_order
-                .replace_if(ledger_index, observed, recovered)
-            {
-                continue;
-            }
-            base = recovered;
-            unsafe { report_recovered_thread_attach_base(ledger_index, base) };
-        }
-        let entry = unsafe { ldr_entry_for_base(base) };
-        let flags = if entry != 0 {
-            unsafe { core::ptr::read_unaligned((entry + 0x68) as *const u32) }
-        } else {
-            0
-        };
-        modules[count] = nt_ntdll::loader::thread::ThreadModuleState {
-            base,
-            entry_point_rva: unsafe { entry_point_rva(base) },
-            flags,
-            has_tls: unsafe { has_static_tls(base) },
-            is_ntdll: is_ntdll_base(table, base),
-        };
-        count += 1;
-    }
-    let executable_tls_base = {
-        let base = unsafe { EXE_BASE };
-        if base != 0 && unsafe { has_static_tls(base) } {
-            base
-        } else {
-            0
-        }
-    };
-    let plan = match nt_ntdll::loader::thread::plan_thread_attach::<MODULE_TABLE_CAP>(
-        false,
-        &modules[..count],
-        executable_tls_base,
-    ) {
-        Ok(plan) => plan,
-        Err(_) => {
-            unsafe { free_current_thread_static_tls() };
-            unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).cancel(teb) };
-            return STATUS_NO_MEMORY as u32;
-        }
-    };
-
+    let table = core::ptr::addr_of!(MODULE_TABLE);
     let _callout = unsafe { crate::exports::enter_loader_callout() };
+    // What a callout loads gets a process attach, not a thread attach.
+    let end = unsafe { (*table).attach_order.end() };
+    let mut place = 0;
     let mut completed = 0usize;
-    let mut executable_tls_attached = false;
     let mut failure = 0u32;
-    for action in plan.actions() {
+    while let Some(module) =
+        unsafe { (*table).attach_order.after(place) }.filter(|module| module.place < end)
+    {
         if crate::exports::ldr_shutdown_in_progress() {
-            failure = 0xC000_010A; // STATUS_PROCESS_IS_TERMINATING
+            failure = STATUS_PROCESS_IS_TERMINATING;
             break;
         }
-        let mut activation_frame = [0u64; 7];
-        let Ok(_activation_context) =
-            (unsafe { ModuleActivationContextGuard::enter(action.base, &mut activation_frame) })
-        else {
-            failure = STATUS_NO_MEMORY as u32;
-            break;
-        };
-        if action.call_tls {
-            unsafe { call_tls_initializers(action.base, DLL_THREAD_ATTACH) };
-        }
-        let _ = unsafe { call_dll_main(action.base, DLL_THREAD_ATTACH, 0) };
-        completed += 1;
-    }
-    if failure == 0 && plan.executable_tls_base() != 0 {
-        if crate::exports::ldr_shutdown_in_progress() {
-            failure = 0xC000_010A;
-        } else {
-            let mut activation_frame = [0u64; 7];
-            if let Ok(_activation_context) = unsafe {
-                ModuleActivationContextGuard::enter(
-                    plan.executable_tls_base(),
-                    &mut activation_frame,
-                )
-            } {
-                unsafe { call_tls_initializers(plan.executable_tls_base(), DLL_THREAD_ATTACH) };
-                executable_tls_attached = true;
-            } else {
+        match unsafe { call_module_for_thread(module.base, DLL_THREAD_ATTACH) } {
+            Ok(called) => completed += usize::from(called),
+            Err(_) => {
                 failure = STATUS_NO_MEMORY as u32;
-            };
+                break;
+            }
+        }
+        place = module.place;
+    }
+    let mut executable_tls_attached = false;
+    if failure == 0 {
+        if crate::exports::ldr_shutdown_in_progress() {
+            failure = STATUS_PROCESS_IS_TERMINATING;
+        } else {
+            match unsafe { call_executable_for_thread(DLL_THREAD_ATTACH) } {
+                Ok(called) => executable_tls_attached = called,
+                Err(_) => failure = STATUS_NO_MEMORY as u32,
+            }
         }
     }
     if failure == 0 && unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).commit(teb) }.is_ok()
@@ -1192,25 +1071,9 @@ pub unsafe fn ldr_initialize_thread() -> u32 {
     }
 
     if executable_tls_attached {
-        let mut activation_frame = [0u64; 7];
-        if let Ok(_activation_context) = unsafe {
-            ModuleActivationContextGuard::enter(plan.executable_tls_base(), &mut activation_frame)
-        } {
-            unsafe { call_tls_initializers(plan.executable_tls_base(), DLL_THREAD_DETACH) };
-        };
+        let _ = unsafe { call_executable_for_thread(DLL_THREAD_DETACH) };
     }
-    for action in plan.actions()[..completed].iter().rev() {
-        let mut activation_frame = [0u64; 7];
-        let Ok(_activation_context) =
-            (unsafe { ModuleActivationContextGuard::enter(action.base, &mut activation_frame) })
-        else {
-            continue;
-        };
-        if action.call_tls {
-            unsafe { call_tls_initializers(action.base, DLL_THREAD_DETACH) };
-        }
-        let _ = unsafe { call_dll_main(action.base, DLL_THREAD_DETACH, 0) };
-    }
+    unsafe { detach_thread_from_modules(place + 1) };
     unsafe { free_current_thread_static_tls() };
     unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).cancel(teb) };
     failure
@@ -1225,78 +1088,14 @@ pub unsafe fn ldr_shutdown_thread(teb: u64, process_shutdown: bool) -> u32 {
     const DLL_THREAD_DETACH: u32 = 3;
     let committed =
         unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).take_committed_for_shutdown(teb) };
-    let table = unsafe { &*core::ptr::addr_of!(MODULE_TABLE) };
-    let mut modules = [nt_ntdll::loader::thread::ThreadModuleState::default(); MODULE_TABLE_CAP];
-    let mut count = 0usize;
-    if committed {
-        for (ledger_index, &base) in table.attach_order.as_slice().iter().enumerate() {
-            if count == modules.len() {
-                return STATUS_NO_MEMORY as u32;
-            }
-            let valid_module = base >= 0x1_0000
-                && table
-                    .index_by_base(base)
-                    .is_some_and(|index| table.mods[index].attached);
-            if !valid_module {
-                unsafe { report_invalid_thread_attach_base(ledger_index, base) };
-                continue;
-            }
-            let entry = unsafe { ldr_entry_for_base(base) };
-            let flags = if entry != 0 {
-                unsafe { core::ptr::read_unaligned((entry + 0x68) as *const u32) }
-            } else {
-                0
-            };
-            modules[count] = nt_ntdll::loader::thread::ThreadModuleState {
-                base,
-                entry_point_rva: unsafe { entry_point_rva(base) },
-                flags,
-                has_tls: unsafe { has_static_tls(base) },
-                is_ntdll: is_ntdll_base(table, base),
-            };
-            count += 1;
-        }
+    if !committed {
+        return 0;
     }
-    let executable_tls_base = if committed {
-        let base = unsafe { EXE_BASE };
-        if base != 0 && unsafe { has_static_tls(base) } {
-            base
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    let Ok(plan) = nt_ntdll::loader::thread::plan_thread_detach::<MODULE_TABLE_CAP>(
-        committed,
-        process_shutdown,
-        &modules[..count],
-        executable_tls_base,
-    ) else {
-        return STATUS_NO_MEMORY as u32;
-    };
-
     let _callout = unsafe { crate::exports::enter_loader_callout() };
-    for action in plan.actions() {
-        let mut activation_frame = [0u64; 7];
-        let Ok(_activation_context) =
-            (unsafe { ModuleActivationContextGuard::enter(action.base, &mut activation_frame) })
-        else {
-            continue;
-        };
-        if action.call_tls {
-            unsafe { call_tls_initializers(action.base, DLL_THREAD_DETACH) };
-        }
-        let _ = unsafe { call_dll_main(action.base, DLL_THREAD_DETACH, 0) };
+    if !process_shutdown {
+        unsafe { detach_thread_from_modules((*core::ptr::addr_of!(MODULE_TABLE)).attach_order.end()) };
     }
-    if plan.executable_tls_base() != 0 {
-        let mut activation_frame = [0u64; 7];
-        if let Ok(_activation_context) = unsafe {
-            ModuleActivationContextGuard::enter(plan.executable_tls_base(), &mut activation_frame)
-        } {
-            unsafe { call_tls_initializers(plan.executable_tls_base(), DLL_THREAD_DETACH) };
-        };
-    }
+    let _ = unsafe { call_executable_for_thread(DLL_THREAD_DETACH) };
     0
 }
 
@@ -1514,21 +1313,11 @@ unsafe fn image_string<'image>(base: u64, rva: u32) -> &'image [u8] {
 #[cfg(target_arch = "x86_64")]
 const SSN_NT_MAP_VIEW_OF_SECTION: u32 = 113;
 
-/// The largest dependency graph we resolve in one process. Winlogon's runtime graph can become large
-/// after real `LoadLibrary` calls pull in the crypto/UI stack (comdlg32, shell32, comctl32, wintrust,
-/// crypt32, dbghelp, ...), so the table must hold every actually loaded module. It is the de-dup key
-/// (`find` -> skip re-map) and the DFS `run_process_attach` module set. At cap 32 the table
-/// overflowed: `insert` silently dropped the 33rd+ module, so `find` later returned 0 for it and the
-/// executive re-mapped that DLL fresh over its VA with a raw, unsnapped IAT. Sized well above the
-/// observed runtime graph for headroom.
-#[cfg(target_arch = "x86_64")]
-const MODULE_TABLE_CAP: usize = 256;
 /// Bound recursive import/attach walks without rejecting the dependency depth in the staged
 /// System32 corpus. Module-table in-progress state breaks cycles; this limit only protects the
 /// loader stack from corrupt graphs.
 #[cfg(target_arch = "x86_64")]
 const MODULE_GRAPH_DEPTH_LIMIT: usize = 64;
-const _: () = assert!(MODULE_GRAPH_DEPTH_LIMIT <= MODULE_TABLE_CAP);
 #[cfg(target_arch = "x86_64")]
 use nt_ntdll::loader::file_name_redirection::LoadName;
 
@@ -1615,20 +1404,19 @@ unsafe fn heap_text(text: &[u16]) -> *mut u16 {
 /// drive fresh in its own VSpace.
 #[cfg(target_arch = "x86_64")]
 struct ModuleTable {
-    mods: [LoadedMod; MODULE_TABLE_CAP],
-    count: usize,
+    /// In the order in which they were mapped.
+    mods: alloc::vec::Vec<LoadedMod>,
     /// The base of ntdll.
     ntdll: u64,
     redirected_imports: alloc::vec::Vec<RedirectedImport>,
-    attach_order: nt_ntdll::loader::lifecycle::AttachLedger<MODULE_TABLE_CAP>,
+    attach_order: nt_ntdll::loader::lifecycle::AttachLedger,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl ModuleTable {
     const fn new() -> Self {
         Self {
-            mods: [const { LoadedMod::empty() }; MODULE_TABLE_CAP],
-            count: 0,
+            mods: alloc::vec::Vec::new(),
             ntdll: 0,
             redirected_imports: alloc::vec::Vec::new(),
             attach_order: nt_ntdll::loader::lifecycle::AttachLedger::new(),
@@ -1643,24 +1431,24 @@ impl ModuleTable {
 #[cfg(target_arch = "x86_64")]
 static mut MODULE_TABLE: ModuleTable = ModuleTable::new();
 
+/// The images of [`MODULE_TABLE`] and the program, for lookups without the loader lock.
 #[cfg(target_arch = "x86_64")]
-static mut PENDING_IMPORT_REFERENCE_INCREMENTS:
-    nt_ntdll::loader::lifecycle::ReferenceReleaseLedger<MODULE_TABLE_CAP> =
-    nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
+static IMAGE_RANGES: nt_ntdll::loader::image_ranges::ImageRanges =
+    nt_ntdll::loader::image_ranges::ImageRanges::new();
 
 #[cfg(target_arch = "x86_64")]
-static mut IMPORT_REFERENCE_COUNT_PTRS: [u64; MODULE_TABLE_CAP] = [0; MODULE_TABLE_CAP];
-#[cfg(target_arch = "x86_64")]
-static mut IMPORT_REFERENCE_NEXT_COUNTS: [u16; MODULE_TABLE_CAP] = [0; MODULE_TABLE_CAP];
+static mut PENDING_IMPORT_REFERENCE_INCREMENTS:
+    nt_ntdll::loader::lifecycle::ReferenceReleaseLedger =
+    nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
 
 /// Balances future per-thread attach and detach callouts. No current thread is committed until the
 /// secondary-thread initialization path begins issuing DLL_THREAD_ATTACH.
 #[cfg(target_arch = "x86_64")]
-static mut THREAD_INIT_LEDGER: nt_ntdll::loader::lifecycle::ThreadInitLedger<MODULE_TABLE_CAP> =
+static mut THREAD_INIT_LEDGER: nt_ntdll::loader::lifecycle::ThreadInitLedger =
     nt_ntdll::loader::lifecycle::ThreadInitLedger::new();
 
 #[cfg(target_arch = "x86_64")]
-static mut STATIC_TLS_CATALOG: nt_ntdll::loader::tls::StaticTlsCatalog<MODULE_TABLE_CAP> =
+static mut STATIC_TLS_CATALOG: nt_ntdll::loader::tls::StaticTlsCatalog =
     nt_ntdll::loader::tls::StaticTlsCatalog::new();
 
 #[cfg(target_arch = "x86_64")]
@@ -1711,7 +1499,7 @@ unsafe fn has_static_tls(base: u64) -> bool {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn add_image_static_tls(
-    catalog: &mut nt_ntdll::loader::tls::StaticTlsCatalog<MODULE_TABLE_CAP>,
+    catalog: &mut nt_ntdll::loader::tls::StaticTlsCatalog,
     base: u64,
 ) -> Result<(), u32> {
     let Some(directory) = (unsafe { image_tls_directory(base) }) else {
@@ -1911,16 +1699,13 @@ unsafe fn forget_unloaded_module_static_tls(base: u64) {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn initialize_process_static_tls(exe_base: u64, table: *const ModuleTable) -> u32 {
-    // Build directly in the process-local static. A stack-local catalog is about 14 KiB at the
-    // loader's 256-module capacity, and assigning it here lowers to one large memcpy during the
-    // earliest process initialization phase.
     let catalog = unsafe { &mut *core::ptr::addr_of_mut!(STATIC_TLS_CATALOG) };
     catalog.clear();
     if let Err(status) = unsafe { add_image_static_tls(catalog, exe_base) } {
         return status;
     }
     let table = unsafe { &*table };
-    for module in &table.mods[..table.count.min(MODULE_TABLE_CAP)] {
+    for module in &table.mods {
         if module.base != 0 && module.base != exe_base {
             if let Err(status) = unsafe { add_image_static_tls(catalog, module.base) } {
                 return status;
@@ -1942,7 +1727,7 @@ unsafe fn initialize_process_static_tls(exe_base: u64, table: *const ModuleTable
 impl ModuleTable {
     /// Enter ntdll, which the kernel mapped. False without memory.
     fn insert_ntdll(&mut self, base: u64) -> bool {
-        if self.index_by_base(base).is_some() {
+        if self.module(base).is_some() {
             return true;
         }
         // SAFETY: KUSER_SHARED_DATA is mapped in every process.
@@ -1954,7 +1739,7 @@ impl ModuleTable {
 
     /// Enter the image mapped at `base` from the file `path`. False without room for it.
     fn push(&mut self, path: &[u16], redirected: bool, base: u64) -> bool {
-        if self.count >= MODULE_TABLE_CAP {
+        if self.mods.try_reserve(1).is_err() {
             return false;
         }
         // SAFETY: the process heap exists before the loader runs.
@@ -1962,14 +1747,18 @@ impl ModuleTable {
         if copy.is_null() {
             return false;
         }
-        self.mods[self.count] = LoadedMod {
+        // SAFETY: the image is mapped.
+        if !IMAGE_RANGES.add(base, unsafe { size_of_image(base) }.into()) {
+            unsafe { crate::process_heap_free(copy.cast()) };
+            return false;
+        }
+        self.mods.push(LoadedMod {
             path: copy,
             path_units: path.len(),
             redirected,
             base,
             ..LoadedMod::empty()
-        };
-        self.count += 1;
+        });
         true
     }
 
@@ -1983,7 +1772,8 @@ impl ModuleTable {
     }
 
     fn find_module(&self, name: &LoadName, admit: impl Fn(&LoadedMod) -> bool) -> u64 {
-        let modules = self.mods[..self.count]
+        let modules = self
+            .mods
             .iter()
             .filter(|module| admit(module))
             .map(|module| (module.path(), module.base));
@@ -2022,65 +1812,78 @@ impl ModuleTable {
             .map(|entry| entry.dependency)
     }
 
-    fn index_by_base(&self, base: u64) -> Option<usize> {
-        self.mods[..self.count]
-            .iter()
-            .position(|module| module.base == base)
+    fn module(&self, base: u64) -> Option<&LoadedMod> {
+        self.mods.iter().find(|module| module.base == base)
+    }
+
+    /// Change the record of the module at `base`. A callout can move the records, so nothing keeps
+    /// a place in the table.
+    fn update(&mut self, base: u64, change: impl FnOnce(&mut LoadedMod)) {
+        if let Some(module) = self.mods.iter_mut().find(|module| module.base == base) {
+            change(module);
+        }
     }
 
     fn imports_ready(&self, base: u64) -> bool {
-        self.index_by_base(base)
-            .is_some_and(|index| self.mods[index].imports_ready)
+        self.module(base).is_some_and(|module| module.imports_ready)
     }
 
     fn begin_imports(&mut self, base: u64) {
-        if let Some(index) = self.index_by_base(base) {
-            self.mods[index].imports_ready = false;
-            self.mods[index].imports_in_progress = true;
-            self.mods[index].imports_failed = false;
-        }
+        self.update(base, |module| {
+            module.imports_ready = false;
+            module.imports_in_progress = true;
+            module.imports_failed = false;
+        });
     }
 
     fn set_imports_ready(&mut self, base: u64) {
-        if let Some(index) = self.index_by_base(base) {
-            self.mods[index].imports_ready = true;
-            self.mods[index].imports_in_progress = false;
-            self.mods[index].imports_failed = false;
-        }
+        self.update(base, |module| {
+            module.imports_ready = true;
+            module.imports_in_progress = false;
+            module.imports_failed = false;
+        });
     }
 
     fn set_imports_failed(&mut self, base: u64) {
-        if let Some(index) = self.index_by_base(base) {
-            self.mods[index].imports_ready = false;
-            self.mods[index].imports_in_progress = false;
-            self.mods[index].imports_failed = true;
-        }
+        self.update(base, |module| {
+            module.imports_ready = false;
+            module.imports_in_progress = false;
+            module.imports_failed = true;
+        });
     }
 
     fn attach_failed(&self, base: u64) -> bool {
-        self.index_by_base(base)
-            .is_some_and(|index| self.mods[index].attach_failed)
+        self.module(base).is_some_and(|module| module.attach_failed)
     }
 
     fn set_attach_failed(&mut self, base: u64, failed: bool) {
-        if let Some(index) = self.index_by_base(base) {
-            self.mods[index].attach_failed = failed;
-        }
+        self.update(base, |module| module.attach_failed = failed);
+    }
+
+    fn is_attached(&self, base: u64) -> bool {
+        self.module(base).is_some_and(|module| module.attached)
+    }
+
+    fn set_attaching(&mut self, base: u64, attaching: bool) {
+        self.update(base, |module| module.attaching = attaching);
+    }
+
+    /// End the attach or detach of the module.
+    fn set_attached(&mut self, base: u64, attached: bool) {
+        self.update(base, |module| {
+            module.attached = attached;
+            module.attaching = false;
+        });
     }
 
     fn remove_base(&mut self, base: u64) -> bool {
-        let Some(index) = self.index_by_base(base) else {
+        let Some(index) = self.mods.iter().position(|module| module.base == base) else {
             return false;
         };
+        IMAGE_RANGES.remove(base);
+        let module = self.mods.remove(index);
         // SAFETY: the module's loader entry, which shared the block, is gone.
-        unsafe { crate::process_heap_free(self.mods[index].path.cast()) };
-        let mut cursor = index + 1;
-        while cursor < self.count {
-            self.mods[cursor - 1] = self.mods[cursor];
-            cursor += 1;
-        }
-        self.count -= 1;
-        self.mods[self.count] = LoadedMod::empty();
+        unsafe { crate::process_heap_free(module.path.cast()) };
         self.redirected_imports
             .retain(|entry| entry.importer != base && entry.dependency != base);
         true
@@ -2109,16 +1912,10 @@ static mut SEH_SELFTEST_DONE: bool = false;
 #[cfg(target_arch = "x86_64")]
 const DIRECTORY_ENTRY_EXCEPTION: u64 = 3;
 
-/// Find the image base whose mapped extent contains `pc` (scans the EXE + every `MODULE_TABLE`
-/// module). Returns 0 if `pc` is in no known module.
-///
-/// # Safety
-/// Reads mapped PE headers of each loaded module.
-#[cfg(target_arch = "x86_64")]
 /// The loader's base name for the image at `base` (`exe` for the process image), for diagnostics.
 ///
 /// # Safety
-/// Single-threaded loader context, as [`seh_containing_image`].
+/// `EXE_BASE` is set, if the process has a program.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn seh_image_name(base: u64, out: &mut [u8]) -> usize {
     // SAFETY: module records stay valid for the process lifetime.
@@ -2129,34 +1926,14 @@ pub unsafe fn seh_image_name(base: u64, out: &mut [u8]) -> usize {
             out[..len].copy_from_slice(&name[..len]);
             return len;
         }
+        // An exception can interrupt another thread's load, and must not wait for it.
+        let Some(_loader_lock) = crate::exports::try_acquire_loader_lock() else {
+            return 0;
+        };
         let table = &*core::ptr::addr_of!(MODULE_TABLE);
-        for m in &table.mods[..table.count.min(MODULE_TABLE_CAP)] {
+        for m in &table.mods {
             if m.base == base {
                 return nt_ntdll::loader::failure_trace::module_stem(m.path(), out);
-            }
-        }
-    }
-    0
-}
-
-pub unsafe fn seh_containing_image(pc: u64) -> u64 {
-    // SAFETY: single-threaded loader context; module images stay mapped for the process lifetime.
-    unsafe {
-        let exe = EXE_BASE;
-        if exe != 0 && pc >= exe {
-            let sz = size_of_image(exe) as u64;
-            if sz != 0 && pc < exe + sz {
-                return exe;
-            }
-        }
-        let table = &*core::ptr::addr_of!(MODULE_TABLE);
-        for m in &table.mods[..table.count.min(MODULE_TABLE_CAP)] {
-            if m.base == 0 || pc < m.base {
-                continue;
-            }
-            let sz = size_of_image(m.base) as u64;
-            if sz != 0 && pc < m.base + sz {
-                return m.base;
             }
         }
     }
@@ -2188,10 +1965,9 @@ pub enum SehStaticLookup {
 pub unsafe fn seh_lookup_static_function(pc: u64) -> SehStaticLookup {
     // SAFETY: mapped-image reads per the contract.
     unsafe {
-        let base = seh_containing_image(pc);
-        if base == 0 {
+        let Some(base) = IMAGE_RANGES.find(pc) else {
             return SehStaticLookup::NoTable { image_base: None };
-        }
+        };
         let (pdata_rva, pdata_sz) = data_directory(base, DIRECTORY_ENTRY_EXCEPTION);
         if pdata_rva == 0 {
             return SehStaticLookup::NoTable {
@@ -2298,7 +2074,7 @@ unsafe fn snap_descriptor_against(
     dep_base: u64,
     table: *mut ModuleTable,
     out: &mut SnapResult,
-    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion,
     mut timing: Option<&mut SnapTiming>,
 ) {
     // SAFETY: caller contract — mapped images, writable IAT.
@@ -2465,7 +2241,7 @@ unsafe fn resolve_export_addr(
     table: *mut ModuleTable,
     load_status: &mut u32,
     depth: u32,
-    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion,
     mut timing: Option<&mut SnapTiming>,
 ) -> u64 {
     if depth > 8 {
@@ -2735,47 +2511,27 @@ struct DependencySnap {
     increment_existing_reference: bool,
 }
 
+/// New load counts of a whole operation, which stores them only when it can no longer fail.
 #[cfg(target_arch = "x86_64")]
-struct ImportReferenceLedgerBox {
-    ptr: *mut nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP>,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl ImportReferenceLedgerBox {
-    unsafe fn new() -> Result<Self, u32> {
-        let size = core::mem::size_of::<
-            nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP>,
-        >();
-        let ptr = unsafe { crate::process_heap_alloc(size) }
-            as *mut nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP>;
-        if ptr.is_null() {
-            return Err(STATUS_NO_MEMORY as u32);
-        }
-        unsafe {
-            core::ptr::write(
-                ptr,
-                nt_ntdll::loader::lifecycle::ImportReferenceLedger::new(),
-            );
-        }
-        Ok(Self { ptr })
-    }
-
-    fn as_ref(&self) -> &nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP> {
-        unsafe { &*self.ptr }
-    }
-
-    fn as_mut(
-        &mut self,
-    ) -> &mut nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP> {
-        unsafe { &mut *self.ptr }
-    }
-}
+struct LoadCounts(alloc::vec::Vec<(*mut u16, u16)>);
 
 #[cfg(target_arch = "x86_64")]
-impl Drop for ImportReferenceLedgerBox {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = unsafe { crate::process_heap_free(self.ptr.cast::<u8>()) };
+impl LoadCounts {
+    fn with_room(modules: usize) -> Result<Self, u32> {
+        let mut counts = alloc::vec::Vec::new();
+        counts.try_reserve_exact(modules).map_err(|_| STATUS_NO_MEMORY as u32)?;
+        Ok(Self(counts))
+    }
+
+    fn plan(&mut self, count: *mut u16, value: u16) {
+        self.0.push((count, value));
+    }
+
+    /// # Safety
+    /// The loader lock is held since the counts were planned.
+    unsafe fn store(self) {
+        for (count, value) in self.0 {
+            unsafe { core::ptr::write_unaligned(count, value) };
         }
     }
 }
@@ -2787,7 +2543,7 @@ unsafe fn load_and_snap_dependency(
     table: *mut ModuleTable,
     out: &mut SnapResult,
     depth: u32,
-    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion,
     mut timing: Option<&mut SnapTiming>,
 ) -> DependencySnap {
     let existing = unsafe { (&*table).find_load(name) };
@@ -2857,11 +2613,9 @@ unsafe fn load_and_snap_dependency(
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn publish_import_reference_edges(
-    import_edges: &nt_ntdll::loader::lifecycle::ImportReferenceLedger<MODULE_TABLE_CAP>,
-    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    import_edges: &nt_ntdll::loader::lifecycle::ImportReferenceLedger,
+    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion,
 ) -> u32 {
-    let count_ptrs = core::ptr::addr_of_mut!(IMPORT_REFERENCE_COUNT_PTRS).cast::<u64>();
-    let next_counts = core::ptr::addr_of_mut!(IMPORT_REFERENCE_NEXT_COUNTS).cast::<u16>();
     let mut acquisitions = nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
     if let Err(status) = expansion.collect_imports(
         &mut NativeReferenceGraph {
@@ -2874,9 +2628,14 @@ unsafe fn publish_import_reference_edges(
     }
 
     // Preflight deferred weights as well as live counts before publishing either.
-    let mut pending_after =
-        unsafe { (&*core::ptr::addr_of!(PENDING_IMPORT_REFERENCE_INCREMENTS)).clone() };
-    let mut planned = 0usize;
+    let pending = core::ptr::addr_of_mut!(PENDING_IMPORT_REFERENCE_INCREMENTS);
+    let Some(mut pending_after) = (unsafe { (*pending).try_clone() }) else {
+        return STATUS_NO_MEMORY as u32;
+    };
+    let mut counts = match LoadCounts::with_room(acquisitions.as_slice().len()) {
+        Ok(counts) => counts,
+        Err(status) => return status,
+    };
     for reference in acquisitions.as_slice() {
         if unsafe { ldr_entry_for_base(reference.base) } == 0 {
             if !pending_after.record_many(reference.base, reference.releases) {
@@ -2884,71 +2643,44 @@ unsafe fn publish_import_reference_edges(
             }
             continue;
         }
-        let (count_ptr, next) = match unsafe {
+        match unsafe {
             crate::exports::ldr_plan_module_references(reference.base, false, reference.releases)
         } {
-            Ok(plan) => plan,
+            Ok((count, next)) => counts.plan(count, next),
             Err(status) => return status,
-        };
-        unsafe {
-            core::ptr::write(count_ptrs.add(planned), count_ptr as u64);
-            core::ptr::write(next_counts.add(planned), next);
         }
-        planned += 1;
-    }
-    for index in 0..planned {
-        unsafe {
-            let count_ptr = core::ptr::read(count_ptrs.add(index)) as *mut u16;
-            let next = core::ptr::read(next_counts.add(index));
-            core::ptr::write_unaligned(count_ptr, next);
-        }
-    }
-    unsafe { *core::ptr::addr_of_mut!(PENDING_IMPORT_REFERENCE_INCREMENTS) = pending_after };
-    0
-}
-#[cfg(target_arch = "x86_64")]
-unsafe fn publish_pending_import_reference_edges() -> u32 {
-    let count_ptrs = core::ptr::addr_of_mut!(IMPORT_REFERENCE_COUNT_PTRS).cast::<u64>();
-    let next_counts = core::ptr::addr_of_mut!(IMPORT_REFERENCE_NEXT_COUNTS).cast::<u16>();
-    let pending_len = {
-        let pending = unsafe { &*core::ptr::addr_of!(PENDING_IMPORT_REFERENCE_INCREMENTS) };
-        let pending_len = pending.as_slice().len();
-        if pending_len == 0 {
-            return 0;
-        }
-        for (index, reference) in pending.as_slice().iter().enumerate() {
-            let entry = unsafe { ldr_entry_for_base(reference.base) };
-            if entry == 0 {
-                return 0xC000_000D; // STATUS_INVALID_PARAMETER
-            }
-            let count_ptr = (entry + 0x6C) as *mut u16;
-            let load_count = unsafe { core::ptr::read_unaligned(count_ptr) };
-            unsafe {
-                core::ptr::write(count_ptrs.add(index), count_ptr as u64);
-                core::ptr::write(
-                    next_counts.add(index),
-                    nt_ntdll::loader::lifecycle::plan_reference_add_many(
-                        load_count,
-                        false,
-                        reference.releases,
-                    ),
-                );
-            }
-        }
-        pending_len
-    };
-    let mut index = 0usize;
-    while index < pending_len {
-        unsafe {
-            let count_ptr = core::ptr::read(count_ptrs.add(index)) as *mut u16;
-            let next = core::ptr::read(next_counts.add(index));
-            core::ptr::write_unaligned(count_ptr, next);
-        }
-        index += 1;
     }
     unsafe {
-        PENDING_IMPORT_REFERENCE_INCREMENTS =
-            nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
+        counts.store();
+        *pending = pending_after;
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn publish_pending_import_reference_edges() -> u32 {
+    let pending = core::ptr::addr_of_mut!(PENDING_IMPORT_REFERENCE_INCREMENTS);
+    let references = unsafe { (*pending).as_slice() };
+    let mut counts = match LoadCounts::with_room(references.len()) {
+        Ok(counts) => counts,
+        Err(status) => return status,
+    };
+    for reference in references {
+        let entry = unsafe { ldr_entry_for_base(reference.base) };
+        if entry == 0 {
+            return 0xC000_000D; // STATUS_INVALID_PARAMETER
+        }
+        let count = (entry + 0x6C) as *mut u16;
+        let next = nt_ntdll::loader::lifecycle::plan_reference_add_many(
+            unsafe { core::ptr::read_unaligned(count) },
+            false,
+            reference.releases,
+        );
+        counts.plan(count, next);
+    }
+    unsafe {
+        counts.store();
+        *pending = nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
     }
     0
 }
@@ -3056,6 +2788,8 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
     // SAFETY: single-threaded loader; written once before any thread that reads it.
     unsafe {
         EXE_BASE = image_base;
+        // The list starts with room, so this needs no heap.
+        IMAGE_RANGES.add(image_base, size_of_image(image_base).into());
     }
     // RtlCreateUserProcess copies a de-normalized (self-relative) parameters block into the child.
     // Real ntdll normalizes it before loader initialization exposes ImagePathName, CommandLine, and
@@ -3250,7 +2984,7 @@ unsafe fn snap_module(
     table: *mut ModuleTable,
     out: &mut SnapResult,
     depth: u32,
-    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion,
     mut timing: Option<&mut SnapTiming>,
 ) {
     if out.status != 0 {
@@ -3291,13 +3025,7 @@ unsafe fn snap_module(
                 return;
             }
         };
-    let mut import_edges = match unsafe { ImportReferenceLedgerBox::new() } {
-        Ok(import_edges) => import_edges,
-        Err(status) => {
-            out.status = status;
-            return;
-        }
-    };
+    let mut import_edges = nt_ntdll::loader::lifecycle::ImportReferenceLedger::new();
     // SAFETY: reading the mapped import directory + writing the mapped RW IAT per the contract.
     unsafe {
         let (idir_rva, idir_sz) = data_directory(image_base, 1); // IMAGE_DIRECTORY_ENTRY_IMPORT = 1
@@ -3430,10 +3158,7 @@ unsafe fn snap_module(
                     if out.status != 0 {
                         return;
                     }
-                    if !import_edges
-                        .as_mut()
-                        .record(dep_base, edge.increment_existing_reference)
-                    {
+                    if !import_edges.record(dep_base, edge.increment_existing_reference) {
                         out.status = STATUS_NO_MEMORY as u32;
                         return;
                     }
@@ -3456,7 +3181,7 @@ unsafe fn snap_module(
             return;
         }
         if out.status == 0 {
-            let reference_status = publish_import_reference_edges(import_edges.as_ref(), expansion);
+            let reference_status = publish_import_reference_edges(&import_edges, expansion);
             if reference_status != 0 {
                 out.status = reference_status;
                 return;
@@ -3573,14 +3298,9 @@ impl Drop for ModuleImportsReadyGuard {
 /// Size of the `PEB_LDR_DATA` head (round to 0x60).
 #[cfg(target_arch = "x86_64")]
 const PEB_LDR_DATA_SIZE: u64 = 0x60;
-/// The process-lifetime region reserved for the Ldr head + entries + name buffers. Ample for the
-/// full winlogon module set (~300 loader entries observed) at ~0x80 struct + name bytes each.
+/// The memory reserved at a time for the Ldr head and entries. It stays for the process's life.
 #[cfg(target_arch = "x86_64")]
-const LDR_REGION_SIZE: usize = 0x8_0000; // 512 KiB
-
-/// The maximum modules we thread into PEB->Ldr in one process.
-#[cfg(target_arch = "x86_64")]
-const LDR_MAX_ENTRIES: usize = 512;
+const LDR_REGION_SIZE: usize = 0x4_0000;
 
 /// Process-lifetime state for the built PEB->Ldr: the bump region, the head VA, and the persistent
 /// per-module entry VAs (so a runtime LdrLoadDll can append + re-thread). Single-threaded loader
@@ -3594,9 +3314,7 @@ struct LdrState {
     /// The `PEB_LDR_DATA` head VA (0 = not yet built).
     ldr_va: u64,
     /// Per-module `LDR_DATA_TABLE_ENTRY` VAs, in load order.
-    entry_vas: [u64; LDR_MAX_ENTRIES],
-    /// Number of entries threaded.
-    count: usize,
+    entry_vas: alloc::vec::Vec<u64>,
     /// The entries of unloaded modules, each holding the next one's VA in its first field. Their
     /// memory stays mapped for a walk that began before the unload.
     spare: u64,
@@ -3612,25 +3330,28 @@ impl LdrState {
             cursor: 0,
             region_end: 0,
             ldr_va: 0,
-            entry_vas: [0u64; LDR_MAX_ENTRIES],
-            count: 0,
+            entry_vas: alloc::vec::Vec::new(),
             spare: 0,
         }
     }
 }
 
-/// Bump `n` bytes (16-aligned) from the Ldr region; returns the VA (0 on exhaustion).
+/// Bump `n` bytes (16-aligned) from the Ldr region; returns the VA (0 without memory).
 ///
 /// # Safety
-/// On-target; `LDR_STATE` region must be reserved (cursor != 0). Single-threaded loader.
+/// The loader lock is held, and `n` is not greater than a region.
 #[cfg(target_arch = "x86_64")]
 unsafe fn ldr_bump(n: u64) -> u64 {
     // SAFETY: single-threaded loader touches LDR_STATE only here + build_peb_ldr.
     unsafe {
         let st = &mut *core::ptr::addr_of_mut!(LDR_STATE);
-        let aligned = (st.cursor + 15) & !15u64;
+        let mut aligned = (st.cursor + 15) & !15u64;
         if aligned + n > st.region_end {
-            return 0; // exhausted — honest failure, never overrun the region
+            aligned = nt_allocate_virtual_memory(LDR_REGION_SIZE);
+            if aligned == 0 {
+                return 0;
+            }
+            st.region_end = aligned + LDR_REGION_SIZE as u64;
         }
         st.cursor = aligned + n;
         aligned
@@ -3681,7 +3402,7 @@ unsafe fn build_ldr_entry(base: u64) -> u64 {
     // SAFETY: bump-alloc + raw writes into the reserved process-lifetime region.
     unsafe {
         let table = &*core::ptr::addr_of!(MODULE_TABLE);
-        let module = table.index_by_base(base).map(|index| &table.mods[index]);
+        let module = table.module(base);
         let (path, path_units) = match module {
             Some(module) => (module.path, module.path_units),
             None => match crate::exports::process_image_path_name() {
@@ -3747,21 +3468,21 @@ const LDR_LIST_OFFSETS: [(u64, u64); 3] = {
     ]
 };
 
-/// (Re)thread the three PEB->Ldr circular lists over the current `LDR_STATE.entry_vas[..count]`,
+/// (Re)thread the three PEB->Ldr circular lists over the current `LDR_STATE.entry_vas`,
 /// matching the ordering of [`nt_ntdll::loader::peb::circular_links`], and (re)publish the head's
 /// three list-head `LIST_ENTRY`s. Load / memory / init order all use insertion order here (a faithful
 /// model — the real memory order is by base VA but the threading is identical + walkers key by
 /// DllBase, not position).
 ///
 /// # Safety
-/// On-target; `LDR_STATE.ldr_va` + all `entry_vas[..count]` are in the reserved region.
+/// On-target; `LDR_STATE.ldr_va` + all `entry_vas` are in reserved regions.
 #[cfg(target_arch = "x86_64")]
 unsafe fn thread_ldr_lists() {
     // SAFETY: single-threaded loader; the region VAs are mapped + reserved.
     unsafe {
         let st = &*core::ptr::addr_of!(LDR_STATE);
         let ldr_va = st.ldr_va;
-        let count = st.count.min(LDR_MAX_ENTRIES);
+        let count = st.entry_vas.len();
         for (node_off, head_off) in LDR_LIST_OFFSETS {
             let head_node_va = ldr_va + head_off;
             if count == 0 {
@@ -3800,8 +3521,7 @@ unsafe fn append_runtime_ldr_lists() {
     // SAFETY: all inspected and written addresses derive from entries in the reserved Ldr region.
     unsafe {
         let st = &*core::ptr::addr_of!(LDR_STATE);
-        let entries = &st.entry_vas[..st.count.min(LDR_MAX_ENTRIES)];
-        let Some((&new_entry, prior_entries)) = entries.split_last() else {
+        let Some((&new_entry, prior_entries)) = st.entry_vas.split_last() else {
             thread_ldr_lists();
             return;
         };
@@ -3847,17 +3567,6 @@ unsafe fn append_runtime_ldr_lists() {
 unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
     // SAFETY: on-target; reserve the region + raw writes into it + the gs-relative PEB write.
     unsafe {
-        // Reserve the process-lifetime region for the head + entries + name buffers.
-        let region = nt_allocate_virtual_memory(LDR_REGION_SIZE);
-        if region == 0 {
-            return STATUS_NO_MEMORY as u32;
-        }
-        {
-            let st = &mut *core::ptr::addr_of_mut!(LDR_STATE);
-            st.cursor = region;
-            st.region_end = region + LDR_REGION_SIZE as u64;
-            st.count = 0;
-        }
         // Head first.
         let ldr_va = ldr_bump(PEB_LDR_DATA_SIZE);
         if ldr_va == 0 {
@@ -3880,8 +3589,7 @@ unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
         }
 
         // Then every module in MODULE_TABLE (ntdll + all deps), skipping any whose base == exe_base.
-        let table_count = (&*table).count.min(MODULE_TABLE_CAP);
-        for m in &(&*table).mods[..table_count] {
+        for m in &(*table).mods {
             if m.base >= 0x1_0000 && m.base != exe_base {
                 if add_ldr_module(m.base) == 0 {
                     return STATUS_NO_MEMORY as u32;
@@ -3903,21 +3611,17 @@ unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
         // then create the process context from the EXE's manifest. Modules loaded later inherit
         // or probe their own in `add_runtime_ldr_module`.
         {
-            let mut entries = [0u64; LDR_MAX_ENTRIES];
-            let count = {
-                let state = &*core::ptr::addr_of!(LDR_STATE);
-                let count = state.count.min(LDR_MAX_ENTRIES);
-                entries[..count].copy_from_slice(&state.entry_vas[..count]);
-                count
-            };
-            for &entry in &entries[..count] {
+            let entry = |index: usize| (&(*core::ptr::addr_of!(LDR_STATE)).entry_vas).get(index).copied();
+            let mut index = 0;
+            while let Some(entry) = entry(index) {
                 let status = crate::exports::ldr_prepare_entry_activation_context(entry);
                 if status != 0 {
                     return status;
                 }
+                index += 1;
             }
-            if count != 0 {
-                let status = crate::exports::ldr_initialize_process_activation_context(entries[0]);
+            if let Some(program) = entry(0) {
+                let status = crate::exports::ldr_initialize_process_activation_context(program);
                 if status != 0 {
                     return status;
                 }
@@ -3934,7 +3638,7 @@ unsafe fn build_peb_ldr(table: *const ModuleTable, exe_base: u64) -> u32 {
 #[cfg(target_arch = "x86_64")]
 unsafe fn ldr_entry_for_base(base: u64) -> u64 {
     let state = unsafe { &*core::ptr::addr_of!(LDR_STATE) };
-    for &entry in &state.entry_vas[..state.count.min(LDR_MAX_ENTRIES)] {
+    for &entry in &state.entry_vas {
         if unsafe { core::ptr::read_unaligned((entry + 0x30) as *const u64) } == base {
             return entry;
         }
@@ -3950,8 +3654,7 @@ unsafe fn add_ldr_module(base: u64) -> u64 {
         if existing != 0 {
             return existing;
         }
-        let count = (&*core::ptr::addr_of!(LDR_STATE)).count;
-        if count >= LDR_MAX_ENTRIES {
+        if (*core::ptr::addr_of_mut!(LDR_STATE)).entry_vas.try_reserve(1).is_err() {
             return 0;
         }
         let entry = build_ldr_entry(base);
@@ -3959,8 +3662,7 @@ unsafe fn add_ldr_module(base: u64) -> u64 {
             return 0;
         }
         let state = &mut *core::ptr::addr_of_mut!(LDR_STATE);
-        state.entry_vas[count] = entry;
-        state.count = count + 1;
+        state.entry_vas.push(entry);
         entry
     }
 }
@@ -3969,21 +3671,12 @@ unsafe fn add_ldr_module(base: u64) -> u64 {
 unsafe fn remove_ldr_module(base: u64) -> bool {
     let removed = unsafe {
         let state = &mut *core::ptr::addr_of_mut!(LDR_STATE);
-        let count = state.count.min(LDR_MAX_ENTRIES);
-        let Some(index) = state.entry_vas[..count].iter().position(|entry| {
-            *entry != 0 && core::ptr::read_unaligned((*entry + 0x30) as *const u64) == base
+        let Some(index) = state.entry_vas.iter().position(|entry| {
+            core::ptr::read_unaligned((*entry + 0x30) as *const u64) == base
         }) else {
             return false;
         };
-        let entry = state.entry_vas[index];
-        let mut cursor = index + 1;
-        while cursor < count {
-            state.entry_vas[cursor - 1] = state.entry_vas[cursor];
-            cursor += 1;
-        }
-        state.count = count - 1;
-        state.entry_vas[state.count] = 0;
-        entry
+        state.entry_vas.remove(index)
     };
     if unsafe { (&*core::ptr::addr_of!(LDR_STATE)).ldr_va } != 0 {
         unsafe { thread_ldr_lists() };
@@ -4032,7 +3725,7 @@ unsafe fn set_ldr_process_attached(base: u64, attached: bool) {
     const LDRP_PROCESS_ATTACH_CALLED: u32 = 0x0008_0000;
     unsafe {
         let state = &*core::ptr::addr_of!(LDR_STATE);
-        for &entry in &state.entry_vas[..state.count.min(LDR_MAX_ENTRIES)] {
+        for &entry in &state.entry_vas {
             if core::ptr::read_unaligned((entry + 0x30) as *const u64) != base {
                 continue;
             }
@@ -4224,14 +3917,10 @@ unsafe fn ldr_load_dll_inner(
             // Re-thread from the FULL MODULE_TABLE (add_ldr_module de-dupes) to catch transitive deps
             // snap_module just mapped, not only `loaded` itself.
             {
-                let table = &*table_ptr;
-                let mut i = 0usize;
-                while i < table.count.min(MODULE_TABLE_CAP) {
-                    let m = table.mods[i];
-                    if m.base >= 0x1_0000 {
-                        add_ldr_module(m.base);
+                for module in &(*table_ptr).mods {
+                    if module.base >= 0x1_0000 && add_ldr_module(module.base) == 0 {
+                        return STATUS_NO_MEMORY as u32;
                     }
-                    i += 1;
                 }
                 thread_ldr_lists();
             }
@@ -4279,42 +3968,35 @@ unsafe fn ldr_load_dll_inner(
 /// `base` is a mapped module recorded in `PEB->Ldr`; the loader lock is held by the caller.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ldr_add_ref_dll(base: u64, pin: bool) -> u32 {
-    let mut visited = [0u64; MODULE_TABLE_CAP];
-    let mut visited_count = 0usize;
     let mut acquisitions = nt_ntdll::loader::lifecycle::ReferenceReleaseLedger::new();
-    if let Err(status) = nt_ntdll::loader::reference_graph::collect_reference_acquisitions(
-        &mut NativeReferenceGraph {
-            table: core::ptr::addr_of!(MODULE_TABLE),
-        },
-        base,
-        &mut acquisitions,
-        &mut visited,
-        &mut visited_count,
-    ) {
+    if let Err(status) = nt_ntdll::loader::reference_graph::ReferenceExpansion::new()
+        .collect_acquisitions(
+            &mut NativeReferenceGraph {
+                table: core::ptr::addr_of!(MODULE_TABLE),
+            },
+            base,
+            &mut acquisitions,
+        )
+    {
         return status;
     }
 
     // Plan the full graph before publishing any count. A missing late loader entry therefore
     // leaves every earlier module unchanged, and an already-pinned root still propagates a pin to
     // non-pinned dependencies.
-    let mut count_ptrs = [0u64; MODULE_TABLE_CAP];
-    let mut next_counts = [0u16; MODULE_TABLE_CAP];
-    for (index, reference) in acquisitions.as_slice().iter().enumerate() {
+    let mut counts = match LoadCounts::with_room(acquisitions.as_slice().len()) {
+        Ok(counts) => counts,
+        Err(status) => return status,
+    };
+    for reference in acquisitions.as_slice() {
         match unsafe {
             crate::exports::ldr_plan_module_references(reference.base, pin, reference.releases)
         } {
-            Ok((count_ptr, next)) => {
-                count_ptrs[index] = count_ptr as u64;
-                next_counts[index] = next;
-            }
+            Ok((count, next)) => counts.plan(count, next),
             Err(status) => return status,
         }
     }
-    for index in 0..acquisitions.as_slice().len() {
-        unsafe {
-            core::ptr::write_unaligned(count_ptrs[index] as *mut u16, next_counts[index]);
-        }
-    }
+    unsafe { counts.store() };
     0
 }
 
@@ -4333,104 +4015,72 @@ pub unsafe fn ldr_release_dll_reference(base: u64) -> u32 {
         Err(status) => return status,
     }
     let table = core::ptr::addr_of!(MODULE_TABLE);
-    if unsafe { (&*table).index_by_base(base) }.is_none() {
+    if unsafe { (&*table).module(base) }.is_none() {
         return 0xC000_0135; // STATUS_DLL_NOT_FOUND
     }
 
-    let mut ledger = ReferenceReleaseLedger::<MODULE_TABLE_CAP>::new();
+    let mut ledger = ReferenceReleaseLedger::new();
     if !ledger.record(base) {
-        return 0xC000_0017; // STATUS_NO_MEMORY
+        return STATUS_NO_MEMORY as u32;
     }
-    let mut visited = [0u64; MODULE_TABLE_CAP];
-    let mut visited_count = 0usize;
-    let collect_status = unsafe {
-        collect_reference_releases(table, base, &mut ledger, &mut visited, &mut visited_count)
-    };
-    if collect_status != 0 {
-        return collect_status;
+    if let Err(status) = nt_ntdll::loader::reference_graph::ReferenceExpansion::new()
+        .collect_dependencies(&mut NativeReferenceGraph { table }, base, &mut ledger)
+    {
+        return status;
     }
 
-    let mut count_ptrs = [0u64; MODULE_TABLE_CAP];
-    let mut next = [0u16; MODULE_TABLE_CAP];
-    let mut teardown = [0u64; MODULE_TABLE_CAP];
-    let mut teardown_count = 0usize;
-    for (index, release) in ledger.as_slice().iter().enumerate() {
-        let (count_ptr, current, plan) = match unsafe {
+    let mut counts = match LoadCounts::with_room(ledger.as_slice().len()) {
+        Ok(counts) => counts,
+        Err(status) => return status,
+    };
+    let mut teardown = alloc::vec::Vec::new();
+    let mut unload_order = alloc::vec::Vec::new();
+    for release in ledger.as_slice() {
+        let (count, _, plan) = match unsafe {
             crate::exports::ldr_plan_module_release(release.base, release.releases)
         } {
             Ok(plan) => plan,
             Err(status) => return status,
         };
-        count_ptrs[index] = count_ptr as u64;
         match plan {
-            ReferenceReleasePlan::Pinned => next[index] = current,
-            ReferenceReleasePlan::DecrementTo(value) => next[index] = value,
+            ReferenceReleasePlan::Pinned => {}
+            ReferenceReleasePlan::DecrementTo(value) => counts.plan(count, value),
             ReferenceReleasePlan::TeardownRequired => {
-                next[index] = 0;
-                if teardown_count == MODULE_TABLE_CAP {
-                    return 0xC000_0017;
+                counts.plan(count, 0);
+                if teardown.try_reserve(1).is_err() {
+                    return STATUS_NO_MEMORY as u32;
                 }
-                teardown[teardown_count] = release.base;
-                teardown_count += 1;
+                teardown.push(release.base);
             }
             ReferenceReleasePlan::Invalid => return 0xC000_000D,
         }
     }
+    if unload_order.try_reserve_exact(teardown.len()).is_err() {
+        return STATUS_NO_MEMORY as u32;
+    }
 
-    for (index, _) in ledger.as_slice().iter().enumerate() {
-        let count_ptr = count_ptrs[index] as *mut u16;
-        let current = unsafe { core::ptr::read_unaligned(count_ptr) };
-        if next[index] == current {
-            continue;
+    unsafe { counts.store() };
+    // The attached modules go first, the last one that attached before the others.
+    let attached = unsafe { (*table).attach_order.bases() };
+    unload_order.extend(attached.rev().filter(|base| teardown.contains(base)));
+    for base in teardown {
+        if !unload_order.contains(&base) {
+            unload_order.push(base);
         }
-        unsafe { core::ptr::write_unaligned(count_ptr, next[index]) };
     }
-    if teardown_count != 0 {
-        return unsafe { teardown_unreferenced_modules(&teardown[..teardown_count]) };
-    }
-    0
+    unsafe { unload_modules(&unload_order) }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn module_list_contains(modules: &[u64], base: u64) -> bool {
-    modules.contains(&base)
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn teardown_unreferenced_modules(teardown: &[u64]) -> u32 {
+unsafe fn unload_modules(unload_order: &[u64]) -> u32 {
     let table = core::ptr::addr_of_mut!(MODULE_TABLE);
-    let mut unload_order = [0u64; MODULE_TABLE_CAP];
-    let mut unload_count = 0usize;
-
-    unsafe {
-        let attached = (&*table).attach_order.as_slice();
-        let mut index = attached.len();
-        while index != 0 {
-            index -= 1;
-            let base = attached[index];
-            if module_list_contains(teardown, base) {
-                unload_order[unload_count] = base;
-                unload_count += 1;
-            }
-        }
-    }
-    for &base in teardown {
-        if !module_list_contains(&unload_order[..unload_count], base) {
-            if unload_count == MODULE_TABLE_CAP {
-                return 0xC000_0017;
-            }
-            unload_order[unload_count] = base;
-            unload_count += 1;
-        }
-    }
-
-    for &base in &unload_order[..unload_count] {
+    for &base in unload_order {
         let status = unsafe { detach_module_for_unload(table, base) };
         if status != 0 {
             return status;
         }
     }
-    for &base in &unload_order[..unload_count] {
+    for &base in unload_order {
         let entry = unsafe { ldr_entry_for_base(base) };
         if entry != 0 {
             unsafe {
@@ -4443,8 +4093,8 @@ unsafe fn teardown_unreferenced_modules(teardown: &[u64]) -> u32 {
         let status = unsafe { nt_unmap_view_of_section(base) };
         {
             let table = unsafe { &*table };
-            if let Some(index) = table.index_by_base(base).filter(|&i| table.mods[i].redirected) {
-                name_redirection::report_redirected_unload(table.mods[index].path(), base, status);
+            if let Some(module) = table.module(base).filter(|module| module.redirected) {
+                name_redirection::report_redirected_unload(module.path(), base, status);
             }
         }
         if (status as i32) < 0 {
@@ -4461,10 +4111,10 @@ unsafe fn teardown_unreferenced_modules(teardown: &[u64]) -> u32 {
 #[cfg(target_arch = "x86_64")]
 unsafe fn detach_module_for_unload(table: *mut ModuleTable, base: u64) -> u32 {
     const DLL_PROCESS_DETACH: u32 = 0;
-    let Some(index) = (unsafe { (*table).index_by_base(base) }) else {
-        return 0xC000_0135;
-    };
-    if unsafe { (*table).mods[index].attached } {
+    if unsafe { (*table).module(base) }.is_none() {
+        return 0xC000_0135; // STATUS_DLL_NOT_FOUND
+    }
+    if unsafe { (*table).is_attached(base) } {
         if unsafe { !is_ntdll_base(&*table, base) && entry_point_rva(base) != 0 } {
             let mut activation_frame = [0u64; 7];
             let Ok(_activation_context) =
@@ -4481,12 +4131,9 @@ unsafe fn detach_module_for_unload(table: *mut ModuleTable, base: u64) -> u32 {
         unsafe { (*table).attach_order.remove(base) };
     }
     unsafe {
-        (*table).mods[index].attached = false;
-        (*table).mods[index].attaching = false;
-        (*table).mods[index].imports_ready = false;
-        (*table).mods[index].imports_in_progress = false;
-        (*table).mods[index].imports_failed = true;
-        (*table).mods[index].attach_failed = false;
+        (*table).set_attached(base, false);
+        (*table).set_imports_failed(base);
+        (*table).set_attach_failed(base, false);
         set_ldr_process_attached(base, false);
     }
     0
@@ -4504,7 +4151,7 @@ impl nt_ntdll::loader::reference_graph::ReferenceGraph for NativeReferenceGraph 
         if imports_rva == 0 {
             return Ok(None);
         }
-        if ordinal >= MODULE_TABLE_CAP {
+        if ordinal > usize::from(u16::MAX) {
             return Err(0xc000_007b);
         }
         let descriptor = base + imports_rva as u64 + ordinal as u64 * 20;
@@ -4517,25 +4164,6 @@ impl nt_ntdll::loader::reference_graph::ReferenceGraph for NativeReferenceGraph 
             import_dependency_base(&*self.table, base, ordinal, name_rva)
         }))
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn collect_reference_releases(
-    table: *const ModuleTable,
-    base: u64,
-    ledger: &mut nt_ntdll::loader::lifecycle::ReferenceReleaseLedger<MODULE_TABLE_CAP>,
-    visited: &mut [u64; MODULE_TABLE_CAP],
-    visited_count: &mut usize,
-) -> u32 {
-    nt_ntdll::loader::reference_graph::collect_reference_releases(
-        &mut NativeReferenceGraph { table },
-        base,
-        ledger,
-        visited,
-        visited_count,
-    )
-    .err()
-    .unwrap_or(0)
 }
 
 /// `LdrGetDllHandle` in-process driver — return the base of an already-loaded module (does NOT load).
@@ -4588,7 +4216,8 @@ pub unsafe fn ldr_get_dll_full_name(module: *mut c_void, name: *mut c_void) -> u
         module as u64
     };
     let state = unsafe { &*core::ptr::addr_of!(LDR_STATE) };
-    let entry = state.entry_vas[..state.count.min(LDR_MAX_ENTRIES)]
+    let entry = state
+        .entry_vas
         .iter()
         .copied()
         .find(|&entry| unsafe { core::ptr::read_unaligned((entry + 0x30) as *const u64) } == base);
@@ -4708,10 +4337,9 @@ pub unsafe fn ldr_get_procedure_address(
 unsafe fn report_procedure_miss(base: u64, name: *const c_void, ordinal: u32, status: u32) {
     let table = unsafe { &*core::ptr::addr_of!(MODULE_TABLE) };
     let mut stem = [0u8; 64];
-    let module = match table.index_by_base(base) {
-        Some(index) => {
-            let path = table.mods[index].path();
-            let length = nt_ntdll::loader::failure_trace::module_stem(path, &mut stem);
+    let module = match table.module(base) {
+        Some(module) => {
+            let length = nt_ntdll::loader::failure_trace::module_stem(module.path(), &mut stem);
             &stem[..length]
         }
         None if base == unsafe { EXE_BASE } => &b"<image>"[..],
@@ -5979,6 +5607,8 @@ pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
         SEH_SELFTEST_DONE = false;
         LDR_STATE = LdrState::new();
 
+        crate::exports::reset_tables_for_new_process();
+        crate::etw_classic_exports::reset_for_new_process();
         timer_waits::reset_for_new_process();
         WORK_POOL.reset(WorkPool::new());
     }

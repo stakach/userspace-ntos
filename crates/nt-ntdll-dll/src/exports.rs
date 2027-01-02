@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use crate::locale_name_exports::{terminated_units, NativeLocales};
 use crate::process_lock::ProcessLock;
+use nt_ntdll::loader::data_files::{DataFile, DataFiles};
 use nt_ntdll::rtl::locale_name::Locales;
 use nt_ntdll::rtl;
 use nt_ntdll_layout::{ListEntry, Peb, RtlRelativeNameU, RtlpCurDirRef, Teb, UnicodeString};
@@ -98,8 +99,7 @@ static RTL_EXIT_POOL_THREAD: AtomicU64 = AtomicU64::new(0);
 static LDR_LOADER_LOCK_ACQUISITION_COUNT: AtomicU32 = AtomicU32::new(0);
 static LDR_TOP_LEVEL_CALLOUT_TEB: AtomicU64 = AtomicU64::new(0);
 static ETW_ACTIVITY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-const ETW_PROVIDER_CAP: usize = 64;
-static ETW_PROVIDERS: ProcessLock<nt_ntdll::etw::ProviderRegistry<ETW_PROVIDER_CAP>> =
+static ETW_PROVIDERS: ProcessLock<nt_ntdll::etw::ProviderRegistry> =
     ProcessLock::new(nt_ntdll::etw::ProviderRegistry::new());
 
 #[cfg(target_arch = "x86_64")]
@@ -8256,6 +8256,16 @@ pub(crate) unsafe fn acquire_loader_lock() -> Result<LoaderLockGuard, NtStatus> 
     }
 }
 
+/// The loader lock, unless another thread has it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn try_acquire_loader_lock() -> Option<LoaderLockGuard> {
+    use nt_ntdll::loader::lock::{DISPOSITION_LOCK_ACQUIRED, LOCK_FLAG_TRY_ONLY};
+    let (mut state, mut cookie) = (0, 0);
+    // SAFETY: both results are local.
+    let status = unsafe { ldr_lock_loader_lock(LOCK_FLAG_TRY_ONLY, &mut state, &mut cookie) };
+    (nt_success(status) && state == DISPOSITION_LOCK_ACQUIRED).then(|| LoaderLockGuard(cookie))
+}
+
 pub(crate) struct LoaderCalloutGuard(u64);
 
 impl Drop for LoaderCalloutGuard {
@@ -8612,44 +8622,24 @@ pub unsafe extern "system" fn ldr_add_load_as_data_table(
         return STATUS_NO_MEMORY;
     }
 
-    if let Some(record) = find_load_as_data_table_record(dll_handle) {
-        let old = record.file_name.swap(copied_name, Ordering::AcqRel);
-        if old != 0 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                crate::process_heap_free(old as *mut u8);
-            }
-        }
-        record.file_size.store(file_size, Ordering::Release);
-        record
-            .file_handle
-            .store(file_handle as usize, Ordering::Release);
-        return STATUS_SUCCESS;
-    }
-
-    for record in &LDR_LOAD_AS_DATA_TABLE {
-        if record
-            .live
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            record.module.store(module, Ordering::Release);
-            record.file_name.store(copied_name, Ordering::Release);
-            record.file_size.store(file_size, Ordering::Release);
-            record
-                .file_handle
-                .store(file_handle as usize, Ordering::Release);
-            return STATUS_SUCCESS;
-        }
-    }
-
-    if copied_name != 0 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            crate::process_heap_free(copied_name as *mut u8);
-        }
-    }
-    STATUS_NO_MEMORY
+    let file = DataFile {
+        base: module,
+        name: copied_name,
+        size: file_size,
+        handle: file_handle as usize,
+    };
+    let recorded = crate::process_lock::with_room(
+        &DATA_FILES,
+        DataFiles::table,
+        STATUS_NO_MEMORY,
+        |files| files.add(file).map_err(nt_slot_table::Refusal::Full),
+    );
+    let (unused_name, status) = match recorded {
+        Ok(replaced) => (replaced.map_or(0, |file| file.name), STATUS_SUCCESS),
+        Err(status) => (copied_name, status),
+    };
+    unsafe { free_wide_name(unused_name) };
+    status
 }
 
 /// `LdrRemoveLoadAsDataTable(PVOID DllHandle, PVOID *BaseModule, PSIZE_T Size, ULONG Flags)`.
@@ -8663,28 +8653,17 @@ pub unsafe extern "system" fn ldr_remove_load_as_data_table(
     size: *mut usize,
     _flags: u32,
 ) -> NtStatus {
-    let Some(record) = find_load_as_data_table_record(dll_handle) else {
+    let base = ldr_untag_resource_module(dll_handle) as usize;
+    let Some(file) = DATA_FILES.lock().remove(base) else {
         return STATUS_NOT_FOUND;
     };
-    let module = record.module.load(Ordering::Acquire) as *mut c_void;
-    let file_size = record.file_size.load(Ordering::Acquire);
     if !base_module.is_null() {
-        unsafe { *base_module = module };
+        unsafe { *base_module = file.base as *mut c_void };
     }
     if !size.is_null() {
-        unsafe { *size = file_size };
+        unsafe { *size = file.size };
     }
-    let old_name = record.file_name.swap(0, Ordering::AcqRel);
-    record.file_handle.store(0, Ordering::Release);
-    record.file_size.store(0, Ordering::Release);
-    record.module.store(0, Ordering::Release);
-    record.live.store(0, Ordering::Release);
-    if old_name != 0 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            crate::process_heap_free(old_name as *mut u8);
-        }
-    }
+    unsafe { free_wide_name(file.name) };
     STATUS_SUCCESS
 }
 
@@ -8700,12 +8679,9 @@ pub unsafe extern "system" fn ldr_get_file_name_from_load_as_data_table(
     if file_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if let Some(record) = find_load_as_data_table_record(dll_handle) {
-        let name = record.file_name.load(Ordering::Acquire) as *mut u16;
-        if !name.is_null() {
-            unsafe { *file_name = name };
-            return STATUS_SUCCESS;
-        }
+    if let Some(file) = find_data_file(dll_handle).filter(|file| file.name != 0) {
+        unsafe { *file_name = file.name as *mut u16 };
+        return STATUS_SUCCESS;
     }
     let name = unsafe { ldr_entry_full_name_buffer(dll_handle) };
     if name.is_null() {
@@ -9112,7 +9088,6 @@ const STATUS_RESOURCE_DATA_NOT_FOUND: NtStatus = 0xC000_0089;
 const STATUS_RESOURCE_LANG_NOT_FOUND: NtStatus = 0xC000_00A2;
 /// `STATUS_MUI_FILE_NOT_FOUND`.
 const STATUS_MUI_FILE_NOT_FOUND: NtStatus = 0xC00B_0001;
-const LDR_LOAD_AS_DATA_TABLE_SLOTS: usize = 16;
 const LDR_FAILURE_DATA_WCHARS: usize = 32;
 
 #[repr(C)]
@@ -9128,24 +9103,17 @@ static mut LDR_FAILURE_DATA: LdrFailureData = LdrFailureData {
     additional_info: [0; LDR_FAILURE_DATA_WCHARS],
 };
 
-struct LdrLoadAsDataTableRecord {
-    live: AtomicUsize,
-    module: AtomicUsize,
-    file_name: AtomicUsize,
-    file_size: AtomicUsize,
-    file_handle: AtomicUsize,
-}
+static DATA_FILES: ProcessLock<DataFiles> = ProcessLock::new(DataFiles::new());
 
-static LDR_LOAD_AS_DATA_TABLE: [LdrLoadAsDataTableRecord; LDR_LOAD_AS_DATA_TABLE_SLOTS] = [const {
-    LdrLoadAsDataTableRecord {
-        live: AtomicUsize::new(0),
-        module: AtomicUsize::new(0),
-        file_name: AtomicUsize::new(0),
-        file_size: AtomicUsize::new(0),
-        file_handle: AtomicUsize::new(0),
+/// # Safety
+/// The process has one thread, and nothing of ntdll has run in it yet.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn reset_tables_for_new_process() {
+    unsafe {
+        DATA_FILES.reset(DataFiles::new());
+        ETW_PROVIDERS.reset(nt_ntdll::etw::ProviderRegistry::new());
     }
-};
-    LDR_LOAD_AS_DATA_TABLE_SLOTS];
+}
 
 #[inline]
 fn ldr_untag_resource_module(module: *mut c_void) -> *mut c_void {
@@ -9207,16 +9175,20 @@ unsafe fn copy_wide_name_to_heap(name: *const u16) -> *mut u16 {
     }
 }
 
-fn find_load_as_data_table_record(
-    module: *mut c_void,
-) -> Option<&'static LdrLoadAsDataTableRecord> {
-    let module = ldr_untag_resource_module(module) as usize;
-    if module == 0 {
-        return None;
+/// Free a name that [`copy_wide_name_to_heap`] made, or nothing.
+unsafe fn free_wide_name(name: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if name != 0 {
+        unsafe { crate::process_heap_free(name as *mut u8) };
     }
-    LDR_LOAD_AS_DATA_TABLE.iter().find(|record| {
-        record.live.load(Ordering::Acquire) != 0 && record.module.load(Ordering::Acquire) == module
-    })
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = name;
+}
+
+fn find_data_file(module: *mut c_void) -> Option<DataFile> {
+    DATA_FILES
+        .lock()
+        .find(ldr_untag_resource_module(module) as usize)
 }
 
 unsafe fn ldr_entry_full_name_buffer(module: *mut c_void) -> *mut u16 {
@@ -9967,8 +9939,8 @@ pub unsafe extern "system" fn ldrp_res_get_mapping_size(
     }
     let mut mapping_size = 0usize;
     if get_file_size_from_load_as_data_table != 0 {
-        if let Some(record) = find_load_as_data_table_record(base_address) {
-            mapping_size = record.file_size.load(Ordering::Acquire);
+        if let Some(file) = find_data_file(base_address) {
+            mapping_size = file.size;
         }
     }
     if mapping_size == 0 {
@@ -29855,7 +29827,20 @@ pub(crate) fn etw_register_provider(
     callback: usize,
     context: usize,
 ) -> Result<u64, u32> {
-    ETW_PROVIDERS.lock().register(provider, callback, context)
+    let provider = nt_ntdll::etw::Provider { guid: provider, callback, context };
+    etw_register_in(&ETW_PROVIDERS, provider)
+}
+
+pub(crate) fn etw_register_in(
+    registry: &ProcessLock<nt_ntdll::etw::ProviderRegistry>,
+    provider: nt_ntdll::etw::Provider,
+) -> Result<u64, u32> {
+    crate::process_lock::with_room(
+        registry,
+        nt_ntdll::etw::ProviderRegistry::table,
+        nt_ntdll::etw::ERROR_NOT_ENOUGH_MEMORY,
+        |registry| registry.register(provider),
+    )
 }
 
 /// Remove a provider registration.

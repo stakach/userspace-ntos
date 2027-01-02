@@ -40,6 +40,7 @@ nt-ntdll-layout = { path = "../nt-ntdll-layout" }
 nt-pe-loader = { path = "../nt-pe-loader" }
 nt-rtl-work-item = { path = "../nt-rtl-work-item" }
 nt-rtl-timer-wait = { path = "../nt-rtl-timer-wait" }
+nt-slot-table = { path = "../nt-slot-table" }
 nt-security = { path = "../nt-security" }
 nt-thread-start = { path = "../nt-thread-start" }
 nt-wow64 = { path = "../nt-wow64" }
