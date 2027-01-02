@@ -1,4 +1,7 @@
+import gzip
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -6,7 +9,7 @@ from unittest import mock
 from scripts.ci_kvm_interaction import DEFAULT_SCRIPT, load_script
 from scripts.ci_kvm_visual_proof import (PROGRAM_GROUPS, contains_closed_programs,
                                          contains_new_notepad, contains_process_list,
-                                         contains_run_dialog, prove_closed_programs,
+                                         contains_run_dialog, prove_closed_programs, prove_new_notepad,
                                          prove_process_list, VisualProof)
 
 SCRIPT = DEFAULT_SCRIPT.with_name("kvm_programs_interaction_steps.json")
@@ -83,6 +86,27 @@ class ProgramsTests(unittest.TestCase):
             self.assertTrue(contains_new_notepad(status), status)
         for part in ("File\n\nEdit Format View Help\n", "Line 1, column 1\n", "Windows (CR+LF) UTF-8\n"):
             self.assertFalse(contains_new_notepad(part), part)
+
+    def test_the_caption_is_found_when_text_recognition_loses_half_of_it(self):
+        # First boot of run 53254571842: the window was there and only "Notepad" was read.
+        data = gzip.decompress((Path(__file__).parent / "fixtures" / "notepad_title_53254571842"
+                                / "title.ppm.gz").read_bytes())
+        row = 160 * 3
+        half = bytearray(data)
+        for line in range(28):
+            start = len(data) - row * (28 - line)
+            half[start:start + row // 2] = bytes(row // 2)
+        reading = mock.Mock(returncode=0, stdout=b"Task Manager\n\nNotepad\n", stderr=b"")
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+                "scripts.ci_kvm_visual_proof.subprocess.run", return_value=reading):
+            image = Path(directory) / "title.ppm"
+            image.write_bytes(data)
+            proof = prove_new_notepad(image)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.error, "")
+            image.write_bytes(half)
+            self.assertFalse(prove_new_notepad(image).passed)
+            self.assertTrue(prove_new_notepad(Path(directory) / "missing.ppm").fatal)
 
     def test_a_process_has_an_id_and_memory(self):
         table = "Image Name    PID Session\nexplorer.exe   412 Console   0   9,120 K\n"
