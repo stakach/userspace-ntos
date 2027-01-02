@@ -19,7 +19,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::mem::{align_of, size_of};
 use core::ptr::{copy_nonoverlapping, null_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use nt_hosted_runtime::{release_hosted_pool_lock, try_acquire_hosted_pool_lock, HostedPoolLockHolder};
 
 use crate::executor::TransientLane;
 
@@ -92,10 +94,13 @@ const ALLOC_LOCK: usize = HEAP_BASE + 120; // shared across lanes mapping the sa
 const COMMITTED_BYTES: usize = HEAP_BASE + 128;
 const DCERPC_TRACE_STATE: usize = HEAP_BASE + 136; // component-local tracing state pointer
 const DRIVER_OBJECT_EXTENSIONS_STATE: usize = HEAP_BASE + 144; // component-local append-only extension head
-const ALLOC_UNLOCKED: usize = 0;
-const ALLOC_HELD: usize = 1;
-const ALLOC_POISONED: usize = 2;
-const QUICK_META: usize = HEAP_BASE + 152; // exact-size small-block cache heads and counts
+/// Neither free nor the tag of a holder.
+const ALLOC_POISONED: u64 = 2;
+// A component whose lanes root can stop keeps its heap lock where root reads it: the address of
+// that word and of the function that lets the holder run. Zero: the lock is `ALLOC_LOCK`.
+const SHARED_LOCK: usize = HEAP_BASE + 152;
+const SHARED_LOCK_WAIT: usize = HEAP_BASE + 160;
+const QUICK_META: usize = HEAP_BASE + 168; // exact-size small-block cache heads and counts
 const DATA: usize = QUICK_META + QUICK_WORDS * size_of::<usize>(); // allocations start here
 const _: () = assert!(COMPONENT_HEAP_LIMIT_BYTES + size_of::<usize>() <= OOM_REPORTED);
 const _: () = assert!(OOM_SCOPE_LEN + size_of::<usize>() <= LARGE_REPORTED);
@@ -139,35 +144,62 @@ pub(crate) fn driver_object_extensions_anchor() -> &'static AtomicUsize {
 
 struct Bump;
 
-struct HeapLockGuard;
+fn heap_lock() -> &'static AtomicU64 {
+    let shared = unsafe { read_word(SHARED_LOCK) };
+    unsafe { &*(if shared == 0 { ALLOC_LOCK } else { shared } as *const AtomicU64) }
+}
+
+/// Keep this component's heap lock in `word`, which root can read, and call `wait` with the stack
+/// pointer of the holder while another lane has it.
+///
+/// Root must not stop a lane that holds the lock: a newer lane would wait for it for ever (#1573).
+///
+/// # Safety
+/// The component has one lane yet, and `wait` must not allocate.
+pub(crate) unsafe fn share_heap_lock(word: &'static AtomicU64, wait: fn(u64)) {
+    unsafe {
+        write_word(SHARED_LOCK_WAIT, wait as usize);
+        write_word(SHARED_LOCK, word as *const AtomicU64 as usize);
+    }
+}
+
+fn wait_for_heap_holder(holder: HostedPoolLockHolder) {
+    let wait = unsafe { read_word(SHARED_LOCK_WAIT) };
+    match holder {
+        HostedPoolLockHolder::Component { stack_pointer } if wait != 0 => {
+            let wait = unsafe { core::mem::transmute::<usize, fn(u64)>(wait) };
+            wait(stack_pointer);
+        }
+        _ => core::hint::spin_loop(),
+    }
+}
+
+/// The holder is named by its stack pointer.
+struct HeapLockGuard(HostedPoolLockHolder);
 
 impl HeapLockGuard {
     fn acquire() -> Self {
-        let lock = unsafe { &*(ALLOC_LOCK as *const AtomicUsize) };
-        loop {
-            match lock.compare_exchange_weak(
-                ALLOC_UNLOCKED,
-                ALLOC_HELD,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Self,
-                Err(ALLOC_POISONED) => crate::park(),
-                Err(_) => core::hint::spin_loop(),
-            }
+        let stack_pointer: u64;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) stack_pointer,
+                options(nostack, nomem, preserves_flags));
         }
+        let holder = HostedPoolLockHolder::Component { stack_pointer };
+        let lock = heap_lock();
+        while let Err(current) = try_acquire_hosted_pool_lock(lock, holder) {
+            if current == HostedPoolLockHolder::Unknown(ALLOC_POISONED) {
+                crate::park();
+            }
+            wait_for_heap_holder(current);
+        }
+        Self(holder)
     }
 }
 
 impl Drop for HeapLockGuard {
     fn drop(&mut self) {
-        let lock = unsafe { &*(ALLOC_LOCK as *const AtomicUsize) };
-        let _ = lock.compare_exchange(
-            ALLOC_HELD,
-            ALLOC_UNLOCKED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+        // A poisoned lock stays poisoned.
+        let _ = release_hosted_pool_lock(heap_lock(), self.0);
     }
 }
 
@@ -789,7 +821,7 @@ fn allocator_corruption(
         debug_bytes(unsafe { core::slice::from_raw_parts(scope_ptr as *const u8, scope_len) });
     }
     crate::debug_put_char(b'\n');
-    unsafe { &*(ALLOC_LOCK as *const AtomicUsize) }.store(ALLOC_POISONED, Ordering::Release);
+    heap_lock().store(ALLOC_POISONED, Ordering::Release);
     panic!("allocator free-list corruption");
 }
 

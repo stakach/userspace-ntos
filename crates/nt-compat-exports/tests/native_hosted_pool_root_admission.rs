@@ -96,7 +96,7 @@ fn executive_functions() -> Functions {
 fn root_never_yield_spins_on_a_component_pool_lock() {
     let functions = executive_functions();
     let admission = functions.0.iter()
-        .find(|(file, name, _)| file == "hosted_pool_lock.rs" && name == "hosted_instance_pool_lock")
+        .find(|(file, name, _)| file == "hosted_pool_lock.rs" && name == "hosted_instance_lock")
         .map(|(_, _, effects)| effects)
         .expect("root hosted pool admission");
     assert_eq!(admission.loops, 0, "root pool admission must attempt once");

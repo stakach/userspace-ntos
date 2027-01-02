@@ -39834,6 +39834,7 @@ pub unsafe extern "C" fn fsd_component_entry(heap_frames: u64) -> ! {
     if !unsafe { allocator::initialize_mapped_heap(heap_frames) } {
         park();
     }
+    hosted_pool_lock::share_heap_lock();
     hosted_file_objects::initialize();
     if !hosted_exception_images::validate_component_mapping() {
         print_str(b"[driver-exception-image] component validation failed\n");

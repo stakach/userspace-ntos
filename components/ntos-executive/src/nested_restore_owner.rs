@@ -537,6 +537,15 @@ pub(crate) unsafe fn has_row_for_pi(pi: u32) -> bool {
     })
 }
 
+/// Whether a row brings back a call of thread `tid`. A stopped row does not.
+pub(crate) unsafe fn has_client_call(tid: u64) -> bool {
+    (&*core::ptr::addr_of!(ROWS)).iter().flatten().any(|row| {
+        row.frame.key().owner().hosted_client().is_some_and(|client| client.client_tid == tid)
+            && row.frame.phase() != NestedRestorePhase::Quarantined
+            && row.callback_failure.is_none()
+    })
+}
+
 /// The prepared park has only pre-effect validation and infallible pool/slot stores. Keep the
 /// frame borrowed through that memory-only transition so no successful park can leave its row
 /// undiscoverable by the outer scheduler.
