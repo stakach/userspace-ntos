@@ -57,7 +57,7 @@ impl<'ast> Visit<'ast> for Constructors<'ast> {
                 .path
                 .segments
                 .iter()
-                .any(|segment| segment.ident == "VmRegionMap")
+                .any(|segment| segment.ident == "VmRegionMap" || segment.ident == "ProcessRegions")
                 && path
                     .path
                     .segments
@@ -97,7 +97,7 @@ fn native_process_vad_authority_covers_the_full_image_user_domain() {
 }
 
 #[test]
-fn all_native_process_vad_initialization_and_scratch_use_the_same_factory() {
+fn all_native_process_vad_initialization_uses_the_same_factory() {
     let file = syn::parse_file(MAIN).expect("actual executive source must parse");
     for name in [
         "reset_process_vm_region_maps",
@@ -113,22 +113,5 @@ fn all_native_process_vad_initialization_and_scratch_use_the_same_factory() {
             constructors.raw.is_empty(),
             "{name} must not reintroduce a private-only domain"
         );
-    }
-    for name in ["VM_MAP_BEFORE", "VM_MAP_AFTER"] {
-        let item = file
-            .items
-            .iter()
-            .find_map(|item| match item {
-                syn::Item::Static(item) if item.ident == name => Some(item),
-                _ => None,
-            })
-            .expect("actual native VAD scratch must exist");
-        let mut constructors = Constructors::default();
-        constructors.visit_expr(&item.expr);
-        assert_eq!(
-            constructors.factory_calls, 1,
-            "{name} must use the canonical factory"
-        );
-        assert!(constructors.raw.is_empty());
     }
 }

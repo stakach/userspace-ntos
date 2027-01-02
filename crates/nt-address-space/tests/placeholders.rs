@@ -16,13 +16,13 @@ const PRESERVE: u32 = MEM_RELEASE | 2;
 const BASE: u64 = 0x1_0000;
 const SIZE: u64 = 0x1_0000;
 
-type Map = VmRegionMap<16>;
+type Map = VmRegionMap;
 
 fn placeholder() -> Map {
     let mut map = Map::new(BASE, 0x100_0000);
     let plan = map.allocate(None, SIZE, MEM_RESERVE, PAGE_NOACCESS).unwrap();
     assert_eq!((plan.base, plan.size), (BASE, SIZE));
-    map.mark_placeholder(BASE);
+    map.mark_placeholder(BASE).unwrap();
     map
 }
 

@@ -1,3 +1,4 @@
+use nt_address_space::shared_list::LimitedMemory;
 use nt_address_space::image_view_placement::{
     plan_image_view_placement, ImageViewPlacementRequest,
 };
@@ -13,7 +14,7 @@ fn csrss_shared_section_mask_yields_below_2g_top_down_generic_view() {
     // anonymous SEC_RESERVE shared Section. It is a bit mask, not 2,147,483,647 bits.
     let exclusive_limit = nt_address_space::zero_bits::highest_address(0x7fff_ffff).unwrap() + 1;
     assert_eq!(exclusive_limit, 0x8000_0000);
-    let mut map = VmRegionMap::<4>::new(0x1_0000, 0x0000_0100_4000_0000);
+    let mut map = VmRegionMap::<LimitedMemory<4>>::new(0x1_0000, 0x0000_0100_4000_0000);
     let view = map
         .allocate_below(
             None,

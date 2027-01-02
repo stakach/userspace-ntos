@@ -150,9 +150,8 @@ impl ExecNtHandler {
                 placement_request, |_, _| true,
             )?;
         }
-        let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *before = *process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let before = &process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?.clone();
+        let after = &mut before.clone();
         let allocation_type = nt_address_space::MEM_RESERVE | nt_address_space::MEM_COMMIT
             | (request.allocation_type & nt_address_space::MEM_TOP_DOWN);
         let candidate = if base != 0 { base } else { preferred };
@@ -174,8 +173,7 @@ impl ExecNtHandler {
         let placement = nt_address_space::image_view_placement::plan_image_view_placement(
             placement_request, |candidate, extent| candidate == allocation.base && extent == allocation.size,
         )?;
-        let committed = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
-        *committed = *process_committed_mapping_table(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let mut committed = process_committed_mapping_snapshot(pi as u64).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let mut charge_bytes = 0u64;
         let mut run = None::<nt_address_space::VmCommittedRange>;
         for relative in (0..placement.size).step_by(0x1000) {
@@ -210,8 +208,8 @@ impl ExecNtHandler {
         let observation = capture_image_view_transition(self, descriptor);
         self.native_image_views.push(NativeImageViewOwner { descriptor });
         self.image_sections.begin_mapped_view_mapping(view, process).map_err(image_section_create::map_image_error)?;
-        *process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = *after;
-        *process_committed_mapping_table_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = *committed;
+        *process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = after.clone();
+        *process_committed_mapping_table_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = committed;
         self.commit_process_commit_charge(charge);
         self.image_sections.publish_mapped_view(view).map_err(image_section_create::map_image_error)?;
         emit_image_view_transition(observation, ImageViewTransitionKind::Mapped, self.native_image_views.len());
@@ -246,15 +244,13 @@ impl ExecNtHandler {
             return Err(nt_address_space::STATUS_INVALID_PAGE_PROTECTION);
         }
         hosted_thread_memory_access(pi as u64, descriptor.base, descriptor.size)?;
-        let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
-        *after = *process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let mut after = process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?.clone();
         let removal = after.unmap_mapped(descriptor.base)?;
         if removal.base != descriptor.base || removal.size != descriptor.size { return Err(nt_process::STATUS_INVALID_HANDLE); }
-        let committed = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
-        *committed = *process_committed_mapping_table(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let mut committed = process_committed_mapping_snapshot(pi as u64).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let charge = process_committed_allocation_commit_bytes(pi as u64, descriptor.base)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        committed.unregister_allocation_base(descriptor.base);
+        committed.unregister_allocation_base(descriptor.base)?;
         self.ensure_process_commit_owner(descriptor.process.pid, pi)?;
         let observation = capture_image_view_transition(self, descriptor);
         let receipt = self.image_sections.begin_mapped_view_retirement(descriptor.view, descriptor.process)
@@ -264,8 +260,8 @@ impl ExecNtHandler {
         vm_unmap_shared_image_mapping_range(pi, descriptor.process, descriptor.base,
             descriptor.base + descriptor.size, self)?;
         self.image_sections.acknowledge_mapped_view_retirement(receipt).map_err(image_section_create::map_image_error)?;
-        *process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = *after;
-        *process_committed_mapping_table_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = *committed;
+        *process_vm_region_map_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = after;
+        *process_committed_mapping_table_mut(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)? = committed;
         self.release_process_commit(descriptor.process.pid, charge);
         self.native_image_views.swap_remove(index);
         emit_image_view_transition(observation, ImageViewTransitionKind::Unmapped, self.native_image_views.len());

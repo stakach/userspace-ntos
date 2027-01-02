@@ -120,6 +120,8 @@ IMPORT NTSTATUS LdrLoadDll(const uint16_t *, uint32_t *, UNICODE_STRING *, void 
 IMPORT NTSTATUS LdrUnloadDll(void *);
 IMPORT NTSTATUS LdrGetDllHandle(const uint16_t *, uint32_t *, UNICODE_STRING *, void **);
 IMPORT NTSTATUS LdrGetProcedureAddress(void *, const ANSI_STRING *, uint32_t, void **);
+IMPORT NTSTATUS LdrRegisterDllNotification(uint32_t, void *, void *, void **);
+IMPORT NTSTATUS LdrUnregisterDllNotification(void *);
 IMPORT void *RtlFindExportedRoutineByName(void *, const char *);
 IMPORT NTSTATUS RtlNormalizeString(uint32_t, const uint16_t *, int32_t, uint16_t *, int32_t *);
 IMPORT NTSTATUS RtlIsNormalizedString(uint32_t, const uint16_t *, int32_t, unsigned char *);
@@ -228,6 +230,7 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define NON_DIRECTORY 0x40u
 #define SYNC_NONALERT 0x20u
 #define DELETE_ON_CLOSE 0x1000u
+#define PAGE_R 2u
 #define PAGE_RW 4u
 #define PAGE_NOACCESS 1u
 #define PAGE_GUARD 0x100u
@@ -3250,9 +3253,95 @@ static void module_name_case(void)
     eq("module-files", "removed", removed, 6);
     ++completed;
 }
+/* An image section tells a DOS or 16-bit program, a broken image and any other file apart. */
+static void image_kind_case(void)
+{
+    static const struct { const char *name; uint16_t size, at; uint32_t magic, more; uint32_t expected; } kinds[] = {
+        {"kind-empty", 0, 0, 0, 0, 0xc0000020u},
+        {"kind-text", 0x200, 0, 0, 0, 0xc000012fu},
+        {"kind-short", 0x3f, 0x40, 0, 0, 0xc000012fu},
+        {"kind-dos", 0x200, 0x40, 0, 0, 0xc0000130u},
+        {"kind-outside", 0x200, 0x7000, 0, 0, 0xc0000130u},
+        {"kind-os2", 0x200, 0x40, 0x454e, 1, 0xc000011bu},
+        {"kind-win16", 0x200, 0x40, 0x454e, 2, 0xc0000131u},
+        {"kind-machine", 0x200, 0x40, 0x4550, 0, 0xc000007bu},
+    };
+    static unsigned char bytes[0x200];
+    unsigned made = 0, removed = 0, count = sizeof(kinds) / sizeof(*kinds);
+    for (unsigned i = 0; i < count; ++i) {
+        HANDLE file = 0, section = 0; IO_STATUS_BLOCK iosb; int64_t start = 0;
+        fill(bytes, sizeof(bytes), 0);
+        if (kinds[i].at) { bytes[0] = 'M'; bytes[1] = 'Z'; }
+        bytes[0x3c] = (unsigned char)kinds[i].at; bytes[0x3d] = (unsigned char)(kinds[i].at >> 8);
+        bytes[0x40] = (unsigned char)kinds[i].magic; bytes[0x41] = (unsigned char)(kinds[i].magic >> 8);
+        bytes[0x76] = (unsigned char)kinds[i].more;
+        made += !module_open(u"\\ntos-kind.bin", &file, 0x23, 5, NON_DIRECTORY)
+            && (!kinds[i].size || !NtWriteFile(file, 0, 0, 0, &iosb, bytes, kinds[i].size, &start, 0));
+        status(kinds[i].name, image_section(&section, file), (NTSTATUS)kinds[i].expected);
+        (void)NtClose(file);
+        removed += !module_open(u"\\ntos-kind.bin", &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+    }
+    eq("kind-files", "made", made, count);
+    eq("kind-files", "removed", removed, count);
+    HANDLE directory = 0, section = 0;
+    status("kind-directory-open", module_open(u"\\System32", &directory, 0x21, 1, DIRECTORY), SUCCESS);
+    status("kind-directory", image_section(&section, directory), (NTSTATUS)0xc0000020u);
+    (void)NtClose(directory);
+    ++completed;
+}
+
+/* A process has as many allocations and page protections as its memory allows (#1581). */
+#define REGIONS 2000
+static void *region[REGIONS];
+
+static void region_count_case(void) {
+    uint64_t count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        size_t size = 0x1000;
+        region[i] = 0;
+        if (NtAllocateVirtualMemory(CURRENT_PROCESS, &region[i], 0, &size, 0x3000, PAGE_RW) != SUCCESS) break;
+        *(volatile uint32_t *)region[i] = i + 1;
+        ++count;
+    }
+    eq("many-regions", "made", count, REGIONS);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) count += *(volatile uint32_t *)region[i] == i + 1;
+    eq("many-regions", "kept", count, REGIONS);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        size_t size = 0;
+        count += NtFreeVirtualMemory(CURRENT_PROCESS, &region[i], &size, 0x8000) == SUCCESS;
+    }
+    eq("many-regions", "freed", count, REGIONS);
+
+    void *pages = 0;
+    size_t bytes = REGIONS * 0x1000;
+    status("many-protections", NtAllocateVirtualMemory(CURRENT_PROCESS, &pages, 0, &bytes, 0x3000, PAGE_RW), SUCCESS);
+    /* Every second page is read-only, then every page is made so and says what it was. */
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; i += 2) {
+        void *page = (char *)pages + i * 0x1000;
+        size_t size = 0x1000;
+        uint32_t old = 0;
+        count += NtProtectVirtualMemory(CURRENT_PROCESS, &page, &size, PAGE_R, &old) == SUCCESS && old == PAGE_RW;
+    }
+    eq("many-protections", "set", count, REGIONS / 2);
+    count = 0;
+    for (uint32_t i = 0; i < REGIONS; ++i) {
+        void *page = (char *)pages + i * 0x1000;
+        size_t size = 0x1000;
+        uint32_t old = 0;
+        count += NtProtectVirtualMemory(CURRENT_PROCESS, &page, &size, PAGE_R, &old) == SUCCESS
+            && old == (i % 2 == 0 ? PAGE_R : PAGE_RW);
+    }
+    eq("many-protections", "kept", count, REGIONS);
+    bytes = 0;
+    status("many-protections-free", NtFreeVirtualMemory(CURRENT_PROCESS, &pages, &bytes, 0x8000), SUCCESS);
+    ++completed;
+}
 
 /* A process loads any number of modules, and each leaves when it is freed. */
-enum { MODULES = 100 }; /* The address space has no room for 520 yet: #1581. */
+enum { MODULES = 520 };
 static UNICODE_STRING many_path(int slot, unsigned module)
 {
     static uint16_t name[] = u"\\ntos-many-000.dll";
@@ -3305,6 +3394,325 @@ static void module_count_case(void)
         if (!module_open(name, &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file)) ++removed;
     }
     eq("many-files", "removed", removed, MODULES);
+    ++completed;
+}
+
+/* A DLL with static TLS can be loaded at any time, and then every thread has its own copy of the
+   data. kbdbu.dll has none, so its copies here get a TLS directory and an entry point. */
+enum { TLS_DIRECTORY = 0x2d20, TLS_TEMPLATE = 0x2d50, TLS_INDEX = 0x2d60, TLS_LIBRARIES = 20 };
+static void store(unsigned char *at, uint64_t value, unsigned bytes)
+{
+    while (bytes--) { *at++ = (unsigned char)value; value >>= 8; }
+}
+/* Change the copy of kbdbu.dll in `module_library`: it imports the first function of `first` and, if
+   given, `second`. With `forward` its own first function is that one of another DLL. */
+static void change_library(const char *first, const char *second, const char *forward)
+{
+    const char *const names[] = {first, second, forward};
+    unsigned char *image = (unsigned char *)module_library, *pe = image + u32(image + 0x3c);
+    unsigned char *data = pe + 24 + (pe[20] | pe[21] << 8) + 40, *at = image + u32(data + 20) - u32(data + 12);
+    store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
+    for (int n = 0; n < 0xa0; ++n) at[0x2d20 + n] = 0;
+    store(at + 0x2d60, 1ull << 63 | 1, 8);
+    for (int n = 0; n < 3; ++n) {
+        for (int unit = 0; names[n] && names[n][unit]; ++unit) at[0x2d90 + n * 16 + unit] = (unsigned char)names[n][unit];
+        if (n == 2 || !names[n]) continue;
+        unsigned char *descriptor = at + 0x2d20 + n * 20;
+        store(descriptor, 0x2d60, 4); store(descriptor + 12, 0x2d90 + n * 16, 4); store(descriptor + 16, 0x2d70 + n * 16, 4);
+        store(at + 0x2d70 + n * 16, 1ull << 63 | 1, 8);
+    }
+    store(pe + 0x88 + 8, first ? 0x2d20 : 0, 4); store(pe + 0x8c + 8, first ? 60 : 0, 4);
+    /* An export inside the export directory is a forwarder. */
+    store(pe + 0x8c, 0x4e8, 4); store(at + 0x294a, forward ? 0x2db0 : 0x2cf0, 4);
+}
+static unsigned write_library(const uint16_t *name, uint32_t bytes)
+{
+    HANDLE file = 0; IO_STATUS_BLOCK written; int64_t start = 0;
+    if (module_open(name, &file, 2, 5, NON_DIRECTORY)) return 0;
+    unsigned made = !NtWriteFile(file, 0, 0, 0, &written, module_library, bytes, &start, 0);
+    (void)NtClose(file);
+    return made;
+}
+static unsigned remove_library(const uint16_t *name)
+{
+    HANDLE file = 0;
+    return !module_open(name, &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+}
+/* LdrLoadDll says why it can't load a DLL, also when another one imports it. */
+static NTSTATUS load_failure(UNICODE_STRING name)
+{
+    void *module = (void *)1; NTSTATUS result = LdrLoadDll(0, 0, &name, &module);
+    if (!result) LdrUnloadDll(module);
+    return result;
+}
+static void module_failure_case(void)
+{
+    static const uint16_t *const files[] = {
+        u"\\ntos-cut.dll", u"\\ntos-held.dll", u"\\ntos-wants-cut.dll", u"\\ntos-wants-none.dll"};
+    HANDLE file = 0, held = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0; unsigned made = 0, removed = 0;
+    status("load-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("load-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("load-source-close", NtClose(file), SUCCESS);
+    made += write_library(files[0], 0x200) + write_library(files[1], (uint32_t)iosb.Information);
+    change_library("ntos-cut.dll", 0, 0);
+    made += write_library(files[2], (uint32_t)iosb.Information);
+    change_library("ntos-none.dll", 0, 0);
+    made += write_library(files[3], (uint32_t)iosb.Information);
+    eq("load-files", "made", made, 4);
+    status("load-none", load_failure(joined(1, u"ntos-none", u"")), (NTSTATUS)0xc0000135u);
+    status("load-none-there", load_failure(module_path(1, u"\\ntos-none.dll")), (NTSTATUS)0xc0000135u);
+    status("load-cut", load_failure(module_path(1, files[0])), (NTSTATUS)0xc000007bu);
+    status("load-cut-found", load_failure(joined(1, u"ntos-cut", u"")), (NTSTATUS)0xc000007bu);
+    /* A DLL of another machine is refused only if it has code; lz32.dll has none. */
+    status("load-wrong-machine", load_failure(module_path(1, u"\\SysWOW64\\version.dll")), (NTSTATUS)0xc000007bu);
+    status("load-directory", load_failure(module_path(1, u"\\System32\\drivers.")), (NTSTATUS)0xc00000bau);
+    { UNICODE_STRING path = joined(0, u"\\SystemRoot", files[1]); OBJECT_ATTRIBUTES oa = attributes(0, &path);
+      IO_STATUS_BLOCK opened;
+      status("load-hold", NtCreateFile(&held, 1 | SYNC, &oa, &opened, 0, 0x80, 0, 1, NON_DIRECTORY | SYNC_NONALERT, 0, 0), SUCCESS); }
+    status("load-held", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000043u);
+    status("load-let-go", NtClose(held), SUCCESS);
+    status("load-free", load_failure(module_path(1, files[1])), SUCCESS);
+    status("load-import-cut", load_failure(module_path(1, files[2])), (NTSTATUS)0xc000007bu);
+    status("load-import-none", load_failure(module_path(1, files[3])), (NTSTATUS)0xc0000135u);
+    for (int i = 0; i < 4; ++i) removed += remove_library(files[i]);
+    eq("load-files", "removed", removed, 4);
+    ++completed;
+}
+/* The order of a load's calls: 1 loaded, 2 unloaded, 3 process attach, 4 process detach. */
+static uint32_t load_calls; static int load_refused;
+static int library_main(void *module, uint32_t reason, void *reserved)
+{
+    (void)module; (void)reserved;
+    if (reason < 2) load_calls = load_calls << 4 | (reason ? 3 : 4);
+    return !load_refused;
+}
+static void library_notification(uint32_t reason, const unsigned char *data, void *context)
+{
+    (void)context;
+    load_calls = load_calls << 4 | reason;
+    /* A DLL's entry point is the one in its loader entry. */
+    if (reason == 1) *(void **)(module_entry(*(void *const *)(data + 0x18)) + 0x38) = (void *)library_main;
+}
+/* A load that fails takes back all it did. */
+static void module_undo_case(void)
+{
+    static const uint16_t *const files[] = {
+        u"\\ntos-needed.dll", u"\\ntos-undone.dll", u"\\ntos-target.dll", u"\\ntos-forward.dll"};
+    HANDLE file = 0; IO_STATUS_BLOCK iosb = untouched(); int64_t start = 0; void *cookie = 0, *found = 0;
+    unsigned made, removed = 0, before = listed_modules();
+    status("undo-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("undo-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("undo-source-close", NtClose(file), SUCCESS);
+    uint32_t bytes = (uint32_t)iosb.Information;
+    made = write_library(files[0], bytes) + write_library(files[2], bytes);
+    change_library("ntos-needed.dll", "ntos-none.dll", 0);
+    made += write_library(files[1], bytes);
+    change_library(0, 0, "ntos-target.#1");
+    made += write_library(files[3], bytes);
+    eq("undo-files", "made", made, 4);
+
+    status("undo-import", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000135u);
+    eq("undo-import", "listed", listed_modules() - before, 0);
+    void *needed = module_load("undo-needed", module_path(1, files[0]));
+    status("undo-import-again", load_failure(module_path(1, files[1])), (NTSTATUS)0xc0000135u);
+    eq("undo-import-again", "listed", listed_modules() - before, 1);
+    status("undo-needed-unload", LdrUnloadDll(needed), SUCCESS);
+    (void)module_handle("undo-needed-gone", module_path(1, files[0]), (NTSTATUS)0xc0000135u);
+
+    status("undo-register", LdrRegisterDllNotification(0, (void *)library_notification, 0, &cookie), SUCCESS);
+    load_calls = 0; load_refused = 1;
+    status("undo-refused", load_failure(module_path(1, files[0])), (NTSTATUS)0xc0000142u);
+    eq("undo-refused", "calls", load_calls, 0x1342);
+    eq("undo-refused", "listed", listed_modules() - before, 0);
+
+    load_calls = 0; load_refused = 0;
+    void *forward = module_load("forward-load", module_path(1, files[3]));
+    status("forward-address", LdrGetProcedureAddress(forward, 0, 1, &found), SUCCESS);
+    eq("forward-address", "calls", load_calls, 0x1313);
+    void *target = module_handle("forward-target", module_path(1, files[2]), SUCCESS);
+    eq("forward-address", "offset", (uint64_t)((unsigned char *)found - (unsigned char *)target), 0x2cf0);
+    status("forward-unload", LdrUnloadDll(forward), SUCCESS);
+    status("forward-target-unload", LdrUnloadDll(target), SUCCESS);
+    status("undo-unregister", LdrUnregisterDllNotification(cookie), SUCCESS);
+    eq("undo-files", "listed", listed_modules() - before, 0);
+    for (int i = 0; i < 4; ++i) removed += remove_library(files[i]);
+    eq("undo-files", "removed", removed, 4);
+    ++completed;
+}
+
+static void make_tls_library(unsigned char *file)
+{
+    unsigned char *pe = file + u32(file + 0x3c), *sections = pe + 24 + (pe[20] | pe[21] << 8);
+    unsigned char *data = sections + 40, *relocations = sections + 120;
+    unsigned char *at = file + u32(data + 20) - u32(data + 12);
+    uint64_t base = *(uint64_t *)(pe + 0x30);
+    store(data + 8, 0xe00, 4); store(data + 36, 0xe0000060u, 4);
+    store(pe + 0x28, 0x2d10, 4); store(pe + 0x58, 0, 4);
+    store(at + 0x2d10, 0xc300000001b8ull, 6);
+    store(pe + 0x88 + 9 * 8, TLS_DIRECTORY, 4); store(pe + 0x8c + 9 * 8, 40, 4);
+    store(at + TLS_DIRECTORY, base + TLS_TEMPLATE, 8);
+    store(at + TLS_DIRECTORY + 8, base + TLS_INDEX, 8);
+    store(at + TLS_DIRECTORY + 16, base + TLS_INDEX, 8);
+    store(at + TLS_DIRECTORY + 24, 0, 8);
+    store(at + TLS_DIRECTORY + 32, 16, 4); store(at + TLS_DIRECTORY + 36, 0, 4);
+    store(at + TLS_TEMPLATE, 0x0123456789abcdefull, 8); store(at + TLS_TEMPLATE + 8, 77, 8);
+    store(at + TLS_INDEX, ~0u, 4);
+    unsigned char *added = file + u32(relocations + 20) + u32(relocations + 8);
+    store(added, 0x2000, 4); store(added + 4, 16, 4);
+    store(added + 8, 0xad30ad28ad20ull, 8);
+    store(relocations + 8, u32(relocations + 8) + 16, 4);
+    store(pe + 0x8c + 5 * 8, u32(pe + 0x8c + 5 * 8) + 16, 4);
+}
+static void *tls_modules[TLS_LIBRARIES];
+/* The block of the current thread for a module. */
+static uint64_t *tls_block(unsigned module)
+{
+    uint64_t **vector; __asm__ volatile("movq %%gs:0x58, %0" : "=r"(vector));
+    return vector ? vector[u32((unsigned char *)tls_modules[module] + TLS_INDEX)] : 0;
+}
+static uint64_t tls_is_new(unsigned module)
+{
+    const uint64_t *block = tls_block(module);
+    return block && block[0] == 0x0123456789abcdefull && block[1] == 77 && !block[2] && !block[3];
+}
+static uint64_t tls_new_in(unsigned first, unsigned end)
+{
+    uint64_t count = 0; for (; first < end; ++first) count += tls_is_new(first); return count;
+}
+static HANDLE tls_go, tls_done, tls_never;
+static uint64_t tls_seen[6];
+static void tls_step(void)
+{
+    if (NtSetEvent(tls_done, 0) || NtWaitForSingleObject(tls_go, 0, 0)) fail();
+}
+static NTSTATUS tls_worker(void *opaque)
+{
+    (void)opaque;
+    tls_step();
+    tls_seen[0] = tls_is_new(0); uint64_t *first = tls_block(0);
+    if (first) first[2] = 1234;
+    tls_step();
+    tls_seen[1] = tls_new_in(1, 12); tls_seen[2] = first && tls_block(0) == first && first[2] == 1234;
+    tls_step();
+    tls_seen[3] = !tls_block(0);
+    tls_step();
+    tls_seen[4] = tls_is_new(0);
+    tls_step();
+    tls_seen[5] = tls_new_in(0, TLS_LIBRARIES);
+    if (NtSetEvent(tls_done, 0)) fail();
+    RtlExitUserThread(0);
+    return 0;
+}
+static NTSTATUS tls_stuck(void *opaque)
+{
+    (void)opaque;
+    if (NtSetEvent(tls_done, 0)) fail();
+    (void)NtWaitForSingleObject(tls_never, 0, 0);
+    return 0;
+}
+static NTSTATUS tls_late(void *opaque)
+{
+    *(uint64_t *)opaque = tls_new_in(0, TLS_LIBRARIES);
+    RtlExitUserThread(0);
+    return 0;
+}
+static NTSTATUS tls_await(HANDLE object)
+{
+    int64_t limit = -300000000ll; return NtWaitForSingleObject(object, 0, &limit);
+}
+static void tls_turn(const char *record)
+{
+    if (NtSetEvent(tls_go, 0)) fail();
+    status(record, tls_await(tls_done), SUCCESS);
+}
+static uint64_t tls_load(unsigned first, unsigned end)
+{
+    uint64_t loaded = 0;
+    for (; first < end; ++first) {
+        UNICODE_STRING path = many_path(1, first);
+        loaded += !LdrLoadDll(0, 0, &path, &tls_modules[first]);
+    }
+    return loaded;
+}
+static void static_tls_case(void)
+{
+    static uint16_t name[24];
+    HANDLE file = 0, worker = 0, stuck = 0, late = 0; IO_STATUS_BLOCK iosb = untouched(); CLIENT_ID id;
+    int64_t start = 0; uint64_t made = 0, freed = 0, removed = 0, all = 0;
+    status("tls-go", NtCreateEvent(&tls_go, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-done", NtCreateEvent(&tls_done, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-never", NtCreateEvent(&tls_never, 0x001f0003u, 0, 1, 0), SUCCESS);
+    status("tls-source", module_open(u"\\System32\\kbdbu.dll", &file, 1, 1, NON_DIRECTORY), SUCCESS);
+    status("tls-source-read", NtReadFile(file, 0, 0, 0, &iosb, module_library, sizeof(module_library), &start, 0), SUCCESS);
+    status("tls-source-close", NtClose(file), SUCCESS);
+    make_tls_library((unsigned char *)module_library);
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) {
+        IO_STATUS_BLOCK written; UNICODE_STRING path = many_path(0, i);
+        for (size_t n = 0; n <= path.Length / 2; ++n) name[n] = path.Buffer[n];
+        if (module_open(name, &file, 2, 5, NON_DIRECTORY)) break;
+        made += !NtWriteFile(file, 0, 0, 0, &written, module_library, (uint32_t)iosb.Information, &start, 0);
+        NtClose(file);
+    }
+    eq("tls-files", "made", made, TLS_LIBRARIES);
+    status("tls-worker", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_worker, 0, &worker, &id), SUCCESS);
+    status("tls-worker-ready", tls_await(tls_done), SUCCESS);
+
+    eq("tls-first", "loaded", tls_load(0, 1), 1);
+    eq("tls-first", "own", tls_is_new(0), 1);
+    uint64_t *first = tls_block(0); uint32_t index = u32((unsigned char *)tls_modules[0] + TLS_INDEX);
+    first[2] = 99;
+    tls_turn("tls-first-worker");
+    eq("tls-first", "worker", tls_seen[0], 1);
+    eq("tls-first", "kept", first[2], 99);
+
+    /* More than the vector of a thread had room for. */
+    eq("tls-more", "loaded", tls_load(1, 12), 11);
+    eq("tls-more", "own", tls_new_in(1, 12), 11);
+    eq("tls-more", "own-first", tls_block(0) == first && first[2] == 99, 1);
+    tls_turn("tls-more-worker");
+    eq("tls-more", "worker", tls_seen[1], 11);
+    eq("tls-more", "worker-first", tls_seen[2], 1);
+
+    /* An index is free again once its DLL is gone. */
+    void *unloaded = tls_modules[0]; static unsigned char index_only[TLS_INDEX + 4];
+    store(index_only + TLS_INDEX, index, 4);
+    status("tls-unload", LdrUnloadDll(unloaded), SUCCESS);
+    tls_modules[0] = index_only;
+    eq("tls-unload", "own", !tls_block(0), 1);
+    tls_turn("tls-unload-worker");
+    eq("tls-unload", "worker", tls_seen[3], 1);
+    eq("tls-again", "loaded", tls_load(0, 1), 1);
+    eq("tls-again", "index", u32((unsigned char *)tls_modules[0] + TLS_INDEX) == index, 1);
+    eq("tls-again", "own", tls_is_new(0), 1);
+    tls_turn("tls-again-worker");
+    eq("tls-again", "worker", tls_seen[4], 1);
+
+    /* A terminated thread did not tell the loader. */
+    status("tls-stuck", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_stuck, 0, &stuck, &id), SUCCESS);
+    status("tls-stuck-ready", tls_await(tls_done), SUCCESS);
+    status("tls-stuck-end", NtTerminateThread(stuck, 0), SUCCESS);
+    status("tls-stuck-ended", tls_await(stuck), SUCCESS);
+    status("tls-stuck-close", NtClose(stuck), SUCCESS);
+    eq("tls-all", "loaded", tls_load(12, TLS_LIBRARIES), TLS_LIBRARIES - 12);
+    eq("tls-all", "own", tls_new_in(0, TLS_LIBRARIES), TLS_LIBRARIES);
+    tls_turn("tls-all-worker");
+    eq("tls-all", "worker", tls_seen[5], TLS_LIBRARIES);
+    status("tls-worker-ended", tls_await(worker), SUCCESS);
+    status("tls-worker-close", NtClose(worker), SUCCESS);
+    status("tls-late", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, tls_late, &all, &late, &id), SUCCESS);
+    status("tls-late-ended", tls_await(late), SUCCESS);
+    status("tls-late-close", NtClose(late), SUCCESS);
+    eq("tls-all", "late", all, TLS_LIBRARIES);
+
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) freed += !LdrUnloadDll(tls_modules[i]);
+    eq("tls-all", "freed", freed, TLS_LIBRARIES);
+    for (unsigned i = 0; i < TLS_LIBRARIES; ++i) {
+        UNICODE_STRING path = many_path(0, i);
+        for (size_t n = 0; n <= path.Length / 2; ++n) name[n] = path.Buffer[n];
+        removed += !module_open(name, &file, 0x10000, 1, NON_DIRECTORY | DELETE_ON_CLOSE) && !NtClose(file);
+    }
+    eq("tls-files", "removed", removed, TLS_LIBRARIES);
+    (void)NtClose(tls_go); (void)NtClose(tls_done); (void)NtClose(tls_never);
     ++completed;
 }
 
@@ -3718,8 +4126,13 @@ void NtProcessStartup(void *peb)
     x86_debug_case();
     timer_wait_case();
     module_name_case();
+    region_count_case();
+    image_kind_case();
     module_count_case();
-    eq("PASS", "cases", completed, 67);
+    module_failure_case();
+    module_undo_case();
+    static_tls_case();
+    eq("PASS", "cases", completed, 72);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

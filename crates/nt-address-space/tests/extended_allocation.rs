@@ -82,7 +82,7 @@ fn address_requirements_follow_the_wine_limits() {
 fn place(
     placement: VmPlacement, size: u64, allocation_type: u32,
 ) -> Result<u64, u32> {
-    let mut map = VmRegionMap::<8>::new(0x1_0000, 0x100_0000_0000);
+    let mut map = <VmRegionMap>::new(0x1_0000, 0x100_0000_0000);
     map.allocate_placed(None, 0x5_0000, MEM_RESERVE, PAGE_NOACCESS, VmPlacement::below(u64::MAX))?;
     map.allocate_placed(None, size, allocation_type, PAGE_READWRITE, placement).map(|plan| plan.base)
 }

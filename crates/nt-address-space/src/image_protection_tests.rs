@@ -1,3 +1,4 @@
+use crate::shared_list::LimitedMemory;
 use crate::*;
 
 #[test]
@@ -7,7 +8,7 @@ fn image_writable_requests_normalize_metadata_and_returned_protection() {
         (PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY),
     ] {
         for modifier in [0, PAGE_GUARD] {
-            let mut table = VmCommittedRangeTable::<4>::new();
+            let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
             table
                 .register(VmCommittedRange::image_region(
                     0x1000,
@@ -47,7 +48,7 @@ fn image_writable_requests_normalize_metadata_and_returned_protection() {
 #[test]
 fn image_registration_and_other_protections_keep_their_original_policy() {
     for protect in [PAGE_READWRITE, PAGE_EXECUTE_READWRITE] {
-        let mut table = VmCommittedRangeTable::<2>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<2>>::new();
         table
             .register(VmCommittedRange::image_region(
                 0x1000, PAGE_SIZE, 0x1000, protect,
@@ -64,7 +65,7 @@ fn image_registration_and_other_protections_keep_their_original_policy() {
         PAGE_WRITECOPY,
         PAGE_EXECUTE_WRITECOPY,
     ] {
-        let mut table = VmCommittedRangeTable::<2>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<2>>::new();
         table
             .register(VmCommittedRange::image_region(
                 0x1000,
@@ -87,7 +88,7 @@ fn image_registration_and_other_protections_keep_their_original_policy() {
 #[test]
 fn non_image_writable_protection_is_not_implicitly_writecopy() {
     for type_ in [MEM_PRIVATE, MEM_MAPPED] {
-        let mut table = VmCommittedRangeTable::<2>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<2>>::new();
         table
             .register(VmCommittedRange {
                 base: 0x1000,
@@ -119,7 +120,7 @@ fn non_image_writable_protection_is_not_implicitly_writecopy() {
 
 #[test]
 fn image_cow_admission_charges_only_newly_normalized_spans() {
-    let mut table = VmCommittedRangeTable::<4>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
     table
         .register(VmCommittedRange::image_region(
             0x1000,
@@ -150,7 +151,7 @@ fn image_cow_admission_charges_only_newly_normalized_spans() {
 
 #[test]
 fn normalization_rejections_preserve_metadata_and_charge() {
-    let mut table = VmCommittedRangeTable::<2>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<2>>::new();
     table
         .register(VmCommittedRange::image_region(
             0x1000,
@@ -181,7 +182,7 @@ fn normalization_rejections_preserve_metadata_and_charge() {
     assert_eq!(table.query_basic(0x3000), Some(second));
     assert_eq!(table.process_commit_bytes(), 0);
 
-    let mut full = VmCommittedRangeTable::<1>::new();
+    let mut full = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     full.register(VmCommittedRange::image_region(
         0x1000,
         0x3000,
@@ -206,7 +207,7 @@ fn clearing_an_image_guard_does_not_normalize_or_add_commitment() {
         PAGE_WRITECOPY,
         PAGE_EXECUTE_WRITECOPY,
     ] {
-        let mut table = VmCommittedRangeTable::<4>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<4>>::new();
         table
             .register(VmCommittedRange::image_region(
                 0x1000,
@@ -239,7 +240,7 @@ fn clearing_an_image_guard_does_not_normalize_or_add_commitment() {
 
 #[test]
 fn guard_consumption_rejects_missing_guards_and_capacity_failure_atomically() {
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     assert_eq!(table.clear_guard(0x1000), Err(STATUS_NOT_COMMITTED));
     table
         .register(VmCommittedRange::image_region(
@@ -268,7 +269,7 @@ fn secured_writable_ranges_accept_normalized_cow_but_not_access_loss() {
         .secure(7, 0x1000, PAGE_SIZE, SecuredVirtualMemoryAccess::ReadWrite)
         .unwrap();
     for requested in [PAGE_READWRITE, PAGE_EXECUTE_READWRITE] {
-        let mut table = VmCommittedRangeTable::<1>::new();
+        let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
         table
             .register(VmCommittedRange::image_region(
                 0x1000,
@@ -292,7 +293,7 @@ fn secured_writable_ranges_accept_normalized_cow_but_not_access_loss() {
 
 #[test]
 fn normalized_image_secure_admission_uses_the_mapping_type() {
-    let mut table = VmCommittedRangeTable::<1>::new();
+    let mut table = VmCommittedRangeTable::<LimitedMemory<1>>::new();
     table
         .register(VmCommittedRange::image_region(
             0x1000,

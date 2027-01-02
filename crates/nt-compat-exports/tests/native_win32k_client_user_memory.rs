@@ -119,31 +119,19 @@ fn win32k_vm_refusals_are_named_with_client_vad_occupancy() {
     for trace in ["[win32k-alloc-refused]", "[win32k-free-refused]", "[win32k-secure-refused]"] {
         assert!(broker.contains(trace), "{trace} names the refused request");
     }
-    assert!(broker.contains("extent_count()") && broker.contains("VM_REGION_CAPACITY"));
+    assert!(broker.contains("extent_count()"));
 }
 
+/// Explorer exhausted a fixed table while it set up its tray (#406), and a process that loaded 120
+/// DLLs exhausted the larger one that replaced it (#1581).
 #[test]
-fn gui_client_vad_tables_fit_win32k_user_memory_without_stack_snapshots() {
+fn a_process_has_as_many_regions_as_the_heap_has_room_for() {
     let main = include_str!("../../../components/ntos-executive/src/main.rs");
-    let capacity: usize = main
-        .split("const VM_REGION_CAPACITY: usize = ")
-        .nth(1)
-        .expect("VAD capacity")
-        .split(';')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(capacity >= 256, "Explorer exhausted a {capacity}-extent table (#406)");
-    // A table of this size must never be copied onto the bounded rootserver stack.
-    for (file, source) in [
-        ("hosted_stack_growth.rs", include_str!("../../../components/ntos-executive/src/hosted_stack_growth.rs")),
-        ("exec_handler.rs", include_str!("../../../components/ntos-executive/src/exec_handler.rs")),
-    ] {
-        for copy in ["let before = *map;", "let mut candidate = before;", "let mut after = *map;"] {
-            assert!(!source.contains(copy), "{file} copies a VmRegionMap onto the stack: {copy}");
-        }
+    for gone in ["VM_REGION_CAPACITY", "PROCESS_COMMITTED_MAPPING_CAPACITY", "VM_MAP_BEFORE"] {
+        assert!(!main.contains(gone), "{gone} bounds or copies the tables");
     }
-    let address_space = include_str!("../../nt-address-space/src/lib.rs");
-    assert!(!address_space.contains("let mut next = *self;"), "protect stages the whole map");
+    let tables = include_str!("../../../components/ntos-executive/src/process_address_tables.rs");
+    // A table made inside a transient allocation scope has to outlive it.
+    assert!(tables.contains("crate::allocator::enter_durable()"));
+    assert!(!tables.contains("const LIMIT"));
 }

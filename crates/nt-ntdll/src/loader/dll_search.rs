@@ -431,6 +431,7 @@ mod tests {
                 OpenOutcome::Absent
             }
         })
+        .ok()
         .map(|found| found.opened)
     }
 

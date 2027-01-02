@@ -245,6 +245,8 @@ enum ThreadInitState {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct ThreadInitEntry {
     teb: u64,
+    /// A thread that was terminated has no detach, and another one can get its TEB.
+    thread: u64,
     state: ThreadInitState,
 }
 
@@ -275,10 +277,12 @@ impl ThreadInitLedger {
         }
     }
 
-    pub fn reserve(&mut self, teb: u64) -> Result<ThreadReserveOutcome, ThreadInitError> {
+    pub fn reserve(&mut self, teb: u64, thread: u64) -> Result<ThreadReserveOutcome, ThreadInitError> {
         if teb == 0 {
             return Err(ThreadInitError::InvalidTeb);
         }
+        self.entries
+            .retain(|entry| entry.teb != teb || entry.thread == thread);
         if let Some(entry) = self.entries.iter().find(|entry| entry.teb == teb) {
             return Ok(match entry.state {
                 ThreadInitState::Reserved => ThreadReserveOutcome::AlreadyReserved,
@@ -287,6 +291,7 @@ impl ThreadInitLedger {
         }
         let entry = ThreadInitEntry {
             teb,
+            thread,
             state: ThreadInitState::Reserved,
         };
         if !try_push(&mut self.entries, entry) {
@@ -489,9 +494,9 @@ mod tests {
     #[test]
     fn thread_init_ledger_balances_committed_threads_once() {
         let mut ledger = ThreadInitLedger::new();
-        assert_eq!(ledger.reserve(0x1000), Ok(ThreadReserveOutcome::Created));
+        assert_eq!(ledger.reserve(0x1000, 4), Ok(ThreadReserveOutcome::Created));
         assert_eq!(
-            ledger.reserve(0x1000),
+            ledger.reserve(0x1000, 4),
             Ok(ThreadReserveOutcome::AlreadyReserved)
         );
         assert!(!ledger.take_committed_for_shutdown(0x1000));
@@ -499,7 +504,7 @@ mod tests {
         assert_eq!(ledger.commit(0x1000), Ok(()));
         assert_eq!(ledger.commit(0x1000), Ok(()));
         assert_eq!(
-            ledger.reserve(0x1000),
+            ledger.reserve(0x1000, 4),
             Ok(ThreadReserveOutcome::AlreadyCommitted)
         );
         assert!(ledger.take_committed_for_shutdown(0x1000));
@@ -507,15 +512,27 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_takes_over_the_teb_of_a_terminated_one() {
+        let mut ledger = ThreadInitLedger::new();
+        ledger.reserve(0x1000, 4).unwrap();
+        ledger.commit(0x1000).unwrap();
+        assert_eq!(ledger.reserve(0x1000, 8), Ok(ThreadReserveOutcome::Created));
+        assert!(!ledger.take_committed_for_shutdown(0x1000));
+        ledger.commit(0x1000).unwrap();
+        assert!(ledger.take_committed_for_shutdown(0x1000));
+        assert!(!ledger.take_committed_for_shutdown(0x1000));
+    }
+
+    #[test]
     fn thread_init_ledger_handles_cancel_and_invalid_transitions() {
         let mut ledger = ThreadInitLedger::new();
-        assert_eq!(ledger.reserve(0), Err(ThreadInitError::InvalidTeb));
+        assert_eq!(ledger.reserve(0, 4), Err(ThreadInitError::InvalidTeb));
         assert_eq!(ledger.commit(0), Err(ThreadInitError::InvalidTeb));
         assert_eq!(ledger.commit(1), Err(ThreadInitError::NotReserved));
-        assert_eq!(ledger.reserve(1), Ok(ThreadReserveOutcome::Created));
+        assert_eq!(ledger.reserve(1, 4), Ok(ThreadReserveOutcome::Created));
         assert!(ledger.cancel(1));
         assert!(!ledger.cancel(1));
-        assert_eq!(ledger.reserve(2), Ok(ThreadReserveOutcome::Created));
+        assert_eq!(ledger.reserve(2, 4), Ok(ThreadReserveOutcome::Created));
         assert_eq!(ledger.commit(2), Ok(()));
         assert!(!ledger.cancel(2));
         assert!(ledger.take_committed_for_shutdown(2));
@@ -651,7 +668,7 @@ mod tests {
         let mut modules = AttachLedger::new();
         let mut references = ReferenceReleaseLedger::new();
         for number in 1..=2000 {
-            assert_eq!(threads.reserve(number), Ok(ThreadReserveOutcome::Created));
+            assert_eq!(threads.reserve(number, number), Ok(ThreadReserveOutcome::Created));
             assert_eq!(threads.commit(number), Ok(()));
             assert!(modules.record(number));
             assert!(references.record(number));

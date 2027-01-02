@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_io_manager::{
     DeviceId, ExternalDispatchResult, FileId, InformationParameters, IoParameters, IrpId,
 };
+use nt_memory_manager::data_section::STATUS_INVALID_FILE_FOR_SECTION;
 use nt_memory_manager::{
     CompletedFileQuery, PendingSectionMetadataId, PendingSectionMetadataQueries,
 };
@@ -232,8 +233,8 @@ fn finish_sparse_header_window(work: &mut Work) {
             work.image_header.clear();
             work.phase = Phase::HeaderDispatch;
         }
-        Err(_) => {
-            work.status = STATUS_INVALID_IMAGE_FORMAT;
+        Err(error) => {
+            work.status = error.section_status();
             work.phase = Phase::ReadyReply;
         }
     }
@@ -1336,6 +1337,11 @@ unsafe fn advance(
                 return Step::Progress;
             }
             let metadata = work.file_metadata.expect("image file metadata");
+            if metadata.is_directory || metadata.end_of_file == 0 {
+                work.status = STATUS_INVALID_FILE_FOR_SECTION;
+                work.phase = Phase::ReadyReply;
+                return Step::Progress;
+            }
             // The installed File's exact immutable extent authorizes bounded PE header reads.
             // Keep this Section and its File capture across a provider Pending completion even
             // when the physical FAT route can still answer unrelated boot probes inline.
@@ -1350,7 +1356,7 @@ unsafe fn advance(
                     capture.fs_context(),
                 );
                 match immutable {
-                    Ok(Some(extent)) if extent == metadata.end_of_file && !metadata.is_directory => {
+                    Ok(Some(extent)) if extent == metadata.end_of_file => {
                         print_str(b"[section-image] retained sparse header extent=");
                         print_u64(extent);
                         print_str(b"\n");
@@ -1384,17 +1390,17 @@ unsafe fn advance(
                     work.phase = Phase::ReadyReply;
                     return Step::Progress;
                 };
-                if metadata.is_directory || file_size == 0 || offset > file_size {
+                if offset > file_size {
                     work.status = STATUS_INVALID_IMAGE_FORMAT;
                     work.phase = Phase::ReadyReply;
                     return Step::Progress;
                 }
                 if offset == file_size {
-                    if nt_pe_loader::PeLayout::parse(&work.image_header).is_ok() {
-                        work.phase = Phase::Publish;
-                    } else {
-                        work.status = STATUS_INVALID_IMAGE_FORMAT;
+                    if let Err(error) = nt_pe_loader::PeLayout::parse(&work.image_header) {
+                        work.status = error.section_status();
                         work.phase = Phase::ReadyReply;
+                    } else {
+                        work.phase = Phase::Publish;
                     }
                     return Step::Progress;
                 }
