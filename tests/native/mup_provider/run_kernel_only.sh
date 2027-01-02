@@ -83,7 +83,6 @@ if ! grep -Fq '[mup-provider-gate] kernel-only native service loop' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_file_dispatch_font_read' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_directory_create_query_close' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_overlay_create_write_read_close' "$RUN_LOG" \
-   || ! grep -Fq 'PASS exec_mounted_volume_installed_file_copy_up_and_delete' "$RUN_LOG" \
    || grep -Fq '[win32k-import] reject image' "$RUN_LOG" \
    || grep -Fq '!@src/component_scheduler.rs:' "$RUN_LOG" \
    || ! grep -Eq '\[mup-provider-probe\] status=0x00000000 queries=[1-9][0-9]* accepted=[1-9][0-9]* ' "$RUN_LOG" \

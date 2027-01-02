@@ -32719,13 +32719,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             mounted_overlay_ingress_ok,
             &mut passed,
         );
-        let mounted_copy_up_ok = mounted_volume_device_id
-            .is_some_and(|device_id| mounted_volume_ingress_probe::run_copy_up(device_id));
-        check(
-            b"exec_mounted_volume_installed_file_copy_up_and_delete",
-            mounted_copy_up_ok,
-            &mut passed,
-        );
         // The NPFS proof is owned by the controller. If provider search is retained, it
         // prints no absence and admits no later system or live PnP service.
         let _ = driver_start_bootstrap.launch.drive(

@@ -1894,7 +1894,8 @@ static void not_listed(const char *name, HANDLE directory, const uint16_t *patte
 static void installed_file_case(void)
 {
     HANDLE directory = 0, marker = 0, file = 0, other = 0; uint64_t made = 0;
-    const NTSTATUS missing = (NTSTATUS)0xc0000034u;
+    const NTSTATUS missing = (NTSTATUS)0xc0000034u; IO_STATUS_BLOCK iosb;
+    unsigned char head[64]; int64_t offset = 0;
     status("gone-folder", open_wide(0, u"\\SystemRoot\\System32", &directory, 1, DIRECTORY, 0), SUCCESS);
     status("gone-marker", open_wide(directory, u"ntos-gone.tmp", &marker, 3, NON_DIRECTORY, &made), SUCCESS);
     emit("gone-marker", "earlier-boot", made == 1, made == 1);
@@ -1908,6 +1909,7 @@ static void installed_file_case(void)
         status("gone-on-close", open_wide(directory, u"KBDTH1.DLL", &file, 1, NON_DIRECTORY | 0x1000, 0), SUCCESS);
         (void)NtClose(file);
         status("gone-move-open", open_wide(directory, u"kbdth2.dll", &file, 1, NON_DIRECTORY, 0), SUCCESS);
+        status("gone-write", NtWriteFile(file, 0, 0, 0, &iosb, "NT", 2, &offset, 0), SUCCESS);
         status("gone-move", rename_in_place(file, u"Ntos-Moved.tmp", 0), SUCCESS);
         (void)NtClose(file);
         /* A new file takes the place of an installed one and is then deleted. */
@@ -1922,6 +1924,14 @@ static void installed_file_case(void)
     status("gone-replaced", open_wide(directory, u"kbdth3.dll", &other, 1, NON_DIRECTORY, 0), missing);
     not_listed("gone-listed", directory, u"kbdth?.dll");
     listed_as("gone-moved", directory, u"ntos-moved.*", u"Ntos-Moved.tmp");
+    /* The write changed two bytes of it and kept the others. */
+    status("gone-moved-open", open_wide(directory, u"ntos-moved.tmp", &file, 1, NON_DIRECTORY, 0), SUCCESS);
+    status("gone-moved-read", NtReadFile(file, 0, 0, 0, &iosb, head, sizeof head, &offset, 0), SUCCESS);
+    eq("gone-moved", "written", same(head, "NT", 2), 1);
+    offset = (int64_t)u32(head + 60);
+    status("gone-moved-header", NtReadFile(file, 0, 0, 0, &iosb, head, 4, &offset, 0), SUCCESS);
+    eq("gone-moved", "kept", same(head, "PE\0", 4), 1);
+    (void)NtClose(file);
     /* The name is free again, and a new file of that name hides nothing. */
     status("gone-again", open_wide(directory, u"kbdth0.dll", &file, 2, NON_DIRECTORY, &made), SUCCESS);
     eq("gone-again", "information", made, 2);
