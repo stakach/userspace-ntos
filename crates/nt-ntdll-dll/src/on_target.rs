@@ -41,6 +41,13 @@ pub(crate) fn loader_phase_qpc_100ns() -> Option<u64> {
 }
 #[path = "on_target_timer_waits.rs"]
 mod timer_waits;
+#[cfg(target_arch = "x86_64")]
+#[path = "on_target_static_tls.rs"]
+mod static_tls;
+#[cfg(target_arch = "x86_64")]
+pub use static_tls::free_current_thread_static_tls;
+#[cfg(target_arch = "x86_64")]
+use static_tls::has_static_tls;
 pub use timer_waits::{
     rtl_create_timer, rtl_create_timer_queue, rtl_delete_timer, rtl_delete_timer_queue,
     rtl_deregister_wait, rtl_register_wait, rtl_update_timer,
@@ -783,6 +790,11 @@ unsafe fn attach_dfs(
             set_ldr_process_attached(base, true);
             return 0;
         }
+        let tls_status = static_tls::add_module(base);
+        if tls_status != 0 {
+            (*table).set_attaching(base, false);
+            return tls_status;
+        }
         let epr = entry_point_rva(base);
         if epr == 0 {
             (*table).set_attaching(base, false);
@@ -791,7 +803,7 @@ unsafe fn attach_dfs(
             }
             (*table).set_attached(base, true);
             set_ldr_process_attached(base, true);
-            return 0; // resource-only DLL — nothing to run
+            return 0; // no code to run
         }
         let mut activation_frame = [0u64; 7];
         let _activation_context =
@@ -802,11 +814,6 @@ unsafe fn attach_dfs(
                     return status;
                 }
             };
-        let tls_status = ensure_current_module_static_tls(base);
-        if tls_status != 0 {
-            (*table).set_attaching(base, false);
-            return tls_status;
-        }
         call_tls_initializers(base, DLL_PROCESS_ATTACH);
         if call_dll_main(base, DLL_PROCESS_ATTACH, attach_reserved) == 0 {
             (*table).set_attaching(base, false);
@@ -1010,7 +1017,8 @@ pub unsafe fn ldr_initialize_thread() -> u32 {
         Err(status) => return status,
     };
     let teb = unsafe { current_teb() } as u64;
-    let reserve = unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).reserve(teb) };
+    let thread = unsafe { (*current_teb()).client_id.unique_thread };
+    let reserve = unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).reserve(teb, thread) };
     match reserve {
         Ok(nt_ntdll::loader::lifecycle::ThreadReserveOutcome::Created) => {}
         Ok(nt_ntdll::loader::lifecycle::ThreadReserveOutcome::AlreadyReserved)
@@ -1021,7 +1029,7 @@ pub unsafe fn ldr_initialize_thread() -> u32 {
         unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).cancel(teb) };
         return 0;
     }
-    let tls_status = unsafe { allocate_current_thread_static_tls() };
+    let tls_status = unsafe { static_tls::allocate_for_current_thread() };
     if tls_status != 0 {
         unsafe { (*core::ptr::addr_of_mut!(THREAD_INIT_LEDGER)).cancel(teb) };
         return tls_status;
@@ -1448,10 +1456,6 @@ static mut THREAD_INIT_LEDGER: nt_ntdll::loader::lifecycle::ThreadInitLedger =
     nt_ntdll::loader::lifecycle::ThreadInitLedger::new();
 
 #[cfg(target_arch = "x86_64")]
-static mut STATIC_TLS_CATALOG: nt_ntdll::loader::tls::StaticTlsCatalog =
-    nt_ntdll::loader::tls::StaticTlsCatalog::new();
-
-#[cfg(target_arch = "x86_64")]
 unsafe fn current_teb() -> *mut Teb {
     let teb: u64;
     unsafe {
@@ -1462,265 +1466,6 @@ unsafe fn current_teb() -> *mut Teb {
         )
     };
     teb as *mut Teb
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn image_tls_directory(base: u64) -> Option<nt_ntdll::loader::tls::ImageTlsDirectory> {
-    if !unsafe { has_static_tls(base) } {
-        return None;
-    }
-    let (rva, _) = unsafe { data_directory(base, 9) };
-    let directory = base + rva as u64;
-    Some(nt_ntdll::loader::tls::ImageTlsDirectory {
-        start_address_of_raw_data: unsafe { core::ptr::read_unaligned(directory as *const u64) },
-        end_address_of_raw_data: unsafe {
-            core::ptr::read_unaligned((directory + 0x08) as *const u64)
-        },
-        address_of_index: unsafe { core::ptr::read_unaligned((directory + 0x10) as *const u64) },
-        address_of_callbacks: unsafe {
-            core::ptr::read_unaligned((directory + 0x18) as *const u64)
-        },
-        size_of_zero_fill: unsafe { core::ptr::read_unaligned((directory + 0x20) as *const u32) },
-    })
-}
-
-/// Whether this loader makes TLS blocks for the image. The 32-bit `ntdll` does it for a PE32 one.
-///
-/// # Safety
-/// `base` must be a mapped PE image.
-#[cfg(target_arch = "x86_64")]
-unsafe fn has_static_tls(base: u64) -> bool {
-    // SAFETY: reading the mapped PE headers per the contract.
-    unsafe {
-        let (rva, size) = data_directory(base, 9);
-        rva != 0 && size >= 0x28 && rd16(base, u64::from(rd32(base, 0x3c)) + 24) == 0x20b
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn add_image_static_tls(
-    catalog: &mut nt_ntdll::loader::tls::StaticTlsCatalog,
-    base: u64,
-) -> Result<(), u32> {
-    let Some(directory) = (unsafe { image_tls_directory(base) }) else {
-        return Ok(());
-    };
-    catalog
-        .add(base, directory)
-        .map(|_| ())
-        .map_err(|_| 0xC000_007B) // STATUS_INVALID_IMAGE_FORMAT
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn allocate_current_thread_static_tls() -> u32 {
-    let catalog = unsafe { &*core::ptr::addr_of!(STATIC_TLS_CATALOG) };
-    let teb = unsafe { current_teb() };
-    if teb.is_null() {
-        return 0xC000_000D; // STATUS_INVALID_PARAMETER
-    }
-    unsafe { (*teb).thread_local_storage_pointer = 0 };
-    if catalog.is_empty() {
-        return 0;
-    }
-
-    let vector_size = match catalog.len().checked_mul(core::mem::size_of::<u64>()) {
-        Some(size) => size,
-        None => return STATUS_NO_MEMORY as u32,
-    };
-    let vector = unsafe { crate::process_heap_alloc(vector_size) } as *mut u64;
-    if vector.is_null() {
-        return STATUS_NO_MEMORY as u32;
-    }
-    unsafe { core::ptr::write_bytes(vector.cast::<u8>(), 0, vector_size) };
-
-    for entry in catalog.entries() {
-        if entry.module_base == 0 {
-            continue;
-        }
-        let block = match unsafe { allocate_static_tls_block(*entry) } {
-            Ok(block) => block,
-            Err(status) => {
-                unsafe { free_static_tls_vector(vector) };
-                return status;
-            }
-        };
-        unsafe { core::ptr::write(vector.add(entry.index as usize), block as u64) };
-    }
-    unsafe { (*teb).thread_local_storage_pointer = vector as u64 };
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn allocate_static_tls_block(
-    entry: nt_ntdll::loader::tls::StaticTlsEntry,
-) -> Result<*mut u8, u32> {
-    let Some(size) = entry.allocation_size() else {
-        return Err(STATUS_NO_MEMORY as u32);
-    };
-    let block = unsafe { crate::process_heap_alloc(size.max(1)) };
-    if block.is_null() {
-        return Err(STATUS_NO_MEMORY as u32);
-    }
-    if entry.raw_data_size != 0 {
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                entry.raw_data_address as *const u8,
-                block,
-                entry.raw_data_size,
-            )
-        };
-    }
-    if entry.zero_fill_size != 0 {
-        unsafe { core::ptr::write_bytes(block.add(entry.raw_data_size), 0, entry.zero_fill_size) };
-    }
-    Ok(block)
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn extend_current_thread_static_tls(
-    entry: nt_ntdll::loader::tls::StaticTlsEntry,
-    old_len: usize,
-    new_len: usize,
-) -> u32 {
-    let teb = unsafe { current_teb() };
-    if teb.is_null() {
-        return 0xC000_000D; // STATUS_INVALID_PARAMETER
-    }
-    let old_vector = unsafe { (*teb).thread_local_storage_pointer as *mut u64 };
-    if old_vector.is_null() {
-        return unsafe { allocate_current_thread_static_tls() };
-    }
-    let new_vector_size = match new_len.checked_mul(core::mem::size_of::<u64>()) {
-        Some(size) => size,
-        None => return STATUS_NO_MEMORY as u32,
-    };
-    let new_vector = unsafe { crate::process_heap_alloc(new_vector_size) } as *mut u64;
-    if new_vector.is_null() {
-        return STATUS_NO_MEMORY as u32;
-    }
-    unsafe { core::ptr::write_bytes(new_vector.cast::<u8>(), 0, new_vector_size) };
-    if old_len != 0 {
-        unsafe { core::ptr::copy_nonoverlapping(old_vector, new_vector, old_len) };
-    }
-
-    let block = match unsafe { allocate_static_tls_block(entry) } {
-        Ok(block) => block,
-        Err(status) => {
-            let _ = unsafe { crate::process_heap_free(new_vector.cast()) };
-            return status;
-        }
-    };
-    unsafe { core::ptr::write(new_vector.add(entry.index as usize), block as u64) };
-    unsafe { (*teb).thread_local_storage_pointer = new_vector as u64 };
-    let _ = unsafe { crate::process_heap_free(old_vector.cast()) };
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn ensure_current_module_static_tls(base: u64) -> u32 {
-    let Some(directory) = (unsafe { image_tls_directory(base) }) else {
-        return 0;
-    };
-    let catalog = unsafe { &mut *core::ptr::addr_of_mut!(STATIC_TLS_CATALOG) };
-    if let Some(entry) = catalog.entry_for_module(base).copied() {
-        unsafe { core::ptr::write_unaligned(entry.address_of_index as *mut u32, entry.index) };
-        return 0;
-    }
-
-    let old_len = catalog.len();
-    let entry = match catalog.add(base, directory) {
-        Ok(entry) => *entry,
-        Err(_) => return 0xC000_007B, // STATUS_INVALID_IMAGE_FORMAT
-    };
-    let status = unsafe { extend_current_thread_static_tls(entry, old_len, catalog.len()) };
-    if status != 0 {
-        catalog.truncate(old_len);
-        return status;
-    }
-    unsafe { core::ptr::write_unaligned(entry.address_of_index as *mut u32, entry.index) };
-    let ldr_entry = unsafe { ldr_entry_for_base(entry.module_base) };
-    if ldr_entry != 0 {
-        unsafe { core::ptr::write_unaligned((ldr_entry + 0x6e) as *mut u16, u16::MAX) };
-    }
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn free_static_tls_vector(vector: *mut u64) {
-    if vector.is_null() {
-        return;
-    }
-    let catalog = unsafe { &*core::ptr::addr_of!(STATIC_TLS_CATALOG) };
-    for entry in catalog.entries() {
-        if entry.module_base == 0 {
-            continue;
-        }
-        let block = unsafe { core::ptr::read(vector.add(entry.index as usize)) } as *mut u8;
-        if !block.is_null() {
-            let _ = unsafe { crate::process_heap_free(block) };
-        }
-    }
-    let _ = unsafe { crate::process_heap_free(vector.cast()) };
-}
-
-#[cfg(target_arch = "x86_64")]
-pub unsafe fn free_current_thread_static_tls() {
-    let teb = unsafe { current_teb() };
-    if teb.is_null() {
-        return;
-    }
-    let vector = unsafe { (*teb).thread_local_storage_pointer as *mut u64 };
-    unsafe { (*teb).thread_local_storage_pointer = 0 };
-    unsafe { free_static_tls_vector(vector) };
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn forget_unloaded_module_static_tls(base: u64) {
-    let removed = unsafe {
-        (&mut *core::ptr::addr_of_mut!(STATIC_TLS_CATALOG)).forget_module_preserving_index(base)
-    };
-    let Some(entry) = removed else {
-        return;
-    };
-    let teb = unsafe { current_teb() };
-    if teb.is_null() {
-        return;
-    }
-    let vector = unsafe { (*teb).thread_local_storage_pointer as *mut u64 };
-    if vector.is_null() {
-        return;
-    }
-    let block = unsafe { core::ptr::read(vector.add(entry.index as usize)) } as *mut u8;
-    if !block.is_null() {
-        unsafe { core::ptr::write(vector.add(entry.index as usize), 0) };
-        let _ = unsafe { crate::process_heap_free(block) };
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-unsafe fn initialize_process_static_tls(exe_base: u64, table: *const ModuleTable) -> u32 {
-    let catalog = unsafe { &mut *core::ptr::addr_of_mut!(STATIC_TLS_CATALOG) };
-    catalog.clear();
-    if let Err(status) = unsafe { add_image_static_tls(catalog, exe_base) } {
-        return status;
-    }
-    let table = unsafe { &*table };
-    for module in &table.mods {
-        if module.base != 0 && module.base != exe_base {
-            if let Err(status) = unsafe { add_image_static_tls(catalog, module.base) } {
-                return status;
-            }
-        }
-    }
-
-    for entry in catalog.entries() {
-        unsafe { core::ptr::write_unaligned(entry.address_of_index as *mut u32, entry.index) };
-        let ldr_entry = unsafe { ldr_entry_for_base(entry.module_base) };
-        if ldr_entry != 0 {
-            unsafe { core::ptr::write_unaligned((ldr_entry + 0x6e) as *mut u16, u16::MAX) };
-        }
-    }
-    unsafe { allocate_current_thread_static_tls() }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2904,7 +2649,7 @@ pub unsafe fn ldrp_drive(image_base: u64, ntdll_base: u64, startup_reserved: u64
         }
     }
     let tls_status =
-        unsafe { initialize_process_static_tls(image_base, core::ptr::addr_of!(MODULE_TABLE)) };
+        unsafe { static_tls::initialize_process(image_base, &*core::ptr::addr_of!(MODULE_TABLE)) };
     if tls_status != 0 {
         drop(_loader_lock);
         unsafe {
@@ -4089,7 +3834,7 @@ unsafe fn unload_modules(unload_order: &[u64]) -> u32 {
                 crate::exports::ldr_send_dll_notifications_for_base(base, 2);
             }
         }
-        unsafe { forget_unloaded_module_static_tls(base) };
+        unsafe { static_tls::remove_module(base) };
         let status = unsafe { nt_unmap_view_of_section(base) };
         {
             let table = unsafe { &*table };
@@ -5602,7 +5347,7 @@ pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
     unsafe {
         MODULE_TABLE = ModuleTable::new();
         THREAD_INIT_LEDGER = nt_ntdll::loader::lifecycle::ThreadInitLedger::new();
-        STATIC_TLS_CATALOG = nt_ntdll::loader::tls::StaticTlsCatalog::new();
+        static_tls::reset_for_new_process();
         EXE_BASE = 0;
         SEH_SELFTEST_DONE = false;
         LDR_STATE = LdrState::new();

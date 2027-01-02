@@ -25,6 +25,9 @@ mod pe32_layout;
 #[path = "parse/image_header_capture.rs"]
 mod image_header_capture;
 
+#[path = "parse/file_kind_status.rs"]
+mod file_kind_status;
+
 #[path = "parse/image_page_read.rs"]
 mod image_page_read;
 
@@ -921,7 +924,7 @@ fn image_protection_uses_sec_image_writecopy() {
 
 #[test]
 fn malformed_images_are_rejected_without_panic() {
-    assert_eq!(PeFile::parse(&[]).unwrap_err(), PeError::Truncated);
+    assert_eq!(PeFile::parse(&[]).unwrap_err(), PeError::EmptyFile);
     assert_eq!(
         PeFile::parse(&[0, 0, 0, 0]).unwrap_err(),
         PeError::BadDosSignature

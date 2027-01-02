@@ -4,6 +4,10 @@ use crate::{u16_at, u32_at, u64_at, PeError};
 
 pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
+const IMAGE_OS2_SIGNATURE: u16 = 0x454E; // "NE"
+const DOS_HEADER_SIZE: u64 = 0x40;
+/// The signature and the file header.
+const NT_FILE_HEADERS_SIZE: u64 = 24;
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010b;
@@ -110,15 +114,40 @@ pub struct Headers {
 impl Headers {
     /// Parse + validate the DOS, NT, and optional headers of `b`.
     pub fn parse(b: &[u8]) -> Result<Headers, PeError> {
-        let nt_offset = Self::capture_nt_offset(b)?;
+        let nt_offset = Self::capture_nt_offset(b, b.len() as u64)?;
         Self::parse_nt_window(b, nt_offset, nt_offset, b.len() as u64)
     }
 
-    pub(crate) fn capture_nt_offset(b: &[u8]) -> Result<usize, PeError> {
-        if u16_at(b, 0)? != IMAGE_DOS_SIGNATURE {
+    /// Where the DOS header at the start of `b` says the NT headers are in the file.
+    pub(crate) fn capture_nt_offset(b: &[u8], file_size: u64) -> Result<usize, PeError> {
+        if file_size == 0 {
+            return Err(PeError::EmptyFile);
+        }
+        if file_size < DOS_HEADER_SIZE || u16_at(b, 0)? != IMAGE_DOS_SIGNATURE {
             return Err(PeError::BadDosSignature);
         }
-        Ok(u32_at(b, 0x3C)? as usize)
+        let nt_offset = u32_at(b, 0x3C)?;
+        if u64::from(nt_offset) + NT_FILE_HEADERS_SIZE > file_size {
+            return Err(PeError::BadNtSignature);
+        }
+        Ok(nt_offset as usize)
+    }
+
+    /// The error for a file whose NT headers, at `position` of the captured window, don't start
+    /// with `PE\0\0`.
+    fn other_signature(b: &[u8], position: usize, nt_offset: usize, file_size: u64) -> PeError {
+        const TARGET_SYSTEM: usize = 0x36; // IMAGE_OS2_HEADER.ne_exetyp
+        if u16_at(b, position) != Ok(IMAGE_OS2_SIGNATURE) {
+            return PeError::BadNtSignature;
+        }
+        match b.get(position.saturating_add(TARGET_SYSTEM)) {
+            Some(2) => PeError::Win16Program,
+            Some(5) => PeError::BadNtSignature,
+            Some(_) => PeError::NeProgram,
+            // The window ends before the field: the file may not.
+            None if ((nt_offset + TARGET_SYSTEM) as u64) < file_size => PeError::Truncated,
+            None => PeError::NeProgram,
+        }
     }
 
     /// `position` is relative to this captured window; `nt_offset` remains the real File offset.
@@ -131,7 +160,7 @@ impl Headers {
         file_size: u64,
     ) -> Result<Headers, PeError> {
         if u32_at(b, position)? != IMAGE_NT_SIGNATURE {
-            return Err(PeError::BadNtSignature);
+            return Err(Self::other_signature(b, position, nt_offset, file_size));
         }
 
         // File (COFF) header at nt_offset + 4.

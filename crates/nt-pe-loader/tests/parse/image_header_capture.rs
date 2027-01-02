@@ -198,7 +198,7 @@ fn capture_rejects_outside_eof_truncated_table_and_excess_section_count() {
             Ok::<_, u32>(source.read(offset, output))
         })
         .unwrap_err(),
-        ImageHeaderCaptureError::Parse(PeError::Truncated)
+        ImageHeaderCaptureError::Parse(PeError::BadNtSignature)
     );
     assert_eq!(calls, 1, "invalid offset is refused before a second read");
     let source = SparseHeaders::new(0xffc, 96);
