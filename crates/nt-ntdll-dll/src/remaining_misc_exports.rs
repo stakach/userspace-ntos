@@ -21,8 +21,8 @@ pub unsafe extern "system" fn rtl_query_registry_values_ex() {
     core::arch::naked_asm!("jmp {}", sym crate::exports::rtl_query_registry_values);
 }
 
-/// Enumerate the process heaps through the existing process-heap authority.
-/// The callback's first failure is returned without invoking later callbacks.
+/// `RtlEnumProcessHeaps(PHEAP_ENUMERATION_ROUTINE, PVOID) -> NTSTATUS`: call the routine with each
+/// heap, until it fails.
 ///
 /// # Safety
 /// `callback` is callable and `parameter` meets its contract.
@@ -34,22 +34,8 @@ pub unsafe extern "system" fn rtl_enum_process_heaps(
     let Some(callback) = callback else {
         return STATUS_INVALID_PARAMETER;
     };
-    let count = unsafe { crate::exports::rtl_get_process_heaps(0, core::ptr::null_mut()) };
-    // The current heap implementation registers one process heap. Fail closed
-    // if the registry grows; enumerating only a prefix would report success
-    // for an incomplete enumeration.
-    if count > 1 {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-    if count == 0 {
-        return STATUS_SUCCESS;
-    }
-    let mut heap = core::ptr::null_mut();
-    let observed = unsafe { crate::exports::rtl_get_process_heaps(1, &mut heap) };
-    if observed != count || heap.is_null() {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-    unsafe { callback(heap, parameter) }
+    // SAFETY: caller contract.
+    crate::enumerate_process_heaps(|heap| unsafe { callback(heap.cast(), parameter) })
 }
 
 /// `RtlGetDeviceFamilyInfoEnum(ULONGLONG*, DWORD*, DWORD*)`: the published OS version and the
