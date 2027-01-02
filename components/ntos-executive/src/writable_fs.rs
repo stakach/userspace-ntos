@@ -2598,6 +2598,9 @@ pub(crate) unsafe fn section_backing(
     file_id: u64,
 ) -> Result<nt_memory_manager::GenericSectionBacking, u32> {
     let info = file_object_information(file_id)?.metadata;
+    if info.is_directory {
+        return Err(nt_memory_manager::data_section::STATUS_INVALID_FILE_FOR_SECTION);
+    }
     let mount = (*core::ptr::addr_of!(WRITABLE_MOUNT_ID)).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
     Ok(nt_memory_manager::GenericSectionBacking::overlay(
         file_id,
