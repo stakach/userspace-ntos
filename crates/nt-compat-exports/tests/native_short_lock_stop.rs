@@ -8,6 +8,14 @@ const RUNTIME: &str =
     include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
 const GLUE: &str = include_str!("../../../components/ntos-executive/src/win32k_glue.rs");
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
+const SHORT_LOCK: &str =
+    include_str!("../../../components/ntos-executive/src/win32k_subsystem/short_lock.rs");
+const IOCTL: &str =
+    include_str!("../../../components/ntos-executive/src/win32k_subsystem/file_ioctl.rs");
+const READ: &str =
+    include_str!("../../../components/ntos-executive/src/win32k_subsystem/file_read.rs");
+const ALLOCATOR: &str = include_str!("../../../components/ntos-executive/src/allocator.rs");
+const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const POOL: &str = include_str!("../../../components/ntos-executive/src/hosted_pool_lock.rs");
 
 fn function<'a>(source: &'a str, name: &str) -> &'a str {
@@ -61,19 +69,41 @@ fn the_lanes_own_domain_names_its_locks() {
     assert!(function(POOL, "domain_pool_locked").contains("HOSTED_POOL_LOCK_FREE"));
 }
 
-/// Every lock a win32k lane waits for by yielding is one root can see.
+/// #1573: the tables of pending device controls and reads, the work queue, the Section list and
+/// the metadata each had a lock of their own, and root knew of one. They share a type that counts
+/// its holders, so a new lock cannot be left out of root's question.
 #[test]
-fn each_yielding_lock_of_win32k_is_asked() {
+fn every_short_lock_of_win32k_is_one_root_can_see() {
     let held = function(WIN32K, "short_lock_held");
-    for (lock, word) in [
-        ("provider-metadata", "PROVIDER_METADATA_BUSY"),
-        ("provider-pool", "WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET"),
-    ] {
-        assert!(WIN32K.contains(&format!("LockPoll::new(b\"{lock}\")")));
-        assert!(held.contains(word), "{lock}");
+    assert!(held.contains("short_lock::any_held()"));
+    assert!(held.contains("WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET"));
+    assert!(held.contains("WIN32K_HEAP_LOCK"));
+    let acquire = &SHORT_LOCK[SHORT_LOCK.find("fn acquire(").expect("the one way in")..];
+    // Counted before the attempt: root may stop the lane between any two instructions.
+    assert!(acquire.find("HELD.fetch_add(1").unwrap() < acquire.find(".swap(true").unwrap());
+    assert!(acquire.contains("poll.yield_once()"));
+    for (file, source) in [("win32k_subsystem.rs", WIN32K), ("file_ioctl.rs", IOCTL), ("file_read.rs", READ)] {
+        assert!(!source.contains("spin_loop()"), "{file}: a lane must not keep the processor");
+        assert!(source.contains("ShortLock::new(b\""), "{file}");
     }
-    let named = WIN32K.matches("LockPoll::new(b\"").count();
-    assert_eq!(named, 4, "a new yielding lock belongs in short_lock_held");
+    let named = WIN32K.matches("LockPoll::new(b\"provider-pool").count();
+    assert_eq!(named, WIN32K.matches("LockPoll::new(").count(), "a yielding lock is a ShortLock");
+}
+
+/// #1573: every allocation takes the heap's lock. It is a word root can read, its holder has a
+/// name, and a waiter lets the holder run.
+#[test]
+fn the_heap_lock_of_a_component_is_one_root_can_see() {
+    let guard = &ALLOCATOR[ALLOCATOR.find("impl HeapLockGuard {").unwrap()..];
+    let guard = &guard[..guard.find("\n}\n").unwrap()];
+    assert!(guard.contains("heap_lock()") && guard.contains("wait_for_heap_holder("));
+    let entry = function(WIN32K, "win32k_subsystem_entry");
+    assert!(entry.contains("allocator::share_heap_lock(&WIN32K_HEAP_LOCK"));
+    let entry = function(DRIVER, "fsd_component_entry");
+    assert!(entry.contains("hosted_pool_lock::share_heap_lock()"));
+    for query in ["domain_pool_locked", "hosted_instance_pool_quiescent"] {
+        assert!(function(POOL, query).contains("COMPONENT_HEAP_LOCK_OFF"), "{query}");
+    }
 }
 
 /// #1551: a holder needs root after all when its table grows into a heap page that is not mapped

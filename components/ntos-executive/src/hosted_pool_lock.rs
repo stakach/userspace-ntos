@@ -13,6 +13,20 @@ use super::*;
 use nt_hosted_runtime::{admit_root_pool_lock, release_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal,
     HOSTED_POOL_LOCK_FREE};
 
+/// The lock of the component's own heap, beside that of its pool: root reads both (#1573).
+const COMPONENT_HEAP_LOCK_OFF: u64 = COMPONENT_POOL_GENERATION_OFF + 8;
+const _: () = assert!(COMPONENT_HEAP_LOCK_OFF + 8 <= POOL_DATA_OFF);
+
+/// Component view, before the component has a second thread.
+pub(super) unsafe fn share_heap_lock() {
+    let word = &*((FSD_POOL_VADDR + COMPONENT_HEAP_LOCK_OFF) as *const AtomicU64);
+    crate::allocator::share_heap_lock(word, |stack_pointer| {
+        // As for the pool lock: a yield does not reach a holder of lower priority.
+        crate::yield_now();
+        unsafe { super::hosted_source_retirement::let_holder_run(stack_pointer) };
+    });
+}
+
 static ROOT_BUSY: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct ComponentPoolLockGuard(HostedPoolLockHolder);
@@ -56,10 +70,15 @@ impl Drop for ExecutivePoolLockGuard {
 /// root-registered runnable holder its own dispatch (see `hand_off_to_pool_holder`).
 #[track_caller]
 pub(super) unsafe fn hosted_instance_pool_lock(exec_pool_va: u64) -> Option<ExecutivePoolLockGuard> {
+    hosted_instance_lock(exec_pool_va, COMPONENT_POOL_LOCK_OFF)
+}
+
+#[track_caller]
+unsafe fn hosted_instance_lock(exec_pool_va: u64, offset: u64) -> Option<ExecutivePoolLockGuard> {
     if exec_pool_va == 0 {
         return None;
     }
-    let lock_address = exec_pool_va.checked_add(COMPONENT_POOL_LOCK_OFF)?;
+    let lock_address = exec_pool_va.checked_add(offset)?;
     let lock = &*(lock_address as *const AtomicU64);
     match admit_root_pool_lock(lock, |stack_pointer| unsafe {
         hand_off_to_pool_holder(exec_pool_va, stack_pointer)
@@ -72,20 +91,24 @@ pub(super) unsafe fn hosted_instance_pool_lock(exec_pool_va: u64) -> Option<Exec
     }
 }
 
-/// A DPC runs at DISPATCH_LEVEL, which NT never enters over a pool-lock holder on the same
-/// processor. False keeps the DPC queued: its lane's allocator would otherwise wait on a holder
+/// A DPC runs at DISPATCH_LEVEL, which NT never enters over a holder of the pool or heap lock on
+/// the same processor. False keeps the DPC queued: its lane's allocator would otherwise wait on a holder
 /// that root is keeping stopped.
 #[track_caller]
 pub(super) unsafe fn hosted_instance_pool_quiescent(exec_pool_va: u64) -> bool {
-    exec_pool_va == 0 || hosted_instance_pool_lock(exec_pool_va).is_some()
+    exec_pool_va == 0
+        || hosted_instance_pool_lock(exec_pool_va).is_some()
+            && hosted_instance_lock(exec_pool_va, COMPONENT_HEAP_LOCK_OFF).is_some()
 }
 
-/// Whether any thread holds the pool lock of this driver domain.
+/// Whether any thread holds the pool or heap lock of this driver domain.
 pub(crate) unsafe fn domain_pool_locked(domain: HostedDomainIdentity) -> bool {
     driver_instances().is_some_and(|instances| instances.iter().any(|inst| {
         inst.used && inst.exec_pool_va != 0 && instance_domain_identity(*inst) == Some(domain)
-            && unsafe { &*((inst.exec_pool_va + COMPONENT_POOL_LOCK_OFF) as *const AtomicU64) }
-                .load(Ordering::Acquire) != HOSTED_POOL_LOCK_FREE
+            && [COMPONENT_POOL_LOCK_OFF, COMPONENT_HEAP_LOCK_OFF].iter().any(|offset| {
+                unsafe { &*((inst.exec_pool_va + offset) as *const AtomicU64) }
+                    .load(Ordering::Acquire) != HOSTED_POOL_LOCK_FREE
+            })
     }))
 }
 
