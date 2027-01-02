@@ -3566,8 +3566,7 @@ pub unsafe extern "system" fn rtl_does_file_exists_u(file_name: *const u16) -> u
         let exists = unsafe { object_name_exists(&nt_name) };
         if nt_name.buffer != 0 {
             // SAFETY: the conversion buffer was allocated from the process heap.
-            let _ =
-                unsafe { rtl_free_heap(core::ptr::null_mut(), 0, nt_name.buffer as *mut c_void) };
+            unsafe { crate::process_heap_free(nt_name.buffer as *mut u8) };
         }
         u8::from(exists)
     }

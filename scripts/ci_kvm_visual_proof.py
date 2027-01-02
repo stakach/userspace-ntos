@@ -1,6 +1,6 @@
 """Read a captured guest framebuffer for the command result required by the desktop gate."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import csv
 from difflib import SequenceMatcher
 import hashlib
@@ -13,12 +13,12 @@ try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
     from .ci_kvm_console_text import CELL_WIDTH, read_cells
     from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
-    from .ci_kvm_label import NETWORK_CONNECTION, shows_label
+    from .ci_kvm_label import NETWORK_CONNECTION, UNTITLED_NOTEPAD, shows_label
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
     from ci_kvm_console_text import CELL_WIDTH, read_cells
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
-    from ci_kvm_label import NETWORK_CONNECTION, shows_label
+    from ci_kvm_label import NETWORK_CONNECTION, UNTITLED_NOTEPAD, shows_label
 
 
 # `\w` counts the underscore as a letter; OCR reads a console's left edge as one.
@@ -1798,8 +1798,11 @@ def prove_network_connections(image):
 
 
 def prove_new_notepad(image):
-    """Require that a new Notepad window is on the screen."""
-    return _prove_image(image, contains_new_notepad, "Notepad window not visible")
+    """Require that a new Notepad window is on the screen, by its text or its caption's pixels."""
+    proof = _prove_image(image, contains_new_notepad, "Notepad window not visible")
+    if not proof.passed and not proof.fatal and shows_label(*read_ppm(image), UNTITLED_NOTEPAD):
+        return replace(proof, passed=True, error="")
+    return proof
 
 
 def prove_notepad_text(image, line):
