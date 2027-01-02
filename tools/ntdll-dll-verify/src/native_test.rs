@@ -73,6 +73,8 @@ const FILE_IMPORTS: &[&str] = &[
     "RtlCaptureContext",
     "RtlLookupFunctionEntry",
     "RtlVirtualUnwind",
+    "LdrGetProcedureAddress",
+    "RtlFindExportedRoutineByName",
     "RtlUnwindEx",
     "__C_specific_handler",
     "RtlUserThreadStart",
